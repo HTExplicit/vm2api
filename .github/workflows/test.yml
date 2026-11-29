@@ -100,7 +100,8 @@ jobs:
         run: |
           node --test --test-name-pattern='PostgreSQL 012' test/unit/scheduler-m0-migrations.test.mjs
           node --test test/unit/pg-log-writer.test.mjs test/unit/log-realtime-merge.test.mjs test/unit/panel-redis-opt.test.mjs test/unit/request-redis-opt.test.mjs
-          node --test test/unit/scheduler-client.test.mjs test/unit/scheduler-m3-parity-fable.test.mjs test/unit/scheduler-m3-parity-node-gates.test.mjs test/unit/scheduler-m3-parity-session-home.test.mjs
+          node --test --test-name-pattern='Tier 2B' test/unit/pg-repos-parity.test.mjs
+          node --test test/unit/scheduler-client.test.mjs test/unit/scheduler-gemini-alias-regression.test.mjs test/unit/scheduler-m3-parity-fable.test.mjs test/unit/scheduler-m3-parity-node-gates.test.mjs test/unit/scheduler-m3-parity-session-home.test.mjs
           node --test test/unit/codex-kernel-packed.test.mjs test/unit/gemini-pool-circuit-config.test.mjs test/unit/gemini-slot-prefs-502-ttl.test.mjs test/unit/panel-node-cooldown.test.mjs test/unit/crag-321-rectifier.test.mjs test/unit/crag-v4-protocol-invariants.test.mjs
       - name: focused backend regressions
         shell: bash
