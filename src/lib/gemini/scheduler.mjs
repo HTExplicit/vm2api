@@ -11,8 +11,18 @@ import {
   parseGeminiSseFrame,
 } from '../protocol/gemini-convert.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
-import { isGeminiModelEnabled, isGeminiSeriesId, resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
-import { classifyAntigravityModel, indexAccountModelCatalog, resolveUpstreamModel } from './model-catalog.mjs'
+import {
+  getGeminiModelPolicy,
+  isGeminiModelEnabled,
+  isGeminiSeriesId,
+  resolveGeminiDefaultEffort,
+} from '../protocol/gemini-model-policy.mjs'
+import {
+  classifyAntigravityModel,
+  indexAccountModelCatalog,
+  isBlockedUpstreamGeminiModel,
+  resolveUpstreamModel,
+} from './model-catalog.mjs'
 import {
   createDirectCragClient,
   prepareDirectNativeTurnBody,
@@ -28,6 +38,9 @@ import {
   RECOVERABLE_GEMINI_SEAT_CODES,
 } from './subscription.mjs'
 import { PLATFORM_SCOPE, geminiEnvMatchesOwnerScope } from '../admin/resource-owner.mjs'
+import { CLIENT_POOL_BUSY_MESSAGE, ErrorCode } from '../core/errors.mjs'
+import { AttemptCoordinator } from '../pool/unit-decision.mjs'
+import { classifyUpstreamResult, shouldContinue } from '../pool/upstream-error-policy.mjs'
 import {
   SchedulerApiError,
   SchedulerUnavailableError,
@@ -40,7 +53,7 @@ import {
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const MODEL = /^[a-z0-9][a-z0-9._-]{0,99}$/
 const RUN_ID = /^[a-f0-9]{32}$/
-const CONV_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+const CONV_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const MAX_CONCURRENCY = 64
 const DEFAULT_CONCURRENCY = 20
 const POLL_MS = 250
@@ -52,6 +65,8 @@ const TOOL_CONTINUATION_MAX = 2048
 const MAX_TRACKED_CONVERSATION_IDS = 32
 const CONV_MEMORY_TTL_MS = 24 * 60 * 60_000
 const CONV_MEMORY_MAX = 4096
+const RESPONSE_ID_BINDING_TTL_MS = 24 * 60 * 60_000
+const RESPONSE_ID_BINDING_MAX = 4096
 
 function ownerScopeKey(ownerScope) {
   if (!ownerScope || typeof ownerScope !== 'object') return 'platform'
@@ -84,7 +99,7 @@ function nextRecoveryConversationId(baseScopedId, avoidSet = null, startEpoch = 
       : scopedConversationId({ sessionId: baseScopedId })
   let epoch = Math.max(1, Number(startEpoch) || 1)
   for (let i = 0; i < 64; i += 1) {
-    const suffix = `:r${epoch}`
+    const suffix = `_r${epoch}`
     const candidate = `${base.slice(0, Math.max(1, 128 - suffix.length))}${suffix}`
     if (!avoidSet || !avoidSet.has(candidate)) {
       return { conversationId: candidate, epoch }
@@ -103,8 +118,8 @@ function normalizeConcurrency(value, fallback = DEFAULT_CONCURRENCY) {
 const FAILURES = {
   gemini_host_unavailable: [503, 'Gemini host is not available.'],
   gemini_host_protocol_error: [502, 'Gemini host returned an unusable response.'],
-  gemini_no_account: [429, '号池负载过高，请稍后再试'],
-  gemini_pool_overloaded: [429, '号池负载过高，请稍后再试'],
+  gemini_no_account: [429, CLIENT_POOL_BUSY_MESSAGE],
+  gemini_pool_overloaded: [429, CLIENT_POOL_BUSY_MESSAGE],
   gemini_upstream_unavailable: [503, 'Gemini upstream service temporarily unavailable.'],
   gemini_model_unavailable: [404, 'This Gemini model is not available on an authorized account.'],
   gemini_proxy_unavailable: [503, 'The selected Gemini account has no usable proxy.'],
@@ -148,7 +163,7 @@ const FAILURES = {
     409,
     'The outbound session cannot continue after appended input while a tool turn is still suspended.',
   ],
-  gemini_inference_failed: [502, 'The Gemini turn failed.'],
+  gemini_inference_failed: [502, 'Upstream request failed.'],
   gemini_unsupported_turn: [
     400,
     'The selected Gemini environment does not support the requested tools, history, parameters, or media.',
@@ -187,6 +202,7 @@ const NON_CIRCUIT_FAILURES = new Set([
   'gemini_quota_exhausted',
   'gemini_content_rejected',
   'gemini_upstream_unavailable',
+  'gemini_inference_invalid_output',
   'gemini_oauth_required',
   'gemini_api_key_invalid',
   'gemini_model_unavailable',
@@ -204,6 +220,28 @@ const NON_CIRCUIT_FAILURES = new Set([
   'license_payload_key_mismatch',
   'license_unconfigured',
   'gemini_subscription_sync_pending',
+])
+
+const NON_RETRYABLE_GEMINI_CODES = new Set([
+  'gemini_invalid_request',
+  'gemini_unsupported_turn',
+  'gemini_inference_tool_blocked',
+  'gemini_inference_bad_input',
+  'gemini_inference_output_limit',
+  'gemini_tool_call_required',
+  'gemini_model_unavailable',
+  'gemini_api_key_invalid',
+  'gemini_proxy_calibration_mismatch',
+  'gemini_native_config_invalid',
+  'gemini_subscription_sync_pending',
+  'gemini_content_rejected',
+  'license_required',
+  'license_expired',
+  'license_not_yet_valid',
+  'license_invalid',
+  'license_binding_mismatch',
+  'license_payload_key_mismatch',
+  'license_unconfigured',
 ])
 
 const FAILOVER_ERRORS = new Set([
@@ -245,6 +283,12 @@ const ABNORMAL_FINISH_REASONS = new Set([
 
 const SHORT_RATE_LIMIT_MAX_MS = 5_000
 const MAX_LOCAL_BRIDGE_DISCONNECT_ATTEMPTS = 2
+const DEFAULT_RETRY_DEADLINE_MS = 120_000
+const DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS = 500
+const DEFAULT_SAME_ACCOUNT_RETRY_MAX_HOP_MS = 10_000
+const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
+const ACCOUNT_WIDE_QUOTA_RE =
+  /account_quota_exhausted|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
 
 function isLocalBridgeDisconnectFailure(failure, failureCode, attemptUpstreamStatus) {
   if (failure?.bridgeDisconnected === true) return true
@@ -270,11 +314,26 @@ function resolveInferFailureCode(errBody, statusCode) {
   const rawCode = typeof errBody?.code === 'string' ? errBody.code : null
   if (rawCode && Object.hasOwn(FAILURES, rawCode)) return rawCode
   if (rawCode && WORKER_SESSION_CONFLICT_CODES.has(rawCode)) return 'gemini_session_conflict'
+  if (rawCode === 'invalid_conversation' || rawCode === 'invalid_envelope' || rawCode === 'invalid_json') {
+    return 'gemini_invalid_request'
+  }
+  if (rawCode === 'empty_upstream_stream') return 'gemini_inference_invalid_output'
   if (statusCode === 429) {
     const quotaMeta = parseUpstreamQuotaMeta(errBody)
     return quotaMeta.contentRejected ? 'gemini_content_rejected' : 'gemini_quota_exhausted'
   }
-  if (statusCode === 503) return 'gemini_upstream_unavailable'
+  if (statusCode === 503 || statusCode === 529) return 'gemini_upstream_unavailable'
+  if (statusCode === 504 || statusCode === 408) return 'gemini_inference_timeout'
+  if (statusCode === 401) return 'gemini_oauth_required'
+  if (statusCode === 403) {
+    const hay = `${errBody?.upstream_reason || ''} ${errBody?.message || ''} ${errBody?.error || ''}`
+    const upper = hay.toUpperCase()
+    if (upper.includes('TOS_VIOLATION')) return 'gemini_account_ineligible'
+    if (upper.includes('VALIDATION_REQUIRED')) return 'gemini_account_verification_required'
+    if (upper.includes('UNSUPPORTED_CLIENT')) return 'gemini_client_unsupported'
+    if (!upper.includes('UNSUPPORTED_REGION') && PROXY_EDGE_403_RE.test(hay)) return 'gemini_proxy_error'
+    return 'gemini_location_unsupported'
+  }
   if (statusCode === 400) return 'gemini_invalid_request'
   if (statusCode === 404) return 'gemini_model_unavailable'
   if (statusCode === 409) {
@@ -385,9 +444,12 @@ function known(error) {
     if (Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0) out.retryAfterMs = error.retryAfterMs
     if (error.retryAfter != null) out.retryAfter = error.retryAfter
     if (typeof error.upstreamReason === 'string' && error.upstreamReason) out.upstreamReason = error.upstreamReason
+    if (error.localError === true) out.localError = true
     if (error.contentRejected === true) out.contentRejected = true
     if (typeof error.workerCode === 'string' && error.workerCode) out.workerCode = error.workerCode
+    if (typeof error.upstreamCode === 'string' && error.upstreamCode) out.upstreamCode = error.upstreamCode
     if (error.bridgeDisconnected === true) out.bridgeDisconnected = true
+    if (error.proxyEdgeForbidden === true) out.proxyEdgeForbidden = true
     if (error.timing) out.timing = error.timing
     if (error.usage) out.usage = error.usage
     if (error.details) out.details = error.details
@@ -403,25 +465,265 @@ function accountCapabilities(environment) {
   return new Set(environment.auth_method === 'api_key' ? FULL_GEMINI_CAPABILITIES : NATIVE_TUI_CAPABILITIES)
 }
 
-function buildGeminiFailureReport(failure, attemptUpstreamStatus) {
+// Only local tool validators can exempt a failure from node health penalties.
+// An upstream error with the same code/reason must retain normal attribution.
+function isLocalToolContractFailure(failure) {
+  return (
+    failure?.localError === true &&
+    (failure.code === 'gemini_tool_call_required' ||
+      (failure.code === 'gemini_inference_invalid_output' &&
+        ['undeclared_tool_call', 'disallowed_tool_call'].includes(failure.upstreamReason)))
+  )
+}
+
+function isAccountWideGeminiQuota(failure) {
+  const hay = `${failure?.upstreamReason || ''} ${failure?.message || ''}`
+  return ACCOUNT_WIDE_QUOTA_RE.test(hay)
+}
+
+function toAnthropicResultForPolicy(failure, attemptUpstreamStatus, { committed = false, firstByteAt = null } = {}) {
+  const code = String(failure?.code || 'gemini_inference_failed')
+  const message = String(failure?.message || '')
+  const headers = {}
+  if (Number.isFinite(failure?.retryAfter) && failure.retryAfter > 0) {
+    headers['retry-after'] = String(Math.ceil(failure.retryAfter))
+  } else if (Number.isFinite(failure?.retryAfterMs) && failure.retryAfterMs > 0) {
+    headers['retry-after'] = String(Math.max(1, Math.ceil(failure.retryAfterMs / 1000)))
+  }
+  if (code === 'gemini_content_rejected' || failure?.contentRejected === true) {
+    return {
+      ok: false,
+      status: 400,
+      committed,
+      firstByteAt,
+      body: { error: { code: ErrorCode.CONTENT_FILTER_REFUSAL, message } },
+    }
+  }
+  if (code === 'gemini_inference_invalid_output') {
+    return {
+      ok: false,
+      status: 502,
+      committed,
+      firstByteAt,
+      body: { error: { code: ErrorCode.UPSTREAM_EMPTY_STREAM, message } },
+    }
+  }
+  if (code === 'gemini_proxy_error' || code === 'gemini_proxy_unavailable' || failure?.proxyEdgeForbidden === true) {
+    const isEdge403 =
+      failure?.proxyEdgeForbidden === true || (attemptUpstreamStatus === 403 && PROXY_EDGE_403_RE.test(message))
+    return {
+      ok: false,
+      status: isEdge403 ? 403 : 502,
+      committed,
+      firstByteAt,
+      transportError: !isEdge403,
+      body: {
+        error: {
+          code: isEdge403 ? 'proxy_or_edge_forbidden' : ErrorCode.UPSTREAM_NETWORK,
+          message: isEdge403 ? message || 'cloudflare proxy 403' : `proxy ${message || 'transport error'}`,
+        },
+      },
+    }
+  }
+  if (code === 'gemini_upstream_unavailable' || attemptUpstreamStatus === 503 || attemptUpstreamStatus === 529) {
+    return {
+      ok: false,
+      status: 529,
+      committed,
+      firstByteAt,
+      headers,
+      body: {
+        error: {
+          type: 'overloaded_error',
+          code: 'upstream_overloaded',
+          message: message || 'Upstream overloaded. Please retry shortly.',
+        },
+      },
+    }
+  }
+  if (code === 'gemini_inference_timeout' || attemptUpstreamStatus === 504 || attemptUpstreamStatus === 408) {
+    return {
+      ok: false,
+      status: attemptUpstreamStatus === 408 ? 408 : 504,
+      committed,
+      firstByteAt,
+      body: { error: { code: ErrorCode.UPSTREAM_TIMEOUT, message: message || 'upstream timeout' } },
+    }
+  }
+  if (
+    code === 'gemini_operation_busy' ||
+    code === 'gemini_native_worker_unavailable' ||
+    code === 'gemini_native_bridge_timeout' ||
+    code === 'gemini_inference_start_failed'
+  ) {
+    return {
+      ok: false,
+      status: 503,
+      committed,
+      firstByteAt,
+      body: {
+        error: {
+          code: code === 'gemini_operation_busy' ? 'slot_busy' : ErrorCode.KERNEL_UNAVAILABLE,
+          message,
+        },
+      },
+    }
+  }
+  if (code === 'gemini_quota_exhausted' || attemptUpstreamStatus === 429) {
+    return {
+      ok: false,
+      status: 429,
+      committed,
+      firstByteAt,
+      headers,
+      body: { error: { type: 'rate_limit_error', code: 'rate_limit_error', message: message || 'rate limited' } },
+    }
+  }
+  if (code === 'gemini_oauth_required' || attemptUpstreamStatus === 401) {
+    return {
+      ok: false,
+      status: 401,
+      committed,
+      firstByteAt,
+      body: { error: { type: 'authentication_error', code: 'oauth_required', message: message || 'unauthorized' } },
+    }
+  }
+  if (
+    code === 'gemini_location_unsupported' ||
+    code === 'gemini_account_verification_required' ||
+    code === 'gemini_client_unsupported' ||
+    code === 'gemini_account_ineligible'
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      committed,
+      firstByteAt,
+      body: { error: { type: 'permission_error', code, message } },
+    }
+  }
+  const status =
+    Number.isInteger(attemptUpstreamStatus) && attemptUpstreamStatus >= 400 && attemptUpstreamStatus <= 599
+      ? attemptUpstreamStatus
+      : Number.isInteger(failure?.status) && failure.status >= 400 && failure.status <= 599
+        ? failure.status
+        : 502
+  return {
+    ok: false,
+    status,
+    committed,
+    firstByteAt,
+    headers,
+    body: {
+      error: {
+        code: failure?.workerCode || code,
+        message,
+      },
+    },
+  }
+}
+
+function classifyGeminiAttemptFailure(
+  failure,
+  { attemptUpstreamStatus = null, committed = false, firstByteAt = null, model = null, now = Date.now() } = {},
+) {
+  const code = String(failure?.code || 'gemini_inference_failed')
+  if (committed) {
+    return {
+      scope: 'stream',
+      action: 'stop',
+      reason: 'downstream_committed_or_incomplete',
+      cooldownUntil: null,
+      retrySameAccount: false,
+    }
+  }
+  if (
+    code.startsWith('license_') ||
+    (code !== 'gemini_invalid_request' && NON_RETRYABLE_GEMINI_CODES.has(code)) ||
+    failure?.contentRejected === true
+  ) {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: code === 'gemini_content_rejected' || failure?.contentRejected ? 'content_policy_refusal' : code,
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+    }
+  }
+  const synthetic = toAnthropicResultForPolicy(failure, attemptUpstreamStatus, { committed, firstByteAt })
+  return classifyUpstreamResult(synthetic, {
+    model,
+    now,
+    hasRefresh: false,
+    disableRequestRepair: true,
+  })
+}
+
+function isTransientSameAccountRetryable(policy, failureCode, attemptUpstreamStatus) {
+  if (!policy || !shouldContinue(policy)) return false
+  if (policy.retrySameAccount === true) return true
+  if (
+    failureCode === 'gemini_inference_invalid_output' ||
+    failureCode === 'gemini_upstream_unavailable' ||
+    failureCode === 'gemini_inference_timeout' ||
+    failureCode === 'gemini_inference_failed' ||
+    failureCode === 'gemini_host_protocol_error' ||
+    failureCode === 'gemini_native_worker_unavailable' ||
+    failureCode === 'gemini_native_bridge_timeout' ||
+    failureCode === 'gemini_inference_start_failed' ||
+    failureCode === 'gemini_operation_busy'
+  ) {
+    return true
+  }
+  return Number.isInteger(attemptUpstreamStatus) && attemptUpstreamStatus >= 500 && attemptUpstreamStatus <= 599
+}
+
+function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy = null) {
   const code = String(failure?.code || 'gemini_inference_failed')
   const httpStatus = Number(attemptUpstreamStatus ?? failure?.status ?? 0) || 0
   let errorClass
-  if (code === 'gemini_content_rejected' || failure?.contentRejected === true) {
+  if (isLocalToolContractFailure(failure)) {
+    errorClass = 'request_protocol'
+  } else if (
+    code === 'gemini_content_rejected' ||
+    failure?.contentRejected === true ||
+    policy?.reason === 'content_policy_refusal'
+  ) {
     errorClass = 'refusal'
-  } else if (code === 'gemini_quota_exhausted') {
-    errorClass = 'quota_exhausted'
-  } else if (ACCOUNT_WIDE_COOLDOWN_ERRORS.has(code)) {
-    errorClass = code === 'gemini_oauth_required' ? 'auth_error' : 'permanent_ban'
-  } else if (code === 'gemini_inference_timeout') {
-    errorClass = 'timeout'
-  } else if (code === 'gemini_proxy_error' || code === 'gemini_proxy_unavailable') {
+  } else if (
+    code === 'gemini_upstream_unavailable' ||
+    httpStatus === 503 ||
+    httpStatus === 529 ||
+    policy?.reason === 'provider_overloaded'
+  ) {
+    errorClass = 'overloaded529'
+  } else if (code === 'gemini_quota_exhausted' || httpStatus === 429) {
+    errorClass = isAccountWideGeminiQuota(failure) ? 'quota_exhausted' : 'rate_limit429'
+  } else if (
+    code === 'gemini_proxy_error' ||
+    code === 'gemini_proxy_unavailable' ||
+    failure?.proxyEdgeForbidden === true ||
+    policy?.scope === 'proxy'
+  ) {
     errorClass = 'transport'
+  } else if (code === 'gemini_client_unsupported') {
+    errorClass = 'transport'
+  } else if (code === 'gemini_oauth_required' || httpStatus === 401) {
+    errorClass = 'auth_error'
+  } else if (ACCOUNT_WIDE_COOLDOWN_ERRORS.has(code)) {
+    errorClass = 'permanent_ban'
+  } else if (
+    code === 'gemini_inference_timeout' ||
+    policy?.reason === 'provider_timeout' ||
+    policy?.reason === 'worker_timeout'
+  ) {
+    errorClass = 'timeout'
   } else {
     errorClass = classifyErrorClass({
       status: httpStatus,
       errorCode: code,
-      reason: failure?.upstreamReason || '',
+      reason: policy?.reason || failure?.upstreamReason || '',
     })
   }
   let retryAfterSec = null
@@ -499,10 +801,238 @@ function parseRawSseFrameMeta(frame) {
   return { eventName, dataText: dataLines.join('\n').trim() }
 }
 
+// Native wire names are already final. Validate only this turn's declarations;
+// history and normalized IR aliases must not authorize additional native calls.
+function nativeToolContract(body, protocol) {
+  const tools = Array.isArray(body?.tools) ? body.tools : []
+  if (protocol === 'anthropic') {
+    const declared = new Set()
+    const addAnthropicName = (tool) => {
+      if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return
+      const typeLower = typeof tool.type === 'string' ? tool.type.trim().toLowerCase() : ''
+      if (typeLower.startsWith('advisor') || typeLower.startsWith('web_search') || typeLower.startsWith('web_fetch')) {
+        return
+      }
+      const nm =
+        typeLower === 'function' && tool.function && typeof tool.function === 'object'
+          ? tool.function.name
+          : tool.name ||
+            (typeLower.startsWith('bash_')
+              ? 'bash'
+              : typeLower.startsWith('text_editor_') || typeLower === 'str_replace_editor'
+                ? 'str_replace_based_edit_tool'
+                : typeLower.startsWith('memory_')
+                  ? 'memory'
+                  : typeLower.startsWith('computer_')
+                    ? 'computer'
+                    : '')
+      if (typeof nm === 'string' && nm) declared.add(nm)
+    }
+    for (const tool of tools) addAnthropicName(tool)
+    if (Array.isArray(body?.messages)) {
+      for (const msg of body.messages) {
+        if (!msg || !Array.isArray(msg.content)) continue
+        for (const block of msg.content) {
+          if (!block || typeof block !== 'object') continue
+          if (block.type === 'tool_addition') {
+            const added = Array.isArray(block.tools)
+              ? block.tools
+              : block.tool_definition && typeof block.tool_definition === 'object'
+                ? [block.tool_definition]
+                : block.tool && typeof block.tool === 'object'
+                  ? [block.tool]
+                  : typeof block.name === 'string' && block.name
+                    ? [block]
+                    : []
+            for (const t of added) addAnthropicName(t)
+          } else if (block.type === 'tool_removal') {
+            const removeList = [
+              ...(typeof block.name === 'string' ? [block.name] : []),
+              ...(typeof block.tool_name === 'string' ? [block.tool_name] : []),
+              ...(Array.isArray(block.names) ? block.names : []),
+              ...(Array.isArray(block.tool_names) ? block.tool_names : []),
+              ...(Array.isArray(block.tools) ? block.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
+            ]
+            for (const nm of removeList) {
+              if (typeof nm === 'string' && nm) declared.delete(nm)
+            }
+          }
+        }
+      }
+    }
+    const choice = body?.tool_choice || {}
+    return {
+      declared,
+      allowed: choice.type === 'tool' ? new Set([choice.name]) : null,
+      disabled: choice.type === 'none',
+      required: declared.size > 0 && (choice.type === 'any' || choice.type === 'tool'),
+    }
+  }
+  if (protocol === 'openai-responses') {
+    const declared = new Set()
+    const addResponsesTool = (tool, ns = '') => {
+      if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return
+      if (tool.type === 'namespace' && typeof tool.name === 'string' && Array.isArray(tool.tools)) {
+        const nsName = tool.name.trim()
+        for (const child of tool.tools) addResponsesTool(child, nsName)
+        return
+      }
+      if (typeof tool.type === 'string' && (tool.type.startsWith('web_search') || tool.type === 'image_generation')) {
+        return
+      }
+      if (tool.type === 'computer_use_preview' || tool.type === 'computer') {
+        declared.add('computer')
+        return
+      }
+      if (['local_shell', 'shell', 'apply_patch', 'tool_search'].includes(tool.type)) {
+        declared.add(tool.type)
+        return
+      }
+      const rawName =
+        tool.type === 'custom'
+          ? String(tool.name || tool.custom?.name || '').trim()
+          : String(
+              (tool.type === 'function' && tool.function && typeof tool.function === 'object'
+                ? tool.function.name
+                : tool.name) || '',
+            ).trim()
+      if (!rawName) return
+      declared.add(rawName)
+      if (ns && ns !== 'functions') declared.add(`${ns}.${rawName}`)
+    }
+    for (const tool of tools) addResponsesTool(tool)
+    const tc = body?.tool_choice
+    if (typeof tc === 'string') {
+      const lower = tc.toLowerCase()
+      return {
+        declared,
+        allowed: null,
+        disabled: lower === 'none',
+        required: declared.size > 0 && lower === 'required',
+      }
+    }
+    if (tc && typeof tc === 'object' && !Array.isArray(tc)) {
+      if (tc.type === 'allowed_tools') {
+        const mode = String(tc.mode || 'auto').toLowerCase()
+        const allowed = new Set()
+        for (const item of Array.isArray(tc.tools) ? tc.tools : []) {
+          if (item?.type === 'computer_use_preview') allowed.add('computer')
+          else if (['local_shell', 'shell', 'apply_patch', 'computer', 'tool_search'].includes(item?.type)) {
+            allowed.add(item.type)
+          } else {
+            const ns =
+              typeof item?.namespace === 'string' && item.namespace && item.namespace !== 'functions'
+                ? item.namespace
+                : ''
+            const nm = item?.name || item?.function?.name || item?.custom?.name || ''
+            if (nm) {
+              allowed.add(nm)
+              if (ns) allowed.add(`${ns}.${nm}`)
+            }
+          }
+        }
+        return {
+          declared,
+          allowed: allowed.size > 0 ? allowed : null,
+          disabled: mode === 'none',
+          required: declared.size > 0 && mode === 'required',
+        }
+      }
+      if (tc.type === 'computer_use_preview') {
+        return { declared, allowed: new Set(['computer']), disabled: false, required: declared.size > 0 }
+      }
+      if (['local_shell', 'shell', 'apply_patch', 'computer', 'tool_search'].includes(tc.type)) {
+        return { declared, allowed: new Set([tc.type]), disabled: false, required: declared.size > 0 }
+      }
+      const ns = typeof tc.namespace === 'string' && tc.namespace && tc.namespace !== 'functions' ? tc.namespace : ''
+      const nm = tc.name || tc.function?.name || tc.custom?.name || ''
+      if (nm) {
+        const allowed = new Set([nm])
+        if (ns) allowed.add(`${ns}.${nm}`)
+        return { declared, allowed, disabled: false, required: declared.size > 0 }
+      }
+      if (tc.type === 'none' || tc.type === 'required') {
+        return {
+          declared,
+          allowed: null,
+          disabled: tc.type === 'none',
+          required: declared.size > 0 && tc.type === 'required',
+        }
+      }
+    }
+    return { declared, allowed: null, disabled: false, required: false }
+  }
+  if (protocol === 'openai-chat') {
+    const declared = new Set()
+    const rawList = tools.length ? tools : Array.isArray(body?.functions) ? body.functions : []
+    for (const tool of rawList) {
+      if (!tool || typeof tool !== 'object' || Array.isArray(tool)) continue
+      if (typeof tool.type === 'string' && tool.type.startsWith('web_search')) continue
+      const nm = tool.function?.name || tool.custom?.name || tool.name || ''
+      if (typeof nm === 'string' && nm.trim()) declared.add(nm.trim())
+    }
+    const tc = body?.tool_choice ?? body?.function_call
+    if (typeof tc === 'string') {
+      const lower = tc.toLowerCase()
+      return {
+        declared,
+        allowed: null,
+        disabled: lower === 'none',
+        required: declared.size > 0 && lower === 'required',
+      }
+    }
+    if (tc && typeof tc === 'object' && !Array.isArray(tc)) {
+      if (tc.type === 'allowed_tools') {
+        const cfg = tc.allowed_tools && typeof tc.allowed_tools === 'object' ? tc.allowed_tools : tc
+        const mode = String(cfg.mode || 'auto').toLowerCase()
+        const allowed = new Set()
+        for (const item of Array.isArray(cfg.tools) ? cfg.tools : []) {
+          const nm = item?.function?.name || item?.custom?.name || item?.name || ''
+          if (nm) allowed.add(nm)
+        }
+        return {
+          declared,
+          allowed: allowed.size > 0 ? allowed : null,
+          disabled: mode === 'none',
+          required: declared.size > 0 && mode === 'required',
+        }
+      }
+      const nm = tc.function?.name || tc.custom?.name || tc.name || ''
+      if (nm) {
+        return { declared, allowed: new Set([nm]), disabled: false, required: declared.size > 0 }
+      }
+      if (tc.type === 'none' || tc.type === 'required' || tc.type === 'any') {
+        return {
+          declared,
+          allowed: null,
+          disabled: tc.type === 'none',
+          required: declared.size > 0 && (tc.type === 'required' || tc.type === 'any'),
+        }
+      }
+    }
+    return { declared, allowed: null, disabled: false, required: false }
+  }
+  const declarations = tools.flatMap((tool) => {
+    const functions = tool?.functionDeclarations || tool?.function_declarations
+    return Array.isArray(functions) ? functions : []
+  })
+  const declared = new Set(declarations.map((tool) => tool?.name).filter((name) => typeof name === 'string' && name))
+  const config = body?.toolConfig || body?.tool_config || {}
+  const choice = config.functionCallingConfig || config.function_calling_config || {}
+  const names = choice.allowedFunctionNames || choice.allowed_function_names
+  return {
+    declared,
+    allowed: Array.isArray(names) ? new Set(names) : null,
+    disabled: String(choice.mode).toUpperCase() === 'NONE',
+    required: declared.size > 0 && String(choice.mode).toUpperCase() === 'ANY',
+  }
+}
+
 async function consumePassthroughStreamResponse(
   response,
   {
     wireProtocol,
+    toolContract,
     model,
     wantStream = true,
     onRawSseFrame = null,
@@ -515,9 +1045,27 @@ async function consumePassthroughStreamResponse(
 ) {
   const timing = createStreamTiming(Number.isFinite(startedAt) ? startedAt : now())
   const headerProviderResult = parseProviderResultHeader(response.headers)
+  if (response?.headers && typeof response.headers === 'object') {
+    delete response.headers['x-kin-provider-result']
+    delete response.headers['X-Kin-Provider-Result']
+  }
   let providerResult = headerProviderResult
-  let meta = null
-  let usage = null
+  let meta = headerProviderResult
+    ? {
+        conversationId:
+          typeof headerProviderResult.conversation_id === 'string' ? headerProviderResult.conversation_id : '',
+        nativeConversationId:
+          typeof headerProviderResult.native_conversation_id === 'string'
+            ? headerProviderResult.native_conversation_id
+            : '',
+        awaitingToolResults: headerProviderResult.awaiting_tool_results === true,
+      }
+    : null
+  let usage = usageFromProviderResult(headerProviderResult)
+  let providerResponseId =
+    typeof headerProviderResult?.response_id === 'string' && headerProviderResult.response_id.trim()
+      ? headerProviderResult.response_id.trim()
+      : null
   let reportedModel = null
   let stopReason = 'stop'
   let finishReason = ''
@@ -538,6 +1086,33 @@ async function consumePassthroughStreamResponse(
   let anthropicMessageId = `msg_${crypto.randomBytes(10).toString('hex')}`
   const geminiParts = []
   let geminiResponseId = `resp_${crypto.randomBytes(10).toString('hex')}`
+  let responsesId = `resp_${crypto.randomBytes(10).toString('hex')}`
+  let responsesObject = null
+  const responsesSeenToolKeys = new Set()
+  const responsesOutputItems = []
+  let chatId = `chatcmpl_${crypto.randomBytes(10).toString('hex')}`
+  let chatCreated = null
+  const chatToolCallsByIdx = new Map()
+
+  const toolFailure = (code, message, reason = null) => {
+    const err = fail(502, code, message)
+    err.localError = true
+    if (Number.isInteger(response.statusCode)) err.upstreamStatus = response.statusCode
+    if (reason) err.upstreamReason = reason
+    err.timing = timing.snapshot()
+    err.usage = usage
+    return err
+  }
+  const validateToolCall = (name) => {
+    const undeclared = !toolContract.declared.has(name)
+    if (undeclared || toolContract.disabled || (toolContract.allowed && !toolContract.allowed.has(name))) {
+      throw toolFailure(
+        'gemini_inference_invalid_output',
+        'Upstream returned a function call outside the current tool contract.',
+        undeclared ? 'undeclared_tool_call' : 'disallowed_tool_call',
+      )
+    }
+  }
 
   const flushCommit = () => {
     if (!wantStream) return
@@ -583,6 +1158,9 @@ async function consumePassthroughStreamResponse(
           const parsed = JSON.parse(dataText)
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             providerResult = parsed
+            if (typeof parsed.response_id === 'string' && parsed.response_id.trim()) {
+              providerResponseId = parsed.response_id.trim()
+            }
             meta = {
               conversationId:
                 typeof parsed.conversation_id === 'string' ? parsed.conversation_id : meta?.conversationId || '',
@@ -644,6 +1222,7 @@ async function consumePassthroughStreamResponse(
         const idx = Number(payload?.index ?? 0)
         const block = payload?.content_block || {}
         if (block.type === 'tool_use') {
+          validateToolCall(block.name)
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           const tc = {
             kind: 'tool_call',
@@ -676,6 +1255,11 @@ async function consumePassthroughStreamResponse(
           }
           return
         }
+        if (block.type === 'server_tool_use' || block.type === 'web_search_tool_result') {
+          anthropicBlocks.set(idx, { type: 'raw', block: { ...block }, _partialJson: '' })
+          pushDownstreamFrame(wireFrame)
+          return
+        }
         pushDownstreamFrame(wireFrame)
         return
       }
@@ -696,7 +1280,8 @@ async function consumePassthroughStreamResponse(
         }
         if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
           if (tracked?.tc) tracked.tc._partialJson += delta.partial_json
-          pushDownstreamFrame(wireFrame, { substantive: true })
+          else if (tracked?.type === 'raw') tracked._partialJson += delta.partial_json
+          pushDownstreamFrame(wireFrame, { substantive: Boolean(tracked?.tc) })
           return
         }
         if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
@@ -721,6 +1306,11 @@ async function consumePassthroughStreamResponse(
           try {
             const parsedArgs = JSON.parse(tracked.tc._partialJson)
             if (parsedArgs && typeof parsedArgs === 'object') tracked.tc.args = parsedArgs
+          } catch {}
+        } else if (tracked?.type === 'raw' && tracked._partialJson && tracked.block?.type === 'server_tool_use') {
+          try {
+            const parsedInput = JSON.parse(tracked._partialJson)
+            if (parsedInput && typeof parsedInput === 'object') tracked.block.input = parsedInput
           } catch {}
         }
         pushDownstreamFrame(wireFrame)
@@ -766,6 +1356,359 @@ async function consumePassthroughStreamResponse(
         return
       }
       pushDownstreamFrame(wireFrame)
+      return
+    }
+
+    if (wireProtocol === 'openai-responses') {
+      if (!dataText) return
+      if (dataText === '[DONE]') {
+        sawFinish = true
+        pushDownstreamFrame('data: [DONE]\n\n', { isTerminal: true })
+        return
+      }
+      let payload
+      try {
+        payload = JSON.parse(dataText)
+      } catch {
+        return
+      }
+      const evType = eventName || String(payload?.type || '')
+      if (evType === 'error' || evType === 'response.failed') {
+        if (!streamError) {
+          const errObj = payload?.error || payload?.response?.error || {}
+          streamError = {
+            status: Number.isInteger(payload?.status) ? payload.status : 502,
+            code: errObj?.code || errObj?.type || 'gemini_inference_failed',
+            message: errObj?.message || payload?.message || 'Upstream OpenAI Responses stream error',
+          }
+        }
+        return
+      }
+      const wireFrame = `${trimmedFrame.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n\n`
+      const recordResponsesToolItem = (item, fallbackIdx = null) => {
+        if (!item || typeof item !== 'object') return false
+        const type = String(item.type || '')
+        let toolName = ''
+        if (type === 'function_call' || type === 'custom_tool_call') {
+          toolName = typeof item.name === 'string' ? item.name : ''
+        } else if (type === 'apply_patch_call') {
+          toolName = 'apply_patch'
+        } else if (type === 'local_shell_call') {
+          toolName = 'local_shell'
+        } else if (type === 'shell_call') {
+          toolName = 'shell'
+        } else if (type === 'computer_call') {
+          toolName = 'computer'
+        } else if (type === 'tool_search_call') {
+          toolName = 'tool_search'
+        } else {
+          return false
+        }
+        if (toolName) validateToolCall(toolName)
+        const dedupeKey =
+          (typeof item.call_id === 'string' && item.call_id) ||
+          (typeof item.id === 'string' && item.id) ||
+          `${type}:${fallbackIdx ?? toolCalls.length}`
+        if (!responsesSeenToolKeys.has(dedupeKey)) {
+          responsesSeenToolKeys.add(dedupeKey)
+          let parsedArgs = {}
+          if (typeof item.arguments === 'string' && item.arguments.trim()) {
+            try {
+              const parsed = JSON.parse(item.arguments)
+              if (parsed && typeof parsed === 'object') parsedArgs = parsed
+            } catch {}
+          } else if (item.operation && typeof item.operation === 'object') {
+            parsedArgs = item.operation
+          } else if (item.action && typeof item.action === 'object') {
+            parsedArgs = item.action
+          } else if (typeof item.input === 'string') {
+            parsedArgs = { input: item.input }
+          }
+          toolCalls.push({
+            kind: 'tool_call',
+            id: typeof item.call_id === 'string' ? item.call_id : typeof item.id === 'string' ? item.id : '',
+            signedId: typeof item.call_id === 'string' ? item.call_id : typeof item.id === 'string' ? item.id : '',
+            name: toolName,
+            args: parsedArgs,
+          })
+        }
+        return true
+      }
+
+      if (evType === 'response.created' || evType === 'response.in_progress') {
+        timing.observe({ type: 'message_start' }, now())
+        if (typeof payload?.response?.id === 'string' && payload.response.id) responsesId = payload.response.id
+        if (typeof payload?.response?.model === 'string' && payload.response.model) {
+          reportedModel = payload.response.model
+        }
+        pushDownstreamFrame(wireFrame)
+        return
+      }
+      if (evType === 'response.output_text.delta') {
+        const delta = typeof payload?.delta === 'string' ? payload.delta : ''
+        collectedText += delta
+        const substantive = delta.trim().length > 0
+        if (substantive) {
+          sawVisibleText = true
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        }
+        pushDownstreamFrame(wireFrame, { substantive })
+        return
+      }
+      if (evType === 'response.output_text.done') {
+        const doneText = typeof payload?.text === 'string' ? payload.text : ''
+        if (doneText.trim()) {
+          sawVisibleText = true
+          if (!collectedText) collectedText = doneText
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        }
+        pushDownstreamFrame(wireFrame, { substantive: doneText.trim().length > 0 })
+        return
+      }
+      if (
+        evType === 'response.reasoning_summary_text.delta' ||
+        evType === 'response.reasoning_text.delta' ||
+        evType === 'response.reasoning_summary_text.done' ||
+        evType === 'response.reasoning_text.done' ||
+        evType === 'response.reasoning_summary_part.added' ||
+        evType === 'response.reasoning_summary_part.done'
+      ) {
+        if (typeof payload?.delta === 'string') collectedThinking += payload.delta
+        timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        pushDownstreamFrame(wireFrame, { isThinking: true })
+        return
+      }
+      if (
+        evType === 'response.function_call_arguments.delta' ||
+        evType === 'response.function_call_arguments.done' ||
+        evType === 'response.custom_tool_call_input.delta' ||
+        evType === 'response.custom_tool_call_input.done'
+      ) {
+        timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        pushDownstreamFrame(wireFrame, { substantive: true })
+        return
+      }
+      if (evType === 'response.output_item.added') {
+        const item = payload?.item
+        if (item?.type === 'reasoning') {
+          pushDownstreamFrame(wireFrame, { isThinking: true })
+          return
+        }
+        if (recordResponsesToolItem(item, payload?.output_index)) {
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          pushDownstreamFrame(wireFrame, { substantive: true })
+          return
+        }
+        pushDownstreamFrame(wireFrame)
+        return
+      }
+      if (evType === 'response.output_item.done') {
+        const item = payload?.item
+        if (item && typeof item === 'object') responsesOutputItems.push(item)
+        if (item?.type === 'reasoning') {
+          pushDownstreamFrame(wireFrame, { isThinking: true })
+          return
+        }
+        if (recordResponsesToolItem(item, payload?.output_index)) {
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          pushDownstreamFrame(wireFrame, { substantive: true })
+          return
+        }
+        let itemHasText = false
+        if (item?.type === 'message' && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (typeof part?.text === 'string' && part.text.trim()) {
+              itemHasText = true
+              sawVisibleText = true
+              if (!collectedText) collectedText += part.text
+            }
+          }
+        }
+        pushDownstreamFrame(wireFrame, { substantive: itemHasText })
+        return
+      }
+      if (evType === 'response.completed' || evType === 'response.incomplete') {
+        sawFinish = true
+        const resp = payload?.response
+        if (resp && typeof resp === 'object') {
+          responsesObject = resp
+          if (typeof resp.id === 'string' && resp.id) responsesId = resp.id
+          if (typeof resp.model === 'string' && resp.model) reportedModel = resp.model
+          if (Array.isArray(resp.output)) {
+            for (let i = 0; i < resp.output.length; i += 1) {
+              const item = resp.output[i]
+              if (recordResponsesToolItem(item, i)) continue
+              if (item?.type === 'message' && Array.isArray(item.content)) {
+                for (const part of item.content) {
+                  if (typeof part?.text === 'string' && part.text.trim()) {
+                    sawVisibleText = true
+                    if (!collectedText) collectedText += part.text
+                  }
+                }
+              }
+            }
+          }
+          if (resp.usage && typeof resp.usage === 'object') {
+            const u = resp.usage
+            const rawIn = Number(u.input_tokens || 0)
+            const cached = Number(u.input_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? 0)
+            const uncachedIn = u.input_tokens_details?.cached_tokens != null ? Math.max(0, rawIn - cached) : rawIn
+            const outTok = Number(u.output_tokens || 0)
+            const thinkTok = Number(u.output_tokens_details?.reasoning_tokens ?? 0)
+            usage = {
+              input_tokens: uncachedIn,
+              output_tokens: outTok,
+              total_tokens: uncachedIn + cached + outTok,
+              cache_read_tokens: cached,
+              cache_read_input_tokens: cached,
+              reasoning_tokens: thinkTok,
+            }
+          }
+          const incReason = String(resp.incomplete_details?.reason || '').toLowerCase()
+          if (evType === 'response.incomplete' && incReason === 'max_output_tokens') {
+            stopReason = 'length'
+            finishReason = 'MAX_TOKENS'
+          } else if (evType === 'response.incomplete' && incReason === 'content_filter') {
+            stopReason = 'filter'
+            finishReason = 'SAFETY'
+          } else {
+            stopReason = toolCalls.length > 0 ? 'tool' : 'stop'
+            finishReason = 'STOP'
+          }
+          timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
+        }
+        pushDownstreamFrame(wireFrame, { isTerminal: true })
+        return
+      }
+      pushDownstreamFrame(wireFrame)
+      return
+    }
+
+    if (wireProtocol === 'openai-chat') {
+      if (!dataText) return
+      if (dataText === '[DONE]') {
+        sawFinish = true
+        pushDownstreamFrame('data: [DONE]\n\n', { isTerminal: true })
+        return
+      }
+      let payload
+      try {
+        payload = JSON.parse(dataText)
+      } catch {
+        return
+      }
+      const evType = eventName || String(payload?.type || '')
+      if (evType === 'error' || (payload?.error && typeof payload.error === 'object')) {
+        if (!streamError) {
+          const errObj = payload?.error || {}
+          streamError = {
+            status: Number.isInteger(payload?.status) ? payload.status : 502,
+            code: errObj?.code || errObj?.type || 'gemini_inference_failed',
+            message: errObj?.message || payload?.message || 'Upstream OpenAI Chat stream error',
+          }
+        }
+        return
+      }
+      const wireFrame = `${trimmedFrame.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n\n`
+      if (typeof payload?.id === 'string' && payload.id) chatId = payload.id
+      if (typeof payload?.model === 'string' && payload.model) reportedModel = payload.model
+      if (Number.isInteger(payload?.created)) chatCreated = payload.created
+      if (payload?.usage && typeof payload.usage === 'object') {
+        const u = payload.usage
+        const rawPrompt = Number(u.prompt_tokens ?? u.input_tokens ?? 0)
+        const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? 0)
+        const uncachedIn = Math.max(0, rawPrompt - cached)
+        const outTok = Number(u.completion_tokens ?? u.output_tokens ?? 0)
+        const thinkTok = Number(u.completion_tokens_details?.reasoning_tokens ?? 0)
+        usage = {
+          input_tokens: uncachedIn,
+          output_tokens: outTok,
+          total_tokens: uncachedIn + cached + outTok,
+          cache_read_tokens: cached,
+          cache_read_input_tokens: cached,
+          reasoning_tokens: thinkTok,
+        }
+      }
+      let chunkSubstantive = false
+      let chunkThinking = false
+      let chunkHasFinish = false
+      const choices = Array.isArray(payload?.choices) ? payload.choices : []
+      for (const choice of choices) {
+        const delta = choice?.delta || choice?.message || {}
+        const reasoningText =
+          typeof delta.reasoning_content === 'string'
+            ? delta.reasoning_content
+            : typeof delta.reasoning === 'string'
+              ? delta.reasoning
+              : ''
+        if (reasoningText) {
+          chunkThinking = true
+          collectedThinking += reasoningText
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        }
+        if (typeof delta.content === 'string' && delta.content) {
+          collectedText += delta.content
+          if (delta.content.trim()) {
+            sawVisibleText = true
+            chunkSubstantive = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tcDelta of delta.tool_calls) {
+            if (!tcDelta || typeof tcDelta !== 'object') continue
+            const tcIdx = Number.isInteger(tcDelta.index) ? tcDelta.index : chatToolCallsByIdx.size
+            let entry = chatToolCallsByIdx.get(tcIdx)
+            if (!entry) {
+              entry = {
+                kind: 'tool_call',
+                id: '',
+                signedId: '',
+                name: '',
+                args: {},
+                _partialJson: '',
+              }
+              chatToolCallsByIdx.set(tcIdx, entry)
+            }
+            if (typeof tcDelta.id === 'string' && tcDelta.id) {
+              entry.id = tcDelta.id
+              entry.signedId = tcDelta.id
+            }
+            const fnName = tcDelta.function?.name || tcDelta.custom?.name || ''
+            if (typeof fnName === 'string' && fnName && !entry.name) {
+              validateToolCall(fnName)
+              entry.name = fnName
+              toolCalls.push(entry)
+            }
+            const argPiece = tcDelta.function?.arguments ?? tcDelta.custom?.input ?? ''
+            if (typeof argPiece === 'string' && argPiece) {
+              entry._partialJson += argPiece
+            }
+            chunkSubstantive = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+        }
+        if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+          sawFinish = true
+          chunkHasFinish = true
+          finishReason = choice.finish_reason
+          const fr = choice.finish_reason.toLowerCase()
+          stopReason =
+            fr === 'tool_calls' || fr === 'function_call'
+              ? 'tool'
+              : fr === 'length'
+                ? 'length'
+                : fr === 'content_filter'
+                  ? 'filter'
+                  : 'stop'
+          timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
+        }
+      }
+      pushDownstreamFrame(wireFrame, {
+        isTerminal: chunkHasFinish || (sawFinish && choices.length === 0),
+        substantive: chunkSubstantive,
+        isThinking: chunkThinking,
+      })
       return
     }
 
@@ -823,6 +1766,7 @@ async function consumePassthroughStreamResponse(
         if (!part || typeof part !== 'object') continue
         geminiParts.push(part)
         if (part.functionCall && typeof part.functionCall === 'object') {
+          validateToolCall(part.functionCall.name)
           chunkSubstantive = true
           toolCalls.push({
             kind: 'tool_call',
@@ -879,7 +1823,9 @@ async function consumePassthroughStreamResponse(
     delete cleanChunk.craggeminiMeta
     const wireFrame = `data: ${JSON.stringify(cleanChunk)}\n\n`
     pushDownstreamFrame(wireFrame, {
-      isTerminal: chunkHasFinish && !chunkSubstantive && !chunkThinking,
+      // A final chunk can contain text and STOP together. Hold it until the
+      // required-tool check succeeds so clients cannot observe a false success.
+      isTerminal: chunkHasFinish,
       substantive: chunkSubstantive,
       isThinking: chunkThinking,
     })
@@ -908,21 +1854,29 @@ async function consumePassthroughStreamResponse(
   }
 
   if (streamError) {
+    const isProxy403 = streamError.status === 403 && PROXY_EDGE_403_RE.test(String(streamError.message || ''))
     const code = Object.hasOwn(FAILURES, streamError.code)
       ? streamError.code
       : streamError.status === 429
         ? 'gemini_quota_exhausted'
-        : streamError.status === 401
-          ? 'gemini_oauth_required'
-          : streamError.status === 403
-            ? 'gemini_location_unsupported'
-            : streamError.status === 404
-              ? 'gemini_model_unavailable'
-              : streamError.status === 400
-                ? 'gemini_invalid_request'
-                : 'gemini_inference_failed'
-    const err = fail(streamError.status || FAILURES[code][0], code, streamError.message)
+        : streamError.status === 503 || streamError.status === 529
+          ? 'gemini_upstream_unavailable'
+          : streamError.status === 504 || streamError.status === 408
+            ? 'gemini_inference_timeout'
+            : streamError.status === 401
+              ? 'gemini_oauth_required'
+              : isProxy403
+                ? 'gemini_proxy_error'
+                : streamError.status === 403
+                  ? 'gemini_location_unsupported'
+                  : streamError.status === 404
+                    ? 'gemini_model_unavailable'
+                    : streamError.status === 400
+                      ? 'gemini_invalid_request'
+                      : 'gemini_inference_failed'
+    const err = fail(isProxy403 ? 502 : streamError.status || FAILURES[code][0], code, streamError.message)
     if (Number.isInteger(streamError.status)) err.upstreamStatus = streamError.status
+    if (isProxy403) err.proxyEdgeForbidden = true
     err.timing = timing.snapshot()
     err.usage = usage
     throw err
@@ -932,6 +1886,15 @@ async function consumePassthroughStreamResponse(
   const hasVisibleOutput = sawVisibleText || toolCalls.length > 0 || sawImage || providerResult?.visible_output === true
   const providerIncomplete = providerResult?.provider_complete === false || providerResult?.visible_output === false
   const abnormalFinish = ABNORMAL_FINISH_REASONS.has(effectiveFinish) && toolCalls.length === 0
+  if (
+    !abnormalFinish &&
+    !providerIncomplete &&
+    toolContract.required &&
+    toolCalls.length === 0 &&
+    (stopReason === 'stop' || (!sawFinish && collectedText))
+  ) {
+    throw toolFailure('gemini_tool_call_required', FAILURES.gemini_tool_call_required[1])
+  }
   if (!hasVisibleOutput || providerIncomplete || abnormalFinish) {
     const err = fail(
       502,
@@ -973,6 +1936,8 @@ async function consumePassthroughStreamResponse(
             name: blk.tc.name,
             input: blk.tc.args || {},
           })
+        } else if (blk.type === 'raw' && blk.block) {
+          content.push(blk.block)
         }
       }
       const anthStop =
@@ -997,6 +1962,110 @@ async function consumePassthroughStreamResponse(
           input_tokens: usage?.input_tokens || 0,
           output_tokens: usage?.output_tokens || 0,
           ...(usage?.cache_read_input_tokens ? { cache_read_input_tokens: usage.cache_read_input_tokens } : {}),
+        },
+      }
+    } else if (wireProtocol === 'openai-responses') {
+      const effectiveRespId = providerResponseId || responsesId
+      if (responsesObject && typeof responsesObject === 'object') {
+        passthroughJson = {
+          ...responsesObject,
+          id: effectiveRespId,
+          model: responsesObject.model || reportedModel || model,
+        }
+      } else {
+        const output = responsesOutputItems.length
+          ? responsesOutputItems
+          : [
+              ...(collectedText
+                ? [
+                    {
+                      id: `msg_${crypto.randomBytes(8).toString('hex')}`,
+                      type: 'message',
+                      status: 'completed',
+                      role: 'assistant',
+                      content: [{ type: 'output_text', text: collectedText, annotations: [] }],
+                    },
+                  ]
+                : []),
+              ...toolCalls.map((tc, i) => ({
+                id: `fc_${crypto.randomBytes(6).toString('hex')}`,
+                type: 'function_call',
+                status: 'completed',
+                call_id: tc.id || `call_${i}`,
+                name: tc.name,
+                arguments: JSON.stringify(tc.args || {}),
+              })),
+            ]
+        const totalIn = (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0)
+        const totalOut = usage?.output_tokens || 0
+        passthroughJson = {
+          id: effectiveRespId,
+          object: 'response',
+          created_at: Math.floor(now() / 1000),
+          status: stopReason === 'length' || stopReason === 'filter' ? 'incomplete' : 'completed',
+          model: reportedModel || model,
+          output,
+          output_text: collectedText,
+          usage: {
+            input_tokens: totalIn,
+            input_tokens_details: { cached_tokens: usage?.cache_read_tokens || 0 },
+            output_tokens: totalOut,
+            output_tokens_details: { reasoning_tokens: usage?.reasoning_tokens || 0 },
+            total_tokens: totalIn + totalOut,
+          },
+        }
+      }
+    } else if (wireProtocol === 'openai-chat') {
+      const sortedChatTools = [...chatToolCallsByIdx.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, tc]) => {
+          if (tc._partialJson) {
+            try {
+              const parsedArgs = JSON.parse(tc._partialJson)
+              if (parsedArgs && typeof parsedArgs === 'object') tc.args = parsedArgs
+            } catch {}
+          }
+          return tc
+        })
+      const message = {
+        role: 'assistant',
+        content: collectedText || (sortedChatTools.length ? null : ''),
+        ...(collectedThinking ? { reasoning_content: collectedThinking } : {}),
+        ...(sortedChatTools.length
+          ? {
+              tool_calls: sortedChatTools.map((tc, i) => ({
+                id: tc.id || `call_${i}`,
+                type: 'function',
+                function: {
+                  name: tc.name,
+                  arguments: tc._partialJson || JSON.stringify(tc.args || {}),
+                },
+              })),
+            }
+          : {}),
+      }
+      const promptTokens = (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0)
+      const completionTokens = usage?.output_tokens || 0
+      passthroughJson = {
+        id: chatId,
+        object: 'chat.completion',
+        created: chatCreated || Math.floor(now() / 1000),
+        model: reportedModel || model,
+        choices: [
+          {
+            index: 0,
+            message,
+            finish_reason: finishReason || (sortedChatTools.length ? 'tool_calls' : 'stop'),
+          },
+        ],
+        usage: {
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
+          total_tokens: promptTokens + completionTokens,
+          ...(usage?.cache_read_tokens ? { prompt_tokens_details: { cached_tokens: usage.cache_read_tokens } } : {}),
+          ...(usage?.reasoning_tokens
+            ? { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }
+            : {}),
         },
       }
     } else {
@@ -1025,8 +2094,17 @@ async function consumePassthroughStreamResponse(
     }
   }
 
+  const finalResponsesId = providerResponseId || responsesId
   return {
-    id: wireProtocol === 'anthropic' ? anthropicMessageId : geminiResponseId,
+    id:
+      wireProtocol === 'anthropic'
+        ? anthropicMessageId
+        : wireProtocol === 'openai-responses'
+          ? finalResponsesId
+          : wireProtocol === 'openai-chat'
+            ? chatId
+            : geminiResponseId,
+    ...(wireProtocol === 'openai-responses' || providerResponseId ? { responseId: finalResponsesId } : {}),
     model: reportedModel || model,
     reportedModel,
     text: collectedText,
@@ -1160,21 +2238,35 @@ async function consumeStreamResponse(
     result.usage = prUsage
   }
   if (streamError) {
-    const code = Object.hasOwn(FAILURES, streamError.code)
-      ? streamError.code
-      : streamError.status === 429
-        ? 'gemini_quota_exhausted'
-        : streamError.status === 401
-          ? 'gemini_oauth_required'
-          : streamError.status === 403
-            ? 'gemini_location_unsupported'
-            : streamError.status === 404
-              ? 'gemini_model_unavailable'
-              : streamError.status === 400
-                ? 'gemini_invalid_request'
-                : 'gemini_inference_failed'
-    const err = fail(streamError.status || FAILURES[code][0], code, streamError.message)
-    if (Number.isInteger(streamError.status)) err.upstreamStatus = streamError.status
+    const isProxy403 = streamError.status === 403 && PROXY_EDGE_403_RE.test(String(streamError.message || ''))
+    const code = Object.hasOwn(FAILURES, streamError.reason)
+      ? streamError.reason
+      : Object.hasOwn(FAILURES, streamError.code)
+        ? streamError.code
+        : streamError.status === 429
+          ? 'gemini_quota_exhausted'
+          : streamError.status === 503 || streamError.status === 529
+            ? 'gemini_upstream_unavailable'
+            : streamError.status === 504 || streamError.status === 408
+              ? 'gemini_inference_timeout'
+              : streamError.status === 401
+                ? 'gemini_oauth_required'
+                : isProxy403
+                  ? 'gemini_proxy_error'
+                  : streamError.status === 403
+                    ? 'gemini_location_unsupported'
+                    : streamError.status === 404
+                      ? 'gemini_model_unavailable'
+                      : streamError.status === 400
+                        ? 'gemini_invalid_request'
+                        : 'gemini_inference_failed'
+    const err = fail(isProxy403 ? 502 : streamError.status || FAILURES[code][0], code, streamError.message)
+    const upstreamStatus = streamError.localError === true ? response.statusCode : streamError.status
+    if (Number.isInteger(upstreamStatus)) err.upstreamStatus = upstreamStatus
+    if (streamError.localError === true) err.localError = true
+    if (streamError.reason) err.upstreamReason = streamError.reason
+    if (isProxy403) err.proxyEdgeForbidden = true
+    if (streamError.code) err.upstreamCode = streamError.code
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
@@ -1204,6 +2296,8 @@ async function consumeStreamResponse(
       ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
       : FAILURES.gemini_tool_call_required[1]
     const err = fail(502, 'gemini_tool_call_required', message)
+    err.localError = true
+    if (Number.isInteger(response.statusCode)) err.upstreamStatus = response.statusCode
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
@@ -1266,6 +2360,8 @@ export function createGeminiScheduler({
   attemptsRepo = null,
   getAttemptsRepo = null,
   rateLimitRetryDelayMs = 250,
+  sameAccountRetryDelayMs = DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS,
+  retryDeadlineMs = DEFAULT_RETRY_DEADLINE_MS,
   listCacheTtlMs = callHost === callGeminiHost ? 2000 : 0,
   directClient = undefined,
   initialEnvironments = null,
@@ -1296,10 +2392,11 @@ export function createGeminiScheduler({
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
 
-  // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations
-  // and same-account turn continuity (zero routing/scheduling authority).
+  // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations,
+  // Responses `previous_response_id` stickiness, and same-account turn continuity.
   const toolContinuationBindings = new Map()
   const outboundConversationMemory = new Map()
+  const responseIdBindings = new Map()
 
   function invalidateCatalogCache() {
     hostListCache = null
@@ -1533,6 +2630,47 @@ export function createGeminiScheduler({
     if (stickyKey) outboundConversationMemory.delete(stickyKey)
   }
 
+  function responseIdBindingKey({ ownerScope = null, poolId = '', apiKeyId = '', responseId = '' } = {}) {
+    const rid = typeof responseId === 'string' ? responseId.trim() : ''
+    if (!rid) return null
+    return `${ownerScopeKey(ownerScope)}|${String(poolId || '')}|${String(apiKeyId || '')}|${rid}`
+  }
+
+  function resolveResponseIdBinding(scopeArgs, ts) {
+    const key = responseIdBindingKey(scopeArgs)
+    if (!key) return null
+    const entry = responseIdBindings.get(key)
+    if (!entry) return null
+    if (entry.expiresAt <= ts) {
+      responseIdBindings.delete(key)
+      return null
+    }
+    responseIdBindings.delete(key)
+    responseIdBindings.set(key, entry)
+    return entry
+  }
+
+  function recordResponseIdBinding(scopeArgs, { accountId, conversationId }, ts) {
+    const key = responseIdBindingKey(scopeArgs)
+    if (!key || !accountId) return
+    if (responseIdBindings.has(key)) {
+      responseIdBindings.delete(key)
+    } else if (responseIdBindings.size >= RESPONSE_ID_BINDING_MAX) {
+      for (const [k, v] of responseIdBindings.entries()) {
+        if (v.expiresAt <= ts) responseIdBindings.delete(k)
+      }
+      while (responseIdBindings.size >= RESPONSE_ID_BINDING_MAX) {
+        const oldestKey = responseIdBindings.keys().next().value
+        responseIdBindings.delete(oldestKey)
+      }
+    }
+    responseIdBindings.set(key, {
+      accountId,
+      conversationId: typeof conversationId === 'string' && CONV_ID.test(conversationId) ? conversationId : null,
+      expiresAt: ts + RESPONSE_ID_BINDING_TTL_MS,
+    })
+  }
+
   function currentPolicy() {
     const raw = typeof getRoutingConfig === 'function' ? getRoutingConfig()?.gemini : null
     return raw ? normalizeGeminiRouting(raw) : DEFAULT_GEMINI_ROUTING
@@ -1743,7 +2881,9 @@ export function createGeminiScheduler({
         }
         const models = []
         for (const model of environment.models || []) {
-          if (typeof model === 'string' && MODEL.test(model)) models.push(model)
+          if (typeof model === 'string' && MODEL.test(model) && !isBlockedUpstreamGeminiModel(model)) {
+            models.push(model)
+          }
         }
         if (models.length) {
           const authMethod = environment.auth_method === 'api_key' ? 'api_key' : 'oauth'
@@ -1779,11 +2919,13 @@ export function createGeminiScheduler({
         }
       }
       const publicModels = new Map()
+      const activeModelPolicy = getGeminiModelPolicy()
       for (const account of accounts) {
         for (const rawId of account.models) {
+          if (isBlockedUpstreamGeminiModel(rawId)) continue
           const hint = account.catalogIndex?.get(rawId) || null
           const classified = classifyAntigravityModel(rawId, hint?.provider, hint?.quota_group)
-          if (classified.provider === 'google' && !isGeminiModelEnabled(classified.public_id)) continue
+          if (!isGeminiModelEnabled(activeModelPolicy, classified.public_id)) continue
           if (!publicModels.has(classified.public_id)) {
             publicModels.set(classified.public_id, {
               id: classified.public_id,
@@ -1812,6 +2954,8 @@ export function createGeminiScheduler({
       restoreContext = null,
       continuationCallIds = [],
       inboundConversationId = null,
+      previousResponseId = null,
+      passthroughHeaders = null,
       requiredCapabilities = [],
       unsupportedFields = [],
       plainText = null,
@@ -1904,7 +3048,7 @@ export function createGeminiScheduler({
 
       try {
         signal?.throwIfAborted()
-        if (isGeminiSeriesId(model) && !isGeminiModelEnabled(model)) {
+        if (isBlockedUpstreamGeminiModel(model) || !isGeminiModelEnabled(getGeminiModelPolicy(), model)) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${model}' is disabled by model policy.`)
         }
         const isManagedPool = Boolean(poolAccess && poolAccess.legacy === false)
@@ -2012,17 +3156,64 @@ export function createGeminiScheduler({
           typeof getRoutingConfig === 'function'
             ? Math.max(0, policy.failover.max_account_switches ?? 3)
             : Math.max(0, dispatchAccounts.length - 1)
-        const maxAttempts = Math.max(1, (maxAccountSwitches + 1) * 2)
+        const maxAttempts = Math.max(2, (maxAccountSwitches + 1) * 2)
+        const rootRouting = typeof getRoutingConfig === 'function' ? getRoutingConfig() : null
+        const effectiveDeadlineMs = Math.max(
+          1_000,
+          Number(rootRouting?.failover?.total_retry_deadline_ms) ||
+            Number(retryDeadlineMs) ||
+            DEFAULT_RETRY_DEADLINE_MS,
+        )
+        const effectiveSameAccountDelayMs = Math.max(
+          0,
+          Number.isFinite(Number(rootRouting?.failover?.same_account_retry_delay_ms))
+            ? Number(rootRouting.failover.same_account_retry_delay_ms)
+            : Number.isFinite(Number(sameAccountRetryDelayMs))
+              ? Number(sameAccountRetryDelayMs)
+              : DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS,
+        )
+        const effectiveMaxSameAccountRetries = Math.max(
+          0,
+          Number.isFinite(Number(rootRouting?.failover?.max_same_account_retries))
+            ? Number(rootRouting.failover.max_same_account_retries)
+            : 1,
+        )
+        const effectiveSameAccountMaxHopMs = Math.max(
+          1_000,
+          Number(rootRouting?.failover?.same_account_retry_max_hop_ms) || DEFAULT_SAME_ACCOUNT_RETRY_MAX_HOP_MS,
+        )
+        const budget = new AttemptCoordinator({
+          maxSameUnitRetries: effectiveMaxSameAccountRetries,
+          maxUnitSwitches: maxAccountSwitches,
+          maxTotalAttempts: maxAttempts,
+          deadlineMs: effectiveDeadlineMs,
+          startedAt: ts,
+        })
 
         const itemByEnvId = new Map(dispatchAccounts.map((item) => [item.account.id, item]))
         const allowedNodeKeys = dispatchAccounts.map(({ account }) => formatNodeKey('gemini_env', account.id))
 
         const resolvedOriginPoolId =
           originPoolId || poolAccess?.originPool?.id || poolAccess?.effectivePool?.id || VIRTUAL_POOL_IDS.gemini
+        const effectivePreviousResponseId =
+          (typeof previousResponseId === 'string' && previousResponseId.trim()) ||
+          (typeof rawInboundBody?.previous_response_id === 'string' && rawInboundBody.previous_response_id.trim()) ||
+          null
+        const responseBindingScope = {
+          ownerScope,
+          poolId: resolvedOriginPoolId,
+          apiKeyId: apiKeyRecord?.id || apiKeyKind || 'anon',
+        }
+        const responseIdBinding = effectivePreviousResponseId
+          ? resolveResponseIdBinding({ ...responseBindingScope, responseId: effectivePreviousResponseId }, ts)
+          : null
+        if (responseIdBinding?.conversationId) attemptUsedConversationIds.add(responseIdBinding.conversationId)
+
         const resolvedSessionId =
           inboundIdentity?.sessionId ||
           (typeof inboundConversationId === 'string' && inboundConversationId.trim()) ||
           (effectiveStickyKey ? String(effectiveStickyKey) : '') ||
+          effectivePreviousResponseId ||
           crypto.randomUUID()
         const isDerivedSession =
           typeof inboundIdentity?.sessionSource === 'string' && inboundIdentity.sessionSource.startsWith('derived_')
@@ -2047,6 +3238,7 @@ export function createGeminiScheduler({
           allowedNodeKeys,
           nodeTypes: ['gemini_env'],
           model: String(model || ''),
+          requestedEffort,
           modelFamily: inferModelFamily(model, 'google'),
           protocol: 'google.gemini',
           machineId: inboundIdentity?.machineId || null,
@@ -2058,11 +3250,16 @@ export function createGeminiScheduler({
         }
 
         // Step 1: Acquire lease strictly from Rust `kin-scheduler`, pinning the suspended
-        // tool-continuation environment when eligible so continuations never drift across nodes.
-        const continuationPinNodeKey =
-          continuationBinding?.accountId && itemByEnvId.has(continuationBinding.accountId)
-            ? formatNodeKey('gemini_env', continuationBinding.accountId)
-            : null
+        // tool-continuation or `previous_response_id` environment when eligible so continuations
+        // stay on the same account (degrading cleanly to unpinned when unavailable).
+        const preferredPinAccountId =
+          (continuationBinding?.accountId && itemByEnvId.has(continuationBinding.accountId)
+            ? continuationBinding.accountId
+            : null) ||
+          (responseIdBinding?.accountId && itemByEnvId.has(responseIdBinding.accountId)
+            ? responseIdBinding.accountId
+            : null)
+        const preferredPinNodeKey = preferredPinAccountId ? formatNodeKey('gemini_env', preferredPinAccountId) : null
         let acquired
         const acquireInitial = async (pinNodeKey = null) =>
           rt.acquireNode(
@@ -2075,13 +3272,16 @@ export function createGeminiScheduler({
             { signal },
           )
         try {
-          if (continuationPinNodeKey) {
+          if (preferredPinNodeKey) {
             try {
-              acquired = await acquireInitial(continuationPinNodeKey)
+              acquired = await acquireInitial(preferredPinNodeKey)
             } catch (pinErr) {
               if (
                 pinErr instanceof SchedulerApiError &&
-                (pinErr.code === 'pool_exhausted' || pinErr.code === 'pinned_node_unavailable')
+                (pinErr.code === 'pool_exhausted' ||
+                  pinErr.code === 'pinned_node_unavailable' ||
+                  pinErr.code === 'node_unavailable' ||
+                  pinErr.code === 'node_cooldown')
               ) {
                 acquired = await acquireInitial(null)
               } else {
@@ -2186,6 +3386,13 @@ export function createGeminiScheduler({
               ) {
                 outboundConversationId = continuationBinding.conversationId
               } else if (
+                responseIdBinding &&
+                !sessionConflictRetried &&
+                responseIdBinding.accountId === id &&
+                CONV_ID.test(responseIdBinding.conversationId || '')
+              ) {
+                outboundConversationId = responseIdBinding.conversationId
+              } else if (
                 prevConvMem &&
                 prevConvMem.accountId === id &&
                 attempts === 1 &&
@@ -2199,6 +3406,7 @@ export function createGeminiScheduler({
                 !prevConvMem?.pendingReset &&
                 (!prevConvMem || prevConvMem.accountId === id) &&
                 (!continuationBinding || continuationBinding.accountId === id) &&
+                (!responseIdBinding || responseIdBinding.accountId === id) &&
                 !attemptUsedConversationIds.has(canonicalConvId)
               ) {
                 outboundConversationId = canonicalConvId
@@ -2209,12 +3417,13 @@ export function createGeminiScheduler({
                 switchedAccount = Boolean(
                   (prevConvMem?.accountId && prevConvMem.accountId !== id) ||
                     (continuationBinding && continuationBinding.accountId !== id) ||
+                    (responseIdBinding && responseIdBinding.accountId !== id) ||
                     attempts > 1,
                 )
                 sessionReset = false
               } else {
                 const nextRec = nextRecoveryConversationId(
-                  canonicalConvId,
+                  responseIdBinding?.conversationId || canonicalConvId,
                   attemptUsedConversationIds,
                   recoveryEpoch + 1,
                 )
@@ -2223,6 +3432,7 @@ export function createGeminiScheduler({
                 switchedAccount = Boolean(
                   (prevConvMem?.accountId && prevConvMem.accountId !== id) ||
                     (continuationBinding && continuationBinding.accountId !== id) ||
+                    (responseIdBinding && responseIdBinding.accountId !== id) ||
                     attempts > 1,
                 )
                 sessionReset = Boolean(sessionConflictRetried || switchedAccount || prevConvMem?.pendingReset)
@@ -2259,6 +3469,10 @@ export function createGeminiScheduler({
             const supportsAnthropicWire =
               target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'anthropic')
             const supportsGeminiWire = target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'gemini')
+            const supportsOpenAIResponsesWire =
+              target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'openai-responses')
+            const supportsOpenAIChatWire =
+              target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'openai-chat')
             const supportsCleanAcpText = target === 'antigravity' && targetSupportsCleanAcpText(directTarget)
             const useProviderResult = target === 'antigravity' && targetSupportsProviderResult(directTarget)
 
@@ -2268,12 +3482,22 @@ export function createGeminiScheduler({
 
             const lockedPromptMode = promptPolicy?.preset === 'zero' ? 'zero' : 'official_full'
             const sanitizePassthroughInbound = (src) => {
+              // Security: strip internal control keys AND raw client session/conversation hints
+              // (`previous_response_id`, `prompt_cache_key`, `conversation_id`, `session_id`, `thread_id`)
+              // so a shared CRAGGemini worker can never resolve another tenant's session via body hints;
+              // tenant-isolated `envelope.conversation_id` (`cs_<sha256>`) is the sole session key.
               const {
                 system_prompt_mode: _dropPromptMode,
                 crag_prompt: _dropCragPrompt,
                 gateway_policy: _dropGatewayPolicy,
                 restart_resume: _dropRestartResume,
                 request_id: _dropRequestId,
+                previous_response_id: _dropPrevResponseId,
+                conversation_id: _dropConversationId,
+                conversationId: _dropConversationIdCamel,
+                session_id: _dropSessionId,
+                thread_id: _dropThreadId,
+                prompt_cache_key: _dropPromptCacheKey,
                 ...clean
               } = src
               return clean
@@ -2295,6 +3519,48 @@ export function createGeminiScheduler({
                 system_prompt_mode: lockedPromptMode,
               }
               onOutboundBody?.(outboundBody, { target, wireProtocol: 'anthropic', source: 'craggemini_anthropic' })
+            } else if (
+              target === 'antigravity' &&
+              inboundProtocol === 'openai-responses' &&
+              supportsOpenAIResponsesWire &&
+              rawInboundBody &&
+              typeof rawInboundBody === 'object' &&
+              !Array.isArray(rawInboundBody) &&
+              (typeof rawInboundBody.input === 'string' || Array.isArray(rawInboundBody.input))
+            ) {
+              wireProtocol = 'openai-responses'
+              passthroughProtocol = 'openai-responses'
+              outboundBody = {
+                ...sanitizePassthroughInbound(rawInboundBody),
+                model: resolved.upstreamModel,
+                system_prompt_mode: lockedPromptMode,
+              }
+              onOutboundBody?.(outboundBody, {
+                target,
+                wireProtocol: 'openai-responses',
+                source: 'craggemini_openai_responses',
+              })
+            } else if (
+              target === 'antigravity' &&
+              inboundProtocol === 'openai-chat' &&
+              supportsOpenAIChatWire &&
+              rawInboundBody &&
+              typeof rawInboundBody === 'object' &&
+              !Array.isArray(rawInboundBody) &&
+              Array.isArray(rawInboundBody.messages)
+            ) {
+              wireProtocol = 'openai-chat'
+              passthroughProtocol = 'openai-chat'
+              outboundBody = {
+                ...sanitizePassthroughInbound(rawInboundBody),
+                model: resolved.upstreamModel,
+                system_prompt_mode: lockedPromptMode,
+              }
+              onOutboundBody?.(outboundBody, {
+                target,
+                wireProtocol: 'openai-chat',
+                source: 'craggemini_openai_chat',
+              })
             } else if (
               target === 'antigravity' &&
               inboundProtocol === 'gemini' &&
@@ -2340,6 +3606,9 @@ export function createGeminiScheduler({
                   : rawOutboundBody
             }
 
+            const sendProviderResult =
+              useProviderResult || wireProtocol === 'openai-responses' || wireProtocol === 'openai-chat'
+
             let streamResponse = null
             if (streamHost) {
               if (directTarget) {
@@ -2350,9 +3619,10 @@ export function createGeminiScheduler({
                   gatewayPolicy,
                   restartResume: isRestartResumeRetry,
                   wireProtocol,
-                  providerResult: useProviderResult,
+                  providerResult: sendProviderResult,
                   sessionReset,
                   conversationId: outboundConversationId,
+                  ...(passthroughHeaders ? { passthroughHeaders } : {}),
                   signal,
                   timeoutMs: turnTimeoutMs,
                 })
@@ -2390,7 +3660,7 @@ export function createGeminiScheduler({
                     ...(gatewayPolicy ? { gateway_policy: gatewayPolicy } : {}),
                     ...(isRestartResumeRetry ? { restart_resume: true } : {}),
                     ...(wireProtocol ? { wire_protocol: wireProtocol } : {}),
-                    ...(useProviderResult ? { provider_result: true } : {}),
+                    ...(sendProviderResult ? { provider_result: true } : {}),
                     ...(sessionReset ? { session_reset: true } : {}),
                     ...(outboundConversationId ? { conversation_id: outboundConversationId } : {}),
                     body: outboundBody,
@@ -2431,8 +3701,15 @@ export function createGeminiScheduler({
                       (typeof errBody?.message === 'string' && errBody.message) ||
                       (typeof errBody?.error === 'string' && errBody.error) ||
                       FAILURES[errCode][1]
-                    const err = fail(res.statusCode || FAILURES[errCode][0], errCode, errMsg)
+                    const err = fail(
+                      errCode === 'gemini_proxy_error' && res.statusCode === 403
+                        ? 502
+                        : res.statusCode || FAILURES[errCode][0],
+                      errCode,
+                      errMsg,
+                    )
                     if (typeof errBody?.code === 'string' && errBody.code) err.workerCode = errBody.code
+                    if (errCode === 'gemini_proxy_error' && res.statusCode === 403) err.proxyEdgeForbidden = true
                     if (errBody?.code === 'bridge_disconnected' && errBody?.upstream_status == null) {
                       err.bridgeDisconnected = true
                     }
@@ -2485,6 +3762,7 @@ export function createGeminiScheduler({
             if (streamResponse && passthroughProtocol) {
               collected = await consumePassthroughStreamResponse(streamResponse, {
                 wireProtocol: passthroughProtocol,
+                toolContract: nativeToolContract(rawInboundBody, passthroughProtocol),
                 model: resolved.publicId,
                 wantStream,
                 onRawSseFrame,
@@ -2622,6 +3900,20 @@ export function createGeminiScheduler({
               attemptUsedConversationIds,
               recoveryEpoch,
             )
+            const recordedResponseId =
+              (typeof collected?.providerResult?.response_id === 'string' &&
+                collected.providerResult.response_id.trim()) ||
+              (typeof collected?.responseId === 'string' && collected.responseId.trim()) ||
+              (typeof collected?.passthroughJson?.id === 'string' && collected.passthroughJson.id.trim()) ||
+              (inboundProtocol === 'openai-responses' && typeof collected?.id === 'string' && collected.id.trim()) ||
+              null
+            if (inboundProtocol === 'openai-responses' && recordedResponseId) {
+              recordResponseIdBinding(
+                { ...responseBindingScope, responseId: recordedResponseId },
+                { accountId: id, conversationId: reportedConvId },
+                finishedAt,
+              )
+            }
             recordToolContinuation(
               id,
               collected,
@@ -2764,45 +4056,35 @@ export function createGeminiScheduler({
               throw attachAttemptMeta(failure)
             }
 
+            const isLocalToolFailure = isLocalToolContractFailure(failure)
             const isUpstream503 =
               failureCode === 'gemini_upstream_unavailable' ||
-              (attemptUpstreamStatus === 503 &&
+              ((attemptUpstreamStatus === 503 || attemptUpstreamStatus === 529) &&
                 failureCode !== 'gemini_operation_busy' &&
                 failureCode !== 'gemini_native_worker_unavailable')
             const isLocalBridgeDisconnect = isLocalBridgeDisconnectFailure(failure, failureCode, attemptUpstreamStatus)
             if (isLocalBridgeDisconnect) localBridgeDisconnects += 1
-            const isUpstream502 =
-              !isUpstream503 &&
-              !isLocalBridgeDisconnect &&
-              failureCode !== 'gemini_inference_invalid_output' &&
-              failureCode !== 'gemini_tool_call_required' &&
-              (attemptUpstreamStatus === 502 ||
-                failureCode === 'gemini_proxy_error' ||
-                (failureCode === 'gemini_inference_failed' &&
-                  (attemptUpstreamStatus == null || attemptUpstreamStatus === 502)))
-            const willMarkUnschedulable502 = Boolean(
-              isUpstream502 &&
-                policy.failover.unschedulable_on_502 === true &&
-                typeof slotPrefs?.markUnschedulable === 'function',
-            )
+            const classifiedPolicy = classifyGeminiAttemptFailure(failure, {
+              attemptUpstreamStatus,
+              committed: emittedOutput,
+              firstByteAt: error?.timing?.firstByteAt ?? null,
+              model: resolved.publicId,
+              now: failedAt,
+            })
+            budget.noteHop(accountKey, vmId, 1)
 
-            if (willMarkUnschedulable502) {
-              slotPrefs.markUnschedulable(
-                id,
-                failureCode === 'gemini_proxy_error' ? 'proxy_502' : 'upstream_502',
-                failure?.message || '上游返回 502 错误',
-                { upstream_status: 502, error_code: failureCode || 'gemini_inference_failed' },
-              )
-              poolScheduler?.unitCircuit?.reset?.(accountKey)
-              rt.enqueueTelemetry?.([
-                {
-                  node_key: formatNodeKey('gemini_env', id),
-                  schedulable: false,
-                  unschedulable_reason: failureCode === 'gemini_proxy_error' ? 'proxy_502' : 'upstream_502',
-                },
-              ])
-              invalidateCatalogCache()
-            } else if (NON_CIRCUIT_FAILURES.has(failureCode) || isUpstream503 || isLocalBridgeDisconnect) {
+            // Inherit Anthropic circuit policy: never park an account into persistent
+            // `unschedulable` on a single 502/520; rely on Rust scheduler cooldown ladder + circuit.
+            if (
+              isLocalToolFailure ||
+              NON_CIRCUIT_FAILURES.has(failureCode) ||
+              (typeof failureCode === 'string' && failureCode.startsWith('license_')) ||
+              isUpstream503 ||
+              isLocalBridgeDisconnect ||
+              classifiedPolicy.reason === 'provider_overloaded' ||
+              classifiedPolicy.reason === 'empty_response' ||
+              !classifiedPolicy.circuit
+            ) {
               poolScheduler?.unitCircuit?.releaseProbe?.(accountKey)
             } else {
               poolScheduler?.unitCircuit?.recordFailure?.(accountKey)
@@ -2826,7 +4108,8 @@ export function createGeminiScheduler({
               failure?.contentRejected !== true &&
               selectionReason !== 'cooldown_fallback' &&
               !rateLimitRetried.has(accountKey) &&
-              attempts < maxAttempts
+              attempts < maxAttempts &&
+              failedAt < budget.deadline
             if (canRateLimitRetryOnce) {
               rateLimitRetried.add(accountKey)
               pendingRestartResume = {
@@ -2867,7 +4150,7 @@ export function createGeminiScheduler({
                   : Math.max(0, Math.min(SHORT_RATE_LIMIT_MAX_MS, Number(rateLimitRetryDelayMs) || 0))
               if (waitMs > 0) {
                 try {
-                  await sleep(waitMs, undefined, { signal })
+                  await sleep(Math.min(waitMs, Math.max(0, budget.deadline - now())), undefined, { signal })
                 } catch (sleepErr) {
                   await releaseActiveLeaseNow({ outcome: 'aborted' })
                   throw attachAttemptMeta(sleepErr)
@@ -2888,7 +4171,8 @@ export function createGeminiScheduler({
               failureCode === 'gemini_session_conflict' &&
               !sessionConflictRetried &&
               maxAccountSwitches > 0 &&
-              attempts < maxAttempts
+              attempts < maxAttempts &&
+              failedAt < budget.deadline
             if (canSessionConflictRetry) {
               sessionConflictRetried = true
               try {
@@ -2920,37 +4204,56 @@ export function createGeminiScheduler({
               continue
             }
 
-            const failureReport = buildGeminiFailureReport(failure, attemptUpstreamStatus)
-            if (failure?.contentRejected !== true && (FAILOVER_ERRORS.has(failureCode) || willMarkUnschedulable502)) {
-              clearConversationMemory(effectiveStickyKey)
-            }
-            excludedNodeKeys.add(formatNodeKey('gemini_env', id))
-
-            const willFailover =
+            const failureReport = buildGeminiFailureReport(failure, attemptUpstreamStatus, classifiedPolicy)
+            const continueAllowed =
               !emittedOutput &&
               failure?.contentRejected !== true &&
-              FAILOVER_ERRORS.has(failureCode) &&
+              (shouldContinue(classifiedPolicy) || FAILOVER_ERRORS.has(failureCode)) &&
+              !NON_RETRYABLE_GEMINI_CODES.has(failureCode) &&
               (!isLocalBridgeDisconnect || localBridgeDisconnects < MAX_LOCAL_BRIDGE_DISCONNECT_ATTEMPTS) &&
-              excludedNodeKeys.size < dispatchAccounts.length &&
-              accountSwitches < maxAccountSwitches &&
-              attempts < maxAttempts
+              attempts < maxAttempts &&
+              failedAt < budget.deadline
 
+            if (failure?.contentRejected !== true && continueAllowed) {
+              clearConversationMemory(effectiveStickyKey)
+            }
+
+            const currentNodeKey = formatNodeKey('gemini_env', id)
+            const canSwitchToOther =
+              continueAllowed &&
+              accountSwitches < maxAccountSwitches &&
+              excludedNodeKeys.size + 1 < dispatchAccounts.length
+
+            const canSameAccountTransient =
+              continueAllowed &&
+              !isLocalToolFailure &&
+              !isLocalBridgeDisconnect &&
+              maxAccountSwitches > 0 &&
+              isTransientSameAccountRetryable(classifiedPolicy, failureCode, attemptUpstreamStatus) &&
+              budget.allowSameUnit(
+                accountKey,
+                { ...classifiedPolicy, retrySameAccount: true, decision: undefined },
+                attemptLatencyMs,
+                effectiveSameAccountMaxHopMs,
+              )
+
+            const willRetryOrFailover = canSwitchToOther || canSameAccountTransient
             const errorScope = ACCOUNT_WIDE_COOLDOWN_ERRORS.has(failureCode)
               ? 'account'
-              : failureCode === 'gemini_content_rejected'
+              : isLocalToolFailure || failureCode === 'gemini_content_rejected'
                 ? 'request'
                 : failureCode === 'gemini_quota_exhausted'
                   ? 'quota'
-                  : 'upstream'
-            const action = willFailover ? 'failover' : 'stop'
+                  : classifiedPolicy.scope || 'upstream'
+            const action = canSwitchToOther ? 'failover' : canSameAccountTransient ? 'same_account_retry' : 'stop'
             try {
               attemptsRepoRef?.complete?.(requestId, attempts, {
                 upstreamStatus: attemptUpstreamStatus,
                 errorScope,
                 action,
-                cooldownUntil: null,
+                cooldownUntil: classifiedPolicy.cooldownUntil ?? null,
                 downstreamCommitted: emittedOutput,
-                terminalState: willFailover ? 'failed_retryable' : 'failed',
+                terminalState: willRetryOrFailover ? 'failed_retryable' : 'failed',
                 usage: error?.usage || null,
                 ttftMs: error?.timing?.ttftMs ?? null,
                 latencyMs: attemptLatencyMs,
@@ -2970,7 +4273,7 @@ export function createGeminiScheduler({
             })
             lastError = attachAttemptMeta(failure)
 
-            if (!willFailover) {
+            if (!willRetryOrFailover) {
               await releaseActiveLeaseNow({
                 outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
                 http_status: failureReport.http_status || undefined,
@@ -2982,40 +4285,111 @@ export function createGeminiScheduler({
               throw lastError
             }
 
-            accountSwitches += 1
-            const prevLeaseId = activeLeaseId
-            activeLeaseId = null
-            let switched
-            try {
-              switched = await rt.switchNode(
-                {
-                  release_lease_id: prevLeaseId,
-                  failure: failureReport,
-                  next_attempt: {
-                    ...baseAcquireParams,
-                    attemptNo: attempts + 1,
-                    excludeNodes: [...excludedNodeKeys],
+            if (canSwitchToOther) {
+              const switchExclude = new Set(excludedNodeKeys)
+              switchExclude.add(currentNodeKey)
+              const prevLeaseId = activeLeaseId
+              activeLeaseId = null
+              let switched
+              try {
+                switched = await rt.switchNode(
+                  {
+                    release_lease_id: prevLeaseId,
+                    failure: failureReport,
+                    next_attempt: {
+                      ...baseAcquireParams,
+                      attemptNo: attempts + 1,
+                      excludeNodes: [...switchExclude],
+                    },
                   },
-                },
-                { signal },
-              )
-            } catch (switchErr) {
-              if (switchErr instanceof SchedulerUnavailableError || switchErr?.code === 'scheduler_unavailable') {
-                throw switchErr
-              }
-              if (switchErr instanceof SchedulerApiError) {
-                if (switchErr.code === 'poison_abort' || switchErr.status === 422) {
+                  { signal },
+                )
+              } catch (switchErr) {
+                if (switchErr instanceof SchedulerUnavailableError || switchErr?.code === 'scheduler_unavailable') {
                   throw switchErr
                 }
-                throw lastError
+                const isTerminalSwitch =
+                  switchErr instanceof SchedulerApiError &&
+                  (switchErr.status === 422 ||
+                    switchErr.status === 403 ||
+                    switchErr.code === 'poison_abort' ||
+                    switchErr.code === 'pool_forbidden')
+                if (isTerminalSwitch) {
+                  throw switchErr
+                }
+                // Anthropic parity: when no alternate free node is available, fall back to a
+                // bounded same-account short retry for transient 5xx/empty-stream failures.
+                if (switchErr instanceof SchedulerApiError && canSameAccountTransient && now() < budget.deadline) {
+                  budget.noteSameUnit(accountKey)
+                  const waitMs = Math.max(0, Math.min(effectiveSameAccountDelayMs, budget.deadline - now()))
+                  if (waitMs > 0) {
+                    try {
+                      await sleep(waitMs, undefined, { signal })
+                    } catch (sleepErr) {
+                      throw attachAttemptMeta(sleepErr)
+                    }
+                  }
+                  let reacquired
+                  try {
+                    reacquired = await rt.acquireNode(
+                      {
+                        ...baseAcquireParams,
+                        attemptNo: attempts + 1,
+                        excludeNodes: [...excludedNodeKeys],
+                      },
+                      { signal },
+                    )
+                  } catch (reErr) {
+                    if (reErr instanceof SchedulerUnavailableError || reErr?.code === 'scheduler_unavailable') {
+                      throw reErr
+                    }
+                    if (reErr instanceof SchedulerApiError) {
+                      if (reErr.code === 'poison_abort' || reErr.status === 422) throw reErr
+                      throw lastError
+                    }
+                    throw reErr
+                  }
+                  activeLeaseId = reacquired.lease_id
+                  activeEnvId = String(reacquired.selected_node?.node_id || '')
+                  activeExplain = reacquired.explain || null
+                  activeCommitted = false
+                  commitPromise = null
+                  continue
+                }
+                if (switchErr instanceof SchedulerApiError) {
+                  throw lastError
+                }
+                throw switchErr
               }
-              throw switchErr
+              excludedNodeKeys.add(currentNodeKey)
+              budget.noteSwitch(accountKey, vmId, { spill: classifiedPolicy.reason === 'slot_busy' })
+              accountSwitches += 1
+              activeLeaseId = switched.lease_id
+              activeEnvId = String(switched.selected_node?.node_id || '')
+              activeExplain = switched.explain || null
+              activeCommitted = false
+              commitPromise = null
+              continue
             }
-            activeLeaseId = switched.lease_id
-            activeEnvId = String(switched.selected_node?.node_id || '')
-            activeExplain = switched.explain || null
-            activeCommitted = false
-            commitPromise = null
+
+            // Single-account pool or all peers already tried: bounded same-account short retry
+            // keeping the held Rust lease & SessionGate intact.
+            budget.noteSameUnit(accountKey)
+            if (failureCode === 'gemini_inference_invalid_output') {
+              invalidateConversationBinding(effectiveStickyKey, attemptConversationId, failedAt, {
+                pendingReset: true,
+              })
+            }
+            const waitMs = Math.max(0, Math.min(effectiveSameAccountDelayMs, budget.deadline - now()))
+            if (waitMs > 0) {
+              try {
+                await sleep(waitMs, undefined, { signal })
+              } catch (sleepErr) {
+                await releaseActiveLeaseNow({ outcome: 'aborted' })
+                throw attachAttemptMeta(sleepErr)
+              }
+            }
+            continue
           }
         }
 

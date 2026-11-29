@@ -206,7 +206,9 @@ _NATIVE_ALLOWED_TOOL_KEYS = frozenset(
 )
 _NATIVE_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _NATIVE_CONV_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
-_NATIVE_VALID_WIRE_PROTOCOLS = frozenset({"raw", "gemini", "anthropic"})
+_NATIVE_VALID_WIRE_PROTOCOLS = frozenset(
+    {"raw", "gemini", "anthropic", "openai-responses", "openai-chat"}
+)
 _SSE_STREAM_READ_BYTES = 65536
 AUTH_LINK = re.compile(
     rb"\x1b\]8;[^;\x1b]*;(https://accounts\.google\.com/o/oauth2/auth\?[^\x07\x1b]{1,4096})(?:\x07|\x1b\\)"
@@ -403,7 +405,17 @@ NATIVE_HEALTH_FAIL_THRESHOLD = 3
 NATIVE_HEALTH_POLL_INTERVAL = 15.0
 NATIVE_WARM_BACKOFF_MIN = 2.0
 NATIVE_WARM_BACKOFF_MAX = 60.0
-NATIVE_DEFAULT_MODEL = "gemini-3-flash"
+NATIVE_DEFAULT_MODEL = "gemini-3.8-flash-medium"
+_BLOCKED_UPSTREAM_MODEL_RE = re.compile(r"(?:^tab_|(?:-disabled)\Z)", re.I)
+_PREFERRED_SESSION_MODEL_PATTERNS = (
+    re.compile(r"^gemini-3\.8-flash-medium\Z", re.I),
+    re.compile(r"^gemini-3\.8-flash(?:-(?:low|medium|high))?\Z", re.I),
+    re.compile(
+        r"^gemini-4-(?:neon|hydrogen|argon|carbon)(?:-(?:low|medium|high|xhigh))?\Z",
+        re.I,
+    ),
+    re.compile(r"^gemini-3\.1-flash-image\Z", re.I),
+)
 DEFAULT_RUNTIME_POLICY = {
     "strategy": "balanced",
     "accounts_per_daemon": DEFAULT_ACCOUNTS_PER_DAEMON,
@@ -5618,11 +5630,28 @@ class Host:
 
     @staticmethod
     def _initial_session_model(env, requested_model=None):
-        if isinstance(requested_model, str) and MODEL.fullmatch(requested_model):
+        if (
+            isinstance(requested_model, str)
+            and MODEL.fullmatch(requested_model)
+            and not _BLOCKED_UPSTREAM_MODEL_RE.search(requested_model)
+        ):
             return requested_model
-        for candidate in env.get("call_models") or ():
-            if isinstance(candidate, str) and MODEL.fullmatch(candidate):
+        candidates = [
+            candidate
+            for candidate in (env.get("call_models") or ())
+            if isinstance(candidate, str)
+            and MODEL.fullmatch(candidate)
+            and not _BLOCKED_UPSTREAM_MODEL_RE.search(candidate)
+        ]
+        for pattern in _PREFERRED_SESSION_MODEL_PATTERNS:
+            for candidate in candidates:
+                if pattern.fullmatch(candidate):
+                    return candidate
+        for candidate in candidates:
+            if candidate.lower().startswith("gemini-"):
                 return candidate
+        if candidates:
+            return candidates[0]
         return NATIVE_DEFAULT_MODEL
 
     def _schedule_warm_locked(self, identifier, model=None, force=False):
@@ -8737,8 +8766,14 @@ class Host:
             conversation_id = None
         native_body = None
         if not key:
-            if wire_protocol == "anthropic":
+            if wire_protocol in ("anthropic", "openai-chat"):
                 if not isinstance(infer_body.get("messages"), list) or not infer_body["messages"]:
+                    raise Failure(400, "gemini_unsupported_turn")
+                native_body = dict(infer_body)
+                native_body["model"] = model
+            elif wire_protocol == "openai-responses":
+                raw_input = infer_body.get("input")
+                if not (isinstance(raw_input, str) or isinstance(raw_input, list)):
                     raise Failure(400, "gemini_unsupported_turn")
                 native_body = dict(infer_body)
                 native_body["model"] = model

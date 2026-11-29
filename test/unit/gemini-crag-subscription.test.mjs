@@ -5,7 +5,6 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
-  AGY_PATCHED_SHA256,
   AGY_SHA256,
   CRAG_GEMINI_PRODUCT,
   installGeminiPayload,
@@ -185,14 +184,6 @@ test('CRAG encrypted craggemini payload verification rejects tampering, wrong is
   assert.equal(extracted.product, CRAG_GEMINI_PRODUCT)
   assert.equal(extracted.issuerId, authority.issuerId)
   assert.equal(extracted.payloadKeyId, authority.payloadKeyId)
-
-  // Seed with matching AGY_PATCHED_SHA256 pin -> also accepted as pinned agy 1.5.9 eligibility build.
-  const patchedRoot = path.join(root, 'patched-ok')
-  const { dir: patchedDir } = seedCragGeminiPayloadDir(patchedRoot, authority, {
-    agyDigestOverride: AGY_PATCHED_SHA256,
-  })
-  const patchedAuth = readCragGeminiPackageAuthority(patchedDir, authority.publicPem)
-  assert.equal(patchedAuth.issuerId, authority.issuerId)
 
   // Wrong issuer public key rejected.
   assert.throws(() => readCragGeminiPackageAuthority(okDir, wrongAuthority.publicPem), {
@@ -598,7 +589,7 @@ test('end-to-end Gemini CRAG subscription: redeem, bind OAuth seat, skip api_key
         auth_state: 'authorized',
         auth_method: 'oauth',
         models_discovered: true,
-        models: ['gemini-3-flash'],
+        models: ['gemini-3.8-flash-medium'],
         capabilities: ['streaming', 'native_tui'],
       },
     ],
@@ -611,7 +602,7 @@ test('end-to-end Gemini CRAG subscription: redeem, bind OAuth seat, skip api_key
         auth_state: 'authorized',
         auth_method: 'oauth',
         models_discovered: true,
-        models: ['gemini-3-flash'],
+        models: ['gemini-3.8-flash-medium'],
         capabilities: ['streaming', 'native_tui'],
       },
     ],
@@ -624,7 +615,7 @@ test('end-to-end Gemini CRAG subscription: redeem, bind OAuth seat, skip api_key
         auth_state: 'authorized',
         auth_method: 'api_key',
         models_discovered: true,
-        models: ['gemini-2.5-pro'],
+        models: ['gemini-4-neon'],
         capabilities: ['streaming', 'full_gemini_api'],
       },
     ],
@@ -725,7 +716,7 @@ test('end-to-end Gemini CRAG subscription: redeem, bind OAuth seat, skip api_key
   await assert.rejects(
     () =>
       scheduler.stream({
-        model: 'gemini-3-flash',
+        model: 'gemini-3.8-flash-medium',
         geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
       }),
     (err) => err.status === 403 && err.code === 'license_required',

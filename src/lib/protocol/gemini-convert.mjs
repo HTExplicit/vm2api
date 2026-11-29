@@ -341,14 +341,23 @@ function extractInboundConversationId(body, headers = {}) {
     if (v == null || v === '') continue
     lowerHeaders[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] || '') : String(v)
   }
-  for (const key of ['x-claude-code-session-id', 'x-session-id', 'x-conversation-id', 'session-id', 'thread-id']) {
+  for (const key of [
+    'x-claude-code-session-id',
+    'x-session-id',
+    'x-conversation-id',
+    'session-id',
+    'session_id',
+    'thread-id',
+  ]) {
     const clean = sanitizeConversationId(lowerHeaders[key])
     if (clean) return clean
   }
-  for (const key of ['conversation_id', 'conversationId', 'session_id', 'thread_id']) {
+  for (const key of ['conversation_id', 'conversationId', 'session_id', 'thread_id', 'prompt_cache_key']) {
     const clean = sanitizeConversationId(body?.[key])
     if (clean) return clean
   }
+  const codexWindow = sanitizeConversationId(lowerHeaders['x-codex-window-id'])
+  if (codexWindow) return codexWindow
   return null
 }
 
@@ -2570,9 +2579,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
     responseFormat,
     safetySettings: null,
     cachedContent: null,
-    conversationId: sanitizeConversationId(
-      body.conversation_id ?? body.previous_response_id ?? headers?.['x-conversation-id'],
-    ),
+    conversationId: extractInboundConversationId(body, headers) ?? sanitizeConversationId(body.previous_response_id),
   }
 }
 
@@ -2625,9 +2632,18 @@ function parseAnthropicInbound(body, { headers }) {
   const googleTools = []
   const tools = []
 
+  const pushAnthropicTool = (entry) => {
+    const existingIdx = tools.findIndex((t) => t.name === entry.name)
+    if (existingIdx >= 0) tools.splice(existingIdx, 1)
+    tools.push(entry)
+  }
+
   const addAnthropicTool = (tool) => {
     if (!isPlainObject(tool)) throw makeProtocolError(400, 'gemini_invalid_request', 'Each tool must be an object.')
     const typeLower = typeof tool.type === 'string' ? tool.type.trim().toLowerCase() : ''
+    if (typeLower.startsWith('advisor')) {
+      return
+    }
     if (typeLower.startsWith('web_search')) {
       webSearch = true
       searchOptions = mergeSearchOptions(searchOptions, tool)
@@ -2638,7 +2654,7 @@ function parseAnthropicInbound(body, { headers }) {
       return
     }
     if (typeLower === 'function' && isPlainObject(tool.function) && tool.function.name) {
-      tools.push({
+      pushAnthropicTool({
         name: String(tool.function.name),
         description: typeof tool.function.description === 'string' ? tool.function.description : '',
         schema: tool.function.parameters || { type: 'object', properties: {} },
@@ -2649,7 +2665,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('bash_')) {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_bash
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'bash',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2660,7 +2676,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('text_editor_') || typeLower === 'str_replace_editor') {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_text_editor
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'str_replace_based_edit_tool',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2671,7 +2687,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('memory_')) {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_memory
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'memory',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2682,7 +2698,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('computer_')) {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_computer
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'computer',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2692,13 +2708,51 @@ function parseAnthropicInbound(body, { headers }) {
       return
     }
     if (typeof tool.name === 'string' && tool.name) {
-      tools.push({
+      pushAnthropicTool({
         name: tool.name,
         description: typeof tool.description === 'string' ? tool.description : '',
         schema: tool.input_schema || tool.parameters || { type: 'object', properties: {} },
         strict: tool.strict === true,
         kind: 'anthropic_tool',
       })
+    }
+  }
+
+  const applyInlineToolAddition = (block) => {
+    const added = Array.isArray(block.tools)
+      ? block.tools
+      : isPlainObject(block.tool_definition)
+        ? [block.tool_definition]
+        : isPlainObject(block.tool)
+          ? [block.tool]
+          : typeof block.name === 'string' && block.name
+            ? [
+                {
+                  name: block.name,
+                  ...(typeof block.description === 'string' ? { description: block.description } : {}),
+                  ...(block.input_schema ? { input_schema: block.input_schema } : {}),
+                  ...(block.parameters ? { parameters: block.parameters } : {}),
+                  ...(block.strict === true ? { strict: true } : {}),
+                },
+              ]
+            : []
+    for (const t of added) addAnthropicTool(t)
+  }
+
+  const applyInlineToolRemoval = (block) => {
+    const names = new Set(
+      [
+        ...(typeof block.name === 'string' ? [block.name] : []),
+        ...(typeof block.tool_name === 'string' ? [block.tool_name] : []),
+        ...(Array.isArray(block.names) ? block.names : []),
+        ...(Array.isArray(block.tool_names) ? block.tool_names : []),
+        ...(Array.isArray(block.tools) ? block.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
+      ].filter(Boolean),
+    )
+    if (names.size) {
+      for (let idx = tools.length - 1; idx >= 0; idx--) {
+        if (names.has(tools[idx].name)) tools.splice(idx, 1)
+      }
     }
   }
 
@@ -2713,15 +2767,26 @@ function parseAnthropicInbound(body, { headers }) {
     const msgEff = normalizeEffort(raw.output_config?.effort)
     if (msgEff) midTurnEffort = msgEff
     if (raw.role === 'system') {
-      const sysText =
-        typeof raw.content === 'string'
-          ? raw.content
-          : Array.isArray(raw.content)
-            ? raw.content
-                .map((b) => (isPlainObject(b) && b.type === 'text' && typeof b.text === 'string' ? b.text : ''))
-                .filter(Boolean)
-                .join('\n')
-            : ''
+      const sysChunks = []
+      if (typeof raw.content === 'string') {
+        if (raw.content.trim()) sysChunks.push(raw.content)
+      } else if (Array.isArray(raw.content)) {
+        for (const block of raw.content) {
+          if (!isPlainObject(block)) continue
+          if (block.type === 'tool_addition') {
+            applyInlineToolAddition(block)
+            continue
+          }
+          if (block.type === 'tool_removal') {
+            applyInlineToolRemoval(block)
+            continue
+          }
+          if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+            sysChunks.push(block.text)
+          }
+        }
+      }
+      const sysText = sysChunks.join('\n')
       if (sysText.trim()) {
         if (inLeadingSystem) {
           extraSystemParts.push(sysText)
@@ -2745,25 +2810,11 @@ function parseAnthropicInbound(body, { headers }) {
         if (!isPlainObject(block))
           throw makeProtocolError(400, 'gemini_invalid_request', 'Content block must be an object.')
         if (block.type === 'tool_addition') {
-          const added = Array.isArray(block.tools) ? block.tools : block.tool ? [block.tool] : []
-          for (const t of added) addAnthropicTool(t)
+          applyInlineToolAddition(block)
           continue
         }
         if (block.type === 'tool_removal') {
-          const names = new Set(
-            [
-              ...(typeof block.name === 'string' ? [block.name] : []),
-              ...(typeof block.tool_name === 'string' ? [block.tool_name] : []),
-              ...(Array.isArray(block.names) ? block.names : []),
-              ...(Array.isArray(block.tool_names) ? block.tool_names : []),
-              ...(Array.isArray(block.tools) ? block.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
-            ].filter(Boolean),
-          )
-          if (names.size) {
-            for (let idx = tools.length - 1; idx >= 0; idx--) {
-              if (names.has(tools[idx].name)) tools.splice(idx, 1)
-            }
-          }
+          applyInlineToolRemoval(block)
           continue
         }
         if (block.type === 'text') {
@@ -2861,8 +2912,92 @@ function parseAnthropicInbound(body, { headers }) {
             pendingThinkingSig = block.data.trim()
             turnThinkingSig = pendingThinkingSig
           }
-        } else if (block.type === 'server_tool_use' || block.type === 'web_search_tool_result') {
-          // Do not send foreign server tool replay blocks back to Gemini.
+        } else if (block.type === 'compaction') {
+          let compactionText = ''
+          if (typeof block.content === 'string') {
+            compactionText = block.content
+          } else if (Array.isArray(block.content)) {
+            const chunks = []
+            for (const sub of block.content) {
+              if (typeof sub === 'string') chunks.push(sub)
+              else if (isPlainObject(sub) && typeof sub.text === 'string') chunks.push(sub.text)
+            }
+            compactionText = chunks.join('\n')
+          } else if (typeof block.text === 'string') {
+            compactionText = block.text
+          }
+          if (compactionText && !isPlaceholderText(compactionText)) {
+            parts.push({ kind: 'text', text: compactionText, signature: pendingThinkingSig })
+            pendingThinkingSig = ''
+          }
+        } else if (block.type === 'server_tool_use') {
+          const toolName = typeof block.name === 'string' && block.name.trim() ? block.name.trim() : 'server_tool'
+          const query = typeof block.input?.query === 'string' ? block.input.query.trim() : ''
+          const summary =
+            toolName === 'web_search' && query
+              ? `[Server tool web_search] query: ${query}`
+              : `[Server tool ${toolName}] ${JSON.stringify(block.input ?? {})}`
+          parts.push({ kind: 'text', text: summary, signature: pendingThinkingSig })
+          pendingThinkingSig = ''
+        } else if (block.type === 'web_search_tool_result') {
+          const lines = []
+          const rawContent = block.content
+          if (Array.isArray(rawContent)) {
+            for (const entry of rawContent) {
+              if (!isPlainObject(entry)) continue
+              if (entry.type === 'web_search_tool_result_error') {
+                lines.push(`Error: ${entry.error_code || entry.message || 'search_failed'}`)
+                continue
+              }
+              const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+              const url = typeof entry.url === 'string' ? entry.url.trim() : ''
+              const snippet =
+                typeof entry.snippet === 'string'
+                  ? entry.snippet.trim()
+                  : typeof entry.text === 'string'
+                    ? entry.text.trim()
+                    : ''
+              const head = title && url ? `${title} (${url})` : title || url
+              const line =
+                head && snippet ? `- ${head}: ${snippet}` : head ? `- ${head}` : snippet ? `- ${snippet}` : ''
+              if (line) lines.push(line)
+            }
+          } else if (isPlainObject(rawContent)) {
+            if (rawContent.type === 'web_search_tool_result_error') {
+              lines.push(`Error: ${rawContent.error_code || rawContent.message || 'search_failed'}`)
+            } else {
+              lines.push(JSON.stringify(rawContent))
+            }
+          } else if (typeof rawContent === 'string' && rawContent.trim()) {
+            lines.push(rawContent.trim())
+          }
+          if (lines.length) {
+            parts.push({ kind: 'text', text: `[Web search results]\n${lines.join('\n')}`, signature: '' })
+          }
+        } else if (block.type === 'advisor_tool_result') {
+          const extractAdvisorText = (val) => {
+            if (typeof val === 'string') return val.trim()
+            if (Array.isArray(val)) {
+              return val.map(extractAdvisorText).filter(Boolean).join('\n')
+            }
+            if (!isPlainObject(val)) return ''
+            if (val.type === 'advisor_redacted_result') return '[Advisor redacted result]'
+            if (val.type === 'advisor_tool_result_error') {
+              return `[Advisor error: ${val.error_code || val.message || 'unavailable'}]`
+            }
+            if (val.type === 'advisor_result') {
+              if (typeof val.text === 'string' && val.text.trim()) return val.text.trim()
+              if (val.content !== undefined) return extractAdvisorText(val.content)
+              return ''
+            }
+            if (typeof val.text === 'string' && val.text.trim()) return val.text.trim()
+            if (val.content !== undefined) return extractAdvisorText(val.content)
+            return ''
+          }
+          const advisorText = extractAdvisorText(block.content)
+          if (advisorText) {
+            parts.push({ kind: 'text', text: `[Advisor result]\n${advisorText}`, signature: '' })
+          }
         } else if (
           block.type === 'search_result' ||
           block.type === 'tool_reference' ||
@@ -2962,10 +3097,11 @@ function parseAnthropicInbound(body, { headers }) {
   const outFmt = body.output_config?.format ?? body.output_format
   if (isPlainObject(outFmt)) {
     if (outFmt.type === 'json_schema') {
-      if (outFmt.schema !== undefined && !isPlainObject(outFmt.schema)) {
+      const rawSchema = outFmt.schema !== undefined ? outFmt.schema : outFmt.json_schema?.schema
+      if (rawSchema !== undefined && !isPlainObject(rawSchema)) {
         throw makeProtocolError(400, 'gemini_invalid_request', 'output_format.schema must be a JSON object.')
       }
-      responseFormat = { type: 'json_schema', schema: outFmt.schema || { type: 'object' } }
+      responseFormat = { type: 'json_schema', schema: rawSchema || { type: 'object' } }
     } else if (outFmt.type === 'json_object') {
       responseFormat = { type: 'json_object' }
     }
@@ -3192,8 +3328,15 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
   }
 
   let allowedWireNames = null
-  if (Array.isArray(ir.allowedToolNames) && ir.allowedToolNames.length) {
-    allowedWireNames = new Set(ir.allowedToolNames.map((n) => nameToWire.get(n) || geminiFuncName(n)))
+  if (Array.isArray(ir.allowedToolNames)) {
+    if (!ir.allowedToolNames.length || ir.allowedToolNames.some((name) => !nameToWire.has(name))) {
+      throw makeProtocolError(
+        400,
+        'gemini_invalid_request',
+        'Allowed tools must be a non-empty subset of declared tools.',
+      )
+    }
+    allowedWireNames = new Set(ir.allowedToolNames.map((name) => nameToWire.get(name)))
   }
 
   let effectiveTools = normalizedTools
@@ -3202,13 +3345,19 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
   }
   if (typeof ir.toolChoice === 'string' && ir.toolChoice.startsWith('name:')) {
     const wantedRaw = ir.toolChoice.slice(5)
-    const wantedWire = nameToWire.get(wantedRaw) || geminiFuncName(wantedRaw)
-    if (!allowedWireNames) allowedWireNames = new Set([wantedWire])
+    const wantedWire = nameToWire.get(wantedRaw)
+    if (!wantedWire || (allowedWireNames && !allowedWireNames.has(wantedWire))) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'The required function must be a declared, allowed tool.')
+    }
+    allowedWireNames = new Set([wantedWire])
   }
 
   const restoreContext = {
     protocol,
     toolMap,
+    // History-only names may be added to toolMap while building the request.
+    // They must not authorize new calls in the model's response.
+    declaredToolNames: new Set(normalizedTools.map((tool) => tool.wireName)),
     wireNameFor,
     toolChoice: ir.toolChoice || '',
     allowedToolNames: allowedWireNames,
@@ -3910,6 +4059,15 @@ function stopToAnthropicReason(stop) {
   return 'end_turn'
 }
 
+function geminiErrorInfoReason(error) {
+  const details = Array.isArray(error?.details) ? error.details : []
+  const info = details.find(
+    (item) =>
+      item?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo' && typeof item.reason === 'string' && item.reason,
+  )
+  return info ? { reason: info.reason } : {}
+}
+
 /** Parse one raw SSE frame (`data: ...\n\n`) from Gemini API or Code Assist. */
 export function parseGeminiSseFrame(frame) {
   const normalized = String(frame || '').replace(/\r\n/g, '\n')
@@ -3953,6 +4111,7 @@ export function parseGeminiSseFrame(frame) {
           (typeof parsed?.code === 'string' && parsed.code) ||
           'gemini_inference_failed',
         message: parsed?.error?.message || parsed?.message || 'Gemini stream error',
+        ...geminiErrorInfoReason(parsed?.error || parsed),
       }
     } catch {
       return { kind: 'error', status: 502, code: 'gemini_inference_failed', message: raw || 'Gemini stream error' }
@@ -3974,6 +4133,7 @@ export function parseGeminiSseFrame(frame) {
       status: Number.isInteger(payload.error.code) ? payload.error.code : 502,
       code: payload.error.status || 'gemini_inference_failed',
       message: payload.error.message || 'Gemini returned an error frame',
+      ...geminiErrorInfoReason(payload.error),
     }
   }
   const response = payload.response !== undefined ? payload.response : payload
@@ -3984,6 +4144,7 @@ export function parseGeminiSseFrame(frame) {
       status: Number.isInteger(response.error.code) ? response.error.code : 502,
       code: response.error.status || 'gemini_inference_failed',
       message: response.error.message || 'Gemini returned an error frame',
+      ...geminiErrorInfoReason(response.error),
     }
   }
   const meta = isPlainObject(payload.craggeminiMeta)
@@ -4173,7 +4334,7 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
           }
         }
       } else if (parsed.kind === 'error') {
-        emit({ kind: 'error', status: parsed.status, code: parsed.code, message: parsed.message })
+        emit(parsed)
       } else if (parsed.kind === 'invalid') {
         emit({ kind: 'error', status: 502, code: 'gemini_inference_invalid_output', message: parsed.message })
       }
@@ -4262,6 +4423,7 @@ export function createGeminiRestoreTransform(
   const enforceMaxTokens = ag && Number.isInteger(ctx.maxOutputTokens) && ctx.maxOutputTokens > 0
 
   let terminated = false
+  let toolValidationFailed = false
   let stopBuf = ''
   let formatBuf = ''
   let emittedToolCalls = 0
@@ -4354,7 +4516,7 @@ export function createGeminiRestoreTransform(
         emit(event)
         return
       }
-      if (terminated) return
+      if (terminated || toolValidationFailed) return
 
       if (event.kind === 'thinking') {
         if (ctx.hideThinking) return
@@ -4400,6 +4562,18 @@ export function createGeminiRestoreTransform(
           ) {
             return
           }
+        }
+        if (!entry || !ctx.declaredToolNames?.has(entry.wireName)) {
+          toolValidationFailed = true
+          emit({
+            kind: 'error',
+            status: 502,
+            code: 'gemini_inference_invalid_output',
+            reason: 'undeclared_tool_call',
+            localError: true,
+            message: 'Upstream returned an undeclared function call.',
+          })
+          return
         }
         if (ctx.disableParallelTools && emittedToolCalls >= 1) return
         emittedToolCalls += 1
@@ -4478,7 +4652,7 @@ export function createGeminiRestoreTransform(
       emit(event)
     },
     flush(emit) {
-      if (terminated) return
+      if (terminated || toolValidationFailed) return
       if (bufferForResponseFormat && formatBuf) {
         const clean = unwrapStructuredText(formatBuf, ctx.responseFormat)
         formatBuf = ''
@@ -4964,22 +5138,26 @@ export function formatGeminiProtocolError(protocol, status, code, message, detai
           ? 'not_found_error'
           : code === 'api_key_quota_exhausted'
             ? 'quota_error'
-            : code === 'api_key_rate_limit' ||
-                code === 'api_key_concurrency_limit' ||
-                code === 'user_concurrency_limit' ||
-                status === 429
-              ? 'rate_limit_error'
-              : status >= 500
-                ? 'api_error'
-                : 'invalid_request_error'
+            : status === 529 || code === 'pool_overloaded' || code === 'upstream_overloaded'
+              ? 'overloaded_error'
+              : status === 504 || status === 408 || code === 'upstream_timeout' || code === 'gemini_inference_timeout'
+                ? 'timeout_error'
+                : code === 'api_key_rate_limit' ||
+                    code === 'api_key_concurrency_limit' ||
+                    code === 'user_concurrency_limit' ||
+                    status === 429
+                  ? 'rate_limit_error'
+                  : status >= 500
+                    ? 'api_error'
+                    : 'invalid_request_error'
   if (protocol === 'anthropic') {
     return { type: 'error', error: hasDetails ? { type, message, code, details } : { type, message, code } }
   }
   return { error: hasDetails ? { type, code, message, details } : { type, code, message } }
 }
 
-export function formatGeminiProtocolStreamError(protocol, status, code, message) {
-  const payload = formatGeminiProtocolError(protocol, status, code, message)
+export function formatGeminiProtocolStreamError(protocol, status, code, message, details = null) {
+  const payload = formatGeminiProtocolError(protocol, status, code, message, details)
   if (protocol === 'anthropic') {
     return buildAnthropicSseError(payload.error)
   }
