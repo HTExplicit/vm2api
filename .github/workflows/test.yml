@@ -98,7 +98,9 @@ jobs:
         env:
           VM2API_TEST_PG_URL: postgresql://postgres:fixture-password@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
         run: |
-          node --test --test-name-pattern='PostgreSQL 012' test/unit/scheduler-m0-migrations.test.mjs
+          node --test --test-name-pattern='PostgreSQL 012|079 SQLite' test/unit/scheduler-m0-migrations.test.mjs
+          KIN_SCHEDULER_BIN="$PWD/bin/kin-scheduler" node --test test/unit/codex-siwc.test.mjs
+          node --test test/unit/codex-client-catalog.test.mjs test/e2e/health.e2e.test.mjs
           node --test test/unit/pg-log-writer.test.mjs test/unit/log-realtime-merge.test.mjs test/unit/panel-redis-opt.test.mjs test/unit/request-redis-opt.test.mjs
           node --test --test-name-pattern='Tier 2B' test/unit/pg-repos-parity.test.mjs
           node --test test/unit/scheduler-client.test.mjs test/unit/scheduler-gemini-alias-regression.test.mjs test/unit/scheduler-m3-parity-fable.test.mjs test/unit/scheduler-m3-parity-node-gates.test.mjs test/unit/scheduler-m3-parity-session-home.test.mjs
@@ -287,7 +289,6 @@ jobs:
             test/unit/scheduler-codex-quota-snapshot.test.mjs \
             test/unit/codex-credits.test.mjs \
             test/unit/codex-slot-pool.test.mjs \
-            test/unit/codex-siwc.test.mjs \
             test/unit/openai-account-selector.test.mjs \
             test/unit/codex-admission-records.test.mjs \
             test/unit/codex-slot.test.mjs \

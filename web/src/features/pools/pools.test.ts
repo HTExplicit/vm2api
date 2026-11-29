@@ -89,6 +89,8 @@ describe('v4 locked defaults & provider prompt lock', () => {
     expect(draft.session_ttl_seconds).toBe(86400)
     expect(draft.session_queue_max).toBe(16)
     expect(draft.session_queue_timeout_ms).toBe(60000)
+    expect(createDefaultPoolDraft({ provider_scope: 'openai' }).session_queue_timeout_ms).toBe(300000)
+    expect(createDefaultPoolDraft({ provider_scope: 'mixed' }).session_queue_timeout_ms).toBe(60000)
     expect(draft.system_prompt_mode).toBe('inherit_global')
 
     expect(defaultSystemPromptModeForProvider('anthropic')).toBe(

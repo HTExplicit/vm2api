@@ -648,6 +648,15 @@ export function newRequestId(req) {
   return crypto.randomUUID()
 }
 
+function observedUpstreamStatus(extra) {
+  if (extra.via === 'codex-siwc') return extra.failure_diagnostics?.upstreamHttpStatus ?? null
+  if (extra.audit_upstream_400) return 400
+  if (Number.isInteger(extra.audit_upstream_error_status) && extra.audit_upstream_error_status >= 400) {
+    return extra.audit_upstream_error_status
+  }
+  return Number(extra.upstream_status) === 400 ? null : extra.upstream_status ?? null
+}
+
 export class RequestLogStore {
   constructor({
     dataDir,
@@ -1299,14 +1308,7 @@ export class RequestLogStore {
       model: extra.model || null,
       stream: !!extra.stream,
       status: extra.status ?? null,
-      upstream_status: extra.audit_upstream_400
-        ? 400
-        : Number.isInteger(extra.audit_upstream_error_status) && extra.audit_upstream_error_status >= 400
-          ? extra.audit_upstream_error_status
-          : Number(extra.upstream_status) === 400 &&
-              !(extra.via === 'codex-siwc' && extra.failure_diagnostics?.upstreamHttpStatus === 400)
-            ? null
-            : (extra.upstream_status ?? null),
+      upstream_status: observedUpstreamStatus(extra),
       upstream_400_message: extra.audit_upstream_400_message
         ? String(extra.audit_upstream_400_message).slice(0, 300)
         : null,

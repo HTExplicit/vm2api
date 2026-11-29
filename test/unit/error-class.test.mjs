@@ -12,6 +12,8 @@ test('classifyRequestError maps known codes and statuses', () => {
   assert.equal(classifyRequestError({ status: 200 }), null)
   assert.equal(classifyRequestError({ status: 503, error_code: 'server_overloaded' }).error_class, 'overloaded')
   assert.equal(classifyRequestError({ status: 429, error_code: 'upstream_rate_limit' }).error_class, 'rate_limit')
+  assert.equal(classifyRequestError({ status: 429, error_code: 'session_queue_timeout' }).error_owner, 'platform')
+  assert.equal(classifyRequestError({ status: 429, error_code: 'subscription_sharing_usage_limit_exceeded' }).error_owner, 'provider')
   assert.equal(classifyRequestError({ status: 400, error_code: 'invalid_json' }).error_class, 'request')
   assert.equal(classifyRequestError({ status: 400, error_code: 'api_key_model_not_allowed' }).error_class, 'request')
   assert.equal(

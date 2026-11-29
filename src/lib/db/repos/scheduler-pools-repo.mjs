@@ -45,6 +45,10 @@ export const SCHEDULER_POOL_DEFAULTS = Object.freeze({
 
 const PROMPT_EXEMPT_PROVIDERS = new Set(['openai', 'google'])
 
+export function defaultSessionQueueTimeoutMs(providerScope) {
+  return providerScope === 'openai' ? 300_000 : SCHEDULER_POOL_DEFAULTS.session_queue_timeout_ms
+}
+
 function nowIso() {
   return new Date().toISOString()
 }
@@ -475,7 +479,7 @@ export class SchedulerPoolsRepo {
         (input.allow_cross_prompt_fallback ?? SCHEDULER_POOL_DEFAULTS.allow_cross_prompt_fallback) ? 1 : 0,
         input.intra_tier_strategy ?? SCHEDULER_POOL_DEFAULTS.intra_tier_strategy,
         Number(input.session_queue_max ?? SCHEDULER_POOL_DEFAULTS.session_queue_max),
-        Number(input.session_queue_timeout_ms ?? SCHEDULER_POOL_DEFAULTS.session_queue_timeout_ms),
+        Number(input.session_queue_timeout_ms ?? defaultSessionQueueTimeoutMs(providerScope)),
         Number(input.queue_wait_ms ?? SCHEDULER_POOL_DEFAULTS.queue_wait_ms),
         Number(input.queue_max ?? SCHEDULER_POOL_DEFAULTS.queue_max),
         (input.machine_sticky_enabled ?? SCHEDULER_POOL_DEFAULTS.machine_sticky_enabled) ? 1 : 0,

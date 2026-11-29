@@ -329,6 +329,7 @@ test('D4 strict replacement hygiene: zero legacy fallback/shadow identifiers in 
 
 test('computeAcquireTimeoutMs and computeSwitchTimeoutMs enforce dynamic queueing budgets', () => {
   assert.equal(computeAcquireTimeoutMs({ session_queue_timeout_ms: 60_000, queue_wait_ms: 15_000 }), 77_000)
+  assert.equal(computeAcquireTimeoutMs({ session_queue_timeout_ms: 300_000, queue_wait_ms: 15_000 }), 317_000)
   assert.equal(computeAcquireTimeoutMs({ sessionQueueTimeoutMs: 5_000, queueWaitMs: 2_000 }), 9_000)
   assert.equal(
     computeAcquireTimeoutMs({ sessionQueueTimeoutMs: 5_000, sessionBusyWaitMs: 3_000, queueWaitMs: 1_000 }),

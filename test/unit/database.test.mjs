@@ -281,6 +281,7 @@ test('migration 059 onward preserves the published 9102 ledger, browser state an
       '076_scheduler_center.sql',
       '077_scheduler_pool_prompt_default.sql',
       '078_api_endpoint_body_policy_backfill.sql',
+      '079_openai_session_queue_timeout.sql',
     ])
     assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version < '059' ORDER BY version").all(), ledger)
     for (const table of preservedTables)
@@ -606,6 +607,7 @@ test('migrations 054 and 055 preserve a published fork 054 database and do not r
       '076_scheduler_center.sql',
       '077_scheduler_pool_prompt_default.sql',
       '078_api_endpoint_body_policy_backfill.sql',
+      '079_openai_session_queue_timeout.sql',
     ])
     const { risk_review_enabled, body_policy, owner_user_id, ...after } = db
       .prepare('SELECT * FROM api_endpoints WHERE id = ?')
@@ -728,6 +730,7 @@ test('migration 072 upgrades pre-072 crag_shop_orders in place with NULL activat
       '076_scheduler_center.sql',
       '077_scheduler_pool_prompt_default.sql',
       '078_api_endpoint_body_policy_backfill.sql',
+      '079_openai_session_queue_timeout.sql',
     ])
     assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
     const row = db
@@ -760,7 +763,10 @@ test('migration 078 updates existing endpoint policies once and allows rollback 
     insert.run('ep_caller', 'Caller', 'caller')
     insert.run('ep_persona', 'Persona', 'persona')
 
-    assert.deepEqual(applyMigrations(db, { migrationsDir: src }), ['078_api_endpoint_body_policy_backfill.sql'])
+    assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [
+      '078_api_endpoint_body_policy_backfill.sql',
+      '079_openai_session_queue_timeout.sql',
+    ])
     const policy = db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?')
     assert.equal(policy.get('ep_caller').body_policy, 'caller')
     assert.equal(policy.get('ep_persona').body_policy, 'caller')

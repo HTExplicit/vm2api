@@ -183,6 +183,10 @@ export function defaultSystemPromptModeForProvider(
   return isPromptLockedProvider(scope) ? 'passthrough' : 'inherit_global'
 }
 
+export function defaultSessionQueueTimeoutMs(scope: ProviderScope) {
+  return scope === 'openai' ? 300_000 : POOL_LOCKED_DEFAULTS.session_queue_timeout_ms
+}
+
 export function createDefaultPoolDraft(
   overrides: Partial<SchedulerPoolDraft> = {}
 ): SchedulerPoolDraft {
@@ -205,7 +209,7 @@ export function createDefaultPoolDraft(
       POOL_LOCKED_DEFAULTS.allow_cross_prompt_fallback,
     intra_tier_strategy: POOL_LOCKED_DEFAULTS.intra_tier_strategy,
     session_queue_max: POOL_LOCKED_DEFAULTS.session_queue_max,
-    session_queue_timeout_ms: POOL_LOCKED_DEFAULTS.session_queue_timeout_ms,
+    session_queue_timeout_ms: defaultSessionQueueTimeoutMs(provider_scope),
     queue_wait_ms: POOL_LOCKED_DEFAULTS.queue_wait_ms,
     queue_max: POOL_LOCKED_DEFAULTS.queue_max,
     machine_sticky_enabled: POOL_LOCKED_DEFAULTS.machine_sticky_enabled,
@@ -255,8 +259,7 @@ export function poolToDraft(pool: SchedulerPool): SchedulerPoolDraft {
       pool.session_queue_max ?? POOL_LOCKED_DEFAULTS.session_queue_max
     ),
     session_queue_timeout_ms: Number(
-      pool.session_queue_timeout_ms ??
-        POOL_LOCKED_DEFAULTS.session_queue_timeout_ms
+      pool.session_queue_timeout_ms ?? defaultSessionQueueTimeoutMs(scope)
     ),
     queue_wait_ms: Number(
       pool.queue_wait_ms ?? POOL_LOCKED_DEFAULTS.queue_wait_ms
@@ -418,7 +421,7 @@ export function buildPoolPayload(
       draft.session_queue_timeout_ms,
       SESSION_QUEUE_TIMEOUT_MIN_MS,
       SESSION_QUEUE_TIMEOUT_MAX_MS,
-      POOL_LOCKED_DEFAULTS.session_queue_timeout_ms
+      defaultSessionQueueTimeoutMs(scope)
     ),
     queue_wait_ms: clampInt(
       draft.queue_wait_ms,

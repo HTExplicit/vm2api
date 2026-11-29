@@ -179,7 +179,7 @@ test('PG migrations 011 and 014 optimize usage_logs/request_attempts/account_all
   const mockPool = { connect: async () => client }
 
   const first = await applyPgMigrations(mockPool)
-  assert.equal(first.at(-1), mig014)
+  assert.deepEqual(first.filter((name) => name === mig011 || name === mig014), [mig011, mig014])
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_reqlog_cost_ts')))
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_request_attempt_request')))
   assert.ok(executedSql.some((s) => s.includes('idx_alloc_account_id_desc')))

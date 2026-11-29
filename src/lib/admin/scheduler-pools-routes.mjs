@@ -12,6 +12,7 @@ import { DB_INSTANCE_ID, getDb as getPrimaryDb, isDbOpen } from '../db/database.
 import {
   SCHEDULER_POOL_DEFAULTS,
   SchedulerPoolsRepo,
+  defaultSessionQueueTimeoutMs,
   defaultSystemPromptModeForProvider,
   isPromptLockedProvider,
   normalizeProviderScope,
@@ -398,7 +399,7 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
   const session_queue_timeout_ms =
     raw.session_queue_timeout_ms !== undefined
       ? parseIntInRange(raw.session_queue_timeout_ms, 1000, 300_000, 'session_queue_timeout_ms')
-      : (existing?.session_queue_timeout_ms ?? SCHEDULER_POOL_DEFAULTS.session_queue_timeout_ms)
+      : (existing?.session_queue_timeout_ms ?? defaultSessionQueueTimeoutMs(provider_scope))
   const queue_wait_ms =
     raw.queue_wait_ms !== undefined
       ? parseIntInRange(raw.queue_wait_ms, 0, 60_000, 'queue_wait_ms')

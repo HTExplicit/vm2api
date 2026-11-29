@@ -41,6 +41,7 @@ import {
   isAntigravityRoutedModel,
   isBlockedUpstreamGeminiModel,
 } from './model-catalog.mjs'
+import { codexClientCatalog } from '../protocol/codex-client-catalog.mjs'
 import { normalizeGeminiOAuthImport } from './oauth-import.mjs'
 import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
 import { isGeminiProtocolAllowed } from './routing-config.mjs'
@@ -2683,6 +2684,9 @@ export function createGeminiPublicHandler({
             )
           }
           return json(res, 200, singleModelGet.version === 'v1beta' ? googleModelEntry(hit) : hit)
+        }
+        if (['/v1/models', '/models'].includes(url.pathname) && url.searchParams.has('client_version')) {
+          return json(res, 200, codexClientCatalog(poolFilteredList, { clientVersion: url.searchParams.get('client_version') }))
         }
         return json(res, 200, googleModels ? formatGoogleModelList(poolFilteredList.data) : poolFilteredList)
       } catch (error) {

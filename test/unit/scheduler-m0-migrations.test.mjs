@@ -30,6 +30,28 @@ const PG_009 = path.join(ROOT, 'src/lib/db/pg/pg-migrations/009_scheduler_pool_p
 const GUARD_SCRIPT = path.join(ROOT, 'deploy/bluegreen/migration-guard.mjs')
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 
+test('079 SQLite migration changes only pure OpenAI pool waits and increments changed rows once', (t) => {
+  const old = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pre079-'))
+  t.after(() => fs.rmSync(old, { recursive: true }))
+  for (const file of fs.readdirSync(SQLITE_MIG_DIR)) {
+    if (/^\d+.*\.sql$/.test(file) && file.slice(0, 3) < '079') fs.copyFileSync(path.join(SQLITE_MIG_DIR, file), path.join(old, file))
+  }
+  const db = new DatabaseSync(':memory:')
+  try {
+    applyMigrations(db, { migrationsDir: old })
+    const insert = db.prepare('INSERT INTO scheduler_pools (id, slug, name, provider_scope, session_queue_timeout_ms, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    for (const [id, scope, ms] of [['a', 'openai', 120000], ['b', 'openai', 300000], ['c', 'mixed', 60000]]) {
+      insert.run(id, id, id, scope, ms, 'old', 'old')
+    }
+    applyMigrations(db, { migrationsDir: SQLITE_MIG_DIR })
+    applyMigrations(db, { migrationsDir: SQLITE_MIG_DIR })
+    assert.deepEqual(db.prepare('SELECT session_queue_timeout_ms, config_version FROM scheduler_pools ORDER BY id').all()
+      .map((row) => [row.session_queue_timeout_ms, row.config_version]), [[300000, 2], [300000, 1], [60000, 1]])
+  } finally {
+    db.close()
+  }
+})
+
 const NEW_TABLES = [
   'scheduler_pools',
   'scheduler_pool_members',
@@ -79,6 +101,7 @@ test('SQLite 076 upgrades pre-076 DB cleanly, preserves existing api_keys, and e
     '076_scheduler_center.sql',
     '077_scheduler_pool_prompt_default.sql',
     '078_api_endpoint_body_policy_backfill.sql',
+    '079_openai_session_queue_timeout.sql',
   ])
 
   // Re-applying is idempotent
@@ -748,7 +771,11 @@ test('077 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
   ).run('pool_openai_pt', 'openai-pt', 'OpenAI Pool', now, now)
 
   const applied = applyMigrations(db)
-  assert.deepEqual(applied, ['077_scheduler_pool_prompt_default.sql', '078_api_endpoint_body_policy_backfill.sql'])
+  assert.deepEqual(applied, [
+    '077_scheduler_pool_prompt_default.sql',
+    '078_api_endpoint_body_policy_backfill.sql',
+    '079_openai_session_queue_timeout.sql',
+  ])
 
   const modeOf = (id) =>
     db.prepare('SELECT system_prompt_mode FROM scheduler_pools WHERE id = ?').get(id).system_prompt_mode
@@ -862,8 +889,20 @@ test('PostgreSQL 012 backfills body policies and 014 preserves the published led
   const ledger = async () => (await pool.query("SELECT * FROM schema_migrations WHERE version <= '013' ORDER BY version")).rows
   const before = await ledger()
 
-  assert.deepEqual(await applyPgMigrations(pool), ['014_optimize_usage_logs_and_attempts_indexes.sql'])
+  await pool.query(`INSERT INTO scheduler_pools
+    (id, slug, name, provider_scope, session_queue_timeout_ms, created_at, updated_at)
+    VALUES ('a', 'a', 'a', 'openai', 120000, 'old', 'old'),
+           ('b', 'b', 'b', 'openai', 300000, 'old', 'old'),
+           ('c', 'c', 'c', 'mixed', 60000, 'old', 'old')`)
+  assert.deepEqual(await applyPgMigrations(pool), [
+    '014_optimize_usage_logs_and_attempts_indexes.sql',
+    '015_openai_session_queue_timeout.sql',
+  ])
   assert.deepEqual(await applyPgMigrations(pool), [])
+  const waits = await pool.query('SELECT session_queue_timeout_ms, config_version::integer AS config_version FROM scheduler_pools ORDER BY id')
+  assert.deepEqual(waits.rows.map((row) => [row.session_queue_timeout_ms, row.config_version]), [
+    [300000, 2], [300000, 1], [60000, 1],
+  ])
   assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: oldDir }), [])
   assert.deepEqual(await ledger(), before)
   assert.deepEqual(await policies(), [

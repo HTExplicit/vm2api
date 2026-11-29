@@ -14,6 +14,7 @@ import {
 import { readCodexAccounts } from '../vm/codex-slot.mjs'
 import { clearOpenAIAccountHold, openAIAccountHold } from '../pool/openai-account-runtime.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
+import { sanitizeCodexCatalogMetadata } from '../protocol/codex-models.mjs'
 import { withVmLock } from '../vm/vm-file.mjs'
 import { createProxyAgent } from '../vm/proxy-agent.mjs'
 import { resolveSlotOAuthProxy } from '../vm/proxy-resolve.mjs'
@@ -548,7 +549,12 @@ export class CodexSiwcService {
     if (!Array.isArray(models)) throw issue('siwc_catalog_unavailable', 'OpenAI 返回的 SIWC 模型目录无效。', 503)
     const catalog = models
       .filter((row) => typeof row?.slug === 'string' && row.slug)
-      .map((row) => ({ id: row.slug, name: row.display_name || row.slug, visible: row.visibility === 'list' }))
+      .map((row) => ({
+        id: row.slug,
+        name: row.display_name || row.slug,
+        visible: row.visibility === 'list',
+        catalog: sanitizeCodexCatalogMetadata(row),
+      }))
     return this.locked(vmId, () => {
       const current = this.read(vmId)
       if (current?.revision !== record.revision || !sameSiwcOwner(current.owner, this.slot(vmId).owner)) {

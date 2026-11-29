@@ -28,6 +28,7 @@ export type FailureDiagnostics =
       component: 'codex-siwc'
       upstreamRequestId: string | null
       upstreamHttpStatus: number | null
+      responseErrorStatus?: number
       responseCommitted: boolean
     }
 

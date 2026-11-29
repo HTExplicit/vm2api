@@ -190,6 +190,7 @@ test('pools CRUD enforces v4 locked defaults, filters, prompt rules, and fallbac
       provider_scope: 'openai',
     })
     assert.equal(cOpenaiDefault.status, 201)
+    assert.equal(cOpenaiDefault.body.data.pool.session_queue_timeout_ms, 300_000)
     assert.equal(cOpenaiDefault.body.data.pool.system_prompt_mode, 'passthrough')
 
     for (const scope of ['anthropic', 'mixed', 'api']) {
@@ -198,6 +199,7 @@ test('pools CRUD enforces v4 locked defaults, filters, prompt rules, and fallbac
         provider_scope: scope,
       })
       assert.equal(createdDefault.status, 201, scope)
+      assert.equal(createdDefault.body.data.pool.session_queue_timeout_ms, 60_000, scope)
       assert.equal(createdDefault.body.data.pool.system_prompt_mode, 'inherit_global', scope)
     }
 

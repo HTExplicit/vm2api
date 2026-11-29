@@ -6,7 +6,7 @@ import { once } from 'node:events'
 import { WebSocket } from 'ws'
 import os from 'node:os'
 import path from 'node:path'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import { beforeEach, test } from 'node:test'
 import { Response } from 'node-fetch'
 import { CodexSiwcService, SIWC_REDIRECT_URI, SIWC_RESOURCE } from '../../src/lib/oauth/codex-siwc.mjs'
@@ -19,7 +19,8 @@ import {
   syncGptIdsIntoPolicy,
 } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { openAIAccountHold, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
-import { summarizeVm, getVm, persistCodexUsage } from '../../src/lib/vm/vm-registry.mjs'
+import { summarizeVm, getVm, listVms, persistCodexUsage } from '../../src/lib/vm/vm-registry.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { codexCredentialPath, readCodexAccounts, writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 import { writeCodexSiwc } from '../../src/lib/vm/codex-siwc-store.mjs'
 import { resolveTestModels, runVmTestChat } from '../../src/lib/admin/vm-test-chat.mjs'
@@ -145,7 +146,7 @@ function fixture(t, extra, { catalogModel = model } = {}) {
         )
         const subject = {
           'changed-subject': 'another-siwc-subject',
-          'legacy-subject': 'subject-' + vm.id,
+          'legacy-subject': 'subject-' + exit.vmId,
         }[code]
         return jsonResponse({
           access_token: 'mock-access',
@@ -158,8 +159,8 @@ function fixture(t, extra, { catalogModel = model } = {}) {
             aud: 'oaiapp_mock',
             nonce: authorize.searchParams.get('nonce'),
             exp: Math.floor(now / 1000) + 3600,
-            sub: subject || 'siwc-subject-' + vm.id,
-            email: code === 'wrong-account' ? 'someone-else@example.com' : vm.id.toUpperCase() + '@example.com',
+            sub: subject || 'siwc-subject-' + exit.vmId,
+            email: code === 'wrong-account' ? 'someone-else@example.com' : exit.vmId.toUpperCase() + '@example.com',
             email_verified: code !== 'unverified-email',
             ...(code === 'wrong-workspace' ? { [authClaim]: { chatgpt_account_id: 'another-workspace' } } : {}),
           }),
@@ -171,7 +172,7 @@ function fixture(t, extra, { catalogModel = model } = {}) {
       }
       assert.equal(url, SIWC_RESOURCE + '/responses')
       assert.match(init.headers.authorization, /^Bearer (mock|new)-access$/)
-      return inference(JSON.parse(init.body))
+      return inference(JSON.parse(init.body), exit.vmId, init)
     },
   }
   const siwc = new CodexSiwcService(options)
@@ -190,17 +191,17 @@ function fixture(t, extra, { catalogModel = model } = {}) {
     setInference: (fn) => {
       inference = fn
     },
-    async start() {
-      const session = await siwc.start(vm.id)
+    async start(vmId = vm.id) {
+      const session = await siwc.start(vmId)
       authorize = new URL(session.auth_url)
       return session
     },
     callback(session, code = 'auth-code', client = '&client_id=oaiapp_mock') {
       return SIWC_REDIRECT_URI + '?state=' + session.session_id + '&code=' + code + client
     },
-    async bind() {
-      const session = await this.start()
-      return siwc.finish(vm.id, session.session_id, this.callback(session))
+    async bind(vmId = vm.id) {
+      const session = await this.start(vmId)
+      return siwc.finish(vmId, session.session_id, this.callback(session))
     },
   }
 }
@@ -522,9 +523,9 @@ const routing = {
   failover: { max_same_account_retries: 0 },
 }
 
-async function infer(f, protocol, partial, { pin = f.vm.id, native, extraRouting = routing } = {}) {
+async function infer(f, protocol, partial, { pin = f.vm.id, native, extraRouting = routing, schedulerRuntime, key } = {}) {
   const body = { model, ...partial }
-  const req = { headers: pin ? { 'x-kin-vm': pin } : {}, apiKeyKind: 'master' }
+  const req = { headers: pin ? { 'x-kin-vm': pin } : {}, apiKeyKind: key ? 'managed' : 'master', apiKeyRecord: key }
   const logBag = {}
   const res = {
     headersSent: false,
@@ -551,7 +552,7 @@ async function infer(f, protocol, partial, { pin = f.vm.id, native, extraRouting
     projectRoot: f.root,
     routing: extraRouting,
     siwc: f.siwc,
-    schedulerRuntime: createMockSchedulerRuntime({ projectRoot: f.root }),
+    schedulerRuntime: schedulerRuntime || createMockSchedulerRuntime({ projectRoot: f.root }),
     ops: {
       writeCodexKernelConfig: () => (native ? null : assert.fail('native Codex configuration')),
       ensureCodexKernel: async () => ({ ok: true }),
@@ -756,12 +757,14 @@ test('SIWC search respects the scheduler, slot model allowlist, and key and owne
   assert.equal((await searchOnSlot(f, { pin: f.vm.id })).payload.error.code, 'vm_stopped')
 })
 
-test('an uncommitted SIWC 429 allows another eligible slot, with Retry-After applied to the first slot', async (t) => {
+test('an uncommitted SIWC 429 switches only to another SIWC slot and holds the first slot', async (t) => {
   const f = fixture(t)
   await f.bind()
-  slot(f.root, 'z-ordinary')
-  f.setInference(() =>
-    sse(
+  slot(f.root, 'b-ordinary')
+  slot(f.root, 'c-siwc')
+  await f.bind('c-siwc')
+  f.setInference((_body, vmId) =>
+    vmId === 'c-siwc' ? sse([completion('resp_second')]) : sse(
       [
         { type: 'response.created', response: { id: 'limited', model } },
         {
@@ -772,25 +775,108 @@ test('an uncommitted SIWC 429 allows another eligible slot, with Retry-After app
       { 'retry-after': '15' },
     ),
   )
-  const swaps = []
   const result = await infer(
     f,
     'openai.responses',
     { input: 'hello', stream: false },
     {
       pin: null,
-      native: async ({ exec }) => {
-        swaps.push(exec.vmId)
-        return { ok: true, status: 200, body: completion('resp_ordinary').response }
-      },
     },
   )
-  assert.deepEqual(swaps, ['z-ordinary'])
+  assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId), [f.vm.id, 'c-siwc'])
+  assert.equal(result.payload.id, 'resp_second')
+  assert.equal(result.logBag.attempt_count, 2)
   assert.equal(result.status, 200)
   assert.equal(openAIAccountHold(f.vm.id).reason, 'siwc_rate_limited')
   assert.equal(f.siwc.view(f.vm.id).enabled, true)
   await f.siwc.setEnabled(f.vm.id, false)
   assert.equal(openAIAccountHold(f.vm.id), null)
+})
+
+test('SIWC candidate exhaustion preserves the real upstream 429 and does not wait for a busy slot', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'b-ordinary')
+  slot(f.root, 'c-siwc', { max_concurrency: 1 })
+  await f.bind('c-siwc')
+  f.setInference(() => new Response(JSON.stringify({ error: { code: 'subscription_sharing_usage_limit_exceeded', message: 'limit' } }), {
+    status: 429, headers: { 'retry-after': '37' },
+  }))
+  const switches = []
+  const runtime = createMockSchedulerRuntime({ projectRoot: f.root, onSwitch: ({ body }) => switches.push(body.next_attempt) })
+  const busy = await runtime.acquireNode({ nodeTypes: ['codex_vm'], pinNodeKey: 'codex_vm:c-siwc', model })
+  const request = { input: 'hello', stream: false }
+  const result = await infer(f, 'openai.responses', request, { pin: null, schedulerRuntime: runtime })
+  assert.equal(result.status, 429)
+  assert.equal(result.headers['retry-after'], '37')
+  assert.equal(result.logBag.attempt_count, 1)
+  assert.equal(switches[0].noQueue, true)
+  await runtime.releaseLease(busy.lease_id, { outcome: 'ok' })
+  resetOpenAIAccountRuntime()
+  const confined = await infer(f, 'openai.responses', request, {
+    pin: null, key: { group_type: 'openai', allowed_vms: [f.vm.id, 'b-ordinary'] },
+  })
+  assert.equal(confined.status, 429)
+  assert.equal(confined.payload.error.code, result.payload.error.code)
+  resetOpenAIAccountRuntime()
+  const pinned = await infer(f, 'openai.responses', request)
+  assert.equal(pinned.status, 429)
+  assert.equal(pinned.headers['retry-after'], '37')
+  assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId), Array(3).fill(f.vm.id))
+})
+
+test('a candidate switched to ordinary OAuth after reservation is skipped before dispatch', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  for (const id of ['b-siwc', 'c-siwc']) {
+    slot(f.root, id)
+    await f.bind(id)
+  }
+  const runtime = createMockSchedulerRuntime({
+    projectRoot: f.root,
+    onAcquire({ rec }) {
+      if (rec.nodeId === 'b-siwc') writeCodexSiwc(f.root, rec.nodeId, { ...f.siwc.read(rec.nodeId), enabled: false })
+    },
+  })
+  f.setInference((_body, id) => id === f.vm.id
+    ? jsonResponse({ error: { code: 'subscription_sharing_usage_limit_exceeded' } }, 429)
+    : sse([completion('resumed')]))
+  const result = await infer(f, 'openai.responses', { input: 'retry', stream: false }, { pin: null, schedulerRuntime: runtime })
+  assert.equal(result.payload.id, 'resumed')
+  assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId), [f.vm.id, 'c-siwc'])
+  assert.equal(result.logBag.attempt_count, 2)
+})
+
+test('Rust switches a live SIWC lease to the newly available SIWC account in a mixed pool', {
+  skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const rt = createSchedulerRuntime({
+    cfg: { paths: { data: f.root, project: f.root } },
+    getVms: () => listVms(f.root), getRoutingConfig: () => routing, telemetryIntervalMs: 0,
+    clientOptions: { binPath: process.env.KIN_SCHEDULER_BIN, socketPath: path.join(f.root, 'run', 'scheduler.sock'),
+      tokenPath: path.join(f.root, 'run', 'scheduler.token'), capFile: path.join(f.root, 'run', 'cap.json'), manageProcess: true },
+  })
+  try {
+    await rt.start({ waitMs: 5000, startLoops: false })
+    f.setInference(async (_body, id) => {
+      if (id !== f.vm.id) return sse([completion('rust-siwc-retry')])
+      slot(f.root, 'b-ordinary')
+      slot(f.root, 'c-siwc')
+      await f.bind('c-siwc')
+      await rt.syncConfigNow('new_accounts')
+      await rt.pushTelemetryNow()
+      return jsonResponse({ error: { code: 'subscription_sharing_usage_limit_exceeded' } }, 429)
+    })
+    const result = await infer(f, 'openai.responses', { input: 'hi', stream: false }, { pin: null, schedulerRuntime: rt })
+    assert.equal(result.status, 200, JSON.stringify(result.payload))
+    assert.equal(result.payload.id, 'rust-siwc-retry')
+    assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId), [f.vm.id, 'c-siwc'])
+    assert.equal(result.logBag.attempt_count, 2)
+  } finally {
+    await rt.shutdown({ drain: false, stopProcess: true })
+  }
 })
 
 test('partial SIWC streams never hop to native Codex or synthesize a completed response', async (t) => {
@@ -808,6 +894,90 @@ test('partial SIWC streams never hop to native Codex or synthesize a completed r
   assert.match(result.text, /siwc_upstream_stream_incomplete/)
   assert.doesNotMatch(result.text, /response.completed/)
   assert.equal(result.logBag.final_state, 'incomplete')
+})
+
+test('a SIWC rate limit after a text delta ends the stream on the original slot', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'b-siwc')
+  await f.bind('b-siwc')
+  f.setInference(() => sse([
+    { type: 'response.output_text.delta', delta: 'already sent' },
+    { type: 'response.failed', response: { error: { code: 'subscription_sharing_usage_limit_exceeded' } } },
+  ]))
+  const before = Date.now()
+  const result = await infer(f, 'openai.responses', { input: 'hi', stream: true }, { pin: null })
+  assert.match(result.text, /already sent/)
+  assert.match(result.text, /response.failed/)
+  assert.doesNotMatch(result.text, /response.completed/)
+  assert.equal(result.logBag.attempt_count, 1)
+  assert.equal(result.logBag.failure_diagnostics.responseErrorStatus, 429)
+  const until = openAIAccountHold(f.vm.id).until
+  assert.ok(until >= before + 60_000 && until <= Date.now() + 60_000)
+})
+
+test('SIWC reports the location of unsupported tools and replay items without sending or penalizing a slot', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const runtime = createMockSchedulerRuntime({ projectRoot: f.root })
+  for (const [body, param] of [
+    [{ tools: [{ type: 'tool_search', execution: 'client' }] }, 'tools[0]'],
+    [{ tools: [{ type: 'namespace', name: 'ns', tools: [{ type: 'image_generation' }] }] }, 'tools[0].tools[0]'],
+    [{ input: [{ type: 'tool_search_call' }] }, 'input[0]'],
+    [{ input: [{ role: 'user', content: 'hi' }, { type: 'tool_search_output' }] }, 'input[1]'],
+    [{ input: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'AA==', format: 'wav' } }] }] }, 'input[0].content[0]'],
+  ]) {
+    const result = await infer(f, 'openai.responses', { input: 'hello', stream: false, ...body }, { schedulerRuntime: runtime })
+    assert.equal(result.status, 400)
+    assert.equal(result.payload.error.param, param)
+    assert.equal(result.logBag.attempt_count, 0)
+    assert.equal(result.logBag.upstream_status, null)
+  }
+  assert.equal(runtime.failures.length, 0)
+  assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 0)
+})
+
+test('SIWC carries one cache identity on the wire and collapses the last nonblank effort', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const input = [
+    { type: 'configuration_update', reasoning: { effort: ' High ' } },
+    { type: 'configuration_update', reasoning: { effort: 10 } },
+    { type: 'configuration_update', reasoning: { effort: '   ' } },
+    { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,AA==' }] },
+  ]
+  const result = await infer(f, 'openai.responses', { input, prompt_cache_key: 'session-for-cpa', stream: false }, {
+    extraRouting: { ...routing, sticky: { outbound_session: 'passthrough' } },
+  })
+  assert.equal(result.status, 200)
+  const { init } = f.hits.find(({ url }) => url.endsWith('/responses'))
+  const sent = JSON.parse(init.body)
+  assert.equal(sent.reasoning.effort, 'high')
+  assert.ok(sent.input.every((item) => item.type !== 'configuration_update'))
+  assert.equal(sent.input.at(-1).content[0].type, 'input_image')
+  assert.equal(sent.prompt_cache_key, 'session-for-cpa')
+  assert.equal(init.headers.session_id, sent.prompt_cache_key)
+  assert.equal(init.headers['x-client-request-id'], sent.prompt_cache_key)
+})
+
+test('SIWC separates HTTP 200 from a terminal SSE error and gives an explicit status precedence', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  for (const [code, status, expected] of [
+    ['subscription_sharing_route_not_supported', null, 403],
+    ['chatpass_v2_scope_not_authorized', null, 403],
+    ['chatpass_v2_invalid_authorization_context', null, 403],
+    ['chatpass_v2_scope_not_authorized', 422, 422],
+  ]) {
+    f.setInference(() => sse([{ type: 'response.failed', response: { error: { code, status_code: status, param: 'scope' } } }]))
+    const result = await infer(f, 'openai.responses', { input: 'hello', stream: false })
+    assert.equal(result.status, expected)
+    assert.equal(result.payload.error.code, code)
+    assert.equal(result.payload.error.param, 'scope')
+    assert.equal(result.logBag.upstream_status, 200)
+    assert.equal(result.logBag.failure_diagnostics.responseErrorStatus, expected)
+    assert.equal(result.logBag.attempt_count, 1)
+  }
 })
 
 test('the account model directory constrains inference and the panel test catalog', async (t) => {
@@ -979,7 +1149,7 @@ test('custom tools keep the public Chat shape and full upstream call history', a
   assert.match(stream.text, /"custom":\{"input":"hello again"\}/)
 })
 
-async function listenGateway(t, f, { upstreamTransport, codexOps, logs = [], maxBodyBytes = 1024 * 1024 } = {}) {
+async function listenGateway(t, f, { upstreamTransport, codexOps, logs = [], maxBodyBytes = 1024 * 1024, schedulerRuntime } = {}) {
   const routingWithWs = {
     ...routing,
     websocket: { enabled: true },
@@ -1009,7 +1179,7 @@ async function listenGateway(t, f, { upstreamTransport, codexOps, logs = [], max
     paths: { project: f.root, data: f.root },
   }
   const { handleProtocol } = createHandleProtocol({
-    schedulerRuntime: createMockSchedulerRuntime({ projectRoot: f.root }),
+    schedulerRuntime: schedulerRuntime || createMockSchedulerRuntime({ projectRoot: f.root }),
     json,
     requireAuth,
     cfg,
@@ -1044,7 +1214,10 @@ async function listenGateway(t, f, { upstreamTransport, codexOps, logs = [], max
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  t.after(() => new Promise((resolve) => server.close(resolve)))
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve)
+    server.closeAllConnections()
+  }))
   return '127.0.0.1:' + server.address().port
 }
 
@@ -1062,6 +1235,112 @@ function wsTurn(socket, body) {
     socket.on('message', onMessage)
     socket.send(JSON.stringify({ type: 'response.create', ...body }))
   })
+}
+
+test('WebSocket continuation replays the same history on the next SIWC slot after a pre-output 429', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'b-ordinary')
+  slot(f.root, 'c-siwc')
+  await f.bind('c-siwc')
+  const calls = []
+  f.setInference((body, vmId) => {
+    calls.push({ vmId, input: body.input })
+    if (calls.length === 2) return jsonResponse({ error: { code: 'subscription_sharing_usage_limit_exceeded' } }, 429)
+    return sse([completion('resp_' + calls.length)])
+  })
+  const schedulerRuntime = createMockSchedulerRuntime({ projectRoot: f.root, stickyEnabled: true })
+  const host = await listenGateway(t, f, { schedulerRuntime })
+  const socket = new WebSocket('ws://' + host + '/v1/responses', { headers: { 'x-session-id': 'ws-siwc-retry' } })
+  try {
+    await once(socket, 'open')
+    assert.equal((await wsTurn(socket, { model, input: 'first' })).at(-1).response.id, 'resp_1')
+    const reply = await wsTurn(socket, { model, previous_response_id: 'resp_1', input: 'second' })
+    assert.equal(reply.at(-1).response.id, 'resp_3')
+    assert.deepEqual(calls.map((c) => c.vmId), [f.vm.id, f.vm.id, 'c-siwc'])
+    assert.deepEqual(calls[1].input, calls[2].input)
+    assert.deepEqual(calls[2].input.map((item) => item.role), ['user', 'assistant', 'user'])
+  } finally {
+    socket.terminate()
+  }
+})
+
+test('disconnecting while waiting for a shared SIWC grant releases the lease before renewal finishes', { timeout: 5000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const started = Promise.withResolvers()
+  const shared = Promise.withResolvers()
+  const released = Promise.withResolvers()
+  const access = f.siwc.access.bind(f.siwc)
+  f.siwc.access = () => { started.resolve(); return shared.promise }
+  const runtime = createMockSchedulerRuntime({ projectRoot: f.root, onRelease: ({ payload }) => released.resolve(payload) })
+  const host = await listenGateway(t, f, { schedulerRuntime: runtime })
+  const abort = new AbortController()
+  const request = fetch('http://' + host + '/v1/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, input: 'waiting' }), signal: abort.signal,
+  })
+  try {
+    await started.promise
+    abort.abort()
+    await request.catch(() => {})
+    assert.equal((await released.promise).outcome, 'aborted')
+    assert.equal(runtime.activeLeases.size, 0)
+    assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 0)
+  } finally {
+    shared.resolve(await access(f.vm.id))
+  }
+})
+
+for (const transport of ['http', 'websocket']) {
+  for (const emitted of [false, true]) {
+    test(`SIWC ${transport} cancellation ${emitted ? 'after' : 'before'} output releases the session without cooldown`, { timeout: 5000 }, async (t) => {
+      const f = fixture(t)
+      await f.bind()
+      const started = Promise.withResolvers()
+      const released = Promise.withResolvers()
+      const runtime = createMockSchedulerRuntime({
+        projectRoot: f.root, sessionGate: true,
+        onRelease: ({ payload }) => released.resolve(payload),
+      })
+      const host = await listenGateway(t, f, { schedulerRuntime: runtime })
+      f.setInference((_body, _slot, init) => {
+        const pending = new PassThrough()
+        init.signal.addEventListener('abort', () => pending.destroy(new Error('client disconnected')), { once: true })
+        if (emitted) pending.write('data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+        started.resolve()
+        return new Response(pending, { headers: { 'content-type': 'text/event-stream' } })
+      })
+      const body = { model, input: 'run', stream: true }
+      const headers = { 'content-type': 'application/json', 'x-session-id': 'same-siwc-session' }
+      const url = 'http://' + host + '/v1/responses'
+      if (transport === 'http') {
+        const abort = new AbortController()
+        const reply = fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: abort.signal })
+        await started.promise
+        if (emitted) await (await reply).body.getReader().read()
+        abort.abort()
+        await reply.catch(() => {})
+      } else {
+        const socket = new WebSocket('ws://' + host + '/v1/responses', { headers })
+        try {
+          await once(socket, 'open')
+          const feedback = emitted ? once(socket, 'message') : started.promise
+          socket.send(JSON.stringify({ ...body, type: 'response.create' }))
+          await feedback
+        } finally {
+          socket.terminate()
+        }
+      }
+      f.setInference(() => sse([completion('continued')]))
+      const resumed = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }) })
+      assert.equal((await released.promise).outcome, 'aborted')
+      assert.equal((await resumed.json()).id, 'continued')
+      assert.equal(runtime.activeLeases.size, 0)
+      assert.equal(runtime.failures.length, 0)
+      assert.equal(openAIAccountHold(f.vm.id), null)
+    })
+  }
 }
 
 test('SIWC locally acknowledges chained WebSocket prewarms and sends only the generating continuation', {
