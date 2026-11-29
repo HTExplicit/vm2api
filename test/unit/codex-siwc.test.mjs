@@ -926,15 +926,50 @@ test('SIWC reports the location of unsupported tools and replay items without se
     [{ input: [{ type: 'tool_search_call' }] }, 'input[0]'],
     [{ input: [{ role: 'user', content: 'hi' }, { type: 'tool_search_output' }] }, 'input[1]'],
     [{ input: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'AA==', format: 'wav' } }] }] }, 'input[0].content[0]'],
+    [{ input: [{ type: 'agent_message', content: [] }] }, 'input[0].content'],
+    [{ input: [{ type: 'agent_message', content: [{ type: 'input_text', text: '  ' }] }] }, 'input[0].content'],
+    [{ input: [{ type: 'agent_message', content: [{ type: 'input_text', text: null }] }] }, 'input[0].content[0]'],
+    [{ input: [{ type: 'agent_message', content: [{ type: 'input_image' }] }] }, 'input[0].content[0]'],
+    [
+      { input: [{ type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: 'opaque' }] }] },
+      'input[0].content[0]',
+    ],
   ]) {
     const result = await infer(f, 'openai.responses', { input: 'hello', stream: false, ...body }, { schedulerRuntime: runtime })
     assert.equal(result.status, 400)
+    assert.equal(result.payload.error.code, 'siwc_unsupported_capability')
     assert.equal(result.payload.error.param, param)
     assert.equal(result.logBag.attempt_count, 0)
     assert.equal(result.logBag.upstream_status, null)
   }
   assert.equal(runtime.failures.length, 0)
   assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 0)
+})
+
+test('SIWC converts a plaintext V2 task in place and preserves surrounding tool history', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const content = [
+    { type: 'input_text', text: 'Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n' },
+    { type: 'input_text', text: '  Review the parser and reply with 子任务完成。\n' },
+  ]
+  const task = { type: 'agent_message', id: 'amsg_1', author: '/root', recipient: '/root/worker', content }
+  const call = {
+    type: 'function_call',
+    namespace: 'collaboration',
+    name: 'spawn_agent',
+    call_id: 'call_spawn',
+    arguments: '{"message":"Review the parser"}',
+    encrypted_function_args: [],
+  }
+  const output = { type: 'function_call_output', call_id: 'call_spawn', output: '{"task_name":"/root/worker"}' }
+  const ordinary = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Delegate a review' }] }
+  const result = await infer(f, 'openai.responses', { input: [ordinary, call, output, task], stream: false })
+
+  assert.equal(result.status, 200)
+  assert.equal(result.logBag.via, 'codex-siwc')
+  const { init } = f.hits.find(({ url }) => url.endsWith('/responses'))
+  assert.deepEqual(JSON.parse(init.body).input, [ordinary, call, output, { type: 'message', role: 'user', content }])
 })
 
 test('SIWC carries one cache identity on the wire and collapses the last nonblank effort', async (t) => {
@@ -1282,6 +1317,53 @@ function wsTurn(socket, body) {
     socket.send(JSON.stringify({ type: 'response.create', ...body }))
   })
 }
+
+test('SIWC replays V2 messages and rejects encrypted WebSocket input', { timeout: 5000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const sent = []
+  f.setInference((body) => {
+    sent.push(body)
+    return sse([completion('resp_agent_' + sent.length)])
+  })
+  const host = await listenGateway(t, f)
+  const socket = new WebSocket('ws://' + host + '/v1/responses', { headers: { 'x-session-id': 'ws-siwc-agent' } })
+  const task = {
+    type: 'agent_message',
+    author: '/root',
+    recipient: '/root/worker',
+    content: [{ type: 'input_text', text: 'Review the parser' }],
+  }
+  try {
+    await once(socket, 'open')
+    const first = (await wsTurn(socket, { model, input: [task] })).at(-1)
+    assert.equal(first.type, 'response.completed')
+    const previous_response_id = first.response.id
+    const encrypted = {
+      ...task,
+      content: [...task.content, { type: 'encrypted_content', encrypted_content: 'opaque-agent-payload' }],
+    }
+    const rejected = (await wsTurn(socket, { model, previous_response_id, input: [encrypted] })).at(-1)
+    assert.equal(rejected.type, 'error')
+    assert.equal(rejected.status, 400)
+    assert.equal(rejected.error.code, 'siwc_unsupported_capability')
+    assert.equal(rejected.error.param, 'input[2].content[1]')
+    assert.doesNotMatch(rejected.error.message, /opaque-agent-payload|Review the parser/)
+    assert.equal(sent.length, 1)
+
+    const followup = [{ type: 'input_text', text: 'Check the error path too' }]
+    const next = (await wsTurn(socket, { model, previous_response_id, input: [{ ...task, content: followup }] })).at(-1)
+    assert.equal(next.type, 'response.completed')
+    assert.deepEqual(sent[0].input, [{ type: 'message', role: 'user', content: task.content }])
+    assert.deepEqual(sent[1].input, [
+      ...sent[0].input,
+      ...first.response.output,
+      { type: 'message', role: 'user', content: followup },
+    ])
+  } finally {
+    socket.terminate()
+  }
+})
 
 test('WebSocket continuation replays the same history on the next SIWC slot after a pre-output 429', async (t) => {
   const f = fixture(t)

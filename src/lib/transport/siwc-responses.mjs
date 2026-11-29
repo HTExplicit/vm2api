@@ -62,6 +62,21 @@ function unsupportedTool(tools, path) {
   return null
 }
 
+function agentMessageProblem(content, param) {
+  let hasText = false
+  if (Array.isArray(content)) {
+    for (const [index, part] of content.entries()) {
+      const partParam = `${param}[${index}]`
+      if (part?.type === 'encrypted_content') return unsupportedItem(partParam, 'encrypted_content')
+      if (part?.type !== 'input_text' || typeof part.text !== 'string') {
+        return { param: partParam, message: 'SIWC 子代理消息的内容项必须是 input_text。' }
+      }
+      if (part.text.trim()) hasText = true
+    }
+  }
+  return hasText ? null : { param, message: 'SIWC 子代理消息需要至少一段非空文本。' }
+}
+
 export function siwcRequestProblem(body, nativeOnly = false) {
   if (nativeOnly) return { message: 'SIWC 槽位不支持此专用接口。' }
   if (body?.previous_response_id) {
@@ -77,6 +92,10 @@ export function siwcRequestProblem(body, nativeOnly = false) {
     if (['tool_search_call', 'tool_search_output', 'input_audio'].includes(item?.type)) return unsupportedItem(param, item.type)
     if (item?.type === 'additional_tools') {
       const problem = unsupportedTool(item.tools, param + '.tools')
+      if (problem) return problem
+    }
+    if (item?.type === 'agent_message') {
+      const problem = agentMessageProblem(item.content, param + '.content')
       if (problem) return problem
     }
     for (const field of ['content', 'output']) {
@@ -101,7 +120,16 @@ export function formatSiwcBody(body, outboundSessionId) {
       item?.type === 'configuration_update' && typeof item.reasoning?.effort === 'string' && item.reasoning.effort.trim(),
     )
     if (update) next.reasoning = { ...next.reasoning, effort: update.reasoning.effort.trim().toLowerCase() }
-    next.input = next.input.filter((item) => item?.type !== 'configuration_update')
+    next.input = next.input
+      .filter((item) => item?.type !== 'configuration_update')
+      .map((item) => {
+        if (item?.type !== 'agent_message') return item
+        return {
+          type: 'message',
+          role: 'user',
+          content: item.content.map(({ text }) => ({ type: 'input_text', text })),
+        }
+      })
   }
   if (Array.isArray(next.tools)) {
     const flat = next.tools.filter((tool) => tool?.type === 'function' || tool?.type === 'custom')
