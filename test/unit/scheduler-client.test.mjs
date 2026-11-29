@@ -785,6 +785,65 @@ test('Codex lease counts reach the account list and scoped live stream through f
   assert.deepEqual(rt.client.codexRpmByVm(Date.now() + 60_001), {})
 })
 
+for (const [missedReplies, appliedBeforeTimeout] of [
+  [1, false],
+  [2, false],
+  [2, true],
+]) {
+  test(`unacknowledged lease release replays the same outcome (missed: ${missedReplies}, applied: ${appliedBeforeTimeout})`, {
+    timeout: 5000,
+  }, async (t) => {
+    const releases = []
+    const heartbeats = []
+    const acknowledged = Promise.withResolvers()
+    const payload = { lease_id: 'first-turn', outcome: 'ok', http_status: 200, tokens_used: 12 }
+    let held = true
+    let applied = 0
+    const mock = await startMockServer({
+      handler: async (req, res) => {
+        const body = await readJsonBody(req)
+        if (req.url === '/internal/v1/schedule/release') {
+          releases.push(body)
+          const released = held && (appliedBeforeTimeout || releases.length > missedReplies)
+          if (released) {
+            held = false
+            applied++
+          }
+          if (releases.length <= missedReplies) return
+          res.end(JSON.stringify({ ok: true, released }))
+          acknowledged.resolve()
+        } else if (req.url === '/internal/v1/schedule/heartbeat') {
+          heartbeats.push(body.lease_ids)
+          res.end(JSON.stringify({ ok: true, renewed: body.lease_ids.length, missing: [] }))
+        }
+      },
+    })
+    const client = createSchedulerClient({ listenAddr: `127.0.0.1:${mock.port}`, token: 'test', manageProcess: false })
+    t.after(async () => {
+      await client.shutdown({ drain: false, stopProcess: false })
+      await mock.close()
+    })
+    client.trackLease(payload.lease_id)
+    const release = client.release(payload, { timeoutMs: 100 })
+    if (missedReplies === 1) {
+      assert.equal((await release).released, true)
+    } else {
+      await assert.rejects(release, { reason: 'timeout' })
+      assert.equal(releases.length, 2, 'one immediate retry before deferred cleanup')
+      // Cleanup must run even when this was the last active lease.
+      client.startHeartbeatLoop(50)
+      await acknowledged.promise
+      client.stopHeartbeatLoop()
+    }
+    assert.equal(client.activeLeaseCount, 0)
+
+    await client.flushHeartbeat()
+    assert.deepEqual(releases, Array(missedReplies + 1).fill(payload))
+    assert.deepEqual(heartbeats, [])
+    assert.equal(applied, 1)
+  })
+}
+
 test('mock TCP + cap-file discovery, AbortSignal immediate cancel, transient reconnect, and fail-closed 503', async (t) => {
   const tmpDir = makeTempDir()
   const capFile = path.join(tmpDir, 'run', 'scheduler.cap.json')
@@ -1304,7 +1363,27 @@ test('real kin-scheduler E2E: UDS boot, token auth, acquire/commit/release, FIFO
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(r3Settled, false, 'R3 must still wait until R1 releases')
 
-  await client.release(r1.lease_id, 'ok')
+  // Drop the first release before it reaches Rust. The retry must wake the existing FIFO waiter.
+  let releaseAttempts = 0
+  const relay = await startMockServer({
+    handler: async (req, res) => {
+      const body = await readJsonBody(req)
+      if (++releaseAttempts === 1) return
+      res.end(JSON.stringify(await client.release(body)))
+    },
+  })
+  const releaseClient = createSchedulerClient({
+    listenAddr: `127.0.0.1:${relay.port}`,
+    token: 'test',
+    manageProcess: false,
+  })
+  try {
+    assert.equal((await releaseClient.release(r1.lease_id, 'ok', { timeoutMs: 200 })).released, true)
+    assert.equal(releaseAttempts, 2)
+  } finally {
+    await releaseClient.shutdown({ drain: false, stopProcess: false })
+    await relay.close()
+  }
   const r3 = await p3
   assert.ok(r3.lease_id)
   assert.ok(r3.session_gate_wait_ms >= 30, `expected R3 to report gate wait, got ${r3.session_gate_wait_ms}`)

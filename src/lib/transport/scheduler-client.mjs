@@ -12,6 +12,7 @@ const MAX_STDERR_BYTES = 4096
 
 export const DEFAULT_RECONNECT_WINDOW_MS = 300
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000
+const DEFAULT_LEASE_TTL_MS = 120_000
 export const DEFAULT_TELEMETRY_THROTTLE_MS = 200
 export const DEFAULT_DRAIN_INTERVAL_MS = 1_000
 
@@ -411,6 +412,7 @@ export class SchedulerClient {
   #exitHook = null
 
   #activeLeases = new Map() // lease ID -> Codex VM ID, or null for other leases
+  #pendingReleases = new Map() // completed leases whose release hasn't been acknowledged
   #codexStarts = new Map() // non-ephemeral Codex lease ID -> { vmId, startedAt }
   #heartbeatTimer = null
   #heartbeatInFlight = false
@@ -1367,12 +1369,35 @@ export class SchedulerClient {
       opts = outcomeOrOptions || {}
     }
     const leaseId = body.lease_id
-    try {
-      return await this.#requestWithReconnect('POST', '/internal/v1/schedule/release', body, {
+    const send = () =>
+      this.#requestWithReconnect('POST', '/internal/v1/schedule/release', body, {
         timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUTS.release,
         signal: opts.signal,
-        allowRetry: true,
       })
+    try {
+      let reply
+      try {
+        reply = await send()
+      } catch (err) {
+        // Release is idempotent by lease ID, including when only the reply was lost.
+        if (!(err instanceof SchedulerUnavailableError) || err.reason !== 'timeout') throw err
+        reply = await send()
+      }
+      this.#pendingReleases.delete(leaseId)
+      return reply
+    } catch (err) {
+      const unavailable =
+        err instanceof SchedulerUnavailableError || (err instanceof SchedulerApiError && err.status >= 500)
+      if (unavailable && !this.#stopping && this.#autoTrackLeases && leaseId && !this.#pendingReleases.has(leaseId)) {
+        this.#pendingReleases.set(leaseId, {
+          body,
+          retryUntil: Date.now() + (this.#leaseTtlMs || DEFAULT_LEASE_TTL_MS),
+        })
+      } else if (err instanceof SchedulerApiError && !unavailable) {
+        this.#pendingReleases.delete(leaseId)
+      }
+      this.#onError?.(err, { phase: 'release' })
+      throw err
     } finally {
       if (this.#autoTrackLeases && leaseId) {
         this.untrackLease(leaseId)
@@ -1718,18 +1743,27 @@ export class SchedulerClient {
   clearTrackedLeases() {
     const hadCodexLeases = [...this.#activeLeases.values()].some(Boolean)
     this.#activeLeases.clear()
+    this.#pendingReleases.clear()
     this.#codexStarts.clear()
     if (hadCodexLeases) this.#onCodexInflightChange?.()
   }
 
   async flushHeartbeat() {
-    if (this.#stopping || this.#heartbeatInFlight || this.#activeLeases.size === 0) {
-      return { ok: true, skipped: true, renewed: 0 }
+    const skipped = { ok: true, skipped: true, renewed: 0 }
+    if (this.#stopping || this.#heartbeatInFlight || (!this.#activeLeases.size && !this.#pendingReleases.size)) {
+      return skipped
     }
     this.#heartbeatInFlight = true
+    const retries = []
+    for (const [id, { body, retryUntil }] of this.#pendingReleases) {
+      if (Date.now() >= retryUntil) this.#pendingReleases.delete(id)
+      else retries.push(this.release(body))
+    }
+    const releases = Promise.allSettled(retries)
     try {
-      return await this.heartbeat([...this.#activeLeases.keys()])
+      return this.#activeLeases.size ? await this.heartbeat([...this.#activeLeases.keys()]) : skipped
     } finally {
+      await releases
       this.#heartbeatInFlight = false
     }
   }
@@ -1738,7 +1772,6 @@ export class SchedulerClient {
     this.stopHeartbeatLoop()
     const ms = Math.max(50, nonNegativeMs(intervalMs, DEFAULT_HEARTBEAT_INTERVAL_MS))
     this.#heartbeatTimer = setInterval(() => {
-      if (this.#stopping || this.#activeLeases.size === 0) return
       this.flushHeartbeat().catch((err) => {
         this.#onError?.(err, { phase: 'heartbeat' })
       })
