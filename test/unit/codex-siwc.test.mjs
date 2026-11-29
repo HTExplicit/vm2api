@@ -960,6 +960,52 @@ test('SIWC carries one cache identity on the wire and collapses the last nonblan
   assert.equal(init.headers['x-client-request-id'], sent.prompt_cache_key)
 })
 
+test('SIWC preserves explicit keys and reuses stable session keys across HTTP turns', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+
+  async function send(body, mode = 'rebuild') {
+    const result = await infer(f, 'openai.responses', { ...body, stream: false }, {
+      extraRouting: { ...routing, sticky: { outbound_session: mode } },
+    })
+    assert.equal(result.status, 200)
+    const { init } = f.hits.at(-1)
+    const key = JSON.parse(init.body).prompt_cache_key
+    assert.equal(init.headers.session_id, key)
+    assert.equal(init.headers['x-client-request-id'], key)
+    assert.equal(result.logBag.outbound_session_id, key ?? null)
+    return key
+  }
+
+  const first = { input: 'first turn', session_id: 'conversation-a' }
+  const next = { input: 'next turn', session_id: 'conversation-a' }
+  assert.equal(await send({ ...first, prompt_cache_key: 'client-key' }), 'client-key')
+  assert.equal(await send({ ...next, prompt_cache_key: 'client-key' }), 'client-key')
+  assert.equal(await send({ ...next, prompt_cache_key: 'replacement' }), 'replacement')
+
+  const rebuilt = await send(first)
+  assert.match(rebuilt, /^[0-9a-f-]{36}$/)
+  assert.equal(await send(next), rebuilt)
+  assert.notEqual(await send({ ...next, session_id: 'conversation-b' }), rebuilt)
+  assert.equal(await send(next, 'passthrough'), 'conversation-a')
+
+  const user = { role: 'user', content: 'Investigate how our gateway builds stable prompt cache keys across multiple conversation turns.' }
+  const derived = await send({ input: [user] })
+  assert.match(derived, /^[0-9a-f-]{36}$/)
+  assert.equal(await send({ input: [user, { role: 'user', content: 'Continue the investigation.' }] }), derived)
+  assert.equal(await send({ input: 'ping' }), undefined)
+  assert.equal(await send({ input: 'ping', prompt_cache_key: '  ' }, 'passthrough'), undefined)
+
+  const key = 'project/会话'
+  const bodyOnly = await infer(f, 'openai.responses', { ...next, prompt_cache_key: key, stream: false })
+  assert.equal(bodyOnly.status, 200)
+  const { init } = f.hits.at(-1)
+  assert.equal(JSON.parse(init.body).prompt_cache_key, key)
+  assert.equal(init.headers.session_id, undefined)
+  assert.equal(init.headers['x-client-request-id'], undefined)
+  assert.equal(bodyOnly.logBag.outbound_session_id, key)
+})
+
 test('SIWC separates HTTP 200 from a terminal SSE error and gives an explicit status precedence', async (t) => {
   const f = fixture(t)
   await f.bind()
@@ -1244,8 +1290,8 @@ test('WebSocket continuation replays the same history on the next SIWC slot afte
   slot(f.root, 'c-siwc')
   await f.bind('c-siwc')
   const calls = []
-  f.setInference((body, vmId) => {
-    calls.push({ vmId, input: body.input })
+  f.setInference((body, vmId, init) => {
+    calls.push({ vmId, input: body.input, key: body.prompt_cache_key, headers: init.headers })
     if (calls.length === 2) return jsonResponse({ error: { code: 'subscription_sharing_usage_limit_exceeded' } }, 429)
     return sse([completion('resp_' + calls.length)])
   })
@@ -1258,6 +1304,12 @@ test('WebSocket continuation replays the same history on the next SIWC slot afte
     const reply = await wsTurn(socket, { model, previous_response_id: 'resp_1', input: 'second' })
     assert.equal(reply.at(-1).response.id, 'resp_3')
     assert.deepEqual(calls.map((c) => c.vmId), [f.vm.id, f.vm.id, 'c-siwc'])
+    assert.ok(calls[0].key)
+    for (const call of calls) {
+      assert.equal(call.key, calls[0].key)
+      assert.equal(call.headers.session_id, call.key)
+      assert.equal(call.headers['x-client-request-id'], call.key)
+    }
     assert.deepEqual(calls[1].input, calls[2].input)
     assert.deepEqual(calls[2].input.map((item) => item.role), ['user', 'assistant', 'user'])
   } finally {

@@ -90,6 +90,7 @@ import {
   outboundSessionMode,
   resolveOutboundSessionId,
   resolveSchedulerIdentity,
+  uuidFromSeed,
 } from '../identity/identity-rewrite.mjs'
 import { clientIp } from '../pool/sticky-router.mjs'
 import { holdOpenAIAccount } from '../pool/openai-account-runtime.mjs'
@@ -275,6 +276,20 @@ function applyCodexRebuildBody(body, sessionId, mode) {
   delete out.conversation_id
   delete out.session_id
   return out
+}
+
+function siwcPromptCacheKey(body, mode, callerSession, identity) {
+  const key = body.prompt_cache_key
+  if (typeof key === 'string' && key.trim()) return key
+
+  const explicitSession = callerSession || (identity.sessionSource === 'explicit' ? identity.sessionId : '')
+  if (mode === 'passthrough' && explicitSession) return explicitSession
+  const hasDerivedSession =
+    identity.sessionSource === 'derived_first_turn' ||
+    identity.sessionSource === 'derived_multi_turn' ||
+    (identity.sessionSource === 'subagent' && identity.parentSessionId)
+  const sessionId = explicitSession || (hasDerivedSession ? identity.sessionId : '')
+  return sessionId ? uuidFromSeed(`codex\0${sessionId}`) : undefined
 }
 
 function codexQuotaFailure(result) {
@@ -962,6 +977,12 @@ export async function handleCodexProtocol({
       poolId: originPoolId || effectivePoolAccess?.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
     })
+  const siwcCacheKey = siwcPromptCacheKey(
+    converted.body,
+    sessionMode,
+    (sessionMode === 'passthrough' && inboundSession.session_id) || callerSession,
+    effectiveIdentity,
+  )
   const resolvedOriginPoolId =
     originPoolId ||
     effectivePoolAccess?.originPool?.id ||
@@ -1259,21 +1280,20 @@ export async function handleCodexProtocol({
       let errorEmitted = false
       const attemptStartedAt = Date.now()
       const kernelRunId = useSiwc ? null : codexKernelRunId(vm.id)
-      const sessionOptions = {
-        boundSessionId: '',
-        boundVmId: '',
-        vmId: vm.id,
-        accountId: vm.id,
-        firstUserIdentity,
-        clientIp: clientIp(req),
-        userAgent: req.headers?.['user-agent'] || '',
-        epoch: `${attemptStartedAt}:${vm.id}:${hops}`,
+      let outboundSessionId = siwcCacheKey
+      if (!useSiwc) {
+        const passthrough = sessionMode === 'passthrough'
+        outboundSessionId = (passthrough && inboundSession.session_id) || resolveOutboundSessionId(callerSession, {
+          mode: sessionMode,
+          officialClient: passthrough,
+          vmId: vm.id,
+          accountId: vm.id,
+          firstUserIdentity,
+          clientIp: clientIp(req),
+          userAgent: req.headers?.['user-agent'] || '',
+          epoch: `${attemptStartedAt}:${vm.id}:${hops}`,
+        })
       }
-      const outboundSessionId =
-        sessionMode === 'passthrough'
-          ? inboundSession.session_id ||
-            resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: 'passthrough', officialClient: true })
-          : resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: sessionMode })
       const session = {
         session_id: outboundSessionId,
         previous_response_id: inboundSession.previous_response_id,
@@ -1306,11 +1326,11 @@ export async function handleCodexProtocol({
           return (ops.streamSiwcResponses || streamSiwcResponses)({
             ...args,
             siwc,
-            onUpstreamRequest(sessionHeaders) {
+            onUpstreamRequest(sessionHeaders, cacheKey) {
               logBag.attempt_count += 1
               logBag.sent_model = args.body.model || null
               logBag.outbound_headers = redactHeaders(sessionHeaders)
-              logBag.outbound_session_id = sessionIdForLog(sessionHeaders.session_id)
+              logBag.outbound_session_id = sessionIdForLog(cacheKey)
             },
           })
         }

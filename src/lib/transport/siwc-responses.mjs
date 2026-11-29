@@ -90,8 +90,10 @@ export function siwcRequestProblem(body, nativeOnly = false) {
 
 export function formatSiwcBody(body, outboundSessionId) {
   const next = { ...body, model: String(body.model).split('/').at(-1), stream: true, store: false }
-  const cacheKey = typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key.trim() : ''
-  if (cacheKey || outboundSessionId) next.prompt_cache_key = cacheKey || outboundSessionId
+  if (typeof next.prompt_cache_key !== 'string' || !next.prompt_cache_key.trim()) {
+    if (outboundSessionId) next.prompt_cache_key = outboundSessionId
+    else delete next.prompt_cache_key
+  }
   for (const field of OMIT_FIELDS) delete next[field]
   if (Array.isArray(next.input)) {
     // SIWC accepts reasoning effort at the request level.
@@ -214,7 +216,7 @@ export async function streamSiwcResponses({
       },
       body: JSON.stringify(outgoing),
     })
-    onUpstreamRequest?.(sessionHeaders)
+    onUpstreamRequest?.(sessionHeaders, cacheKey)
     response = await request
     headers = Object.fromEntries(response.headers)
     if (!response.ok) {
