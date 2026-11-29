@@ -382,6 +382,8 @@ jobs:
             test/unit/gemini-host.test.mjs \
             test/unit/gemini-convert.test.mjs \
             test/unit/gemini-foundation.test.mjs \
+            test/unit/gemini-native-tool-contract.test.mjs \
+            test/unit/gemini-crag-subscription.test.mjs \
             test/unit/codex-reauth-unrest.test.mjs \
             test/unit/gemini-routing-config.test.mjs \
             test/unit/gemini-system-prompt.test.mjs \

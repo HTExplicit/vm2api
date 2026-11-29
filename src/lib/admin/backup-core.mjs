@@ -37,6 +37,8 @@ export function buildPgToolInvocation(dsn) {
       env.PGPASSWORD = decodeURIComponent(u.password)
       u.password = ''
     }
+    // libpq expects percent-encoded spaces in URI query values such as options.
+    u.search = u.search.replaceAll('+', '%20')
     return { uri: u.toString(), env }
   } catch {
     return { uri: dsn, env }
