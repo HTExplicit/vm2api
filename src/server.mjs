@@ -61,6 +61,7 @@ import {
 import { loadModelPolicy } from './lib/protocol/model-policy.mjs'
 import { loadGeminiModelPolicy } from './lib/protocol/gemini-model-policy.mjs'
 import { gatewayModelCatalog } from './lib/protocol/models.mjs'
+import { codexCatalogSlots, codexClientCatalog } from './lib/protocol/codex-client-catalog.mjs'
 import { codexUnifiedForUsageProbe } from './lib/protocol/codex-usage.mjs'
 import {
   createCredentialRefreshMonitor,
@@ -111,7 +112,7 @@ import {
   resolvePoolAccessForKey,
 } from './lib/admin/key-scope.mjs'
 import { requestedPoolIdFromHeaders } from './lib/protocol/pool-prompt-policy.mjs'
-import { ownerScopeFromRequest } from './lib/admin/resource-owner.mjs'
+import { ownerScopeFromRequest, pinnedVmIdFromRequest } from './lib/admin/resource-owner.mjs'
 import { filterModelCatalogForKey } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
@@ -2400,8 +2401,24 @@ const server = http.createServer(async (req, res) => {
         }
         return json(res, status, makeError({ type: ErrorType.PERMISSION, code, message, status }).body)
       }
-      const groupType = keyScopeFromRequest(req).group_type
+      const keyScope = keyScopeFromRequest(req)
+      const groupType = keyScope.group_type
+      const modelPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
       const backend = resolveInferenceBackend(req)
+      const clientVersion = url.searchParams.get('client_version')
+      const modelList = (catalog, apiModels = []) => {
+        if (p === '/v1beta/models') return formatGoogleModelList(catalog.data || [])
+        if (clientVersion === null) return catalog
+        return codexClientCatalog(catalog, {
+          clientVersion,
+          apiModelIds: new Set(apiModels.map((row) => row.id)),
+          slots: backend === 'api' ? [] : codexCatalogSlots(modelVms, {
+            keyScope: modelPolicy ? { ...keyScope, permission_tier: modelPolicy.permission_tier } : keyScope,
+            ownerScope: modelOwnerScope, poolAccess: modelPoolAccess,
+            snapshot: schedulerRuntime?.lastSnapshot, pin: pinnedVmIdFromRequest(req, apiKeyStore?.users),
+          }),
+        })
+      }
       let apiScopeForModels = apiScheduleScope(req, groupType, apiKeyStore?.users)
       if (!modelPoolAccess.legacy) {
         const poolEps = modelPoolAccess.allowedEndpointIds || []
@@ -2435,9 +2452,8 @@ const server = http.createServer(async (req, res) => {
           }
           return json(res, 200, singleModelGet.version === 'v1beta' ? googleModelEntry(hit) : hit)
         }
-        return json(res, 200, p === '/v1beta/models' ? formatGoogleModelList(filtered?.data || []) : filtered)
+        return json(res, 200, modelList(filtered, filtered.data))
       }
-      const modelPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
       let allowedGeminiEnvs =
         modelPolicy?.permission_tier === 'resource'
           ? modelPolicy.allowed_gemini_envs
@@ -2503,7 +2519,7 @@ const server = http.createServer(async (req, res) => {
             }
             return json(res, 200, singleModelGet.version === 'v1beta' ? googleModelEntry(hit) : hit)
           }
-          return json(res, 200, p === '/v1beta/models' ? formatGoogleModelList(filtered?.data || []) : filtered)
+          return json(res, 200, modelList(filtered, apiCat?.data))
         }
         return handleGeminiPublic(req, res)
       }
@@ -2521,8 +2537,10 @@ const server = http.createServer(async (req, res) => {
           }
         } catch {}
       }
+      let apiModels = []
       if (backend === 'all') {
         const apiCat = apiScheduler.catalog(apiScopeForModels)
+        apiModels = apiCat?.data || []
         if (Array.isArray(apiCat?.data) && apiCat.data.length) {
           const existing = Array.isArray(result?.data) ? result.data : []
           const seen = new Set(existing.map((m) => String(m?.id || '').toLowerCase()).filter(Boolean))
@@ -2548,7 +2566,7 @@ const server = http.createServer(async (req, res) => {
         }
         return json(res, 200, hit)
       }
-      return json(res, 200, filtered)
+      return json(res, 200, modelList(filtered, apiModels))
     }
     if (req.method === 'POST' && p === '/admin/models/refresh') {
       if (!(await requireAuthAsync(req, res))) return

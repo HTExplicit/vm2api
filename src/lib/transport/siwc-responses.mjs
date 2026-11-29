@@ -41,11 +41,25 @@ const EVENT_STATUS = {
   subscription_sharing_user_unavailable: 503,
   subscription_sharing_invalid_user: 401,
   subscription_sharing_user_not_eligible: 403,
+  subscription_sharing_route_not_supported: 403,
+  chatpass_v2_scope_not_authorized: 403,
+  chatpass_v2_invalid_authorization_context: 403,
   subscription_sharing_unsupported_capability: 400,
 }
 
-function unsupportedTool(tools) {
-  return tools?.find?.((tool) => UNSUPPORTED_TOOLS.has(tool?.type) || unsupportedTool(tool?.tools))
+function unsupportedItem(param, type) {
+  return { param, message: `SIWC 不支持 ${param} 中的 ${type}。` }
+}
+
+function unsupportedTool(tools, path) {
+  if (!Array.isArray(tools)) return null
+  for (const [index, tool] of tools.entries()) {
+    const param = `${path}[${index}]`
+    if (UNSUPPORTED_TOOLS.has(tool?.type)) return unsupportedItem(param, tool.type)
+    const nested = unsupportedTool(tool?.tools, param + '.tools')
+    if (nested) return nested
+  }
+  return null
 }
 
 export function siwcRequestProblem(body, nativeOnly = false) {
@@ -53,24 +67,38 @@ export function siwcRequestProblem(body, nativeOnly = false) {
   if (body?.previous_response_id) {
     return { param: 'previous_response_id', message: 'SIWC 的 HTTP 调用需要在 input 中携带完整历史。' }
   }
-  if (
-    unsupportedTool(body?.tools) ||
-    unsupportedTool(body?.tool_choice?.tools) ||
-    UNSUPPORTED_TOOLS.has(body?.tool_choice?.type) ||
-    body?.input?.some?.((item) => item?.type === 'additional_tools' && unsupportedTool(item.tools))
-  ) {
-    return { param: 'tools', message: '此请求包含 SIWC 不支持的工具。' }
+  const toolProblem = unsupportedTool(body?.tools, 'tools') ||
+    unsupportedTool(body?.tool_choice?.tools, 'tool_choice.tools') ||
+    unsupportedTool(body?.tool_choice?.allowed_tools?.tools, 'tool_choice.allowed_tools.tools')
+  if (toolProblem) return toolProblem
+  if (UNSUPPORTED_TOOLS.has(body?.tool_choice?.type)) return unsupportedItem('tool_choice', body.tool_choice.type)
+  for (const [index, item] of (Array.isArray(body?.input) ? body.input : []).entries()) {
+    const param = `input[${index}]`
+    if (['tool_search_call', 'tool_search_output', 'input_audio'].includes(item?.type)) return unsupportedItem(param, item.type)
+    if (item?.type === 'additional_tools') {
+      const problem = unsupportedTool(item.tools, param + '.tools')
+      if (problem) return problem
+    }
+    for (const field of ['content', 'output']) {
+      if (!Array.isArray(item?.[field])) continue
+      const audio = item[field].findIndex((part) => part?.type === 'input_audio')
+      if (audio >= 0) return unsupportedItem(`${param}.${field}[${audio}]`, 'input_audio')
+    }
   }
   return null
 }
 
-export function formatSiwcBody(body) {
+export function formatSiwcBody(body, outboundSessionId) {
   const next = { ...body, model: String(body.model).split('/').at(-1), stream: true, store: false }
+  const cacheKey = typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key.trim() : ''
+  if (cacheKey || outboundSessionId) next.prompt_cache_key = cacheKey || outboundSessionId
   for (const field of OMIT_FIELDS) delete next[field]
   if (Array.isArray(next.input)) {
     // SIWC accepts reasoning effort at the request level.
-    const update = next.input.findLast((item) => item?.type === 'configuration_update' && item.reasoning?.effort)
-    if (update) next.reasoning = { ...next.reasoning, effort: update.reasoning.effort }
+    const update = next.input.findLast((item) =>
+      item?.type === 'configuration_update' && typeof item.reasoning?.effort === 'string' && item.reasoning.effort.trim(),
+    )
+    if (update) next.reasoning = { ...next.reasoning, effort: update.reasoning.effort.trim().toLowerCase() }
     next.input = next.input.filter((item) => item?.type !== 'configuration_update')
   }
   if (Array.isArray(next.tools)) {
@@ -99,6 +127,30 @@ function eventFailure(event) {
   return event.response?.error || event.error || event
 }
 
+function failureStatus(error, event) {
+  for (const value of [error.status_code, error.status, event.status_code, event.status]) {
+    const status = Number(value)
+    if (Number.isInteger(status) && status >= 400 && status < 600) return status
+  }
+  return Object.hasOwn(EVENT_STATUS, error.code) ? EVENT_STATUS[error.code] : 502
+}
+
+// Token renewal and catalog fetches are shared by callers. A disconnected caller
+// releases its lease immediately while the shared operation finishes normally.
+async function waitForShared(operation, signal) {
+  let onAbort
+  const cancelled = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason)
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([operation, cancelled])
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
 export async function streamSiwcResponses({
   siwc,
   exec,
@@ -111,6 +163,7 @@ export async function streamSiwcResponses({
   redactionPrincipal,
   redactionSession,
   onEvent,
+  onUpstreamRequest,
 }) {
   const { vmId, projectRoot } = exec
   const timing = createStreamTiming()
@@ -132,8 +185,8 @@ export async function streamSiwcResponses({
       return failure(400, 'unsupported_prewarm', 'SIWC 上游不支持 generate=false 预热。')
     }
     combined.throwIfAborted()
-    used = await siwc.access(vmId)
-    const models = used.models || (await siwc.refreshModels(vmId))
+    used = await waitForShared(siwc.access(vmId), combined)
+    const models = used.models || (await waitForShared(siwc.refreshModels(vmId), combined))
     if (!siwcModelAvailable(models, body.model)) {
       return failure(400, 'model_not_allowed', '此 SIWC 账号的模型目录不包含所选模型。')
     }
@@ -141,11 +194,15 @@ export async function streamSiwcResponses({
     const redaction = state.enabled
       ? { principal: redactionPrincipal, session: redactionSession, maxBodyBytes: state.maxBodyBytes }
       : null
-    let outgoing = formatSiwcBody(envelope?.body || body)
+    let outgoing = formatSiwcBody(envelope?.body || body, envelope?.session?.session_id)
     if (redaction) outgoing = await maskJson(outgoing, redaction)
     combined.throwIfAborted()
     siwc.assertInUse(vmId, used)
-    response = await siwc.request(vmId, SIWC_RESOURCE + '/responses', {
+    const cacheKey = outgoing.prompt_cache_key
+    const sessionHeaders = typeof cacheKey === 'string' && /^[\x21-\x7e]+$/.test(cacheKey)
+      ? { session_id: cacheKey, 'x-client-request-id': cacheKey }
+      : {}
+    const request = siwc.request(vmId, SIWC_RESOURCE + '/responses', {
       method: 'POST',
       signal: combined,
       headers: {
@@ -153,9 +210,12 @@ export async function streamSiwcResponses({
         'content-type': 'application/json',
         accept: 'text/event-stream',
         'user-agent': 'vm2api',
+        ...sessionHeaders,
       },
       body: JSON.stringify(outgoing),
     })
+    onUpstreamRequest?.(sessionHeaders)
+    response = await request
     headers = Object.fromEntries(response.headers)
     if (!response.ok) {
       if (response.status === 401) await siwc.rejectAccess(vmId, used)
@@ -186,9 +246,12 @@ export async function streamSiwcResponses({
         const completes = event.type === 'response.completed' && event.response?.status === 'completed'
         const incomplete = event.type === 'response.incomplete'
         if (error) {
-          const status = EVENT_STATUS[error.code] || Number(error.status || event.status) || 502
+          const status = failureStatus(error, event)
+          const retryAfter = event.headers?.['retry-after'] ?? event.headers?.['Retry-After']
+          if (retryAfter != null && !headers['retry-after']) headers['retry-after'] = String(retryAfter)
           terminal = failure(status, error.code || 'siwc_upstream_error', error.message || 'SIWC 响应失败。', {
             committed,
+            responseErrorStatus: status,
             terminalState: committed ? 'incomplete' : 'rejected',
           })
           if (error.param != null) terminal.body.error.param = error.param

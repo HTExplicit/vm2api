@@ -45,6 +45,7 @@ import { getDb, getPgPool, isDbOpen, withTransaction } from '../db/database.mjs'
 import { listAllSnapshotsAsync, listAllVmsAsync } from '../db/repos/account-runtime-repo.mjs'
 import {
   SchedulerPoolsRepo,
+  defaultSessionQueueTimeoutMs,
   defaultSystemPromptModeForProvider,
   normalizeProviderScope,
 } from '../db/repos/scheduler-pools-repo.mjs'
@@ -2028,7 +2029,7 @@ export class SchedulerRuntime {
         allow_cross_prompt_fallback: Boolean(p.allow_cross_prompt_fallback),
         intra_tier_strategy: p.intra_tier_strategy || 'least_inflight_swrr',
         session_queue_max: clampInt(p.session_queue_max, 1, 128, 16),
-        session_queue_timeout_ms: clampInt(p.session_queue_timeout_ms, 1000, 300_000, 60_000),
+        session_queue_timeout_ms: clampInt(p.session_queue_timeout_ms, 1000, 300_000, defaultSessionQueueTimeoutMs(providerScope)),
         queue_wait_ms: clampInt(p.queue_wait_ms, 0, 60_000, 15_000),
         queue_max: clampInt(p.queue_max, 1, 999, 50),
         machine_sticky_enabled: p.machine_sticky_enabled !== false,
@@ -2098,7 +2099,7 @@ export class SchedulerRuntime {
       allow_cross_prompt_fallback: false,
       intra_tier_strategy: virtualStrategy,
       session_queue_max: 16,
-      session_queue_timeout_ms: 60_000,
+      session_queue_timeout_ms: defaultSessionQueueTimeoutMs(providerScope),
       queue_wait_ms: virtualQueueWaitMs,
       queue_max: virtualQueueMax,
       machine_sticky_enabled: true,
@@ -2694,6 +2695,7 @@ export class SchedulerRuntime {
     sessionId,
     nodeTypes,
     explicitAllowedNodeKeys,
+    siwcOnly,
     apiKeyRecord,
     apiKeyKind,
     poolAccess,
@@ -2713,6 +2715,7 @@ export class SchedulerRuntime {
 
     // Fast path: if snapshot has no inventory indexed yet, preserve explicit list as-is.
     if (this.#nodesByKey.size === 0) {
+      if (siwcOnly) return ['__no_eligible_node__']
       return explicitSet ? [...explicitSet] : []
     }
 
@@ -2749,6 +2752,7 @@ export class SchedulerRuntime {
       if (typeFilter && !typeFilter.has(nodeCfg.node_type)) continue
 
       const inv = this.#inventoryByKey.get(nodeKey)
+      if (siwcOnly && !inv?.item?.codex_siwc?.enabled) continue
 
       // Legacy key scope checks (group_type, allowed_vms, allowed_endpoints, allowed_gemini_envs, category)
       if (useLegacyNodePins) {
@@ -2839,7 +2843,7 @@ export class SchedulerRuntime {
       return ['__no_eligible_node__']
     }
     // If every node in the snapshot matched and no explicit list was passed, return [] to keep payload compact.
-    if (!explicitSet && matched.length === this.#nodesByKey.size) {
+    if (!explicitSet && !siwcOnly && matched.length === this.#nodesByKey.size) {
       return []
     }
     return matched
@@ -2884,6 +2888,7 @@ export class SchedulerRuntime {
         sessionId: params.sessionId ?? params.session_id,
         nodeTypes,
         explicitAllowedNodeKeys: explicitKeys,
+        siwcOnly: params.siwcOnly,
         apiKeyRecord,
         apiKeyKind,
         poolAccess,

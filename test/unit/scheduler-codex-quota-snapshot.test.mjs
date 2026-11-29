@@ -45,10 +45,35 @@ function makeRuntime(overrides = {}) {
   return { runtime, routing, vms }
 }
 
+test('an SIWC-only switch narrows the real Rust acquire payload and never expands an empty intersection', async () => {
+  const calls = []
+  const { runtime } = makeRuntime({
+    vms: [
+      { id: 'approved', platform: 'openai', status: 'running', has_token: true, codex_siwc: { enabled: true } },
+      { id: 'ordinary', platform: 'openai', status: 'running', has_token: true },
+    ],
+    runtimeOpts: { client: { switchLease: async (req, opts) => { calls.push({ req, opts }); return {} } } },
+  })
+  runtime.buildConfigSnapshot()
+  for (const allowedNodeKeys of [undefined, ['codex_vm:ordinary']]) {
+    await runtime.switchNode({
+      release_lease_id: 'previous', failure: { http_status: 429, error_class: 'rate_limit429' },
+      next_attempt: { siwcOnly: true, noQueue: true, apiKeyKind: 'master', model: 'gpt-6.2-sol', modelFamily: 'openai',
+        protocol: 'openai.responses', nodeTypes: ['codex_vm'], allowedNodeKeys },
+    })
+  }
+  assert.deepEqual(calls[0].req.next_attempt.api_key_scope.allowed_node_keys, ['codex_vm:approved'])
+  assert.equal(calls[0].req.next_attempt.no_queue, true)
+  assert.equal(calls[0].opts.sessionQueueTimeoutMs, 300_000)
+  assert.deepEqual(calls[1].req.next_attempt.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+})
+
 test('buildConfigSnapshot carries codex_quota limits and temp_unschedulable on nodes', () => {
   const { runtime } = makeRuntime()
   const snap = runtime.buildConfigSnapshot({ configVersion: 7 })
   assert.equal(snap.config_version, 7)
+  assert.equal(snap.pools.find((pool) => pool.provider_scope === 'openai').session_queue_timeout_ms, 300_000)
+  assert.equal(snap.pools.find((pool) => pool.provider_scope === 'mixed').session_queue_timeout_ms, 60_000)
   assert.deepEqual(snap.codex_quota, { limit_5h: 0.85, limit_7d: 0.9 })
 
   const parked = snap.nodes.find((n) => n.node_id === 'codex-parked')

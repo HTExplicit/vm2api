@@ -305,7 +305,7 @@ export function createMockSchedulerRuntime({
     } else if (Array.isArray(nodes)) {
       rawList = nodes
     } else if (projectRoot && nodeType === 'codex_vm') {
-      const vms = listVms(projectRoot).filter((v) => v?.platform === 'openai')
+      const vms = listVms(projectRoot).filter((v) => v?.platform === 'openai' && (!params.siwcOnly || v.codex_siwc?.enabled))
       const modelMatched = vms.filter((v) =>
         codexSlotAllowsModel(params.protocol === 'openai.search' ? { ...v, codex_siwc: null } : v, params.model),
       )

@@ -1071,6 +1071,13 @@ test('SIWC normal logs retain observed upstream 400s and keep local 400s distinc
   assert.equal(get(upstream).failureDiagnostics.upstreamRequestId, 'req_mock_siwc')
   assert.equal(get(upstream).errorMessage, 'Unsupported parameter: example')
   assert.equal(get(local).upstreamStatus, null)
+  const sse = logOne(store, {
+    status: 403, via: 'codex-siwc', audit_upstream_error_status: 403, attempt_count: 1,
+    error_code: 'chatpass_v2_scope_not_authorized',
+    failure_diagnostics: { component: 'codex-siwc', upstreamHttpStatus: 200, responseErrorStatus: 403 },
+  })
+  assert.equal(get(sse).upstreamStatus, 200)
+  assert.equal(get(sse).failureDiagnostics.responseErrorStatus, 403)
 })
 
 test('protocolEntryStats counts upstreamRefusals and UsageLogsView supports via/upstream_risk_errors + JEV details', () => {

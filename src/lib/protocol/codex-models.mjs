@@ -172,7 +172,17 @@ export function sanitizeCodexCatalogMetadata(row = {}) {
   if (Array.isArray(row.input_modalities)) {
     out.input_modalities = row.input_modalities.filter((m) => typeof m === 'string' && /^[a-z_]+$/.test(m))
   }
-  for (const key of ['supports_search_tool', 'supports_parallel_tool_calls', 'supported_in_api']) {
+  if (['shell_command', 'unified_exec', 'disabled'].includes(row.shell_type)) out.shell_type = row.shell_type
+  if (row.apply_patch_tool_type === 'freeform' || row.apply_patch_tool_type === null) out.apply_patch_tool_type = row.apply_patch_tool_type
+  if (['text', 'text_and_image'].includes(row.web_search_tool_type)) out.web_search_tool_type = row.web_search_tool_type
+  if (['standalone', 'search_mcp'].includes(row.web_search_provider)) out.web_search_provider = row.web_search_provider
+  if (Array.isArray(row.experimental_supported_tools)) {
+    out.experimental_supported_tools = row.experimental_supported_tools.filter((tool) => typeof tool === 'string')
+  }
+  if (['tokens', 'bytes'].includes(row.truncation_policy?.mode) && positiveInt(row.truncation_policy.limit)) {
+    out.truncation_policy = { mode: row.truncation_policy.mode, limit: row.truncation_policy.limit }
+  }
+  for (const key of ['supports_search_tool', 'supports_parallel_tool_calls', 'supported_in_api', 'support_verbosity']) {
     put(key, typeof row[key] === 'boolean' ? row[key] : undefined)
   }
   return out

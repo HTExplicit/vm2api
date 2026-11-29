@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startGateway, api } from '../harness.mjs'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
+import { seedGptPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
+import { writeCodexSiwc } from '../../src/lib/vm/codex-siwc-store.mjs'
+import { writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
+import { startGateway, seedVm, api } from '../harness.mjs'
 
 test('harness /health 200 and honest capabilities', async () => {
   const gw = await startGateway()
@@ -28,6 +36,12 @@ test('GET /v1/models is harvested from mock catalog strings', async () => {
     assert.equal(r.status, 200)
     const ids = (r.json.data || r.json.models || []).map((m) => m.id || m)
     assert.ok(ids.includes('claude-haiku-4-5-20251001'), JSON.stringify(ids))
+    for (const endpoint of ['/models', '/v1/models']) {
+      const versioned = await api(gw, 'GET', endpoint + '?client_version=0.169.0')
+      assert.equal(versioned.status, 200)
+      assert.ok(versioned.json.models.some((entry) => entry.slug === 'claude-haiku-4-5-20251001'))
+      assert.equal(versioned.json.data, undefined)
+    }
   } finally {
     await gw.stop()
   }
@@ -40,5 +54,51 @@ test('missing API key → 401', async () => {
     assert.equal(res.status, 401)
   } finally {
     await gw.stop()
+  }
+})
+
+test('GET /v1/models advertises the SIWC speed alias to Codex on both public paths', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-versioned-models-'))
+  let gw
+  try {
+    seedVm({ project, oauth: false })
+    const base = 'gpt-6.2-sol'
+    const policy = seedGptPolicy()
+    policy.models[base].expose_ultrafast = true
+    policy.models[base].catalog = { supports_search_tool: true, input_modalities: ['text', 'image'] }
+    const db = createDatabase({ dataDir: path.join(project, 'data') })
+    try {
+      new SettingsRepo(db).set('gpt_model_policy', policy)
+    } finally {
+      db.close()
+    }
+
+    for (const id of ['vm-catalog-siwc', 'vm-catalog-oauth']) {
+      const dir = path.join(project, 'vms')
+      fs.mkdirSync(path.join(dir, id))
+      fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify({ id, platform: 'openai', status: 'running' }))
+      const claims = Buffer.from(JSON.stringify({ sub: id })).toString('base64url')
+      writeCodexAccounts(project, id, [{
+        id_token: 'e30.' + claims + '.mock', access_token: 'ordinary-fixture', chatgpt_account_id: 'catalog-fixture',
+      }])
+    }
+    writeCodexSiwc(project, 'vm-catalog-siwc', {
+      enabled: true, state: 'ready', client_id: 'fixture-client', owner: { subject: 'vm-catalog-siwc', workspace: 'catalog-fixture' },
+      access_token: 'catalog-fixture', expires_at: Date.now() + 3600000,
+      models: [{ id: base, name: 'GPT Sol', visible: true }],
+    })
+    gw = await startGateway({ project, oauth: false })
+    for (const [endpoint, pin, supportsSearch] of [
+      ['/v1/models', null, false], ['/models', 'vm-catalog-siwc', false], ['/models', 'vm-catalog-oauth', true],
+    ]) {
+      const reply = await api(gw, 'GET', endpoint + '?client_version=0.169.0', { headers: pin ? { 'x-kin-vm': pin } : {} })
+      assert.equal(reply.status, 200)
+      const alias = reply.json.models.find((m) => m.slug === base + '-ultrafast')
+      assert.equal(alias.supports_search_tool, supportsSearch)
+      assert.deepEqual(alias.input_modalities, ['text', 'image'])
+    }
+  } finally {
+    if (gw) await gw.stop()
+    fs.rmSync(project, { recursive: true })
   }
 })

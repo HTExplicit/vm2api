@@ -57,16 +57,20 @@ export function FailureDiagnosticsPanel({ row }: { row: UsageLogRow }) {
     const siwc = diagnostic?.component === 'codex-siwc' ? diagnostic : null
     const status = siwc?.upstreamHttpStatus ?? row.upstreamStatus
     const upstreamRequestId = diagnostic?.upstreamRequestId ?? null
-    if (status == null && !upstreamRequestId) return null
+    const localRejection = row.errorCode === 'siwc_unsupported_capability' && row.attemptCount === 0
+    if (status == null && !upstreamRequestId && !localRejection) return null
     return (
       <section className='space-y-3' aria-label='请求诊断'>
         <h4 className='text-sm font-semibold'>请求诊断</h4>
         <dl className='space-y-2 text-xs'>
-          <Field label='观测环节' value='SIWC 上游请求' />
+          <Field label='观测环节' value={localRejection ? 'vm2api 请求校验' : 'SIWC 上游请求'} />
           <Field
             label='上游状态'
             value={status == null ? null : String(status)}
           />
+          {siwc?.responseErrorStatus != null && (
+            <Field label='流内错误状态' value={String(siwc.responseErrorStatus)} />
+          )}
           {siwc ? (
             <Field
               label='已开始向客户端输出'

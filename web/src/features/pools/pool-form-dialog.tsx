@@ -36,6 +36,7 @@ import {
   buildPoolPayload,
   CLIENT_SYSTEM_POLICY_LABELS,
   createDefaultPoolDraft,
+  defaultSessionQueueTimeoutMs,
   isPromptLockedProvider,
   JEV_PROFILE_LABELS,
   MACHINE_TTL_MAX_SECONDS,
@@ -134,6 +135,10 @@ export function PoolFormDialog({
     setDraft((prev) => ({
       ...prev,
       provider_scope: next,
+      session_queue_timeout_ms:
+        mode === 'create' && prev.session_queue_timeout_ms === defaultSessionQueueTimeoutMs(prev.provider_scope)
+          ? defaultSessionQueueTimeoutMs(next)
+          : prev.session_queue_timeout_ms,
       ...(locked
         ? {
             system_prompt_mode: 'passthrough',
@@ -686,7 +691,7 @@ export function PoolFormDialog({
               <div className='space-y-1.5'>
                 <Label htmlFor='pool-form-gate-timeout'>
                   SessionGate 等待超时 ms（默认{' '}
-                  {POOL_LOCKED_DEFAULTS.session_queue_timeout_ms}）
+                  {defaultSessionQueueTimeoutMs(draft.provider_scope)}）
                 </Label>
                 <Input
                   id='pool-form-gate-timeout'
@@ -699,7 +704,7 @@ export function PoolFormDialog({
                   onChange={(e) =>
                     setDraft((prev) => ({
                       ...prev,
-                      session_queue_timeout_ms: Number(e.target.value) || 60000,
+                      session_queue_timeout_ms: Number(e.target.value) || defaultSessionQueueTimeoutMs(prev.provider_scope),
                     }))
                   }
                 />

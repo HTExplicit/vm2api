@@ -6,6 +6,22 @@ import { StatusBadge } from './log-cells'
 import { FailureDiagnosticsPanel } from './log-detail/failure-diagnostics'
 
 describe('failure display', () => {
+  it('distinguishes local SIWC validation from an upstream 200 with a failed SSE event', () => {
+    const local = {
+      via: 'codex-siwc', requestId: 'local', attemptCount: 0, errorCode: 'siwc_unsupported_capability',
+    } as UsageLogRow
+    expect(renderToStaticMarkup(<FailureDiagnosticsPanel row={local} />)).toContain('vm2api 请求校验')
+    const stream = {
+      via: 'codex-siwc', requestId: 'stream', attemptCount: 1,
+      failureDiagnostics: { component: 'codex-siwc', upstreamHttpStatus: 200, responseErrorStatus: 403,
+        upstreamRequestId: null, responseCommitted: true },
+    } as UsageLogRow
+    const html = renderToStaticMarkup(<FailureDiagnosticsPanel row={stream} />)
+    expect(html).toContain('流内错误状态')
+    expect(html).toContain('>200<')
+    expect(html).toContain('>403<')
+  })
+
   it('shows the observed upstream HTTP status and request ID for SIWC', () => {
     const row = {
       requestId: 'request-one',
