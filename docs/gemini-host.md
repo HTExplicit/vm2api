@@ -4,7 +4,7 @@ Gemini（Antigravity CLI）在 Linux amd64 宿主按需安装。管理员在「�
 
 ## 安装与激活
 
-1. 在有 `systemd` 的 Linux amd64 宿主显式运行 `sudo bash deploy/install.sh prepare-gemini`。Ubuntu 24.04 等 apt 宿主会自动补齐缺少的 `nodejs`、`python3` 和 Gemini 网络、沙箱工具；其他发行版请按安装器提示准备依赖。安装器按 [`deploy/payload.json`](../deploy/payload.json) 下载固定的 CRAGGemini 运行产物和公钥，再直接从 Google 下载 `agy 1.5.9`。校验大小、SHA-256 和 Ed25519 签名后，原子安装到 `share/gemini/current`。默认路径无需手工下载、放公钥或创建兑换校验文件。
+1. 在有 `systemd` 的 Linux amd64 宿主显式运行 `sudo bash deploy/install.sh prepare-gemini`。Ubuntu 24.04 等 apt 宿主会自动补齐缺少的 `nodejs`、`python3` 和 Gemini 网络、沙箱工具；其他发行版请按安装器提示准备依赖。安装器按 [`deploy/payload.json`](../deploy/payload.json) 下载固定的 CRAGGemini 0.5.7 签名载荷和公钥，再直接从 Google 下载 `agy 1.5.9`。校验大小、SHA-256 和 Ed25519 签名后，原子安装到 `share/gemini/current`。默认路径无需手工下载、放公钥或创建兑换校验文件。
 2. 面板显示「已安装，等待兑换」或进入订阅模式后，可在「订阅 CRAG」或「导入 → Gemini」兑换宿主级叠加凭证 `CRAGR1.…`（兑换后在环境「账号」页绑定/释放 CRAGGemini 席位），或兼容旧版清单兑换码 `CGG1-…`。激活绑定到宿主安装或宿主标识；错误码不会解锁，服务重启保留激活。明文码不入库、不持久化。激活不代替 Google 授权，也不会自动把账号加入调度。
 3. Google OAuth、常驻推理和交互终端还需要 `ip`、`nft`、`setpriv`、支持非特权用户命名空间的 `bwrap`、vm2api 自带的 `kin-egress`、IPv4 转发和绑定的 SOCKS5 代理；交互终端（及回退 TUI 启动路径）还需 `openvt`（kbd）和可分配的 Linux 虚拟控制台。常驻 OAuth 推理采用 CRAGGemini 进程池模式（按环境 `max_concurrency` 分配独立 PTY 槽位并共享同一隔离网络命名空间租约），不再每回合抢占宿主虚拟控制台；预留服务配置中的 UID/GID 区间与 `198.18.252.0/27`，不要为此开放直连或调整全局转发策略。
 4. 安装器不覆盖已有载荷（包括旧 `rc.1`），也不覆盖 `/etc/vm2api` 的手工信任设置。自管载荷仍可使用 `prepare-gemini --gemini-payload-source DIR`，并在 `/etc/vm2api/gemini-ed25519.pub` 配置该载荷的受信公钥；已有手工兑换校验配置仍适用。载荷源目录及其父路径须由 root 所有且不可由非 root 写入，不可放在 `/tmp`。
@@ -20,7 +20,8 @@ Gemini（Antigravity CLI）在 Linux amd64 宿主按需安装。管理员在「�
 
 ### 自部署获取签名载荷、公钥与授权码的渠道
 
-- **签名载荷与验签公钥（公开 Release 自动获取）**：官方 Linux amd64 签名产物（`craggemini`、`craggemini.payload.enc`、`libagy_bridge.so`、`crag-license-public.pem`、`manifest.json`）已通过本仓库 GitHub Releases 公开分发，具体 tag 由 [`deploy/payload.json`](../deploy/payload.json) 中的 `geminiDefaultLinuxAmd64.tag` 固定。执行 `deploy/install.sh prepare-gemini` 时会调用 `scripts/fetch-default-gemini.py` 自动下载、核对大小与 SHA-256 并安装，不需要自部署用户查找上游私有仓库或手工放置 `/etc/vm2api/gemini-ed25519.pub`。
+- **签名载荷与验签公钥（公开 Release 自动获取）**：官方 Linux amd64 签名产物（`craggemini`、`craggemini.payload.enc`、`libagy_bridge.so`、`crag-license-public.pem`、`manifest.json`）已通过上游 GitHub Releases 公开分发，具体 tag 由 [`deploy/payload.json`](../deploy/payload.json) 中的 `geminiDefaultLinuxAmd64.tag` 固定。执行 `deploy/install.sh prepare-gemini` 时会调用 `scripts/fetch-default-gemini.py` 自动下载、核对大小与 SHA-256 并安装，不需要自部署用户查找上游私有仓库或手工放置 `/etc/vm2api/gemini-ed25519.pub`。
+- **协议协商**：控制面按宿主能力协商 Gemini、Anthropic、Claude Code、OpenAI Responses 和 OpenAI Chat 线路。旧宿主缺少 OpenAI 原生能力时继续使用转换线路。
 - **老版本宿主报 `payload_state: not_configured` / `gemini_public_key_missing`**：通常是宿主仍停留在引入 `geminiDefaultLinuxAmd64` 之前的 `prepare-gemini` 产物。请先确认安装目录的 `VERSION` 已更新到当前发布版本，再在宿主机重新执行 `sudo bash deploy/install.sh prepare-gemini --dir /opt/vm2api`（会更新宿主脚本并自动拉取固定载荷与公钥）。
 - **授权凭证（需单独获取并在面板兑换）**：公开 Release 只提供已签名的运行载荷与公钥；激活推理所需的宿主订阅兑换码 `CRAGR1.…`（或兼容旧版清单的 `CGG1-…`）需通过官方 CRAG 订阅或维护者渠道单独获取，并在面板「订阅 CRAG」或「导入 → Gemini」兑换激活。上方第 6 步的 `issue-gemini-release-code.mjs` 仅适用于自建发行方私下签发自管载荷。
 
