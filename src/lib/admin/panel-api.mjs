@@ -714,7 +714,9 @@ async function readDashboardTotalsAsync(requestLog, { bypass = false } = {}) {
   if (typeof requestLog.totalsAsync === 'function') {
     try {
       return (await requestLog.totalsAsync({ bypass })) || null
-    } catch {}
+    } catch {
+      return null
+    }
   }
   if (usagePoolEnabled()) {
     try {
@@ -736,7 +738,9 @@ async function readWindowStatsAsync(requestLog, opts = {}) {
   if (typeof requestLog.windowStatsAsync === 'function') {
     try {
       return (await requestLog.windowStatsAsync(opts)) || null
-    } catch {}
+    } catch {
+      return null
+    }
   }
   const { bypass: _bypass, ...queryOpts } = opts
   if (usagePoolEnabled()) {
