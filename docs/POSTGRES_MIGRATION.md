@@ -15,6 +15,8 @@ vm2api 支持将主数据库从嵌入式 SQLite 迁移至 **PostgreSQL**，并�
 
 ---
 
+从本 fork 旧版升级时，控制面自动执行 014 索引迁移。已应用的 012 正文策略迁移、013 日志字段迁移及校验值保持原样。请求日志按时间分页继续使用 `idx_usage_logs_created_id`。
+
 ## 2. PostgreSQL 版一键安装 / 存量无缝升级迁移（推荐）
 
 无论全新服务器还是存量 SQLite 部署，统一入口均为 `deploy/install-pg.sh`：

@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import readline from 'node:readline'
+import zlib from 'node:zlib'
 import { spawnSync } from 'node:child_process'
 import { getDb, getPgConfig, getPgPool, vacuumInto } from '../db/database.mjs'
 import { buildPgConnectionString } from '../db/pg/config.mjs'
@@ -36,6 +37,8 @@ export function buildPgToolInvocation(dsn) {
       env.PGPASSWORD = decodeURIComponent(u.password)
       u.password = ''
     }
+    // libpq expects percent-encoded spaces in URI query values such as options.
+    u.search = u.search.replaceAll('+', '%20')
     return { uri: u.toString(), env }
   } catch {
     return { uri: dsn, env }

@@ -825,7 +825,7 @@ test('PostgreSQL 008 migration, SchedulerPoolsRepo, bootstrapSchedulerPools, and
   }
 })
 
-test('PostgreSQL 012 backfills existing body policies and keeps later choices', { skip: !PG_URL }, async (t) => {
+test('PostgreSQL 012 backfills body policies and 014 preserves the published ledger and later choices', { skip: !PG_URL }, async (t) => {
   const oldDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-before011-'))
   const migrationDir = path.dirname(PG_009)
   for (const file of fs.readdirSync(migrationDir)) {
@@ -847,16 +847,27 @@ test('PostgreSQL 012 backfills existing body policies and keeps later choices', 
 
   await applyPgMigrations(pool, { migrationsDir: oldDir })
   await pool.query("INSERT INTO api_endpoints (id, name, base_url, body_policy) VALUES ('old', 'Old', 'https://example.test', 'persona')")
-  assert.deepEqual(await applyPgMigrations(pool), [
+  const publishedMigrations = [
     '011_drop_duplicate_usage_logs_indexes.sql',
     '012_api_endpoint_body_policy_backfill.sql',
     '013_fork_api_log_metadata.sql',
-  ])
-  const policy = () => pool.query("SELECT body_policy FROM api_endpoints WHERE id = 'old'")
-  assert.equal((await policy()).rows[0].body_policy, 'caller')
+  ]
+  for (const file of publishedMigrations) fs.copyFileSync(path.join(migrationDir, file), path.join(oldDir, file))
+  assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: oldDir }), publishedMigrations)
+  const policies = async () => (await pool.query('SELECT id, body_policy FROM api_endpoints ORDER BY id')).rows
+  assert.deepEqual(await policies(), [{ id: 'old', body_policy: 'caller' }])
 
   await pool.query("UPDATE api_endpoints SET body_policy = 'persona' WHERE id = 'old'")
+  await pool.query("INSERT INTO api_endpoints (id, name, base_url, body_policy) VALUES ('new', 'New', 'https://example.test', 'caller')")
+  const ledger = async () => (await pool.query("SELECT * FROM schema_migrations WHERE version <= '013' ORDER BY version")).rows
+  const before = await ledger()
+
+  assert.deepEqual(await applyPgMigrations(pool), ['014_optimize_usage_logs_and_attempts_indexes.sql'])
   assert.deepEqual(await applyPgMigrations(pool), [])
   assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: oldDir }), [])
-  assert.equal((await policy()).rows[0].body_policy, 'persona')
+  assert.deepEqual(await ledger(), before)
+  assert.deepEqual(await policies(), [
+    { id: 'new', body_policy: 'caller' },
+    { id: 'old', body_policy: 'persona' },
+  ])
 })
