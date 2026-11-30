@@ -73,21 +73,32 @@ test('GET /v1/models advertises the SIWC speed alias to Codex on both public pat
       db.close()
     }
 
-    for (const id of ['vm-catalog-siwc', 'vm-catalog-oauth']) {
+    for (const [id, plan] of [['vm-catalog-siwc', 'pro'], ['vm-catalog-pro100', 'prolite'], ['vm-catalog-oauth', 'plus']]) {
       const dir = path.join(project, 'vms')
       fs.mkdirSync(path.join(dir, id))
       fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify({ id, platform: 'openai', status: 'running' }))
       const claims = Buffer.from(JSON.stringify({ sub: id })).toString('base64url')
       writeCodexAccounts(project, id, [{
         id_token: 'e30.' + claims + '.mock', access_token: 'ordinary-fixture', chatgpt_account_id: 'catalog-fixture',
+        chatgpt_plan_type: plan,
       }])
+      if (id !== 'vm-catalog-oauth') {
+        writeCodexSiwc(project, id, {
+          enabled: true, state: 'ready', client_id: 'fixture-client', owner: { subject: id, workspace: 'catalog-fixture' },
+          access_token: 'catalog-fixture', expires_at: Date.now() + 3600000,
+          models: [{ id: base, name: 'GPT Sol', visible: true }],
+        })
+      }
     }
-    writeCodexSiwc(project, 'vm-catalog-siwc', {
-      enabled: true, state: 'ready', client_id: 'fixture-client', owner: { subject: 'vm-catalog-siwc', workspace: 'catalog-fixture' },
-      access_token: 'catalog-fixture', expires_at: Date.now() + 3600000,
-      models: [{ id: base, name: 'GPT Sol', visible: true }],
-    })
     gw = await startGateway({ project, oauth: false })
+    const pro100 = { headers: { 'x-kin-vm': 'vm-catalog-pro100' } }
+    for (const [endpoint, field] of [['/v1/models', 'data'], ['/models?client_version=0.169.0', 'models']]) {
+      const reply = await api(gw, 'GET', endpoint, pro100)
+      assert.equal(reply.status, 200)
+      const ids = reply.json[field].map((row) => row.id || row.slug)
+      assert.ok(ids.includes(base))
+      assert.ok(!ids.includes(base + '-ultrafast'))
+    }
     for (const [endpoint, pin, supportsSearch] of [
       ['/v1/models', null, false], ['/models', 'vm-catalog-siwc', false], ['/models', 'vm-catalog-oauth', true],
     ]) {

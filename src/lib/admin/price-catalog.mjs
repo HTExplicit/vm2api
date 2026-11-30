@@ -512,6 +512,7 @@ function resolveLayers(platform, id, catalog, at) {
     id,
     platform,
     price: filled.price,
+    override: ov?.raw ?? null,
     source,
     version,
     mode_sources: filled.mode_sources,

@@ -168,6 +168,8 @@ const SUMMARY_COLUMNS = [
   'service_tier',
   'upstream_service_tier',
   'completed_billing_tier',
+  'siwc_allowance_multiplier',
+  'cache_write_12h_tokens',
   'speed',
   'long_context',
   'session_id',
@@ -801,6 +803,7 @@ export class UsageLogsRepo {
       cache_creation_tokens: row.cache_creation_tokens,
       cache_creation_5m_tokens: row.cache_creation_5m_tokens,
       cache_creation_1h_tokens: row.cache_creation_1h_tokens,
+      cache_write_12h_tokens: row.cache_write_12h_tokens,
       web_search_requests: row.web_search_requests,
       service_tier: row.completed_billing_tier ?? row.service_tier,
       speed: row.speed,
@@ -849,6 +852,7 @@ export class UsageLogsRepo {
           model,
           this._imageForPrice(r),
           Date.parse(r.created_at),
+          r.siwc_allowance_multiplier,
         )
         const same =
           (r.input_cost ?? null) === (priced.input_cost ?? null) &&
@@ -929,7 +933,8 @@ export class UsageLogsRepo {
       SELECT id, created_at, model, upstream_model, requested_model,
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-             rate_multiplier, service_tier, completed_billing_tier, speed, protocol, image_model, image_usage,
+             rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
+             speed, protocol, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
              price_source, price_version, long_context
@@ -951,7 +956,8 @@ export class UsageLogsRepo {
         SELECT id, created_at, model, upstream_model, requested_model,
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, completed_billing_tier, speed, protocol, image_model, image_usage,
+               rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
+               speed, protocol, image_model, image_usage,
                advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
                web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
                price_source, price_version, long_context
@@ -981,7 +987,8 @@ export class UsageLogsRepo {
       SELECT rowid AS _rowid, id, created_at, model, upstream_model, requested_model,
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-             rate_multiplier, service_tier, completed_billing_tier, speed, protocol, image_model, image_usage,
+             rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
+             speed, protocol, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
              price_source, price_version, long_context

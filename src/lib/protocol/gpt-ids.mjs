@@ -6,7 +6,13 @@ export const SKIP_GPT =
 export const GPT_ID_PREFIX = /^gpt/i
 
 // https://developers.openai.com/api/docs/guides/ultrafast-mode
-const ULTRAFAST_MODELS = new Set(['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol'])
+export const GPT62_SPEED_MODELS = ['gpt-6.2-sol', 'gpt-6.2-astra']
+const ULTRAFAST_MODELS = new Set([...GPT62_SPEED_MODELS, 'gpt-6-astra', 'gpt-6.1-sol'])
+
+export function gpt62SpeedModelId(model) {
+  const id = String(model || '').split('/').at(-1).trim().toLowerCase()
+  return GPT62_SPEED_MODELS.includes(id) ? id : null
+}
 
 export function isPublishedGptUltrafastModel(id) {
   return ULTRAFAST_MODELS.has(id)

@@ -162,7 +162,7 @@ export function sanitizeCodexCatalogMetadata(row = {}) {
     const tiers = []
     for (const tier of row.service_tiers) {
       const id = boundedText(tier?.id, 64)
-      const name = boundedText(tier?.name, 256)
+      const name = boundedText(tier?.name, 256) || (id === 'ultrafast' ? 'Ultrafast' : null)
       if (!id || !name) continue
       const description = boundedText(tier?.description, 4 * 1024)
       tiers.push(description ? { id, name, description } : { id, name })

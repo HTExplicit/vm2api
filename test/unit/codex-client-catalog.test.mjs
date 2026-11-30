@@ -5,9 +5,9 @@ import { syncGptIdsIntoPolicy, resetGptModelPolicy } from '../../src/lib/protoco
 
 const base = 'gpt-6.2-sol'
 const alias = base + '-ultrafast'
-const list = { data: [{ id: alias, family: 'codex', alias_of: base, display_name: 'GPT Sol Ultrafast' }] }
+const list = { data: [{ id: alias, family: 'codex', alias_of: base, service_tier: 'ultrafast', display_name: 'GPT Sol Ultrafast' }] }
 const ordinary = { id: 'ordinary', platform: 'openai', schedulable: true, has_token: true }
-const siwc = { ...ordinary, id: 'siwc', codex_siwc: { enabled: true, models: [{ id: base, visible: true }] } }
+const siwc = { ...ordinary, id: 'siwc', plan_type: 'pro', codex_siwc: { enabled: true, models: [{ id: base, visible: true }] } }
 
 test('versioned model aliases inherit account facts and publish the capabilities common to their routes', (t) => {
   t.after(resetGptModelPolicy)
@@ -76,6 +76,38 @@ test('plain and Codex catalogs expose Astra Ultrafast only on eligible visible r
     const clients = codexClientCatalog(catalog, { slots, apiModelIds }).models
     assert.equal(clients.some((row) => row.slug === ultra.id), allowed)
     if (!allowed) assert.deepEqual(clients.find((row) => row.slug === astra).service_tiers, [])
+  }
+})
+
+test('Sol Ultrafast follows the personal plan or the workspace’s own Sol entry in both catalogs', (t) => {
+  t.after(resetGptModelPolicy)
+  const ultra = { id: 'ultrafast', name: 'Ultrafast' }
+  syncGptIdsIntoPolicy([{ id: base, catalog: { service_tiers: [ultra] } }])
+  const catalog = { data: [{ id: base, family: 'codex' }, ...list.data] }
+  const slot = (plan_type, solTiers) => ({
+    ...siwc, plan_type, codex_siwc: { enabled: true, models: [
+      { id: base, catalog: { service_tiers: solTiers } },
+      { id: 'gpt-6.2-astra', catalog: { service_tiers: [ultra] } },
+    ] },
+  })
+  for (const [plan, solTiers, allowed] of [
+    ['pro', [], true], ['chatgptpro', [], true], ['promax', [], true],
+    ['prolite', [ultra], false], ['plus', [ultra], false], [null, [ultra], false],
+    ['team', [ultra], false], ['self_serve_business_usage_based', [ultra], false],
+    ['enterprise', [ultra], true], ['enterprise', [], false], ['business', [ultra], true],
+    ['edu', [ultra], true], ['edu_pro', undefined, false], ['unknown', [ultra], false],
+  ]) {
+    const slots = [slot(plan, solTiers)]
+    assert.equal(filterCodexTierAliases(catalog, slots, new Set()).data.some((r) => r.id === alias), allowed, plan)
+    const clients = codexClientCatalog(catalog, { slots }).models
+    assert.equal(clients.some((r) => r.slug === alias), allowed, plan)
+    assert.equal(clients.find((r) => r.slug === base).service_tiers.some((tier) => tier.id === 'ultrafast'), allowed, plan)
+  }
+  const pro100 = slot('prolite', [])
+  const enterprise = slot('enterprise', [ultra])
+  for (const slots of [[pro100, enterprise], [enterprise, pro100]]) {
+    const row = codexClientCatalog(catalog, { slots }).models.find((r) => r.slug === base)
+    assert.deepEqual(row.service_tiers.map((tier) => tier.id), ['ultrafast'])
   }
 })
 

@@ -188,13 +188,15 @@ test('migration 053 adds unknown observed models without rewriting historical mo
       advisor_usage,
       advisor_cost,
       completed_billing_tier,
+      siwc_allowance_multiplier,
+      cache_write_12h_tokens,
       ...after
     } = db.prepare('SELECT * FROM usage_logs WHERE id = ?').get('log-legacy')
     assert.equal(failure_diagnostics_json, null)
     assert.equal(usage_account_id, null)
     assert.equal(sent_model, null)
     assert.equal(upstream_response_model, null)
-    for (const field of [upstream_type, error_details, advisor_usage, advisor_cost, completed_billing_tier]) assert.equal(field, null)
+    for (const field of [upstream_type, error_details, advisor_usage, advisor_cost, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens]) assert.equal(field, null)
     assert.deepEqual(after, before)
     assert.deepEqual(applyMigrations(db, { migrationsDir: migrations }), [])
   } finally {
@@ -284,6 +286,7 @@ test('migration 059 onward preserves the published 9102 ledger, browser state an
       '078_api_endpoint_body_policy_backfill.sql',
       '079_openai_session_queue_timeout.sql',
       '080_siwc_completed_billing_tier.sql',
+      '081_siwc_allowance_pricing.sql',
     ])
     assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version < '059' ORDER BY version").all(), ledger)
     for (const table of preservedTables)
@@ -611,6 +614,7 @@ test('migrations 054 and 055 preserve a published fork 054 database and do not r
       '078_api_endpoint_body_policy_backfill.sql',
       '079_openai_session_queue_timeout.sql',
       '080_siwc_completed_billing_tier.sql',
+      '081_siwc_allowance_pricing.sql',
     ])
     const { risk_review_enabled, body_policy, owner_user_id, ...after } = db
       .prepare('SELECT * FROM api_endpoints WHERE id = ?')
@@ -735,6 +739,7 @@ test('migration 072 upgrades pre-072 crag_shop_orders in place with NULL activat
       '078_api_endpoint_body_policy_backfill.sql',
       '079_openai_session_queue_timeout.sql',
       '080_siwc_completed_billing_tier.sql',
+      '081_siwc_allowance_pricing.sql',
     ])
     assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
     const row = db
@@ -771,6 +776,7 @@ test('migration 078 updates existing endpoint policies once and allows rollback 
       '078_api_endpoint_body_policy_backfill.sql',
       '079_openai_session_queue_timeout.sql',
       '080_siwc_completed_billing_tier.sql',
+      '081_siwc_allowance_pricing.sql',
     ])
     const policy = db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?')
     assert.equal(policy.get('ep_caller').body_policy, 'caller')

@@ -36,7 +36,7 @@ import {
   codexQuotaPark,
   CODEX_DEFAULT_PARK_MS,
 } from './codex-usage.mjs'
-import { completedBillingTier } from '../admin/pricing.mjs'
+import { completedBillingTier, siwcAllowanceMultiplier } from '../admin/pricing.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import { codexKernelHealth, streamCodexKernel } from '../transport/codex-kernel-client.mjs'
 import { isPelicanTestRequest, pelicanTestAdmission } from '../admin/pelican-test.mjs'
@@ -79,7 +79,7 @@ import {
 import { codexScopedSlots } from './codex-client-catalog.mjs'
 import {
   codexAdmissionBlock, codexMaxSessions, codexSlotAllowsModel, isCodexFailoverError,
-  isAstraUltrafast, siwcAllowsServiceTier, SIWC_ASTRA_ULTRAFAST_ERROR,
+  siwcUltrafastModel, siwcAllowsServiceTier, siwcUltrafastError,
 } from '../pool/codex-slot-pool.mjs'
 import { CLIENT_POOL_BUSY_MESSAGE, CLIENT_POOL_UNAVAILABLE_MESSAGE, ErrorCode, retryAfterSeconds, sanitizeErrorToken } from '../core/errors.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
@@ -603,8 +603,9 @@ function validateCodexPreconditions({
       })
       return { ok: false, response, scope, pin }
     }
-    if (isAstraUltrafast(model, serviceTier) && !siwcAllowsServiceTier(summarizeVm(vm, projectRoot), model, serviceTier)) {
-      const response = rejectCodexAdmission({ res, json, stats, logBag, picked: SIWC_ASTRA_ULTRAFAST_ERROR })
+    const restrictedModel = siwcUltrafastModel(model, serviceTier)
+    if (restrictedModel && !siwcAllowsServiceTier(summarizeVm(vm, projectRoot), model, serviceTier)) {
+      const response = rejectCodexAdmission({ res, json, stats, logBag, picked: siwcUltrafastError(restrictedModel) })
       return { ok: false, response, scope, pin }
     }
     if (!codexSlotAllowsModel(forSearch ? { ...vm, codex_siwc: null } : vm, model)) {
@@ -1002,7 +1003,8 @@ export async function handleCodexProtocol({
     VIRTUAL_POOL_IDS.codex
   const isManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
   const serviceTier = normalizeServiceTier(converted.body.service_tier)
-  if (!preCheck.pin && isAstraUltrafast(converted.body.model, serviceTier)) {
+  const restrictedModel = siwcUltrafastModel(converted.body.model, serviceTier)
+  if (!preCheck.pin && restrictedModel) {
     const slots = codexScopedSlots(rt.inventoryVms ?? listVms(projectRoot), {
       keyScope: preCheck.scope,
       ownerScope: preCheck.owner,
@@ -1010,9 +1012,9 @@ export async function handleCodexProtocol({
       snapshot: rt.lastSnapshot,
       pin: preCheck.pin,
     }).filter((slot) => codexSlotAllowsModel(slot, converted.body.model))
-    // Capacity is checked by the scheduler. A busy Pro 500 is still entitled.
+    // Capacity is checked separately; busy accounts keep their speed entitlement.
     if (!slots.some((slot) => siwcAllowsServiceTier(slot, converted.body.model, serviceTier))) {
-      return rejectCodexAdmission({ res, json, stats, logBag, picked: SIWC_ASTRA_ULTRAFAST_ERROR })
+      return rejectCodexAdmission({ res, json, stats, logBag, picked: siwcUltrafastError(restrictedModel) })
     }
   }
   const resolvedAllowedNodeKeys =
@@ -1154,15 +1156,15 @@ export async function handleCodexProtocol({
       const vm = getVm(projectRoot, activeVmId)
       const useSiwc = vm && readCodexSiwc(projectRoot, vm.id)?.enabled === true
       const modeChanged = vm && siwcRateLimit && !useSiwc
-      const tierDenied = useSiwc && isAstraUltrafast(converted.body.model, serviceTier) &&
+      const tierDenied = useSiwc && restrictedModel &&
         !siwcAllowsServiceTier(summarizeVm(vm, projectRoot, routing), converted.body.model, serviceTier)
       if (!vm || !isCodexVm(vm) || modeChanged || tierDenied) {
         if (tierDenied) {
-          last = { ok: false, status: 400, terminalState: 'rejected', body: { error: SIWC_ASTRA_ULTRAFAST_ERROR } }
+          last = { ok: false, status: 400, terminalState: 'rejected', body: { error: siwcUltrafastError(restrictedModel) } }
           logBag.via = 'codex-siwc'
         }
         const report = tierDenied
-          ? { http_status: 400, error_class: 'request_protocol', error_signature: SIWC_ASTRA_ULTRAFAST_ERROR.code }
+          ? { http_status: 400, error_class: 'request_protocol', error_signature: 'model_ultrafast_unavailable' }
           : modeChanged
             ? buildCodexFailureReport(blockedCodexResult({ error: 'siwc_mode_changed' }))
             : { http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' }
@@ -1647,6 +1649,9 @@ export async function handleCodexProtocol({
         ? completedBillingTier(result.body?.service_tier)
         : null
       const sentTier = normalizeServiceTier(outboundBody.service_tier)
+      logBag.siwc_allowance_multiplier = useSiwc && usage
+        ? siwcAllowanceMultiplier(outboundBody.model, logBag.completed_billing_tier ?? sentTier) : null
+      if (logBag.siwc_allowance_multiplier != null) logBag.upstream_model = outboundBody.model
       const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: sentTier } : usage)
       logBag.usage = logged
       const imageUsage =
@@ -1855,9 +1860,9 @@ export async function handleCodexProtocol({
 function rejectCodexAdmission({ res, json, stats, logBag, picked, model }) {
   stats.errors++
   logBag.error_code = picked.error || picked.code || 'no_codex_vm'
-  if (picked.code === SIWC_ASTRA_ULTRAFAST_ERROR.code) {
+  if (picked.code === 'model_ultrafast_unavailable') {
     Object.assign(logBag, { via: 'codex-siwc', final_state: 'rejected', upstream_status: null, error_message: picked.message })
-    return json(res, 400, { error: SIWC_ASTRA_ULTRAFAST_ERROR })
+    return json(res, 400, { error: picked })
   }
   if (picked.error === 'credential_blocked') return json(res, 503, blockedCodexResult().body)
   if (picked.error === 'vm_stopped') {

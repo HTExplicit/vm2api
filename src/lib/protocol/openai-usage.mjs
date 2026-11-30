@@ -64,6 +64,14 @@ function explicitCacheWriteTokens(usage) {
   )
 }
 
+// A 12h count is usable only when the provider's two lifetimes reconcile to its write total.
+export function openaiCacheWrite12h(usage, writeTotal) {
+  const details = (usage.input_tokens_details ?? usage.prompt_tokens_details)?.cache_write_tokens_details
+  const short = asU64(details?.ttl_30m_tokens)
+  const long = asU64(details?.ttl_12h_tokens)
+  return short != null && long != null && short + long === writeTotal ? long : undefined
+}
+
 function explicitCachedTokens(usage) {
   return (
     nestedU64(usage, ['input_tokens_details', 'cached_tokens']) ??
@@ -204,6 +212,9 @@ export function disjointOpenaiUsage(usage) {
   if (!extracted) return usage
   const converted = openaiAnthropicUsageFromExtract(extracted)
   const out = { ...usage, ...converted }
+  const longWrite = openaiCacheWrite12h(usage, extracted.cache_write_tokens)
+  if (longWrite != null) out.cache_write_12h_tokens = longWrite
+  else delete out.cache_write_12h_tokens
   delete out.input_tokens_details
   delete out.prompt_tokens_details
   delete out.prompt_tokens

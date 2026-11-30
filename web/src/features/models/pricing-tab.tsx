@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type { PricingEntry } from '@/types/panel-pricing'
+import type { PricingEntry, SiwcAllowanceRate } from '@/types/panel-pricing'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { fmtAgo, fmtNum } from '@/lib/format'
@@ -86,6 +86,41 @@ function RateCell({ value }: { value: number | null | undefined }) {
     <TableCell className='text-end font-mono text-xs tabular-nums'>
       {fmtPerM(value)}
     </TableCell>
+  )
+}
+
+function SiwcAllowanceTable({ rows }: { rows: SiwcAllowanceRate[] }) {
+  return (
+    <section className='space-y-3 rounded-2xl border border-border/70 bg-card p-4 shadow-sm'>
+      <h3 id='siwc-pricing-title' className='text-lg font-semibold'>SIWC 套餐计价</h3>
+      <p className='text-xs text-muted-foreground'>所有支持的槽位按 Pro 套餐倍率折算。单价为美元 / 百万 tokens。</p>
+      <Table density='compact' aria-labelledby='siwc-pricing-title'>
+        <TableHeader>
+          <TableRow>
+            <TableHead scope='col'>模型</TableHead>
+            <TableHead scope='col'>输入上下文</TableHead>
+            <TableHead scope='col'>档位</TableHead>
+            {['输入', '缓存读取', '输出', '30m 写入', '12h 写入'].map((label) => (
+              <TableHead key={label} scope='col' className='text-end'>{label}</TableHead>
+            ))}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map(({ model, tier, multiplier, above, through, rates }) => (
+            <TableRow key={`${model}/${tier}/${above}`}>
+              <TableHead scope='row' className='sticky start-0 bg-card font-mono'>{model}</TableHead>
+              <TableCell>{above != null && `> ${fmtNum(above)} `}{through != null && `≤ ${fmtNum(through)}`}{above == null && through == null && '全部'}</TableCell>
+              <TableCell>{tier.charAt(0).toUpperCase() + tier.slice(1)} · {multiplier}×</TableCell>
+              <RateCell value={rates?.input} />
+              <RateCell value={rates?.cache_read} />
+              <RateCell value={rates?.output} />
+              <RateCell value={rates?.cache_5m} />
+              <RateCell value={rates?.cache_1h} />
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </section>
   )
 }
 
@@ -367,8 +402,11 @@ export function PricingTab() {
           rows={grouped.anthropic}
           onEdit={setEdit}
         />
+        {q.data?.siwc_allowance_rates?.length ? (
+          <SiwcAllowanceTable rows={q.data.siwc_allowance_rates} />
+        ) : null}
         <CatalogTable
-          title='OpenAI'
+          title='OpenAI API'
           rows={grouped.openai}
           openai
           onEdit={setEdit}

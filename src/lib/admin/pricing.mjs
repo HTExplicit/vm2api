@@ -3,7 +3,9 @@
  * Usage reaching this module is treated as DISJOINT after normalizeUsage:
  * input_tokens excludes cache read/write.
  */
-import { extractOpenaiUsage, isOpenaiWireUsage } from '../protocol/openai-usage.mjs'
+import { extractOpenaiUsage, isOpenaiWireUsage, openaiCacheWrite12h } from '../protocol/openai-usage.mjs'
+import { gpt62SpeedModelId } from '../protocol/gpt-ids.mjs'
+import { scaleRates } from './builtin-rates.mjs'
 import { resolvePrice } from './price-catalog.mjs'
 
 export const PRICING_CURRENCY = 'USD'
@@ -38,6 +40,13 @@ export function completedBillingTier(raw) {
 
 export function usageAtBillingTier(usage, completedTier) {
   return completedTier ? { ...usage, service_tier: completedTier } : usage
+}
+
+const SIWC_SPEED_MULTIPLIERS = { standard: 1, fast: 2, ultrafast: 6 }
+
+export function siwcAllowanceMultiplier(model, tier) {
+  if (!gpt62SpeedModelId(model)) return null
+  return SIWC_SPEED_MULTIPLIERS[normalizeOpenaiServiceTier(tier)] ?? null
 }
 
 export function shanghaiDay(d = new Date()) {
@@ -167,6 +176,7 @@ export function normalizeUsage(usage = {}) {
     const read = hasRead ? n(cacheRead) : 0
     const write = hasWrite ? n(cacheCreate) : 0
     const inp = n(input)
+    const longWrite = openaiCacheWrite12h(usage, cacheCreate)
     return {
       ...usage,
       input_tokens: Math.max(inp - read - write, 0),
@@ -175,6 +185,7 @@ export function normalizeUsage(usage = {}) {
       cache_read_input_tokens: hasRead ? read : cacheRead,
       cache_creation_tokens: hasWrite ? write : cacheCreate,
       cache_creation_input_tokens: hasWrite ? write : cacheCreate,
+      ...(longWrite != null ? { cache_write_12h_tokens: longWrite } : {}),
       web_search_requests,
       ...(advisor_usage ? { advisor_usage } : {}),
     }
@@ -271,12 +282,28 @@ function selectBand(price, mode, prompt) {
   return { rates: band, mode: selectedMode, long_context, unpriced: false }
 }
 
-function calculateSingleModelCost(u, model = null, at) {
+// SIWC speeds scale the effective Standard context band, including cache writes.
+export function siwcAllowanceBand(resolved, prompt, multiplier) {
+  const selected = selectBand(resolved.price, 'standard', prompt)
+  if (selected.unpriced) return selected
+  const band = selected.rates
+  const overridden = resolved.source === 'override' && (!selected.long_context || resolved.override?.tiers?.length)
+  // The public catalog materializes its single cache-write price into both write columns.
+  const shortWrite = overridden ? band.cache_5m : band.cache_5m || band.input * 1.25
+  const longWrite = overridden || (band.cache_1h > 0 && band.cache_1h !== band.cache_5m)
+    ? band.cache_1h : shortWrite * 2
+  return { ...selected, rates: scaleRates({ ...band, cache_5m: shortWrite, cache_1h: longWrite }, multiplier) }
+}
+
+function calculateSingleModelCost(u, model = null, at, siwcMultiplier = null) {
   const mid = model || u.model || u.upstream_model || u.requested_model || ''
   const resolved = resolvePrice(mid, at)
   const outputTokens = n(u.output_tokens)
   const cacheRead = n(u.cache_read_tokens)
-  const { cache5m, cache1h } = cacheSplit(u)
+  const longWrite = n(u.cache_write_12h_tokens)
+  const { cache5m, cache1h } = siwcMultiplier == null
+    ? cacheSplit(u)
+    : { cache5m: n(u.cache_creation_tokens) - longWrite, cache1h: longWrite }
   const inputTokens = n(u.input_tokens)
   const webSearchRequests = n(u.web_search_requests)
   const tokens = {
@@ -318,14 +345,16 @@ function calculateSingleModelCost(u, model = null, at) {
   }
 
   const prompt = inputTokens + cacheRead + cache5m + cache1h
-  const selected = selectBand(price, mode, prompt)
+  const selected = siwcMultiplier == null
+    ? selectBand(price, mode, prompt)
+    : siwcAllowanceBand(resolved, prompt, siwcMultiplier)
   if (selected.unpriced) {
     return emptyCost({
       model: mid || null,
       pricing_key: id,
       price_source: source,
       price_version: version,
-      mode: selected.mode,
+      mode,
       service_tier,
       speed: selected.mode === 'fast' ? 'fast' : platform === 'anthropic' ? 'standard' : billedSpeed(u),
       long_context: selected.long_context,
@@ -352,7 +381,7 @@ function calculateSingleModelCost(u, model = null, at) {
     currency: PRICING_CURRENCY,
     known: true,
     rates,
-    mode: selected.mode,
+    mode,
     service_tier,
     speed,
     long_context: selected.long_context,
@@ -419,9 +448,9 @@ export function advisorCostFromUsage(usage = {}, at) {
  * Independent `advisor_message` iterations are priced at each advisor model's rates
  * and added to `total_cost`.
  */
-export function calculateCost(usage = {}, model = null, at) {
+export function calculateCost(usage = {}, model = null, at, siwcMultiplier = null) {
   const u = normalizeUsage(usage)
-  const base = calculateSingleModelCost(u, model, at)
+  const base = calculateSingleModelCost(u, model, at, siwcMultiplier)
   const adv = advisorCostFromUsage(u, at)
   if (!adv.has_advisor) return base
   if (!base.known || !adv.known) {
@@ -530,7 +559,7 @@ export function imageCostFromUsage(usage, imageModel = null) {
  * `image` = `{ usage, model, only }`: image generation usage on the same row. `only` marks an
  * Images endpoint row, which has no text-model usage. Either part unpriced → the whole row is.
  */
-export function costColumnsFromUsage(usage, model, image = null, at) {
+export function costColumnsFromUsage(usage, model, image = null, at, siwcMultiplier = null) {
   const img = image ? imageCostFromUsage(image.usage, image.model) : null
   const normalized = normalizeUsage(usage)
   const band = billingBandFromUsage(normalized)
@@ -552,7 +581,7 @@ export function costColumnsFromUsage(usage, model, image = null, at) {
       long_context: known ? 0 : null,
     }
   }
-  const c = calculateCost(normalized, model, at)
+  const c = calculateCost(normalized, model, at, siwcMultiplier)
   const hasAdvisor = Array.isArray(normalized.advisor_usage) && normalized.advisor_usage.length > 0
   const known = c.known && (!img || img.known)
   return {

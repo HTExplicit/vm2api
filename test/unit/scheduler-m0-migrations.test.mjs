@@ -103,6 +103,7 @@ test('SQLite 076 upgrades pre-076 DB cleanly, preserves existing api_keys, and e
     '078_api_endpoint_body_policy_backfill.sql',
     '079_openai_session_queue_timeout.sql',
     '080_siwc_completed_billing_tier.sql',
+    '081_siwc_allowance_pricing.sql',
   ])
 
   // Re-applying is idempotent
@@ -777,6 +778,7 @@ test('077 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
     '078_api_endpoint_body_policy_backfill.sql',
     '079_openai_session_queue_timeout.sql',
     '080_siwc_completed_billing_tier.sql',
+    '081_siwc_allowance_pricing.sql',
   ])
 
   const modeOf = (id) =>
@@ -900,6 +902,7 @@ test('PostgreSQL 012 backfills body policies and 014 preserves the published led
     '014_optimize_usage_logs_and_attempts_indexes.sql',
     '015_openai_session_queue_timeout.sql',
     '016_siwc_completed_billing_tier.sql',
+    '017_siwc_allowance_pricing.sql',
   ])
   const column = await pool.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'usage_logs' AND column_name = 'completed_billing_tier'`)

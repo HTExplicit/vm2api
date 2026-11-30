@@ -9,6 +9,7 @@ import type {
   UsageLogRow,
 } from '@/types/panel-usage-logs'
 import { toast } from 'sonner'
+import { formatTokenAmount } from '@/lib/usage-format'
 
 export async function copyText(text: string) {
   try {
@@ -279,6 +280,13 @@ export function formatShortDistance(date: Date, now: Date): string {
 }
 
 // ---------- 缓存 ----------
+
+export function siwcCacheWriteDetail(row: UsageLogRow): string {
+  const total = row.cacheCreationInputTokens ?? 0
+  const long = row.cacheWrite12hTokens
+  if (long == null) return `${formatTokenAmount(total)} tokens`
+  return `30m ${formatTokenAmount(total - long)} · 12h ${formatTokenAmount(long)} tokens`
+}
 
 /**
  * 缓存写入按 TTL 拆分（表格 tooltip / 详情计费行共用）。
