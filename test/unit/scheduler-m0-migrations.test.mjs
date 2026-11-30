@@ -102,6 +102,7 @@ test('SQLite 076 upgrades pre-076 DB cleanly, preserves existing api_keys, and e
     '077_scheduler_pool_prompt_default.sql',
     '078_api_endpoint_body_policy_backfill.sql',
     '079_openai_session_queue_timeout.sql',
+    '080_siwc_completed_billing_tier.sql',
   ])
 
   // Re-applying is idempotent
@@ -775,6 +776,7 @@ test('077 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
     '077_scheduler_pool_prompt_default.sql',
     '078_api_endpoint_body_policy_backfill.sql',
     '079_openai_session_queue_timeout.sql',
+    '080_siwc_completed_billing_tier.sql',
   ])
 
   const modeOf = (id) =>
@@ -897,7 +899,11 @@ test('PostgreSQL 012 backfills body policies and 014 preserves the published led
   assert.deepEqual(await applyPgMigrations(pool), [
     '014_optimize_usage_logs_and_attempts_indexes.sql',
     '015_openai_session_queue_timeout.sql',
+    '016_siwc_completed_billing_tier.sql',
   ])
+  const column = await pool.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'usage_logs' AND column_name = 'completed_billing_tier'`)
+  assert.deepEqual(column.rows, [{ data_type: 'text', is_nullable: 'YES', column_default: null }])
   assert.deepEqual(await applyPgMigrations(pool), [])
   const waits = await pool.query('SELECT session_queue_timeout_ms, config_version::integer AS config_version FROM scheduler_pools ORDER BY id')
   assert.deepEqual(waits.rows.map((row) => [row.session_queue_timeout_ms, row.config_version]), [
