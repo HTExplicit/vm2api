@@ -217,7 +217,10 @@ export class CodexBrowserLoginService {
         await unlessCancelled(job.completed.promise, job.abort.signal)
       }
       if (!job.saved) {
-        this.browserManager.setStatus(job.live, 'oauth_waiting', '请在此窗口完成 OpenAI 登录、验证码及授权。')
+        const message = job.siwcSession
+          ? '请登录此槽位的 ChatGPT 账号并确认 SIWC 授权。绑定成功后窗口会自动关闭。'
+          : '请在此窗口完成 OpenAI 登录、验证码及授权。'
+        this.browserManager.setStatus(job.live, 'oauth_waiting', message)
       }
       await unlessCancelled(job.completed.promise, job.abort.signal)
     } catch (error) {
@@ -354,6 +357,19 @@ export class CodexBrowserLoginService {
     job.abort.abort(problem('oauth_cancelled', 'OpenAI 登录已取消。'))
     if (!job.live) await this.browserManager.cancel(vmId)
     await job.promise
+  }
+
+  async settleBeforeClose(vmId) {
+    const job = this.jobs.get(vmId)
+    // An authorization code already received by the browser can be saved before
+    // dismissing it. A browser still waiting for consent can close immediately.
+    if (job?.callbackPromise) await job.promise
+    else await this.cancel(vmId)
+
+    const { purpose, status, message, result, siwc_session_id } = this.browserManager.state(vmId)
+    if (purpose !== 'oauth') return
+    if (status === 'oauth_complete') return { status, result, siwc_session_id }
+    if (status === 'error') return { status, message }
   }
 
   async stop() {

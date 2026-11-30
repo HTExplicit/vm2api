@@ -892,8 +892,9 @@ test('slot browser routes dispatch administrator login, immediate tickets and or
       steps.push(['oauth-start', id])
       return state
     },
-    async cancel(id) {
-      steps.push(['oauth-cancel', id])
+    async settleBeforeClose(id) {
+      steps.push(['oauth-settle', id])
+      return { status: 'oauth_complete', siwc_session_id: 'attempt' }
     },
   }
   const manager = {
@@ -925,8 +926,9 @@ test('slot browser routes dispatch administrator login, immediate tickets and or
   steps.length = 0
   const closed = await handler(root, ctx)('POST', '/api/panel/vms/vm-api/browser/close')
   assert.equal(closed.status, 200)
+  assert.deepEqual(closed.body.data.authorization, { status: 'oauth_complete', siwc_session_id: 'attempt' })
   assert.deepEqual(steps, [
-    ['oauth-cancel', 'vm-api'],
+    ['oauth-settle', 'vm-api'],
     ['api-cancel', 'vm-api'],
     ['browser-close', 'vm-api'],
     ['state', 'vm-api'],
@@ -1000,7 +1002,7 @@ test('browser open preserves failed close ownership and close returns failures o
     }
   }
   const failed = await handler(root, {
-    codexBrowserLogin: { async cancel() {} },
+    codexBrowserLogin: { async settleBeforeClose() {} },
     manager: { async cancel() {} },
     slotBrowserManager: {
       async close() {
@@ -1015,7 +1017,7 @@ test('browser open preserves failed close ownership and close returns failures o
   assert.equal(failed.body.error.code, 'browser_temp_cleanup_failed')
   const closed = { vm_id: 'vm-api', active: false, status: 'closed', warning: '已关闭，但会话保存失败' }
   const warned = await handler(root, {
-    codexBrowserLogin: { async cancel() {} },
+    codexBrowserLogin: { async settleBeforeClose() {} },
     manager: { async cancel() {} },
     slotBrowserManager: { async close() {}, state: () => closed },
   })('POST', '/api/panel/vms/vm-api/browser/close')

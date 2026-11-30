@@ -2825,10 +2825,11 @@ export function createPanelHandler(ctx) {
           } else if (req.method === 'POST' && action === 'close') {
             const body = await readBody(req, 4096)
             if (body?.account_id != null) openaiApiManager.assertAccountIdentity(vmId, body.account_id)
-            await codexBrowserLogin?.cancel(vmId)
+            const authorization = await codexBrowserLogin?.settleBeforeClose(vmId)
             await openaiApiManager?.cancel(vmId)
             await slotBrowserManager.close(vmId)
             result = slotBrowserManager.state(vmId)
+            if (authorization) result = { ...result, authorization }
           } else return json(res, 404, { ok: false, error: { code: 'not_found', message: '接口不存在' } })
           return json(res, 200, panel.ok(result))
         } catch (error) {

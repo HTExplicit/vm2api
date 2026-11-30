@@ -48,6 +48,13 @@ type BrowserState = {
   status?: string
   message?: string | null
   warning?: string | null
+  authorization?:
+    | {
+        status: 'oauth_complete'
+        result?: CommitResult
+        siwc_session_id?: string
+      }
+    | { status: 'error'; message: string }
 }
 
 type BrowserNavigation = {
@@ -202,6 +209,11 @@ export function SlotBrowserDialog({
   const updateFinish = (next: OauthFinish) => {
     finishRef.current = next
     setFinish(next)
+  }
+  const reportSiwcComplete = () => {
+    if (completed.current.has('oauth_complete')) return
+    completed.current.add('oauth_complete')
+    callbacks.current.onComplete?.()
   }
   const finishBusy = ['starting', 'checking', 'scheduling'].includes(
     finish.phase
@@ -511,12 +523,9 @@ export function SlotBrowserDialog({
           if (siwcSession) {
             if (
               payload.status === 'oauth_complete' &&
-              payload.siwc_session_id === siwcSession &&
-              !completed.current.has(payload.status)
-            ) {
-              completed.current.add(payload.status)
-              callbacks.current.onComplete?.()
-            }
+              payload.siwc_session_id === siwcSession
+            )
+              reportSiwcComplete()
           } else if (
             purpose === 'oauth' &&
             payload.status === 'oauth_complete' &&
@@ -688,6 +697,22 @@ export function SlotBrowserDialog({
       released.current = { vmId, epoch }
       opened.current = ''
       opening.current = null
+      const authorization = result.authorization
+      if (purpose === 'oauth' && authorization?.status === 'error') {
+        toast.error(authorization.message)
+      } else if (
+        purpose === 'oauth' &&
+        authorization?.status === 'oauth_complete'
+      ) {
+        if (siwcSession && authorization.siwc_session_id === siwcSession)
+          reportSiwcComplete()
+        else if (
+          !siwcSession &&
+          !authorization.siwc_session_id &&
+          !finishRef.current.saved
+        )
+          callbacks.current.onCredentialsSaved?.(authorization.result)
+      }
       if (completeOnClose.current && !finishReported.current) {
         finishReported.current = true
         callbacks.current.onComplete?.(finishRef.current.result)
