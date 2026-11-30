@@ -30,6 +30,16 @@ export function normalizeOpenaiServiceTier(raw) {
   return null
 }
 
+// Only a concrete tier in the SIWC completion is evidence for pricing this attempt.
+export function completedBillingTier(raw) {
+  const tier = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  return tier && tier !== 'auto' && normalizeOpenaiServiceTier(tier) ? tier : null
+}
+
+export function usageAtBillingTier(usage, completedTier) {
+  return completedTier ? { ...usage, service_tier: completedTier } : usage
+}
+
 export function shanghaiDay(d = new Date()) {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai',
@@ -439,7 +449,7 @@ export function calculateCost(usage = {}, model = null, at) {
   }
 }
 
-/** Raw billing band inputs, persisted so a later backfill re-prices with the same band. */
+/** Raw request band inputs. A confirmed SIWC billing tier is stored separately. */
 export function billingBandFromUsage(usage = {}) {
   const tier = String(usage?.service_tier ?? '')
     .trim()

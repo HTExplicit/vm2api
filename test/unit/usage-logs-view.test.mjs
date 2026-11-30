@@ -431,6 +431,21 @@ test('legacy Gemini tier-suffix rows stored with model_mismatch=1 are normalized
   assert.equal(filteredIds.includes(crossModel.id), true)
 })
 
+test('SIWC log details identify the request, observed echo and effective billing source', () => {
+  const db = freshDb()
+  const common = { via: 'codex-siwc', protocol: 'openai.responses', service_tier: 'ultrafast',
+    upstream_service_tier: 'default', pricing_model: 'gpt-6.2-astra' }
+  const [confirmed, historical] = seed(db, [{ ...common, completed_billing_tier: 'default' }, common])
+  const logs = new UsageLogsView(db).listBatch({}).logs
+  const settings = (record) => logs.find((row) => row.id === record.id).specialSettings
+  assert.equal(settings(confirmed).find((s) => s.key === 'service_tier').value, 'ultrafast')
+  assert.equal(settings(confirmed).find((s) => s.key === 'upstream_service_tier').value, 'default')
+  assert.deepEqual(settings(confirmed).find((s) => s.key === 'billing_tier'),
+    { key: 'billing_tier', label: '计价档位（完成回显）', value: 'default' })
+  assert.deepEqual(settings(historical).find((s) => s.key === 'billing_tier'),
+    { key: 'billing_tier', label: '计价档位（按请求）', value: 'ultrafast' })
+})
+
 test('request settings show sent Priority or Ultrafast and the upstream echo separately', () => {
   const db = freshDb()
   const [ultrafast, priority, unechoed] = seed(db, [

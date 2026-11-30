@@ -244,8 +244,10 @@ export type UsageLogRow = {
   hasTools: boolean | null
   /** OpenAI service tier 发出值（原样小写），计费按此档。 */
   serviceTier: string | null
-  /** 上游 `response.service_tier` 回显；与 serviceTier 不同即档位被上游改写。 */
+  /** 最近的上游档位回显，可能来自完成前的事件。 */
   upstreamServiceTier: string | null
+  /** Concrete tier confirmed by a SIWC completion. Older rows bill the request tier. */
+  completedBillingTier?: string | null
   /** Anthropic speed：`fast` | `standard`。 */
   speed: string | null
   /** 长上下文（1M）计价档是否生效；null = 未计价。 */

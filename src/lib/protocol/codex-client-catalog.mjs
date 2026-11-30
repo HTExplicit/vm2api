@@ -1,11 +1,12 @@
 import { keyAllowsVm } from '../admin/key-scope.mjs'
 import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
-import { codexSlotAllowsModel, isCodexSlotReady } from '../pool/codex-slot-pool.mjs'
+import { isCodexVm } from '../vm/vm-kind.mjs'
+import { codexSlotAllowsModel, isAstraUltrafast, isCodexSlotReady } from '../pool/codex-slot-pool.mjs'
 import { getGptModelPolicy } from './gpt-model-policy.mjs'
 
 // Pool admission has already limited the public model list. Include authorized fallback
 // slots when deciding which tools a client can use on any route for that model.
-export function codexCatalogSlots(vms, { keyScope, ownerScope, poolAccess, snapshot, pin }) {
+export function codexScopedSlots(vms, { keyScope, ownerScope, poolAccess, snapshot, pin }) {
   let members
   if (poolAccess && !poolAccess.legacy) {
     members = new Set(poolAccess.allowedCodexVmIds)
@@ -26,7 +27,9 @@ export function codexCatalogSlots(vms, { keyScope, ownerScope, poolAccess, snaps
       )
         break
       for (const member of next.members) {
-        if (member.enabled && member.node_type === 'codex_vm') members.add(member.node_id)
+        if (!member.enabled) continue
+        if (member.node_type === 'codex_vm') members.add(member.node_id)
+        else if (member.node_key?.startsWith('codex_vm:')) members.add(member.node_key.slice('codex_vm:'.length))
       }
       visited.add(next.id)
       pool = next
@@ -34,12 +37,23 @@ export function codexCatalogSlots(vms, { keyScope, ownerScope, poolAccess, snaps
   }
   return vms.filter(
     (vm) =>
-      isCodexSlotReady(vm) &&
+      isCodexVm(vm) &&
       (!pin || vm.id === pin) &&
-      !vm.unschedulable &&
       vmMatchesOwnerScope(vm, ownerScope) &&
       (members ? members.has(vm.id) : keyAllowsVm(keyScope, vm)),
   )
+}
+
+export function codexCatalogSlots(vms, scope) {
+  return codexScopedSlots(vms, scope).filter((vm) => isCodexSlotReady(vm) && !vm.unschedulable)
+}
+
+export function filterCodexTierAliases(catalog, slots, apiModelIds) {
+  const data = catalog.data.filter((row) =>
+    !isAstraUltrafast(row.alias_of, row.service_tier) || apiModelIds.has(row.id) ||
+    slots.some((vm) => codexSlotAllowsModel(vm, row.alias_of, row.service_tier)),
+  )
+  return { ...catalog, data }
 }
 
 const REASONING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
@@ -52,7 +66,7 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
   for (const row of catalog.data) {
     const id = row.alias_of || row.id
     const codex = row.family === 'codex' || row.family === 'gpt-image'
-    const candidates = codex ? slots.filter((vm) => codexSlotAllowsModel(vm, id)) : []
+    const candidates = codex ? slots.filter((vm) => codexSlotAllowsModel(vm, id, row.service_tier)) : []
     if (codex && !candidates.length && !apiModelIds.has(row.id)) continue
     const base = codex ? policy[id]?.catalog || {} : {}
     const hasSiwc = candidates.some((vm) => vm.codex_siwc?.enabled)
@@ -103,6 +117,8 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
         ? meta.web_search_provider
         : undefined,
       service_tiers: (meta.service_tiers || [])
+        .filter((tier) => !isAstraUltrafast(id, tier.id) || apiModelIds.has(row.id) ||
+          candidates.some((vm) => codexSlotAllowsModel(vm, id, tier.id)))
         .filter((tier) => routes.every((r) => !r.service_tiers || r.service_tiers.some((t) => t.id === tier.id)))
         .map((tier) => ({ ...tier, description: tier.description || tier.name })),
       supports_parallel_tool_calls: routes.every((r) => r.supports_parallel_tool_calls === true),

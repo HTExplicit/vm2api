@@ -61,7 +61,7 @@ import {
 import { loadModelPolicy } from './lib/protocol/model-policy.mjs'
 import { loadGeminiModelPolicy } from './lib/protocol/gemini-model-policy.mjs'
 import { gatewayModelCatalog } from './lib/protocol/models.mjs'
-import { codexCatalogSlots, codexClientCatalog } from './lib/protocol/codex-client-catalog.mjs'
+import { codexCatalogSlots, codexClientCatalog, filterCodexTierAliases } from './lib/protocol/codex-client-catalog.mjs'
 import { codexUnifiedForUsageProbe } from './lib/protocol/codex-usage.mjs'
 import {
   createCredentialRefreshMonitor,
@@ -2406,17 +2406,19 @@ const server = http.createServer(async (req, res) => {
       const modelPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
       const backend = resolveInferenceBackend(req)
       const clientVersion = url.searchParams.get('client_version')
+      const catalogScope = {
+        keyScope: modelPolicy ? { ...keyScope, permission_tier: modelPolicy.permission_tier } : keyScope,
+        ownerScope: modelOwnerScope, poolAccess: modelPoolAccess,
+        snapshot: schedulerRuntime?.lastSnapshot, pin: pinnedVmIdFromRequest(req, apiKeyStore?.users),
+      }
+      const slots = backend === 'api' ? [] : codexCatalogSlots(modelVms, catalogScope)
       const modelList = (catalog, apiModels = []) => {
         if (p === '/v1beta/models') return formatGoogleModelList(catalog.data || [])
         if (clientVersion === null) return catalog
         return codexClientCatalog(catalog, {
           clientVersion,
           apiModelIds: new Set(apiModels.map((row) => row.id)),
-          slots: backend === 'api' ? [] : codexCatalogSlots(modelVms, {
-            keyScope: modelPolicy ? { ...keyScope, permission_tier: modelPolicy.permission_tier } : keyScope,
-            ownerScope: modelOwnerScope, poolAccess: modelPoolAccess,
-            snapshot: schedulerRuntime?.lastSnapshot, pin: pinnedVmIdFromRequest(req, apiKeyStore?.users),
-          }),
+          slots,
         })
       }
       let apiScopeForModels = apiScheduleScope(req, groupType, apiKeyStore?.users)
@@ -2548,10 +2550,11 @@ const server = http.createServer(async (req, res) => {
           if (extra.length) result.data = [...existing, ...extra]
         }
       }
-      const filtered = filterModelsForPoolAccess(filterModelCatalogForKey(result, req), modelPoolAccess, {
+      const scopedCatalog = filterModelsForPoolAccess(filterModelCatalogForKey(result, req), modelPoolAccess, {
         ...poolFilterCtx,
         geminiEnvs: gemAccountsForAll,
       })
+      const filtered = filterCodexTierAliases(scopedCatalog, slots, new Set(apiModels.map((row) => row.id)))
       if (singleModelGet) {
         const want = singleModelGet.model.replace(/^models\//i, '').toLowerCase()
         const hit = (filtered?.data || []).find((m) => String(m?.id || '').toLowerCase() === want)

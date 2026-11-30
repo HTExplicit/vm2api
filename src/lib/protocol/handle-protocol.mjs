@@ -72,7 +72,7 @@ import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '
 import { isMultipartFormData, normalizeImageEditBody } from './image-edit-multipart.mjs'
 import { readRawBody } from '../http/respond.mjs'
 import { disjointOpenaiUsage } from './openai-usage.mjs'
-import { costColumnsFromUsage } from '../admin/pricing.mjs'
+import { costColumnsFromUsage, usageAtBillingTier } from '../admin/pricing.mjs'
 import { detectInboundPlatform } from './platform-detect.mjs'
 import { canonicalImageToolModel } from './image-tool-models.mjs'
 import { imageModelAnswer, imageModelStreamError, imagesRequestFromTurn } from './image-model-bridge.mjs'
@@ -589,8 +589,9 @@ export function createHandleProtocol(deps) {
       ? { usage: logBag.image_usage, model: logBag.image_model || null, only: logBag.protocol === 'openai.images' }
       : null
     try {
-      const priced = costColumnsFromUsage(logBag.usage || {}, model, image)
-      apiKeyStore.recordUsage(managedKey, logBag.usage || {}, {
+      const usage = usageAtBillingTier(logBag.usage || {}, logBag.completed_billing_tier)
+      const priced = costColumnsFromUsage(usage, model, image)
+      apiKeyStore.recordUsage(managedKey, usage, {
         model,
         rateMultiplier: req ? resolveGroupRate(req) : deps.groupsRepo.rateMultiplier(managedKey.group_id ?? 1),
         officialCost: priced.total_cost,

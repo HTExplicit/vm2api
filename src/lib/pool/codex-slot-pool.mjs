@@ -6,6 +6,7 @@
  * session serialization are delegated solely to Rust `kin-scheduler`.
  */
 import { isCodexVm } from '../vm/vm-kind.mjs'
+import { normalizeCodexSubscriptionPlan } from '../vm/codex-slot.mjs'
 import { siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
 import {
   extraToCodexSnapshot,
@@ -185,11 +186,29 @@ export function codexAccountStatus(vm, now = Date.now(), policy = null) {
   return 'normal'
 }
 
-/** Panel allowlist on a GPT slot. No model or no list means allowed. */
-export function codexSlotAllowsModel(vm, model) {
+export function isAstraUltrafast(model, serviceTier) {
+  return String(model || '').split('/').at(-1).toLowerCase() === 'gpt-6.2-astra' &&
+    String(serviceTier || '').trim().toLowerCase() === 'ultrafast'
+}
+
+export function siwcAllowsServiceTier(vm, model, serviceTier) {
+  if (!vm?.codex_siwc?.enabled || !isAstraUltrafast(model, serviceTier)) return true
+  return normalizeCodexSubscriptionPlan(vm.plan_type || vm.chatgpt_plan_type)?.toLowerCase() === 'promax'
+}
+
+export const SIWC_ASTRA_ULTRAFAST_ERROR = {
+  type: 'invalid_request_error',
+  code: 'model_ultrafast_unavailable',
+  param: 'service_tier',
+  message: 'Astra Ultrafast 需要授权池内的 Pro 500 SIWC 槽位。',
+}
+
+/** Panel allowlist, account catalog and subscription speed entitlement. */
+export function codexSlotAllowsModel(vm, model, serviceTier) {
   if (!model) return true
   return (
     modelMatchesAllowlist(model, vm?.allowed_models ?? vm?.policy?.allowed_models) &&
+    siwcAllowsServiceTier(vm, model, serviceTier) &&
     (!vm?.codex_siwc?.enabled || siwcModelAvailable(vm.codex_siwc.models, model))
   )
 }

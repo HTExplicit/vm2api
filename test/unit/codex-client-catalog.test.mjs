@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { codexCatalogSlots, codexClientCatalog } from '../../src/lib/protocol/codex-client-catalog.mjs'
+import { codexCatalogSlots, codexClientCatalog, filterCodexTierAliases } from '../../src/lib/protocol/codex-client-catalog.mjs'
 import { syncGptIdsIntoPolicy, resetGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 
 const base = 'gpt-6.2-sol'
@@ -55,6 +55,28 @@ test('versioned model aliases inherit account facts and publish the capabilities
     ['medium', 'xhigh'],
   )
   assert.equal(format([{ ...siwc, codex_siwc: { enabled: true, models: [{ id: 'another-model' }] } }]), undefined)
+})
+
+test('plain and Codex catalogs expose Astra Ultrafast only on eligible visible routes', (t) => {
+  const astra = 'gpt-6.2-astra'
+  const ultra = { id: astra + '-ultrafast', family: 'codex', alias_of: astra, service_tier: 'ultrafast' }
+  const catalog = { data: [{ id: astra, family: 'codex' }, ultra] }
+  const slot = (plan_type) => ({ ...siwc, plan_type, codex_siwc: { enabled: true, models: [{ id: astra }] } })
+  t.after(resetGptModelPolicy)
+  syncGptIdsIntoPolicy([{ id: astra, catalog: { service_tiers: [{ id: 'ultrafast', name: 'Ultrafast' }] } }])
+  for (const [slots, apiModelIds, allowed] of [
+    [[slot('pro'), slot(null)], new Set(), false],
+    [[slot('pro'), slot('chatgptpromax')], new Set(), true],
+    [[slot('pro')], new Set([ultra.id]), true],
+    [[ordinary], new Set(), true],
+  ]) {
+    const ids = filterCodexTierAliases(catalog, slots, apiModelIds).data.map((row) => row.id)
+    assert.equal(ids.includes(ultra.id), allowed)
+    assert.ok(ids.includes(astra))
+    const clients = codexClientCatalog(catalog, { slots, apiModelIds }).models
+    assert.equal(clients.some((row) => row.slug === ultra.id), allowed)
+    if (!allowed) assert.deepEqual(clients.find((row) => row.slug === astra).service_tiers, [])
+  }
 })
 
 test('catalog route capabilities respect owner, pin, managed pool and authorized fallback membership', () => {

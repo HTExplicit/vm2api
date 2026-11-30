@@ -184,6 +184,7 @@ function makeFixtureState(tmp) {
       id: 'vm-x1',
       name: 'Codex One',
       kind: 'codex',
+      has_token: true,
       status: 'running',
       schedulable: true,
       policy: { priority: 7, weight: 10, max_concurrency: 4, session_slots: 4 },
