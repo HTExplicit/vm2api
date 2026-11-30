@@ -247,7 +247,9 @@ export function CodexCredentialPanel({
             浏览器登录
           </Button>
           <span className='text-xs text-muted-foreground'>
-            使用本槽固定身份与绑定代理，授权保存后开机完成配置
+            {vm.codex_siwc?.status === 'reauth_required'
+              ? '恢复 SIWC 请使用下方「在槽位浏览器重新绑定」。'
+              : '使用本槽固定身份与绑定代理，授权保存后开机完成配置'}
           </span>
         </div>
       ) : null}

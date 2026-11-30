@@ -113,7 +113,7 @@ function fixture(t, options = {}) {
       if (options.proxyChanged?.()) throw Object.assign(Error('proxy changed'), { code: 'browser_proxy_changed' })
     },
     setStatus(_live, status, message, details = {}) {
-      state = { status, message, ...details }
+      state = { purpose: 'oauth', status, message, ...details }
       calls.statuses.push(state)
     },
     async bindAccount(_live, accountId) {
@@ -233,6 +233,47 @@ test('the SIWC browser intercepts the SIWC redirect and commits through its shar
   assert.equal(f.calls.committed.length, 0)
   assert.equal(f.calls.statuses.at(-1).status, 'oauth_complete')
   assert.equal(f.calls.statuses.at(-1).siwc_session_id, 'attempt')
+})
+
+test('closing the SIWC browser waits for a received callback to save the binding', async (t) => {
+  const { promise, resolve } = Promise.withResolvers()
+  let saved = false
+  const f = fixture(t, {
+    siwc: {
+      authorization(_vmId, sessionId) {
+        return {
+          session_id: sessionId,
+          auth_url: 'https://auth.example.test/authorize',
+          expires_at: Date.now() + 10_000,
+        }
+      },
+      async finish(_vmId, _sessionId, _url, { assertCurrent }) {
+        await promise
+        assertCurrent()
+        saved = true
+      },
+    },
+  })
+  f.service.start(f.vm.id, { siwcSession: 'attempt' })
+  await f.waiting()
+  const callback = f.callback({ url: 'http://127.0.0.1:1455/auth/callback?state=attempt&code=fixture' })
+  const close = f.service.settleBeforeClose(f.vm.id)
+  resolve()
+  const [replies, authorization] = await Promise.all([callback, close])
+  assert.equal(replies[0].status, 200)
+  assert.equal(saved, true)
+  assert.equal(authorization.status, 'oauth_complete')
+  assert.equal(authorization.siwc_session_id, 'attempt')
+})
+
+test('closing a browser that is still waiting for authorization cancels it', async (t) => {
+  const f = fixture(t)
+  f.service.start(f.vm.id)
+  await f.waiting()
+  assert.equal(await f.service.settleBeforeClose(f.vm.id), undefined)
+  assert.equal(f.service.jobs.size, 0)
+  assert.equal(f.calls.cancelled.length, 1)
+  assert.equal(f.calls.committed.length, 0)
 })
 
 test('browser callback accepts only the exact redirect with a present matching state and code', () => {

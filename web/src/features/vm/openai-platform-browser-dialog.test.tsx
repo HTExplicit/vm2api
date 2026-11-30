@@ -438,6 +438,43 @@ describe('OAuth browser login completion', () => {
     ).toBe(false)
   })
 
+  it.each(['current-siwc-session', 'older-session'])(
+    'checks the SIWC session %s when authorization finishes during close',
+    async (session) => {
+      controls.siwcSession = 'current-siwc-session'
+      await mount()
+      controls.api.mockResolvedValue({
+        active: false,
+        status: 'closed',
+        authorization: { status: 'oauth_complete', siwc_session_id: session },
+      })
+      button('关闭浏览器')!.onClick!({} as never)
+      await settle()
+      expect(controls.complete).toHaveBeenCalledTimes(
+        session === controls.siwcSession ? 1 : 0
+      )
+      expect(controls.saved).not.toHaveBeenCalled()
+      expect(controls.changeOpen).toHaveBeenCalledExactlyOnceWith(false)
+    }
+  )
+
+  it('reports the authorization error if it arrives while closing', async () => {
+    await mount()
+    controls.api.mockResolvedValue({
+      active: false,
+      status: 'closed',
+      authorization: { status: 'error', message: '登录账号与槽位账号不一致。' },
+    })
+    button('关闭浏览器')!.onClick!({} as never)
+    await settle()
+    expect(controls.toastError).toHaveBeenCalledExactlyOnceWith(
+      '登录账号与槽位账号不一致。'
+    )
+    expect(controls.complete).not.toHaveBeenCalled()
+    expect(controls.saved).not.toHaveBeenCalled()
+    expect(controls.changeOpen).toHaveBeenCalledExactlyOnceWith(false)
+  })
+
   it('saves credentials first and completes only after a successful boot and an explicit final click', async () => {
     const socket = await mount()
     socket.status('oauth_complete')
