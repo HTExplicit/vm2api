@@ -36,6 +36,7 @@ import {
   codexQuotaPark,
   CODEX_DEFAULT_PARK_MS,
 } from './codex-usage.mjs'
+import { completedBillingTier } from '../admin/pricing.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import { codexKernelHealth, streamCodexKernel } from '../transport/codex-kernel-client.mjs'
 import { isPelicanTestRequest, pelicanTestAdmission } from '../admin/pelican-test.mjs'
@@ -75,7 +76,11 @@ import {
   makeProxyFetch,
   refreshCodexAccessToken,
 } from './codex-models.mjs'
-import { codexAdmissionBlock, codexMaxSessions, codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
+import { codexScopedSlots } from './codex-client-catalog.mjs'
+import {
+  codexAdmissionBlock, codexMaxSessions, codexSlotAllowsModel, isCodexFailoverError,
+  isAstraUltrafast, siwcAllowsServiceTier, SIWC_ASTRA_ULTRAFAST_ERROR,
+} from '../pool/codex-slot-pool.mjs'
 import { CLIENT_POOL_BUSY_MESSAGE, CLIENT_POOL_UNAVAILABLE_MESSAGE, ErrorCode, retryAfterSeconds, sanitizeErrorToken } from '../core/errors.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { appendOpenAiSystemPrompt } from './openai-system-prompt.mjs'
@@ -549,6 +554,7 @@ function validateCodexPreconditions({
   ownerScope,
   pinVmId,
   model,
+  serviceTier,
   forSearch = false,
   res,
   json,
@@ -595,6 +601,10 @@ function validateCodexPreconditions({
       const response = json(res, 403, {
         error: { type: 'permission_error', code: 'key_group_mismatch', message: '此密钥不能调用 openai' },
       })
+      return { ok: false, response, scope, pin }
+    }
+    if (isAstraUltrafast(model, serviceTier) && !siwcAllowsServiceTier(summarizeVm(vm, projectRoot), model, serviceTier)) {
+      const response = rejectCodexAdmission({ res, json, stats, logBag, picked: SIWC_ASTRA_ULTRAFAST_ERROR })
       return { ok: false, response, scope, pin }
     }
     if (!codexSlotAllowsModel(forSearch ? { ...vm, codex_siwc: null } : vm, model)) {
@@ -917,6 +927,7 @@ export async function handleCodexProtocol({
     ownerScope,
     pinVmId,
     model: converted.body?.model,
+    serviceTier: converted.body?.service_tier,
     res,
     json,
     stats,
@@ -990,6 +1001,20 @@ export async function handleCodexProtocol({
     preCheck.scope?.vm_pool_id ||
     VIRTUAL_POOL_IDS.codex
   const isManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
+  const serviceTier = normalizeServiceTier(converted.body.service_tier)
+  if (!preCheck.pin && isAstraUltrafast(converted.body.model, serviceTier)) {
+    const slots = codexScopedSlots(rt.inventoryVms ?? listVms(projectRoot), {
+      keyScope: preCheck.scope,
+      ownerScope: preCheck.owner,
+      poolAccess: effectivePoolAccess,
+      snapshot: rt.lastSnapshot,
+      pin: preCheck.pin,
+    }).filter((slot) => codexSlotAllowsModel(slot, converted.body.model))
+    // Capacity is checked by the scheduler. A busy Pro 500 is still entitled.
+    if (!slots.some((slot) => siwcAllowsServiceTier(slot, converted.body.model, serviceTier))) {
+      return rejectCodexAdmission({ res, json, stats, logBag, picked: SIWC_ASTRA_ULTRAFAST_ERROR })
+    }
+  }
   const resolvedAllowedNodeKeys =
     !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
       ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
@@ -1005,6 +1030,7 @@ export async function handleCodexProtocol({
     allowedNodeKeys: resolvedAllowedNodeKeys,
     nodeTypes: ['codex_vm'],
     model: String(converted.body?.model || ''),
+    serviceTier,
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
@@ -1128,10 +1154,18 @@ export async function handleCodexProtocol({
       const vm = getVm(projectRoot, activeVmId)
       const useSiwc = vm && readCodexSiwc(projectRoot, vm.id)?.enabled === true
       const modeChanged = vm && siwcRateLimit && !useSiwc
-      if (!vm || !isCodexVm(vm) || modeChanged) {
-        const report = modeChanged
-          ? buildCodexFailureReport(blockedCodexResult({ error: 'siwc_mode_changed' }))
-          : { http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' }
+      const tierDenied = useSiwc && isAstraUltrafast(converted.body.model, serviceTier) &&
+        !siwcAllowsServiceTier(summarizeVm(vm, projectRoot, routing), converted.body.model, serviceTier)
+      if (!vm || !isCodexVm(vm) || modeChanged || tierDenied) {
+        if (tierDenied) {
+          last = { ok: false, status: 400, terminalState: 'rejected', body: { error: SIWC_ASTRA_ULTRAFAST_ERROR } }
+          logBag.via = 'codex-siwc'
+        }
+        const report = tierDenied
+          ? { http_status: 400, error_class: 'request_protocol', error_signature: SIWC_ASTRA_ULTRAFAST_ERROR.code }
+          : modeChanged
+            ? buildCodexFailureReport(blockedCodexResult({ error: 'siwc_mode_changed' }))
+            : { http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' }
         const sw = await switchCodexNode(report)
         if (sw.ok) continue
         if (sw.aborted) {
@@ -1588,14 +1622,6 @@ export async function handleCodexProtocol({
           }
         }
       }
-      if (useSiwc && gone.signal.aborted) {
-        logBag.final_state = 'cancelled'
-        const outcome = result === siwcRateLimit?.result
-          ? { outcome: 'error', ...buildCodexFailureReport(result) }
-          : { outcome: 'aborted' }
-        await releaseActiveLeaseNow(outcome)
-        return
-      }
       if (result?.hopRequestId) {
         logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
       }
@@ -1616,9 +1642,12 @@ export async function handleCodexProtocol({
       const preferredUsage = preferUsage(hopUsage, streamedUsage)
       const usage = mergeUsage(preferredUsage === hopUsage ? streamedUsage : hopUsage, preferredUsage)
       const delivered = !policyRefusal && !conversionError && result?.ok
-      const serviceTier = normalizeServiceTier(outboundBody.service_tier)
       logBag.upstream_service_tier = responseServiceTier
-      const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: serviceTier } : usage)
+      logBag.completed_billing_tier = useSiwc && result.ok && result.terminalState === 'verified'
+        ? completedBillingTier(result.body?.service_tier)
+        : null
+      const sentTier = normalizeServiceTier(outboundBody.service_tier)
+      const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: sentTier } : usage)
       logBag.usage = logged
       const imageUsage =
         result.body?.tool_usage?.image_gen || result.body?.response?.tool_usage?.image_gen || streamedImageUsage
@@ -1627,6 +1656,15 @@ export async function handleCodexProtocol({
       logBag.output_tokens = logged?.output_tokens ?? null
       logBag.cache_read_tokens = logged?.cache_read_input_tokens ?? logged?.cache_read_tokens ?? null
       logBag.cache_creation_tokens = logged?.cache_creation_input_tokens ?? logged?.cache_creation_tokens ?? null
+
+      if (useSiwc && gone.signal.aborted) {
+        logBag.final_state = 'cancelled'
+        const outcome = result === siwcRateLimit?.result
+          ? { outcome: 'error', ...buildCodexFailureReport(result) }
+          : { outcome: 'aborted' }
+        await releaseActiveLeaseNow(outcome)
+        return
+      }
 
       if (delivered) {
         logBag.final_state = result.terminalState || 'verified'
@@ -1816,7 +1854,11 @@ export async function handleCodexProtocol({
 /** No seat was admitted and nothing ran: say which gate stopped the request. */
 function rejectCodexAdmission({ res, json, stats, logBag, picked, model }) {
   stats.errors++
-  logBag.error_code = picked.error || 'no_codex_vm'
+  logBag.error_code = picked.error || picked.code || 'no_codex_vm'
+  if (picked.code === SIWC_ASTRA_ULTRAFAST_ERROR.code) {
+    Object.assign(logBag, { via: 'codex-siwc', final_state: 'rejected', upstream_status: null, error_message: picked.message })
+    return json(res, 400, { error: SIWC_ASTRA_ULTRAFAST_ERROR })
+  }
   if (picked.error === 'credential_blocked') return json(res, 503, blockedCodexResult().body)
   if (picked.error === 'vm_stopped') {
     return json(res, 409, { error: { type: 'api_error', code: 'vm_stopped', message: '槽位已停止。' } })

@@ -130,12 +130,8 @@ function HeadCell({
 }
 
 function CostBadges({ row }: { row: UsageLogRow }) {
-  const speed =
-    row.serviceTier === 'ultrafast'
-      ? 'Ultrafast'
-      : hasFastMode(row)
-        ? 'fast'
-        : null
+  const tier = row.completedBillingTier ?? row.serviceTier
+  const speed = tier === 'ultrafast' ? 'Ultrafast' : hasFastMode(row) ? 'fast' : null
   const context1m = Boolean(row.context1mApplied)
   if (speed && context1m) {
     return (
@@ -155,7 +151,7 @@ function CostBadges({ row }: { row: UsageLogRow }) {
       <Badge
         variant='outline'
         className={FAST_BADGE}
-        title={`发送档位 ${speed}`}
+        title={`计价档位 ${speed}`}
       >
         {speed}
       </Badge>

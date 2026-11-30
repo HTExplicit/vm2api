@@ -290,10 +290,22 @@ function specialSettings(row) {
   if (effectiveModelMismatch(row) === 1)
     out.push({ key: 'mismatch', label: '模型重定向', value: `${row.requested_model} → ${row.upstream_model}` })
   if (row.speed === 'fast') out.push({ key: 'fast', label: 'Fast 模式', value: row.speed })
-  if (row.service_tier === 'priority') out.push({ key: 'priority', label: 'Priority', value: row.service_tier })
-  if (row.service_tier === 'ultrafast') out.push({ key: 'ultrafast', label: 'Ultrafast', value: row.service_tier })
-  if (['priority', 'fast', 'ultrafast'].includes(row.service_tier) && row.upstream_service_tier)
-    out.push({ key: 'upstream_service_tier', label: '上游档位回显', value: row.upstream_service_tier })
+  if (row.via === 'codex-siwc') {
+    out.push({ key: 'service_tier', label: '请求档位', value: row.service_tier || '未指定' })
+    if (row.upstream_service_tier)
+      out.push({ key: 'upstream_service_tier', label: '上游最近回显', value: row.upstream_service_tier })
+    if (row.pricing_model && row.pricing_model !== 'unpriced')
+      out.push({
+        key: 'billing_tier',
+        label: row.completed_billing_tier ? '计价档位（完成回显）' : '计价档位（按请求）',
+        value: row.completed_billing_tier || (row.service_tier === 'auto' ? 'standard' : row.service_tier) || 'standard',
+      })
+  } else {
+    if (row.service_tier === 'priority') out.push({ key: 'priority', label: 'Priority', value: row.service_tier })
+    if (row.service_tier === 'ultrafast') out.push({ key: 'ultrafast', label: 'Ultrafast', value: row.service_tier })
+    if (['priority', 'fast', 'ultrafast'].includes(row.service_tier) && row.upstream_service_tier)
+      out.push({ key: 'upstream_service_tier', label: '上游档位回显', value: row.upstream_service_tier })
+  }
   if (row.long_context === 1) out.push({ key: 'context1m', label: '1M 上下文' })
   if (row.via && row.via !== DEFAULT_VIA) out.push({ key: 'via', label: '路由', value: row.via })
   return out
@@ -376,8 +388,8 @@ export function toUsageLogRow(row, names, chain = []) {
     stream: row.stream == null ? null : !!row.stream,
     hasTools: row.has_tools == null ? null : !!row.has_tools,
     serviceTier: row.service_tier ?? null,
-    /** `response.service_tier` the upstream echoed; billing uses serviceTier (the sent tier). */
     upstreamServiceTier: row.upstream_service_tier ?? null,
+    completedBillingTier: row.completed_billing_tier ?? null,
     speed: row.speed ?? null,
     context1mApplied: row.long_context == null ? null : row.long_context === 1,
     reasoningEffort: row.reasoning_effort ?? null,

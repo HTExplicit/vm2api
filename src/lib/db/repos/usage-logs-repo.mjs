@@ -167,6 +167,7 @@ const SUMMARY_COLUMNS = [
   'rate_multiplier',
   'service_tier',
   'upstream_service_tier',
+  'completed_billing_tier',
   'speed',
   'long_context',
   'session_id',
@@ -801,7 +802,7 @@ export class UsageLogsRepo {
       cache_creation_5m_tokens: row.cache_creation_5m_tokens,
       cache_creation_1h_tokens: row.cache_creation_1h_tokens,
       web_search_requests: row.web_search_requests,
-      service_tier: row.service_tier,
+      service_tier: row.completed_billing_tier ?? row.service_tier,
       speed: row.speed,
       ...(advisor_usage ? { advisor_usage } : {}),
     }
@@ -918,7 +919,7 @@ export class UsageLogsRepo {
 
   /**
    * Fill official cost on rows that predate the billing columns, re-pricing with the
-   * stored service_tier / speed. Rows the pricer cannot price are marked 'unpriced'
+   * stored completion tier or request tier / speed. Rows the pricer cannot price are marked 'unpriced'
    * (cost stays NULL) so they are never guessed at standard rates. Idempotent.
    * Only `pricing_model IS NULL` rows; those set actual_cost = total_cost × rate_multiplier.
    */
@@ -928,7 +929,7 @@ export class UsageLogsRepo {
       SELECT id, created_at, model, upstream_model, requested_model,
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-             rate_multiplier, service_tier, speed, protocol, image_model, image_usage,
+             rate_multiplier, service_tier, completed_billing_tier, speed, protocol, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
              price_source, price_version, long_context
@@ -950,7 +951,7 @@ export class UsageLogsRepo {
         SELECT id, created_at, model, upstream_model, requested_model,
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, speed, protocol, image_model, image_usage,
+               rate_multiplier, service_tier, completed_billing_tier, speed, protocol, image_model, image_usage,
                advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
                web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
                price_source, price_version, long_context
@@ -980,7 +981,7 @@ export class UsageLogsRepo {
       SELECT rowid AS _rowid, id, created_at, model, upstream_model, requested_model,
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-             rate_multiplier, service_tier, speed, protocol, image_model, image_usage,
+             rate_multiplier, service_tier, completed_billing_tier, speed, protocol, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
              price_source, price_version, long_context
@@ -1142,9 +1143,9 @@ export class UsageLogsRepo {
       .prepare(`
       SELECT COALESCE(NULLIF(upstream_model, ''), NULLIF(model, ''), NULLIF(requested_model, ''), '—') AS model,
              CASE
-               WHEN service_tier IS NULL OR service_tier IN ('', 'default', 'auto', 'standard') THEN NULL
-               WHEN service_tier IN ('priority', 'fast') THEN 'fast'
-               ELSE service_tier
+               WHEN COALESCE(completed_billing_tier, service_tier, '') IN ('', 'default', 'auto', 'standard') THEN NULL
+               WHEN COALESCE(completed_billing_tier, service_tier) IN ('priority', 'fast') THEN 'fast'
+               ELSE COALESCE(completed_billing_tier, service_tier)
              END AS service_tier,
              CASE WHEN speed = 'fast' THEN 'fast' ELSE NULL END AS speed,
              COALESCE(long_context, 0) AS long_context,

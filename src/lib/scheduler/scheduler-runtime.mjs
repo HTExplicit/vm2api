@@ -1244,6 +1244,11 @@ export class SchedulerRuntime {
     return this.#lastSnapshot
   }
 
+  get inventoryVms() {
+    if (!this.#lastSnapshot) return null
+    return Array.from(this.#inventoryByKey.values()).filter((entry) => entry.kind === 'vm').map((entry) => entry.item)
+  }
+
   setExternalLoadProvider(fn) {
     this.#externalLoadProvider = typeof fn === 'function' ? fn : null
   }
@@ -2689,6 +2694,7 @@ export class SchedulerRuntime {
    */
   #computeAllowedNodeKeys({
     model,
+    serviceTier,
     requestedEffort,
     modelFamily,
     protocol,
@@ -2817,7 +2823,7 @@ export class SchedulerRuntime {
         } else if (nodeCfg.node_type === 'codex_vm') {
           if (modelFamily === 'claude' || modelFamily === 'gemini') continue
           const vm = inv?.item
-          if (vm && !codexSlotAllowsModel(protocol === 'openai.search' ? { ...vm, codex_siwc: null } : vm, model)) continue
+          if (vm && !codexSlotAllowsModel(protocol === 'openai.search' ? { ...vm, codex_siwc: null } : vm, model, serviceTier)) continue
           if (sessionId && protocol !== 'openai.search' && protocol !== 'openai.images') {
             const room = this.#accountQuota?.sessions?.canAccept(nodeCfg.node_id, sessionId, {
               max: nodeCfg.capacity.max_sessions,
@@ -2882,6 +2888,7 @@ export class SchedulerRuntime {
       const explicitKeys = params.allowedNodeKeys || params.allowed_node_keys || null
       const allowedNodeKeys = this.#computeAllowedNodeKeys({
         model,
+        serviceTier: params.serviceTier,
         requestedEffort: params.requestedEffort ?? params.requested_effort,
         modelFamily,
         protocol,

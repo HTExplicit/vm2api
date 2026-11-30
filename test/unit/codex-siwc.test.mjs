@@ -27,6 +27,7 @@ import { resolveTestModels, runVmTestChat } from '../../src/lib/admin/vm-test-ch
 import { buildVmDetail } from '../../src/lib/admin/panel-api.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { withVmLock } from '../../src/lib/vm/vm-file.mjs'
+import { calculateCost } from '../../src/lib/admin/pricing.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
 
@@ -847,11 +848,15 @@ test('a candidate switched to ordinary OAuth after reservation is skipped before
   assert.equal(result.logBag.attempt_count, 2)
 })
 
-test('Rust switches a live SIWC lease to the newly available SIWC account in a mixed pool', {
+test('Rust switches an Astra Ultrafast lease only to the newly available Pro 500 SIWC account', {
   skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
 }, async (t) => {
-  const f = fixture(t)
+  const astra = 'gpt-6.2-astra'
+  const pro500 = { codex: { plan_type: 'promax' } }
+  const f = fixture(t, pro500, { catalogModel: astra })
   await f.bind()
+  slot(f.root, 'b-pro200', { codex: { plan_type: 'pro' } })
+  await f.bind('b-pro200')
   const rt = createSchedulerRuntime({
     cfg: { paths: { data: f.root, project: f.root } },
     getVms: () => listVms(f.root), getRoutingConfig: () => routing, telemetryIntervalMs: 0,
@@ -860,22 +865,83 @@ test('Rust switches a live SIWC lease to the newly available SIWC account in a m
   })
   try {
     await rt.start({ waitMs: 5000, startLoops: false })
+    const affinity = { model: astra, nodeTypes: ['codex_vm'], protocol: 'openai.responses',
+      apiKeyKind: 'master', sessionId: '550e8400-e29b-41d4-a716-446655440012' }
+    const ordinary = await rt.acquireNode({ ...affinity, allowedNodeKeys: ['codex_vm:b-pro200'] })
+    assert.equal(ordinary.selected_node.node_id, 'b-pro200')
+    await rt.releaseLease(ordinary.lease_id, 'ok')
+    const upgraded = await rt.acquireNode({ ...affinity, serviceTier: 'ultrafast' })
+    assert.equal(upgraded.selected_node.node_id, f.vm.id)
+    await rt.releaseLease(upgraded.lease_id, 'ok')
     f.setInference(async (_body, id) => {
       if (id !== f.vm.id) return sse([completion('rust-siwc-retry')])
       slot(f.root, 'b-ordinary')
-      slot(f.root, 'c-siwc')
+      slot(f.root, 'c-siwc', pro500)
       await f.bind('c-siwc')
       await rt.syncConfigNow('new_accounts')
       await rt.pushTelemetryNow()
       return jsonResponse({ error: { code: 'subscription_sharing_usage_limit_exceeded' } }, 429)
     })
-    const result = await infer(f, 'openai.responses', { input: 'hi', stream: false }, { pin: null, schedulerRuntime: rt })
+    const result = await infer(f, 'openai.responses', {
+      model: astra, service_tier: 'ultrafast', input: 'hi', stream: false,
+    }, { pin: null, schedulerRuntime: rt })
     assert.equal(result.status, 200, JSON.stringify(result.payload))
     assert.equal(result.payload.id, 'rust-siwc-retry')
     assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId), [f.vm.id, 'c-siwc'])
     assert.equal(result.logBag.attempt_count, 2)
   } finally {
     await rt.shutdown({ drain: false, stopProcess: true })
+  }
+})
+
+test('Astra Ultrafast rejects an incompatible pin or pool before admission and selects only Pro 500', async (t) => {
+  const astra = 'gpt-6.2-astra'
+  const body = { model: astra, service_tier: 'ultrafast', input: 'test', stream: false }
+  const f = fixture(t, { codex: { plan_type: 'pro' } }, { catalogModel: astra })
+  await f.bind()
+  const noAcquire = { acquireNode: () => assert.fail('ineligible request acquired a lease') }
+  for (const pin of [f.vm.id, null]) {
+    const denied = await infer(f, 'openai.responses', body, { pin, schedulerRuntime: noAcquire })
+    assert.equal(denied.status, 400)
+    assert.equal(denied.payload.error.code, 'model_ultrafast_unavailable')
+  }
+  assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 0)
+  slot(f.root, 'b-pro500', { codex: { plan_type: 'chatgptpromax' } })
+  await f.bind('b-pro500')
+  const success = await infer(f, 'openai.responses', body, { pin: null })
+  assert.equal(success.status, 200)
+  assert.equal(success.logBag.vm_id, 'b-pro500')
+  f.setInference(() => new Response(JSON.stringify({ error: { code: 'subscription_sharing_usage_limit_exceeded' } }), {
+    status: 429, headers: { 'content-type': 'application/json', 'retry-after': '13' },
+  }))
+  const limited = await infer(f, 'openai.responses', body, { pin: null })
+  assert.equal(limited.status, 429)
+  assert.equal(limited.headers['retry-after'], '13')
+  assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId),
+    ['b-pro500', 'b-pro500'])
+})
+
+test('SIWC pricing uses only the completed response tier and keeps the requested and prior echo separate', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  for (const [requested, terminalTier, type, billed] of [
+    ['ultrafast', 'default', 'response.completed', 'default'],
+    ['ultrafast', 'ultrafast', 'response.completed', 'ultrafast'],
+    ['priority', 'auto', 'response.completed', null],
+    ['priority', undefined, 'response.completed', null],
+    ['flex', 'unknown', 'response.completed', null],
+    [undefined, 'priority', 'response.completed', 'priority'],
+    ['priority', 'default', 'response.incomplete', null],
+  ]) {
+    const end = completion()
+    end.type = type
+    if (type === 'response.incomplete') end.response.status = 'incomplete'
+    if (terminalTier) end.response.service_tier = terminalTier
+    f.setInference(() => sse([{ type: 'response.created', response: { id: 'test', service_tier: 'auto' } }, end]))
+    const result = await infer(f, 'openai.responses', { input: 'test', stream: false, service_tier: requested })
+    assert.equal(result.logBag.upstream_service_tier, terminalTier ?? 'auto')
+    assert.equal(result.logBag.usage.service_tier, requested ?? null)
+    assert.equal(result.logBag.completed_billing_tier, billed)
   }
 })
 
@@ -1230,7 +1296,7 @@ test('custom tools keep the public Chat shape and full upstream call history', a
   assert.match(stream.text, /"custom":\{"input":"hello again"\}/)
 })
 
-async function listenGateway(t, f, { upstreamTransport, codexOps, logs = [], maxBodyBytes = 1024 * 1024, schedulerRuntime } = {}) {
+async function listenGateway(t, f, { upstreamTransport, codexOps, logs = [], maxBodyBytes = 1024 * 1024, schedulerRuntime, managedKey, apiKeyStore, rateMultiplier = 1 } = {}) {
   const routingWithWs = {
     ...routing,
     websocket: { enabled: true },
@@ -1248,7 +1314,8 @@ async function listenGateway(t, f, { upstreamTransport, codexOps, logs = [], max
     res.end(JSON.stringify(payload))
   }
   const requireAuth = (req) => {
-    req.apiKeyKind = 'master'
+    req.apiKeyKind = managedKey ? 'managed' : 'master'
+    if (managedKey) req.apiKeyRecord = managedKey
     req.presentedApiKey = 'mock-gateway-key'
     return true
   }
@@ -1266,7 +1333,8 @@ async function listenGateway(t, f, { upstreamTransport, codexOps, logs = [], max
     cfg,
     routingConfig: routingWithWs,
     requestLog: { start: () => ({ id: 'mock-log' }), finish: (_ctx, row) => logs.push(row) },
-    groupsRepo: { rateMultiplier: () => 1 },
+    groupsRepo: { rateMultiplier: () => rateMultiplier },
+    apiKeyStore,
     readBody: async (req) => {
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
@@ -1642,6 +1710,44 @@ test('SIWC HTTP Responses dispatches each SSE event through response.completed',
     return payload.type
   })
   assert.deepEqual(types, ['response.created', 'response.output_text.delta', 'response.completed'])
+})
+
+test('a managed key is debited at the SIWC completion tier while the request keeps its Ultrafast label', async (t) => {
+  const astra = 'gpt-6.2-astra'
+  t.after(resetGptModelPolicy)
+  syncGptIdsIntoPolicy([{ id: astra }])
+  saveGptModelPolicy({ models: { [astra]: { enabled: true, expose_ultrafast: true } } })
+  const f = fixture(t, { codex: { plan_type: 'promax' } }, { catalogModel: astra })
+  await f.bind()
+  const debits = []
+  f.setInference((wire) => {
+    assert.equal(wire.service_tier, 'ultrafast')
+    const end = completion()
+    Object.assign(end.response, { model: astra, service_tier: 'default' })
+    return sse([{ type: 'response.created', response: { service_tier: 'auto' } }, end])
+  })
+  const logs = []
+  const host = await listenGateway(t, f, {
+    logs,
+    managedKey: { id: 'k-siwc', group_id: 1, group_type: 'openai', allowed_vms: [f.vm.id] },
+    rateMultiplier: 1.5,
+    apiKeyStore: {
+      acquire: () => ({ ok: true }),
+      release() {},
+      recordUsage(_key, usage, pricing) { debits.push({ usage, ...pricing }) },
+    },
+  })
+  const response = await fetch('http://' + host + '/v1/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: astra + '-ultrafast', input: 'test', stream: false }),
+  })
+  assert.equal(response.status, 200, await response.text())
+  assert.equal(logs.at(-1).usage.service_tier, 'ultrafast')
+  assert.equal(logs.at(-1).completed_billing_tier, 'default')
+  assert.equal(debits.length, 1)
+  assert.equal(debits[0].usage.service_tier, 'default')
+  assert.equal(debits[0].rateMultiplier, 1.5)
+  assert.equal(debits[0].officialCost, calculateCost({ input_tokens: 4, output_tokens: 2, service_tier: 'default' }, astra).total_cost)
 })
 
 test('HTTP and WebSocket send the selected speed alias tier to SIWC', { timeout: 5000 }, async (t) => {

@@ -13,6 +13,7 @@ import {
   logsToCsv,
   logsToJsonl,
 } from '../../src/lib/admin/request-log.mjs'
+import { calculateCost } from '../../src/lib/admin/pricing.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
@@ -385,6 +386,27 @@ function finishWith(store, model, usage) {
   const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'x', pathName: '/v1' })
   return store.finish(ctx, { status: 200, model, upstream_model: model, vm_id: 'vm-t', account_id: 'acc-t', usage })
 }
+
+test('SIWC bill, cost aggregation and reprice distinguish confirmed completions from historical echoes', () => {
+  const store = tmpStore()
+  const model = 'gpt-6.2-astra'
+  const usage = { input_tokens: 100000, cache_read_tokens: 50000, output_tokens: 2000, service_tier: 'ultrafast' }
+  const standard = calculateCost({ ...usage, service_tier: 'default' }, model).total_cost
+  const ultra = calculateCost(usage, model).total_cost
+  assert.ok(ultra > standard)
+  for (const [completed, expected] of [['default', standard], [null, ultra]]) {
+    const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'openai.responses', pathName: '/v1/responses' })
+    const row = store.finish(ctx, { status: 200, final_state: 'verified', via: 'codex-siwc', model,
+      usage, completed_billing_tier: completed, upstream_service_tier: 'default', rate_multiplier: 1.5 })
+    assert.equal(row.service_tier, 'ultrafast')
+    assert.equal(row.completed_billing_tier, completed)
+    assert.equal(row.total_cost, expected)
+    assert.equal(row.actual_cost, expected * 1.5)
+  }
+  const bands = store.repo.costByModel({})
+  assert.deepEqual(new Set(bands.map((r) => r.service_tier)), new Set([null, 'ultrafast']))
+  assert.equal(store.repo.repriceRange({}).changed, 0)
+})
 
 test('tier-unpriced rows stay unpriced after backfill', () => {
   const store = tmpStore('normal')

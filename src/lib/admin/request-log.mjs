@@ -34,7 +34,7 @@ import {
 } from '../db/repos/usage-log-preds.mjs'
 import { cacheHitStats } from './cache-metrics.mjs'
 import { classifyRequestError, collectErrors, ingressAuthSql, resolveMutedErrorClasses } from './error-class.mjs'
-import { advisorUsageFromIterations, costColumnsFromUsage, normalizeUsage } from './pricing.mjs'
+import { advisorUsageFromIterations, billingBandFromUsage, costColumnsFromUsage, normalizeUsage, usageAtBillingTier } from './pricing.mjs'
 import { disjointOpenaiUsage } from '../protocol/openai-usage.mjs'
 import { REASONING_EFFORTS, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
 
@@ -410,7 +410,7 @@ function costColumnsForLog(usage, model, extra = {}) {
     for (const key of PRICED_COLUMN_KEYS) out[key] = extra[key] ?? null
     return out
   }
-  const priced = costColumnsFromUsage(usage, model, imageForLog(extra))
+  const priced = costColumnsFromUsage(usageAtBillingTier(usage, extra.completed_billing_tier), model, imageForLog(extra))
   return {
     input_cost: priced.input_cost ?? null,
     output_cost: priced.output_cost ?? null,
@@ -423,7 +423,7 @@ function costColumnsForLog(usage, model, extra = {}) {
     pricing_model: priced.pricing_model ?? null,
     price_source: priced.price_source ?? null,
     price_version: priced.price_version ?? null,
-    service_tier: priced.service_tier ?? null,
+    service_tier: billingBandFromUsage(usage).service_tier,
     speed: priced.speed ?? null,
     long_context: priced.long_context ?? null,
   }
@@ -1376,6 +1376,7 @@ export class RequestLogStore {
       rate_multiplier: Number.isFinite(Number(extra.rate_multiplier)) ? Number(extra.rate_multiplier) : 1,
       ...costColumnsForLog(billedUsage, extra.upstream_model || extra.model || extra.requested_model, extra),
       upstream_service_tier: extra.upstream_service_tier || null,
+      completed_billing_tier: extra.completed_billing_tier ?? null,
     }
     // Unless supplied, actual_cost is the official cost × group rate (0 is valid).
     if (summary.total_cost != null) {

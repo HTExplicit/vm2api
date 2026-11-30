@@ -349,9 +349,10 @@ export function effectiveMultiplier(value: number | null): number | null {
     : null
 }
 
-/** fast：Anthropic speed=fast 或 OpenAI service_tier=priority。 */
+/** Use the effective billing band for cost labels. */
 export function hasFastMode(row: UsageLogRow): boolean {
-  return row.speed === 'fast' || row.serviceTier === 'priority'
+  if (row.completedBillingTier) return row.completedBillingTier === 'fast' || row.completedBillingTier === 'priority'
+  return row.speed === 'fast' || row.serviceTier === 'priority' || row.serviceTier === 'fast'
 }
 
 const MULTIPLIER_UP =
