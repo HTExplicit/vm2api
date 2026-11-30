@@ -1,4 +1,6 @@
 import test from 'node:test'
+import { calculateCost, costColumnsFromUsage } from '../../src/lib/admin/pricing.mjs'
+import { buildPricing } from '../../src/lib/admin/pricing-view.mjs'
 import assert from 'node:assert/strict'
 import {
   getModelsDevStatus,
@@ -117,6 +119,31 @@ test('Ultrafast price overrides are resolved independently of the builtin promot
   assert.equal(setPriceOverride(`openai/${model}`, { ...FULL, modes: { ultrafast: FULL } }).ok, true)
   assert.equal(resolvePrice(model, during + 1).mode_sources.ultrafast, 'override')
   assert.equal(resolvePrice(model, during + 1).price.modes.ultrafast.output, FULL.output)
+})
+
+test('SIWC panel and charges agree for materialized models.dev writes and Standard rate overrides', async () => {
+  const model = 'gpt-6.2-sol'
+  await syncModelsDev({ fetchImpl: async () => jsonResponse({ openai: { models: {
+    [model]: { cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 } },
+  } } }) })
+  assert.equal(resolvePrice(model).price.cache_1h, 2.5)
+  const usage = { input_tokens: 12000, output_tokens: 100, service_tier: 'ultrafast', web_search_requests: 1,
+    input_tokens_details: { cached_tokens: 4000, cache_write_tokens: 7000,
+      cache_write_tokens_details: { ttl_30m_tokens: 3000, ttl_12h_tokens: 4000 } } }
+  const panelRow = () => buildPricing().siwc_allowance_rates.find((r) => r.model === model && r.tier === 'ultrafast' && r.above === null)
+  assert.equal(panelRow().rates.cache_1h, 30)
+  assert.equal(panelRow().through, 272000)
+  assert.deepEqual(calculateCost(usage, model, undefined, 6).rates, panelRow().rates)
+  const override = { input: 3, output: 11, cache_read: 0.2, cache_5m: 4, cache_1h: 4, per_call: { web_search: 0.01 } }
+  assert.equal(setPriceOverride('openai/' + model, override).ok, true)
+  const c = calculateCost(usage, model, undefined, 6)
+  assert.deepEqual(c.rates, panelRow().rates)
+  assert.equal(c.cache_creation_cost, 7000 * 24 / 1e6)
+  assert.equal(c.web_search_cost, 0.01)
+  const image = { usage: { input_tokens: 0, output_tokens: 1000, input_tokens_details: { text_tokens: 0, image_tokens: 0 } } }
+  const withImage = costColumnsFromUsage(usage, model, image, undefined, 6)
+  assert.equal(withImage.image_cost, 0.03)
+  assert.equal(withImage.total_cost, Number((c.total_cost + 0.03).toFixed(8)))
 })
 
 test('a provider/* override on a dated id keeps the canonical model builtin fast mode', () => {

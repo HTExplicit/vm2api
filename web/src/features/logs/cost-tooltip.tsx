@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge'
 import {
   cacheCostSplit,
   cacheWriteSplit,
+  siwcCacheWriteDetail,
   effectiveMultiplier,
   unitPricePerMillion,
 } from './log-display'
@@ -98,7 +99,14 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
               tokens={row.outputTokens}
             />
           ) : null}
-          {costSplit.fiveM > 0 ? (
+          {row.siwcAllowanceMultiplier != null && (breakdown.cacheCreation ?? 0) > 0 ? (
+            <CostRow
+              label={`缓存写入 · ${siwcCacheWriteDetail(row)}`}
+              amount={breakdown.cacheCreation ?? 0}
+              tokens={row.cacheCreationInputTokens ?? 0}
+            />
+          ) : null}
+          {row.siwcAllowanceMultiplier == null && costSplit.fiveM > 0 ? (
             <CostRow
               label={
                 <>
@@ -110,7 +118,7 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
               tokens={tokenSplit.fiveM}
             />
           ) : null}
-          {costSplit.oneH > 0 ? (
+          {row.siwcAllowanceMultiplier == null && costSplit.oneH > 0 ? (
             <CostRow
               label={
                 <>
@@ -129,6 +137,12 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
               tokens={row.cacheReadInputTokens}
             />
           ) : null}
+          {row.siwcAllowanceMultiplier != null && (
+            <div className='flex items-center justify-between gap-3'>
+              <span className={LABEL}>SIWC 套餐倍率</span>
+              <span>{row.siwcAllowanceMultiplier}×</span>
+            </div>
+          )}
           {multiplier != null && baseTotal != null ? (
             <div className='flex items-center justify-between gap-3 border-t border-primary-foreground/20 pt-2'>
               <span className={LABEL}>基础合计</span>

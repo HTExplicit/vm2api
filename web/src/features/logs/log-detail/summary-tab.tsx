@@ -35,6 +35,7 @@ import {
   actualCacheRate,
   cacheCostSplit,
   cacheWriteSplit,
+  siwcCacheWriteDetail,
   effectiveMultiplier,
   hasFastMode,
   isInFlightLog,
@@ -639,14 +640,20 @@ export function SummaryTab({
                 {formatTokenAmount(row.outputTokens)} tokens
                 <Cost value={breakdown?.output} />
               </BillingRow>
-              {tokenSplit.fiveM > 0 ? (
+              {row.siwcAllowanceMultiplier != null && (row.cacheCreationInputTokens ?? 0) > 0 ? (
+                <BillingRow label='缓存写入'>
+                  {siwcCacheWriteDetail(row)}
+                  <Cost value={breakdown?.cacheCreation} />
+                </BillingRow>
+              ) : null}
+              {row.siwcAllowanceMultiplier == null && tokenSplit.fiveM > 0 ? (
                 <BillingRow label='缓存写入 (5m)'>
                   {formatTokenAmount(tokenSplit.fiveM)} tokens{' '}
                   <span className='text-orange-600'>(1.25x)</span>
                   <Cost value={costSplit.fiveM} />
                 </BillingRow>
               ) : null}
-              {tokenSplit.oneH > 0 ? (
+              {row.siwcAllowanceMultiplier == null && tokenSplit.oneH > 0 ? (
                 <BillingRow label='缓存写入 (1h)'>
                   {formatTokenAmount(tokenSplit.oneH)} tokens{' '}
                   <span className='text-orange-600'>(2x)</span>
@@ -656,7 +663,7 @@ export function SummaryTab({
               {row.cacheReadInputTokens > 0 ? (
                 <BillingRow label='缓存读取'>
                   {formatTokenAmount(row.cacheReadInputTokens)} tokens{' '}
-                  <span className='text-emerald-600'>(0.1x)</span>
+                  {row.siwcAllowanceMultiplier == null && <span className='text-emerald-600'>(0.1x)</span>}
                   <Cost value={breakdown?.cacheRead} />
                 </BillingRow>
               ) : null}
@@ -697,6 +704,9 @@ export function SummaryTab({
                     : breakdown.pricingModel}
                 </BillingRow>
               ) : null}
+              {row.siwcAllowanceMultiplier != null && (
+                <BillingRow label='SIWC 套餐倍率'>{row.siwcAllowanceMultiplier}×</BillingRow>
+              )}
               {breakdown?.baseTotal != null ? (
                 <BillingRow label='基础合计' className='border-t pt-2'>
                   <span className='font-medium'>

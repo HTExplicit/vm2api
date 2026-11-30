@@ -34,6 +34,7 @@ import {
 } from './log-cells'
 import {
   cacheWriteSplit,
+  siwcCacheWriteDetail,
   copyText,
   dedupeUsageLogs,
   hasFastMode,
@@ -339,8 +340,14 @@ function LogRow({
               </TooltipTrigger>
               <TooltipContent align='end' className='space-y-1 text-xs'>
                 <div className='font-medium'>缓存写入</div>
-                <div className='pl-2'>5m: {formatTokenAmount(cache.fiveM)}</div>
-                <div className='pl-2'>1h: {formatTokenAmount(cache.oneH)}</div>
+                {row.siwcAllowanceMultiplier != null ? (
+                  <div className='pl-2'>{siwcCacheWriteDetail(row)}</div>
+                ) : (
+                  <>
+                    <div className='pl-2'>5m: {formatTokenAmount(cache.fiveM)}</div>
+                    <div className='pl-2'>1h: {formatTokenAmount(cache.oneH)}</div>
+                  </>
+                )}
                 <div className='mt-1 font-medium'>缓存读取</div>
                 <div className='pl-2'>
                   {formatTokenAmount(row.cacheReadInputTokens)}

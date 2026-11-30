@@ -410,7 +410,9 @@ function costColumnsForLog(usage, model, extra = {}) {
     for (const key of PRICED_COLUMN_KEYS) out[key] = extra[key] ?? null
     return out
   }
-  const priced = costColumnsFromUsage(usageAtBillingTier(usage, extra.completed_billing_tier), model, imageForLog(extra))
+  const priced = costColumnsFromUsage(
+    usageAtBillingTier(usage, extra.completed_billing_tier), model, imageForLog(extra), undefined, extra.siwc_allowance_multiplier,
+  )
   return {
     input_cost: priced.input_cost ?? null,
     output_cost: priced.output_cost ?? null,
@@ -1272,7 +1274,7 @@ export class RequestLogStore {
       return null
     }
     const usage = normalizeUsage(disjointOpenaiUsage(extra.usage || {}) || {})
-    const breakdown = cacheCreationBreakdown(usage)
+    const breakdown = extra.siwc_allowance_multiplier == null ? cacheCreationBreakdown(usage) : {}
     const webSearch = extra.web_search_requests ?? webSearchRequestsOf(usage)
     const billedUsage = {
       ...usage,
@@ -1377,6 +1379,8 @@ export class RequestLogStore {
       ...costColumnsForLog(billedUsage, extra.upstream_model || extra.model || extra.requested_model, extra),
       upstream_service_tier: extra.upstream_service_tier || null,
       completed_billing_tier: extra.completed_billing_tier ?? null,
+      siwc_allowance_multiplier: extra.siwc_allowance_multiplier ?? null,
+      cache_write_12h_tokens: extra.siwc_allowance_multiplier != null ? usage.cache_write_12h_tokens ?? null : null,
     }
     // Unless supplied, actual_cost is the official cost × group rate (0 is valid).
     if (summary.total_cost != null) {

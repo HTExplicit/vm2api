@@ -278,7 +278,7 @@ test('parseCodexModelCatalog drops bad metadata fields but keeps the model', () 
         context_window: 2000000,
         max_context_window: 1000000,
         supported_reasoning_levels: 'high',
-        service_tiers: [{ id: 'priority' }, { id: 'flex', name: 'flex' }],
+        service_tiers: [{ id: 'priority' }, { id: 'ultrafast' }, { id: 'flex', name: 'flex' }],
         input_modalities: ['text', 42],
         supports_search_tool: 'yes',
       },
@@ -286,7 +286,7 @@ test('parseCodexModelCatalog drops bad metadata fields but keeps the model', () 
   })
   assert.equal(row.id, 'gpt-6-sol')
   assert.deepEqual(row.catalog, {
-    service_tiers: [{ id: 'flex', name: 'flex' }],
+    service_tiers: [{ id: 'ultrafast', name: 'Ultrafast' }, { id: 'flex', name: 'flex' }],
     input_modalities: ['text'],
   })
 })

@@ -72,7 +72,17 @@ export type UnpricedModel = {
   last_seen: string | null
 }
 
+export type SiwcAllowanceRate = {
+  model: string
+  tier: 'standard' | 'fast' | 'ultrafast'
+  multiplier: number
+  above: number | null
+  through: number | null
+  rates: Price | null
+}
+
 export type PricingPayload = {
+  siwc_allowance_rates?: SiwcAllowanceRate[]
   models: PricingEntry[]
   models_dev: ModelsDevStatus
   overrides: Record<string, Price & { updated_at?: string }>

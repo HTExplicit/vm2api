@@ -590,7 +590,7 @@ export function createHandleProtocol(deps) {
       : null
     try {
       const usage = usageAtBillingTier(logBag.usage || {}, logBag.completed_billing_tier)
-      const priced = costColumnsFromUsage(usage, model, image)
+      const priced = costColumnsFromUsage(usage, model, image, undefined, logBag.siwc_allowance_multiplier)
       apiKeyStore.recordUsage(managedKey, usage, {
         model,
         rateMultiplier: req ? resolveGroupRate(req) : deps.groupsRepo.rateMultiplier(managedKey.group_id ?? 1),

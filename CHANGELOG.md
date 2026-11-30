@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.27808 — 2026-11-30
+
+- 按账号套餐和模型目录调度 SIWC 的 Sol Ultrafast，支持 Pro 200、Pro 500 及明确授权的 Enterprise/Edu。Codex 模型目录按可访问的合格账号展示档位。
+- SIWC 的 GPT-6.2 Sol 和 Astra 按套餐额度折算，Fast 2×、Ultrafast 6×。价格面板展示短、长上下文单价，请求记录保存倍率及上游确认的 12 小时缓存写入数。历史记录沿用原计价方式。
+
 ## 1.4.27807 — 2026-11-30
 
 - SIWC 的 GPT-6.2 Astra Ultrafast 只分配给 Pro 500。模型目录按可访问槽位展示别名，无合格套餐时返回 `model_ultrafast_unavailable`。

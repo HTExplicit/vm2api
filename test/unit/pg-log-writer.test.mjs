@@ -84,7 +84,7 @@ function createTransactionalMockPool(handler) {
 
 function parsePgTableColumnTypes(tableName) {
   const typeMap = new Map()
-  const files = ['001_init.sql', '006_log_error_details_and_hop_correlation.sql', '007_usage_logs_advisor_billing.sql', '013_fork_api_log_metadata.sql', '016_siwc_completed_billing_tier.sql']
+  const files = ['001_init.sql', '006_log_error_details_and_hop_correlation.sql', '007_usage_logs_advisor_billing.sql', '013_fork_api_log_metadata.sql', '016_siwc_completed_billing_tier.sql', '017_siwc_allowance_pricing.sql']
   for (const f of files) {
     const sql = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, f), 'utf8')
     const createRe = new RegExp(`CREATE TABLE IF NOT EXISTS ${tableName}\\s*\\(([\\s\\S]*?)\\);`, 'i')
@@ -219,8 +219,8 @@ test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 10
   }
 
   // Exact column-by-column PG DDL type verification (prevents PG 18 UNNEST cast mismatches)
-  assert.equal(USAGE_LOG_COLUMNS.length, 83)
-  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 83)
+  assert.equal(USAGE_LOG_COLUMNS.length, 85)
+  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 85)
   const usageDdlTypes = parsePgTableColumnTypes('usage_logs')
   for (let i = 0; i < USAGE_LOG_COLUMNS.length; i += 1) {
     const col = USAGE_LOG_COLUMNS[i]
@@ -274,7 +274,7 @@ test('usageLogToRow preserves field aliases, nullability, JSON serialization, an
   assert.equal(byCol.advisor_usage, JSON.stringify([{ model: 'haiku', tokens: 10 }]))
 })
 
-test('PgLogWriter batches usage_logs via fixed-83-param UNNEST INSERT with scalable defaults', async () => {
+test('PgLogWriter batches usage_logs via fixed-85-param UNNEST INSERT with scalable defaults', async () => {
   const pool = createMockPool()
   const writer = createPgLogWriter(pool, { flushIntervalMs: 5000 })
   assert.equal(writer.batchSize, 256)
@@ -310,9 +310,9 @@ test('PgLogWriter batches usage_logs via fixed-83-param UNNEST INSERT with scala
   assert.equal(pool.calls.length, 1)
   assert.match(
     pool.calls[0].sql,
-    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$83::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
+    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$85::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
   )
-  // Fixed 83 array parameters regardless of row count
+  // Fixed 85 array parameters regardless of row count
   assert.equal(pool.calls[0].params.length, USAGE_LOG_COLUMNS.length)
   assert.deepEqual(pool.calls[0].params[0], ['log_a', 'log_b'])
   assert.deepEqual(pool.calls[0].params[1], ['req_a', 'req_b'])
@@ -331,14 +331,14 @@ test('PgLogWriter batches usage_logs via fixed-83-param UNNEST INSERT with scala
   await writer.close()
 })
 
-test('PgLogWriter UNNEST breaks the 65535 PG bind-parameter limit (1000 usage_logs rows = 83 params in 1 SQL)', async () => {
+test('PgLogWriter UNNEST breaks the 65535 PG bind-parameter limit (1000 usage_logs rows = 85 params in 1 SQL)', async () => {
   const pool = createMockPool()
   const writer = createPgLogWriter(pool, { batchSize: 1000, flushIntervalMs: 5000 })
   for (let i = 0; i < 1000; i += 1) {
     writer.enqueueUsageLog({ id: `l_${i}`, request_id: `r_${i}`, ts: '2026-11-28T10:00:00.000Z', status: 200 })
   }
   const st = await writer.flush()
-  // 1000 * 83 = 83,000 VALUES params (>65,535 PG limit)
+  // 1000 * 85 = 85,000 VALUES params (>65,535 PG limit)
   assert.equal(pool.calls.length, 1)
   assert.equal(pool.calls[0].params.length, USAGE_LOG_COLUMNS.length)
   assert.equal(pool.calls[0].params[0].length, 1000)
@@ -369,7 +369,7 @@ test('PgLogWriter auto-flushes on batchSize threshold and on flushIntervalMs tim
 
 test('PgLogWriter legacy VALUES mode chunks multi-row INSERTs below maxParamsPerQuery and buildUnnestInsert validates types', async () => {
   const pool = createMockPool()
-  // 83 cols * 3 rows = 249 <= 256, so 5 rows with maxParamsPerQuery=256 splits into 3 + 2
+  // 85 cols * 3 rows = 255 <= 256, so 5 rows with maxParamsPerQuery=256 splits into 3 + 2
   const writer = createPgLogWriter(pool, {
     useUnnest: false,
     batchSize: 10,
@@ -971,6 +971,9 @@ test('Live PostgreSQL end-to-end: migrations 011+014, UNNEST PgLogWriter, and ru
         status: 200,
         input_tokens: 20,
         output_tokens: 10,
+        siwc_allowance_multiplier: 6,
+        cache_creation_tokens: 4,
+        cache_write_12h_tokens: 3,
         total_cost: 0.05,
       },
       { request_id: 'req_new_1', body: 'new debug payload' },
@@ -1010,6 +1013,9 @@ test('Live PostgreSQL end-to-end: migrations 011+014, UNNEST PgLogWriter, and ru
     const usageRows = (await pool.query('SELECT * FROM usage_logs ORDER BY created_at')).rows
     assert.equal(usageRows.length, 2)
     assert.equal(usageRows[1].status, 200)
+    assert.equal(usageRows[0].siwc_allowance_multiplier, null)
+    assert.equal(usageRows[1].siwc_allowance_multiplier, 6)
+    assert.equal(Number(usageRows[1].cache_write_12h_tokens), 3)
     assert.equal(usageRows[1].source_account_id, 'acc-source')
     assert.equal(usageRows[1].source_vm_id, 'vm-source')
     assert.equal(usageRows[1].source_email, 'source@example.test')

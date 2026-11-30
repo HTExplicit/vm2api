@@ -1,7 +1,7 @@
 import { keyAllowsVm } from '../admin/key-scope.mjs'
 import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
-import { codexSlotAllowsModel, isAstraUltrafast, isCodexSlotReady } from '../pool/codex-slot-pool.mjs'
+import { codexSlotAllowsModel, siwcUltrafastModel, isCodexSlotReady } from '../pool/codex-slot-pool.mjs'
 import { getGptModelPolicy } from './gpt-model-policy.mjs'
 
 // Pool admission has already limited the public model list. Include authorized fallback
@@ -50,7 +50,7 @@ export function codexCatalogSlots(vms, scope) {
 
 export function filterCodexTierAliases(catalog, slots, apiModelIds) {
   const data = catalog.data.filter((row) =>
-    !isAstraUltrafast(row.alias_of, row.service_tier) || apiModelIds.has(row.id) ||
+    !siwcUltrafastModel(row.alias_of, row.service_tier) || apiModelIds.has(row.id) ||
     slots.some((vm) => codexSlotAllowsModel(vm, row.alias_of, row.service_tier)),
   )
   return { ...catalog, data }
@@ -62,6 +62,8 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
   const policy = getGptModelPolicy().models
   const version = /^v?0\.(\d+)\./i.exec(clientVersion)
   const allowedEfforts = version && Number(version[1]) < 144 ? REASONING_LEVELS.slice(0, -2) : REASONING_LEVELS
+  const exposedUltrafast = new Set(catalog.data.filter((row) =>
+    siwcUltrafastModel(row.alias_of, row.service_tier)).map((row) => row.alias_of))
   const models = []
   for (const row of catalog.data) {
     const id = row.alias_of || row.id
@@ -91,6 +93,17 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
         (!hasSiwc || (tool !== 'tool_search' && tool !== 'image_generation')) &&
         routes.every((r) => r.experimental_supported_tools?.includes(tool)),
     )
+    // Restricted speeds are scheduled only on entitled accounts. A different account's
+    // shorter catalog cannot hide a speed available through an eligible route.
+    const tiers = new Map((meta.service_tiers || []).map((tier) => [tier.id, tier]))
+    for (const route of routes) {
+      for (const tier of route.service_tiers || []) {
+        if (siwcUltrafastModel(id, tier.id)) tiers.set(tier.id, tier)
+      }
+    }
+    if (exposedUltrafast.has(id) && !tiers.has('ultrafast')) {
+      tiers.set('ultrafast', { id: 'ultrafast', name: 'Ultrafast' })
+    }
     models.push({
       ...meta,
       slug: row.id,
@@ -116,10 +129,9 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
       web_search_provider: routes.every((r) => r.web_search_provider === meta.web_search_provider)
         ? meta.web_search_provider
         : undefined,
-      service_tiers: (meta.service_tiers || [])
-        .filter((tier) => !isAstraUltrafast(id, tier.id) || apiModelIds.has(row.id) ||
-          candidates.some((vm) => codexSlotAllowsModel(vm, id, tier.id)))
-        .filter((tier) => routes.every((r) => !r.service_tiers || r.service_tiers.some((t) => t.id === tier.id)))
+      service_tiers: [...tiers.values()].filter((tier) => siwcUltrafastModel(id, tier.id)
+        ? apiModelIds.has(row.id) || candidates.some((vm) => codexSlotAllowsModel(vm, id, tier.id))
+        : routes.every((r) => !r.service_tiers || r.service_tiers.some((t) => t.id === tier.id)))
         .map((tier) => ({ ...tier, description: tier.description || tier.name })),
       supports_parallel_tool_calls: routes.every((r) => r.supports_parallel_tool_calls === true),
       experimental_supported_tools: tools,

@@ -122,7 +122,7 @@ export type SpecialSetting = {
 }
 
 /** 缓存写入 TTL 口径，由 5m / 1h 写入量派生。`mixed` = 两者都写了。 */
-export type CacheTtlApplied = '5m' | '1h' | 'mixed' | null
+export type CacheTtlApplied = '5m' | '1h' | '30m' | '12h' | 'mixed' | null
 
 /** 发往槽位的思考强度。调用方值优先，否则模型缺省。见 `loggedReasoningEffort()`。 */
 export type ReasoningEffort =
@@ -248,6 +248,8 @@ export type UsageLogRow = {
   upstreamServiceTier: string | null
   /** Concrete tier confirmed by a SIWC completion. Older rows bill the request tier. */
   completedBillingTier?: string | null
+  siwcAllowanceMultiplier?: number | null
+  cacheWrite12hTokens?: number | null
   /** Anthropic speed：`fast` | `standard`。 */
   speed: string | null
   /** 长上下文（1M）计价档是否生效；null = 未计价。 */

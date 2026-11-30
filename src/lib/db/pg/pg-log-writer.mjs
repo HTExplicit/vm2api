@@ -78,6 +78,8 @@ const USAGE_LOG_COLUMN_SPECS = Object.freeze([
   ['service_tier', 'text'],
   ['upstream_service_tier', 'text'],
   ['completed_billing_tier', 'text'],
+  ['siwc_allowance_multiplier', 'integer'],
+  ['cache_write_12h_tokens', 'bigint'],
   ['speed', 'text'],
   ['long_context', 'integer'],
   ['session_id', 'text'],

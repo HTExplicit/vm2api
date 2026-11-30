@@ -244,6 +244,11 @@ export async function lookupNamesAsync(
 }
 
 function cacheTtlApplied(row) {
+  if (row.siwc_allowance_multiplier != null) {
+    if (row.cache_write_12h_tokens == null || !num(row.cache_creation_tokens)) return null
+    if (!num(row.cache_write_12h_tokens)) return '30m'
+    return num(row.cache_write_12h_tokens) === num(row.cache_creation_tokens) ? '12h' : 'mixed'
+  }
   const short = num(row.cache_creation_5m_tokens)
   const long = num(row.cache_creation_1h_tokens)
   if (short > 0 && long > 0) return 'mixed'
@@ -390,6 +395,8 @@ export function toUsageLogRow(row, names, chain = []) {
     serviceTier: row.service_tier ?? null,
     upstreamServiceTier: row.upstream_service_tier ?? null,
     completedBillingTier: row.completed_billing_tier ?? null,
+    siwcAllowanceMultiplier: nullableNum(row.siwc_allowance_multiplier),
+    cacheWrite12hTokens: nullableNum(row.cache_write_12h_tokens),
     speed: row.speed ?? null,
     context1mApplied: row.long_context == null ? null : row.long_context === 1,
     reasoningEffort: row.reasoning_effort ?? null,

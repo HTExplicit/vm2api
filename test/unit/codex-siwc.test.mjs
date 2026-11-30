@@ -848,15 +848,17 @@ test('a candidate switched to ordinary OAuth after reservation is skipped before
   assert.equal(result.logBag.attempt_count, 2)
 })
 
-test('Rust switches an Astra Ultrafast lease only to the newly available Pro 500 SIWC account', {
+for (const [speedModel, allowedPlan, deniedPlan] of [
+  ['gpt-6.2-astra', 'promax', 'pro'],
+  ['gpt-6.2-sol', 'pro', 'prolite'],
+]) test(`Rust ignores ineligible affinity and switches ${speedModel} Ultrafast only to eligible SIWC`, {
   skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
 }, async (t) => {
-  const astra = 'gpt-6.2-astra'
-  const pro500 = { codex: { plan_type: 'promax' } }
-  const f = fixture(t, pro500, { catalogModel: astra })
+  const entitled = { codex: { plan_type: allowedPlan } }
+  const f = fixture(t, entitled, { catalogModel: speedModel })
   await f.bind()
-  slot(f.root, 'b-pro200', { codex: { plan_type: 'pro' } })
-  await f.bind('b-pro200')
+  slot(f.root, 'b-ineligible', { codex: { plan_type: deniedPlan } })
+  await f.bind('b-ineligible')
   const rt = createSchedulerRuntime({
     cfg: { paths: { data: f.root, project: f.root } },
     getVms: () => listVms(f.root), getRoutingConfig: () => routing, telemetryIntervalMs: 0,
@@ -865,10 +867,10 @@ test('Rust switches an Astra Ultrafast lease only to the newly available Pro 500
   })
   try {
     await rt.start({ waitMs: 5000, startLoops: false })
-    const affinity = { model: astra, nodeTypes: ['codex_vm'], protocol: 'openai.responses',
+    const affinity = { model: speedModel, nodeTypes: ['codex_vm'], protocol: 'openai.responses',
       apiKeyKind: 'master', sessionId: '550e8400-e29b-41d4-a716-446655440012' }
-    const ordinary = await rt.acquireNode({ ...affinity, allowedNodeKeys: ['codex_vm:b-pro200'] })
-    assert.equal(ordinary.selected_node.node_id, 'b-pro200')
+    const ordinary = await rt.acquireNode({ ...affinity, allowedNodeKeys: ['codex_vm:b-ineligible'] })
+    assert.equal(ordinary.selected_node.node_id, 'b-ineligible')
     await rt.releaseLease(ordinary.lease_id, 'ok')
     const upgraded = await rt.acquireNode({ ...affinity, serviceTier: 'ultrafast' })
     assert.equal(upgraded.selected_node.node_id, f.vm.id)
@@ -876,14 +878,14 @@ test('Rust switches an Astra Ultrafast lease only to the newly available Pro 500
     f.setInference(async (_body, id) => {
       if (id !== f.vm.id) return sse([completion('rust-siwc-retry')])
       slot(f.root, 'b-ordinary')
-      slot(f.root, 'c-siwc', pro500)
+      slot(f.root, 'c-siwc', entitled)
       await f.bind('c-siwc')
       await rt.syncConfigNow('new_accounts')
       await rt.pushTelemetryNow()
       return jsonResponse({ error: { code: 'subscription_sharing_usage_limit_exceeded' } }, 429)
     })
     const result = await infer(f, 'openai.responses', {
-      model: astra, service_tier: 'ultrafast', input: 'hi', stream: false,
+      model: speedModel, service_tier: 'ultrafast', input: 'hi', stream: false,
     }, { pin: null, schedulerRuntime: rt })
     assert.equal(result.status, 200, JSON.stringify(result.payload))
     assert.equal(result.payload.id, 'rust-siwc-retry')
@@ -919,6 +921,35 @@ test('Astra Ultrafast rejects an incompatible pin or pool before admission and s
   assert.equal(limited.headers['retry-after'], '13')
   assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId),
     ['b-pro500', 'b-pro500'])
+})
+
+test('Sol Ultrafast rejects a pin and pool with no eligible account and admits an explicitly entitled workspace', async (t) => {
+  const sol = 'gpt-6.2-sol'
+  const f = fixture(t, { codex: { plan_type: 'enterprise' } }, { catalogModel: sol })
+  await f.bind()
+  const body = { model: sol, service_tier: 'ultrafast', stream: false, input: 'test' }
+  for (const pin of [f.vm.id, null]) {
+    const denied = await infer(f, 'openai.responses', body, { pin })
+    assert.equal(denied.status, 400)
+    assert.match(denied.payload.error.message, /Sol Ultrafast/)
+  }
+  const record = f.siwc.read(f.vm.id)
+  record.models[0].catalog = { service_tiers: [{ id: 'ultrafast', name: 'Ultrafast' }] }
+  writeCodexSiwc(f.root, f.vm.id, record)
+  f.setInference(() => {
+    const end = completion()
+    end.response.model = sol
+    end.response.usage = { input_tokens: 12000, output_tokens: 1000, input_tokens_details: {
+      cached_tokens: 4000, cache_write_tokens: 7000, cache_write_tokens_details: { ttl_30m_tokens: 3000, ttl_12h_tokens: 4000 },
+    } }
+    return sse([end])
+  })
+  const admitted = await infer(f, 'openai.responses', body)
+  assert.equal(admitted.status, 200)
+  assert.equal(admitted.logBag.siwc_allowance_multiplier, 6)
+  assert.equal(admitted.logBag.input_tokens, 1000)
+  assert.equal(admitted.logBag.usage.cache_write_12h_tokens, 4000)
+  assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 1)
 })
 
 test('SIWC pricing uses only the completed response tier and keeps the requested and prior echo separate', async (t) => {
@@ -1720,10 +1751,11 @@ test('a managed key is debited at the SIWC completion tier while the request kee
   const f = fixture(t, { codex: { plan_type: 'promax' } }, { catalogModel: astra })
   await f.bind()
   const debits = []
+  let terminalTier = 'default'
   f.setInference((wire) => {
     assert.equal(wire.service_tier, 'ultrafast')
     const end = completion()
-    Object.assign(end.response, { model: astra, service_tier: 'default' })
+    Object.assign(end.response, { model: astra, service_tier: terminalTier })
     return sse([{ type: 'response.created', response: { service_tier: 'auto' } }, end])
   })
   const logs = []
@@ -1737,17 +1769,22 @@ test('a managed key is debited at the SIWC completion tier while the request kee
       recordUsage(_key, usage, pricing) { debits.push({ usage, ...pricing }) },
     },
   })
-  const response = await fetch('http://' + host + '/v1/responses', {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: astra + '-ultrafast', input: 'test', stream: false }),
-  })
-  assert.equal(response.status, 200, await response.text())
-  assert.equal(logs.at(-1).usage.service_tier, 'ultrafast')
-  assert.equal(logs.at(-1).completed_billing_tier, 'default')
-  assert.equal(debits.length, 1)
-  assert.equal(debits[0].usage.service_tier, 'default')
-  assert.equal(debits[0].rateMultiplier, 1.5)
-  assert.equal(debits[0].officialCost, calculateCost({ input_tokens: 4, output_tokens: 2, service_tier: 'default' }, astra).total_cost)
+  const standard = calculateCost({ input_tokens: 4, output_tokens: 2 }, astra).total_cost
+  for (const [echo, factor] of [['default', 1], ['priority', 2], ['ultrafast', 6], ['auto', 6], [undefined, 6]]) {
+    terminalTier = echo
+    const response = await fetch('http://' + host + '/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: astra + '-ultrafast', input: 'test', stream: false }),
+    })
+    assert.equal(response.status, 200, await response.text())
+    assert.equal(logs.at(-1).usage.service_tier, 'ultrafast')
+    assert.equal(logs.at(-1).completed_billing_tier, echo === 'auto' ? null : echo ?? null)
+    assert.equal(logs.at(-1).siwc_allowance_multiplier, factor)
+    assert.equal(debits.at(-1).usage.service_tier, echo && echo !== 'auto' ? echo : 'ultrafast')
+    assert.equal(debits.at(-1).rateMultiplier, 1.5)
+    assert.equal(debits.at(-1).officialCost, Number((standard * factor).toFixed(8)))
+  }
+  assert.equal(debits.length, 5)
 })
 
 test('HTTP and WebSocket send the selected speed alias tier to SIWC', { timeout: 5000 }, async (t) => {
@@ -1756,7 +1793,7 @@ test('HTTP and WebSocket send the selected speed alias tier to SIWC', { timeout:
   t.after(resetGptModelPolicy)
   syncGptIdsIntoPolicy([{ id: base, catalog: { service_tiers: [{ id: 'priority', name: 'Fast' }] } }])
   saveGptModelPolicy({ models: { [base]: { enabled: true, expose_fast: true, expose_ultrafast: true } } })
-  const f = fixture(t, undefined, { catalogModel: base })
+  const f = fixture(t, { codex: { plan_type: 'pro' } }, { catalogModel: base })
   await f.bind()
   const seen = []
   f.setInference((body) => {

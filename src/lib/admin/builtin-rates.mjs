@@ -403,7 +403,7 @@ export const BUILTIN_ALIASES = {
 export const BUILTIN_RATES = { anthropic: ANTHROPIC, openai: OPENAI, google: GOOGLE }
 
 // https://developers.openai.com/api/docs/pricing?latest-pricing=ultrafast
-function scaleRates(band, multiplier) {
+export function scaleRates(band, multiplier) {
   return tokenPrice(
     band.input * multiplier,
     band.output * multiplier,

@@ -9,8 +9,38 @@ import {
   costColumnsFromUsage,
   imageCostFromUsage,
   normalizeUsage,
+  siwcAllowanceMultiplier,
 } from '../../src/lib/admin/pricing.mjs'
 import { resolvePrice } from '../../src/lib/admin/price-catalog.mjs'
+
+test('GPT-6.2 SIWC rates scale the Standard context band once, with disjoint read and write lifetimes', () => {
+  const duringPromo = Date.parse('2027-02-28T12:00:00Z')
+  for (const [model, input, output, read] of [['gpt-6.2-sol', 2, 10, 0.1], ['gpt-6.2-astra', 8, 40, 0.4]]) {
+    for (const [tier, factor] of [['default', 1], ['priority', 2], ['fast', 2], ['ultrafast', 6]]) {
+      assert.equal(siwcAllowanceMultiplier(model, tier), factor)
+      for (const prompt of [272000, 272001]) {
+        const usage = { input_tokens: prompt, output_tokens: 1000, service_tier: tier,
+          input_tokens_details: { cached_tokens: 4000, cache_write_tokens: 7000,
+            cache_write_tokens_details: { ttl_30m_tokens: 3000, ttl_12h_tokens: 4000 } } }
+        const c = calculateCost(usage, model, duringPromo, factor)
+        const long = prompt > 272000
+        const inputRate = input * factor * (long ? 2 : 1)
+        const round = (v) => Number(v.toFixed(8))
+        assert.equal(c.long_context, long)
+        assert.equal(c.input_tokens, prompt - 11000)
+        assert.equal(c.input_cost, round((prompt - 11000) * inputRate / 1e6))
+        assert.equal(c.output_cost, round(1000 * output * factor * (long ? 1.5 : 1) / 1e6))
+        assert.equal(c.cache_read_cost, round(4000 * read * factor * (long ? 2 : 1) / 1e6))
+        assert.equal(c.cache_creation_cost, round((3000 * 1.25 + 4000 * 2.5) * inputRate / 1e6))
+      }
+    }
+    const spoof = { input_tokens: 2000, service_tier: 'ultrafast', siwc_allowance_multiplier: 6 }
+    assert.equal(calculateCost(spoof, model, duringPromo).rates.input, input * 3)
+    assert.equal(calculateCost(spoof, model, Date.parse('2027-03-02')).rates.input, input * 6)
+  }
+  assert.equal(siwcAllowanceMultiplier('gpt-6.1-sol', 'ultrafast'), null)
+  assert.equal(siwcAllowanceMultiplier('gpt-6.2-sol', 'flex'), null)
+})
 
 test('official family aliases resolve to current list prices', () => {
   assert.equal(resolvePrice('fable').id, 'claude-fable-5')
