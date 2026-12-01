@@ -1,5 +1,5 @@
 import { SIWC_RESOURCE } from '../oauth/codex-siwc.mjs'
-import { siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
+import { sameSiwcOwner, siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
 import { isOpenAIResponsesCommitEvent, readApiSseLines } from '../pool/api-protocol.mjs'
 import { parseSseDataLine } from '../protocol/stream-keepalive.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
@@ -36,6 +36,7 @@ const OMIT_FIELDS = [
   'user',
 ]
 const EVENT_STATUS = {
+  server_is_overloaded: 503,
   subscription_sharing_usage_limit_exceeded: 429,
   subscription_sharing_usage_unavailable: 503,
   subscription_sharing_user_unavailable: 503,
@@ -157,6 +158,14 @@ function eventFailure(event) {
   return event.response?.error || event.error || event
 }
 
+export function siwcFailedResponseEvent(error, responseId, sequenceNumber, response) {
+  return {
+    type: 'response.failed',
+    ...(sequenceNumber != null && { sequence_number: sequenceNumber }),
+    response: { object: 'response', ...(responseId && { id: responseId }), ...response, status: 'failed', error },
+  }
+}
+
 function failureStatus(error, event) {
   for (const value of [error.status_code, error.status, event.status_code, event.status]) {
     const status = Number(value)
@@ -194,6 +203,7 @@ export async function streamSiwcResponses({
   redactionSession,
   onEvent,
   onUpstreamRequest,
+  excludedSiwcOwners,
 }) {
   const { vmId, projectRoot } = exec
   const timing = createStreamTiming()
@@ -204,6 +214,8 @@ export async function streamSiwcResponses({
   let response
   let used
   let committed = false
+  let responseId
+  let nextSequence
   let headers = {}
   let terminal
   const armIdle = () => {
@@ -228,6 +240,9 @@ export async function streamSiwcResponses({
     if (redaction) outgoing = await maskJson(outgoing, redaction)
     combined.throwIfAborted()
     siwc.assertInUse(vmId, used)
+    if (excludedSiwcOwners?.some((owner) => sameSiwcOwner(owner, used.owner))) {
+      return failure(503, 'siwc_mode_changed', '该槽位当前绑定的是本轮已过载的 SIWC 账号。')
+    }
     const cacheKey = outgoing.prompt_cache_key
     const sessionHeaders = typeof cacheKey === 'string' && /^[\x21-\x7e]+$/.test(cacheKey)
       ? { session_id: cacheKey, 'x-client-request-id': cacheKey }
@@ -244,7 +259,7 @@ export async function streamSiwcResponses({
       },
       body: JSON.stringify(outgoing),
     })
-    onUpstreamRequest?.(sessionHeaders, cacheKey)
+    onUpstreamRequest?.(sessionHeaders, cacheKey, used.owner)
     response = await request
     headers = Object.fromEntries(response.headers)
     if (!response.ok) {
@@ -271,6 +286,8 @@ export async function streamSiwcResponses({
         armIdle()
         const event = parseSseDataLine(line)
         if (!event) return
+        responseId = event.response?.id || event.response_id || responseId
+        if (Number.isInteger(event.sequence_number)) nextSequence = event.sequence_number + 1
         timing.observe(event, receivedAt)
         const error = eventFailure(event)
         const completes = event.type === 'response.completed' && event.response?.status === 'completed'
@@ -282,11 +299,24 @@ export async function streamSiwcResponses({
           terminal = failure(status, error.code || 'siwc_upstream_error', error.message || 'SIWC 响应失败。', {
             committed,
             responseErrorStatus: status,
+            upstreamErrorEventType: event.type,
             terminalState: committed ? 'incomplete' : 'rejected',
           })
           if (error.param != null) terminal.body.error.param = error.param
           if (status === 401) await siwc.rejectAccess(vmId, used)
-          if (committed) await onEvent(line)
+          if (committed) {
+            // Codex classifies overloads from response.failed.response.error on both transports.
+            const detail = event.response?.error || event.error || terminal.body.error
+            const hint = headers['retry-after']
+            const addHint = hint && !detail.headers?.['retry-after'] && !detail.headers?.['Retry-After']
+            if (event.type === 'response.failed' && event.response?.error && !addHint) {
+              await onEvent(line)
+            } else {
+              const wireError = addHint ? { ...detail, headers: { ...detail.headers, 'retry-after': hint } } : detail
+              const failed = siwcFailedResponseEvent(wireError, responseId, event.sequence_number ?? nextSequence, event.response)
+              await onEvent('data: ' + JSON.stringify(failed))
+            }
+          }
           return false
         }
         if (!committed) {
@@ -314,6 +344,7 @@ export async function streamSiwcResponses({
       ...(terminal ||
         failure(502, 'siwc_upstream_stream_incomplete', 'SIWC 响应在终止事件前断开。', {
           committed,
+          responseId, nextSequence,
           terminalState: 'incomplete',
           transportError: !committed,
         })),
@@ -331,6 +362,7 @@ export async function streamSiwcResponses({
       {
         ...timing.snapshot(),
         committed,
+        responseId, nextSequence,
         headers,
         upstreamHttpStatus: response?.status,
         siwcRevision: used?.revision,

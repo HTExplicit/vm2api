@@ -225,6 +225,8 @@ SIWC 优先使用客户端的 `prompt_cache_key`，缺省时使用稳定的会�
 
 SIWC 推理在首次有效输出前收到上游 429 时，只重试到可立即接单的 SIWC 槽位。没有合格槽位时返回上游 429 和已有的 `Retry-After`。Codex 虚拟池和纯 OpenAI 管理池的同会话 FIFO 默认等待 300 秒，队列超时返回 `429 session_queue_timeout`。
 
+SIWC 返回 `server_is_overloaded` 时，网关在输出前直接换用另一个可接单的 SIWC 账号。Responses 流已开始输出时，本次响应以 `response.failed` 结束。对有稳定会话身份且允许换号的请求，调度器确认有同模型、同速度档位的备用账号后，网关会在上游没有等待建议时设置 `response.error.headers["retry-after"] = "1"`。Codex 据此发起新请求，网关排除本轮已过载的账号并重新检查备用账号的权限和容量。没有可用备用账号时直接报告过载。显式指定槽位和已用尽的换号预算都不会触发网关的重试提示。
+
 ## count_tokens / usage
 
 `POST /v1/messages/count_tokens` 受 `routing.compatibility.count_tokens` 控制，**默认关时返回 404**（面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。开启后：选当前会用的账户（sticky 仍可调度则用 sticky，否则下一张）。**不写、不拆 sticky。** 按该 VM 凭证分叉：

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.27809 — 2026-12-01
+
+- SIWC 返回 `server_is_overloaded` 时，网关在输出前直接换用其他可接单的 SIWC 账号，并排除原账号的重复绑定。
+- Responses 流中途过载时，HTTP 与 WebSocket 返回 `response.failed`。调度器确认有合格备用账号，且上游未给等待时间时，网关提示 Codex 1 秒后重试。重试沿用会话缓存键和原有换号预算。
+
 ## 1.4.27808 — 2026-11-30
 
 - 按账号套餐和模型目录调度 SIWC 的 Sol Ultrafast，支持 Pro 200、Pro 500 及明确授权的 Enterprise/Edu。Codex 模型目录按可访问的合格账号展示档位。

@@ -826,6 +826,36 @@ test('SIWC candidate exhaustion preserves the real upstream 429 and does not wai
   assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId), Array(3).fill(f.vm.id))
 })
 
+test('SIWC switches on an explicit pre-output overload without retrying the same account', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'b-ordinary')
+  slot(f.root, 'b-same-account')
+  writeCodexAccounts(f.root, 'b-same-account', readCodexAccounts(f.root, f.vm.id))
+  writeCodexSiwc(f.root, 'b-same-account', f.siwc.read(f.vm.id))
+  slot(f.root, 'c-siwc')
+  await f.bind('c-siwc')
+  const error = { code: 'server_is_overloaded', message: 'at capacity' }
+  const body = { model, input: 'switch on overload', stream: false }
+  const extraRouting = { ...routing, failover: { max_same_account_retries: 3, max_account_switches: 1 } }
+  for (const fail of [
+    () => jsonResponse({ error }, 503),
+    () => sse([{ type: 'response.created', response: { id: 'discarded' } }, { type: 'error', ...error }]),
+    () => sse([{ type: 'response.output_text.delta', delta: 'still buffered for JSON' }, { type: 'error', ...error }]),
+  ]) {
+    f.setInference((_body, id) => id === f.vm.id ? fail() : sse([completion('recovered')]))
+    const switched = await infer(f, 'openai.responses', body, { pin: null, extraRouting })
+    assert.equal(switched.payload.id, 'recovered')
+    assert.equal(switched.logBag.attempt_count, 2)
+    assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).slice(-2).map(({ exit }) => exit.vmId), [f.vm.id, 'c-siwc'])
+    const confined = await infer(f, 'openai.responses', body, { pin: null, extraRouting,
+      key: { group_type: 'openai', allowed_vms: [f.vm.id, 'b-ordinary'] } })
+    assert.equal(confined.payload.error.code, error.code)
+    assert.equal(confined.status, 503)
+    assert.equal(confined.logBag.attempt_count, 1)
+  }
+})
+
 test('a candidate switched to ordinary OAuth after reservation is skipped before dispatch', async (t) => {
   const f = fixture(t)
   await f.bind()
@@ -848,6 +878,15 @@ test('a candidate switched to ordinary OAuth after reservation is skipped before
   assert.equal(result.logBag.attempt_count, 2)
 })
 
+function rustScheduler(f) {
+  return createSchedulerRuntime({
+    cfg: { paths: { data: f.root, project: f.root } },
+    getVms: () => listVms(f.root), getRoutingConfig: () => routing, telemetryIntervalMs: 0,
+    clientOptions: { binPath: process.env.KIN_SCHEDULER_BIN, socketPath: path.join(f.root, 'run', 'scheduler.sock'),
+      tokenPath: path.join(f.root, 'run', 'scheduler.token'), capFile: path.join(f.root, 'run', 'cap.json'), manageProcess: true },
+  })
+}
+
 for (const [speedModel, allowedPlan, deniedPlan] of [
   ['gpt-6.2-astra', 'promax', 'pro'],
   ['gpt-6.2-sol', 'pro', 'prolite'],
@@ -859,12 +898,7 @@ for (const [speedModel, allowedPlan, deniedPlan] of [
   await f.bind()
   slot(f.root, 'b-ineligible', { codex: { plan_type: deniedPlan } })
   await f.bind('b-ineligible')
-  const rt = createSchedulerRuntime({
-    cfg: { paths: { data: f.root, project: f.root } },
-    getVms: () => listVms(f.root), getRoutingConfig: () => routing, telemetryIntervalMs: 0,
-    clientOptions: { binPath: process.env.KIN_SCHEDULER_BIN, socketPath: path.join(f.root, 'run', 'scheduler.sock'),
-      tokenPath: path.join(f.root, 'run', 'scheduler.token'), capFile: path.join(f.root, 'run', 'cap.json'), manageProcess: true },
-  })
+  const rt = rustScheduler(f)
   try {
     await rt.start({ waitMs: 5000, startLoops: false })
     const affinity = { model: speedModel, nodeTypes: ['codex_vm'], protocol: 'openai.responses',
@@ -989,8 +1023,66 @@ test('partial SIWC streams never hop to native Codex or synthesize a completed r
   const result = await infer(f, 'openai.responses', { input: 'hello', stream: true }, { pin: null })
   assert.match(result.text, /你好/)
   assert.match(result.text, /siwc_upstream_stream_incomplete/)
+  const failed = result.text.split('\n').filter((line) => line.startsWith('data: '))
+    .map((line) => JSON.parse(line.slice(6))).at(-1)
+  assert.equal(failed.type, 'response.failed')
+  assert.equal(failed.response.id, 'partial')
+  assert.equal(failed.response.error.code, 'siwc_upstream_stream_incomplete')
   assert.doesNotMatch(result.text, /response.completed/)
   assert.equal(result.logBag.final_state, 'incomplete')
+})
+
+test('SIWC exposes a committed provider overload as one failed Responses turn on HTTP and WebSocket', { timeout: 10000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const error = { code: 'server_is_overloaded', message: 'Our servers are currently overloaded.' }
+  const logs = []
+  const host = await listenGateway(t, f, { logs })
+  const body = { model, input: 'test', stream: true }
+  const ws = new WebSocket('ws://' + host + '/v1/responses')
+  try {
+    await once(ws, 'open')
+    for (const upstream of [
+      { type: 'error', ...error },
+      { type: 'response.error', error, headers: { 'Retry-After': '4' } },
+      { type: 'response.failed', response: { id: 'existing', status: 'failed', error, usage: null } },
+    ]) {
+      f.setInference(() => sse([
+        { type: 'response.created', sequence_number: 0, response: { id: 'partial', status: 'in_progress' } },
+        { type: 'response.output_text.delta', sequence_number: 1, delta: 'already delivered' },
+        { ...upstream, sequence_number: 2 },
+      ]))
+      const response = await fetch('http://' + host + '/v1/responses', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      })
+      assert.equal(response.status, 200)
+      const raw = await response.text()
+      const httpFrames = raw.trimEnd().split('\n\n').map((record) => {
+        const [name, data] = record.split('\n')
+        const frame = JSON.parse(data.slice('data: '.length))
+        assert.equal(name, 'event: ' + frame.type)
+        return frame
+      })
+      for (const frames of [httpFrames, await wsTurn(ws, body)]) {
+        assert.deepEqual(frames.map((frame) => frame.type), ['response.created', 'response.output_text.delta', 'response.failed'])
+        const end = frames.at(-1)
+        assert.equal(end.sequence_number, 2)
+        assert.equal(end.response.id, upstream.response?.id || 'partial')
+        assert.equal(end.response.status, 'failed')
+        assert.equal(end.response.error.code, error.code)
+        assert.equal(end.response.error.message, error.message)
+        if (upstream.headers) assert.equal(end.response.error.headers['retry-after'], '4')
+        if (upstream.type === 'response.failed') assert.deepEqual(end.response, upstream.response)
+      }
+      assert.equal(logs.at(-1).attempt_count, 1)
+      assert.equal(logs.at(-1).failure_diagnostics.upstreamErrorEventType, upstream.type)
+    }
+    f.setInference(() => sse([completion('next-turn')]))
+    assert.equal((await wsTurn(ws, body)).at(-1).response.id, 'next-turn')
+    assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 7)
+  } finally {
+    ws.terminate()
+  }
 })
 
 test('a SIWC rate limit after a text delta ends the stream on the original slot', async (t) => {
@@ -1011,6 +1103,147 @@ test('a SIWC rate limit after a text delta ends the stream on the original slot'
   assert.equal(result.logBag.failure_diagnostics.responseErrorStatus, 429)
   const until = openAIAccountHold(f.vm.id).until
   assert.ok(until >= before + 60_000 && until <= Date.now() + 60_000)
+})
+
+test('a committed overload directs an HTTP retry to a different SIWC account only when it can take the same model', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'b-ordinary')
+  slot(f.root, 'b-clone')
+  writeCodexAccounts(f.root, 'b-clone', readCodexAccounts(f.root, f.vm.id))
+  writeCodexSiwc(f.root, 'b-clone', f.siwc.read(f.vm.id))
+  slot(f.root, 'c-siwc', { max_concurrency: 1 })
+  await f.bind('c-siwc')
+  const logs = []
+  const runtime = createMockSchedulerRuntime({ projectRoot: f.root })
+  const host = await listenGateway(t, f, { logs, schedulerRuntime: runtime })
+  const body = { model, input: 'retry this turn', stream: true }
+  const post = async (session, extraHeaders) => {
+    const res = await fetch('http://' + host + '/v1/responses', { method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': session, ...extraHeaders }, body: JSON.stringify(body) })
+    const raw = await res.text()
+    if (res.status !== 200) return JSON.parse(raw)
+    return raw.trimEnd().split('\n\n').map((record) => JSON.parse(record.split('\n')[1].slice(6)))
+  }
+  let upstreamHint
+  const seen = []
+  f.setInference((_wire, id) => {
+    seen.push(id)
+    if (id !== f.vm.id) return sse([completion('recovered')])
+    return sse([{ type: 'response.output_text.delta', delta: 'partial' },
+      { type: 'error', code: 'server_is_overloaded', message: 'at capacity' }], upstreamHint ? { 'retry-after': upstreamHint } : {})
+  })
+  const busy = await runtime.acquireNode({ nodeTypes: ['codex_vm'], pinNodeKey: 'codex_vm:c-siwc', model })
+  const single = (await post('no-backup')).at(-1)
+  assert.equal(single.response.error.code, 'server_is_overloaded')
+  assert.equal(single.response.error.headers, undefined)
+  await runtime.releaseLease(busy.lease_id, { outcome: 'ok' })
+  const pinned = (await post('fixed', { 'x-kin-vm': f.vm.id })).at(-1)
+  assert.equal(pinned.response.error.headers, undefined)
+
+  const first = await post('resume-me')
+  assert.deepEqual(first.map((e) => e.type), ['response.output_text.delta', 'response.failed'])
+  assert.equal(first.at(-1).response.error.headers['retry-after'], '1')
+  assert.equal(logs.at(-1).failure_diagnostics.clientRetryAfterSource, 'gateway')
+  assert.deepEqual(seen, [f.vm.id, f.vm.id, f.vm.id])
+  upstreamHint = '8'
+  assert.equal((await post('another-session')).at(-1).response.error.headers['retry-after'], '8')
+  assert.equal(logs.at(-1).failure_diagnostics.clientRetryAfterSource, 'upstream')
+  assert.equal((await post('resume-me')).at(-1).response.id, 'recovered')
+  assert.deepEqual(seen.slice(-2), [f.vm.id, 'c-siwc'])
+
+  const busyAgain = await runtime.acquireNode({ nodeTypes: ['codex_vm'], pinNodeKey: 'codex_vm:c-siwc', model })
+  assert.equal((await post('another-session')).error.code, 'server_is_overloaded')
+  assert.equal(seen.length, 5)
+  await runtime.releaseLease(busyAgain.lease_id, { outcome: 'ok' })
+})
+
+test('translated SIWC streams emit a committed overload once', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  f.setInference(() => sse([
+    { type: 'response.output_text.delta', delta: 'partial' },
+    { type: 'error', code: 'server_is_overloaded', message: 'provider at capacity' },
+  ]))
+  for (const protocol of ['openai.chat', 'anthropic.messages']) {
+    const result = await infer(f, protocol, { stream: true, messages: [{ role: 'user', content: 'test' }], max_tokens: 32 })
+    assert.equal(result.text.split('provider at capacity').length - 1, 1)
+    assert.equal(result.logBag.attempt_count, 1)
+    assert.equal(result.logBag.final_state, 'incomplete')
+  }
+})
+
+test('successive client retries share the switch budget and exclude every overloaded SIWC account', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  for (const id of ['b', 'c', 'd', 'e']) {
+    slot(f.root, id)
+    await f.bind(id)
+  }
+  const host = await listenGateway(t, f)
+  f.setInference(() => sse([{ type: 'response.output_text.delta', delta: 'partial' },
+    { type: 'error', code: 'server_is_overloaded', message: 'overloaded' }]))
+  const socket = new WebSocket('ws://' + host + '/v1/responses', { headers: { 'x-session-id': 'bounded-retry' } })
+  try {
+    await once(socket, 'open')
+    for (const hint of ['1', '1', '1', undefined]) {
+      const frames = await wsTurn(socket, { model, input: 'same turn', stream: true })
+      assert.equal(frames.at(-1).type, 'response.failed')
+      assert.equal(frames.at(-1).response.error.headers?.['retry-after'], hint)
+    }
+    const calls = f.hits.filter(({ url }) => url.endsWith('/responses'))
+    assert.equal(calls.length, 4)
+    assert.equal(new Set(calls.map(({ exit }) => exit.vmId)).size, 4)
+  } finally { socket.terminate() }
+})
+
+test('Rust moves a committed SIWC session to an entitled backup on a WebSocket reconnect', {
+  skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
+}, async (t) => {
+  const astra = 'gpt-6.2-astra'
+  const pro500 = { codex: { plan_type: 'promax' } }
+  const f = fixture(t, pro500, { catalogModel: astra })
+  await f.bind()
+  const rt = rustScheduler(f)
+  let socket
+  try {
+    await rt.start({ waitMs: 5000, startLoops: false })
+    const host = await listenGateway(t, f, { schedulerRuntime: rt })
+    const sessionId = 'ab9db943-ed62-4a43-8e95-2c2bf3702da1'
+    const headers = { 'x-session-id': sessionId }
+    const body = { model: astra, service_tier: 'ultrafast', input: 'Continue the existing conversation. '.repeat(16), stream: true }
+    f.setInference(async (_wire, id) => {
+      if (id !== f.vm.id) return sse([completion('backup-completed')])
+      slot(f.root, 'b-ordinary')
+      slot(f.root, 'c-pro200', { codex: { plan_type: 'pro' } })
+      await f.bind('c-pro200')
+      slot(f.root, 'd-backup', pro500)
+      await f.bind('d-backup')
+      await rt.syncConfigNow('backup_available')
+      await rt.pushTelemetryNow()
+      return sse([{ type: 'response.output_text.delta', delta: 'partial' },
+        { type: 'error', code: 'server_is_overloaded', message: 'overloaded' }])
+    })
+    const first = await fetch('http://' + host + '/v1/responses', {
+      method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+    const frame = JSON.parse((await first.text()).trimEnd().split('\n').at(-1).slice(6))
+    assert.equal(frame.type, 'response.failed')
+    assert.equal(frame.response.error.headers['retry-after'], '1')
+    // The failed account is selectable again. The retry must still exclude it.
+    await rt.unrestNode('codex_vm:' + f.vm.id)
+    socket = new WebSocket('ws://' + host + '/v1/responses', { headers })
+    await once(socket, 'open')
+    for (let turn = 0; turn < 2; turn++) {
+      const frames = await wsTurn(socket, body)
+      assert.equal(frames.at(-1).response.id, 'backup-completed')
+    }
+    assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId),
+      [f.vm.id, 'd-backup', 'd-backup'])
+  } finally {
+    socket?.terminate()
+    await rt.shutdown({ drain: false, stopProcess: true })
+  }
 })
 
 test('SIWC reports the location of unsupported tools and replay items without sending or penalizing a slot', async (t) => {
