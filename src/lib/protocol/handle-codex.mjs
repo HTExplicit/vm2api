@@ -12,7 +12,7 @@ import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions }
 import { getVm, listVms, persistCodexUsage, summarizeVm, syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
 import { listVmRecordFiles, readJsonCached } from '../vm/vm-file.mjs'
 import { readCodexSiwc } from '../vm/codex-siwc-store.mjs'
-import { formatSiwcBody, siwcRequestProblem, streamSiwcResponses } from '../transport/siwc-responses.mjs'
+import { formatSiwcBody, siwcFailedResponseEvent, siwcRequestProblem, streamSiwcResponses } from '../transport/siwc-responses.mjs'
 import { computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
@@ -1480,6 +1480,7 @@ export async function handleCodexProtocol({
                     ? responsesSseToAnthropicEvents(line, anthropicSse)
                     : responsesSseToChatChunk(line, 'codex', chatSse)
                 if (mapped) {
+                  if (useSiwc && event?.type === 'response.failed') errorEmitted = true
                   if (clientFirstWriteMs == null) clientFirstWriteMs = Math.max(0, Date.now() - requestStartedAt)
                   res.write(mapped)
                 }
@@ -1615,6 +1616,7 @@ export async function handleCodexProtocol({
           upstreamRequestId,
           upstreamHttpStatus: logBag.upstream_status,
           ...(result?.responseErrorStatus && { responseErrorStatus: result.responseErrorStatus }),
+          ...(result?.upstreamErrorEventType && { upstreamErrorEventType: result.upstreamErrorEventType }),
           responseCommitted: result?.committed === true,
           reason: result?.failureReason || result?.body?.error?.code || null,
         }
@@ -1797,9 +1799,14 @@ export async function handleCodexProtocol({
         if (!stream) return json(res, result?.status >= 400 ? result.status : 502, result?.body)
         if (!conversionError && !errorEmitted && !gone.signal.aborted) {
           const error = result.body?.error || { type: 'api_error', code: logBag.error_code, message: logBag.error_message }
-          res.write(protocol === 'openai.chat' || protocol === 'openai.completions'
-            ? `data: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`
-            : `event: error\ndata: ${JSON.stringify({ type: 'error', error })}\n\n`)
+          if (useSiwc && protocol === 'openai.responses') {
+            const failed = siwcFailedResponseEvent(error, result.responseId, result.nextSequence)
+            res.write(`event: response.failed\ndata: ${JSON.stringify(failed)}\n\n`)
+          } else {
+            res.write(protocol === 'openai.chat' || protocol === 'openai.completions'
+              ? `data: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`
+              : `event: error\ndata: ${JSON.stringify({ type: 'error', error })}\n\n`)
+          }
         }
         return res.end()
       }

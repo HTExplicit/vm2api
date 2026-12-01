@@ -989,8 +989,66 @@ test('partial SIWC streams never hop to native Codex or synthesize a completed r
   const result = await infer(f, 'openai.responses', { input: 'hello', stream: true }, { pin: null })
   assert.match(result.text, /你好/)
   assert.match(result.text, /siwc_upstream_stream_incomplete/)
+  const failed = result.text.split('\n').filter((line) => line.startsWith('data: '))
+    .map((line) => JSON.parse(line.slice(6))).at(-1)
+  assert.equal(failed.type, 'response.failed')
+  assert.equal(failed.response.id, 'partial')
+  assert.equal(failed.response.error.code, 'siwc_upstream_stream_incomplete')
   assert.doesNotMatch(result.text, /response.completed/)
   assert.equal(result.logBag.final_state, 'incomplete')
+})
+
+test('SIWC exposes a committed provider overload as one failed Responses turn on HTTP and WebSocket', { timeout: 10000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const error = { code: 'server_is_overloaded', message: 'Our servers are currently overloaded.' }
+  const logs = []
+  const host = await listenGateway(t, f, { logs })
+  const body = { model, input: 'test', stream: true }
+  const ws = new WebSocket('ws://' + host + '/v1/responses')
+  try {
+    await once(ws, 'open')
+    for (const upstream of [
+      { type: 'error', ...error },
+      { type: 'response.error', error, headers: { 'Retry-After': '4' } },
+      { type: 'response.failed', response: { id: 'existing', status: 'failed', error, usage: null } },
+    ]) {
+      f.setInference(() => sse([
+        { type: 'response.created', sequence_number: 0, response: { id: 'partial', status: 'in_progress' } },
+        { type: 'response.output_text.delta', sequence_number: 1, delta: 'already delivered' },
+        { ...upstream, sequence_number: 2 },
+      ]))
+      const response = await fetch('http://' + host + '/v1/responses', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      })
+      assert.equal(response.status, 200)
+      const raw = await response.text()
+      const httpFrames = raw.trimEnd().split('\n\n').map((record) => {
+        const [name, data] = record.split('\n')
+        const frame = JSON.parse(data.slice('data: '.length))
+        assert.equal(name, 'event: ' + frame.type)
+        return frame
+      })
+      for (const frames of [httpFrames, await wsTurn(ws, body)]) {
+        assert.deepEqual(frames.map((frame) => frame.type), ['response.created', 'response.output_text.delta', 'response.failed'])
+        const end = frames.at(-1)
+        assert.equal(end.sequence_number, 2)
+        assert.equal(end.response.id, upstream.response?.id || 'partial')
+        assert.equal(end.response.status, 'failed')
+        assert.equal(end.response.error.code, error.code)
+        assert.equal(end.response.error.message, error.message)
+        if (upstream.headers) assert.equal(end.response.error.headers['retry-after'], '4')
+        if (upstream.type === 'response.failed') assert.deepEqual(end.response, upstream.response)
+      }
+      assert.equal(logs.at(-1).attempt_count, 1)
+      assert.equal(logs.at(-1).failure_diagnostics.upstreamErrorEventType, upstream.type)
+    }
+    f.setInference(() => sse([completion('next-turn')]))
+    assert.equal((await wsTurn(ws, body)).at(-1).response.id, 'next-turn')
+    assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 7)
+  } finally {
+    ws.terminate()
+  }
 })
 
 test('a SIWC rate limit after a text delta ends the stream on the original slot', async (t) => {
@@ -1011,6 +1069,21 @@ test('a SIWC rate limit after a text delta ends the stream on the original slot'
   assert.equal(result.logBag.failure_diagnostics.responseErrorStatus, 429)
   const until = openAIAccountHold(f.vm.id).until
   assert.ok(until >= before + 60_000 && until <= Date.now() + 60_000)
+})
+
+test('translated SIWC streams emit a committed overload once', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  f.setInference(() => sse([
+    { type: 'response.output_text.delta', delta: 'partial' },
+    { type: 'error', code: 'server_is_overloaded', message: 'provider at capacity' },
+  ]))
+  for (const protocol of ['openai.chat', 'anthropic.messages']) {
+    const result = await infer(f, protocol, { stream: true, messages: [{ role: 'user', content: 'test' }], max_tokens: 32 })
+    assert.equal(result.text.split('provider at capacity').length - 1, 1)
+    assert.equal(result.logBag.attempt_count, 1)
+    assert.equal(result.logBag.final_state, 'incomplete')
+  }
 })
 
 test('SIWC reports the location of unsupported tools and replay items without sending or penalizing a slot', async (t) => {
