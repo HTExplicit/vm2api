@@ -68,6 +68,29 @@ function fieldValue(html: string, label: string) {
 }
 
 describe('GPT slot credential expiry', () => {
+  it('shows native token storage independently of an unusable SIWC route', () => {
+    const html = render({
+      has_token: false,
+      has_refresh: false,
+      codex_oauth: { has_access: true, has_refresh: true, access_expires_at: codexExpiry },
+      codex_siwc: {
+        ...grant, enabled: true, has_token: false, status: 'reauth_required',
+        last_refresh_error: { outcome_unknown: true },
+      },
+    })
+    expect(fieldValue(html, 'Codex OAuth')).toBe('Access 已保存 · Refresh 已保存')
+    expect(fieldValue(html, 'SIWC 绑定')).toBe('续期结果未确认，需重新绑定')
+    expect(fieldValue(html, 'Codex 令牌到期')).toBe(fmtExpiresAt(codexExpiry))
+
+    const siwcOnly = render({
+      codex_oauth: { has_access: false, has_refresh: false, access_expires_at: null },
+      codex_siwc: { ...grant, enabled: true },
+    })
+    expect(fieldValue(siwcOnly, 'Codex OAuth')).toBe('Access 未保存 · Refresh 未保存')
+    expect(fieldValue(siwcOnly, 'SIWC 绑定')).toBe('已绑定并启用')
+    expect(fieldValue(siwcOnly, 'Codex 令牌到期')).toBe('—')
+  })
+
   it('shows both access expiries and a separate subscription with SIWC disabled', () => {
     const html = render()
     expect(fieldValue(html, 'Codex 令牌到期')).toBe(fmtExpiresAt(codexExpiry))

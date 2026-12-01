@@ -16,6 +16,7 @@ export const SCHEDULE_STATES = Object.freeze(['on', 'off', 'unschedulable', 'res
 /** Deterministic failures. Text is the panel label after 「不可调度 ·」. */
 const UNSCHEDULABLE_REASONS = Object.freeze({
   no_credential: '无凭证',
+  siwc_reauth_required: 'SIWC 需重新绑定',
   account_missing: '账号不存在',
   account_disabled: '账号已禁用',
   oauth_revoked: '凭证吊销',

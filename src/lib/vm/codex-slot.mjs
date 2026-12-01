@@ -529,7 +529,9 @@ export function summarizeCodexSlot(projectRoot, vm = {}) {
   const hasAccess = !!(first.access_token || vm.codex?.has_access)
   const hasRefresh = !!(first.refresh_token || vm.codex?.has_refresh)
   const storedExpiry = first.expires_at || vm.codex?.expires_at || null
-  const jwtExpiry = decodeJwtPayload(first.access_token || first.accessToken)?.exp
+  const storedAccess = firstString(first.access_token, first.accessToken, vm.codex?.access_token)
+  const storedRefresh = firstString(first.refresh_token, first.refreshToken, vm.codex?.refresh_token)
+  const jwtExpiry = decodeJwtPayload(storedAccess)?.exp
   const jwtExpiryMs = typeof jwtExpiry === 'number' ? jwtExpiry * 1000 : 0
   const codexExpiry = [jwtExpiryMs, expiresAtToMs(first.expires_at), expiresAtToMs(vm.codex?.expires_at)].find(
     (ms) => ms > 0 && ms <= 8.64e15,
@@ -543,6 +545,11 @@ export function summarizeCodexSlot(projectRoot, vm = {}) {
     email: first.email || vm.codex?.email || vm.email || null,
     expires_at: storedExpiry,
     access_expires_at: codexExpiry ?? null,
+    oauth: {
+      has_access: !!storedAccess,
+      has_refresh: !!storedRefresh,
+      access_expires_at: storedAccess ? (codexExpiry ?? null) : null,
+    },
     chatgpt_account_id: first.chatgpt_account_id || vm.codex?.chatgpt_account_id || null,
     chatgpt_subscription_active_until: subscription.active_until,
     chatgpt_plan_type: first.chatgpt_plan_type || null,

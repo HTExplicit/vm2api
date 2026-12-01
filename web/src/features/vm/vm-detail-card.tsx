@@ -20,11 +20,7 @@ import {
 } from '@/lib/cred-type'
 import { fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import {
-  isCodexVm,
-  slotNameLabel,
-  slotRawEmail,
-} from '@/lib/vm-kind'
+import { isCodexVm, slotNameLabel, slotRawEmail } from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -55,6 +51,7 @@ import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { usersQueryOptions } from '@/features/users/queries'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
+import { CodexCredentialFields } from '@/features/vm/codex-credential-fields'
 import { Field } from '@/features/vm/detail-section-primitives'
 import { NodeChip } from '@/features/vm/node-chip'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
@@ -191,38 +188,47 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
       <div className='grid gap-2 sm:grid-cols-2'>
         <Section title='账号'>
           <div className='divide-y'>
-            <Field label='类型' compact>
-              {credType === 'none' ? (
-                '-'
-              ) : (
-                <span className='flex flex-wrap items-center gap-1.5'>
-                  <CredLaneChip endpoint={credentialRegistrationOf(vm)} />
+            {codex ? (
+              <>
+                <CodexCredentialFields vm={vm} />
+                <Field label='套餐' compact>
+                  <OpenaiPlanBadge vm={vm} />
+                </Field>
+              </>
+            ) : (
+              <>
+                <Field label='类型' compact>
+                  {credType === 'none' ? (
+                    '-'
+                  ) : (
+                    <span className='flex flex-wrap items-center gap-1.5'>
+                      <CredLaneChip endpoint={credentialRegistrationOf(vm)} />
+                      <span className='text-xs text-muted-foreground'>
+                        凭证{' '}
+                        {credType === 'apikey'
+                          ? 'API Key'
+                          : credTypeLabel(credType)}
+                      </span>
+                    </span>
+                  )}
+                </Field>
+                <Field label='过期' compact>
+                  <StatusMark tone={credExpiry(vm)} variant='pill' />{' '}
                   <span className='text-xs text-muted-foreground'>
-                    凭证{' '}
-                    {credType === 'apikey'
-                      ? 'API Key'
-                      : credTypeLabel(credType)}
+                    {fmtExpiresAt(vm.expires_at)}
                   </span>
-                  {codex ? <OpenaiPlanBadge vm={vm} /> : null}
-                </span>
-              )}
-            </Field>
+                </Field>
+                <Field label='令牌' compact>
+                  <span className='text-xs'>
+                    Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
+                    {vm.has_refresh ? '已绑定' : '-'}
+                  </span>
+                </Field>
+              </>
+            )}
             <Field label='邮箱' compact>
-              {/* 详情面管理员审阅用：完整展示，不做脱敏 */}
               <span className='text-xs break-all'>
                 {slotRawEmail(vm) || '-'}
-              </span>
-            </Field>
-            <Field label='过期' compact>
-              <StatusMark tone={credExpiry(vm)} variant='pill' />{' '}
-              <span className='text-xs text-muted-foreground'>
-                {fmtExpiresAt(vm.expires_at)}
-              </span>
-            </Field>
-            <Field label='令牌' compact>
-              <span className='text-xs'>
-                Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
-                {vm.has_refresh ? '已绑定' : '-'}
               </span>
             </Field>
           </div>

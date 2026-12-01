@@ -25,7 +25,7 @@ import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtim
 import { codexCredentialPath, readCodexAccounts, writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 import { writeCodexSiwc } from '../../src/lib/vm/codex-siwc-store.mjs'
 import { resolveTestModels, runVmTestChat } from '../../src/lib/admin/vm-test-chat.mjs'
-import { buildVmDetail } from '../../src/lib/admin/panel-api.mjs'
+import { buildVmDetail, buildVmList } from '../../src/lib/admin/panel-api.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { withVmLock } from '../../src/lib/vm/vm-file.mjs'
 import { calculateCost } from '../../src/lib/admin/pricing.mjs'
@@ -1690,6 +1690,63 @@ test('GPT slot detail exposes independent Codex and SIWC expiries with either ch
   assert.equal((await detail()).codex_access_expires_at, null)
   await f.siwc.unbind(f.vm.id)
   assert.equal((await detail()).codex_siwc.expires_at, null)
+})
+
+test('panel list and detail distinguish saved OAuth from the selected SIWC credential', async (t) => {
+  const f = fixture(t)
+  const id = f.vm.id
+  const options = {
+    cfg: { paths: { project: f.root }, rewrite: {}, base_url: '' },
+    accountQuota: { config: {}, snapshot: () => ({ accounts: [] }) },
+  }
+  async function view() {
+    const list = (await buildVmList(options)).data.items.find((vm) => vm.id === id)
+    const detail = (await buildVmDetail({ ...options, id })).data.vm
+    for (const field of ['codex_oauth', 'codex_access_expires_at', 'codex_siwc', 'has_token', 'has_refresh', 'unschedulable_reason']) {
+      assert.deepEqual(list[field], detail[field], field)
+    }
+    return list
+  }
+
+  const native = { has_access: true, has_refresh: true, access_expires_at: null }
+  assert.deepEqual((await view()).codex_oauth, native)
+  await f.bind()
+  const bound = await view()
+  assert.deepEqual(bound.codex_oauth, native)
+  assert.equal(bound.codex_siwc.status, 'ready')
+  assert.equal(bound.has_token, true)
+
+  writeCodexSiwc(f.root, id, { ...f.siwc.read(id), state: 'refresh_outcome_unknown', expires_at: 1 })
+  options.accountQuota.runtimeRepo = {
+    get: () => ({ worker_status: { credential: { has_access: true, has_refresh: true } } }),
+  }
+  const expired = await view()
+  assert.deepEqual(expired.codex_oauth, native)
+  assert.equal(expired.codex_siwc.bound, true)
+  assert.equal(expired.codex_siwc.last_refresh_error.outcome_unknown, true)
+  assert.equal(expired.has_token, false)
+  assert.equal(expired.has_refresh, false)
+  assert.equal(expired.availability.accept, false)
+  assert.equal(expired.availability.reason, 'siwc_reauth_required')
+  assert.equal(expired.unschedulable_text, 'SIWC 需重新绑定')
+
+  delete options.accountQuota.runtimeRepo
+  await f.siwc.setEnabled(id, false)
+  const switched = await view()
+  assert.deepEqual(switched.codex_oauth, native)
+  assert.equal(switched.has_token, true)
+  assert.equal(switched.has_refresh, true)
+  assert.notEqual(switched.availability.reason, 'siwc_reauth_required')
+
+  writeCodexAccounts(f.root, id, [])
+  const empty = await view()
+  const absent = { has_access: false, has_refresh: false, access_expires_at: null }
+  assert.deepEqual(empty.codex_oauth, absent)
+  assert.equal(empty.availability.reason, 'no_credential')
+  const old = { ...f.vm, codex: { has_access: true, has_refresh: true, expires_at: Date.now() + 60_000 } }
+  assert.deepEqual(summarizeVm(old, f.root).codex_oauth, absent)
+  old.codex.refresh_token = 'legacy-refresh'
+  assert.deepEqual(summarizeVm(old, f.root).codex_oauth, { ...absent, has_refresh: true })
 })
 
 test('SIWC continues to respect the existing Codex usage window', async (t) => {

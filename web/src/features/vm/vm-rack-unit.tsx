@@ -92,7 +92,9 @@ export const VmUnit = memo(function VmUnit({
       : state === 'vacant'
         ? geminiStatus?.authorization.text || '未授权'
         : NOTE[state]
-    : NOTE[state]
+    : state === 'dead'
+      ? vm.unschedulable_text || NOTE.dead
+      : NOTE[state]
   return (
     <article
       role='button'

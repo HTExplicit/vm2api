@@ -75,3 +75,18 @@ describe('VM card today cost wording', () => {
     expect(row).not.toContain('有请求时长')
   })
 })
+
+it('shows stored native OAuth and the SIWC rebind reason in the expanded card', () => {
+  const slot: Vm = {
+    id: 'gpt-slot', family: 'codex', has_token: false,
+    codex_oauth: { has_access: false, has_refresh: true, access_expires_at: null },
+    codex_siwc: {
+      bound: true, enabled: true, has_token: false, status: 'reauth_required',
+      expires_at: null, next_refresh_at: null, models: null,
+      last_refresh_error: { outcome_unknown: true },
+    },
+  }
+  const html = render(<VmDetailCard vm={slot} onOpenChange={() => undefined} />)
+  expect(html).toContain('Access 未保存 · Refresh 已保存')
+  expect(html).toContain('续期结果未确认，需重新绑定')
+})

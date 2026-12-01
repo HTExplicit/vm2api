@@ -428,6 +428,11 @@ export type ActiveUsageQueryResult = {
 
 export type Vm = {
   codex_siwc?: CodexSiwcState | null
+  codex_oauth?: {
+    has_access: boolean
+    has_refresh: boolean
+    access_expires_at: number | null
+  }
   codex_access_expires_at?: number | null
   id: string
   gemini?: GeminiEnvironment

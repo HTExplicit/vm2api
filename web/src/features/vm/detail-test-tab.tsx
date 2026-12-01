@@ -200,7 +200,9 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
             <Label>凭证</Label>
             <p className='text-xs text-muted-foreground'>
               {isCodex
-                ? 'GPT OAuth · Codex kernel / OpenAI Responses'
+                ? vm.codex_siwc?.enabled
+                  ? 'SIWC · OpenAI Responses'
+                  : 'GPT OAuth · Codex kernel / OpenAI Responses'
                 : credType === 'none'
                   ? '无凭证 · 测试会被拒绝，请先导入凭证'
                   : `${credTypeLabel(credType)}${

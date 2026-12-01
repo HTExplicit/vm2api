@@ -24,7 +24,7 @@ import {
   TriangleAlert,
   Zap,
 } from 'lucide-react'
-import { credentialRegistrationOf } from '@/lib/cred-type'
+import { credentialRegistrationLabel } from '@/lib/cred-type'
 import {
   fmtResetClock,
   resetCountdown,
@@ -581,7 +581,6 @@ function ProdCell({ vm }: { vm: Vm }) {
   const crag =
     (vm.resolved_dataplane ?? vm.dataplane) === 'crag' ||
     vm.gemini?.auth_method === 'oauth'
-  const registration = credentialRegistrationOf(vm)
   const node = vm.node_name || vm.node_id || 'local'
   const email = slotRawEmail(vm)
   return (
@@ -655,7 +654,7 @@ function ProdCell({ vm }: { vm: Vm }) {
           {vm.gemini ? '宿主机' : vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}
         </span>
         <span aria-hidden>·</span>
-        <span>{registration === 'none' ? '无凭证' : registration}</span>
+        <span>{credentialRegistrationLabel(vm)}</span>
         <span aria-hidden>·</span>
         <span className='max-w-[96px] truncate' title={node}>
           {node}
