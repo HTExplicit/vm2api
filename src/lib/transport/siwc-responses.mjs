@@ -1,5 +1,5 @@
 import { SIWC_RESOURCE } from '../oauth/codex-siwc.mjs'
-import { siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
+import { sameSiwcOwner, siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
 import { isOpenAIResponsesCommitEvent, readApiSseLines } from '../pool/api-protocol.mjs'
 import { parseSseDataLine } from '../protocol/stream-keepalive.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
@@ -36,6 +36,7 @@ const OMIT_FIELDS = [
   'user',
 ]
 const EVENT_STATUS = {
+  server_is_overloaded: 503,
   subscription_sharing_usage_limit_exceeded: 429,
   subscription_sharing_usage_unavailable: 503,
   subscription_sharing_user_unavailable: 503,
@@ -202,6 +203,7 @@ export async function streamSiwcResponses({
   redactionSession,
   onEvent,
   onUpstreamRequest,
+  excludedSiwcOwners,
 }) {
   const { vmId, projectRoot } = exec
   const timing = createStreamTiming()
@@ -238,6 +240,9 @@ export async function streamSiwcResponses({
     if (redaction) outgoing = await maskJson(outgoing, redaction)
     combined.throwIfAborted()
     siwc.assertInUse(vmId, used)
+    if (excludedSiwcOwners?.some((owner) => sameSiwcOwner(owner, used.owner))) {
+      return failure(503, 'siwc_mode_changed', '该槽位当前绑定的是本轮已过载的 SIWC 账号。')
+    }
     const cacheKey = outgoing.prompt_cache_key
     const sessionHeaders = typeof cacheKey === 'string' && /^[\x21-\x7e]+$/.test(cacheKey)
       ? { session_id: cacheKey, 'x-client-request-id': cacheKey }
@@ -254,7 +259,7 @@ export async function streamSiwcResponses({
       },
       body: JSON.stringify(outgoing),
     })
-    onUpstreamRequest?.(sessionHeaders, cacheKey)
+    onUpstreamRequest?.(sessionHeaders, cacheKey, used.owner)
     response = await request
     headers = Object.fromEntries(response.headers)
     if (!response.ok) {

@@ -394,6 +394,7 @@ export function prepareInboundProtocolContext({
 
 export function createHandleProtocol(deps) {
   const issuedTools = createIssuedToolReplay()
+  const siwcOverloadRetries = new Map()
   const json = (...args) => deps.json(...args)
   const writeSSEHeaders = (...args) => deps.writeSSEHeaders(...args)
   const readBody = (...args) => deps.readBody(...args)
@@ -2561,6 +2562,7 @@ export function createHandleProtocol(deps) {
       const routing = getRouting() || {}
       const codexSticky = {
         siwc: deps.codexSiwc,
+        siwcOverloadRetries,
         cfg,
         requestStartedAt: logCtx.t0,
         stickyRouter,
