@@ -1302,6 +1302,82 @@ test('SIWC converts a plaintext V2 task in place and preserves surrounding tool 
   assert.deepEqual(JSON.parse(init.body).input, [ordinary, call, output, { type: 'message', role: 'user', content }])
 })
 
+test('SIWC requests plaintext collaboration arguments and tells Codex which calls are plaintext', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const names = ['spawn_agent', 'send_message', 'followup_task']
+  const tools = names.map((name) => ({
+    type: 'function', name, parameters: { type: 'object', properties: { message: { type: 'string', encrypted: true } } },
+  }))
+  const namespaces = ['collaboration', 'other'].map((name) => ({ type: 'namespace', name, tools }))
+  const calls = names.map((name, i) => ({
+    type: 'function_call', namespace: 'collaboration', name, id: 'fc_' + i, call_id: 'call_' + i,
+    arguments: JSON.stringify({ message: 'Check the parser' }),
+  }))
+  const explicit = { ...calls[0], id: 'fc_explicit', call_id: 'call_explicit', encrypted_function_args: ['message'] }
+  const other = { ...calls[0], id: 'fc_other', call_id: 'call_other', namespace: 'other' }
+  f.setInference((body) => {
+    const [collaboration] = body.input.find((item) => item.type === 'additional_tools')?.tools || body.tools
+    assert.notEqual(collaboration.name, 'collaboration')
+    const alias = collaboration.name
+    const output = [
+      { ...calls[0], namespace: alias },
+      { ...calls[1], name: alias + '.send_message', namespace: null },
+      { ...calls[2], name: alias + '__followup_task', namespace: 'functions' },
+      { ...explicit, namespace: alias },
+      other,
+    ]
+    const completed = completion()
+    completed.response.tools = body.tools
+    completed.response.tool_choice = body.tool_choice
+    completed.response.output = output.map((item) => {
+      const { encrypted_function_args, ...terminalItem } = item
+      return terminalItem
+    })
+    return sse([
+      { type: 'response.output_item.added', output_index: 0, item: { ...output[0], arguments: '' } },
+      { type: 'response.function_call_arguments.done', item_id: output[0].id, name: alias + '.spawn_agent', arguments: output[0].arguments },
+      ...output.map((item, output_index) => ({ type: 'response.output_item.done', output_index, item })),
+      completed,
+    ])
+  })
+  const expected = [...calls.map((call) => ({ ...call, encrypted_function_args: [] })), explicit, other]
+  for (const stream of [false, true]) {
+    const flat = { type: 'function', name: 'collaboration__lookup', parameters: { type: 'object', properties: {} } }
+    const flatCall = { type: 'function_call', name: flat.name, call_id: 'call_flat', arguments: '{}' }
+    const history = [
+      ...(stream ? [flatCall, { type: 'function_call_output', call_id: 'call_flat', output: 'ok' }] : []),
+      calls[0], { type: 'function_call_output', call_id: calls[0].call_id, output: 'queued' },
+    ]
+    const exposed = stream ? [...namespaces, { type: 'namespace', name: 'collaboration-optimize', tools: [] }, flat] : namespaces
+    const params = stream ? { input: [{ type: 'additional_tools', role: 'developer', tools: exposed }, ...history] }
+      : { input: history, tools: exposed }
+    params.tool_choice = { type: 'allowed_tools', tools: [{ type: 'function', namespace: 'collaboration', name: 'spawn_agent' }] }
+    const result = await infer(f, 'openai.responses', { ...params, stream })
+    const sent = JSON.parse(f.hits.at(-1).init.body)
+    const [collaboration, unrelated] = stream ? sent.input[0].tools : sent.tools
+    assert.equal(collaboration.name, stream ? 'collaboration-optimize-2' : 'collaboration-optimize')
+    assert.equal(sent.tool_choice.tools[0].namespace, collaboration.name)
+    assert.deepEqual(sent.input.slice(-2), [{ ...calls[0], namespace: collaboration.name }, history.at(-1)])
+    if (stream) assert.deepEqual(sent.input.find((item) => item.type === 'function_call' && item.call_id === 'call_flat'), flatCall)
+    for (const tool of collaboration.tools) assert.deepEqual(tool.parameters.properties.message, { type: 'string' })
+    assert.deepEqual(unrelated, namespaces[1])
+    assert.equal(result.logBag.via, 'codex-siwc')
+    if (stream) {
+      const frames = result.text.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(5)))
+      assert.equal(frames[0].item.namespace, 'collaboration')
+      assert.equal(frames[1].name, 'spawn_agent')
+      assert.equal(frames[1].namespace, 'collaboration')
+      assert.deepEqual(frames.filter((event) => event.type === 'response.output_item.done').map((event) => event.item), expected)
+      assert.deepEqual(frames.at(-1).response.output, expected)
+    } else {
+      assert.deepEqual(result.payload.output, expected)
+      assert.equal(result.payload.tools[0].name, 'collaboration')
+      assert.equal(result.payload.tool_choice.tools[0].namespace, 'collaboration')
+    }
+  }
+})
+
 test('SIWC carries one cache identity on the wire and collapses the last nonblank effort', async (t) => {
   const f = fixture(t)
   await f.bind()
@@ -1692,6 +1768,34 @@ test('SIWC replays V2 messages and rejects encrypted WebSocket input', { timeout
       ...first.response.output,
       { type: 'message', role: 'user', content: followup },
     ])
+  } finally {
+    socket.terminate()
+  }
+})
+
+test('SIWC WebSocket continuation replays the client tool call under its upstream name', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const host = await listenGateway(t, f)
+  const socket = new WebSocket('ws://' + host + '/v1/responses', { headers: { 'x-session-id': 'ws-agent-call' } })
+  const tool = { type: 'function', name: 'send_message', parameters: { properties: { message: { type: 'string', encrypted: true } } } }
+  const definition = { type: 'additional_tools', role: 'developer', tools: [{ type: 'namespace', name: 'collaboration', tools: [tool] }] }
+  const call = { type: 'function_call', name: 'send_message', namespace: 'collaboration-optimize', id: 'fc_msg', call_id: 'call_msg', arguments: '{"message":"check"}' }
+  const sent = []
+  f.setInference((body) => {
+    sent.push(body)
+    const end = completion('resp_ws_' + sent.length)
+    if (sent.length === 1) end.response.output = [call]
+    return sse([end])
+  })
+  try {
+    await once(socket, 'open')
+    const first = (await wsTurn(socket, { model, input: [definition] })).at(-1)
+    assert.deepEqual(first.response.output, [{ ...call, namespace: 'collaboration', encrypted_function_args: [] }])
+    const output = { type: 'function_call_output', call_id: call.call_id, output: 'delivered' }
+    const next = (await wsTurn(socket, { model, previous_response_id: first.response.id, input: [output] })).at(-1)
+    assert.equal(next.type, 'response.completed')
+    assert.deepEqual(sent[1].input, [sent[0].input[0], { ...call, encrypted_function_args: [] }, output])
   } finally {
     socket.terminate()
   }
