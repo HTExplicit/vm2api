@@ -2,13 +2,14 @@ import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import { once } from 'node:events'
 import { WebSocket } from 'ws'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { beforeEach, test } from 'node:test'
-import { Response } from 'node-fetch'
+import nodeFetch, { Response } from 'node-fetch'
 import { CodexSiwcService, SIWC_REDIRECT_URI, SIWC_RESOURCE } from '../../src/lib/oauth/codex-siwc.mjs'
 import { startNodeEgressSocks, stopNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
@@ -416,25 +417,118 @@ test('proxy preflight and connection failures persist bounded backoff until rota
   assert.equal(restarted.read(f.vm.id).retry_at, null)
 })
 
+test('SIWC retries a refused or timed-out SOCKS handshake and never replays a delivered refresh', async (t) => {
+  let mode = 'refuse'
+  let handshakes = 0
+  const received = []
+  const timeout = new AbortController()
+  let stalled
+  const issuer = http.createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    received.push(new URLSearchParams(body).get('refresh_token'))
+    if (mode === 'lose-response') return req.socket.destroy()
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ access_token: 'next-at', refresh_token: 'next-rt', expires_in: 3600, scope }))
+  })
+  const sockets = new Set()
+  const proxy = net.createServer((socket) => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+    socket.once('data', () => {
+      socket.write(Buffer.from([5, 0]))
+      socket.once('data', () => {
+        handshakes++
+        if (mode === 'stall') {
+          stalled = socket
+          timeout.abort()
+          return
+        }
+        if (mode === 'refuse') return socket.end(Buffer.from([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]))
+        socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]))
+        issuer.emit('connection', socket)
+      })
+    })
+  })
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  t.after(() => {
+    for (const socket of sockets) socket.destroy()
+    return new Promise((resolve) => proxy.close(resolve))
+  })
+  const f = fixture(t, { proxy: { id: 'px-bound', url: 'socks5h://127.0.0.1:' + proxy.address().port } })
+  await f.bind()
+  f.addTime(58 * 60_000)
+  const service = new CodexSiwcService({
+    ...f.options,
+    fetchImpl: (_url, init) => nodeFetch('http://issuer.invalid/token', {
+      ...init,
+      signal: mode === 'stall' ? AbortSignal.any([init.signal, timeout.signal]) : init.signal,
+    }),
+  })
+  for (const [failure, delay, code] of [['refuse', 30_000, 'socks_connect_failed'], ['stall', 60_000, 'request_timeout']]) {
+    mode = failure
+    await service.renew(f.vm.id)
+    const state = service.view(f.vm.id)
+    assert.equal(state.status, 'refresh_backoff')
+    assert.equal(state.last_refresh_error.stage, 'proxy_connect')
+    assert.equal(state.last_refresh_error.code, code)
+    assert.equal(state.last_refresh_error.at, f.options.now())
+    assert.equal(state.last_refresh_error.duration_ms, 0)
+    assert.equal(state.next_refresh_at, f.options.now() + delay)
+    assert.equal(service.read(f.vm.id).refresh_token, 'mock-refresh')
+    assert.deepEqual(received, [])
+    f.addTime(delay - 1)
+    await service.renew(f.vm.id)
+    assert.equal(handshakes, failure === 'refuse' ? 1 : 2)
+    f.addTime(1)
+  }
+  // The proxy can still answer the cancelled CONNECT; the old request must not reach the issuer.
+  stalled.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]))
+  issuer.emit('connection', stalled)
+  mode = 'ok'
+  await Promise.all([service.renew(f.vm.id), service.renew(f.vm.id)])
+  assert.deepEqual(received, ['mock-refresh'])
+  assert.equal(service.read(f.vm.id).refresh_token, 'next-rt')
+  assert.equal(service.view(f.vm.id).last_refresh_error, undefined)
+
+  mode = 'lose-response'
+  f.addTime(58 * 60_000)
+  await service.renew(f.vm.id)
+  assert.equal(service.view(f.vm.id).status, 'refresh_outcome_unknown')
+  assert.equal(service.view(f.vm.id).last_refresh_error.stage, 'token_exchange')
+  assert.equal((await service.access(f.vm.id)).access_token, 'next-at')
+  f.addTime(3 * 60_000)
+  const restarted = new CodexSiwcService(f.options)
+  await assert.rejects(restarted.access(f.vm.id), { code: 'siwc_reauth_required' })
+  assert.deepEqual(received, ['mock-refresh', 'next-rt'])
+  assert.doesNotMatch(JSON.stringify(restarted.view(f.vm.id)), /next-at|next-rt|issuer\.invalid|socks5h:/)
+})
+
 test('a pending renewal result cannot overwrite a newer binding', async (t) => {
   const f = fixture(t)
   await f.bind()
-  const started = Promise.withResolvers()
-  const reply = Promise.withResolvers()
-  f.setRefresh(() => {
-    started.resolve()
-    return reply.promise
-  })
-  f.addTime(58 * 60_000)
-  const renewal = f.siwc.renew(f.vm.id)
-  await started.promise
-  const revision = f.siwc.read(f.vm.id).revision
-  await f.bind()
-  const rebound = f.siwc.read(f.vm.id)
-  assert.notEqual(rebound.revision, revision)
-  reply.resolve(jsonResponse({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600, scope }))
-  await renewal
-  assert.deepEqual(f.siwc.read(f.vm.id), rebound)
+  for (const oldReply of [
+    jsonResponse({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600, scope }),
+    jsonResponse({ error: 'invalid_grant' }, 400),
+  ]) {
+    const started = Promise.withResolvers()
+    const reply = Promise.withResolvers()
+    f.setRefresh(() => {
+      started.resolve()
+      return reply.promise
+    })
+    f.addTime(58 * 60_000)
+    const renewal = f.siwc.renew(f.vm.id)
+    await started.promise
+    const revision = f.siwc.read(f.vm.id).revision
+    await f.bind()
+    const rebound = f.siwc.read(f.vm.id)
+    assert.notEqual(rebound.revision, revision)
+    reply.resolve(oldReply)
+    await renewal
+    assert.deepEqual(f.siwc.read(f.vm.id), rebound)
+  }
 })
 
 test('a response read failure never permits replay, even with a connect error code', async (t) => {
@@ -442,17 +536,38 @@ test('a response read failure never permits replay, even with a connect error co
   await f.bind()
   f.addTime(58 * 60_000)
   f.setRefresh(() => ({
+    status: 200,
     json: async () => {
       throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', syscall: 'connect' })
     },
   }))
   await f.siwc.renew(f.vm.id)
   assert.equal(f.siwc.view(f.vm.id).status, 'refresh_outcome_unknown')
+  assert.equal(f.siwc.view(f.vm.id).last_refresh_error.stage, 'token_response')
+  assert.equal(f.siwc.view(f.vm.id).last_refresh_error.http_status, 200)
   assert.equal(f.siwc.view(f.vm.id).next_refresh_at, null)
   assert.equal((await f.siwc.access(f.vm.id)).access_token, 'mock-access')
   f.addTime(3 * 60_000)
   await assert.rejects(f.siwc.access(f.vm.id), { code: 'siwc_reauth_required' })
   assert.equal(renewalHits(f).length, 1)
+})
+
+test('SIWC records an HTTP failure without storing the response body or unknown error code', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  f.addTime(58 * 60_000)
+  f.setRefresh(() => {
+    f.addTime(321)
+    return jsonResponse({ error: 'private-body-example', error_description: 'socks5://example.invalid' }, 503)
+  })
+  await f.siwc.renew(f.vm.id)
+  assert.deepEqual(f.siwc.read(f.vm.id).last_refresh_error, {
+    at: f.options.now(), stage: 'token_response', code: 'siwc_token_exchange_failed', duration_ms: 321, http_status: 503,
+  })
+  assert.equal(f.siwc.view(f.vm.id).last_refresh_error.outcome_unknown, true)
+  assert.doesNotMatch(JSON.stringify(f.siwc.view(f.vm.id)), /private-body-example|example\.invalid/)
+  await f.bind()
+  assert.equal(f.siwc.view(f.vm.id).last_refresh_error, undefined)
 })
 
 test('a renewed token without the ChatGPT plan scope requires rebinding', async (t) => {
@@ -488,6 +603,8 @@ test('lost renewal and an interrupted process do not replay a possibly used gran
   f.addTime(3 * 60_000)
   await assert.rejects(restarted.access(f.vm.id), { code: 'siwc_reauth_required' })
   assert.equal(restarted.view(f.vm.id).enabled, true)
+  assert.equal(restarted.view(f.vm.id).last_refresh_error.code, 'refresh_interrupted')
+  assert.equal(restarted.view(f.vm.id).last_refresh_error.outcome_unknown, true)
   assert.equal(f.hits.filter(({ init }) => String(init.body).startsWith('grant_type=refresh_token')).length, 1)
 })
 
@@ -499,6 +616,8 @@ test('terminal refresh rejection keeps SIWC mode until the operator switches it 
   await f.siwc.renew(f.vm.id)
   assert.equal(f.siwc.view(f.vm.id).enabled, true)
   assert.equal(f.siwc.view(f.vm.id).status, 'reauth_required')
+  assert.equal(f.siwc.view(f.vm.id).last_refresh_error.code, 'invalid_grant')
+  assert.equal(f.siwc.view(f.vm.id).last_refresh_error.http_status, 400)
   const denied = await infer(f, 'openai.responses', { input: 'hello', stream: false })
   assert.equal(denied.status, 401)
   assert.equal(denied.payload.error.code, 'siwc_reauth_required')
@@ -514,6 +633,20 @@ test('terminal refresh rejection keeps SIWC mode until the operator switches it 
   )
   assert.equal(native.status, 200)
   assert.equal(native.logBag.via, 'codex-kernel')
+})
+
+test('legacy unknown renewals expose only the known outcome and a rebind clears it', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const saved = f.siwc.read(f.vm.id)
+  delete saved.last_refresh_error
+  writeCodexSiwc(f.root, f.vm.id, { ...saved, state: 'refresh_outcome_unknown' })
+  f.addTime(61 * 60_000)
+  const view = f.siwc.view(f.vm.id)
+  assert.equal(view.status, 'reauth_required')
+  assert.deepEqual(JSON.parse(JSON.stringify(view.last_refresh_error)), { outcome_unknown: true })
+  await f.bind()
+  assert.equal(f.siwc.view(f.vm.id).last_refresh_error, undefined)
 })
 
 const routing = {

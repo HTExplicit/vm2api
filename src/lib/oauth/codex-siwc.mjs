@@ -43,7 +43,10 @@ const REJECTED_GRANTS = new Set([
 ])
 const DNS_NOT_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN'])
 const CONNECT_NOT_SENT = new Set(['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'])
-const REFRESH_NOT_SENT = Symbol('refresh_not_sent')
+const REFRESH_DIAGNOSTIC_CODES = new Set([
+  ...REJECTED_GRANTS, ...DNS_NOT_SENT, ...CONNECT_NOT_SENT, 'ECONNRESET', 'ETIMEDOUT', 'EPIPE',
+  'proxy_unavailable', 'proxy_required', 'siwc_token_exchange_failed', 'siwc_plan_scope_missing', 'siwc_grant_incomplete',
+])
 
 function issue(code, publicMessage, status = 400) {
   return Object.assign(new Error(publicMessage), { code, publicMessage, status })
@@ -78,6 +81,24 @@ function renewalBackoff(record, now) {
   const failures = Math.min(previous + 1, 5)
   const delay = Math.min(RENEWAL_BACKOFF_MAX, RENEWAL_BACKOFF_START * 2 ** (failures - 1))
   return { state: 'ready', refresh_failures: failures, retry_at: now + delay }
+}
+
+function refreshFailure(attempt, error, now) {
+  let code = error?.code
+  if (!REFRESH_DIAGNOSTIC_CODES.has(code)) {
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') code = 'request_timeout'
+    else if (attempt.stage === 'proxy_selection') code = 'proxy_unavailable'
+    else if (attempt.stage === 'proxy_connect') code = 'socks_connect_failed'
+    else if (attempt.stage === 'token_response') code = 'token_response_invalid'
+    else code = 'token_exchange_failed'
+  }
+  return {
+    at: now,
+    stage: attempt.stage,
+    code,
+    duration_ms: Math.max(0, now - attempt.startedAt),
+    ...(attempt.httpStatus != null && { http_status: attempt.httpStatus }),
+  }
 }
 
 function parseCallback(raw, attempt) {
@@ -177,6 +198,7 @@ function tokenFields(payload, now, previous = {}) {
     access_rejected: false,
     retry_at: null,
     refresh_failures: 0,
+    last_refresh_error: null,
   }
 }
 
@@ -214,34 +236,30 @@ export class CodexSiwcService {
     return summarizeCodexSiwc(this.read(vmId), owner, this.now())
   }
 
-  slotExit(vm) {
+  slotExit(vm, options) {
     const proxyUrl = resolveSlotOAuthProxy(vm, this.proxyPool)
-    return { proxyUrl, agent: proxyUrl ? createProxyAgent(proxyUrl) : undefined }
+    return { proxyUrl, agent: proxyUrl ? createProxyAgent(proxyUrl, options) : undefined }
   }
 
   request(vmId, url, options = {}, { proxyUrl, agent } = this.slotExit(this.slot(vmId).vm)) {
     return this.fetchImpl(url, { ...options, redirect: 'manual', ...(agent ? { agent } : {}) }, { vmId, proxyUrl })
   }
 
-  async postToken(vmId, fields, exit) {
-    let response
-    try {
-      response = await this.request(
-        vmId,
-        TOKEN_URL,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-          body: new URLSearchParams({ ...fields, resource: SIWC_RESOURCE }).toString(),
-          signal: AbortSignal.timeout(15_000),
-        },
-        exit,
-      )
-    } catch (error) {
-      if (exit && wasNotSent(error)) {
-        throw Object.assign(new Error('SIWC refresh could not connect'), { code: REFRESH_NOT_SENT })
-      }
-      throw error
+  async postToken(vmId, fields, exit, attempt) {
+    const response = await this.request(
+      vmId,
+      TOKEN_URL,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body: new URLSearchParams({ ...fields, resource: SIWC_RESOURCE }).toString(),
+        signal: AbortSignal.timeout(15_000),
+      },
+      exit,
+    )
+    if (attempt) {
+      attempt.stage = 'token_response'
+      attempt.httpStatus = response.status
     }
     const payload = await response.json()
     if (!response.ok) {
@@ -462,21 +480,33 @@ export class CodexSiwcService {
       if (!sameSiwcOwner(record.owner, owner)) return null
       if (record.state === 'refresh_pending') {
         // A pending record without a live flight may have already spent its refresh token.
-        this.write(vmId, { ...record, state: 'refresh_outcome_unknown', retry_at: null })
+        this.write(vmId, {
+          ...record,
+          state: 'refresh_outcome_unknown',
+          retry_at: null,
+          last_refresh_error: { at: this.now(), stage: 'interrupted', code: 'refresh_interrupted' },
+        })
         return null
       }
       if (!siwcCanRenew(record) || siwcRefreshDue(record) > this.now()) return null
+      const attempt = { startedAt: this.now(), stage: 'proxy_selection' }
       let exit
       try {
-        exit = this.slotExit(vm)
-      } catch {
-        this.write(vmId, { ...record, ...renewalBackoff(record, this.now()) })
+        exit = this.slotExit(vm, { trackSocksHandshake: true })
+      } catch (error) {
+        const now = this.now()
+        this.write(vmId, {
+          ...record,
+          ...renewalBackoff(record, now),
+          last_refresh_error: refreshFailure(attempt, error, now),
+        })
         return null
       }
-      return { record: this.write(vmId, { ...record, state: 'refresh_pending' }), exit }
+      attempt.stage = 'token_exchange'
+      return { record: this.write(vmId, { ...record, state: 'refresh_pending' }), exit, attempt }
     })
     if (!claim) return
-    const { record, exit } = claim
+    const { record, exit, attempt } = claim
     const stillClaimed = (current) =>
       current?.state === 'refresh_pending' &&
       current.revision === record.revision &&
@@ -492,10 +522,19 @@ export class CodexSiwcService {
           refresh_token: record.refresh_token,
         },
         exit,
+        attempt,
       )
       patch = tokenFields(payload, this.now(), record)
     } catch (error) {
-      if (REJECTED_GRANTS.has(error?.code) || error?.code === 'siwc_plan_scope_missing') {
+      const now = this.now()
+      const handshakePending = exit.agent?.socksHandshakePending
+      const unsent = attempt.stage === 'token_exchange' &&
+        (handshakePending === true || (handshakePending == null && wasNotSent(error)))
+      if (unsent) {
+        attempt.stage = exit.proxyUrl ? 'proxy_connect' : 'connect'
+        patch = renewalBackoff(record, now)
+      } else if (attempt.stage === 'token_response' &&
+        (REJECTED_GRANTS.has(error?.code) || error?.code === 'siwc_plan_scope_missing')) {
         patch = {
           state: 'reauth_required',
           access_token: null,
@@ -505,11 +544,10 @@ export class CodexSiwcService {
           refresh_failures: 0,
           ...(error.code === 'invalid_client' ? { client_id: null } : {}),
         }
-      } else if (error?.code === REFRESH_NOT_SENT) {
-        patch = renewalBackoff(record, this.now())
       } else {
         patch = { state: 'refresh_outcome_unknown', retry_at: null }
       }
+      patch.last_refresh_error = refreshFailure(attempt, error, now)
     }
     await this.locked(vmId, () => {
       const current = this.read(vmId)

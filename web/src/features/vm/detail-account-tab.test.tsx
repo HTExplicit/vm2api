@@ -102,4 +102,48 @@ describe('GPT slot credential expiry', () => {
     expect(html).toContain(fmtExpiresAt(retryAt))
     expect(render()).toContain('已到续期时间')
   })
+
+  it('shows the SOCKS failure and retry time and distinguishes expired unknowns from confirmed rejection', () => {
+    const retryAt = Date.parse('2099-12-01T10:00:00Z')
+    const show = (patch: Partial<CodexSiwcState>) =>
+      render({ codex_siwc: { ...grant, enabled: true, ...patch } })
+    const html = show({
+      status: 'refresh_backoff',
+      next_refresh_at: retryAt,
+      last_refresh_error: {
+        stage: 'proxy_connect',
+        code: 'request_timeout',
+        at: siwcExpiry,
+        duration_ms: 15000,
+      },
+    })
+    for (const text of [
+      '代理建连失败，等待重试',
+      'request_timeout',
+      '15000 ms',
+      fmtExpiresAt(siwcExpiry),
+      fmtExpiresAt(retryAt),
+    ]) {
+      expect(html).toContain(text)
+    }
+    const legacy = show({
+      status: 'reauth_required',
+      next_refresh_at: null,
+      has_token: false,
+      last_refresh_error: { outcome_unknown: true },
+    })
+    expect(legacy).toContain('续期结果未确认，需重新绑定')
+    expect(legacy).not.toContain('上次续期')
+    expect(legacy).toContain('在槽位浏览器重新绑定')
+    const rejected = show({
+      status: 'reauth_required',
+      last_refresh_error: {
+        stage: 'token_response',
+        code: 'invalid_grant',
+        http_status: 400,
+      },
+    })
+    expect(rejected).toContain('授权已失效，需重新绑定')
+    expect(rejected).toContain('HTTP 400')
+  })
 })
