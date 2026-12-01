@@ -58,12 +58,15 @@ export function siwcHasAccess(record, now) {
 
 export function summarizeCodexSiwc(record, owner, now = Date.now()) {
   if (!record) return null
-  const bound = sameSiwcOwner(record.owner, owner) && !!record.client_id && record.state !== 'unbound'
+  const ownerMatches = sameSiwcOwner(record.owner, owner)
+  const bound = ownerMatches && !!record.client_id && record.state !== 'unbound'
   const access = bound && siwcHasAccess(record, now)
   const renewable = bound && siwcCanRenew(record)
   let status = bound ? record.state : 'unbound'
   if (status === 'ready' && renewable && record.retry_at > now) status = 'refresh_backoff'
   if (record.enabled && (!bound || (!access && !renewable))) status = 'reauth_required'
+  const failure = record.last_refresh_error
+  const unknown = record.state === 'refresh_outcome_unknown'
   return {
     enabled: record.enabled === true,
     bound,
@@ -75,6 +78,16 @@ export function summarizeCodexSiwc(record, owner, now = Date.now()) {
     next_refresh_at: renewable ? siwcRefreshDue(record) : null,
     has_token: access || renewable,
     has_refresh: renewable,
+    ...(ownerMatches && (failure || unknown) && {
+      last_refresh_error: {
+        at: failure?.at,
+        stage: failure?.stage,
+        code: failure?.code,
+        duration_ms: failure?.duration_ms,
+        http_status: failure?.http_status,
+        ...(unknown && { outcome_unknown: true }),
+      },
+    }),
     models: bound ? record.models || null : null,
   }
 }

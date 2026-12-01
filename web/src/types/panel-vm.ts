@@ -357,6 +357,20 @@ export type CodexSiwcState = {
   has_token: boolean
   expires_at: number | null
   next_refresh_at: number | null
+  last_refresh_error?: {
+    at?: number
+    stage?:
+      | 'proxy_selection'
+      | 'proxy_connect'
+      | 'connect'
+      | 'token_exchange'
+      | 'token_response'
+      | 'interrupted'
+    code?: string
+    duration_ms?: number
+    http_status?: number
+    outcome_unknown?: boolean
+  }
   models: { id: string; name: string; visible: boolean }[] | null
 }
 

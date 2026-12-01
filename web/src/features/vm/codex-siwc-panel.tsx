@@ -10,12 +10,31 @@ import { SlotBrowserDialog } from './openai-platform-browser-dialog'
 
 type Attempt = { session_id: string; auth_url: string; expires_at: number }
 
+const refreshStages = {
+  proxy_selection: '检查代理出口',
+  proxy_connect: '代理建连',
+  connect: '连接授权服务',
+  token_exchange: '请求换票',
+  token_response: '处理换票响应',
+  interrupted: '恢复未完成的续期',
+}
+
 function stateLabel(vm: Vm) {
   const state = vm.codex_siwc
-  if (state?.status === 'reauth_required') return '需要重新绑定'
+  const failure = state?.last_refresh_error
+  if (state?.status === 'reauth_required') {
+    if (failure?.outcome_unknown) return '续期结果未确认，需重新绑定'
+    if (failure?.code === 'invalid_client')
+      return '客户端注册已失效，需重新绑定'
+    return failure ? '授权已失效，需重新绑定' : '需要重新绑定'
+  }
   if (state?.status === 'refresh_outcome_unknown') return '续期结果未确认'
   if (state?.status === 'refresh_pending') return '正在续期'
-  if (state?.status === 'refresh_backoff') return '等待重试续期'
+  if (state?.status === 'refresh_backoff') {
+    if (failure?.stage === 'proxy_connect') return '代理建连失败，等待重试'
+    if (failure?.stage === 'proxy_selection') return '代理出口不可用，等待重试'
+    return '等待重试续期'
+  }
   if (state?.enabled) return '已启用'
   return state?.bound ? '已绑定，当前使用普通 Codex' : '未绑定'
 }
@@ -31,6 +50,7 @@ export function CodexSiwcPanel({
   const state = vm.codex_siwc
   const now = useNow()
   const nextRefresh = state?.next_refresh_at
+  const failure = state?.last_refresh_error
   const [attempt, setAttempt] = useState<Attempt | null>(null)
   const [callback, setCallback] = useState('')
   const [browserOpen, setBrowserOpen] = useState(false)
@@ -88,8 +108,19 @@ export function CodexSiwcPanel({
     >
       <div className='flex flex-wrap items-baseline gap-x-2 gap-y-1'>
         <h3 className='text-sm font-medium'>Sign in with ChatGPT（SIWC）</h3>
-        <span className='text-xs text-muted-foreground'>{stateLabel(vm)}</span>
+        <span role='status' className='text-xs text-muted-foreground'>
+          {stateLabel(vm)}
+        </span>
       </div>
+      {failure?.stage ? (
+        <p className='text-xs text-muted-foreground'>
+          上次续期 · {refreshStages[failure.stage]}
+          {failure.code && ` · ${failure.code}`}
+          {failure.http_status != null && ` · HTTP ${failure.http_status}`}
+          {failure.duration_ms != null && ` · 耗时 ${failure.duration_ms} ms`}
+          {failure.at != null && ` · 记录于 ${fmtExpiresAt(failure.at)}`}
+        </p>
+      ) : null}
       <p className='text-xs text-muted-foreground'>
         使用当前槽位的 ChatGPT 计划调用模型。
         <a
