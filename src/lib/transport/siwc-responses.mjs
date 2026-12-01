@@ -3,6 +3,7 @@ import { sameSiwcOwner, siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
 import { isOpenAIResponsesCommitEvent, readApiSseLines } from '../pool/api-protocol.mjs'
 import { parseSseDataLine } from '../protocol/stream-keepalive.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
+import { prepareSiwcCollaboration, restoreSiwcCollaboration } from './siwc-collaboration.mjs'
 import { createSseRestorer, ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
 
 const UNSUPPORTED_TOOLS = new Set([
@@ -68,7 +69,9 @@ function agentMessageProblem(content, param) {
   if (Array.isArray(content)) {
     for (const [index, part] of content.entries()) {
       const partParam = `${param}[${index}]`
-      if (part?.type === 'encrypted_content') return unsupportedItem(partParam, 'encrypted_content')
+      if (part?.type === 'encrypted_content') {
+        return { param: partParam, message: `SIWC 无法回放 ${partParam} 中的 encrypted_content。请从父会话用原文重新派发任务。` }
+      }
       if (part?.type !== 'input_text' || typeof part.text !== 'string') {
         return { param: partParam, message: 'SIWC 子代理消息的内容项必须是 input_text。' }
       }
@@ -108,7 +111,7 @@ export function siwcRequestProblem(body, nativeOnly = false) {
   return null
 }
 
-export function formatSiwcBody(body, outboundSessionId) {
+function prepareSiwcBody(body, outboundSessionId) {
   const next = { ...body, model: String(body.model).split('/').at(-1), stream: true, store: false }
   if (typeof next.prompt_cache_key !== 'string' || !next.prompt_cache_key.trim()) {
     if (outboundSessionId) next.prompt_cache_key = outboundSessionId
@@ -139,7 +142,12 @@ export function formatSiwcBody(body, outboundSessionId) {
       next.input = [{ type: 'additional_tools', role: 'developer', tools: flat }, ...(next.input || [])]
     }
   }
-  return next
+  const collaboration = prepareSiwcCollaboration(next)
+  return { outgoing: next, collaboration }
+}
+
+export function formatSiwcBody(body, outboundSessionId) {
+  return prepareSiwcBody(body, outboundSessionId).outgoing
 }
 
 function failure(status, code, message, extras = {}) {
@@ -236,8 +244,8 @@ export async function streamSiwcResponses({
     const redaction = state.enabled
       ? { principal: redactionPrincipal, session: redactionSession, maxBodyBytes: state.maxBodyBytes }
       : null
-    let outgoing = formatSiwcBody(envelope?.body || body, envelope?.session?.session_id)
-    if (redaction) outgoing = await maskJson(outgoing, redaction)
+    const prepared = prepareSiwcBody(envelope?.body || body, envelope?.session?.session_id)
+    const outgoing = redaction ? await maskJson(prepared.outgoing, redaction) : prepared.outgoing
     combined.throwIfAborted()
     siwc.assertInUse(vmId, used)
     if (excludedSiwcOwners?.some((owner) => sameSiwcOwner(owner, used.owner))) {
@@ -286,6 +294,9 @@ export async function streamSiwcResponses({
         armIdle()
         const event = parseSseDataLine(line)
         if (!event) return
+        if (prepared.collaboration && restoreSiwcCollaboration(event, prepared.collaboration)) {
+          line = 'data: ' + JSON.stringify(event)
+        }
         responseId = event.response?.id || event.response_id || responseId
         if (Number.isInteger(event.sequence_number)) nextSequence = event.sequence_number + 1
         timing.observe(event, receivedAt)
