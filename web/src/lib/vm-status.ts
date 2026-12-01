@@ -656,6 +656,8 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
     if (circuit) return circuit
   }
   if (vm?.schedule_state === 'off') {
+    if (vm.availability?.reason === 'siwc_reauth_required')
+      return { key: 'off', text: '调度关', cls: 'off' }
     if (!vm.has_token) return { key: 'none', text: '无凭证', cls: 'none' }
     if (ticketExpiredDead(vm)) return { key: 'bad', text: '已过期', cls: 'bad' }
     return { key: 'off', text: '调度关', cls: 'off' }

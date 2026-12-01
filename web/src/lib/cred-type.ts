@@ -66,12 +66,45 @@ export function credEndpointLabel(endpoint: CredEndpoint): string {
 }
 
 export function credentialRegistrationOf(vm: Vm): CredEndpoint {
+  if (isCodexVm(vm) && vm.codex_oauth)
+    return vm.codex_oauth.has_access || vm.codex_oauth.has_refresh
+      ? 'oauth'
+      : 'none'
   if (!vm.has_token) return 'none'
   if (isCodexVm(vm)) return 'oauth'
   const type = credTypeOf(vm)
   if (type === 'apikey') return 'api'
   if (vm.oauth_registration) return vm.oauth_registration
   return type === 'official-setup-token' ? 'console' : 'oauth'
+}
+
+export function credentialRegistrationLabel(vm: Vm): string {
+  const registration = credentialRegistrationOf(vm)
+  if (isCodexVm(vm)) {
+    if (!vm.codex_oauth) return 'OAuth 状态未知'
+    return registration === 'oauth' ? 'OAuth 已保存' : 'OAuth 未保存'
+  }
+  return registration === 'none' ? '无凭证' : registration
+}
+
+export function siwcBindingLabel(state: Vm['codex_siwc']): string {
+  const failure = state?.last_refresh_error
+  if (state?.status === 'reauth_required') {
+    if (failure?.outcome_unknown) return '续期结果未确认，需重新绑定'
+    if (failure?.code === 'invalid_client')
+      return '客户端注册已失效，需重新绑定'
+    return failure ? '授权已失效，需重新绑定' : '需要重新绑定'
+  }
+  if (state?.status === 'refresh_outcome_unknown')
+    return state.has_token ? '续期结果未确认' : '续期结果未确认，需重新绑定'
+  if (state?.status === 'refresh_pending') return '正在续期'
+  if (state?.status === 'refresh_backoff') {
+    if (failure?.stage === 'proxy_connect') return '代理建连失败，等待重试'
+    if (failure?.stage === 'proxy_selection') return '代理出口不可用，等待重试'
+    return '等待重试续期'
+  }
+  if (state?.enabled) return '已绑定并启用'
+  return state?.bound ? '已绑定，当前使用普通 Codex' : '未绑定'
 }
 
 /**

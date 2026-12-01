@@ -1051,7 +1051,7 @@ export async function buildVmDetail({
     : await slotProcessStatus({ projectRoot: cfg.paths.project, vm, routing: routingConfig })
   const activeEngine = gpt ? null : rustHealth?.reachable ? 'rust' : null
   return ok({
-    vm: gpt ? { ...summary, codex_access_expires_at: listed[0].codex_access_expires_at } : summary,
+    vm: summary,
     proxy: summary.proxy || null,
     proxy_pool: summarizeProxyPool(proxyPool),
     billing: detail,
@@ -2110,7 +2110,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const acc = findAccount(accountQuota, v, extras.accountSnap || null)
   const runtime = findRuntime(accountQuota, v, extras.accountSnap || null, extras.runtimeById || null)
   const liveCred = extras.liveById instanceof Map ? extras.liveById.get(v.id) : extras.liveById?.[v.id]
-  const workerCred = liveCred || runtime?.worker_status?.credential || null
+  const workerCred = v.codex_siwc?.enabled ? null : liveCred || runtime?.worker_status?.credential || null
   const quotaOverride = isCodexVm(v) ? null : v.quota_override || null
   const globalQuotaConfig = extras.routingConfig?.quota || accountQuota?.config || {}
   const vmQuotaConfig = applyVmQuotaConfig(globalQuotaConfig, quotaOverride)
@@ -2337,6 +2337,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     platform: isCodex ? 'openai' : v.platform || 'anthropic',
     family: isCodex ? 'codex' : v.family || 'claude',
     codex_kernel: !!isCodex,
+    ...(isCodex && { codex_oauth: v.codex_oauth, codex_access_expires_at: v.codex_access_expires_at }),
     ...(isCodex && v.codex_siwc ? { codex_siwc: v.codex_siwc } : {}),
     email: v.email || acc?.email || workerCred?.email || null,
     account_uuid: v.account_uuid || (acc?.account_id && acc.account_id !== v.id ? acc.account_id : null),

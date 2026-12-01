@@ -37,6 +37,18 @@ test('no credential is none', () => {
   assert.equal(av.usable, false)
 })
 
+test('an unavailable SIWC grant reports its own blocker and preserves an operator stop', () => {
+  const vm = { codex_siwc: { enabled: true, status: 'reauth_required' }, schedule_off: true }
+  const availability = evaluateAccount({ vm, hasToken: false, hasRefresh: false })
+  assert.equal(availability.key, 'bad')
+  assert.equal(availability.reason, 'siwc_reauth_required')
+  assert.equal(availability.accept, false)
+  assert.equal(availability.usable, false)
+  assert.equal(resolveScheduleState({ vm, availability }).schedule_state, 'off')
+  vm.codex_siwc.status = 'refresh_outcome_unknown'
+  assert.equal(evaluateAccount({ vm: { ...vm, schedule_off: false }, hasToken: true }).accept, true)
+})
+
 test('refresh present but no usage probe is still 可用', () => {
   const av = evaluateAccount({
     hasToken: false,

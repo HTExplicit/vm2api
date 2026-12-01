@@ -2,7 +2,7 @@ import type { Vm } from '@/types/panel-vm'
 import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import GeminiColor from '@lobehub/icons/es/Gemini/components/Color'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
-import { credentialRegistrationOf } from '@/lib/cred-type'
+import { credentialRegistrationLabel } from '@/lib/cred-type'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
 import {
@@ -48,7 +48,6 @@ export function VmGptRoute({ vm }: { vm: Vm }) {
 
 export function VmAccountIdentity({ vm }: { vm: Vm }) {
   const email = slotRawEmail(vm)
-  const registration = credentialRegistrationOf(vm)
   const crag =
     (vm.resolved_dataplane ?? vm.dataplane) === 'crag' ||
     vm.gemini?.auth_method === 'oauth'
@@ -92,7 +91,7 @@ export function VmAccountIdentity({ vm }: { vm: Vm }) {
           {vm.gemini ? '宿主机' : vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}
         </span>
         <span aria-hidden='true'>|</span>
-        <span>{registration === 'none' ? '无凭证' : registration}</span>
+        <span>{credentialRegistrationLabel(vm)}</span>
         <VmRentedMark vm={vm} />
       </div>
       <div className='flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground'>

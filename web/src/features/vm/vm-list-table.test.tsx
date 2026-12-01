@@ -109,7 +109,12 @@ describe('VM row interaction and health', () => {
       id: 'route-test',
       platform: 'openai',
       status: 'running',
+      has_token: false,
+      codex_oauth: { has_access: true, has_refresh: true, access_expires_at: null },
       codex_siwc: siwc,
+      schedule_state: 'unschedulable',
+      unschedulable_reason: 'siwc_reauth_required',
+      unschedulable_text: 'SIWC 需重新绑定',
     }
     function rack(vm: Vm, size: 's' | 'l') {
       return renderToStaticMarkup(
@@ -121,8 +126,13 @@ describe('VM row interaction and health', () => {
     for (const html of [render(vm), rack(vm, 's'), rack(vm, 'l')]) {
       expect(html).toContain('>SIWC')
       expect(html).toContain('需重新绑定')
+      expect(html).toContain('OAuth 已保存')
+      expect(html).not.toContain('>未绑定账号<')
     }
-    const native = { ...vm, codex_siwc: { ...siwc, enabled: false } }
+    const native: Vm = {
+      ...vm, has_token: true, schedule_state: 'on', unschedulable_reason: null,
+      unschedulable_text: null, codex_siwc: { ...siwc, enabled: false },
+    }
     for (const html of [render(native), rack(native, 's'), rack(native, 'l')]) {
       expect(html).toContain('>Codex</span>')
       expect(html).not.toContain('需重新绑定')

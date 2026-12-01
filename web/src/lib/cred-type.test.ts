@@ -2,6 +2,7 @@ import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
   credEndpointOf,
+  credentialRegistrationLabel,
   defaultImportKind,
   defaultImportMethod,
   IMPORT_KINDS,
@@ -67,6 +68,18 @@ describe('credEndpointOf', () => {
     id: 'vm',
     has_token: true,
     ...over,
+  })
+
+  it('reads native registration from storage and the inference endpoint from the selected route', () => {
+    const vm: Vm = {
+      id: 'gpt', platform: 'openai', credential_mode: 'oauth', has_token: false,
+      codex_oauth: { has_access: false, has_refresh: true, access_expires_at: null },
+    }
+    expect(credentialRegistrationLabel(vm)).toBe('OAuth 已保存')
+    expect(credEndpointOf(vm)).toBe('none')
+    expect(credentialRegistrationLabel({
+      ...vm, has_token: true, codex_oauth: { has_access: false, has_refresh: false, access_expires_at: null },
+    })).toBe('OAuth 未保存')
   })
 
   // 刷新走 OAuth 接口，但推理都是 Authorization: Bearer 调 Console。

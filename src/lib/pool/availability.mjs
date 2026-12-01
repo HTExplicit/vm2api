@@ -14,7 +14,7 @@ import {
 } from './quota-window.mjs'
 import { GATE_DRAINING, GATE_GATED, gateZone, quotaGateOf } from './quota-gate.mjs'
 import { DEFAULT_TIER_POLICIES } from './quota-tiers.mjs'
-import { resolveSlotState } from './schedule-state.mjs'
+import { resolveSlotState, stateOfReason } from './schedule-state.mjs'
 import { isOfficialUsageRateLimited } from '../oauth/crs-usage-probe.mjs'
 import { expiresAtToMs } from '../oauth/oauth-credentials.mjs'
 import {
@@ -310,12 +310,14 @@ export function evaluateAccount({
   const pol = policyOf({ policy })
 
   if (!token && !refresh) {
+    const siwcReauth = vm.codex_siwc?.enabled && vm.codex_siwc.status === 'reauth_required'
+    const reason = siwcReauth ? 'siwc_reauth_required' : 'no_credential'
     return finish(base, {
-      key: 'none',
-      text: '无凭证',
+      key: siwcReauth ? 'bad' : 'none',
+      text: stateOfReason(reason).text,
       accept: false,
       usable: false,
-      reason: 'no_credential',
+      reason,
     })
   }
 

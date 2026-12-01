@@ -24,6 +24,7 @@ import {
 import { StatusMark } from '@/components/status-mark'
 import { AllowedModelsCard } from '@/features/vm/allowed-models-card'
 import { AuthSchemeEditor } from '@/features/vm/auth-scheme-editor'
+import { CodexCredentialFields } from '@/features/vm/codex-credential-fields'
 import { CodexCredentialPanel } from '@/features/vm/codex-credential-panel'
 import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { CredentialEditorButton } from '@/features/vm/credential-editor'
@@ -150,12 +151,18 @@ export function VmAccountTab(props: VmAccountTabProps) {
               <CardTitle className='text-sm'>账号</CardTitle>
             </CardHeader>
             <CardContent className='divide-y pt-0'>
-              <Field label='类型' compact>
-                {credType === 'none' ? '—' : credTypeLabel(credType)}
-              </Field>
-              <Field label='状态' compact>
-                <StatusMark tone={credExpiry(vm)} variant='pill' />
-              </Field>
+              {gpt ? (
+                <CodexCredentialFields vm={vm} />
+              ) : (
+                <>
+                  <Field label='类型' compact>
+                    {credType === 'none' ? '—' : credTypeLabel(credType)}
+                  </Field>
+                  <Field label='状态' compact>
+                    <StatusMark tone={credExpiry(vm)} variant='pill' />
+                  </Field>
+                </>
+              )}
               {claudeTier(vm).key !== 'none' ? (
                 <Field label='套餐' compact>
                   {gpt ? (
@@ -166,37 +173,23 @@ export function VmAccountTab(props: VmAccountTabProps) {
                 </Field>
               ) : null}
               {gpt ? (
-                <>
-                  <Field label='Codex 令牌到期' compact>
-                    {vm.codex_access_expires_at
-                      ? fmtExpiresAt(vm.codex_access_expires_at)
-                      : '未知'}
-                  </Field>
-                  <Field label='SIWC 令牌到期' compact>
-                    {vm.codex_siwc?.bound
-                      ? vm.codex_siwc.expires_at
-                        ? fmtExpiresAt(vm.codex_siwc.expires_at)
-                        : '未知'
-                      : '未绑定'}
-                  </Field>
-                  <Field label='订阅到期' compact>
-                    <div className='flex flex-wrap items-center gap-2'>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <span tabIndex={0} className='cursor-help'>
-                            {fmtExpiresAt(vm.chatgpt_subscription_active_until)}
-                          </span>
-                        </TooltipTrigger>
-                        <TooltipContent className='max-w-xs whitespace-pre-line'>
-                          {subscriptionInfoTitle(vm)}
-                        </TooltipContent>
-                      </Tooltip>
-                      <SubscriptionRefreshButton vm={vm} />
-                    </div>
-                  </Field>
-                </>
+                <Field label='订阅到期' compact>
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span tabIndex={0} className='cursor-help'>
+                          {fmtExpiresAt(vm.chatgpt_subscription_active_until)}
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent className='max-w-xs whitespace-pre-line'>
+                        {subscriptionInfoTitle(vm)}
+                      </TooltipContent>
+                    </Tooltip>
+                    <SubscriptionRefreshButton vm={vm} />
+                  </div>
+                </Field>
               ) : null}
-              {credType === 'apikey' ? (
+              {gpt ? null : credType === 'apikey' ? (
                 <Field label='Key' compact>
                   {vm.has_token ? '已写入' : '—'}
                 </Field>
@@ -208,11 +201,9 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   <Field label='Refresh' compact>
                     {vm.has_refresh ? '已绑定' : '—'}
                   </Field>
-                  {gpt ? null : (
-                    <Field label='过期' compact>
-                      {fmtExpiresAt(vm.expires_at)}
-                    </Field>
-                  )}
+                  <Field label='过期' compact>
+                    {fmtExpiresAt(vm.expires_at)}
+                  </Field>
                 </>
               )}
               {gpt ? null : (

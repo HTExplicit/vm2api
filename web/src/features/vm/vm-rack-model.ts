@@ -250,7 +250,7 @@ export type BladeState = 'live' | 'dead' | 'vacant' | 'unprobed'
 
 export function bladeState(vm: Vm): BladeState {
   const zone = zoneOf(vm)
-  if (zone === 'dead') return 'dead'
+  if (zone === 'dead' || vm.availability?.reason === 'siwc_reauth_required') return 'dead'
   if (zone === 'none' || !vm.has_token) return 'vacant'
   if (vm.gemini) {
     if (vm.gemini.auth_method === 'api_key') return 'live'
