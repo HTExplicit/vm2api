@@ -131,11 +131,13 @@ const liveExtra = {
     '5h': { utilization: 0.2, status: 'allowed', reset: '2026-12-01T16:00:00.000Z' },
   },
 }
+const beforeExtraReset = () => Date.parse('2026-12-01T12:00:00.000Z')
 
 test('monitor reconciles Extra and does not call probeAccount', async () => {
   const probed = []
   const reconciled = []
   const monitor = createUsageProbeMonitor({
+    now: beforeExtraReset,
     config: { interval_sec: 60, stale_sec: 300, run_on_start: false },
     listTargets: () => [live, { ...live, id: 'vm-05' }],
     accountForVm: (vm) => ({ account_id: vm.id, unified: liveExtra }),
@@ -159,6 +161,7 @@ test('monitor hops /usage only for an elapsed Extra window', async () => {
   const probed = []
   const staleVm = { ...live, id: 'vm-05' }
   const monitor = createUsageProbeMonitor({
+    now: beforeExtraReset,
     config: { interval_sec: 60, stale_sec: 300, run_on_start: false },
     listTargets: () => [live, staleVm],
     accountForVm: (vm) =>
