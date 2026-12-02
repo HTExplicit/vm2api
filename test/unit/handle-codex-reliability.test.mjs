@@ -257,6 +257,68 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
   return { args, res, chunks }
 }
 
+test('a native 503 server_is_overloaded can switch slots before any client output', async (t) => {
+  const seen = []
+  const fx = fixture(t, {
+    body: { stream: true },
+    hop: async ({ exec, onEvent }) => {
+      seen.push(exec.vm.id)
+      if (exec.vm.id === 'gpt-a') {
+        return {
+          ok: false, committed: false, status: 503, terminalState: 'rejected',
+          body: { error: { code: 'server_is_overloaded', message: 'Selected model is at capacity.' } },
+        }
+      }
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, terminalState: 'verified', body: response, usage: response.usage }
+    },
+  })
+  fx.args.routing.failover = { max_same_account_retries: 3, max_account_switches: 3, same_account_retry_delay_ms: 0 }
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200, JSON.stringify(seen))
+  assert.equal(seen[0], 'gpt-a')
+  assert.equal(seen.at(-1), 'gpt-b')
+  assert.equal(fx.args.logBag.attempt_count, seen.length)
+  assert.equal(fx.args.logBag.final_state, 'verified')
+  assert.doesNotMatch(fx.chunks.join(''), /server_is_overloaded/)
+})
+
+test('a native overload preserves the provider error when no alternate can take the turn', async (t) => {
+  const error = { code: 'server_is_overloaded', message: 'Selected model is at capacity.' }
+  const fx = fixture(t, {
+    body: { stream: true },
+    hop: async () => ({ ok: false, committed: false, status: 503, terminalState: 'rejected', body: { error } }),
+  })
+  fx.args.routing.failover = { max_same_account_retries: 0 }
+  const switches = []
+  fx.args.schedulerRuntime.switchNode = async ({ next_attempt }) => {
+    switches.push(next_attempt.excludeNodes)
+    throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'No eligible slot' })
+  }
+  await handleCodexProtocol(fx.args)
+  assert.deepEqual(switches, [['codex_vm:gpt-a']])
+  assert.equal(fx.res.statusCode, 503)
+  assert.deepEqual(fx.res.body.error, error)
+  assert.equal(fx.args.logBag.attempt_count, 1)
+})
+
+test('a native overload after output leaves the partial response on its original slot', async (t) => {
+  const seen = []
+  const fx = fixture(t, {
+    body: { stream: true },
+    hop: async ({ exec, onEvent }) => {
+      seen.push(exec.vmId)
+      await onEvent('data: {"type":"response.output_text.delta","delta":"already delivered"}\n\n')
+      return { ok: false, committed: true, status: 503, body: { error: { code: 'server_is_overloaded' } } }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.deepEqual(seen, ['gpt-a'])
+  assert.equal(fx.chunks.join('').split('already delivered').length - 1, 1)
+  assert.match(fx.chunks.join(''), /server_is_overloaded/)
+  assert.equal(fx.args.logBag.final_state, 'incomplete')
+})
+
 test('a committed reset emits one error, keeps partial usage and is not replayed', async (t) => {
   let calls = 0
   const diagnostic = {

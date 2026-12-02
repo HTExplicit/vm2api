@@ -14,6 +14,12 @@ export function gpt62SpeedModelId(model) {
   return GPT62_SPEED_MODELS.includes(id) ? id : null
 }
 
+export function isAstraUltrafast(model, serviceTier) {
+  const id = String(model || '').split('/').at(-1).trim().toLowerCase()
+  return id === 'gpt-6.2-astra-ultrafast' ||
+    (id === 'gpt-6.2-astra' && String(serviceTier || '').trim().toLowerCase() === 'ultrafast')
+}
+
 export function isPublishedGptUltrafastModel(id) {
   return ULTRAFAST_MODELS.has(id)
 }

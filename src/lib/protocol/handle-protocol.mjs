@@ -66,6 +66,8 @@ import {
 import { fingerprintRequest } from './client-fingerprint.mjs'
 import { validateOfficialModel } from './models.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
+import { isAstraUltrafast } from './gpt-ids.mjs'
+import { siwcUltrafastError } from '../pool/codex-slot-pool.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
 import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
@@ -2070,6 +2072,7 @@ export function createHandleProtocol(deps) {
         }
       }
     }
+    const astraSiwcOnly = isAstraUltrafast(ctx.body?.model, ctx.body?.service_tier)
     let inferenceBackend = rawBackend === 'api' ? 'api' : 'oauth'
     let apiScope = rawBackend === 'api' ? apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users) : null
     if (!activePoolAccess.legacy && apiScope) {
@@ -2094,7 +2097,7 @@ export function createHandleProtocol(deps) {
         logBag.error_message = errorResult.body?.error?.message || null
         return json(res, 403, errorResult.body)
       }
-    } else if (rawBackend === 'all') {
+    } else if (rawBackend === 'all' && !astraSiwcOnly) {
       let candidateApiScope = apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users)
       if (!activePoolAccess.legacy) {
         candidateApiScope = {
@@ -2170,6 +2173,12 @@ export function createHandleProtocol(deps) {
     // Pick through the caller's catalog before validating protocol-specific fields.
     // Account retries reuse this first choice and reselect within the same scope.
     if (inferenceBackend === 'api') ctx = applyIntercept(cfg.intercept.rules, 'before_upstream', ctx)
+    if (inferenceBackend === 'api' && (astraSiwcOnly || isAstraUltrafast(ctx.body?.model, ctx.body?.service_tier))) {
+      const error = siwcUltrafastError('gpt-6.2-astra')
+      stats.errors++
+      Object.assign(logBag, { via: 'api-kernel', attempt_count: 0, final_state: 'rejected', error_code: error.code, error_message: error.message })
+      return json(res, 400, { error })
+    }
     const accountApiBackend = inferenceBackend === 'api' && keyScope.group_type === 'openai_apikey'
     // Pure read-only metadata lookup BEFORE JEV (zero slot reservation prior to JEV).
     let apiPicked = apiScope
@@ -2522,6 +2531,7 @@ export function createHandleProtocol(deps) {
         logBag.upstream_model = route.target
       }
       if (inferenceBackend === 'api') {
+        if (isAstraUltrafast(ctx.body?.model, ctx.body?.service_tier)) return unavailable()
         if (apiScope.endpointId && route.kind === 'endpoint' && route.target !== apiScope.endpointId)
           return unavailable()
         if (

@@ -3,6 +3,7 @@ import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { codexSlotAllowsModel, siwcUltrafastModel, isCodexSlotReady } from '../pool/codex-slot-pool.mjs'
 import { getGptModelPolicy } from './gpt-model-policy.mjs'
+import { isAstraUltrafast } from './gpt-ids.mjs'
 
 // Pool admission has already limited the public model list. Include authorized fallback
 // slots when deciding which tools a client can use on any route for that model.
@@ -49,10 +50,11 @@ export function codexCatalogSlots(vms, scope) {
 }
 
 export function filterCodexTierAliases(catalog, slots, apiModelIds) {
-  const data = catalog.data.filter((row) =>
-    !siwcUltrafastModel(row.alias_of, row.service_tier) || apiModelIds.has(row.id) ||
-    slots.some((vm) => codexSlotAllowsModel(vm, row.alias_of, row.service_tier)),
-  )
+  const data = catalog.data.filter((row) => {
+    const restricted = siwcUltrafastModel(row.alias_of || row.id, row.service_tier)
+    return !restricted || (restricted !== 'gpt-6.2-astra' && apiModelIds.has(row.id)) ||
+      slots.some((vm) => codexSlotAllowsModel(vm, restricted, 'ultrafast'))
+  })
   return { ...catalog, data }
 }
 
@@ -62,14 +64,16 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
   const policy = getGptModelPolicy().models
   const version = /^v?0\.(\d+)\./i.exec(clientVersion)
   const allowedEfforts = version && Number(version[1]) < 144 ? REASONING_LEVELS.slice(0, -2) : REASONING_LEVELS
-  const exposedUltrafast = new Set(catalog.data.filter((row) =>
-    siwcUltrafastModel(row.alias_of, row.service_tier)).map((row) => row.alias_of))
+  const exposedUltrafast = new Set(catalog.data.map((row) =>
+    siwcUltrafastModel(row.alias_of || row.id, row.service_tier)).filter(Boolean))
   const models = []
   for (const row of catalog.data) {
-    const id = row.alias_of || row.id
-    const codex = row.family === 'codex' || row.family === 'gpt-image'
-    const candidates = codex ? slots.filter((vm) => codexSlotAllowsModel(vm, id, row.service_tier)) : []
-    if (codex && !candidates.length && !apiModelIds.has(row.id)) continue
+    const restricted = siwcUltrafastModel(row.alias_of || row.id, row.service_tier)
+    const id = restricted || row.alias_of || row.id
+    const codex = !!restricted || row.family === 'codex' || row.family === 'gpt-image'
+    const apiRoute = restricted !== 'gpt-6.2-astra' && apiModelIds.has(row.id)
+    const candidates = codex ? slots.filter((vm) => codexSlotAllowsModel(vm, id, restricted ? 'ultrafast' : row.service_tier)) : []
+    if (codex && !candidates.length && !apiRoute) continue
     const base = codex ? policy[id]?.catalog || {} : {}
     const hasSiwc = candidates.some((vm) => vm.codex_siwc?.enabled)
     const routes = candidates.map((vm) => {
@@ -77,7 +81,7 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
       const entry = vm.codex_siwc.models?.find((model) => model.id === id)
       return { ...base, ...(entry && { visibility: entry.visible ? 'list' : 'hide' }), ...entry?.catalog }
     })
-    if (!routes.length || apiModelIds.has(row.id)) routes.push(row.catalog || {})
+    if (!routes.length || apiRoute) routes.push(row.catalog || {})
     const meta = routes[0]
     const efforts = (meta.supported_reasoning_levels || []).filter(
       (level) =>
@@ -130,7 +134,7 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
         ? meta.web_search_provider
         : undefined,
       service_tiers: [...tiers.values()].filter((tier) => siwcUltrafastModel(id, tier.id)
-        ? apiModelIds.has(row.id) || candidates.some((vm) => codexSlotAllowsModel(vm, id, tier.id))
+        ? (apiRoute && !isAstraUltrafast(id, tier.id)) || candidates.some((vm) => codexSlotAllowsModel(vm, id, tier.id))
         : routes.every((r) => !r.service_tiers || r.service_tiers.some((t) => t.id === tier.id)))
         .map((tier) => ({ ...tier, description: tier.description || tier.name })),
       supports_parallel_tool_calls: routes.every((r) => r.supports_parallel_tool_calls === true),

@@ -2071,6 +2071,21 @@ for (const [protocol, route, inbound, answer] of [
   })
 }
 
+test('an API-only key cannot serve the SIWC-only Astra Ultrafast tier', async () => {
+  for (const request of [
+    { model: 'gpt-6.2-astra', service_tier: 'ultrafast' },
+    { model: 'gpt-6.2-astra-ultrafast' },
+  ]) {
+    const run = await runAccountApiProtocol({ ...request, input: 'test', stream: false }, 'openai.responses', {
+      path: '/v1/responses',
+    })
+    assert.equal(run.response.statusCode, 400)
+    assert.equal(run.response.body.error.code, 'model_ultrafast_unavailable')
+    assert.equal(run.sent.length, 0)
+    assert.equal(run.billed.length, 0)
+  }
+})
+
 test('account API does not turn a caller classifier contract into the Claude classifier workflow', async () => {
   const inbound = { ...classifierFixture({ model: 'o3' }), max_tokens: 16, stream: false }
   inbound.metadata = { user_id: { device_id: 'fixture-device', session_id: 'fixture-session' } }

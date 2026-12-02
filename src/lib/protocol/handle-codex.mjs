@@ -387,6 +387,9 @@ export function codexFailureHold(result, now = Date.now()) {
 }
 
 function blockedCodexResult(block = { error: 'credential_blocked' }) {
+  if (block.error === 'model_ultrafast_unavailable') {
+    return { ok: false, status: 400, committed: false, admissionBlocked: true, terminalState: 'rejected', body: { error: siwcUltrafastError(block.model) } }
+  }
   const status = block.error === 'capacity_unavailable' ? 429 : 503
   const message =
     block.error === 'credential_blocked'
@@ -406,11 +409,14 @@ function blockedCodexResult(block = { error: 'credential_blocked' }) {
   }
 }
 
-function liveCodexAdmissionBlock(projectRoot, vmId, routing, forSearch = false) {
+function liveCodexAdmissionBlock(projectRoot, vmId, routing, forSearch = false, restrictedModel = null) {
   const vm = getVm(projectRoot, vmId)
   if (!vm) return { error: 'no_codex_vm' }
   const now = Date.now()
   const slot = forSearch ? summarizeCodexSearchSlot(vm, projectRoot, routing) : summarizeVm(vm, projectRoot, routing)
+  if (restrictedModel && !siwcAllowsServiceTier(slot, restrictedModel, 'ultrafast')) {
+    return { error: 'model_ultrafast_unavailable', model: restrictedModel }
+  }
   if (forSearch && (!hasCodexSearchCredential(slot, now) || openaiAuthBlock(slot))) return { error: 'credential_blocked' }
   if (forSearch && slot.schedulable === false && !isLeftoverQuotaScheduleOff(slot)) return { error: 'no_codex_vm' }
   return codexAdmissionBlock(slot, now, normalizeCodexRouting(routing.codex).quota)
@@ -1038,6 +1044,7 @@ export async function handleCodexProtocol({
     nodeTypes: ['codex_vm'],
     model: String(converted.body?.model || ''),
     serviceTier,
+    ...(restrictedModel === 'gpt-6.2-astra' && { siwcOnly: true }),
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
@@ -1222,7 +1229,7 @@ export async function handleCodexProtocol({
       const vm = getVm(projectRoot, activeVmId)
       const useSiwc = vm && readCodexSiwc(projectRoot, vm.id)?.enabled === true
       const modeChanged = vm && (retryRoute || siwcFailover) && !useSiwc
-      const tierDenied = useSiwc && restrictedModel &&
+      const tierDenied = vm && restrictedModel &&
         !siwcAllowsServiceTier(summarizeVm(vm, projectRoot, routing), converted.body.model, serviceTier)
       if (!vm || !isCodexVm(vm) || modeChanged || tierDenied) {
         if (tierDenied) {
@@ -1424,7 +1431,7 @@ export async function handleCodexProtocol({
           const blocked = pelicanTestAdmission({ projectRoot, vmId: vm.id, model: outboundBody.model, routing })
           if (blocked) return blockedCodexResult({ error: blocked.code })
         }
-        const blocked = liveCodexAdmissionBlock(projectRoot, vm.id, routing)
+        const blocked = liveCodexAdmissionBlock(projectRoot, vm.id, routing, false, restrictedModel)
         if (blocked) return blockedCodexResult(blocked)
         logBag.upstream_response_model = null
         if (useSiwc) {
@@ -1859,7 +1866,7 @@ export async function handleCodexProtocol({
       }
 
       const failureReport = buildCodexFailureReport(result)
-      if (useSiwc && result.status === 400 && result.upstreamHttpStatus == null) {
+      if (useSiwc && result.status === 400 && result.upstreamHttpStatus == null && !result.admissionBlocked) {
         await releaseActiveLeaseNow({ outcome: 'aborted' })
         break
       }
@@ -1896,7 +1903,7 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      const localAdmissionChanged = ['credential_blocked', 'quota_exhausted', 'vm_stopped', 'siwc_mode_changed'].includes(
+      const localAdmissionChanged = ['credential_blocked', 'quota_exhausted', 'vm_stopped', 'siwc_mode_changed', 'model_ultrafast_unavailable'].includes(
         result?.body?.error?.code,
       )
       if (!policyRefusal && (localAdmissionChanged || overloadBeforeDelivery || isCodexFailoverError(result))) {

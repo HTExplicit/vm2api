@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.27813 — 2026-12-02
+
+- 原生 Codex OAuth 在输出前收到 HTTP 503 `server_is_overloaded` 时，按现有重试预算切换到合格的备用槽位。
+- GPT-6.2 Astra Ultrafast 仅由已启用 SIWC 的 Pro 500 槽位承接。模型目录、会话绑定和固定槽位请求均遵循该限制。
+
 ## 1.4.27812 — 2026-12-01
 
 - GPT 槽位列表和详情分别显示原生 OAuth 的保存情况与 SIWC 绑定状态。SIWC 需要重新绑定时，面板显示对应的调度原因。
