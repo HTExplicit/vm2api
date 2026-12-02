@@ -5,7 +5,7 @@
  * All OpenAI/Codex slot selection, tier ranking, SWRR, sticky routing, and
  * session serialization are delegated solely to Rust `kin-scheduler`.
  */
-import { gpt62SpeedModelId } from '../protocol/gpt-ids.mjs'
+import { gpt62SpeedModelId, isAstraUltrafast } from '../protocol/gpt-ids.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { normalizeCodexSubscriptionPlan } from '../vm/codex-slot.mjs'
 import { siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
@@ -193,13 +193,15 @@ const WORKSPACE_ULTRAFAST_PLANS = new Set([
 ])
 
 export function siwcUltrafastModel(model, serviceTier) {
+  if (isAstraUltrafast(model, serviceTier)) return 'gpt-6.2-astra'
   if (String(serviceTier || '').trim().toLowerCase() !== 'ultrafast') return null
   return gpt62SpeedModelId(model)
 }
 
 export function siwcAllowsServiceTier(vm, model, serviceTier) {
   const id = siwcUltrafastModel(model, serviceTier)
-  if (!vm?.codex_siwc?.enabled || !id) return true
+  if (!id) return true
+  if (!vm?.codex_siwc?.enabled) return id !== 'gpt-6.2-astra'
   const plan = normalizeCodexSubscriptionPlan(vm.plan_type || vm.chatgpt_plan_type)?.toLowerCase()
   if (plan === 'promax') return true
   if (id === 'gpt-6.2-astra') return false
@@ -260,7 +262,10 @@ export function isCodexFailoverError(result) {
   )
     return true
   // The kernel may be busy/cooling down even while the gateway has a seat.
-  if (status === 503 && (code === 'no_capacity' || code === 'overloaded' || /server_error|provider_error/i.test(code)))
+  if (
+    status === 503 &&
+    (['no_capacity', 'overloaded', 'server_is_overloaded'].includes(code) || /server_error|provider_error/i.test(code))
+  )
     return true
   if (status === 502 && /upstream_transport|worker_transport|transport/i.test(code)) return true
   if (

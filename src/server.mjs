@@ -2435,11 +2435,12 @@ const server = http.createServer(async (req, res) => {
       }
       const poolFilterCtx = { vms: modelVms, apiEndpoints: modelApiEndpoints }
       if (backend === 'api') {
-        const filtered = filterModelsForPoolAccess(
+        const apiCatalog = filterModelsForPoolAccess(
           filterModelCatalogForKey(apiScheduler.catalog(apiScopeForModels), req),
           modelPoolAccess,
           poolFilterCtx,
         )
+        const filtered = filterCodexTierAliases(apiCatalog, [], new Set(apiCatalog.data.map((row) => row.id)))
         if (singleModelGet) {
           const want = singleModelGet.model.replace(/^models\//i, '').toLowerCase()
           const hit = (filtered?.data || []).find((m) => String(m?.id || '').toLowerCase() === want)

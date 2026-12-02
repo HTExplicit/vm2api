@@ -67,8 +67,10 @@ test('plain and Codex catalogs expose Astra Ultrafast only on eligible visible r
   for (const [slots, apiModelIds, allowed] of [
     [[slot('pro'), slot(null)], new Set(), false],
     [[slot('pro'), slot('chatgptpromax')], new Set(), true],
-    [[slot('pro')], new Set([ultra.id]), true],
-    [[ordinary], new Set(), true],
+    [[slot('pro')], new Set([ultra.id]), false],
+    [[ordinary, { ...ordinary, plan_type: 'promax' }], new Set(), false],
+    [[{ ...slot('promax'), codex_siwc: { enabled: false } }], new Set([astra, ultra.id]), false],
+    [[ordinary, slot('promax')], new Set(), true],
   ]) {
     const ids = filterCodexTierAliases(catalog, slots, apiModelIds).data.map((row) => row.id)
     assert.equal(ids.includes(ultra.id), allowed)
@@ -77,6 +79,10 @@ test('plain and Codex catalogs expose Astra Ultrafast only on eligible visible r
     assert.equal(clients.some((row) => row.slug === ultra.id), allowed)
     if (!allowed) assert.deepEqual(clients.find((row) => row.slug === astra).service_tiers, [])
   }
+  const endpointRows = { data: [{ id: astra }, { id: 'vendor/' + ultra.id }] }
+  const endpointIds = new Set(endpointRows.data.map((row) => row.id))
+  assert.deepEqual(filterCodexTierAliases(endpointRows, [], endpointIds).data.map((row) => row.id), [astra])
+  assert.deepEqual(codexClientCatalog(endpointRows, { apiModelIds: endpointIds }).models.map((row) => row.slug), [astra])
 })
 
 test('Sol Ultrafast follows the personal plan or the workspace’s own Sol entry in both catalogs', (t) => {

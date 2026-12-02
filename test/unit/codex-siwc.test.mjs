@@ -657,7 +657,7 @@ const routing = {
   failover: { max_same_account_retries: 0 },
 }
 
-async function infer(f, protocol, partial, { pin = f.vm.id, native, extraRouting = routing, schedulerRuntime, key } = {}) {
+async function infer(f, protocol, partial, { pin = f.vm.id, native, extraRouting = routing, schedulerRuntime, key, sessions } = {}) {
   const body = { model, ...partial }
   const req = { headers: pin ? { 'x-kin-vm': pin } : {}, apiKeyKind: key ? 'managed' : 'master', apiKeyRecord: key }
   const logBag = {}
@@ -686,6 +686,7 @@ async function infer(f, protocol, partial, { pin = f.vm.id, native, extraRouting
     projectRoot: f.root,
     routing: extraRouting,
     siwc: f.siwc,
+    sessions,
     schedulerRuntime: schedulerRuntime || createMockSchedulerRuntime({ projectRoot: f.root }),
     ops: {
       writeCodexKernelConfig: () => (native ? null : assert.fail('native Codex configuration')),
@@ -1020,17 +1021,53 @@ function rustScheduler(f) {
   })
 }
 
-for (const [speedModel, allowedPlan, deniedPlan] of [
-  ['gpt-6.2-astra', 'promax', 'pro'],
-  ['gpt-6.2-sol', 'pro', 'prolite'],
-]) test(`Rust ignores ineligible affinity and switches ${speedModel} Ultrafast only to eligible SIWC`, {
+test('Rust switches a native model overload to an eligible SIWC slot on the same request', {
+  skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
+}, async (t) => {
+  const astra = 'gpt-6.2-astra'
+  const f = fixture(t, { codex: { plan_type: 'prolite' } }, { catalogModel: astra })
+  const rt = rustScheduler(f)
+  const calls = []
+  f.setInference((wire, id) => {
+    calls.push(id)
+    assert.equal(wire.model, astra)
+    assert.equal(wire.service_tier, 'priority')
+    return sse([completion('recovered-on-siwc')])
+  })
+  try {
+    await rt.start({ waitMs: 5000, startLoops: false })
+    const result = await infer(f, 'openai.responses', { model: astra, service_tier: 'priority', input: 'test', stream: false }, {
+      pin: null, schedulerRuntime: rt,
+      native: async ({ exec }) => {
+        calls.push(exec.vmId)
+        slot(f.root, 'b-siwc', { codex: { plan_type: 'promax' } })
+        await f.bind('b-siwc')
+        await rt.syncConfigNow('standby_ready')
+        await rt.pushTelemetryNow()
+        return { ok: false, committed: false, status: 503, body: { error: { code: 'server_is_overloaded' } } }
+      },
+    })
+    assert.deepEqual(calls, [f.vm.id, 'b-siwc'])
+    assert.equal(result.status, 200)
+    assert.equal(result.payload.id, 'recovered-on-siwc')
+    assert.equal(result.logBag.via, 'codex-siwc')
+  } finally {
+    await rt.shutdown({ drain: false, stopProcess: true })
+  }
+})
+
+for (const [speedModel, allowedPlan, deniedPlan, bindFirst] of [
+  ['gpt-6.2-astra', 'promax', 'pro', true],
+  ['gpt-6.2-astra', 'promax', 'prolite', false],
+  ['gpt-6.2-sol', 'pro', 'prolite', true],
+]) test(`Rust ignores ${bindFirst ? 'SIWC' : 'OAuth'} affinity on ${deniedPlan} and switches ${speedModel} Ultrafast only to eligible SIWC`, {
   skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
 }, async (t) => {
   const entitled = { codex: { plan_type: allowedPlan } }
   const f = fixture(t, entitled, { catalogModel: speedModel })
   await f.bind()
   slot(f.root, 'b-ineligible', { codex: { plan_type: deniedPlan } })
-  await f.bind('b-ineligible')
+  if (bindFirst) await f.bind('b-ineligible')
   const rt = rustScheduler(f)
   try {
     await rt.start({ waitMs: 5000, startLoops: false })
@@ -1068,8 +1105,10 @@ test('Astra Ultrafast rejects an incompatible pin or pool before admission and s
   const body = { model: astra, service_tier: 'ultrafast', input: 'test', stream: false }
   const f = fixture(t, { codex: { plan_type: 'pro' } }, { catalogModel: astra })
   await f.bind()
+  slot(f.root, 'native-prolite', { codex: { plan_type: 'prolite' } })
+  slot(f.root, 'native-pro500', { codex: { plan_type: 'promax' } })
   const noAcquire = { acquireNode: () => assert.fail('ineligible request acquired a lease') }
-  for (const pin of [f.vm.id, null]) {
+  for (const pin of [f.vm.id, 'native-prolite', 'native-pro500', null]) {
     const denied = await infer(f, 'openai.responses', body, { pin, schedulerRuntime: noAcquire })
     assert.equal(denied.status, 400)
     assert.equal(denied.payload.error.code, 'model_ultrafast_unavailable')
@@ -1088,6 +1127,50 @@ test('Astra Ultrafast rejects an incompatible pin or pool before admission and s
   assert.equal(limited.headers['retry-after'], '13')
   assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId),
     ['b-pro500', 'b-pro500'])
+})
+
+test('Astra Ultrafast rechecks the SIWC binding after reservation', async (t) => {
+  const astra = 'gpt-6.2-astra'
+  const pro500 = { codex: { plan_type: 'promax' } }
+  const f = fixture(t, pro500, { catalogModel: astra })
+  await f.bind()
+  slot(f.root, 'b-pro500', pro500)
+  await f.bind('b-pro500')
+  const rt = createMockSchedulerRuntime({
+    projectRoot: f.root,
+    onAcquire({ rec }) {
+      if (rec.nodeId === f.vm.id) writeCodexSiwc(f.root, f.vm.id, { ...f.siwc.read(f.vm.id), enabled: false })
+    },
+  })
+  const result = await infer(f, 'openai.responses', { model: astra, service_tier: 'ultrafast', input: 'test', stream: false }, {
+    pin: null, schedulerRuntime: rt,
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.logBag.vm_id, 'b-pro500')
+  assert.equal(result.logBag.attempt_count, 1)
+})
+
+test('Astra Ultrafast reselects before sending if the reserved SIWC plan changed', async (t) => {
+  const astra = 'gpt-6.2-astra'
+  const pro500 = { codex: { plan_type: 'promax' } }
+  const f = fixture(t, pro500, { catalogModel: astra })
+  await f.bind()
+  slot(f.root, 'b-pro500', pro500)
+  await f.bind('b-pro500')
+  const sessions = {
+    canAccept(id) {
+      if (id === f.vm.id) {
+        fs.writeFileSync(path.join(f.root, 'vms', id + '.json'), JSON.stringify({ ...f.vm, codex: { plan_type: 'pro' } }))
+      }
+      return { ok: true }
+    },
+    touch() {}, release() {},
+  }
+  const result = await infer(f, 'openai.responses', { model: astra, service_tier: 'ultrafast', input: 'test', stream: false }, {
+    pin: null, sessions,
+  })
+  assert.equal(result.status, 200)
+  assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId), ['b-pro500'])
 })
 
 test('Sol Ultrafast rejects a pin and pool with no eligible account and admits an explicitly entitled workspace', async (t) => {
