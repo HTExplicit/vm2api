@@ -565,7 +565,7 @@ function validateCodexPreconditions({
   pinVmId,
   model,
   serviceTier,
-  forSearch = false,
+  protocol,
   res,
   json,
   stats,
@@ -613,12 +613,12 @@ function validateCodexPreconditions({
       })
       return { ok: false, response, scope, pin }
     }
-    const restrictedModel = siwcUltrafastModel(model, serviceTier)
+    const restrictedModel = protocol === 'openai.search' ? null : siwcUltrafastModel(model, serviceTier)
     if (restrictedModel && !siwcAllowsServiceTier(summarizeVm(vm, projectRoot), model, serviceTier)) {
       const response = rejectCodexAdmission({ res, json, stats, logBag, picked: siwcUltrafastError(restrictedModel) })
       return { ok: false, response, scope, pin }
     }
-    if (!codexSlotAllowsModel(forSearch ? { ...vm, codex_siwc: null } : vm, model)) {
+    if (!codexSlotAllowsModel(vm, model, undefined, protocol)) {
       stats.errors++
       logBag.error_code = 'model_not_allowed'
       const response = json(res, 400, {
@@ -2298,7 +2298,7 @@ export async function handleCodexSearch({
     keyScope,
     ownerScope,
     pinVmId: undefined,
-    forSearch: true,
+    protocol: 'openai.search',
     model: body.model,
     res,
     json,

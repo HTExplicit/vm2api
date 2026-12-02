@@ -221,7 +221,7 @@ curl -sS http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $KEY"
 
 读面板持久化的 `model_policy`，**不** hop 槽位 `/v1/models`。列表按密钥 `group_type` 过滤：`openai` 只列 GPT，`anthropic` 只列 Claude，`all` 与 master 两者都列。`POST /admin/models/refresh` 仍回完整目录。未入库的 id → `400`，请求被拒，不上游。别名如 `claude-haiku-4-5` 可解析到带日期的目录项。出站 `model` 去掉 `[1m]` 后缀。
 
-Codex 目录按密钥、号池和模型权限声明能力。模型可走 SIWC 时，`supports_search_tool` 为 `false`。普通函数、自定义工具和受模型支持的图片输入可正常使用。独立 `/v1/alpha/search` 使用选中槽位的普通 OAuth 凭据。
+Codex 目录按密钥、号池和模型权限声明能力。模型可走 SIWC 时，`supports_search_tool` 为 `false`。普通函数、自定义工具和受模型支持的图片输入可正常使用。独立 `/v1/alpha/search` 使用选中槽位的普通 OAuth 凭据。搜索请求携带的模型 ID 标识发起搜索的会话。自动和固定槽位搜索均检查槽位的模型白名单，包括 Astra Ultrafast 会话发起的搜索。
 
 SIWC 优先使用客户端的 `prompt_cache_key`，缺省时使用稳定的会话身份选择缓存键。同一请求在 SIWC 槽位之间重试时复用该键。
 

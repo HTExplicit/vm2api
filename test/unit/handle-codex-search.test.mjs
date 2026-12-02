@@ -122,7 +122,7 @@ function tempRoot(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `kin-codex-search-${name}-`))
 }
 
-test('search posts to the Codex backend as the slot and returns the backend JSON', async () => {
+test('Astra Ultrafast search posts to the Codex backend with the selected native OAuth grant', async () => {
   const root = tempRoot('ok')
   writeGptVm(root, 'vm-gpt-a')
   const calls = []
@@ -137,7 +137,7 @@ test('search posts to the Codex backend as the slot and returns the backend JSON
   const { res, logBag, stats } = await search(root, {
     body: {
       id: 'sess-1',
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-astra-ultrafast',
       commands: { search_query: [{ q: 'vm2api' }] },
       prompt_cache_key: 'pck',
       prompt_cache_retention: '24h',
@@ -157,7 +157,7 @@ test('search posts to the Codex backend as the slot and returns the backend JSON
   assert.equal(sent.version, CODEX_APP_VERSION)
   assert.equal(sent['x-codex-turn-metadata'], '{"turn_id":"t-1"}')
   const payload = JSON.parse(calls[0].init.body)
-  assert.deepEqual(payload, { id: 'sess-1', model: 'gpt-6.1-sol', commands: { search_query: [{ q: 'vm2api' }] } })
+  assert.deepEqual(payload, { id: 'sess-1', model: 'gpt-6.2-astra-ultrafast', commands: { search_query: [{ q: 'vm2api' }] } })
   assert.equal(res.statusCode, 200)
   assert.equal(res.body.output, 'found it')
   assert.equal(logBag.via, 'codex-search')

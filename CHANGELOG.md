@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.27814 — 2026-12-02
+
+- Codex 的独立搜索使用槽位的原生 OAuth 凭据。Astra Ultrafast 会话发起搜索时，自动和固定槽位调度均按搜索权限选槽，Astra Ultrafast 推理仍只走 Pro 500 SIWC。
+
 ## 1.4.27813 — 2026-12-02
 
 - 原生 Codex OAuth 在输出前收到 HTTP 503 `server_is_overloaded` 时，按现有重试预算切换到合格的备用槽位。

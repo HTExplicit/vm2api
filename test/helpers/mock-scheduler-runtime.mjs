@@ -307,7 +307,7 @@ export function createMockSchedulerRuntime({
     } else if (projectRoot && nodeType === 'codex_vm') {
       const vms = listVms(projectRoot).filter((v) => v?.platform === 'openai' && (!params.siwcOnly || v.codex_siwc?.enabled))
       const modelMatched = vms.filter((v) =>
-        codexSlotAllowsModel(params.protocol === 'openai.search' ? { ...v, codex_siwc: null } : v, params.model, params.serviceTier),
+        codexSlotAllowsModel(v, params.model, params.serviceTier, params.protocol),
       )
       if (vms.length > 0 && modelMatched.length === 0) {
         throw new SchedulerApiError({
