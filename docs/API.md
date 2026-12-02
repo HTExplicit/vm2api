@@ -53,7 +53,7 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 
 别名路径（无 `/v1` 前缀）与上表相同处理函数。
 
-通过 SIWC 使用 Codex V2 本地子代理时，`collaboration` 下的 `spawn_agent`、`send_message` 和 `followup_task` 以明文参数传递任务正文。客户端继续使用原工具名。历史中已加密的子代理消息会返回 `400 siwc_unsupported_capability` 和具体输入位置，需要从父会话用原文重新派发任务。
+通过 SIWC 使用 Codex V2 本地子代理时，`collaboration` 下的 `spawn_agent`、`send_message` 和 `followup_task` 以明文参数传递任务正文。客户端继续使用原工具名。续接父会话或子会话时，网关按原顺序回放 `agent_message.content`，将标记为 `encrypted_content` 的字符串原样放入 `input_text`。若发送方保存的是真实密文，接收方看到的是密文字符串，需要原文时可从发送方补充。
 
 普通 API 密钥（`category: api`）的 `all / anthropic / openai` 只按端点协议范围调度，不要求绑定 VM；官方 API 端点自动公开相应协议目录。`openai_apikey` 仍使用所选账号共享聊天目录，未知／停用模型不会借普通端点动态匹配放行。
 
