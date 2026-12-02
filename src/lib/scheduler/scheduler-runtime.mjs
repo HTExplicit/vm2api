@@ -2823,7 +2823,7 @@ export class SchedulerRuntime {
         } else if (nodeCfg.node_type === 'codex_vm') {
           if (modelFamily === 'claude' || modelFamily === 'gemini') continue
           const vm = inv?.item
-          if (vm && !codexSlotAllowsModel(protocol === 'openai.search' ? { ...vm, codex_siwc: null } : vm, model, serviceTier)) continue
+          if (vm && !codexSlotAllowsModel(vm, model, serviceTier, protocol)) continue
           if (sessionId && protocol !== 'openai.search' && protocol !== 'openai.images') {
             const room = this.#accountQuota?.sessions?.canAccept(nodeCfg.node_id, sessionId, {
               max: nodeCfg.capacity.max_sessions,

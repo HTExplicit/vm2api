@@ -766,7 +766,7 @@ test('unsupported tools and standalone images never use either credential on a p
   assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 0)
 })
 
-async function searchOnSlot(f, { pin, key, fetchImpl = () => assert.fail('unexpected search hop'), refresh } = {}) {
+async function searchOnSlot(f, { pin, key, model = 'gpt-6.1-sol', fetchImpl = () => assert.fail('unexpected search hop'), refresh } = {}) {
   const logBag = {}
   const response = await handleCodexSearch({
     schedulerRuntime: createMockSchedulerRuntime({ projectRoot: f.root }),
@@ -777,7 +777,7 @@ async function searchOnSlot(f, { pin, key, fetchImpl = () => assert.fail('unexpe
     },
     res: {},
     json: (_res, status, payload) => ({ status, payload }),
-    body: { model: 'gpt-6.1-sol', commands: { search_query: [{ q: 'search fixture' }] } },
+    body: { model, commands: { search_query: [{ q: 'search fixture' }] } },
     projectRoot: f.root,
     stats: { requests: 0, errors: 0, by_route: {} },
     logBag,
@@ -786,7 +786,7 @@ async function searchOnSlot(f, { pin, key, fetchImpl = () => assert.fail('unexpe
   return { ...response, logBag }
 }
 
-test('automatic and pinned search use the ordinary OAuth grant of the selected SIWC slot', async (t) => {
+test('automatic and pinned Astra Ultrafast searches use the ordinary OAuth grant of the selected SIWC slot', async (t) => {
   const f = fixture(t)
   await f.bind()
   const before = f.siwc.read(f.vm.id)
@@ -794,12 +794,13 @@ test('automatic and pinned search use the ordinary OAuth grant of the selected S
     let calls = 0
     const search = await searchOnSlot(f, {
       pin,
+      model: 'gpt-6.2-astra-ultrafast',
       fetchImpl: async (url, options) => {
         calls++
         assert.equal(url, CODEX_SEARCH_URL)
         assert.equal(options.headers.authorization, 'Bearer ordinary-access-' + f.vm.id)
         assert.equal(options.headers['chatgpt-account-id'], 'workspace-' + f.vm.id)
-        assert.equal(JSON.parse(options.body).model, 'gpt-6.1-sol')
+        assert.equal(JSON.parse(options.body).model, 'gpt-6.2-astra-ultrafast')
         return jsonResponse({ results: [{ type: 'text_result' }] })
       },
     })
@@ -883,6 +884,10 @@ test('SIWC search respects the scheduler, slot model allowlist, and key and owne
 
   fs.writeFileSync(recordFile, JSON.stringify({ ...f.vm, policy: { allowed_models: [model] } }))
   assert.equal((await searchOnSlot(f)).payload.error.code, 'model_not_allowed')
+  for (const pin of [null, f.vm.id]) {
+    const denied = await searchOnSlot(f, { pin, model: 'gpt-6.2-astra-ultrafast' })
+    assert.equal(denied.payload.error.code, 'model_not_allowed')
+  }
 
   fs.writeFileSync(recordFile, JSON.stringify({ ...f.vm, schedulable: false, schedule_off: true }))
   assert.equal((await searchOnSlot(f)).payload.error.code, 'no_codex_vm')

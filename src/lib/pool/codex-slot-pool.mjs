@@ -223,10 +223,12 @@ export function siwcUltrafastError(model) {
 }
 
 /** Panel allowlist, account catalog and subscription speed entitlement. */
-export function codexSlotAllowsModel(vm, model, serviceTier) {
+export function codexSlotAllowsModel(vm, model, serviceTier, protocol) {
   if (!model) return true
+  if (!modelMatchesAllowlist(model, vm?.allowed_models ?? vm?.policy?.allowed_models)) return false
+  // Search sends the conversation model as context and uses the slot's native OAuth grant.
+  if (protocol === 'openai.search') return true
   return (
-    modelMatchesAllowlist(model, vm?.allowed_models ?? vm?.policy?.allowed_models) &&
     siwcAllowsServiceTier(vm, model, serviceTier) &&
     (!vm?.codex_siwc?.enabled || siwcModelAvailable(vm.codex_siwc.models, model))
   )
