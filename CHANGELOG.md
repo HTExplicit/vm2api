@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.27815 — 2026-12-02
+
+- SIWC 续接 Codex 父子会话时按原顺序回放代理消息，将历史里的 `encrypted_content` 字符串原样作为文本传递，修复主对话被本地拒绝的问题。
+
 ## 1.4.27814 — 2026-12-02
 
 - Codex 的独立搜索使用槽位的原生 OAuth 凭据。Astra Ultrafast 会话发起搜索时，自动和固定槽位调度均按搜索权限选槽，Astra Ultrafast 推理仍只走 Pro 500 SIWC。

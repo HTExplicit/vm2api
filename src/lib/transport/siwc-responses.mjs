@@ -64,21 +64,25 @@ function unsupportedTool(tools, path) {
   return null
 }
 
+function agentMessageText(part) {
+  if (part?.type === 'input_text') return part.text
+  // Codex can put the original tool argument in this wrapper. Replay its value verbatim, as CPA does.
+  if (part?.type === 'encrypted_content') return part.encrypted_content
+}
+
 function agentMessageProblem(content, param) {
   let hasText = false
   if (Array.isArray(content)) {
     for (const [index, part] of content.entries()) {
       const partParam = `${param}[${index}]`
-      if (part?.type === 'encrypted_content') {
-        return { param: partParam, message: `SIWC 无法回放 ${partParam} 中的 encrypted_content。请从父会话用原文重新派发任务。` }
+      const text = agentMessageText(part)
+      if (typeof text !== 'string') {
+        return { param: partParam, message: 'SIWC 代理消息需要字符串类型的 input_text.text 或 encrypted_content.encrypted_content。' }
       }
-      if (part?.type !== 'input_text' || typeof part.text !== 'string') {
-        return { param: partParam, message: 'SIWC 子代理消息的内容项必须是 input_text。' }
-      }
-      if (part.text.trim()) hasText = true
+      if (text.trim()) hasText = true
     }
   }
-  return hasText ? null : { param, message: 'SIWC 子代理消息需要至少一段非空文本。' }
+  return hasText ? null : { param, message: 'SIWC 代理消息需要至少一段非空文本。' }
 }
 
 export function siwcRequestProblem(body, nativeOnly = false) {
@@ -131,7 +135,7 @@ function prepareSiwcBody(body, outboundSessionId) {
         return {
           type: 'message',
           role: 'user',
-          content: item.content.map(({ text }) => ({ type: 'input_text', text })),
+          content: item.content.map((part) => ({ type: 'input_text', text: agentMessageText(part) })),
         }
       })
   }

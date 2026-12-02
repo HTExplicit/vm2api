@@ -1482,7 +1482,7 @@ test('SIWC reports the location of unsupported tools and replay items without se
     [{ input: [{ type: 'agent_message', content: [{ type: 'input_text', text: null }] }] }, 'input[0].content[0]'],
     [{ input: [{ type: 'agent_message', content: [{ type: 'input_image' }] }] }, 'input[0].content[0]'],
     [
-      { input: [{ type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: 'opaque' }] }] },
+      { input: [{ type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: null }] }] },
       'input[0].content[0]',
     ],
   ]) {
@@ -1521,6 +1521,40 @@ test('SIWC converts a plaintext V2 task in place and preserves surrounding tool 
   assert.equal(result.logBag.via, 'codex-siwc')
   const { init } = f.hits.find(({ url }) => url.endsWith('/responses'))
   assert.deepEqual(JSON.parse(init.body).input, [ordinary, call, output, { type: 'message', role: 'user', content }])
+})
+
+test('SIWC resumes a parent conversation with a wrapped agent reply at input[126].content[1]', async (t) => {
+  const astra = 'gpt-6.2-astra'
+  t.after(resetGptModelPolicy)
+  syncGptIdsIntoPolicy([{ id: astra }])
+  saveGptModelPolicy({ models: { [astra]: { enabled: true, expose_ultrafast: true } } })
+  const f = fixture(t, { codex: { plan_type: 'promax' } }, { catalogModel: astra })
+  await f.bind()
+  const host = await listenGateway(t, f)
+  const history = Array.from({ length: 125 }, (_, i) => ({ role: 'user', content: 'Turn ' + i }))
+  const reasoning = { type: 'reasoning', summary: [], encrypted_content: 'opaque-reasoning' }
+  const header = { type: 'input_text', text: 'Message Type: MESSAGE\nTask name: /root\nSender: /root/worker\nPayload:\n' }
+  const payload = '  回放父会话\nKeep this whitespace.  '
+  const reply = {
+    type: 'agent_message',
+    author: '/root/worker',
+    recipient: '/root',
+    content: [header, { type: 'encrypted_content', encrypted_content: payload }],
+  }
+  const followup = { role: 'user', content: 'Continue the review' }
+  const response = await fetch('http://' + host + '/v1/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: astra + '-ultrafast', input: [...history, reasoning, reply, followup], stream: false }),
+  })
+  assert.equal(response.status, 200, await response.text())
+  const hops = f.hits.filter(({ url }) => url.endsWith('/responses'))
+  assert.equal(hops.length, 1)
+  assert.deepEqual(JSON.parse(hops[0].init.body).input, [
+    ...history,
+    reasoning,
+    { type: 'message', role: 'user', content: [header, { type: 'input_text', text: payload }] },
+    followup,
+  ])
 })
 
 test('SIWC requests plaintext collaboration arguments and tells Codex which calls are plaintext', async (t) => {
@@ -2004,7 +2038,7 @@ function wsTurn(socket, body) {
   })
 }
 
-test('SIWC replays V2 messages and rejects encrypted WebSocket input', { timeout: 5000 }, async (t) => {
+test('SIWC replays wrapped V2 messages over WebSocket and keeps malformed parts out of history', { timeout: 5000 }, async (t) => {
   const f = fixture(t)
   await f.bind()
   const sent = []
@@ -2025,11 +2059,11 @@ test('SIWC replays V2 messages and rejects encrypted WebSocket input', { timeout
     const first = (await wsTurn(socket, { model, input: [task] })).at(-1)
     assert.equal(first.type, 'response.completed')
     const previous_response_id = first.response.id
-    const encrypted = {
+    const malformed = {
       ...task,
-      content: [...task.content, { type: 'encrypted_content', encrypted_content: 'opaque-agent-payload' }],
+      content: [...task.content, { type: 'encrypted_content', encrypted_content: null }],
     }
-    const rejected = (await wsTurn(socket, { model, previous_response_id, input: [encrypted] })).at(-1)
+    const rejected = (await wsTurn(socket, { model, previous_response_id, input: [malformed] })).at(-1)
     assert.equal(rejected.type, 'error')
     assert.equal(rejected.status, 400)
     assert.equal(rejected.error.code, 'siwc_unsupported_capability')
@@ -2037,14 +2071,14 @@ test('SIWC replays V2 messages and rejects encrypted WebSocket input', { timeout
     assert.doesNotMatch(rejected.error.message, /opaque-agent-payload|Review the parser/)
     assert.equal(sent.length, 1)
 
-    const followup = [{ type: 'input_text', text: 'Check the error path too' }]
+    const followup = [{ type: 'encrypted_content', encrypted_content: 'opaque-agent-payload' }]
     const next = (await wsTurn(socket, { model, previous_response_id, input: [{ ...task, content: followup }] })).at(-1)
     assert.equal(next.type, 'response.completed')
     assert.deepEqual(sent[0].input, [{ type: 'message', role: 'user', content: task.content }])
     assert.deepEqual(sent[1].input, [
       ...sent[0].input,
       ...first.response.output,
-      { type: 'message', role: 'user', content: followup },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'opaque-agent-payload' }] },
     ])
   } finally {
     socket.terminate()
