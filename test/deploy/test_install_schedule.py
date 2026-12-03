@@ -12,7 +12,7 @@ import unittest
 
 INSTALLER = Path(__file__).resolve().parents[2] / "deploy" / "install.sh"
 # Load definitions without running the installer's command dispatch.
-DEFINITIONS, DISPATCH, _ = INSTALLER.read_text(encoding="utf-8").partition('\nCOMMAND="install"\n')
+DEFINITIONS, DISPATCH, TAIL = INSTALLER.read_text(encoding="utf-8").partition('\nCOMMAND="install"\n')
 if not DISPATCH:
     raise RuntimeError("Installer command dispatch marker not found")
 
@@ -394,7 +394,7 @@ node() { printf 'node %s\n' "$*" >> "$TRACE"; }
             res_missing = self.run_cli(["vm-maintain", "--dir", str(root)], mock=mock)
             self.assertEqual(res_missing.returncode, 1)
 
-    def test_upgrade_runs_vm_maintain_and_respects_guards(self):
+    def test_upgrade_leaves_vm_maintenance_explicit(self):
         base_mock = r'''
 need_root() { :; }
 require_cmds() { :; }
@@ -423,86 +423,14 @@ TARGET_VERSION=v1.4.304
             (root / "data" / "kin.db").write_text("sqlite")
             trace = Path(tmp) / "trace"
 
-            # 1. --no-start skips maintenance without calling docker
-            res_no_start = run_installer(
-                f'INSTALL_DIR="{root}"; NO_START=1; cmd_upgrade',
-                mock=base_mock + '\ndocker() { exit 99; }',
-                extra_env={"TRACE": str(trace)},
-            )
-            self.assertEqual(res_no_start.returncode, 0, res_no_start.stderr)
-
-            # 2. bluegreen/active skips maintenance
-            (root / "bluegreen").mkdir()
-            (root / "bluegreen" / "active").write_text("blue")
-            res_bg = run_installer(
-                f'INSTALL_DIR="{root}"; cmd_upgrade',
-                mock=base_mock + '\ndocker() { exit 99; }',
-                extra_env={"TRACE": str(trace)},
-            )
-            self.assertEqual(res_bg.returncode, 0, res_bg.stderr)
-            (root / "bluegreen" / "active").unlink()
-
-            # 3. Normal SQLite upgrade with --no-sync-wrap and --auto-migrate runs db-migrate THEN vm-maintain
-            docker_mock = r'''
-docker() {
-  case "$1" in
-    ps) printf 'kin-31\n' ;;
-    inspect)
-      if [ "$2" = "--format" ] && [ "$3" = "{{.State.Running}}" ]; then
-        printf 'true\n'
-      else
-        printf 'ghcr.io/dofastted/kin-kvm-debian:13\n'
-      fi
-      ;;
-    pull) echo "pull $2" >> "$TRACE" ;;
-    exec)
-      shift
-      if [ "$2" = "test" ] && [ "$3" = "-f" ]; then
-        [ "${HAS_HELPER:-1}" = 1 ] && return 0 || return 1
-      fi
-      echo "exec $*" >> "$TRACE"
-      [ "${FAIL_MAINTAIN:-0}" = 1 ] && return 1 || return 0
-      ;;
-  esac
-}
-'''
-            trace.write_text("")
-            res_mig = run_installer(
+            res = run_installer(
                 f'INSTALL_DIR="{root}"; SYNC_WRAP=0; AUTO_MIGRATE=1; cmd_upgrade',
-                mock=base_mock + docker_mock,
-                extra_env={"TRACE": str(trace), "HAS_HELPER": "1", "FAIL_MAINTAIN": "0"},
+                mock=base_mock + '\ndocker() { echo "unexpected docker $*" >> "$TRACE"; exit 99; }',
+                extra_env={"TRACE": str(trace)},
             )
-            self.assertEqual(res_mig.returncode, 0, res_mig.stderr)
-            lines = trace.read_text().splitlines()
-            self.assertEqual(
-                lines,
-                [
-                    "start_stack",
-                    "db_migrate ",
-                    "pull ghcr.io/dofastted/kin-kvm-debian:13",
-                    "exec vm2api node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit",
-                ],
-            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(trace.read_text().splitlines(), ["start_stack", "db_migrate "])
             self.assertIn("VM2API_DB_DRIVER=sqlite", (root / ".env").read_text())
-
-            # 4. Older container without vm-maintain.mjs skips gracefully
-            trace.write_text("")
-            res_old = run_installer(
-                f'INSTALL_DIR="{root}"; cmd_upgrade',
-                mock=base_mock + docker_mock,
-                extra_env={"TRACE": str(trace), "HAS_HELPER": "0"},
-            )
-            self.assertEqual(res_old.returncode, 0, res_old.stderr)
-            self.assertIn("已更新到", res_old.stdout)
-
-            # 5. Failing vm-maintain.mjs aborts cmd_upgrade before final ok banner
-            res_fail = run_installer(
-                f'INSTALL_DIR="{root}"; cmd_upgrade',
-                mock=base_mock + docker_mock,
-                extra_env={"TRACE": str(trace), "HAS_HELPER": "1", "FAIL_MAINTAIN": "1"},
-            )
-            self.assertEqual(res_fail.returncode, 1)
-            self.assertNotIn("已更新到", res_fail.stdout)
 
 
 if __name__ == "__main__":

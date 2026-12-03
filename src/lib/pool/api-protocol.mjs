@@ -383,10 +383,12 @@ function applyApiKeyCooldown({ store, scheduler, picked, retryAfter = 30 } = {})
 
 function mappedOpenAIResponsesFailure(resultBase, event, committed, extras = {}) {
   const declared = Number(event?.error?.status || event?.status)
+  const raw = String(event?.error?.code || event?.error?.type || '').toLowerCase()
+  const fallbackStatus = ['rate_limit_exceeded', 'rate_limit_error'].includes(raw) ? 429 : 500
   const preserved = event?.error?.code
     ? { ...event, error: { ...event.error, upstream_code: event.error.code } }
     : event
-  const mapped = mapUpstreamError(declared >= 400 && declared < 600 ? declared : 500, preserved)
+  const mapped = mapUpstreamError(declared >= 400 && declared < 600 ? declared : fallbackStatus, preserved)
   if (event?.error?.code && mapped.body?.error) mapped.body.error.upstream_code = event.error.code
   return {
     ...resultBase,
@@ -419,11 +421,8 @@ function recordApiKeyFailure(picked, { status, code, message, headers = {} }, st
     if (invalid) store.updateKey(picked.key.id, { disabled: true })
     else store.setKeyCooldown(picked.key.id, '9999-12-31T23:59:59.999Z')
     scheduler.reload(store.listRaw())
-  } else if (status === 429 && !picked.endpoint.disable_cooling) {
-    const retry = Number(headers['retry-after'] || 30)
-    const until = new Date(Date.now() + Math.max(1, retry) * 1000).toISOString()
-    store.setKeyCooldown(picked.key.id, until)
-    scheduler.reload(store.listRaw())
+  } else if (status === 429) {
+    applyApiKeyCooldown({ store, scheduler, picked, retryAfter: headers['retry-after'] })
   }
   if (accountKey)
     scheduler.onAccountKeyError?.(picked.key, {
@@ -477,7 +476,7 @@ export async function runApiInference(options = {}) {
     const picked =
       hop === 0 && options.picked
         ? options.picked
-        : options.scheduler.pick(model, Date.now(), scope, { excludedAccountIds, excludedKeyIds })
+        : options.scheduler.matchEndpoints(model, Date.now(), { ...scope, excludedAccountIds, excludedKeyIds })
     if (!picked.ok) {
       if (lastResult) break
       return { ...(await runApiAttempt({ ...attemptOptions, picked })), attemptCount }
@@ -644,8 +643,7 @@ async function runApiAttemptBody({
   redactionSession = '',
   scope = apiScheduleScope(req),
 } = {}) {
-  const model = (nativeResponsesBody || convertedBody)?.model || inbound?.model || ''
-  const picked = selected || scheduler.pick(model, Date.now(), scope)
+  const picked = selected
   if (!picked?.ok) {
     const code = picked?.code || 'scheduler_unavailable'
     const message = picked?.message || 'API 调度器不可用'
@@ -810,7 +808,7 @@ async function runApiAttemptBody({
   let dispatchedKey = picked.key
   let dispatched = false
   try {
-    const currentKey = scheduler.resolveKey ? scheduler.resolveKey(picked.key, scope) : picked.key
+    const currentKey = scheduler?.resolveKey ? scheduler.resolveKey(picked.key, scope) : picked.key
     if (!currentKey) {
       return {
         ok: false,
@@ -866,14 +864,7 @@ async function runApiAttemptBody({
   }
 
   const status = Number(upstream.statusCode) || 502
-  if (status === 429) {
-    applyApiKeyCooldown({
-      store,
-      scheduler,
-      picked,
-      retryAfter: upstream.headers?.['retry-after'],
-    })
-  }
+
 
   const resultBase = {
     ok: status >= 200 && status < 300,
@@ -1313,21 +1304,11 @@ async function runOpenAIResponsesUpstream({
     }
   }
 
-  const finishTerminalFailure = () => {
-    const out = mappedOpenAIResponsesFailure(resultBase, terminalFailure, committed, {
-        usage: streamedUsage,
-        ...timing.snapshot(),
-      })
-    if (out.status === 429) {
-      applyApiKeyCooldown({
-        store,
-        scheduler,
-        picked,
-        retryAfter: terminalFailure?.error?.retry_after ?? resultBase?.headers?.['retry-after'],
-      })
-    }
-    return out
-  }
+  const finishTerminalFailure = () =>
+    mappedOpenAIResponsesFailure(resultBase, terminalFailure, committed, {
+      usage: streamedUsage,
+      ...timing.snapshot(),
+    })
 
   if (!clientStream) {
     if (terminalFailure) return finishTerminalFailure()

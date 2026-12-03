@@ -925,26 +925,21 @@ export function clearKernelRestartPending(project, id) {
 }
 
 export function bindVmProxy(projectRoot, id, proxyInfo) {
-  const file = path.join(projectRoot, 'vms', `${id}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.proxy = proxyInfo
-    ? {
-        id: proxyInfo.id,
-        host: proxyInfo.host,
-        port: proxyInfo.port,
-        scheme: proxyInfo.scheme || proxyInfo.kind || 'socks5',
-        url: proxyInfo.url || null,
-        username: proxyInfo.username || null,
-        password: proxyInfo.password == null ? null : proxyInfo.password,
-      }
-    : null
-  // Eligibility (`slotHasBoundProxy`) and CLI egress both require this flag.
-  // It is not an operator toggle — it follows whether an exit is bound.
-  vm.proxy_cli_enabled = hasBoundExit(vm.proxy)
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm)
-  return summarizeVm(vm)
+  const vm = patchVmRecord(projectRoot, id, (record) => {
+    record.proxy = proxyInfo
+      ? {
+          id: proxyInfo.id,
+          host: proxyInfo.host,
+          port: proxyInfo.port,
+          scheme: proxyInfo.scheme || proxyInfo.kind || 'socks5',
+          url: proxyInfo.url || null,
+          username: proxyInfo.username || null,
+          password: proxyInfo.password == null ? null : proxyInfo.password,
+        }
+      : null
+    record.proxy_cli_enabled = hasBoundExit(record.proxy)
+  })
+  return vm ? summarizeVm(vm) : null
 }
 
 /**

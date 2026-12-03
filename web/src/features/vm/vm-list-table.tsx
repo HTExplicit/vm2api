@@ -62,6 +62,7 @@ import {
 } from '@/lib/vm-health'
 import {
   isAutoSlotName,
+  isCodexVm,
   slotCodeOf,
   slotCustomName,
   slotRawEmail,
@@ -1369,6 +1370,11 @@ function ProdCell({
         </span>
       )}
       <VmGptRoute vm={vm} />
+      {!split && isCodexVm(vm) ? (
+        <span className='shrink-0 text-[11px] text-muted-foreground'>
+          {credentialRegistrationLabel(vm)}
+        </span>
+      ) : null}
       {plan && plan !== '—' ? (
         <span
           className={cn(

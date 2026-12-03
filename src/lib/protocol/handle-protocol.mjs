@@ -1361,7 +1361,7 @@ export function createHandleProtocol(deps) {
       const gate = apiKeyStore.acquire(managedKey)
       if (!gate.ok) {
         stats.errors++
-        return respondKeyGateError(res, gate)
+        return respondKeyGateError(res, gate, logBag)
       }
     }
     const clientAbort = bindClientAbort(req, res)

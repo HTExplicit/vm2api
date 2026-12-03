@@ -1764,7 +1764,8 @@ test('kernel installation resets scheduler node health only after verified readi
     ops: lifecycle(root, { startSlotReady: () => ({ ok: true, rust_ok: false }) }).ops,
   })
   assert.equal(failed.ok, false)
-  assert.equal(unitCircuit.view(account).state, 'open')
+  assert.equal(poolScheduler.healthCache.has('vm-13'), true)
+  assert.deepEqual(unrested, [])
   const parked = await installKernelTargets({
     projectRoot: root,
     targets: target('cli-node'),
@@ -1777,16 +1778,18 @@ test('kernel installation resets scheduler node health only after verified readi
   })
   assert.equal(parked.ok, true, JSON.stringify(parked))
   assert.equal(parked.items[0].restarted, false)
-  assert.equal(unitCircuit.view(account).state, 'open', 'package installation alone is not verified readiness')
+  assert.equal(poolScheduler.healthCache.has('vm-13'), true, 'package installation alone is not verified readiness')
   const { root: runningRoot } = fixture(t)
   const repaired = await installKernelTargets({
     projectRoot: runningRoot,
     targets: target('cli-node'),
+    poolScheduler,
     ops: lifecycle(runningRoot).ops,
   })
   assert.equal(repaired.ok, true, JSON.stringify(repaired))
   assert.equal(repaired.items[0].restarted, true)
-  assert.equal(unitCircuit.view(account).state, 'closed')
+  assert.equal(poolScheduler.healthCache.has('vm-13'), false)
+  assert.deepEqual(unrested, ['vm-13'])
 })
 
 test('a forced cancel stops the installer at its next checkpoint without starting the slot', async (t) => {

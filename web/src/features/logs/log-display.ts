@@ -64,7 +64,7 @@ export function statusBadgeTooltip(
     !isFailedTerminal(finalState) &&
     finalState !== 'cancelled'
   )
-    return null
+    return statusCode != null && statusCode >= 300 ? 'HTTP ' + statusCode : null
   const state =
     errorLabel || terminalStateLabel(finalState ?? null) || '响应未完整结束'
   const reason = errorCode ? `${state}（${errorCode}）` : state
