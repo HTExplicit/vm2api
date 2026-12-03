@@ -38,6 +38,7 @@ import {
 } from './codex-usage.mjs'
 import { completedBillingTier, siwcAllowanceMultiplier } from '../admin/pricing.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
 import { codexKernelHealth, streamCodexKernel } from '../transport/codex-kernel-client.mjs'
 import { isPelicanTestRequest, pelicanTestAdmission } from '../admin/pelican-test.mjs'
 import { ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
@@ -2085,6 +2086,21 @@ function rejectCodexAdmission({ res, json, stats, logBag, picked, model }) {
 // turn on a non-2xx answer, so a missing route breaks every turn that searches.
 const CODEX_SEARCH_TIMEOUT_MS = 120000
 const CODEX_SEARCH_DROP_FIELDS = Object.freeze(['prompt_cache_key', 'prompt_cache_retention', 'store'])
+const CODEX_OBS_MAX_CONCURRENCY = 10_000
+const CODEX_OBS_SLOT_TTL_SEC = 300
+
+function beginCodexHopObservability(vmId) {
+  const concurrency = getCacheRuntime()?.concurrency
+  if (!concurrency) return () => {}
+  const scope = 'codex:' + vmId
+  const requestId = crypto.randomUUID()
+  const acquired = concurrency.acquire(scope, requestId, CODEX_OBS_MAX_CONCURRENCY, CODEX_OBS_SLOT_TTL_SEC).catch(() => false)
+  void concurrency.recordRpmObservation('codex', vmId).catch(() => {})
+  return () => {
+    void acquired.then((ok) => ok && concurrency.release(scope, requestId)).catch(() => {})
+  }
+}
+
 const searchRefreshes = new Map()
 
 function searchCredentials(projectRoot, vm) {
@@ -2466,15 +2482,20 @@ export async function handleCodexSearch({
       logBag.vm_id = vm.id
       logBag.account_id = vm.id
       logBag.attempt_count = attempts
-      last = await post({
-        projectRoot,
-        vm,
-        body: outbound,
-        turnMetadata,
-        routing,
-        fetchImpl: ops.fetchImpl,
-        refresh: ops.refresh,
-      })
+      const releaseObservation = beginCodexHopObservability(vm.id)
+      try {
+        last = await post({
+          projectRoot,
+          vm,
+          body: outbound,
+          turnMetadata,
+          routing,
+          fetchImpl: ops.fetchImpl,
+          refresh: ops.refresh,
+        })
+      } finally {
+        releaseObservation()
+      }
       logBag.usage_account_id = openaiUsageAccountId(last.accountId)
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)
@@ -2819,18 +2840,23 @@ export async function handleCodexImages({
       logBag.vm_id = vm.id
       logBag.account_id = vm.id
       logBag.attempt_count = attempts
-      last = await post({
-        url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
-        timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
-        projectRoot,
-        vm,
-        body: outboundBody,
-        turnMetadata,
-        routing,
-        extraHeaders,
-        fetchImpl: ops.fetchImpl,
-        refresh: ops.refresh,
-      })
+      const releaseObservation = beginCodexHopObservability(vm.id)
+      try {
+        last = await post({
+          url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
+          timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
+          projectRoot,
+          vm,
+          body: outboundBody,
+          turnMetadata,
+          routing,
+          extraHeaders,
+          fetchImpl: ops.fetchImpl,
+          refresh: ops.refresh,
+        })
+      } finally {
+        releaseObservation()
+      }
       logBag.usage_account_id = openaiUsageAccountId(last.accountId)
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)

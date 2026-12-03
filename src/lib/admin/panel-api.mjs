@@ -2740,7 +2740,13 @@ function enrichVm(v, accountQuota, active, extras = {}) {
       : vmQuotaView(inheritedPolicy, globalQuotaConfig, { daily_session_limit: inheritedDailySessionLimit }),
     daily_sessions: dailySessions,
     openai_quota_policy: isCodex ? v.quota_policy || null : null,
-    rpm: isCodex ? Number(extras.pool?.codex_rpm?.[v.id]) || 0 : (acc?.rpm ?? 0),
+    rpm: isCodex
+      ? Math.max(
+          Number(extras.pool?.codex_rpm?.[v.id]) || 0,
+          Number(extras.codexRpmByVmId?.get(v.id)) || 0,
+          Number(getCacheRuntime()?.concurrency?.peekLocalRpm?.('codex', v.id)) || 0,
+        )
+      : (acc?.rpm ?? 0),
     allowed_models: Array.isArray(v.allowed_models) ? v.allowed_models : null,
     weight: v.weight ?? 1,
     schedule_level: scheduleLevel.level,
@@ -2862,7 +2868,12 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     schedule_rank: isCodex ? null : (seatRow?.schedule_rank ?? null),
     schedule_rank_reason: isCodex ? null : (seatRow?.schedule_rank_reason ?? null),
     inflight: isCodex
-      ? Number(extras.pool?.codex_inflight?.[v.id]) || 0
+      ? Math.max(
+          getCodexKernelInFlight(v.id),
+          Number(extras.pool?.codex_inflight?.[v.id]) || 0,
+          Number(extras.codexInflightByVmId?.get(v.id)) || 0,
+          Number(getCacheRuntime()?.concurrency?.peekLocalConcurrency?.('codex:' + v.id)) || 0,
+        )
       : Number(seatRow?.inflight ?? acc?.inflight ?? 0),
     requests: acc?.requests ?? v.stats?.requests ?? 0,
     tokens_in: acc?.tokens_in ?? 0,

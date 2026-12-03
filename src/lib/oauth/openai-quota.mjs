@@ -429,6 +429,7 @@ export function needsStaleCodexCreditsRefresh(vm, policy = null, now = Date.now(
   const expMs = expiresAtToMs(vm.expires_at || vm.codex?.expires_at)
   if (expMs && expMs <= now && !hasRefresh) return false
   if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) return false
+  if (Number(vm.node_cooldown?.until) > now) return false
   if (vm.id && openAIAccountHold(vm.id, now)) return false
   const tempReason =
     vm?.claude?.temp_unschedulable_reason || vm?.temp_unschedulable_reason || vm?.cooldown_reason || null

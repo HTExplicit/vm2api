@@ -428,7 +428,10 @@ export function classifyCodexFailure(
   const isTimeout = status === 408 || status === 504 || code === 'upstream_timeout'
   const is502Transport = status === 502 && /upstream_transport|worker_transport|transport/i.test(code)
   const is503Failover =
-    status === 503 && (code === 'no_capacity' || code === 'overloaded' || /server_error|provider_error/i.test(code))
+    status === 503 &&
+    (['no_capacity', 'overloaded', 'server_is_overloaded'].includes(code) ||
+      /^(siwc_(catalog_unavailable|refresh_pending|mode_changed|unavailable|upstream_error)|subscription_sharing_.*_unavailable)$/.test(code) ||
+      /server_error|provider_error/i.test(code))
   const is5xxFailover =
     (status === 500 || status === 502 || status === 504) &&
     (code === '' || /server_error|provider_error|upstream_error|overloaded_error|internal_error/i.test(code))

@@ -50,7 +50,7 @@ export function servePoolSeatStream({
     return visible ? Object.fromEntries(Object.entries(byVm).filter(([id]) => visible.has(id))) : byVm
   }
 
-  const sendSeats = async () => {
+  const sendSeats = async (refresh = true) => {
     seatTimer = null
     if (closed) return
     if (seatsSending) {
@@ -62,7 +62,7 @@ export function servePoolSeatStream({
       do {
         seatsPending = false
         const rt = resolveRuntime()
-        const liveSnap = rt?.fetchLiveSnapshot ? await rt.fetchLiveSnapshot().catch(() => null) : null
+        const liveSnap = refresh && rt?.fetchLiveSnapshot ? await rt.fetchLiveSnapshot().catch(() => null) : null
         if (closed) return
         const snap = scheduler?.seatSnapshot?.(liveSnap) || {}
         const visible = visibleVmIds ? visibleVmIds() : null
@@ -107,7 +107,7 @@ export function servePoolSeatStream({
 
   bind()
   proxyPool?.on?.('change', onProxyChange)
-  void sendSeats()
+  void sendSeats(false)
   sendProxies()
   const poll =
     pollMs > 0
