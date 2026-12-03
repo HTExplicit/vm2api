@@ -94,6 +94,7 @@ async function listen({
   poolsRepo = null,
 }) {
   const httpHits = []
+  const upgradedSockets = new Set()
   const handler = createResponsesWsHandler({
     handleProtocol,
     requireAuth,
@@ -113,6 +114,8 @@ async function listen({
     res.end()
   })
   server.on('upgrade', (req, socket, head) => {
+    upgradedSockets.add(socket)
+    socket.once('close', () => upgradedSockets.delete(socket))
     if (!handler.handleUpgrade(req, socket, head)) socket.destroy()
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -123,7 +126,10 @@ async function listen({
     httpHits,
     url: `ws://127.0.0.1:${port}/v1/responses`,
     httpUrl: `http://127.0.0.1:${port}/v1/responses`,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () => new Promise((resolve) => {
+      for (const socket of upgradedSockets) socket.destroy()
+      server.close(resolve)
+    }),
   }
 }
 
@@ -1322,7 +1328,8 @@ test('real handleProtocol: one in-flight interrupt yields a single cancelled fin
     await nextFrame(opened.ws, (frame) => frame.type === 'response.interrupt.accepted')
     await new Promise((resolve) => setTimeout(resolve, 200))
     assert.equal(finishCalls.length, 1)
-    assert.equal(finishCalls[0].error_code, 'client_cancelled')
+    assert.equal(finishCalls[0].final_state, 'cancelled')
+    assert.equal(finishCalls[0].error_code, null)
     assert.equal(usageRecords.length, 0)
     opened.ws.close()
   } finally {

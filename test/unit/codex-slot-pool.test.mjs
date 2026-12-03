@@ -9,7 +9,6 @@ import {
   codexSlotAllowsModel,
   codexScheduleLevel,
 } from '../../src/lib/pool/codex-slot-pool.mjs'
-import { SessionLimitRegistry } from '../../src/lib/pool/session-limit.mjs'
 import { evaluateOpenAIQuotaGate } from '../../src/lib/pool/openai-quota-policy.mjs'
 import { CODEX_CREDITS_TTL_MS } from '../../src/lib/protocol/codex-usage.mjs'
 

@@ -50,12 +50,11 @@ test('a rejected Rust unrest never throws into the caller', async () => {
 })
 
 // The bug behind #2086 was a half-fix: reopening a Codex slot after a credential change must
-// unrest the Rust scheduler's node penalty, and Batch B2 removes the legacy JS-side hold (`openai-account-runtime.mjs`).
-// Guard the wiring: zero JS hold references remain and both reopen sites unrest the Rust node.
-test('panel-routes removes legacy JS OpenAI holds and every reopen site unrests the Rust node', async () => {
+// Credential reopening must clear the Rust penalty. The fork also keeps temporary account holds.
+test('panel-routes clears temporary holds and unrests reopened Codex nodes', async () => {
   const { readFile } = await import('node:fs/promises')
   const src = await readFile(new URL('../../src/lib/admin/panel-routes.mjs', import.meta.url), 'utf8')
-  assert.doesNotMatch(src, /openai-account-runtime|clearOpenAIAccountHold/)
+  assert.match(src, /clearOpenAIAccountHold\(id\)/)
   const matches = [...src.matchAll(/unrestCodexNode\?\.\(/g)]
   assert.ok(matches.length >= 2, `expected at least 2 unrestCodexNode reopen sites, found ${matches.length}`)
 })

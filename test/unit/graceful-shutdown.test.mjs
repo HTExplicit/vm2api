@@ -186,6 +186,7 @@ for (const cleanupFails of [false, true]) {
       console: { warn() {} },
       delay,
       foreignLoadWriter: null,
+      stopRiskGcTimer() {},
       handoverRole: () => 'single',
       geminiTerminal: {
         close: async () => {

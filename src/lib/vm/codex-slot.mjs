@@ -611,14 +611,6 @@ export function persistCodexQuotaSnapshot(
       fetched_at: resetCredits.fetched_at || new Date().toISOString(),
     }
   }
-  vm.updated_at = new Date().toISOString()
-  // A live quota sample means the credential just worked: clear any stale refresh mark.
-  if (vm.refresh_error || vm.codex?.refresh_error) {
-    delete vm.refresh_error
-    vm.codex = { ...vm.codex }
-    delete vm.codex.refresh_error
-    delete vm.codex.refresh_error_at
-  }
   vm.updated_at = new Date(stampNow).toISOString()
   if (bypassVmJson) {
     store.noteVmJsonWriteAvoided(1)

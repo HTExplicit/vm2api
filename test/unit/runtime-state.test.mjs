@@ -1106,7 +1106,7 @@ test('Phase B: CodexRuntimeStore PG async write-behind eliminates hot vm.json wr
   assert.equal(listed.utilization_5h, 0.95)
   assert.equal(listed.plan_type, 'pro')
   assert.equal(listed.codex_credits?.balance, '25.00')
-  assert.equal(listed.refresh_error, null, 'live quota snapshot clears refresh_error in CodexRuntimeStore')
+  assert.equal(listed.refresh_error, 'refresh_rejected', 'quota telemetry preserves the credential failure')
   assert.ok(summarizeVm(getVm(root, 'codex-01'), root).temp_unschedulable_until > now)
 
   // 3. SchedulerRuntime PG async syncConfigNow, pushTelemetryNow, deleteSticky execute 0 sync PgSyncDb calls

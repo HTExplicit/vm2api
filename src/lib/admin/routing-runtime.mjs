@@ -710,7 +710,7 @@ export function createRoutingRuntime(ctx) {
       draft.codex = normalizeCodexRouting(nextCodex)
     }
     if (body.openai_api) {
-      routingConfig.openai_api = normalizeOpenaiApiConfig({ ...routingConfig.openai_api, ...body.openai_api })
+      draft.openai_api = normalizeOpenaiApiConfig({ ...draft.openai_api, ...body.openai_api })
     }
     if (body.gemini) {
       draft.gemini = mergeGeminiRouting(draft.gemini, body.gemini)

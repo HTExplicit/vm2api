@@ -9,7 +9,7 @@ export const REDACTION_REGEX_MAX = 300
 const ALLOWED_FIELDS = new Set(['enabled', 'secrets', 'personal', 'words', 'wordsAnyCase', 'rules', 'kinds', 'allow'])
 const KIND_IDS = new Set(['ssn', 'passport', 'iban', 'birthday', 'mac', 'serial', 'home', 'userhost', 'ip', 'bucket'])
 
-function defaultRedaction() {
+export function defaultRedaction() {
   return {
     enabled: false,
     secrets: true,

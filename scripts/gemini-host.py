@@ -1895,8 +1895,8 @@ def strip_unsupported_kernel_policy(kernel_cfg, version, *, capabilities=None):
     if not isinstance(kernel_cfg, dict):
         return kernel_cfg
     if kernel_policy_rejected_by_payload(version):
-    for field in KERNEL_POLICY_FIELDS:
-        kernel_cfg.pop(field, None)
+        for field in KERNEL_POLICY_FIELDS:
+            kernel_cfg.pop(field, None)
     caps = normalize_capabilities_set(capabilities)
     allowed_top = set(KERNEL_BASE_CONFIG_FIELDS)
     for cap_name, fields in KERNEL_CAPABILITY_CONFIG_FIELDS.items():
@@ -4552,25 +4552,25 @@ class NativeAgy(Agy):
             # under a separate UID; pass only the proxy_sha256 digest (never raw credentials).
             computer_dir = self.host.directory / self.environment["id"] / "computer"
             acc_cfg = {
-                            "account_id": self.environment["id"],
-                            "env_id": self.environment["id"],
-                            "agy_home": "/home/agy",
-                            "work_dir": "/work",
-                            "run_dir": "/tmp/craggemini/acc",
-                            "proxy_id": self.environment["proxy_id"],
-                            "proxy_sha256": hashlib.sha256(
-                                self.proxy_url.encode()
-                            ).hexdigest(),
-                            "netns_transparent_egress": True,
-                            "max_concurrency": self.max_concurrency,
-                            "min_warm_slots": min(
-                                self.max_concurrency, pol["min_warm_slots"]
-                            ),
-                            "session_idle_ttl_secs": pol["session_idle_ttl_secs"],
-                            "model": self.model,
-                            "agy_args": agy_args,
-                            "oauth_proxy_required": True,
-                            "enabled": True,
+                "account_id": self.environment["id"],
+                "env_id": self.environment["id"],
+                "agy_home": "/home/agy",
+                "work_dir": "/work",
+                "run_dir": "/tmp/craggemini/acc",
+                "proxy_id": self.environment["proxy_id"],
+                "proxy_sha256": hashlib.sha256(
+                    self.proxy_url.encode()
+                ).hexdigest(),
+                "netns_transparent_egress": True,
+                "max_concurrency": self.max_concurrency,
+                "min_warm_slots": min(
+                    self.max_concurrency, pol["min_warm_slots"]
+                ),
+                "session_idle_ttl_secs": pol["session_idle_ttl_secs"],
+                "model": self.model,
+                "agy_args": agy_args,
+                "oauth_proxy_required": True,
+                "enabled": True,
                 **extract_account_rules_fields(self.environment, pol),
                 **extract_account_identity_env_fields(
                     self.environment,
@@ -4585,7 +4585,7 @@ class NativeAgy(Agy):
                         else None
                     ),
                 ),
-                        }
+            }
             kernel_cfg.update(
                 {
                     "agy_bin": "/opt/agy",
@@ -4681,13 +4681,47 @@ class NativeAgy(Agy):
         self.native_exit_reader = native_module_impl.read_launcher_exit_detail
         spawn = getattr(self.host, "spawn", lambda fn: fn())
         try:
-        if self.pool_mode:
-            # Multi-process CRAGGemini pool allocates per-slot PTYs and pidfd execution guards
-            # inside the sandbox, so no host Linux virtual console is needed.
+            if self.pool_mode:
+                # Multi-process CRAGGemini pool allocates per-slot PTYs and pidfd execution guards
+                # inside the sandbox, so no host Linux virtual console is needed.
+                try:
+                    self.native_tui = spawn(
+                        lambda: subprocess.Popen(
+                            argv,
+                            env=SYSTEM_ENV,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                    )
+                except OSError:
+                    raise Failure(503, "gemini_native_worker_unavailable") from None
+                self.pid = self.native_tui.pid
+                return
+            try:
+                lock, vt = native_module_impl.query_free_vt(
+                    self.host.directory / "native-vt.lock"
+                )
+            except (native_module_impl.NativeFailure, OSError) as error:
+                code = getattr(error, "code", "gemini_native_tty_unavailable")
+                raise Failure(503, code) from None
             try:
                 self.native_tui = spawn(
                     lambda: subprocess.Popen(
-                        argv,
+                        [
+                            "openvt",
+                            "-c",
+                            str(vt),
+                            "-w",
+                            "--",
+                            sys.executable,
+                            "-I",
+                            "-c",
+                            VT_EXEC,
+                            str(self.directory / "tui.pid"),
+                            *argv,
+                        ],
                         env=SYSTEM_ENV,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
@@ -4695,75 +4729,41 @@ class NativeAgy(Agy):
                         start_new_session=True,
                     )
                 )
-            except OSError:
-                raise Failure(503, "gemini_native_worker_unavailable") from None
-            self.pid = self.native_tui.pid
-            return
-        try:
-            lock, vt = native_module_impl.query_free_vt(
-                self.host.directory / "native-vt.lock"
-            )
-        except (native_module_impl.NativeFailure, OSError) as error:
-            code = getattr(error, "code", "gemini_native_tty_unavailable")
-            raise Failure(503, code) from None
-        try:
-            self.native_tui = spawn(
-                lambda: subprocess.Popen(
-                    [
-                        "openvt",
-                        "-c",
-                        str(vt),
-                        "-w",
-                        "--",
-                        sys.executable,
-                        "-I",
-                        "-c",
-                        VT_EXEC,
-                        str(self.directory / "tui.pid"),
-                        *argv,
-                    ],
-                    env=SYSTEM_ENV,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            )
-            pid_path = self.directory / "tui.pid"
-            pid_deadline = time.monotonic() + 5
-            while not pid_path.exists() and self.native_tui.poll() is None:
-                if time.monotonic() >= pid_deadline:
+                pid_path = self.directory / "tui.pid"
+                pid_deadline = time.monotonic() + 5
+                while not pid_path.exists() and self.native_tui.poll() is None:
+                    if time.monotonic() >= pid_deadline:
+                        raise Failure(503, "gemini_native_tty_unavailable")
+                    time.sleep(0.02)
+                if self.native_tui.poll() is not None or not pid_path.exists():
                     raise Failure(503, "gemini_native_tty_unavailable")
-                time.sleep(0.02)
-            if self.native_tui.poll() is not None or not pid_path.exists():
-                raise Failure(503, "gemini_native_tty_unavailable")
-            self.native_tui_pid = read_native_tui_pid(pid_path)
-            self.native_tui_pgid, self.native_tui_start = native_process_identity(
-                self.native_tui_pid
-            )
-        except OSError:
-            raise Failure(503, "gemini_native_tty_unavailable") from None
-        finally:
-            os.close(lock)
-        self.pid = self.native_tui_pid
-        if self.prompt is not None:
-            try:
-                self.native_invocation = native_module_impl.NativeInvocation(
-                    {
-                        "socket": str(self.native_dir / "kernel.sock"),
-                        "token": self.native_token,
-                        "model": self.model,
-                        "request_id": self.attempt,
-                        "prompt": self.prompt,
-                        "startup_timeout": 45,
-                        "launcher_uid": self.uid,
-                    },
-                    secrets=self.credentials,
+                self.native_tui_pid = read_native_tui_pid(pid_path)
+                self.native_tui_pgid, self.native_tui_start = native_process_identity(
+                    self.native_tui_pid
                 )
-            except native_module_impl.NativeFailure as error:
-                raise Failure(503, error.code) from None
-            self.prompt = None
-            self.credentials = ()
+            except OSError:
+                raise Failure(503, "gemini_native_tty_unavailable") from None
+            finally:
+                os.close(lock)
+            self.pid = self.native_tui_pid
+            if self.prompt is not None:
+                try:
+                    self.native_invocation = native_module_impl.NativeInvocation(
+                        {
+                            "socket": str(self.native_dir / "kernel.sock"),
+                            "token": self.native_token,
+                            "model": self.model,
+                            "request_id": self.attempt,
+                            "prompt": self.prompt,
+                            "startup_timeout": 45,
+                            "launcher_uid": self.uid,
+                        },
+                        secrets=self.credentials,
+                    )
+                except native_module_impl.NativeFailure as error:
+                    raise Failure(503, error.code) from None
+                self.prompt = None
+                self.credentials = ()
         except BaseException:
             if getattr(self, "_pg_relay", None) is not None:
                 self._pg_relay.close()
@@ -4893,14 +4893,14 @@ class NativeAgy(Agy):
                             self._pg_relay = None
                     finally:
                         try:
-                        if (
-                            getattr(self, "_owns_native_dir", False)
-                            and self.native_dir is not None
-                        ):
-                            shutil.rmtree(self.native_dir, ignore_errors=True)
-                            self._owns_native_dir = False
-                    finally:
-                        super().close(preserve)
+                            if (
+                                getattr(self, "_owns_native_dir", False)
+                                and self.native_dir is not None
+                            ):
+                                shutil.rmtree(self.native_dir, ignore_errors=True)
+                                self._owns_native_dir = False
+                        finally:
+                            super().close(preserve)
 
     @staticmethod
     def _stop_process_group(process):
@@ -5049,14 +5049,14 @@ class NativeSession(NativeAgy):
             pol, capabilities=caps, version=ver
         )
         if not kernel_policy_rejected_by_payload(ver):
-        patch["max_accounts"] = 1
+            patch["max_accounts"] = 1
         strip_unsupported_policy_patch(patch, version=ver, capabilities=caps)
         if patch:
-        status, _ = native_module().worker_json_request(
-            self.socket_path, self.native_token, "PUT", "/internal/v1/policy", patch
-        )
-        if status != 200:
-            return False
+            status, _ = native_module().worker_json_request(
+                self.socket_path, self.native_token, "PUT", "/internal/v1/policy", patch
+            )
+            if status != 200:
+                return False
         if getattr(self, "pool_mode", False):
             env_id = self.environment["id"]
             conc = max(
@@ -5178,8 +5178,8 @@ class CragDaemonShard:
                 mode=0o600,
                 uid=self.uid,
             )
-        profile_name = env.get("profile")
-        if isinstance(profile_name, str) and profile_name:
+            profile_name = env.get("profile")
+            if isinstance(profile_name, str) and profile_name:
                 try:
                     _check_safe_component(profile_name)
                 except ValueError:
@@ -5193,7 +5193,7 @@ class CragDaemonShard:
                         ("installation_id",),
                         ("cache", "default_project_id.txt"),
                         ("cache", "onboarding.json"),
-                        ):
+                    ):
                         raw = _read_guest_profile_file(
                             profile_dir, rel_parts, src_uid, max_bytes=4096
                         )
@@ -5214,8 +5214,8 @@ class CragDaemonShard:
                 finally:
                     if cache_fd is not None:
                         os.close(cache_fd)
-        token_bytes = auth[1] if isinstance(auth, tuple) and len(auth) > 1 else None
-        if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
+            token_bytes = auth[1] if isinstance(auth, tuple) and len(auth) > 1 else None
+            if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
                 _atomic_write_bytes_in_dir_fd(
                     cli_fd, TOKEN_NAME, bytes(token_bytes), mode=0o600, uid=self.uid
                 )
@@ -5259,27 +5259,27 @@ class CragDaemonShard:
             dst_fd = _open_or_create_child_dir_fd(
                 acc_fd, "crag-license", mode=0o700, uid=self.uid
             )
-        src_dir = self.host.directory / env_id / "crag-license"
-        for name in ("device.json", "registration.code"):
-            src = src_dir / name
-            raw = None
-            try:
-                    fd = os.open(src, _FILE_READ_FLAGS)
-                with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 65536:
-                        data = stream.read(65537)
-                        if 0 < len(data) <= 65536:
-                            raw = data
-            except OSError:
+            src_dir = self.host.directory / env_id / "crag-license"
+            for name in ("device.json", "registration.code"):
+                src = src_dir / name
                 raw = None
-            if raw is None:
                 try:
-                        os.unlink(name, dir_fd=dst_fd)
+                    fd = os.open(src, _FILE_READ_FLAGS)
+                    with os.fdopen(fd, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 65536:
+                            data = stream.read(65537)
+                            if 0 < len(data) <= 65536:
+                                raw = data
                 except OSError:
-                    pass
-                continue
-            try:
+                    raw = None
+                if raw is None:
+                    try:
+                        os.unlink(name, dir_fd=dst_fd)
+                    except OSError:
+                        pass
+                    continue
+                try:
                     existing_fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dst_fd)
                     with os.fdopen(existing_fd, "rb") as existing_stream:
                         existing_info = os.fstat(existing_stream.fileno())
@@ -5291,13 +5291,13 @@ class CragDaemonShard:
                             _set_fd_owner_mode(
                                 existing_stream.fileno(), mode=0o600, uid=self.uid
                             )
-                    continue
-            except OSError:
-                pass
+                            continue
+                except OSError:
+                    pass
                 _atomic_write_bytes_in_dir_fd(
                     dst_fd, name, raw, mode=0o600, uid=self.uid
                 )
-            finally:
+        finally:
             for fd in (dst_fd, acc_fd, accounts_fd):
                 if fd is not None:
                     os.close(fd)
@@ -5633,7 +5633,7 @@ class CragDaemonShard:
                 self._pg_relay.close()
                 self._pg_relay = None
             if isinstance(sys.exc_info()[1], OSError):
-            raise Failure(503, "gemini_native_worker_unavailable") from None
+                raise Failure(503, "gemini_native_worker_unavailable") from None
             raise
 
     def is_alive(self):
@@ -5684,11 +5684,11 @@ class CragDaemonShard:
                 self.policy, capabilities=caps, version=ver
             )
             if patch:
-            status, _ = native_module().worker_json_request(
-                self.socket_path, self.native_token, "PUT", "/internal/v1/policy", patch
-            )
-            if status != 200:
-                return False
+                status, _ = native_module().worker_json_request(
+                    self.socket_path, self.native_token, "PUT", "/internal/v1/policy", patch
+                )
+                if status != 200:
+                    return False
             all_ok = True
             for env_id, meta in list(self.members.items()):
                 conc = max(int(meta.get("max_concurrency") or 1), 1)
@@ -5934,12 +5934,12 @@ class CragDaemonShard:
                         self._pg_relay = None
                 finally:
                     try:
-                    if getattr(self, "_owns_native_dir", False) and self.native_dir is not None:
-                        shutil.rmtree(self.native_dir, ignore_errors=True)
-                        self._owns_native_dir = False
-                finally:
-                    if self.directory.exists():
-                        shutil.rmtree(self.directory, ignore_errors=True)
+                        if getattr(self, "_owns_native_dir", False) and self.native_dir is not None:
+                            shutil.rmtree(self.native_dir, ignore_errors=True)
+                            self._owns_native_dir = False
+                    finally:
+                        if self.directory.exists():
+                            shutil.rmtree(self.directory, ignore_errors=True)
 
 
 class ResidentTestChatRun:
@@ -7140,59 +7140,6 @@ class Host:
         except (OSError, RuntimeError, ValueError, RecursionError):
             return False
 
-    def _inspect_installed_agy(self):
-        payload_dir = getattr(self, "payload", None)
-        if payload_dir is None:
-            return None, {
-                "state": "missing",
-                "arch": None,
-                "offset": None,
-                "gate": None,
-                "error": "payload path unavailable",
-            }
-        agy_path = Path(payload_dir) / "agy"
-        try:
-            info = agy_path.lstat()
-        except OSError:
-            return None, {
-                "state": "missing",
-                "arch": None,
-                "offset": None,
-                "gate": None,
-                "error": "file not found",
-            }
-        if not stat.S_ISREG(info.st_mode):
-            return None, {
-                "state": "unknown",
-                "arch": None,
-                "offset": None,
-                "gate": None,
-                "error": "not a regular file",
-            }
-        stat_key = (
-            info.st_dev,
-            info.st_ino,
-            info.st_size,
-            info.st_ctime_ns,
-            info.st_mtime_ns,
-        )
-        cached = getattr(self, "_agy_inspect_cache", None)
-        if cached is not None and cached[0] == stat_key:
-            return cached[1], cached[2]
-        patch_info = inspect_agy_patch(agy_path)
-        try:
-            digest = agy_file_sha256(agy_path)
-        except (OSError, ValueError):
-            digest = None
-        self._agy_inspect_cache = (stat_key, digest, patch_info)
-        return digest, patch_info
-
-    def installed_agy_sha256(self):
-        digest, _ = self._inspect_installed_agy()
-        if isinstance(digest, str) and len(digest) == 64:
-            return digest
-        return AGY_SHA256
-
     def installed_agy_version(self):
         payload = getattr(self, "payload", None)
         if payload is None:
@@ -7234,34 +7181,6 @@ class Host:
                 version = None
         self._agy_version_cache = (stat_key, version)
         return version
-
-    def agy_patch_status(self):
-        _, patch_info = self._inspect_installed_agy()
-        return patch_info
-
-    def _log_agy_patch_status(self):
-        _, patch_info = self._inspect_installed_agy()
-        cache = getattr(self, "_agy_inspect_cache", None)
-        log_key = (cache[0] if cache is not None else None, patch_info["state"])
-        if getattr(self, "_agy_patch_logged_key", None) == log_key:
-            return
-        self._agy_patch_logged_key = log_key
-        state = patch_info["state"]
-        if state == "patched":
-            print(
-                f"Gemini agy CLI eligibility patch verified (patched @ 0x{patch_info['offset']:x})",
-                file=sys.stderr,
-            )
-        elif state == "unpatched":
-            print(
-                "WARNING: Gemini agy CLI eligibility patch is NOT applied; run maintenance repair or prepare-gemini",
-                file=sys.stderr,
-            )
-        elif state == "unknown":
-            print(
-                f"WARNING: Gemini agy CLI eligibility patch status unknown ({patch_info.get('error') or 'unrecognized binary'})",
-                file=sys.stderr,
-            )
 
     def load_payload(
         self, *, materialize=False, verify_again=False, legacy_install=False
@@ -8789,7 +8708,7 @@ class Host:
                 validation_url=err_url,
             )
             for env_id, item in getattr(self, "runs", {}).items():
-                    if item is entry:
+                if item is entry:
                     if result["state"] == "completed":
                         self._clear_eligibility_on_inference_success_locked(env_id)
                     elif result["state"] == "failed" and err_code:
@@ -8800,7 +8719,7 @@ class Host:
                             upstream_reason=err_reason,
                             validation_url=err_url,
                         )
-                        break
+                    break
             entry["process"].close()
             entry["process"] = None
             entry["result"] = result
@@ -9723,9 +9642,9 @@ class Host:
                 self.touch_environment(env, invalidate_business=False)
                 self.save()
             if egress_changed or has_network_sync:
-            self.stop_run(identifier)
-            self.stop_native_session(identifier)
-            self._remove_account_from_shard(identifier)
+                self.stop_run(identifier)
+                self.stop_native_session(identifier)
+                self._remove_account_from_shard(identifier)
         self._remember_runtime_proxy(env, proxy_url, egress_opts)
         return self.view(env)
 
@@ -10935,7 +10854,7 @@ class Host:
                 self._agy_min_ver_warned_key = warn_key
                 print(
                     f"WARNING: Gemini agy CLI {warn_key[0]} is below minimum supported version {warn_key[1]}; "
-                    "upgrade via fetch-default-gemini.py --agy-only or maintenance update",
+                    "upgrade via maintenance update",
                     file=sys.stderr,
                 )
         return {

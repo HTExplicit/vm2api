@@ -9,6 +9,7 @@ import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
+import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import { getVm, listVms, markUnschedulable, persistCodexUsage, summarizeVm, syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
 import { listVmRecordFiles, readJsonCached } from '../vm/vm-file.mjs'
 import { readCodexSiwc, sameSiwcOwner } from '../vm/codex-siwc-store.mjs'
@@ -39,7 +40,7 @@ import {
 import { completedBillingTier, siwcAllowanceMultiplier } from '../admin/pricing.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
-import { codexKernelHealth, streamCodexKernel } from '../transport/codex-kernel-client.mjs'
+import { acquireCodexKernelInFlight, codexKernelHealth, streamCodexKernel } from '../transport/codex-kernel-client.mjs'
 import { isPelicanTestRequest, pelicanTestAdmission } from '../admin/pelican-test.mjs'
 import { ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
 import {
@@ -83,7 +84,7 @@ import {
   codexAdmissionBlock, codexMaxSessions, codexSlotAllowsModel, isCodexFailoverError,
   siwcUltrafastModel, siwcAllowsServiceTier, siwcUltrafastError,
 } from '../pool/codex-slot-pool.mjs'
-import { CLIENT_POOL_BUSY_MESSAGE, CLIENT_POOL_UNAVAILABLE_MESSAGE, ErrorCode, retryAfterSeconds, sanitizeErrorToken } from '../core/errors.mjs'
+import { CLIENT_POOL_BUSY_MESSAGE, CLIENT_POOL_UNAVAILABLE_MESSAGE, ErrorCode, makeClientOverload429Error, retryAfterSeconds, sanitizeErrorToken } from '../core/errors.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { appendOpenAiSystemPrompt } from './openai-system-prompt.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
@@ -301,7 +302,7 @@ function siwcPromptCacheKey(body, mode, callerSession, identity) {
 
 function codexQuotaFailure(result) {
   const code = String(result?.body?.error?.code || result?.body?.response?.error?.code || result?.error_code || '')
-  if (code === 'usage_limit_reached') return 'quota_exhausted'
+  if (code === 'usage_limit_reached' || classifyCodexFailure(result)?.reason === 'usage_limit_reached') return 'quota_exhausted'
   return Number(result?.status) === 429 ? 'rate_limited' : null
 }
 
@@ -773,6 +774,10 @@ export async function handleCodexProtocol({
       error: { type: 'permission_error', code: restriction.code, message: restriction.message },
     })
   }
+  if (protocol === 'openai.responses') {
+    const replay = codexViewOfResponsesHistory(ctx.body)
+    if (replay !== ctx.body) ctx = { ...ctx, body: replay }
+  }
   let pfCompile = null
   if (pfMode === 'go') {
     try {
@@ -979,11 +984,12 @@ export async function handleCodexProtocol({
     (protocol === 'anthropic.messages' || protocol === 'google.gemini' || (protocol === 'openai.completions' && stream))
   const inboundSession = sessionFrom(req, converted.body)
   const sessionMode = outboundSessionMode(routing)
+  const wsChainSessionId = String(req._responsesWsChainSessionId || '').trim()
   const callerSession = extractCallerSession({
-    inbound: converted.body,
-    body: converted.body,
+    inbound: inbound || body || ctx.body,
+    body: body || ctx.body,
     headers: req.headers,
-  })
+  }) || wsChainSessionId
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
   const promptedBody = appendOpenAiSystemPrompt(converted.body, routing.compatibility?.openai_system_prompt)
@@ -1005,6 +1011,7 @@ export async function handleCodexProtocol({
       headers: req.headers,
       poolId: originPoolId || effectivePoolAccess?.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
+      wsChainSessionId,
     })
   const siwcCacheKey = siwcPromptCacheKey(
     converted.body,
@@ -1054,10 +1061,18 @@ export async function handleCodexProtocol({
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
-    sessionId: effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
-    sessionIdSource: effectiveIdentity?.sessionSource || null,
+    sessionId: (effectiveIdentity?.generated ? callerSession : effectiveIdentity?.sessionId) ||
+      effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
+    sessionIdSource: effectiveIdentity?.generated && callerSession ? 'explicit' : effectiveIdentity?.sessionSource || null,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
-    isEphemeralProbe: Boolean(effectiveIdentity?.isEphemeralProbe),
+    isEphemeralProbe: !req._kinResponsesWs && Boolean(effectiveIdentity?.isEphemeralProbe),
+    ...(codex.skip_session_gate &&
+    !body?.previous_response_id &&
+    !inbound?.previous_response_id &&
+    !inboundSession.previous_response_id &&
+    !req?._responsesWsReplay?.previous_response_id
+      ? { skipSessionGate: true }
+      : {}),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),
     isAdminDiagnostic: isAdminDiagnostic !== undefined ? Boolean(isAdminDiagnostic) : Boolean(preCheck.pin),
     pinNodeKey: preCheck.pin ? formatNodeKey('codex_vm', preCheck.pin) : null,
@@ -1104,7 +1119,11 @@ export async function handleCodexProtocol({
   logBag.attempt_count = 0
 
   let activeLeaseId = null
+  let kernelLease = null
   let activeVmId = null
+  let activeStoodIn = false
+  let activeResetGeneration = 0
+  let activeSlotSwitched = false
   let activeCommitted = false
   let commitPromise = null
   let last = null
@@ -1180,9 +1199,17 @@ export async function handleCodexProtocol({
 
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
+    activeStoodIn = acquired.stood_in === true
+    activeResetGeneration = Number(acquired.reset_generation) || 0
+    activeSlotSwitched = activeStoodIn || acquired.sticky_rebound === true ||
+      Boolean(acquired.prior_node_key && acquired.prior_node_key !== formatNodeKey('codex_vm', activeVmId))
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
+      if (gone.signal.aborted) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        return { ok: false, aborted: true }
+      }
       excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
       switches += 1
       const release = { outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error', ...failureReport }
@@ -1207,15 +1234,21 @@ export async function handleCodexProtocol({
         )
         activeLeaseId = switched.lease_id
         activeVmId = String(switched.selected_node?.node_id || '')
+        activeStoodIn = switched.stood_in === true
+        activeResetGeneration = Number(switched.reset_generation) || activeResetGeneration
+        activeSlotSwitched = true
         activeCommitted = false
         commitPromise = null
         if (switched.resolved_pool_id) logBag.resolved_pool_id = switched.resolved_pool_id
         return { ok: true }
       } catch (switchErr) {
-        // A scheduler reply consumes the old lease. A lost/cancelled exchange may not have sent it.
+        if (isAbortErr(switchErr, gone.signal)) {
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+          return { ok: false, aborted: true }
+        }
+        // A scheduler reply consumes the old lease. A lost exchange may not have sent it.
         if (switchErr instanceof SchedulerApiError) activeLeaseId = null
         else await releaseActiveLeaseNow(release)
-        if (isAbortErr(switchErr, gone.signal)) return { ok: false, aborted: true }
         if (
           switchErr instanceof SchedulerUnavailableError ||
           switchErr?.code === 'scheduler_unavailable' ||
@@ -1228,6 +1261,8 @@ export async function handleCodexProtocol({
     }
 
     for (;;) {
+      kernelLease?.()
+      kernelLease = null
       if (gone.signal.aborted) {
         logBag.final_state = 'cancelled'
         return
@@ -1345,11 +1380,12 @@ export async function handleCodexProtocol({
         proxyRequired: true,
         routing,
       })
+      if (!useSiwc && !pelicanTest) kernelLease = acquireCodexKernelInFlight(vm.id)
       const ready = useSiwc
         ? { ok: !!siwc }
         : pelicanTest
           ? existingKernel
-          : await ensure(execFor(projectRoot, vm), { leaseId: activeLeaseId })
+          : await ensure(execFor(projectRoot, vm), { leaseId: activeLeaseId, requestLease: kernelLease })
       if (!ready?.ok) {
         last = {
           ok: false,
@@ -1404,7 +1440,9 @@ export async function handleCodexProtocol({
       let outboundSessionId = siwcCacheKey
       if (!useSiwc) {
         const passthrough = sessionMode === 'passthrough'
-        outboundSessionId = (passthrough && inboundSession.session_id) || resolveOutboundSessionId(callerSession, {
+        const keepSession = passthrough && !activeSlotSwitched && activeResetGeneration === 0
+        const epoch = `${activeStoodIn ? 'standin' : 'vm'}:${vm.id}`
+        outboundSessionId = (keepSession && inboundSession.session_id) || resolveOutboundSessionId(callerSession, {
           mode: sessionMode,
           officialClient: passthrough,
           vmId: vm.id,
@@ -1412,7 +1450,9 @@ export async function handleCodexProtocol({
           firstUserIdentity,
           clientIp: clientIp(req),
           userAgent: req.headers?.['user-agent'] || '',
-          epoch: `${attemptStartedAt}:${vm.id}:${hops}`,
+          slotSwitched: activeSlotSwitched,
+          sessionPurified: activeSlotSwitched || activeResetGeneration > 0,
+          epoch: activeResetGeneration > 0 ? `${epoch}:rg${activeResetGeneration}` : epoch,
         })
       }
       const session = {
@@ -1431,6 +1471,8 @@ export async function handleCodexProtocol({
       logBag.outbound_headers = redactHeaders(outboundHeaders)
       let hopEmitted = false
       let hopAuth = null
+      let nativeAccessUsed = null
+      let triedNativeRefresh = false
       const guardedHop = async (args) => {
         hopAuth = null
         if ((readCodexSiwc(projectRoot, vm.id)?.enabled === true) !== useSiwc) {
@@ -1461,7 +1503,9 @@ export async function handleCodexProtocol({
           })
         }
         logBag.sent_model = args.body.model || null
-        const auth = captureOpenaiAuth(projectRoot, vm.id)
+        const account = readCodexAccounts(projectRoot, vm.id)[0] || {}
+        nativeAccessUsed = account.access_token
+        const auth = captureOpenaiAuth(projectRoot, vm.id, account)
         const result = await hop(args)
         recordOpenaiAuthResult(auth, {
           status: result?.status,
@@ -1600,6 +1644,24 @@ export async function handleCodexProtocol({
 
       const runAttempt = async () => {
         let result = await runHop()
+        if (!useSiwc && !triedNativeRefresh && !result?.committed && !hopEmitted && !res.headersSent &&
+            !gone.signal.aborted && attempts < failoverBudget.maxAttempts && classifyCodexFailure(result)?.tokenExpired) {
+          triedNativeRefresh = true
+          const recovered = await refreshSearchAccess(projectRoot, vm, nativeAccessUsed, {
+            proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
+            fetchImpl: ops.fetchImpl,
+            refresh: ops.refreshCodexAccessToken || refreshCodexAccessToken,
+            auth: hopAuth,
+          })
+          if (recovered?.grantDead) {
+            result = { ...result, grantDead: true }
+          } else if (recovered?.access && !gone.signal.aborted) {
+            logBag.codex_access_rotated = true
+            attempts += 1
+            logBag.attempt_count += 1
+            result = await runHop()
+          }
+        }
         let policyRefusal = !useSiwc || siwcProviderStatus(result) != null
           ? afterHop?.(result, { blockSessionOn400: false })
           : null
@@ -1850,7 +1912,8 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      if (!useSiwc && !policyRefusal && isCodexGrantDead(result) && (!hopAuth || isOpenaiCredentialCurrent(hopAuth))) {
+      if (!useSiwc && !policyRefusal && (result.grantDead || isCodexGrantDead(result)) &&
+          (!hopAuth || isOpenaiCredentialCurrent(hopAuth))) {
         try {
           persistCodexCredentialState(projectRoot, vm.id, { error: 'oauth_revoked' })
           markCodexGrantDead(projectRoot, vm.id, {
@@ -1887,13 +1950,18 @@ export async function handleCodexProtocol({
       }
       // Non-streaming callers may have buffered upstream output without sending a client byte.
       const overloadBeforeDelivery = siwcOverload && !res.headersSent && clientFirstWriteMs == null
-      if ((res.headersSent || hopEmitted) && !overloadBeforeDelivery) {
-        if (!gone.signal.aborted) recordFinal400?.(result)
+      if ((res.headersSent || hopEmitted || result.committed) && !overloadBeforeDelivery) {
+        if (gone.signal.aborted || Number(result.status) === 499) {
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+          logBag.final_state = 'cancelled'
+          return res.end()
+        }
+        recordFinal400?.(result)
         if (overloadFrame && !gone.signal.aborted) await adviseOverloadRetry(overloadFrame)
         await releaseActiveLeaseNow({
           outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
           http_status: failureReport.http_status || undefined,
-          error_class: failureReport.error_class,
+          error_class: 'unknown',
           error_signature: failureReport.error_signature,
           error_message: failureReport.error_message,
           retry_after_sec: failureReport.retry_after_sec,
@@ -1903,7 +1971,14 @@ export async function handleCodexProtocol({
         logBag.error_message = result?.body?.error?.message || ''
         if (!useSiwc) logBag.upstream_status = result?.status || 0
         logBag.final_state = result?.terminalState === 'cancelled' ? 'cancelled' : 'incomplete'
-        if (!stream) return json(res, result?.status >= 400 ? result.status : 502, result?.body)
+        if (!stream) {
+          if (result.status === 503 && logBag.error_code === 'no_capacity' && !preCheck.pin) {
+            const error = makeClientOverload429Error({ code: logBag.error_code, retryAfterSec: failureReport.retry_after_sec })
+            res.setHeader?.('retry-after', String(error.retryAfterSec))
+            return json(res, error.status, error.body)
+          }
+          return json(res, result.status >= 400 ? result.status : 502, result.body)
+        }
         if (!conversionError && !errorEmitted && !gone.signal.aborted) {
           const error = result.body?.error || { type: 'api_error', code: logBag.error_code, message: logBag.error_message }
           if (useSiwc && protocol === 'openai.responses') {
@@ -1944,6 +2019,7 @@ export async function handleCodexProtocol({
       break
     }
   } finally {
+    kernelLease?.()
     if (activeLeaseId) {
       await releaseActiveLeaseNow({
         outcome: gone.signal.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
@@ -1967,6 +2043,14 @@ export async function handleCodexProtocol({
   logBag.upstream_status = logBag.via === 'codex-siwc' ? siwcProviderStatus(last) : last?.status || 0
   if (logBag.via === 'codex-siwc' && siwcProviderStatus(last) != null && last.headers?.['retry-after']) {
     res.setHeader?.('retry-after', last.headers['retry-after'])
+  }
+  if (last?.status === 503 && logBag.error_code === 'no_capacity' && !preCheck.pin) {
+    const error = makeClientOverload429Error({
+      code: logBag.error_code,
+      retryAfterSec: retryAfterSeconds(last.headers?.['retry-after']),
+    })
+    res.setHeader?.('retry-after', String(error.retryAfterSec))
+    return json(res, error.status, error.body)
   }
   return json(res, last?.status || 502, last?.body || { error: { type: 'api_error', code: 'codex_upstream' } })
 }
@@ -2154,7 +2238,7 @@ function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl,
           error: tok?.error,
           message: 'GPT OAuth 刷新失败，请重新导入凭据',
         })
-        return null
+        return isCodexGrantDead({ status: tok?.status, error_code: tok?.error }) ? { grantDead: true } : null
       }
       if (!isOpenaiCredentialCurrent(auth)) return null
       upsertCodexAccount(projectRoot, vm.id, {
@@ -2244,7 +2328,8 @@ async function postCodexJson({
   const failure = classifyCodexFailure({ status: out.status, body: parseJson(out.text), error: out.error })
   if ((out.status === 401 || out.status === 403) && !failure?.grantDead && !failure?.organizationDisabled && !failure?.proxyEdgeForbidden) {
     const recovered = await refreshSearchAccess(projectRoot, vm, creds.access, { proxyUrl, fetchImpl, refresh, auth })
-    if (recovered && isOpenaiAuthCurrent(recovered.auth)) {
+    if (recovered?.grantDead) return { ...out, grantDead: true }
+    if (recovered?.access && isOpenaiAuthCurrent(recovered.auth)) {
       auth = { ...recovered.auth }
       out = await send(recovered.access, true)
     }

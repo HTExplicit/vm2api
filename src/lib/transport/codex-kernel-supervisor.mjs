@@ -422,6 +422,7 @@ async function ensureCodexKernelOnce(
     forceHealthCheck = false,
     requestLease = null,
     startupRecoveryCheck,
+    reuseHealthy = false,
     leaseId = null,
   } = {},
 ) {
@@ -450,7 +451,7 @@ async function ensureCodexKernelOnce(
   // while exclusive, including legacy kernels without a digest/PID record.
   const stale =
     !stampedBinDigest || shouldRecycleCodexKernel({ wanted, stamped, inFlight, binDigest, stampedBinDigest })
-  if (stale && inFlight <= ownSeat && !isOverlap() && handoverRole() === 'leader') {
+  if (!reuseHealthy && stale && inFlight <= ownSeat && !isOverlap() && handoverRole() === 'leader') {
     const stopped = await stopCodexKernelAndWait(exec)
     if (!stopped.ok) return stopped
   } else if (trackedAlive && !forceHealthCheck && healthCacheTtlMs > 0) {
@@ -477,7 +478,7 @@ async function ensureCodexKernelOnce(
     if (paths.socketPath) fs.unlinkSync(paths.socketPath)
   } catch {}
   const changed = startupRecoveryCheck?.()
-  if (changed) return { ok: false, reason: changed }
+  if (changed) return changed
   clearCodexKernelSocketCache(paths.socketPath)
   invalidateCodexKernelHealthCache(vmId)
   const child = spawn(bin, [paths.configPath], {

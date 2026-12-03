@@ -309,6 +309,12 @@ test('migration 059 onward preserves the published 9102 ledger, browser state an
       '079_openai_session_queue_timeout.sql',
       '080_siwc_completed_billing_tier.sql',
       '081_siwc_allowance_pricing.sql',
+      '082_codex_slot_runtime.sql',
+      '083_scheduler_pool_required_capabilities.sql',
+      '084_optimize_risk_indexes.sql',
+      '085_vm_daily_session_creations.sql',
+      '086_slot_identities_and_credential_lifecycles.sql',
+      '087_refusal_evidence_logs.sql',
     ])
     assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version < '059' ORDER BY version").all(), ledger)
     for (const table of preservedTables)
@@ -637,6 +643,12 @@ test('migrations 054 and 055 preserve a published fork 054 database and do not r
       '079_openai_session_queue_timeout.sql',
       '080_siwc_completed_billing_tier.sql',
       '081_siwc_allowance_pricing.sql',
+      '082_codex_slot_runtime.sql',
+      '083_scheduler_pool_required_capabilities.sql',
+      '084_optimize_risk_indexes.sql',
+      '085_vm_daily_session_creations.sql',
+      '086_slot_identities_and_credential_lifecycles.sql',
+      '087_refusal_evidence_logs.sql',
     ])
     const { risk_review_enabled, body_policy, owner_user_id, ...after } = db
       .prepare('SELECT * FROM api_endpoints WHERE id = ?')
@@ -762,6 +774,12 @@ test('migration 072 upgrades pre-072 crag_shop_orders in place with NULL activat
       '079_openai_session_queue_timeout.sql',
       '080_siwc_completed_billing_tier.sql',
       '081_siwc_allowance_pricing.sql',
+      '082_codex_slot_runtime.sql',
+      '083_scheduler_pool_required_capabilities.sql',
+      '084_optimize_risk_indexes.sql',
+      '085_vm_daily_session_creations.sql',
+      '086_slot_identities_and_credential_lifecycles.sql',
+      '087_refusal_evidence_logs.sql',
     ])
     assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
     const row = db
@@ -799,6 +817,12 @@ test('migration 078 updates existing endpoint policies once and allows rollback 
       '079_openai_session_queue_timeout.sql',
       '080_siwc_completed_billing_tier.sql',
       '081_siwc_allowance_pricing.sql',
+      '082_codex_slot_runtime.sql',
+      '083_scheduler_pool_required_capabilities.sql',
+      '084_optimize_risk_indexes.sql',
+      '085_vm_daily_session_creations.sql',
+      '086_slot_identities_and_credential_lifecycles.sql',
+      '087_refusal_evidence_logs.sql',
     ])
     const policy = db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?')
     assert.equal(policy.get('ep_caller').body_policy, 'caller')

@@ -2402,6 +2402,7 @@ export function createPanelHandler(ctx) {
       }
       validateInferenceWebsocketPatch(body)
       validateGeminiRoutingPatch(body)
+      validateOpenaiApiPatch(body?.openai_api)
       validateQuotaRoutingPatch(body, ctx.routingConfig?.quota)
       validateLoggingRoutingPatch(body, ctx.routingConfig?.logging)
       validateRedactionPatch(body)

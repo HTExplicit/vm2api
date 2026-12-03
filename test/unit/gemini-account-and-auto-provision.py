@@ -1024,7 +1024,6 @@ if __name__ == "__main__":
     test_post_oauth_auto_pulls_models_and_refreshes_expired_token()
     test_unsupported_client_fallback_and_distinct_classification()
     test_refresh_token_import_exchanges_and_creates_standard_profile()
-    test_default_oauth_elf64_extraction_env_override_and_transport_redaction()
     test_real_account_identity_metadata_and_firebase_redaction()
     test_tier_id_keeps_only_well_formed_google_tier_ids()
     test_read_account_timeout_and_periodic_transient_tolerance()

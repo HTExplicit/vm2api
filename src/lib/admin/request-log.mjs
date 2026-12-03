@@ -1205,6 +1205,20 @@ export class RequestLogStore {
     }
     let writeHeadStatus = null
     let writeHeadHeaders = null
+    const captureResponseMetadata = () => {
+      captured.status = res.statusCode || writeHeadStatus || null
+      try {
+        const merged = {}
+        const fromSetHeader = res.getHeaders?.() || {}
+        for (const [k, v] of Object.entries(fromSetHeader)) {
+          if (v === undefined) continue
+          const key = String(k).trim().toLowerCase()
+          if (key) merged[key] = v
+        }
+        if (writeHeadHeaders) Object.assign(merged, writeHeadHeaders)
+        captured.headers = redactHeaders(merged)
+      } catch {}
+    }
     if (typeof res.writeHead === 'function') {
       const writeHead = res.writeHead
       res.writeHead = function tappedWriteHead(statusCode, statusMessage, headers) {
@@ -1217,6 +1231,7 @@ export class RequestLogStore {
         if (Number.isInteger(parsedStatus) && parsedStatus > 0) writeHeadStatus = parsedStatus
         const normalized = normalizeWriteHeadHeaders(rawHeaders)
         if (normalized) writeHeadHeaders = { ...(writeHeadHeaders || {}), ...normalized }
+        captureResponseMetadata()
         return out
       }
     }
@@ -1230,20 +1245,7 @@ export class RequestLogStore {
       take(chunk, encoding)
       return end.call(this, chunk, encoding, cb)
     }
-    res.once('finish', () => {
-      captured.status = res.statusCode || writeHeadStatus || null
-      try {
-        const merged = {}
-        const fromSetHeader = res.getHeaders?.() || {}
-        for (const [k, v] of Object.entries(fromSetHeader)) {
-          if (v === undefined) continue
-          const key = String(k).trim().toLowerCase()
-          if (key) merged[key] = v
-        }
-        if (writeHeadHeaders) Object.assign(merged, writeHeadHeaders)
-        captured.headers = redactHeaders(merged)
-      } catch {}
-    })
+    res.once('finish', captureResponseMetadata)
   }
 
   /**

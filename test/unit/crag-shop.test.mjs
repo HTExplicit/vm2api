@@ -104,6 +104,12 @@ test('new shop migrations preserve existing orders and apply once after the publ
     '079_openai_session_queue_timeout.sql',
     '080_siwc_completed_billing_tier.sql',
     '081_siwc_allowance_pricing.sql',
+    '082_codex_slot_runtime.sql',
+    '083_scheduler_pool_required_capabilities.sql',
+    '084_optimize_risk_indexes.sql',
+    '085_vm_daily_session_creations.sql',
+    '086_slot_identities_and_credential_lifecycles.sql',
+    '087_refusal_evidence_logs.sql',
   ])
   assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version < '061' ORDER BY version").all(), ledger)
   for (const old of before) {

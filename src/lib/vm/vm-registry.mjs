@@ -502,7 +502,7 @@ export function persistCodexUsage(
       now,
     })
   } else {
-  atomicWriteJson(file, vm, { mode: 0o600 })
+    atomicWriteJson(file, vm, { mode: 0o600 })
     if (store) {
       store.put(vmId, buildCodexRuntimeFromVm(vm, { now }), {
         critical: Boolean(limitedUntil || quotaExceeded),
@@ -522,6 +522,9 @@ export function persistCodexUsage(
  */
 export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), policy = null } = {}) {
   if (!projectRoot || !vm?.id) return { action: 'keep', reason: null, changed: false }
+  const store = getActiveCodexRuntimeStore()
+  const bypassVmJson = store?.shouldBypassVmJsonHotWrite?.()
+  if (bypassVmJson) vm = store.mergeVm(vm)
   const ev = evaluateCodexQuotaSchedule(vm, now, policy)
   const file = path.join(projectRoot, 'vms', `${vm.id}.json`)
   const leftover = isLeftoverQuotaScheduleOff(vm)
@@ -541,8 +544,19 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
     ) {
       return { ...ev, changed: false }
     }
-    if (clearUntil) clearVmQuotaRestriction(file)
-    const next = markVmRestriction(file, { until, reason: ev.reason })
+    let next
+    if (bypassVmJson) {
+      store.noteVmJsonWriteAvoided(1)
+      store.patch(vm.id, vm, (draft) => {
+        draft.temp_unschedulable_until_ms = untilMs > now ? untilMs : null
+        draft.temp_unschedulable_reason = ev.reason
+      }, { critical: true, now })
+      next = vm
+      setVmTempPark(next, { until, reason: ev.reason, now })
+    } else {
+      if (clearUntil) clearVmQuotaRestriction(file)
+      next = markVmRestriction(file, { until, reason: ev.reason })
+    }
     let changed = !!next
     if (next) {
       vm.claude = next.claude
@@ -557,7 +571,20 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
     return { ...ev, action: leftover ? 'restore' : 'restrict', changed }
   }
   if (ev.action === 'clear' || ev.action === 'enable') {
-    const next = clearVmQuotaRestriction(file)
+    let next
+    if (bypassVmJson) {
+      if (isQuotaParkReason(readVmTempPark(vm, { now }).reason)) {
+        store.noteVmJsonWriteAvoided(1)
+        store.patch(vm.id, vm, (draft) => {
+          draft.temp_unschedulable_until_ms = null
+          draft.temp_unschedulable_reason = null
+        }, { critical: true, now })
+        next = vm
+        clearVmTempPark(next)
+      }
+    } else {
+      next = clearVmQuotaRestriction(file)
+    }
     if (next) {
       vm.claude = next.claude
       delete vm.temp_unschedulable_until

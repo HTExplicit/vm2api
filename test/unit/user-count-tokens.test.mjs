@@ -976,15 +976,16 @@ test('L2-12: GET /v1/usage?platform=openai routes through Rust explainDispatch, 
       dataplane: 'wrap',
       status: 'running',
       schedulable: true,
+      has_token: true,
       policy: { maxConcurrency: 4, concurrencyOverride: true, priority },
       codex: {
         plan_type: 'plus',
         has_access: true,
-        usage: {
-          primary_used_percent: primaryPct,
-          primary_window_minutes: 300,
-          secondary_used_percent: 12,
-          secondary_window_minutes: 10080,
+        extra: {
+          codex_primary_used_percent: primaryPct,
+          codex_primary_window_minutes: 300,
+          codex_secondary_used_percent: 12,
+          codex_secondary_window_minutes: 10080,
         },
       },
     }

@@ -1409,6 +1409,7 @@ test('P1-1 + P1-2 + P2-2: credential/clear preserves 3-OS opt-in (no legacy down
     const handlePanel = createPanelHandler({
       cfg: { paths: { project: root, data: root } },
       routingConfig: { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } },
+      telemetryOps: { retire: async () => ({ ok: true, running: false }) },
       readBody: async () => nextBody,
       requireAuth(req) {
         req.panelUser = 'admin'

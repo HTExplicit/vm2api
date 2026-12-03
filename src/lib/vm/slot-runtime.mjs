@@ -250,6 +250,7 @@ async function ensureSlotInferenceRuntimeAdmitted(vm, projectRoot, opts) {
     const kernel = await start(slotExec(projectRoot, vm), {
       timeoutMs: opts.timeoutMs,
       startupRecoveryCheck: opts.startupRecoveryCheck,
+      reuseHealthy: opts.ensureKernel === true || Boolean(opts.startupRecoveryCheck),
     })
     if (kernel?.skipped) return { ...kernel, engine: 'codex' }
     if (!kernel?.ok) {

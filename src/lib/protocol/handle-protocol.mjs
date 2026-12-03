@@ -811,7 +811,12 @@ export function createHandleProtocol(deps) {
     const details = result?.explain || result?.body?.error?.details || {}
     const policyRefusal = Boolean(!opaqueCrag429 && logBag.risk_upstream_reason)
     const mapped = policyRefusal
-      ? upstreamRiskClientError(logBag.risk_upstream_reason, logBag.risk_request_id)
+      ? upstreamRiskClientError(
+          logBag.risk_upstream_reason,
+          logBag.risk_request_id,
+          logBag._riskPolicy,
+          logBag._riskPunishment,
+        )
       : result?.via === 'redaction'
         ? makeError({
             type: result.status === 413 ? ErrorType.INVALID_REQUEST : ErrorType.API,
