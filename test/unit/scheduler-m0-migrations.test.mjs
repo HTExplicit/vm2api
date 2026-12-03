@@ -938,6 +938,14 @@ test('PostgreSQL 012 backfills body policies and 014 preserves the published led
     '015_openai_session_queue_timeout.sql',
     '016_siwc_completed_billing_tier.sql',
     '017_siwc_allowance_pricing.sql',
+    '018_codex_slot_runtime.sql',
+    '019_scheduler_pool_required_capabilities.sql',
+    '020_pg_perf_indexes_notx.sql',
+    '021_dashboard_agg_metrics.sql',
+    '022_optimize_risk_and_jev_indexes.sql',
+    '023_vm_daily_session_creations.sql',
+    '024_slot_identities_and_credential_lifecycles.sql',
+    '025_refusal_evidence_logs.sql',
   ])
   const column = await pool.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'usage_logs' AND column_name = 'completed_billing_tier'`)

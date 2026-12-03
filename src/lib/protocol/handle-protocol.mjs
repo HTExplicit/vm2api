@@ -2966,7 +2966,7 @@ export function createHandleProtocol(deps) {
       ctx = applyIntercept(cfg.intercept.rules, 'before_upstream', ctx)
       if (route?.kind === 'model') ctx.body = { ...ctx.body, model: validateOfficialModel(route.target).model }
     }
-    if (apiOpenAI) {
+    if (apiOpenAI && accountApiBackend) {
       return runApiBackend({
         req,
         res,

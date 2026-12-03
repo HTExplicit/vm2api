@@ -277,9 +277,9 @@ function isAbortReadError(signal, error) {
 // A downstream close aborts the request signal and destroys the upstream response. That read failure
 // is a cancellation, not an upstream error: stop reading and let the caller report what was observed
 // (a complete stream stays verified; an incomplete one stays incomplete).
-async function readLinesUntilAbort(signal, stream, onLine) {
+async function readLinesUntilAbort(signal, stream, onLine, restorer = null) {
   try {
-    await readApiSseLines(stream, onLine)
+    await readApiSseLines(stream, onLine, restorer)
   } catch (error) {
     if (!isAbortReadError(signal, error)) throw error
   }
@@ -902,7 +902,9 @@ async function runApiAttemptBody({
         error: {
           ...(requestContext ? payload?.error : {}),
           ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
-          ...(!requestContext && (contentCode || upstreamCode) ? { code: contentCode || upstreamCode } : {}),
+          ...(!requestContext && (contentCode || ((status === 400 || dispatchedKey.source_account_id) && upstreamCode))
+            ? { code: contentCode || upstreamCode }
+            : {}),
           type: requestContext ? payload?.error?.type || 'api_error' : 'api_error',
           message: String(message).slice(0, 300),
         },
@@ -961,7 +963,8 @@ async function runApiAttemptBody({
   let streamedUsage = null
   const readUpstreamLines = async (onLine) => {
     try {
-      await readApiSseLines(
+      await readLinesUntilAbort(
+        signal,
         upstream,
         async (line, receivedAt) => {
           line = restoreToolNamesInSSELine(line, toolNames)
@@ -1253,7 +1256,8 @@ async function runOpenAIResponsesUpstream({
   }
 
   try {
-    await readApiSseLines(
+    await readLinesUntilAbort(
+      signal,
       upstream,
       async (line, receivedAt) => {
         if (conversionError) return

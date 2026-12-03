@@ -8,7 +8,6 @@ import {
   selectKernelAsset,
   selectCliNodeAsset,
   fetchKernelReleaseMetadata,
-  listKernelReleaseVersions,
   selectReleaseAsset,
   CRAG_V2_RELEASE_ASSET,
 } from '../../src/lib/admin/release-kernel.mjs'
@@ -369,12 +368,12 @@ test('downloadReleaseKernel treats absent cc-node and kin-kernel-crag as optiona
           {
             name: 'kin-kernel',
             size: elf.length,
-            url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/1',
+            url: "https://api.github.com/repos/"+GITHUB_REPO+"/releases/assets/1",
           },
           {
             name: 'cli-node',
             size: elf.length,
-            url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/2',
+            url: "https://api.github.com/repos/"+GITHUB_REPO+"/releases/assets/2",
           },
         ],
       })
@@ -400,12 +399,12 @@ test('downloadReleaseKernel treats absent cc-node and kin-kernel-crag as optiona
             {
               name: 'kin-kernel',
               size: elf.length,
-              url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/1',
+              url: "https://api.github.com/repos/"+GITHUB_REPO+"/releases/assets/1",
             },
             {
               name: 'cli-node',
               size: elf.length,
-              url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/2',
+              url: "https://api.github.com/repos/"+GITHUB_REPO+"/releases/assets/2",
             },
             { name: 'cc-node', size: 16, url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/3' },
           ],
@@ -421,7 +420,7 @@ test('downloadReleaseKernel treats absent cc-node and kin-kernel-crag as optiona
 
 test('explicit -legacy CRAG tags resolve cleanly without changing default listings', async () => {
   const assets = [
-    { name: CRAG_V2_RELEASE_ASSET, size: 10, url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/1' },
+    { name: CRAG_V2_RELEASE_ASSET, size: 10, url: "https://api.github.com/repos/"+GITHUB_REPO+"/releases/assets/1" },
   ]
   const fetchImpl = async () =>
     Response.json([

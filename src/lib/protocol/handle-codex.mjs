@@ -9,7 +9,7 @@ import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
-import { getVm, listVms, persistCodexUsage, summarizeVm, syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
+import { getVm, listVms, markUnschedulable, persistCodexUsage, summarizeVm, syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
 import { listVmRecordFiles, readJsonCached } from '../vm/vm-file.mjs'
 import { readCodexSiwc, sameSiwcOwner } from '../vm/codex-siwc-store.mjs'
 import { siwcFailedResponseEvent, siwcRequestProblem, streamSiwcResponses } from '../transport/siwc-responses.mjs'
@@ -78,6 +78,7 @@ import {
 } from './codex-models.mjs'
 import { codexScopedSlots } from './codex-client-catalog.mjs'
 import {
+  classifyCodexFailure,
   codexAdmissionBlock, codexMaxSessions, codexSlotAllowsModel, isCodexFailoverError,
   siwcUltrafastModel, siwcAllowsServiceTier, siwcUltrafastError,
 } from '../pool/codex-slot-pool.mjs'
@@ -2224,7 +2225,8 @@ async function postCodexJson({
   }
   if (!creds.access && !creds.refresh) return { status: 0, error: 'no_oauth_token' }
   let out = creds.access ? await send(creds.access) : { status: 401 }
-  if (out.status === 401 || out.status === 403) {
+  const failure = classifyCodexFailure({ status: out.status, body: parseJson(out.text), error: out.error })
+  if ((out.status === 401 || out.status === 403) && !failure?.grantDead && !failure?.organizationDisabled && !failure?.proxyEdgeForbidden) {
     const recovered = await refreshSearchAccess(projectRoot, vm, creds.access, { proxyUrl, fetchImpl, refresh, auth })
     if (recovered && isOpenaiAuthCurrent(recovered.auth)) {
       auth = { ...recovered.auth }
@@ -2244,16 +2246,18 @@ function isSearchFailover(out) {
 }
 
 export function parkCodexGrantDeadIfHit(projectRoot, vmId, last) {
-  if (Number(last?.status) !== 401) return
-  const parsed = parseJson(last.text)
-  if (!isCodexGrantDead({ ok: false, status: last.status, body: parsed || null })) return
-  try {
+  const body = last?.body || parseJson(last?.text)
+  const status = Number(last?.status) || 0
+  const cls = classifyCodexFailure({ ok: status < 400, status, body, error: last?.error, grantDead: last?.grantDead })
+  if (last?.auth && !isOpenaiCredentialCurrent(last.auth)) return cls
+  const reason = body?.error?.message || body?.error?.code || null
+  if (cls?.grantDead) {
     persistCodexCredentialState(projectRoot, vmId, { error: 'oauth_revoked' })
-    markCodexGrantDead(projectRoot, vmId, {
-      description: parsed?.error?.message || parsed?.error?.code || null,
-      status: last.status,
-    })
-  } catch {}
+    markCodexGrantDead(projectRoot, vmId, { description: reason, status })
+  } else if (cls?.organizationDisabled) {
+    markUnschedulable(projectRoot, vmId, 'organization_disabled', { message: reason, upstream: status })
+  }
+  return cls
 }
 
 function parseJson(text) {
@@ -2579,6 +2583,11 @@ export async function handleCodexSearch({
     logBag.error_code = payload?.error?.code || `upstream_${last.status}`
   }
   const responseBody = redaction ? await restoreJsonValue(payload, redaction) : payload
+  if (last.status === 503 && !preCheck.pin) {
+    const retry = retryAfterSeconds(last.headers?.['retry-after']) || 1
+    res.setHeader?.('retry-after', String(retry))
+    return json(res, 429, responseBody)
+  }
   return json(res, last.status, responseBody)
 }
 
@@ -2932,5 +2941,10 @@ export async function handleCodexImages({
     logBag.image_usage = payload.usage
   }
   const responseBody = redaction ? await restoreJsonValue(payload, redaction) : payload
+  if (last.status === 503 && !preCheck.pin) {
+    const retry = retryAfterSeconds(last.headers?.['retry-after']) || 1
+    res.setHeader?.('retry-after', String(retry))
+    return json(res, 429, responseBody)
+  }
   return json(res, last.status, responseBody)
 }

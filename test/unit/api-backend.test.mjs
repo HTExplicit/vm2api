@@ -50,7 +50,7 @@ import {
   isOpenAIResponsesCommitEvent,
   resolveInferenceBackend,
   messagesUrl,
-  runApiInference,
+  runApiInference as runSelectedApiInference,
 } from '../../src/lib/pool/api-protocol.mjs'
 import { OFFICIAL_CLAUDE_CLI_UA } from '../../src/lib/identity/vm-identity.mjs'
 import { createClaudeMessageAssembler, applyClaudeSSELineToMessage } from '../../src/lib/protocol/convert.mjs'
@@ -59,6 +59,17 @@ import { classifierFixture } from '../fixtures/auto-mode.mjs'
 import { classifyClaudeRequestPurpose } from '../../src/lib/protocol/request-purpose.mjs'
 import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
 import { publishRedactionForTests } from '../../src/lib/redaction/runtime.mjs'
+
+function runApiInference(options) {
+  const { scheduler } = options
+  if (!options.picked && typeof scheduler?.pick === 'function') {
+    const model = (options.nativeResponsesBody || options.convertedBody)?.model || options.inbound?.model || ''
+    const picked = scheduler.pick(model, Date.now(), options.scope)
+    const matchEndpoints = scheduler.matchEndpoints || scheduler.pick.bind(scheduler)
+    return runSelectedApiInference({ ...options, picked, scheduler: { ...scheduler, matchEndpoints } })
+  }
+  return runSelectedApiInference(options)
+}
 
 const unixTest = process.platform === 'win32' ? test.skip : test
 

@@ -377,27 +377,8 @@ test('panel upgrade preserves unmigrated SQLite installs instead of flipping the
   }
 })
 
-test('panel upgrade runs unified vm-maintain remediation when present and fails if remediation fails', async () => {
-  const okRun = await runUpgrade({ source: false, env: { HAS_VM_MAINTAIN: '1' } })
-  assert.equal(okRun.code, 0, okRun.stderr)
-  const maintainCall = okRun.calls.find(
-    (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/vm-maintain.mjs'),
-  )
-  assert.ok(maintainCall, 'expected vm-maintain.mjs call after fleet-services.mjs')
-  assert.deepEqual(maintainCall.slice(0, 7), [
-    'exec',
-    'custom-control',
-    'node',
-    '/opt/vm2api/scripts/vm-maintain.mjs',
-    '/opt/vm2api',
-    '--apply',
-    '--components=inventory,config,disk,runtime,circuit',
-  ])
-
-  const failRun = await runUpgrade({
-    source: false,
-    env: { HAS_VM_MAINTAIN: '1', FAIL_VM_MAINTAIN: '1' },
-  })
-  assert.equal(failRun.code, 1)
-  assert.match(failRun.stderr, /VM maintenance\/disk remediation failed/)
+test('panel upgrade leaves slot maintenance explicit', async () => {
+  const run = await runUpgrade({ source: false, env: { HAS_VM_MAINTAIN: '1' } })
+  assert.equal(run.code, 0, run.stderr)
+  assert.equal(run.calls.some((args) => args.includes('/opt/vm2api/scripts/vm-maintain.mjs')), false)
 })
