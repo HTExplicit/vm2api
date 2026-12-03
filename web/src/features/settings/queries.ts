@@ -159,6 +159,7 @@ export function healthProbeQueryOptions() {
     queryKey: ['panel', 'health-probe'] as const,
     queryFn: () => api<HealthProbePayload>('/api/panel/health-probe'),
     refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
   })
 }
 
@@ -212,9 +213,9 @@ export type GeminiDaemonShardView = {
   capacity: number
   account_count: number
   account_ids: string[]
-  active_slots: number
-  idle_slots: number
-  total_slots: number
+  active_slots: number | null
+  idle_slots: number | null
+  total_slots: number | null
   circuit_open_accounts: number
   shm_enabled: boolean
   shm_ring_stats: GeminiShmRingStats | null
@@ -232,8 +233,8 @@ export type GeminiDaemonStatus = {
   planned_shards?: number
   authorized_oauth_accounts?: number
   total_accounts?: number
-  total_active_slots?: number
-  total_idle_slots?: number
+  total_active_slots?: number | null
+  total_idle_slots?: number | null
   shm_ring_stats?: GeminiShmRingStats | null
   shards: GeminiDaemonShardView[]
 }
@@ -243,5 +244,29 @@ export function geminiDaemonStatusQueryOptions() {
     queryKey: ['panel', 'gemini', 'daemon-status'] as const,
     queryFn: () => api<GeminiDaemonStatus>('/api/panel/gemini/daemon-status'),
     refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+  })
+}
+
+export type GeminiConfig = {
+  ok?: boolean
+  telemetry_enabled: boolean
+  default_platform?: string
+  fallback_geos?: string[]
+}
+
+export const GEMINI_CONFIG_KEY = ['panel', 'gemini', 'config'] as const
+
+export function geminiConfigQueryOptions() {
+  return queryOptions({
+    queryKey: GEMINI_CONFIG_KEY,
+    queryFn: () => api<GeminiConfig>('/api/panel/gemini/config'),
+  })
+}
+
+export function patchGeminiConfig(telemetry_enabled: boolean) {
+  return api<GeminiConfig>('/api/panel/gemini/config', {
+    method: 'PATCH',
+    body: JSON.stringify({ telemetry_enabled }),
   })
 }

@@ -1,6 +1,6 @@
 # 版本与构建
 
-git 里只有源码。`bin/`、`web/dist`、`share/crag` 与 `share/wrap-cli` 里的 ELF / glibc 都不进 git：
+git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share/wrap-cli` 里的 ELF / glibc / 客体系统资产都不进 git：
 
 - `web/dist`、`kin-api-kernel`、`kin-redact` 、`kin-egress` 与 `kin-scheduler` 在最终控制面镜像内从 fork 源码构建。`kin-egress` 保留 fork 的出口逻辑并包含 HTTP CONNECT 支持。
 - 其余 linux amd64 kernel / helper、Claude CLI、完整签名加密 CRAG native v2 包与 glibc shim 由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 固定。清单的 `release` 指向已公开、不可变的 payload Release，可独立于应用版本；`npm run fetch:payload` 与镜像构建使用同一清单，校验失败即停止。
@@ -18,9 +18,7 @@ git 里只有源码。`bin/`、`web/dist`、`share/crag` 与 `share/wrap-cli` �
 
 ## Codex 组件版本与历史资产
 
-Codex kernel `0.1.2` 是组件版本，不是应用版本；从 `v1.4.071` 起随完整应用清单、Release 和镜像交付。私有源码不进入公开 git，来源与工具链见 [0.1.2 构建记录](releases/codex-kernel-v0.1.2.json)。
-
-历史 `codex-kernel-v0.1.1` / `codex-kernel-v0.1.2` 的三个组件资产保持不变，作为可校验的来源记录，不作为完整应用升级的替代方案。正常升级使用应用 `v*` Release；不要把只替换 `bin/kin-codex-kernel` 当作完整部署。VM Analytics 的槽内身份采集、开关和出口边界见 [OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
+Codex kernel `0.4.10` 是组件版本（对应 `payload-2026.11.29-codex-kernel-0.4.10`），不是应用版本；随完整应用清单、Release 和镜像交付。私有源码不进入公开 git；早期历史 `codex-kernel-v0.1.1` / `codex-kernel-v0.1.2`（见 [0.1.2 构建记录](releases/codex-kernel-v0.1.2.json)）资产保持不变，作为历史可校验记录，不作为完整应用升级替代方案。正常升级使用应用 `v*` Release；不要把只替换 `bin/kin-codex-kernel` 当作完整部署。VM Analytics 的槽内身份采集、开关和出口边界见 [OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
 
 ## 版本怎么记
 
@@ -74,7 +72,7 @@ install -m 755 kin-kernel kin-egress kin-worker kin-codex-kernel kin-oauth-auth 
 
 然后按 [DEPLOY.md](DEPLOY.md) 指环境变量。槽进程不是 root：权限必须是 `755`，不要 `700`。
 
-控制面镜像：`docker compose -f docker-compose.yml -f docker-compose.build.yml build` 在镜像内编控制台与 Go helper 并下载 payload，构建机需要能访问 GitHub Release（见 [DEPLOY.md](DEPLOY.md#docker-compose)）。槽位 `kin-os/*` 首次启动编 ubuntu，或 `node docker/kin-os/build.mjs`；KVM 槽编 `kin-kvm-*`，或 `node docker/kin-kvm/build.mjs`。
+控制面镜像：`docker compose -f docker-compose.yml -f docker-compose.build.yml build` 在镜像内编控制台与开源 Go/Rust 控制面组件并下载 payload（带 `--skip-os`），构建机需要能访问 GitHub Release（见 [DEPLOY.md](DEPLOY.md#安装)）。槽位 `kin-os/*` 首次启动编 ubuntu，或 `node docker/kin-os/build.mjs`；KVM 槽编 `kin-kvm-*`，或 `node docker/kin-kvm/build.mjs`。
 
 ## 本机构建
 
@@ -89,7 +87,7 @@ npm run build:scheduler   # bin/kin-scheduler（Rust 1.86+，等价于 cd schedu
 npm run build:web         # web/dist
 ```
 
-`bin/kin-scheduler` 不随 `deploy/payload.json` 或 GitHub Release 附件分发：Docker 部署由镜像多阶段构建自动编入并在启动时同步到 `bin/kin-scheduler`；本机 Node / systemd 部署必须先运行 `npm run build:scheduler`（或自行执行 `cd scheduler && cargo build --release --locked --bin kin-scheduler` 并复制到 `bin/kin-scheduler`，也可用 `KIN_SCHEDULER_BIN` 指定绝对路径）。缺少可执行 `kin-scheduler` 时，全部推理数据面按 fail-closed 返回 `503`（`/health` 仍返回 `200`）。
+`bin/kin-scheduler`、`bin/kin-api-kernel`、`bin/kin-redact` 与 `bin/kin-proto-front` 为开源自编控制面二进制，不随 `deploy/payload.json` 或 GitHub Release 附件分发：Docker 部署由镜像多阶段构建自动编入并在启动时同步到 `bin/`；本机 Node / systemd 部署必须先按上文自编（也可用 `KIN_SCHEDULER_BIN`、`KIN_API_KERNEL_BIN`、`KIN_REDACT_BIN`、`KIN_PROTO_FRONT_BIN` 指定绝对路径）。缺少可执行 `kin-scheduler` 时，全部推理数据面按 fail-closed 返回 `503`（`/health` 仍返回 `200`）。
 
 格式：和 CI 同一套，全文 LF。说明见 [FORMAT.md](FORMAT.md)。
 
@@ -101,23 +99,21 @@ npm run format:check
 本机调试可编译 Go helper。`kin-egress` 不在下载清单内；重编清单内的其他 helper 会使 `fetch:payload --check` 失败，正式发行须按上文固定来源，不能混入本地调试产物：
 
 ```bash
-CGO_ENABLED=0 go build -trimpath -o bin/kin-egress ./worker/cmd/kin-egress
-CGO_ENABLED=0 go build -trimpath -o bin/kin-slot-gate ./worker/cmd/kin-slot-gate
-CGO_ENABLED=0 go build -trimpath -o bin/kin-worker ./worker/cmd/kin-worker
+npm run build:egress      # bin/kin-egress
+npm run build:gate        # bin/kin-slot-gate
+npm run build:worker      # bin/kin-worker
 pnpm -C web build
 ```
 
-`kin-worker` 不带参数会退出（hop 已删）。只要：
-
-```bash
-kin-worker telemetry --config /path/to/worker.json
-```
+`kin-worker` 保留 OAuth 与探测子命令，已不再承担 `/v1/messages` hop。
 
 ## 验证
 
 ```bash
-npm test                  # unit + worker Go（egress / proxy / config / telemetry）
-npm run test:web          # 要先 pnpm -C web install
+npm run test:ci           # 后端 13 套核心单测
+npm test                  # 后端全量单测 + npm run test:go（worker & protofront）
+pnpm -C web test:ci       # 前端 9 套核心单测
+npm run test:web          # 前端全量单测（要先 pnpm -C web install）
 node --check src/server.mjs
 ```
 
@@ -125,9 +121,9 @@ CI（`.github/workflows/test.yml`）在 main push / PR 上运行，也可手动�
 
 ## 升级一台已部署的机
 
-升 **v1.2.22**：更新控制面和槽内 kernel；一键更新会自动同步且不会 `docker rm` 槽。步骤见 [DEPLOY.md · 已部署机升级到 1.2.22](DEPLOY.md#已部署机升级到-1222)。
+生产环境推荐使用 `deploy/install.sh upgrade`（同时覆盖控制面、Gemini 宿主、CRAG 默认更新 `update-crag.mjs` 与 `wrap-cli` 同步）或面板一键更新（`scripts/panel-upgrade.sh` 重建控制面后调用无参 `scripts/fleet-services.mjs` 同步 `wrap-cli` 与 telemetry 并运行 `scripts/vm-maintain.mjs`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`）。详细步骤与注意事项见 [DEPLOY.md](DEPLOY.md)。
 
-**Compose（其它版本通用）**
+**Compose（通用）**
 
 ```bash
 cd /opt/vm2api
@@ -141,7 +137,7 @@ curl -sS --noproxy '*' http://127.0.0.1:8787/health
 **本机 Node + systemd**
 
 1. `git pull` 或检出目标 tag。
-2. `npm ci`；`pnpm -C web install --frozen-lockfile && npm run build:web`；`npm run build:egress && npm run build:worker`；`npm run build:scheduler`（需 Rust / Cargo 1.86+；缺少 `bin/kin-scheduler` 时全部推理数据面按 fail-closed 返回 `503`）。
+2. `npm ci`；`pnpm -C web install --frozen-lockfile && npm run build:web`；`npm run build:scheduler && npm run build:proto-front` 并编译 `bin/kin-api-kernel`、`bin/kin-redact`（缺少 `bin/kin-scheduler` 时全部推理数据面按 fail-closed 返回 `503`）。
 3. `npm run fetch:payload` 换 `bin/` 和 `share/` ELF，再调用 `POST /api/panel/wrap-cli/sync` 并传 `{"restart":true}`。同步优先 `bin/kin-kernel`。
 4. `node --check src/server.mjs`。
 5. `systemctl restart vm2api` **一次**。确认 `/health`。

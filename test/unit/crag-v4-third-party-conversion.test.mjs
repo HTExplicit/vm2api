@@ -1255,11 +1255,8 @@ test('V12: auto_mode_classifier rejects bare UA / unanchored billing spoofs and 
     },
   }
   const vm = { id: 'vm-v12', node_id: 'node-1', dataplane: 'wrap', official_cc_inference: 'cli-hop' }
-  const invoke = createProtocolHarness(t, {
-    routing,
-    vm,
-    health: makeCragHealth(HEADLESS_V4_CAPS),
-  })
+  const health = makeCragHealth(HEADLESS_V4_CAPS, { classifier_request_context: true })
+  const invoke = createProtocolHarness(t, { routing, vm, health })
 
   // 1. Bare claude-cli UA spoof -> NOT classified as auto_mode_classifier
   const bareSpoof = await invoke({
@@ -1300,7 +1297,7 @@ test('V12: auto_mode_classifier rejects bare UA / unanchored billing spoofs and 
   // 3. Strictly verified direct official CC -> IS classified as auto_mode_classifier
   const sessionId = '22222222-2222-4222-8222-222222222222'
   const deviceId = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'
-  const verifiedCc = await invoke({
+  const verifiedRequest = {
     body: {
       model: 'claude-sonnet-4-6',
       max_tokens: 64,
@@ -1326,13 +1323,48 @@ test('V12: auto_mode_classifier rejects bare UA / unanchored billing spoofs and 
       'x-stainless-timeout': '600',
       'x-claude-code-session-id': sessionId,
     },
-  })
+  }
+  const verifiedCc = await invoke(verifiedRequest)
   assert.equal(verifiedCc.res.status, 200, JSON.stringify(verifiedCc.res.body))
   assert.deepEqual(verifiedCc.captured[0].attemptMeta.requestContext, {
     purpose: 'auto_mode_classifier',
     format: 'xml',
   })
   assert.equal(verifiedCc.captured[0].attemptMeta.officialTraffic, true)
+  // Same cached policy and project instructions, different action in each review.
+  const cache_control = { type: 'ephemeral', ttl: '1h' }
+  const cachedText = (text) => ({ type: 'text', text, cache_control })
+  for (const command of ['pwd', 'date']) {
+    const body = {
+      ...verifiedRequest.body,
+      system: [cachedText(securityPrompt)],
+      messages: [
+        { role: 'user', content: [cachedText('Fixture project instructions')] },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '<transcript>\n' },
+            cachedText(JSON.stringify({ Bash: command }) + '\n'),
+            cachedText('{"user":"fixture follow-up"}\n'),
+            { type: 'text', text: '</transcript>' },
+          ],
+        },
+      ],
+    }
+    const { res, captured } = await invoke({ ...verifiedRequest, body })
+    assert.equal(res.status, 200)
+    const { attemptMeta, hopBody } = captured[0]
+    assert.equal(attemptMeta.requestContext?.purpose, 'auto_mode_classifier')
+    assert.equal(attemptMeta.cragPrint, false)
+    const { gated } = prepareWorkerPayload({
+      ...attemptMeta,
+      body: hopBody,
+      exec: { vm, workerStatus: health },
+      reqHeaders: verifiedRequest.headers,
+    })
+    assert.deepEqual(gated.system, body.system)
+    assert.deepEqual(gated.messages, body.messages)
+  }
 })
 
 test('claude_code_only gate passes rawBodyBytes and rejects forged static cch=12345', async (t) => {
@@ -1474,10 +1506,15 @@ test('P0 regression: relayed/third-party role=system tool_addition/tool_removal 
   assert.equal(out.messages[0].content[0].type, 'tool_addition')
   assert.equal(out.messages[0].content[0].tool.definition.name, 'mcp__lookup_doc')
 
-  // Relocated third-party text landed in the first user turn (never left inside role:system)
+  // Leading third-party text landed in the first user turn (never left inside role:system); the
+  // mid-conversation text joined the user turn before its system turn, leaving the first turn untouched (#2204)
   const firstUser = out.messages.find((m) => m.role === 'user')
   assert.ok(JSON.stringify(firstUser).includes('relayed third-party system note'))
-  assert.ok(JSON.stringify(firstUser).includes('Mid-turn third-party prose'))
+  assert.equal(JSON.stringify(firstUser).includes('Mid-turn third-party prose'), false)
+  const toolResultTurn = out.messages.find(
+    (m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((b) => b?.type === 'tool_result'),
+  )
+  assert.ok(JSON.stringify(toolResultTurn).includes('Mid-turn third-party prose'))
 
   // Mid-conversation system turn kept tool_removal, clear_at, and output_config in place
   const midSystem = out.messages.find(
@@ -1488,4 +1525,209 @@ test('P0 regression: relayed/third-party role=system tool_addition/tool_removal 
   assert.deepEqual(midSystem.output_config, { effort: 'high' })
   assert.equal(midSystem.content[0].tool.name, 'mcp__lookup_doc')
   assert.equal(res.captured[0].attemptMeta.toolNames.mcp__lookup_doc, 'lookup_doc')
+})
+
+test('L1-08: cli-node 0-inject preserves third-party mid-conversation role=system ONLY when gated by capability or toggle and logs hop_meta', async (t) => {
+  const { EventEmitter } = await import('node:events')
+  const runCliNodeZero = async ({ compat = {}, capabilities = [] } = {}) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'l108-cli-node-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    clearRustHealthCache()
+    t.after(() => clearRustHealthCache())
+
+    const routing = {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: 'zero',
+        official_cc_passthrough: false,
+        claude_code_only: false,
+        ...compat,
+      },
+    }
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+
+    const vm = { id: 'vm-l108-cli', node_id: 'node-1', dataplane: 'wrap', official_cc_inference: 'cli-hop' }
+    const health = {
+      ok: true,
+      ready: true,
+      status: 'ready',
+      cli_pid: 22222,
+      ready_slots: 10,
+      runtime_variant: 'cli-node',
+      capabilities,
+    }
+    const exec = { vmId: vm.id, vm, homeDir: root, workerStatus: health }
+    rememberRustHealth(exec, { ok: true, health })
+
+    const scheduler = {
+      async selectAndReserve() {
+        return { ok: true, vmId: vm.id, accountId: vm.id, vm, exec, release() {} }
+      },
+      markSuccess() {},
+      markCooldown() {},
+      releaseAccountSessions() {},
+    }
+    const schedulerRuntime = createFailoverMockSchedulerRuntime({ scheduler })
+    const runner = new FailoverRunner({
+      scheduler,
+      schedulerRuntime,
+      config: { max_same_account_retries: 0 },
+    })
+
+    const captured = []
+    let finishedLog = null
+    const res = Object.assign(new EventEmitter(), {
+      headersSent: false,
+      statusCode: 0,
+      status: 0,
+      headers: {},
+      body: null,
+      chunks: [],
+      writableEnded: false,
+      destroyed: false,
+      setHeader(k, v) {
+        res.headers[String(k).toLowerCase()] = v
+      },
+      writeHead(status, h = {}) {
+        res.statusCode = status
+        res.status = status
+        res.headersSent = true
+        for (const [k, v] of Object.entries(h)) res.headers[String(k).toLowerCase()] = v
+      },
+      write(chunk) {
+        res.headersSent = true
+        res.chunks.push(String(chunk))
+        return true
+      },
+      end(chunk) {
+        if (chunk) res.write(chunk)
+        res.headersSent = true
+        res.writableEnded = true
+        res.emit('finish')
+        res.emit('close')
+      },
+    })
+
+    const handler = createHandleProtocol({
+      json(_res, status, payload) {
+        res.status = status
+        res.statusCode = status
+        res.body = payload
+        res.end()
+        return payload
+      },
+      writeSSEHeaders() {},
+      readBody: async () => ({
+        model: 'claude-opus-5-5',
+        max_tokens: 1024,
+        stream: false,
+        system: [{ type: 'text', text: 'Caller top-level instruction.' }],
+        messages: [
+          { role: 'user', content: 'Hello' },
+          { role: 'assistant', content: 'Hi' },
+          { role: 'system', content: 'Preserve me as mid-turn system role.' },
+          { role: 'user', content: 'Continue' },
+        ],
+      }),
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 2 * 1024 * 1024, upstream_timeout_ms: 2000 },
+        paths: { data: root, project: root },
+      },
+      vms: [vm],
+      requestLog: {
+        start: () => ({ request_id: 'l108-cli-req' }),
+        finish(_ctx, entry) {
+          finishedLog = entry
+        },
+      },
+      stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+      accountQuota: { ingestHeaders() {} },
+      apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+      apiScheduler: {},
+      apiEndpointStore: {},
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: routing,
+      groupsRepo: { rateMultiplier: () => 1 },
+      failoverRunner: {
+        run(opts) {
+          return runner.run({
+            ...opts,
+            async callAttempt(callCtx) {
+              captured.push(structuredClone(callCtx.body))
+              return {
+                ok: true,
+                status: 200,
+                terminalState: 'verified',
+                body: {
+                  id: 'msg_l108_ok',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'claude-opus-5-5',
+                  content: [{ type: 'text', text: 'ok' }],
+                  stop_reason: 'end_turn',
+                  usage: { input_tokens: 10, output_tokens: 2 },
+                },
+              }
+            },
+          })
+        },
+      },
+    })
+
+    await handler.handleProtocol(
+      Object.assign(new EventEmitter(), {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: { authorization: 'Bearer sk-l108', 'user-agent': 'ThirdPartyAgent/1.0' },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key_l108' },
+      }),
+      res,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body))
+    return { hopBody: captured[0], logBag: finishedLog }
+  }
+
+  // 1. Default (neither toggle nor capability): folds mid-turn role=system and records folded telemetry
+  const def = await runCliNodeZero()
+  assert.equal(
+    def.hopBody.messages.some((m) => m.role === 'system'),
+    false,
+  )
+  assert.equal(def.logBag?.hop_meta?.cli_zero_role_system, 'folded')
+
+  // 2. Capability advertised: preserves mid-turn role=system and records preserved telemetry
+  const byCap = await runCliNodeZero({ capabilities: ['zero_role_system_passthrough_v1'] })
+  assert.equal(
+    byCap.hopBody.messages.some((m) => m.role === 'system' && JSON.stringify(m.content).includes('Preserve me')),
+    true,
+  )
+  assert.equal(byCap.logBag?.hop_meta?.cli_zero_role_system, 'preserved')
+
+  // 3. Explicit toggle=true without capability: preserves mid-turn role=system
+  const byToggle = await runCliNodeZero({ compat: { cli_node_preserve_zero_role_system: true } })
+  assert.equal(
+    byToggle.hopBody.messages.some((m) => m.role === 'system' && JSON.stringify(m.content).includes('Preserve me')),
+    true,
+  )
+  assert.equal(byToggle.logBag?.hop_meta?.cli_zero_role_system, 'preserved')
+
+  // 4. Explicit toggle=false overrides capability and forces safe fold rollback
+  const forcedFold = await runCliNodeZero({
+    compat: { cli_node_preserve_zero_role_system: false },
+    capabilities: ['zero_role_system_passthrough_v1'],
+  })
+  assert.equal(
+    forcedFold.hopBody.messages.some((m) => m.role === 'system'),
+    false,
+  )
+  assert.equal(forcedFold.logBag?.hop_meta?.cli_zero_role_system, 'folded')
 })

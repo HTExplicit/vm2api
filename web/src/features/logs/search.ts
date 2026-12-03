@@ -35,6 +35,8 @@ export type LogsSearch = {
   kind?: 'error'
   /** 只看 debug 采样行。 */
   debug?: boolean
+  /** 关键词全文搜索（path / request_id / error_code / error_message）。 */
+  q?: string
 }
 
 /** 筛选面板编辑的草稿形状；请求错误与 HTTP 状态码独立筛选。 */
@@ -59,6 +61,7 @@ export type LogsFilterState = {
   minRetry?: number
   errorClass?: string
   debugOnly?: boolean
+  q?: string
 }
 
 function str(value: unknown): string | undefined {
@@ -111,6 +114,7 @@ export function validateLogsSearch(
     error_class: str(search.error_class),
     kind: search.kind === 'error' ? 'error' : undefined,
     debug: flag(search.debug),
+    q: str(search.q),
   }
 }
 
@@ -138,6 +142,7 @@ export function searchToFilters(search: LogsSearch): LogsFilterState {
     minRetry: search.minRetry,
     errorClass: search.error_class,
     debugOnly: search.debug,
+    q: search.q,
   }
 }
 
@@ -164,6 +169,7 @@ export function filtersToSearch(filters: LogsFilterState): LogsSearch {
   if (filters.minRetry != null) out.minRetry = filters.minRetry
   if (filters.errorClass) out.error_class = filters.errorClass
   if (filters.debugOnly) out.debug = true
+  if (filters.q?.trim()) out.q = filters.q.trim()
   return out
 }
 
@@ -204,6 +210,7 @@ export function filtersToApi(
     out.startTime = new Date(filters.startTime).toISOString()
   if (filters.endTime != null)
     out.endTime = new Date(filters.endTime).toISOString()
+  if (filters.q?.trim()) out.q = filters.q.trim()
   return out
 }
 
@@ -265,5 +272,6 @@ export function activeFilterCount(filters: LogsFilterState): number {
   if (filters.minRetry != null && filters.minRetry > 0) count++
   if (filters.errorClass) count++
   if (filters.debugOnly) count++
+  if (filters.q?.trim()) count++
   return count
 }

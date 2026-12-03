@@ -9,6 +9,7 @@ import {
   releaseKernelInstallSafetyHold,
   resumePendingKernelInstalls,
   cancelKernelInstall,
+  cancelAllKernelInstalls,
   listActiveKernelInstalls,
 } from '../../src/lib/vm/kernel-install.mjs'
 import { kvmKernelSelector, selectChangedPayloadFiles } from '../../src/lib/cluster/remote-slot-files.mjs'
@@ -38,7 +39,6 @@ import {
   seedEncryptedPackage,
 } from '../fixtures/crag-license.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { unitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
 
 const savedEnv = Object.fromEntries(
   ['KIN_SLOT_RUN_ROOT', 'KIN_CRAG_V2_ROOT', 'KIN_WRAP_CLI_ROOT', 'KIN_KERNEL_BIN', 'KIN_NATIVE_CLI_ROOT'].map((key) => [
@@ -1747,14 +1747,20 @@ for (const recoveredOk of [true, false]) {
   })
 }
 
-test('kernel installation resets an open request circuit only after verified readiness', async (t) => {
+test('kernel installation resets scheduler node health only after verified readiness', async (t) => {
   const { root } = fixture(t)
-  const account = 'existing-account'
-  t.after(() => unitCircuit.reset(account))
-  for (let i = 0; i < 3; i++) unitCircuit.recordFailure(account)
+  const unrested = []
+  const poolScheduler = {
+    healthCache: new Map([['vm-13', { ok: false }]]),
+    unrestVmNode(id) {
+      unrested.push(id)
+      return true
+    },
+  }
   const failed = await installKernelTargets({
     projectRoot: root,
     targets: target('cli-node'),
+    poolScheduler,
     ops: lifecycle(root, { startSlotReady: () => ({ ok: true, rust_ok: false }) }).ops,
   })
   assert.equal(failed.ok, false)
@@ -1762,6 +1768,7 @@ test('kernel installation resets an open request circuit only after verified rea
   const parked = await installKernelTargets({
     projectRoot: root,
     targets: target('cli-node'),
+    poolScheduler,
     ops: {
       ...lifecycle(root).ops,
       stopSlot: () => ({ ok: true }),
@@ -1963,4 +1970,45 @@ test('reinstalling CRAG preserves native telemetry settings when telemetry_disab
   assert.equal(offSettings.env.DISABLE_TELEMETRY, '1')
   assert.equal(offSettings.env.CLAUDE_CODE_DISABLE_TELEMETRY, '1')
   assert.equal(offSettings.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined)
+})
+
+test('batch cancel aborts remaining queued targets without touching subsequent VMs', async (t) => {
+  const { root, vm: vm1 } = fixture(t, { id: 'vm-batch-1' })
+  const vm2 = { ...vm1, id: 'vm-batch-2', name: 'batch-2' }
+  fs.writeFileSync(path.join(root, 'vms', `${vm2.id}.json`), JSON.stringify(vm2))
+  let releaseStop
+  const stopping = new Promise((resolve) => (releaseStop = resolve))
+  let stopEntered
+  const entered = new Promise((resolve) => (stopEntered = resolve))
+  const touched = []
+  const life = lifecycle(root, {
+    async stopSlot(current) {
+      touched.push(current.id)
+      if (current.id === vm1.id) {
+        stopEntered()
+        await stopping
+      }
+      return { ok: true, runtime: { ...current.runtime, stopped: true } }
+    },
+  })
+  const running = installKernelTargets({
+    projectRoot: root,
+    targets: [
+      { id: vm1.id, kernel: 'cli-node' },
+      { id: vm2.id, kernel: 'cli-node' },
+    ],
+    ops: life.ops,
+  })
+  await entered
+  const cancelled = cancelKernelInstall(vm1.id, { batch: true })
+  assert.equal(cancelled.ok, true)
+  assert.equal(cancelled.batch, true)
+  releaseStop()
+  const result = await running
+  assert.equal(result.ok, false)
+  assert.equal(result.items.length, 2)
+  assert.equal(result.items[0].code, 'kernel_install_cancelled')
+  assert.equal(result.items[1].code, 'kernel_install_cancelled')
+  assert.deepEqual(touched, [vm1.id])
+  assert.deepEqual(cancelAllKernelInstalls(), [])
 })

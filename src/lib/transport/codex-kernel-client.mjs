@@ -26,10 +26,80 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
 const socketCapabilities = new Map()
 const slotBasePools = new Map()
+const localInFlightByVm = new Map()
+let inFlightOwners = new WeakMap()
+const kernelHealthCache = new Map()
+
+export function acquireCodexKernelInFlight(vmId) {
+  const key = String(vmId || '').trim()
+  if (!key) return () => {}
+  localInFlightByVm.set(key, (localInFlightByVm.get(key) || 0) + 1)
+  let released = false
+  const release = () => {
+    if (released || !inFlightOwners.has(release)) return
+    released = true
+    inFlightOwners.delete(release)
+    const next = (localInFlightByVm.get(key) || 0) - 1
+    if (next > 0) localInFlightByVm.set(key, next)
+    else localInFlightByVm.delete(key)
+  }
+  inFlightOwners.set(release, key)
+  return release
+}
+
+/** A live admission handle may exclude its own not-yet-dispatched request during ensure. */
+export function ownsCodexKernelInFlight(vmId, release) {
+  return release != null && inFlightOwners.get(release) === String(vmId || '').trim()
+}
+
+export function getCodexKernelInFlight(vmId) {
+  const key = String(vmId || '').trim()
+  return key ? localInFlightByVm.get(key) || 0 : 0
+}
+
+export function getCachedCodexKernelHealth(vmId, socketPath, ttlMs, now = Date.now()) {
+  const key = String(vmId || '').trim()
+  if (!key || !(ttlMs > 0)) return null
+  const entry = kernelHealthCache.get(key)
+  if (!entry) return null
+  if (socketPath && entry.socketPath !== socketPath) return null
+  if (now - entry.at >= ttlMs) {
+    kernelHealthCache.delete(key)
+    return null
+  }
+  return entry.health
+}
+
+export function recordCodexKernelHealthCache(vmId, socketPath, health, now = Date.now()) {
+  const key = String(vmId || '').trim()
+  if (!key || !health || health.ok === false) return
+  kernelHealthCache.set(key, { socketPath: socketPath || '', health, at: now })
+}
+
+export function invalidateCodexKernelHealthCache(vmId = null) {
+  if (vmId == null) {
+    kernelHealthCache.clear()
+    return
+  }
+  const key = String(vmId || '').trim()
+  if (key) kernelHealthCache.delete(key)
+}
+
+export function clearCodexKernelSocketCache(socketPath) {
+  if (!socketPath) return
+  socketCapabilities.delete(socketPath)
+  slotBasePools.delete(socketPath)
+  for (const [vmId, entry] of kernelHealthCache.entries()) {
+    if (entry.socketPath === socketPath) kernelHealthCache.delete(vmId)
+  }
+}
 
 export function resetCodexKernelClientCachesForTests() {
   socketCapabilities.clear()
   slotBasePools.clear()
+  localInFlightByVm.clear()
+  inFlightOwners = new WeakMap()
+  kernelHealthCache.clear()
 }
 
 export function codexKernelPaths(exec = {}) {
@@ -339,7 +409,10 @@ function remapVia(result) {
 export async function callCodexKernel(opts = {}) {
   const exec = withCodexKernelExec(opts.exec)
   const usePacked = canUseUdsPacked(exec, opts)
-  return remapVia(
+  const vmId = String(opts?.exec?.vmId || opts?.exec?.vm?.id || '').trim()
+  const release = opts?.exec?._codexInFlightTracked === true ? null : acquireCodexKernelInFlight(vmId)
+  try {
+    const out = remapVia(
     await callGoWorker({
       ...opts,
       maxRequestBytes: maxRequestBytes(opts.routing),
@@ -350,12 +423,22 @@ export async function callCodexKernel(opts = {}) {
       ...(usePacked ? { packedCodec: udsPackedCodec } : {}),
     }),
   )
+    if (vmId && (out?.transportError === true || Number(out?.status) === 0)) {
+      invalidateCodexKernelHealthCache(vmId)
+    }
+    return out
+  } finally {
+    release?.()
+  }
 }
 
 export async function streamCodexKernel(opts = {}) {
   const exec = withCodexKernelExec(opts.exec)
   const usePacked = canUseUdsPacked(exec, opts)
-  return remapVia(
+  const vmId = String(opts?.exec?.vmId || opts?.exec?.vm?.id || '').trim()
+  const release = opts?.exec?._codexInFlightTracked === true ? null : acquireCodexKernelInFlight(vmId)
+  try {
+    const out = remapVia(
     await streamGoWorker({
       ...opts,
       maxRequestBytes: maxRequestBytes(opts.routing),
@@ -366,6 +449,13 @@ export async function streamCodexKernel(opts = {}) {
       ...(usePacked ? { packedCodec: udsPackedCodec } : {}),
     }),
   )
+    if (vmId && (out?.transportError === true || Number(out?.status) === 0)) {
+      invalidateCodexKernelHealthCache(vmId)
+    }
+    return out
+  } finally {
+    release?.()
+  }
 }
 
 export async function interruptCodexKernel(exec, opts = {}) {
@@ -382,7 +472,14 @@ export async function codexKernelDescribe(exec, { timeoutMs = 2000 } = {}) {
   } catch {
     return { ok: false, status: 0, code: 'worker_token_missing' }
   }
+  const DESCRIBE_MAX_BYTES = 1024 * 1024
   return new Promise((resolve) => {
+    let settled = false
+    const done = (result) => {
+      if (settled) return
+      settled = true
+      resolve(result)
+    }
     const req = http.request(
       {
         socketPath: paths.socketPath,
@@ -396,27 +493,41 @@ export async function codexKernelDescribe(exec, { timeoutMs = 2000 } = {}) {
       },
       (res) => {
         const chunks = []
-        res.on('data', (chunk) => chunks.push(chunk))
+        let size = 0
+        res.on('data', (chunk) => {
+          if (settled) return
+          size += chunk.length
+          if (size > DESCRIBE_MAX_BYTES) {
+            req.destroy()
+            done({ ok: false, status: res.statusCode || 0, code: 'describe_too_large' })
+            return
+          }
+          chunks.push(chunk)
+        })
         res.on('end', () => {
           try {
             const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
             const status = res.statusCode || 0
             if (status === 200 && parsed && typeof parsed === 'object') {
               recordSocketCapabilities(mapped, parsed)
-              resolve({ ok: true, status, ...parsed })
+              done({ ok: true, status, ...parsed })
               return
             }
-            resolve({ ok: false, status, body: parsed })
+            done({ ok: false, status, body: parsed })
           } catch {
-            resolve({ ok: false, status: res.statusCode || 0 })
+            done({ ok: false, status: res.statusCode || 0 })
           }
+        })
+        res.on('error', (error) => done({ ok: false, status: 0, code: error?.code || 'worker_unavailable' }))
+        res.once('close', () => {
+          if (!settled && !res.complete) done({ ok: false, status: 0, code: 'worker_stream_closed' })
         })
       },
     )
     req.on('timeout', () => {
       req.destroy(Object.assign(new Error('describe timeout'), { code: 'worker_timeout' }))
     })
-    req.on('error', (error) => resolve({ ok: false, status: 0, code: error.code || 'worker_unavailable' }))
+    req.on('error', (error) => done({ ok: false, status: 0, code: error.code || 'worker_unavailable' }))
     req.end()
   })
 }

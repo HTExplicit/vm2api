@@ -36,7 +36,7 @@ FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
 WORKDIR /src
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
-RUN node scripts/fetch-payload.mjs --dest /payload
+RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS browser-helper
 WORKDIR /src

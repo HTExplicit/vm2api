@@ -15,6 +15,15 @@ export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
 export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
 
 /**
+ * `routing.compatibility.tool_result_prune_cache_mib`。
+ * 控制面进程内「工具调用历史」原文缓存上限档位（MiB），默认 32。
+ */
+export const TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS = [16, 32, 64, 128] as const
+export type ToolResultPruneCacheMib =
+  (typeof TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS)[number]
+export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
+
+/**
  * persona / overlay 模板的一个 system 块。
  * `id` / `note` / `drop_if_empty` / `hide` 是 meta，渲染时被剥离；
  * 只有 `type` / `text` / `cache_control` 会到达 Anthropic。
@@ -85,7 +94,7 @@ export type DistillRules = {
     /** 结构收割用的赛题正则。空字符串表示不做这项。 */
     contest_pattern: string
   }
-  /** 官方客户端和 0 注入也拦。面板删掉即停，不会被代码补回。 */
+  /** 官方客户端和 0注入也拦。面板删掉即停，不会被代码补回。 */
   hard_needles: string[]
   needles: string[]
   /** Extra regexes. Built-in distillation / CoT patterns live on the hard rules. */
@@ -120,6 +129,30 @@ export type RefusalDeviceBlock = {
   expires_at: string | null
 }
 
+export type SessionBlockCopyScenarioId =
+  | 'third_party_client'
+  | 'flagged_session'
+  | 'api_error_refusal'
+  | 'unable_to_respond'
+  | 'upstream_400'
+  | 'gemini_upstream_unsupported'
+  | 'jev_session'
+
+export type SessionBlockCopyPresetId =
+  'commercial_warn' | 'gentle' | 'concise' | 'support' | 'bilingual'
+
+export type SessionBlockCopyPreset = {
+  id: SessionBlockCopyPresetId
+  label: string
+  description: string
+  messages: Record<SessionBlockCopyScenarioId, string>
+}
+
+export type SessionBlockCopyScenario = {
+  id: SessionBlockCopyScenarioId
+  label: string
+}
+
 export type RiskAuditPolicy = {
   ban_steps: number[]
   blocked_tools: { name: string; message: string }[]
@@ -130,6 +163,8 @@ export type RiskAuditPolicy = {
   downgrade_model: string
   route_margin: number
   model_margin: number
+  commercial_400_notice_enabled?: boolean
+  commercial_400_preset?: SessionBlockCopyPresetId
 }
 
 export type RefusalSessionBlock = {
@@ -153,6 +188,8 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
+  session_block_copy_presets?: SessionBlockCopyPreset[]
+  session_block_copy_scenarios?: SessionBlockCopyScenario[]
   count: number
   items: RefusalGuardItem[]
   device_count: number
@@ -193,14 +230,11 @@ export type JevScopeAccount = {
   account_tier?: string | null
   /** `claude:max` / `gpt:plus`. The chip id. */
   scope_key?: string
-  type?: string
   schedulable: boolean
 }
 
 export type JevScopeInventory = {
   account_platform_plan_options?: JevScopeOption[]
-  account_type_options?: JevScopeOption[]
-  account_plan_type_options?: JevScopeOption[]
   accounts_total: number
   accounts: JevScopeAccount[]
 }
@@ -219,6 +253,17 @@ export type JevEndpointKey = {
 export type JevEndpoint = {
   base_url: string
   keys: JevEndpointKey[]
+}
+
+export interface JevPrescreenConfig {
+  enabled: boolean
+  base_url: string
+  api_key?: string
+  api_key_set?: boolean
+  clear_api_key?: boolean
+  model: string
+  system_prompt: string
+  timeout_ms: number
 }
 
 /** `GET/PUT /api/panel/jev-intercept`。决策模型与硬正则。密钥只回 api_key_set。 */
@@ -252,6 +297,13 @@ export type JevInterceptConfig = {
     strip_reminders: boolean
     openai_platform_enabled: boolean
     timeout_ms: number
+    prescreen?: {
+      enabled: boolean
+      base_url: string
+      model: string
+      system_prompt: string
+      timeout_ms: number
+    }
   }
   base_url: string
   model: string
@@ -271,11 +323,11 @@ export type JevInterceptConfig = {
   expand_base64: boolean
   strip_reminders: boolean
   categories: string[]
-  builtin_patterns: string[]
   builtin_rules?: PolicyRule[]
   rules?: PolicyRule[]
   rules_customized?: boolean
   patterns: string[]
+  prescreen?: JevPrescreenConfig
 }
 
 export type NotifyEvents = {
@@ -375,8 +427,16 @@ export type VmRoutingSmbios = {
   family: string
 }
 
+export type VmDefaultPlatform = 'anthropic' | 'openai'
+export type VmDefaultDataplane = 'wrap' | 'crag'
+
 export type VmRoutingConfig = {
+  default_platform: VmDefaultPlatform
+  default_dataplane: VmDefaultDataplane
   default_runtime: RuntimeType
+  default_kernel: string
+  default_region: string
+  default_locale: string
   memory: string
   vcpus: number
   disk_gb: number
@@ -408,4 +468,55 @@ export type CodexClientFeatures = {
 /** `routing.codex.analytics`：官方 analytics-events，默认关。 */
 export type CodexAnalyticsConfig = {
   enabled: boolean
+}
+
+/** `routing.gemini.pool`：Gemini 账号池并发、超时与 `agy /usage` 额度轮询配置。 */
+export type GeminiRoutingPoolConfig = {
+  strategy?: 'balanced' | 'fill' | 'round_robin'
+  accounts_per_daemon?: number
+  daemon_fault_isolation?: boolean
+  max_concurrency_per_account?: number
+  max_sessions_per_account?: number
+  min_warm_slots?: number
+  session_idle_ttl_secs?: number
+  max_queue?: number
+  queue_timeout_ms?: number
+  timeout_ms?: number
+  first_byte_timeout_ms?: number
+  idle_timeout_ms?: number
+  circuit_failure_threshold?: number
+  circuit_open_ms?: number
+  eligibility_probe_interval_secs?: number
+  account_check_interval_secs?: number
+  /** `agy -p /usage` 自动轮询间隔（秒），默认 60；0 表示关闭；非 0 范围 15..3600。 */
+  usage_probe_interval_secs?: number
+  /** `agy -p /usage` 并发探测上限，默认 2（1..8）。 */
+  usage_probe_concurrency?: number
+  /** 单账号 `agy -p /usage` 超时（毫秒），默认 20000（5000..60000）。 */
+  usage_probe_timeout_ms?: number
+  /** 指定轮询的 Gemini 账号 ID 列表；空数组表示默认轮询全部已授权 OAuth 账号。 */
+  usage_probe_account_ids?: string[]
+}
+
+/** `routing.gemini`：Gemini 路由与账号池配置。 */
+export type GeminiRoutingConfig = {
+  enabled?: boolean
+  official_passthrough?: boolean
+  protocols?: Record<string, boolean>
+  pool?: GeminiRoutingPoolConfig
+  sticky?: {
+    enabled?: boolean
+    ttl_seconds?: number
+  }
+  failover?: {
+    max_account_switches?: number
+    quota_cooldown_ms?: number
+    account_cooldown_ms?: number
+    unschedulable_on_502?: boolean
+  }
+  shm?: {
+    require_shm?: boolean
+    request_mb?: number
+    response_mb?: number
+  }
 }

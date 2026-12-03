@@ -1244,7 +1244,7 @@ function kvmSlotContainerBody(
   const memStr = slotMemory(vm, routing)
   const mem = parseMemoryBytes(memStr) + KVM_MEMORY_OVERHEAD
   const [uid, gid] = String(slotUser || '0:0').split(':')
-  const m = kvmMachineFields(vm)
+  const m = kvmMachineFields(vm, routing)
   const s = m.smbios
   const hostName = String(vm.fingerprint?.hostname || '').trim() || slotName
   const machineId = String(vm.fingerprint?.guest_machine_id || vm.fingerprint?.machine_id || '').trim()
@@ -1258,8 +1258,8 @@ function kvmSlotContainerBody(
   if (customKvm) {
     const resolvedStoreMode = String(storeMode || process.env.KIN_KVM_STORE_MODE || DEFAULT_KVM_STORE_MODE).trim()
     const resolvedStoreBlk = String(storeBlkImage || process.env.KIN_KVM_STORE_BLK_IMAGE || '').trim()
-    const guestUser = resolveSlotUser(vm)
-    const guestIds = slotGuestUidGid(vm)
+    const guestUser = resolveSlotUser(vm, { kvmMode, runtimeMode })
+    const guestIds = slotGuestUidGid(vm, { kvmMode, runtimeMode })
     extraEnv.push(
       `KIN_KVM_MODE=${KVM_MODE_CUSTOM_EROFS}`,
       `KIN_SLOT_USER=${guestUser}`,

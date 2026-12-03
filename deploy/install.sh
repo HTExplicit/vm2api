@@ -56,6 +56,18 @@ AUTO_INSTALL_DEPS=1
 PG_PORT_EXPLICIT=0
 REDIS_PORT_EXPLICIT=0
 APT_UPDATED=0
+RECONCILE_DRY_RUN=0
+RECONCILE_PULL_CRAG=0
+RECONCILE_RECREATE_OUTDATED=0
+RECONCILE_COMPONENTS=""
+MAINTAIN_APPLY=0
+MAINTAIN_JSON=0
+MAINTAIN_IDS=""
+MAINTAIN_CONCURRENCY=""
+MAINTAIN_DISK_WARN_PCT=""
+MAINTAIN_NO_RESIZE=0
+MAINTAIN_STRICT=0
+MAINTAIN_OFFLINE=0
 
 info() { echo -e "${BLUE}[信息]${NC} $*"; }
 ok() { echo -e "${GREEN}[成功]${NC} $*"; }
@@ -81,6 +93,8 @@ usage() {
   install              安装到 ${INSTALL_DIR}（默认）
   upgrade | update     升到最新 GitHub Release（保留 .env / vms / data）
   crag-update          独立更新 CRAG V2 包及全部既有 CRAG 副本，不切换槽位内核
+  fleet-reconcile      声明式核对与热更新集群 CRAG / 遥测（默认不重建容器）
+  vm-maintain | maintain 统一巡检与修复 VM 状态、配置漂移与磁盘容量（默认 --dry-run 仅预览）
   prepare-native       仅准备 Docker CRAG 的宿主 AppArmor userns 权限
   prepare-crag-host    仅准备 CRAG 订阅宿主 ID，不重启服务
   prepare-gemini       启用宿主 Gemini 服务并安装签名载荷（amd64 默认自动获取）
@@ -113,6 +127,19 @@ usage() {
   --no-start           只拉代码，不 compose up
   --no-sync-wrap       跳过槽内 CLI / kernel 同步和服务收尾
   --from-source        clone 仓库并在本机构建镜像（默认拉预构建镜像）
+  --dry-run            仅预览 fleet-reconcile / vm-maintain 计划，不做任何修改（vm-maintain 默认行为）
+  --apply              vm-maintain 执行实际修复（批量迁移、状态对齐、离线磁盘扩容等）
+  --json               vm-maintain 输出纯 JSON 报告
+  --ids LIST           vm-maintain 仅处理指定 VM ID（逗号分隔，如 vm-01,vm-02）
+  --pull-crag          fleet-reconcile / vm-maintain 前先拉取 CRAG 发行包（可配 --crag-version / --crag-tag）
+  --crag-tag TAG       vm-maintain / fleet-reconcile 指定 CRAG 版本标签（--crag-version 别名）
+  --recreate-outdated  fleet-reconcile / vm-maintain 允许停机重建镜像过期或配置漂移的槽位
+  --components LIST    组件子集（fleet-reconcile: crag,telemetry；vm-maintain: inventory,config,disk,runtime,circuit,crag,telemetry）
+  --concurrency N      vm-maintain 滚动并发度（1-8，默认 2）
+  --disk-warn-pct N    vm-maintain guest 磁盘告警/扩容阈值百分比（50-99，默认 80）
+  --no-resize          vm-maintain --apply 时跳过离线磁盘扩容
+  --strict             vm-maintain --dry-run 检测到漂移或告警时返回退出码 2
+  --offline            vm-maintain 跳过控制面 HTTP API，纯本地离线执行
   -h, --help           帮助
 EOF
 }
@@ -784,7 +811,12 @@ fetch_release_files() {
   mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
   fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml"
+  if [ -f "${INSTALL_DIR}/docker-compose.local.yml" ]; then
+    fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml.upstream" 1
+    info "保留现有 docker-compose.local.yml（上游参考已保存到 docker-compose.local.yml.upstream）"
+  else
   fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml" 1
+  fi
   fetch_file "$tag" .env.example "${INSTALL_DIR}/.env.example"
   fetch_file "$tag" VERSION "${INSTALL_DIR}/VERSION"
   fetch_file "$tag" CHANGELOG.md "${INSTALL_DIR}/CHANGELOG.md" 1
@@ -1147,7 +1179,7 @@ PY
     "https://github.com/${GITHUB_REPO}/releases/download/${tag}/build-provenance.json" \
     -o "$bundle/build-provenance.json" || return 1
   python3 - "$bundle" "$INSTALL_DIR" <<'PY' || return 1
-import hashlib, json, re, sys
+import hashlib, json, os, re, shutil, stat, subprocess, sys
 from pathlib import Path
 bundle, install = Path(sys.argv[1]), Path(sys.argv[2]).resolve(strict=True)
 manifest = bundle / 'deploy/payload.json'
@@ -1169,7 +1201,74 @@ tag = descriptor['tag']
 match = re.fullmatch(r'payload-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-gemini-([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)', tag)
 if not match:
     raise SystemExit('Invalid pinned Gemini release')
-(bundle / 'catalog.json').write_text(json.dumps([{'id': tag, 'version': match[1], 'cli_version': '1.5.9'}]) + '\n')
+safe_ver = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,63}')
+def trusted_agy(agy, directory):
+    try:
+        resolved = agy.resolve(strict=True)
+        if not resolved.is_relative_to(directory.resolve(strict=True)):
+            raise ValueError('symlink escapes expected directory')
+        if not stat.S_ISREG(resolved.lstat().st_mode):
+            raise ValueError('not a regular file')
+        # Check both the link location and its target: either directory chain
+        # could otherwise let another user replace the executable after checking.
+        pending = [agy, resolved]
+        checked = set()
+        while pending:
+            candidate = pending.pop()
+            if candidate in checked:
+                continue
+            checked.add(candidate)
+            info = candidate.lstat()
+            if info.st_uid != 0:
+                raise ValueError('path is not root-owned')
+            if stat.S_ISLNK(info.st_mode):
+                link = candidate.readlink()
+                pending.append(link if link.is_absolute() else candidate.parent / link)
+            elif info.st_mode & 0o022:
+                raise ValueError('path is writable by group or others')
+            elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                raise ValueError('not a regular file or directory')
+            if candidate != candidate.parent:
+                pending.append(candidate.parent)
+        return resolved
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f'Gemini agy version unknown: {agy}: {exc}', file=sys.stderr)
+        return None
+def probe_cli_version():
+    declared = descriptor.get('cli_version')
+    if isinstance(declared, str) and safe_ver.fullmatch(declared):
+        return declared
+    for mpath in (install / 'share/gemini/current/manifest.json', Path('/usr/local/lib/vm2api-gemini/current/manifest.json'), bundle / 'manifest.json'):
+        try:
+            cand = json.loads(mpath.read_bytes()).get('cli_version')
+            if isinstance(cand, str) and safe_ver.fullmatch(cand):
+                return cand
+        except (OSError, ValueError):
+            pass
+    host_root = Path('/usr/local/lib/vm2api-gemini')
+    candidates = [(install / 'share/gemini/current/agy', install / 'share/gemini'), (host_root / 'current/agy', host_root)]
+    defaults_root = Path('/usr/local/lib/vm2api-gemini/defaults')
+    if defaults_root.is_dir():
+        candidates.extend((p, defaults_root) for p in sorted(defaults_root.glob('*/agy'), key=lambda p: p.lstat().st_mtime, reverse=True))
+    if which_agy := shutil.which('agy'):
+        candidates.append((Path(which_agy), Path(which_agy).parent))
+    for agy, directory in candidates:
+        try:
+            agy = trusted_agy(agy, directory)
+            if agy is None or not os.access(agy, os.X_OK):
+                continue
+            with agy.open('rb') as fh:
+                if fh.read(4) != b'\x7fELF':
+                    continue
+            res = subprocess.run([str(agy), '--version'], capture_output=True, text=True, timeout=3, env={'PATH': '/usr/bin:/bin', 'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'})
+            if res.returncode == 0 and res.stdout:
+                first = res.stdout.strip().splitlines()[0].strip()
+                if safe_ver.fullmatch(first):
+                    return first
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return 'latest'
+(bundle / 'catalog.json').write_text(json.dumps([{'id': tag, 'version': match[1], 'cli_version': probe_cli_version()}]) + '\n')
 (bundle / 'maintenance-config.json').write_text(json.dumps({'install_dir': str(install), 'bundle_dir': str(bundle)}) + '\n')
 PY
   for file in "$config" "$root/scripts/gemini-maintenance.py" "$root/scripts/gemini_host_apparmor.py" "$unit"; do
@@ -2165,6 +2264,34 @@ refresh_slot_services() {
   fi
 }
 
+refresh_kvm_runner_images() {
+  [ "$HOST_ARCH" = amd64 ] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  local images="" img
+  images="$(docker ps -a --filter 'label=kin.vm.runtime=kvm' --format '{{.Names}}' 2>/dev/null || true)" || true
+  [ -n "$images" ] || return 0
+  local -a pulled=()
+  local cname already
+  for cname in $images; do
+    img="$(docker inspect --format '{{.Config.Image}}' "$cname" 2>/dev/null || true)" || true
+    [ -n "$img" ] || continue
+    case "$img" in
+      sha256:*) continue ;;
+    esac
+    already=0
+    for seen in "${pulled[@]:-}"; do
+      if [ "$seen" = "$img" ]; then
+        already=1
+        break
+      fi
+    done
+    [ "$already" = 1 ] && continue
+    pulled+=("$img")
+    info "拉取 KVM 槽基础镜像 ${img}（不主动重启运行中槽位）"
+    docker pull "$img" || warn "拉取 ${img} 失败，保留本机缓存镜像"
+  done
+}
+
 cmd_update_crag() {
   need_root
   if [ "$NO_START" = 1 ]; then
@@ -2177,6 +2304,92 @@ cmd_update_crag() {
   fi
   node "${INSTALL_DIR}/scripts/update-crag.mjs" "$INSTALL_DIR" "$CRAG_TARGET_VERSION"
 }
+
+cmd_fleet_reconcile() {
+  need_root
+  resolve_host_arch
+  if [ "$RECONCILE_DRY_RUN" != 1 ]; then
+    refresh_kvm_runner_images
+  fi
+  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
+    return 1
+  fi
+  local -a args=(/opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile)
+  [ "$RECONCILE_DRY_RUN" = 1 ] && args+=(--dry-run)
+  [ "$RECONCILE_PULL_CRAG" = 1 ] && args+=(--pull-crag)
+  [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
+  [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
+  [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
+  docker exec "$SERVICE_NAME" node "${args[@]}"
+}
+
+cmd_vm_maintain() {
+  need_root
+  resolve_host_arch
+  if [ "$RECONCILE_DRY_RUN" = 1 ] && [ "$MAINTAIN_APPLY" = 1 ]; then
+    err "--dry-run 与 --apply 不能同时使用"
+    return 64
+  fi
+  if [ -n "$MAINTAIN_CONCURRENCY" ] && ! [[ "$MAINTAIN_CONCURRENCY" =~ ^[1-8]$ ]]; then
+    err "--concurrency 需要 1-8 的整数（收到: ${MAINTAIN_CONCURRENCY}）"
+    return 64
+  fi
+  if [ -n "$MAINTAIN_DISK_WARN_PCT" ] && ! [[ "$MAINTAIN_DISK_WARN_PCT" =~ ^[5-9][0-9]$ ]]; then
+    err "--disk-warn-pct 需要 50-99 的整数（收到: ${MAINTAIN_DISK_WARN_PCT}）"
+    return 64
+  fi
+
+  local mode="dry-run"
+  [ "$MAINTAIN_APPLY" = 1 ] && mode="apply"
+  if [ "$mode" = "apply" ] && [ "$MAINTAIN_OFFLINE" != 1 ]; then
+    if [ "$MAINTAIN_JSON" = 1 ]; then
+      refresh_kvm_runner_images >&2
+    else
+      refresh_kvm_runner_images
+    fi
+  fi
+
+  local -a args=("--${mode}")
+  [ "$MAINTAIN_JSON" = 1 ] && args+=(--json)
+  [ -n "$MAINTAIN_IDS" ] && args+=("--ids=${MAINTAIN_IDS}")
+  [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
+  [ -n "$MAINTAIN_CONCURRENCY" ] && args+=("--concurrency=${MAINTAIN_CONCURRENCY}")
+  [ -n "$MAINTAIN_DISK_WARN_PCT" ] && args+=("--disk-warn-pct=${MAINTAIN_DISK_WARN_PCT}")
+  [ "$MAINTAIN_NO_RESIZE" = 1 ] && args+=(--no-resize)
+  [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
+  [ "$RECONCILE_PULL_CRAG" = 1 ] && args+=(--pull-crag)
+  [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
+  [ "$MAINTAIN_STRICT" = 1 ] && args+=(--strict)
+  [ "$MAINTAIN_OFFLINE" = 1 ] && args+=(--offline)
+
+  local rc=0
+  if [ "$MAINTAIN_OFFLINE" != 1 ] && [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
+    if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+      err "控制面容器 ${SERVICE_NAME} 中未找到 /opt/vm2api/scripts/vm-maintain.mjs，请先升级控制面版本"
+      return 1
+    fi
+    docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api "${args[@]}" || rc=$?
+    return "$rc"
+  fi
+
+  if [ -f "${INSTALL_DIR}/scripts/vm-maintain.mjs" ] && command -v node >/dev/null 2>&1; then
+    if [ "$MAINTAIN_OFFLINE" != 1 ]; then
+      if [ "$MAINTAIN_JSON" = 1 ]; then
+        warn "控制面容器 ${SERVICE_NAME} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain" >&2
+      else
+        warn "控制面容器 ${SERVICE_NAME} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain"
+      fi
+      args+=(--offline)
+    fi
+    node "${INSTALL_DIR}/scripts/vm-maintain.mjs" "${INSTALL_DIR}" "${args[@]}" || rc=$?
+    return "$rc"
+  fi
+
+  err "控制面容器 ${SERVICE_NAME} 未运行（且本机无 ${INSTALL_DIR}/scripts/vm-maintain.mjs），请先启动控制面后重试"
+  return 1
+}
+
 
 print_banner() {
   echo ""
@@ -2439,7 +2652,7 @@ COMMAND="install"
 EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    install|upgrade|update|crag-update|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
+    install|upgrade|update|crag-update|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
       COMMAND="$1"
       shift
       if [ "$COMMAND" = "db-migrate" ]; then
@@ -2558,6 +2771,88 @@ while [ $# -gt 0 ]; do
       FROM_SOURCE=1
       shift
       ;;
+    --dry-run)
+      RECONCILE_DRY_RUN=1
+      shift
+      ;;
+    --apply)
+      MAINTAIN_APPLY=1
+      shift
+      ;;
+    --json)
+      MAINTAIN_JSON=1
+      shift
+      ;;
+    --ids)
+      [ $# -ge 2 ] && [ -n "$2" ] || { err "--ids 需要逗号分隔的 VM ID 列表"; exit 64; }
+      MAINTAIN_IDS="$2"
+      shift 2
+      ;;
+    --ids=*)
+      MAINTAIN_IDS="${1#--ids=}"
+      [ -n "$MAINTAIN_IDS" ] || { err "--ids 不能为空"; exit 64; }
+      shift
+      ;;
+    --pull-crag)
+      RECONCILE_PULL_CRAG=1
+      shift
+      ;;
+    --crag-tag)
+      [ $# -ge 2 ] && [ -n "$2" ] || { err "--crag-tag 需要版本标签"; exit 64; }
+      CRAG_TARGET_VERSION="$2"
+      shift 2
+      ;;
+    --crag-tag=*)
+      CRAG_TARGET_VERSION="${1#--crag-tag=}"
+      [ -n "$CRAG_TARGET_VERSION" ] || { err "--crag-tag 不能为空"; exit 64; }
+      shift
+      ;;
+    --recreate-outdated)
+      RECONCILE_RECREATE_OUTDATED=1
+      shift
+      ;;
+    --components)
+      [ $# -ge 2 ] && [ -n "$2" ] || { err "--components 需要逗号分隔的组件列表（如 crag,telemetry）"; exit 1; }
+      RECONCILE_COMPONENTS="$2"
+      shift 2
+      ;;
+    --components=*)
+      RECONCILE_COMPONENTS="${1#--components=}"
+      [ -n "$RECONCILE_COMPONENTS" ] || { err "--components 不能为空"; exit 64; }
+      shift
+      ;;
+    --concurrency)
+      [ $# -ge 2 ] && [ -n "$2" ] || { err "--concurrency 需要 1-8 的整数"; exit 64; }
+      MAINTAIN_CONCURRENCY="$2"
+      shift 2
+      ;;
+    --concurrency=*)
+      MAINTAIN_CONCURRENCY="${1#--concurrency=}"
+      [ -n "$MAINTAIN_CONCURRENCY" ] || { err "--concurrency 不能为空"; exit 64; }
+      shift
+      ;;
+    --disk-warn-pct)
+      [ $# -ge 2 ] && [ -n "$2" ] || { err "--disk-warn-pct 需要 50-99 的整数"; exit 64; }
+      MAINTAIN_DISK_WARN_PCT="$2"
+      shift 2
+      ;;
+    --disk-warn-pct=*)
+      MAINTAIN_DISK_WARN_PCT="${1#--disk-warn-pct=}"
+      [ -n "$MAINTAIN_DISK_WARN_PCT" ] || { err "--disk-warn-pct 不能为空"; exit 64; }
+      shift
+      ;;
+    --no-resize)
+      MAINTAIN_NO_RESIZE=1
+      shift
+      ;;
+    --strict)
+      MAINTAIN_STRICT=1
+      shift
+      ;;
+    --offline)
+      MAINTAIN_OFFLINE=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -2574,6 +2869,8 @@ case "$COMMAND" in
   install) cmd_install ;;
   upgrade|update) cmd_upgrade ;;
   crag-update) cmd_update_crag ;;
+  fleet-reconcile) cmd_fleet_reconcile ;;
+  vm-maintain|maintain) cmd_vm_maintain ;;
   prepare-native) need_root; prepare_docker_crag_apparmor ;;
   prepare-crag-host)
     need_root

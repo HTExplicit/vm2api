@@ -83,13 +83,11 @@ test('API classifier backend preserves contract, rejects model substitution and 
   const run = () =>
     runApiInference({
       cfg: { paths: { data: temp } },
-      scheduler: {
-        pick: () => ({
+      picked: {
           ok: true,
           endpoint: { id: 'fixture', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
           upstream_model: selectedModel,
           key: { id: 'fixture', api_key: 'fixture-key' },
-        }),
       },
       store: {},
       inbound: input,
@@ -191,8 +189,7 @@ test('native Anthropic API backend forwards safeguards and caller protocol heade
   const common = {
     req,
     cfg: { paths: { data: temp } },
-    scheduler: {
-      pick: () => ({
+    picked: {
         ok: true,
         endpoint: {
           id: 'fixture',
@@ -203,7 +200,6 @@ test('native Anthropic API backend forwards safeguards and caller protocol heade
         },
         upstream_model: body.model,
         key: { id: 'fixture', api_key: 'fixture-key' },
-      }),
     },
     store: {},
     protocol: 'anthropic.messages',
@@ -275,8 +271,7 @@ test('native Anthropic API backend keeps endpoint headers and applies the 1M pol
         },
       },
       cfg: { paths: { data: temp } },
-      scheduler: {
-        pick: () => ({
+      picked: {
           ok: true,
           endpoint: {
             id: 'fixture',
@@ -288,7 +283,6 @@ test('native Anthropic API backend keeps endpoint headers and applies the 1M pol
           },
           upstream_model: model,
           key: { id: 'fixture', api_key: 'fixture-key' },
-        }),
       },
       store: {},
       protocol: 'anthropic.messages',

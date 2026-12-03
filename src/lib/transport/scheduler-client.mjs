@@ -25,6 +25,7 @@ export const DEFAULT_TIMEOUTS = Object.freeze({
   commit: 200,
   release: 300,
   explain: 500,
+  live: 2_000,
   drainPersistence: 500,
   sticky: 500,
   unrestNode: 500,
@@ -1247,10 +1248,26 @@ export class SchedulerClient {
     })
   }
 
-  async pushTelemetry(nodesOrPayload, { timeoutMs = DEFAULT_TIMEOUTS.pushTelemetry, signal } = {}) {
-    const body = Array.isArray(nodesOrPayload)
-      ? { nodes: nodesOrPayload }
-      : { nodes: Array.isArray(nodesOrPayload?.nodes) ? nodesOrPayload.nodes : [] }
+  async pushTelemetry(nodesOrPayload, { timeoutMs = DEFAULT_TIMEOUTS.pushTelemetry, signal, _fromFlush = false } = {}) {
+    const nodes = Array.isArray(nodesOrPayload)
+      ? nodesOrPayload
+      : Array.isArray(nodesOrPayload?.nodes)
+        ? nodesOrPayload.nodes
+        : []
+    if (!_fromFlush) {
+      for (const item of nodes) {
+        const key = telemetryNodeKey(item)
+        if (key) this.#pendingTelemetry.delete(key)
+      }
+      if (this.#pendingTelemetry.size === 0 && this.#telemetryTimer) {
+        clearTimeout(this.#telemetryTimer)
+        this.#telemetryTimer = null
+      }
+      if (this.#telemetryInFlight) {
+        await this.#telemetryInFlight.catch(() => {})
+      }
+    }
+    const body = { nodes }
     return this.#requestWithReconnect('POST', '/internal/v1/nodes/telemetry', body, {
       timeoutMs,
       signal,
@@ -1443,7 +1460,12 @@ export class SchedulerClient {
   }
 
   async deleteSticky(filter = {}, { timeoutMs = DEFAULT_TIMEOUTS.sticky, signal } = {}) {
-    return this.#requestWithReconnect('DELETE', '/internal/v1/sticky', filter || {}, {
+    const payload = filter && typeof filter === 'object' ? { ...filter } : {}
+    if (payload.record_reset === undefined && payload.recordReset !== undefined) {
+      payload.record_reset = Boolean(payload.recordReset)
+    }
+    delete payload.recordReset
+    return this.#requestWithReconnect('DELETE', '/internal/v1/sticky', payload, {
       timeoutMs,
       signal,
       allowRetry: true,
@@ -1453,6 +1475,14 @@ export class SchedulerClient {
   async unrestNode(nodeKeyOrPayload, { timeoutMs = DEFAULT_TIMEOUTS.unrestNode, signal } = {}) {
     const body = typeof nodeKeyOrPayload === 'string' ? { node_key: nodeKeyOrPayload } : nodeKeyOrPayload
     return this.#requestWithReconnect('POST', '/internal/v1/admin/unrest', body, {
+      timeoutMs,
+      signal,
+      allowRetry: true,
+    })
+  }
+
+  async liveSnapshot({ timeoutMs = DEFAULT_TIMEOUTS.live, signal } = {}) {
+    return this.#requestWithReconnect('GET', '/internal/v1/live', null, {
       timeoutMs,
       signal,
       allowRetry: true,
@@ -1820,7 +1850,7 @@ export class SchedulerClient {
     }
     const batch = [...this.#pendingTelemetry.values()]
     this.#pendingTelemetry.clear()
-    const p = this.pushTelemetry(batch)
+    const p = this.pushTelemetry(batch, { _fromFlush: true })
     this.#telemetryInFlight = p
     try {
       return await p
