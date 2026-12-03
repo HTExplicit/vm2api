@@ -11,7 +11,8 @@ import http from 'node:http'
 import { Readable } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import { inferenceWebsocketEnabled } from './codex-route.mjs'
-import { codexTextInput } from './codex-convert.mjs'
+import { codexTextInput, mergeCompletedResponseItems } from './codex-convert.mjs'
+import { SiwcResponsesSocket } from '../transport/siwc-websocket.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, inboundBodyLimit } from '../core/config.mjs'
 import { keyScopeFromRequest } from '../admin/key-scope.mjs'
 import { ownerScopeFromRequest } from '../admin/resource-owner.mjs'
@@ -322,24 +323,6 @@ export function createSseJsonBridge() {
   let incompleteReason = null
   const completedItems = new Map()
 
-  function itemKey(item) {
-    return item?.id || (item?.call_id ? `${item.type}:${item.call_id}` : null)
-  }
-
-  function replayOutput() {
-    const merged = Array.isArray(output) ? [...output] : []
-    const known = new Set(merged.map(itemKey).filter(Boolean))
-    // Lite terminal frames may omit output items already delivered in the stream.
-    // Keep their original positions; terminal copies of the same item win.
-    for (const [index, item] of [...completedItems].sort(([a], [b]) => a - b)) {
-      const key = itemKey(item)
-      if (key && known.has(key)) continue
-      merged.splice(Math.min(index, merged.length), 0, item)
-      if (key) known.add(key)
-    }
-    return merged
-  }
-
   function takeData() {
     if (!dataLines.length) return null
     const data = dataLines.join('\n')
@@ -410,7 +393,7 @@ export function createSseJsonBridge() {
     },
     snapshot() {
       if (!responseId) return null
-      return { id: responseId, output: replayOutput(), incompleteReason }
+      return { id: responseId, output: mergeCompletedResponseItems(output, completedItems), incompleteReason }
     },
   }
 }
@@ -607,6 +590,7 @@ export function createResponsesWsHandler({
 
   function attach(ws, upgradeReq) {
     const replay = createConnectionReplay()
+    const siwcSocket = new SiwcResponsesSocket()
     const queue = []
     let queuedBytes = 0
     let busy = false
@@ -667,6 +651,7 @@ export function createResponsesWsHandler({
           const req = createProtocolReq(upgradeReq, hopBody)
           let localPrewarm = false
           req._kinResponsesWs = {
+            siwcSocket,
             replayExpanded: !!previousId,
             prewarm: isProtocolWarmup(decoded.body)
               ? (model) => {
@@ -1002,10 +987,12 @@ export function createResponsesWsHandler({
       queue.length = 0
       queuedBytes = 0
       abortCurrent()
+      siwcSocket.close()
     })
     ws.on('error', () => {
       closed = true
       abortCurrent()
+      siwcSocket.close()
     })
   }
 

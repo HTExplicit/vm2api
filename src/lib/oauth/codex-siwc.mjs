@@ -1,4 +1,6 @@
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from 'node:crypto'
+import { Agent as HttpAgent } from 'node:http'
+import { Agent as HttpsAgent } from 'node:https'
 import fetch from 'node-fetch'
 import {
   codexSiwcOwner,
@@ -204,11 +206,12 @@ function tokenFields(payload, now, previous = {}) {
 
 /** One control-plane owner for each slot's SIWC grant, including across restart. */
 export class CodexSiwcService {
-  constructor({ projectRoot, getVm, proxyPool, fetchImpl = fetch, now = Date.now }) {
-    Object.assign(this, { projectRoot, getVm, proxyPool, fetchImpl, now })
+  constructor({ projectRoot, getVm, proxyPool, fetchImpl = fetch, now = Date.now, responsesUrl = SIWC_RESOURCE + '/responses' }) {
+    Object.assign(this, { projectRoot, getVm, proxyPool, fetchImpl, now, responsesUrl })
     this.attempts = new Map()
     this.refreshes = new Map()
     this.catalogs = new Map()
+    this.inferenceExits = new Map()
   }
 
   locked(vmId, action) {
@@ -239,6 +242,30 @@ export class CodexSiwcService {
   slotExit(vm, options) {
     const proxyUrl = resolveSlotOAuthProxy(vm, this.proxyPool)
     return { proxyUrl, agent: proxyUrl ? createProxyAgent(proxyUrl, options) : undefined }
+  }
+
+  inferenceExit(vmId) {
+    const proxyUrl = resolveSlotOAuthProxy(this.slot(vmId).vm, this.proxyPool)
+    const current = this.inferenceExits.get(vmId)
+    if (current?.proxyUrl === proxyUrl) return current
+    this.retireInferenceExit(vmId)
+    const options = { keepAlive: true }
+    const DirectAgent = this.responsesUrl.startsWith('https:') ? HttpsAgent : HttpAgent
+    const agent = proxyUrl ? createProxyAgent(proxyUrl, options) : new DirectAgent(options)
+    const exit = { agent, proxyUrl }
+    this.inferenceExits.set(vmId, exit)
+    return exit
+  }
+
+  retireInferenceExit(vmId) {
+    const exit = this.inferenceExits.get(vmId)
+    if (!exit) return
+    this.inferenceExits.delete(vmId)
+    // Node closes active sockets when they next become free. Other turns can finish.
+    exit.agent.keepAlive = false
+    for (const sockets of Object.values(exit.agent.freeSockets)) {
+      for (const socket of sockets) socket.destroy()
+    }
   }
 
   request(vmId, url, options = {}, { proxyUrl, agent } = this.slotExit(this.slot(vmId).vm)) {
@@ -403,7 +430,10 @@ export class CodexSiwcService {
       if (enabled && !summarizeCodexSiwc(record, owner, this.now())?.has_token) throw needSignIn()
       this.cancel(vmId)
       if (record) this.write(vmId, { ...record, enabled })
-      if (!enabled) this.clearSiwcHold(vmId)
+      if (!enabled) {
+        this.retireInferenceExit(vmId)
+        this.clearSiwcHold(vmId)
+      }
       return this.view(vmId)
     })
   }
@@ -417,6 +447,7 @@ export class CodexSiwcService {
         const { host_id, owner, client_id, siwc_subject } = record
         this.write(vmId, { host_id, owner, client_id, siwc_subject, enabled: false, state: 'unbound' })
       }
+      this.retireInferenceExit(vmId)
       this.clearSiwcHold(vmId)
       return this.view(vmId)
     })

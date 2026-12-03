@@ -71,7 +71,7 @@ export function prepareSiwcCollaboration(body) {
     })
   }
   if (body.tool_choice) body.tool_choice = renameChoice(body.tool_choice, CLIENT_NAMESPACE, alias, names)
-  return { alias, plaintext, explicitArgs: new Map() }
+  return { alias, plaintext, explicitArgs: new Map(), replayItem: (item) => renameCall(item, CLIENT_NAMESPACE, alias, names) }
 }
 
 export function restoreSiwcCollaboration(event, { alias, plaintext, explicitArgs }) {

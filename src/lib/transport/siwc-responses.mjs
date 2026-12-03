@@ -1,4 +1,4 @@
-import { SIWC_RESOURCE } from '../oauth/codex-siwc.mjs'
+import { mergeCompletedResponseItems } from '../protocol/codex-convert.mjs'
 import { sameSiwcOwner, siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
 import { isOpenAIResponsesCommitEvent, readApiSseLines } from '../pool/api-protocol.mjs'
 import { parseSseDataLine } from '../protocol/stream-keepalive.mjs'
@@ -37,6 +37,7 @@ const OMIT_FIELDS = [
   'user',
 ]
 const EVENT_STATUS = {
+  previous_response_not_found: 400,
   server_is_overloaded: 503,
   subscription_sharing_usage_limit_exceeded: 429,
   subscription_sharing_usage_unavailable: 503,
@@ -202,6 +203,117 @@ async function waitForShared(operation, signal) {
   }
 }
 
+function hasOutputText(event) {
+  const textPart = (part) => part?.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0
+  const message = (item) => item?.type === 'message' && item.content?.some?.(textPart)
+  return (
+    (event.type === 'response.output_text.delta' && typeof event.delta === 'string' && event.delta.length > 0) ||
+    (event.type === 'response.output_text.done' && typeof event.text === 'string' && event.text.length > 0) ||
+    textPart(event.part) ||
+    message(event.item) ||
+    event.response?.output?.some?.(message)
+  )
+}
+
+function createEventReader({ collaboration, timing, armIdle, headers, rejectAccess, onEvent }) {
+  const turn = { committed: false, terminal: null }
+  const pending = []
+  turn.line = async (line, receivedAt, event = parseSseDataLine(line)) => {
+    armIdle()
+    if (!event) return
+    if (collaboration && restoreSiwcCollaboration(event, collaboration)) line = 'data: ' + JSON.stringify(event)
+    const requestId = event.headers?.['x-request-id'] ?? event.headers?.['X-Request-Id']
+    if (requestId && !headers['x-request-id']) headers['x-request-id'] = requestId
+    turn.responseId = event.response?.id || event.response_id || turn.responseId
+    if (Number.isInteger(event.sequence_number)) turn.nextSequence = event.sequence_number + 1
+    timing.observe(event, receivedAt)
+    if (turn.firstOutputTextAt == null && hasOutputText(event)) turn.firstOutputTextAt = receivedAt
+    const error = eventFailure(event)
+    if (error) {
+      const status = failureStatus(error, event)
+      const advice = event.headers ?? error.headers
+      const hint = headers['retry-after'] ?? advice?.['retry-after'] ?? advice?.['Retry-After']
+      if (hint != null) headers['retry-after'] = String(hint)
+      turn.terminal = failure(status, error.code || 'siwc_upstream_error', error.message || 'SIWC 响应失败。', {
+        committed: turn.committed,
+        responseErrorStatus: status,
+        upstreamErrorEventType: event.type,
+        terminalState: turn.committed ? 'incomplete' : 'rejected',
+      })
+      if (error.param != null) turn.terminal.body.error.param = error.param
+      if (status === 401) await rejectAccess()
+      if (turn.committed) {
+        const detail = event.response?.error || event.error || turn.terminal.body.error
+        const addHint = hint != null && !detail.headers?.['retry-after'] && !detail.headers?.['Retry-After']
+        if (event.type === 'response.failed' && event.response?.error && !addHint) {
+          await onEvent(line)
+        } else {
+          const wireError = addHint
+            ? { ...detail, headers: { ...detail.headers, 'retry-after': String(hint) } }
+            : detail
+          const failed = siwcFailedResponseEvent(
+            wireError,
+            turn.responseId,
+            event.sequence_number ?? turn.nextSequence,
+            event.response,
+          )
+          await onEvent('data: ' + JSON.stringify(failed))
+        }
+      }
+      return false
+    }
+    const completes = event.type === 'response.completed' && event.response?.status === 'completed'
+    const incomplete = event.type === 'response.incomplete'
+    if (!turn.committed) {
+      pending.push(line)
+      if (!completes && !incomplete && !isOpenAIResponsesCommitEvent(event)) return
+      turn.committed = true
+      for (const buffered of pending.splice(0)) await onEvent(buffered)
+    } else {
+      await onEvent(line)
+    }
+    if (completes || incomplete) {
+      turn.terminal = {
+        ok: true,
+        status: 200,
+        committed: true,
+        terminalState: completes ? 'verified' : 'incomplete',
+        body: event.response,
+      }
+      return false
+    }
+  }
+  return turn
+}
+
+// node-fetch supplies the native ClientRequest to its agent. Observe the actual socket assigned to this POST.
+const usedHttpSockets = new WeakSet()
+function observeHttpExit(exit, onSocket, onRequest) {
+  const agent = Object.create(exit.agent)
+  agent.addRequest = (req, options) => {
+    onRequest()
+    req.once('socket', (socket) => {
+      onSocket(usedHttpSockets.has(socket))
+      usedHttpSockets.add(socket)
+    })
+    exit.agent.addRequest(req, options)
+  }
+  return { ...exit, agent }
+}
+
+function drainHttpTail(body, abort, idleTimeoutMs) {
+  if (body.destroyed || body.readableEnded) return
+  const deadline = setTimeout(() => {
+    abort.abort()
+    body.destroy()
+  }, idleTimeoutMs).unref()
+  const done = () => {
+    clearTimeout(deadline)
+    body.off('end', done).off('close', done)
+  }
+  body.once('end', done).once('close', done).resume()
+}
+
 export async function streamSiwcResponses({
   siwc,
   exec,
@@ -216,24 +328,31 @@ export async function streamSiwcResponses({
   onEvent,
   onUpstreamRequest,
   excludedSiwcOwners,
+  wsSession,
+  previousId,
 }) {
-  const { vmId, projectRoot } = exec
-  const timing = createStreamTiming()
+  const { vmId } = exec
   const abort = new AbortController()
   const combined = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal
   const total = setTimeout(() => abort.abort(), timeoutMs).unref()
-  let idle
-  let response
-  let used
-  let committed = false
-  let responseId
-  let nextSequence
+  let idle, used, response, turn, transport, recovery
+  let timing = createStreamTiming()
   let headers = {}
-  let terminal
+  let upstreamHttpStatus
+  let upstreamSent = '0'
   const armIdle = () => {
     clearTimeout(idle)
     idle = setTimeout(() => abort.abort(), idleTimeoutMs).unref()
   }
+  const result = (outcome) => ({
+    ...outcome,
+    ...timing.snapshot(),
+    firstOutputTextAt: turn?.firstOutputTextAt,
+    headers,
+    upstreamHttpStatus,
+    siwcRevision: used?.revision,
+    siwcTransport: transport,
+  })
   try {
     if ((envelope?.body || body)?.generate === false) {
       return failure(400, 'unsupported_prewarm', 'SIWC 上游不支持 generate=false 预热。')
@@ -241,153 +360,215 @@ export async function streamSiwcResponses({
     combined.throwIfAborted()
     used = await waitForShared(siwc.access(vmId), combined)
     const models = used.models || (await waitForShared(siwc.refreshModels(vmId), combined))
-    if (!siwcModelAvailable(models, body.model)) {
+    if (!siwcModelAvailable(models, body.model))
       return failure(400, 'model_not_allowed', '此 SIWC 账号的模型目录不包含所选模型。')
-    }
-    const state = await ensureRedaction(routing || {}, { projectRoot })
+    const state = await ensureRedaction(routing || {}, { projectRoot: siwc.projectRoot })
     const redaction = state.enabled
       ? { principal: redactionPrincipal, session: redactionSession, maxBodyBytes: state.maxBodyBytes }
       : null
     const prepared = prepareSiwcBody(envelope?.body || body, envelope?.session?.session_id)
     const outgoing = redaction ? await maskJson(prepared.outgoing, redaction) : prepared.outgoing
-    combined.throwIfAborted()
-    siwc.assertInUse(vmId, used)
+    const checkBinding = () => {
+      combined.throwIfAborted()
+      siwc.assertInUse(vmId, used)
+    }
+    checkBinding()
     if (excludedSiwcOwners?.some((owner) => sameSiwcOwner(owner, used.owner))) {
       return failure(503, 'siwc_mode_changed', '该槽位当前绑定的是本轮已过载的 SIWC 账号。')
     }
     const cacheKey = outgoing.prompt_cache_key
-    const sessionHeaders = typeof cacheKey === 'string' && /^[\x21-\x7e]+$/.test(cacheKey)
-      ? { session_id: cacheKey, 'x-client-request-id': cacheKey }
-      : {}
-    const request = siwc.request(vmId, SIWC_RESOURCE + '/responses', {
-      method: 'POST',
-      signal: combined,
-      headers: {
-        authorization: 'Bearer ' + used.access_token,
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        'user-agent': 'vm2api',
-        ...sessionHeaders,
-      },
-      body: JSON.stringify(outgoing),
-    })
-    onUpstreamRequest?.(sessionHeaders, cacheKey, used.owner)
-    response = await request
-    headers = Object.fromEntries(response.headers)
-    if (!response.ok) {
-      if (response.status === 401) await siwc.rejectAccess(vmId, used)
-      const raw = await response.json().catch(() => null)
+    const sessionHeaders =
+      typeof cacheKey === 'string' && /^[\x21-\x7e]+$/.test(cacheKey)
+        ? { session_id: cacheKey, 'x-client-request-id': cacheKey }
+        : {}
+    const authHeaders = { authorization: 'Bearer ' + used.access_token, 'user-agent': 'vm2api', ...sessionHeaders }
+    const record = (protocol, reused, wire) => {
+      transport = {
+        upstream: protocol,
+        connectionReused: reused,
+        inputMode: wire ? (wire.previous_response_id ? 'incremental' : 'full') : null,
+        inputBytes: wire ? Buffer.byteLength(JSON.stringify(wire.input ?? [])) : 0,
+        ...(recovery && { recovery }),
+      }
+      onUpstreamRequest?.(sessionHeaders, cacheKey, used.owner, wire)
+    }
+    const rejected = async (status, raw) => {
+      upstreamHttpStatus = status
+      if (status === 401) await siwc.rejectAccess(vmId, used)
       const payload = redaction && raw ? await restoreJsonValue(raw, redaction) : raw
       const error = payload?.error
       const out = failure(
-        response.status,
+        status,
         error?.code || 'siwc_upstream_error',
         error?.message || payload?.detail || 'OpenAI 未接受 SIWC 请求。',
-        { headers, upstreamHttpStatus: response.status, siwcRevision: used.revision },
       )
       if (error && typeof error === 'object') Object.assign(out.body.error, error)
-      return out
+      return result(out)
+    }
+    const startTurn = () => {
+      turn = createEventReader({
+        collaboration: prepared.collaboration,
+        timing,
+        armIdle,
+        headers,
+        onEvent,
+        rejectAccess: () => siwc.rejectAccess(vmId, used),
+      })
+      armIdle()
+      return redaction ? createSseRestorer(redaction) : null
     }
 
-    const pending = []
-    response.body.setEncoding('utf8')
-    armIdle()
-    await readApiSseLines(
-      response.body,
-      async (line, receivedAt) => {
-        armIdle()
-        const event = parseSseDataLine(line)
-        if (!event) return
-        if (prepared.collaboration && restoreSiwcCollaboration(event, prepared.collaboration)) {
-          line = 'data: ' + JSON.stringify(event)
-        }
-        responseId = event.response?.id || event.response_id || responseId
-        if (Number.isInteger(event.sequence_number)) nextSequence = event.sequence_number + 1
-        timing.observe(event, receivedAt)
-        const error = eventFailure(event)
-        const completes = event.type === 'response.completed' && event.response?.status === 'completed'
-        const incomplete = event.type === 'response.incomplete'
-        if (error) {
-          const status = failureStatus(error, event)
-          const retryAfter = event.headers?.['retry-after'] ?? event.headers?.['Retry-After']
-          if (retryAfter != null && !headers['retry-after']) headers['retry-after'] = String(retryAfter)
-          terminal = failure(status, error.code || 'siwc_upstream_error', error.message || 'SIWC 响应失败。', {
-            committed,
-            responseErrorStatus: status,
-            upstreamErrorEventType: event.type,
-            terminalState: committed ? 'incomplete' : 'rejected',
-          })
-          if (error.param != null) terminal.body.error.param = error.param
-          if (status === 401) await siwc.rejectAccess(vmId, used)
-          if (committed) {
-            // Codex classifies overloads from response.failed.response.error on both transports.
-            const detail = event.response?.error || event.error || terminal.body.error
-            const hint = headers['retry-after']
-            const addHint = hint && !detail.headers?.['retry-after'] && !detail.headers?.['Retry-After']
-            if (event.type === 'response.failed' && event.response?.error && !addHint) {
-              await onEvent(line)
-            } else {
-              const wireError = addHint ? { ...detail, headers: { ...detail.headers, 'retry-after': hint } } : detail
-              const failed = siwcFailedResponseEvent(wireError, responseId, event.sequence_number ?? nextSequence, event.response)
-              await onEvent('data: ' + JSON.stringify(failed))
-            }
+    if (wsSession) {
+      armIdle()
+      transport = { upstream: 'websocket', connectionReused: false, inputMode: null, inputBytes: 0 }
+      const connection = await wsSession.connect(
+        siwc.responsesUrl,
+        siwc.inferenceExit(vmId),
+        used,
+        authHeaders,
+        combined,
+      )
+      if (connection.socket) {
+        const { socket } = connection
+        for (;;) {
+          checkBinding()
+          const frame = wsSession.frame(outgoing, previousId, recovery === 'previous_response_not_found')
+          const restorer = startTurn()
+          const doneItems = new Map()
+          let output
+          await wsSession.readTurn(
+            socket,
+            frame.wire,
+            combined,
+            () => {
+              record('websocket', connection.reused || !!recovery, frame.wire)
+              upstreamSent = 'unknown'
+            },
+            async (raw, at) => {
+              const event = JSON.parse(raw)
+              if (event.type === 'response.output_item.done' && Number.isInteger(event.output_index) && event.item) {
+                doneItems.set(event.output_index, event.item)
+              }
+              if (event.type === 'response.completed') output = event.response?.output
+              const line = 'data: ' + raw
+              if (!restorer) return turn.line(line, at, event)
+              for (const prefix of restorer.before(line)) await turn.line(prefix, at)
+              return turn.line(await restorer.line(line), at)
+            },
+          )
+          if (!turn.terminal && restorer) {
+            for (const line of restorer.finish()) await turn.line(line, Date.now())
           }
-          return false
-        }
-        if (!committed) {
-          pending.push(line)
-          if (!completes && !incomplete && !isOpenAIResponsesCommitEvent(event)) return
-          committed = true
-          for (const buffered of pending.splice(0)) await onEvent(buffered)
-        } else {
-          await onEvent(line)
-        }
-        if (completes || incomplete) {
-          terminal = {
-            ok: true,
-            status: 200,
-            committed,
-            terminalState: completes ? 'verified' : 'incomplete',
-            body: event.response,
+          if (
+            !recovery &&
+            frame.wire.previous_response_id &&
+            !turn.committed &&
+            turn.terminal?.body?.error?.code === 'previous_response_not_found'
+          ) {
+            recovery = 'previous_response_not_found'
+            upstreamSent = '0'
+            timing = createStreamTiming()
+            headers = {}
+            continue
           }
-          return false
+          if (turn.terminal?.terminalState === 'verified' && wsSession.socket === socket) {
+            const replay = mergeCompletedResponseItems(output, doneItems)
+            // Canonicalize the client-visible tool spelling and its explicit plaintext argument list for replay.
+            const collaboration = prepared.collaboration
+            const items = collaboration
+              ? replay.map((item) => {
+                  const event = { type: 'response.output_item.done', item }
+                  restoreSiwcCollaboration(event, collaboration)
+                  return collaboration.replayItem(event.item)
+                })
+              : replay
+            wsSession.remember(frame, turn.responseId, items)
+          } else {
+            wsSession.close()
+          }
+          break
         }
-      },
-      redaction ? createSseRestorer(redaction) : null,
-    )
-    return {
-      ...(terminal ||
-        failure(502, 'siwc_upstream_stream_incomplete', 'SIWC 响应在终止事件前断开。', {
-          committed,
-          responseId, nextSequence,
-          terminalState: 'incomplete',
-          transportError: !committed,
-        })),
-      ...timing.snapshot(),
-      headers,
-      upstreamHttpStatus: response.status,
-      siwcRevision: used.revision,
+      } else if (connection.status === 426) {
+        recovery = 'handshake_426'
+      } else {
+        headers = connection.headers
+        record('websocket', false, null)
+        return await rejected(connection.status, connection.payload)
+      }
     }
+
+    if (!turn) {
+      checkBinding()
+      const { stream_id, ...wire } = outgoing
+      const exit = observeHttpExit(
+        siwc.inferenceExit(vmId),
+        (reused) => {
+          transport.connectionReused = reused
+          upstreamSent = 'unknown'
+        },
+        () => {
+          upstreamSent = '0'
+        },
+      )
+      record('http', null, wire)
+      upstreamSent = 'unknown'
+      response = await siwc.request(
+        vmId,
+        siwc.responsesUrl,
+        {
+          method: 'POST',
+          signal: combined,
+          headers: { ...authHeaders, 'content-type': 'application/json', accept: 'text/event-stream' },
+          body: JSON.stringify(wire),
+        },
+        exit,
+      )
+      upstreamSent = 'unknown'
+      upstreamHttpStatus = response.status
+      headers = Object.fromEntries(response.headers)
+      if (!response.ok) return await rejected(response.status, await response.json().catch(() => null))
+      const restorer = startTurn()
+      response.body.setEncoding('utf8')
+      await readApiSseLines(response.body.iterator({ destroyOnReturn: false }), turn.line, restorer)
+    }
+    return result(
+      turn.terminal ||
+        failure(502, 'siwc_upstream_stream_incomplete', 'SIWC 响应在终止事件前断开。', {
+          committed: turn.committed,
+          responseId: turn.responseId,
+          nextSequence: turn.nextSequence,
+          upstreamSent,
+          terminalState: 'incomplete',
+          transportError: !turn.committed,
+        }),
+    )
   } catch (error) {
-    const transport = !error.status && !signal?.aborted
-    return failure(
-      error.status || (signal?.aborted ? 499 : 502),
-      error.publicMessage ? error.code : 'siwc_upstream_transport',
-      error.publicMessage || 'SIWC 调用中断或出口不可用。',
-      {
-        ...timing.snapshot(),
-        committed,
-        responseId, nextSequence,
-        headers,
-        upstreamHttpStatus: response?.status,
-        siwcRevision: used?.revision,
-        transportError: transport,
-        terminalState: signal?.aborted ? 'cancelled' : committed ? 'incomplete' : 'rejected',
-      },
+    wsSession?.close()
+    const committed = turn?.committed === true
+    return result(
+      failure(
+        error.status || (signal?.aborted ? 499 : 502),
+        error.publicMessage ? error.code : 'siwc_upstream_transport',
+        error.publicMessage || 'SIWC 调用中断或出口不可用。',
+        {
+          committed,
+          responseId: turn?.responseId,
+          nextSequence: turn?.nextSequence,
+          upstreamSent,
+          transportError: !error.status && !signal?.aborted,
+          terminalState: signal?.aborted ? 'cancelled' : committed ? 'incomplete' : 'rejected',
+        },
+      ),
     )
   } finally {
     clearTimeout(total)
     clearTimeout(idle)
-    response?.body?.destroy?.()
+    if (response?.body?.destroy) {
+      if (turn?.terminal) drainHttpTail(response.body, abort, idleTimeoutMs)
+      else if (!response.body.readableEnded) {
+        abort.abort()
+        response.body.destroy()
+      }
+    }
   }
 }

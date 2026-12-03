@@ -651,7 +651,7 @@ export function newRequestId(req) {
 }
 
 function observedUpstreamStatus(extra) {
-  if (extra.via === 'codex-siwc') return extra.failure_diagnostics?.upstreamHttpStatus ?? null
+  if (extra.via === 'codex-siwc') return extra.failure_diagnostics?.upstreamHttpStatus ?? extra.failure_diagnostics?.responseErrorStatus ?? null
   if (extra.audit_upstream_400) return 400
   if (Number.isInteger(extra.audit_upstream_error_status) && extra.audit_upstream_error_status >= 400) {
     return extra.audit_upstream_error_status

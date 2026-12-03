@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import { once } from 'node:events'
+import { spawn } from 'node:child_process'
+import { ensureRedaction } from '../../src/lib/redaction/runtime.mjs'
 import { WebSocket } from 'ws'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,7 +13,7 @@ import { PassThrough, Readable } from 'node:stream'
 import { beforeEach, test } from 'node:test'
 import nodeFetch, { Response } from 'node-fetch'
 import { CodexSiwcService, SIWC_REDIRECT_URI, SIWC_RESOURCE } from '../../src/lib/oauth/codex-siwc.mjs'
-import { startNodeEgressSocks, stopNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
+import { createNodeEgressSocks, startNodeEgressSocks, stopNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_SEARCH_URL } from '../../src/lib/protocol/codex-models.mjs'
 import {
@@ -33,6 +35,7 @@ import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
 
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { listenSiwcWireProvider } from '../helpers/siwc-wire-provider.mjs'
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const issuer = 'https://auth.openai.com'
@@ -1948,9 +1951,12 @@ test('custom tools keep the public Chat shape and full upstream call history', a
   assert.match(stream.text, /"custom":\{"input":"hello again"\}/)
 })
 
-async function listenGateway(t, f, { upstreamTransport, codexOps, logs = [], maxBodyBytes = 1024 * 1024, schedulerRuntime, managedKey, apiKeyStore, rateMultiplier = 1 } = {}) {
+async function listenGateway(t, f, { upstreamTransport = 'http', codexOps, logs = [], maxBodyBytes = 1024 * 1024, schedulerRuntime,
+  managedKey, apiKeyStore, rateMultiplier = 1, failover = routing.failover, redaction } = {}) {
   const routingWithWs = {
     ...routing,
+    failover,
+    redaction,
     websocket: { enabled: true },
     codex: {
       ...routing.codex,
@@ -2037,6 +2043,603 @@ function wsTurn(socket, body) {
     socket.send(JSON.stringify({ type: 'response.create', ...body }))
   })
 }
+
+test('SIWC wire HTTP reuses a real tunnel and releases a completed turn before delayed EOF', {
+  timeout: 8000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [completion('resp_http_' + i)])
+  const logs = []
+  const host = await listenGateway(t, f, { logs })
+  const post = async () => {
+    const response = await fetch('http://' + host + '/v1/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, input: 'hello', stream: false }),
+    })
+    const payload = await response.json()
+    assert.equal(response.status, 200, JSON.stringify(payload))
+    return payload
+  }
+  const first = await post()
+  const second = await post()
+  assert.deepEqual([first.id, second.id], ['resp_http_1', 'resp_http_2'])
+  assert.equal(upstream.tunnels.length, 1)
+  assert.deepEqual(
+    logs.map((r) => r.failure_diagnostics.transport.connectionReused),
+    [false, true],
+  )
+  upstream.holdTail = true
+  assert.equal((await post()).id, 'resp_http_3')
+  const oldTail = upstream.tail
+  assert.equal(oldTail.destroyed, false)
+  const otherExit = await upstream.bindProxy()
+  upstream.holdTail = false
+  assert.equal((await post()).id, 'resp_http_4')
+  assert.equal(oldTail.destroyed, false)
+  oldTail.end()
+  assert.deepEqual([upstream.tunnels.length, otherExit.length], [1, 1])
+})
+
+test('SIWC wire reuses TLS through a bound SOCKS5 exit for HTTP and WebSocket', { timeout: 8000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  await listenSiwcWireProvider(t, f, (_wire, i) => [completion('resp_socks_' + i)])
+  let channels = 0
+  const socks = createNodeEgressSocks({
+    openChannel: async (_id, host, port) => {
+      assert.equal(host, '127.0.0.1')
+      channels++
+      const socket = net.connect(port, host)
+      await once(socket, 'connect')
+      return socket
+    },
+  })
+  await socks.listen()
+  t.after(() => socks.close())
+  const vm = { ...f.vm, proxy: { ...f.vm.proxy, url: socks.url('fixture') } }
+  fs.writeFileSync(path.join(f.root, 'vms', vm.id + '.json'), JSON.stringify(vm))
+  for (const id of [1, 2]) {
+    const result = await infer(f, 'openai.responses', { input: 'http', stream: false })
+    assert.equal(result.payload.id, 'resp_socks_' + id)
+  }
+  assert.equal(channels, 1)
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket' }))
+  try {
+    await wsTurn(client, { model, input: 'start' })
+    const afterHandshake = channels
+    const result = await wsTurn(client, { model, previous_response_id: 'resp_socks_3', input: 'continue' })
+    assert.equal(result.at(-1).response.id, 'resp_socks_4')
+    assert.equal(channels, afterHandshake)
+  } finally {
+    client.terminate()
+  }
+})
+
+async function wireClient(host) {
+  const socket = new WebSocket('ws://' + host + '/v1/responses', { headers: { 'x-session-id': 'same-client-session' } })
+  await once(socket, 'open')
+  return socket
+}
+
+test('SIWC wire WebSocket reuses one handshake and uploads only the tool result after a lite completion', {
+  timeout: 8000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const tool = {
+    type: 'function',
+    name: 'send_message',
+    parameters: { properties: { message: { type: 'string', encrypted: true } } },
+  }
+  const definition = {
+    type: 'additional_tools',
+    role: 'developer',
+    tools: [{ type: 'namespace', name: 'collaboration', tools: [tool] }],
+  }
+  const call = {
+    type: 'function_call',
+    namespace: 'collaboration-optimize',
+    name: 'send_message',
+    call_id: 'c1',
+    arguments: '{"message":"check"}',
+  }
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => {
+    const end = completion('resp_ws_' + i)
+    end.response.service_tier = 'default'
+    if (i !== 1) return [end]
+    end.response.output = []
+    return [{ type: 'response.output_item.done', output_index: 0, item: call }, end]
+  })
+  const logs = []
+  const host = await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', logs })
+  const client = await wireClient(host)
+  const other = await wireClient(host)
+  try {
+    const warm = (await wsTurn(client, { model, input: 'warm', generate: false })).at(-1)
+    assert.equal(upstream.upgrades.length, 0)
+    const first = await wsTurn(client, { model, previous_response_id: warm.response.id, input: [definition] })
+    assert.equal(first[0].item.namespace, 'collaboration')
+    assert.deepEqual(first[0].item.encrypted_function_args, [])
+    const previous_response_id = first.at(-1).response.id
+    const result = { type: 'function_call_output', call_id: call.call_id, output: 'delivered' }
+    const frames = await wsTurn(client, {
+      model,
+      previous_response_id,
+      service_tier: 'priority',
+      input: [{ type: 'configuration_update', reasoning: { effort: 'high' } }, result],
+    })
+    assert.equal(frames.at(-1).response.id, 'resp_ws_2')
+    const [a, b] = upstream.requests.map((req) => req.wire)
+    assert.equal(a.type, 'response.create')
+    assert.equal(a.store, false)
+    assert.equal(a.stream, undefined)
+    assert.equal(a.previous_response_id, undefined)
+    assert.equal(b.previous_response_id, previous_response_id)
+    assert.deepEqual(b.input, [result])
+    assert.equal(b.reasoning.effort, 'high')
+    assert.equal(b.service_tier, 'priority')
+    assert.deepEqual([upstream.upgrades.length, upstream.tunnels.length], [1, 1])
+    assert.equal(upstream.upgrades[0]['openai-beta'], 'responses_websockets=2026-02-06')
+    assert.equal(logs.at(-1).completed_billing_tier, 'default')
+    assert.ok(logs.at(-1).failure_diagnostics.firstOutputTextMs >= 0)
+    assert.equal(logs.at(-2).failure_diagnostics.firstOutputTextMs, undefined)
+    assert.deepEqual(logs.at(-1).failure_diagnostics.transport, {
+      inbound: 'websocket',
+      upstream: 'websocket',
+      connectionReused: true,
+      inputMode: 'incremental',
+      inputBytes: Buffer.byteLength(JSON.stringify([result])),
+    })
+    assert.equal(
+      (await wsTurn(other, { model, previous_response_id, input: 'elsewhere' }))[0].error.code,
+      'previous_response_not_found',
+    )
+    assert.equal((await wsTurn(other, { model, input: 'separate' })).at(-1).response.id, 'resp_ws_3')
+    assert.equal(upstream.upgrades.length, 2)
+    assert.equal(upstream.requests[2].wire.previous_response_id, undefined)
+    // Branch from the older local snapshot; the latest upstream response is resp_ws_2.
+    await wsTurn(client, { model, previous_response_id, input: [result] })
+    assert.equal(upstream.requests[3].wire.previous_response_id, undefined)
+    assert.ok(upstream.requests[3].wire.input.some((item) => item.call_id === 'c1' && item.type === 'function_call'))
+  } finally {
+    client.terminate()
+    other.terminate()
+  }
+})
+
+test('SIWC wire verifies a full input prefix before inferring the previous response ID', {
+  timeout: 8000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [completion('resp_prefix_' + i)])
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket' }))
+  const user = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+  try {
+    const first = (await wsTurn(client, { model, input: [user('first')] })).at(-1)
+    const full = [user('first'), ...first.response.output, user('second')]
+    const second = (await wsTurn(client, { model, input: full })).at(-1)
+    assert.equal(upstream.requests[1].wire.previous_response_id, first.response.id)
+    assert.deepEqual(upstream.requests[1].wire.input, [user('second')])
+    const replacement = [user('revised'), ...full.slice(1), ...second.response.output, user('third')]
+    await wsTurn(client, { model, input: replacement })
+    assert.equal(upstream.requests[2].wire.previous_response_id, undefined)
+    assert.deepEqual(upstream.requests[2].wire.input, replacement)
+  } finally {
+    client.terminate()
+  }
+})
+
+test('SIWC wire switches binding after token rotation and replays once on upstream history loss', {
+  timeout: 8000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) =>
+    i === 3
+      ? [
+          { type: 'response.created', response: { id: 'discarded' } },
+          { type: 'error', status: 400, error: { code: 'previous_response_not_found' } },
+        ]
+      : [completion('resp_ws_' + i)],
+  )
+  const logs = []
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', logs }))
+  try {
+    await wsTurn(client, { model, input: 'first' })
+    const saved = f.siwc.read(f.vm.id)
+    writeCodexSiwc(f.root, f.vm.id, { ...saved, access_token: 'rotated-access' })
+    const task = { type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: 'old task' }] }
+    await wsTurn(client, { model, previous_response_id: 'resp_ws_1', input: [task] })
+    assert.deepEqual(
+      upstream.upgrades.map((h) => h.authorization),
+      ['Bearer mock-access', 'Bearer rotated-access'],
+    )
+    assert.equal(upstream.requests[1].wire.previous_response_id, undefined)
+    assert.deepEqual(upstream.requests[1].wire.input.at(-1).content, [{ type: 'input_text', text: 'old task' }])
+    const result = await wsTurn(client, { model, previous_response_id: 'resp_ws_2', input: 'third' })
+    assert.deepEqual(
+      result.map((r) => r.response?.id),
+      ['resp_ws_4'],
+    )
+    assert.equal(upstream.requests[2].wire.previous_response_id, 'resp_ws_2')
+    assert.equal(upstream.requests[3].wire.previous_response_id, undefined)
+    assert.equal(upstream.requests[3].wire.input.length, 5)
+    assert.equal(upstream.upgrades.length, 2)
+    assert.equal(logs.at(-1).attempt_count, 2)
+    assert.equal(logs.at(-1).failure_diagnostics.transport.recovery, 'previous_response_not_found')
+  } finally {
+    client.terminate()
+  }
+})
+
+test('SIWC wire handshake 426 falls back to one full HTTP request and preserves the client connection', {
+  timeout: 8000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [completion('resp_' + i)])
+  const logs = []
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', logs }))
+  try {
+    await wsTurn(client, { model, input: 'first' })
+    await upstream.bindProxy()
+    upstream.upgradeStatus = 426
+    const response = await wsTurn(client, { model, previous_response_id: 'resp_1', input: 'second' })
+    assert.equal(response.at(-1).response.id, 'resp_2')
+    assert.equal(upstream.upgrades.length, 2)
+    assert.deepEqual(
+      upstream.requests.map((entry) => entry.websocket),
+      [true, false],
+    )
+    const { wire, headers } = upstream.requests[1]
+    assert.equal(headers.authorization, upstream.upgrades[1].authorization)
+    assert.equal(wire.previous_response_id, undefined)
+    assert.equal(wire.stream, true)
+    assert.deepEqual(
+      wire.input.map((item) => item.role),
+      ['user', 'assistant', 'user'],
+    )
+    assert.equal(logs.at(-1).attempt_count, 1)
+    assert.equal(logs.at(-1).failure_diagnostics.transport.recovery, 'handshake_426')
+  } finally {
+    client.terminate()
+  }
+})
+
+for (const status of [429, 503]) {
+  test('SIWC wire reselects an eligible SIWC slot after a pre-output ' + status, { timeout: 8000 }, async (t) => {
+    const f = fixture(t)
+    await f.bind()
+    slot(f.root, 'b-ordinary')
+    slot(f.root, 'c-siwc')
+    await f.bind('c-siwc')
+    const code = status === 429 ? 'subscription_sharing_usage_limit_exceeded' : 'server_is_overloaded'
+    const upstream = await listenSiwcWireProvider(t, f, (_wire, i) =>
+      i === 2 ? [{ type: 'error', status, error: { code, message: 'unavailable' } }] : [completion('resp_' + i)],
+    )
+    const backup = await upstream.bindProxy('c-siwc')
+    const logs = []
+    const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', logs }))
+    try {
+      await wsTurn(client, { model, input: 'first' })
+      assert.equal(
+        (await wsTurn(client, { model, previous_response_id: 'resp_1', input: 'second' })).at(-1).response.id,
+        'resp_3',
+      )
+      assert.deepEqual(
+        upstream.requests.map((req) => req.wire.previous_response_id),
+        [undefined, 'resp_1', undefined],
+      )
+      assert.equal(upstream.requests[2].wire.input.length, 3)
+      assert.deepEqual([upstream.tunnels.length, backup.length], [1, 1])
+      assert.equal(logs.at(-1).vm_id, 'c-siwc')
+    } finally {
+      client.terminate()
+    }
+  })
+}
+
+test('SIWC wire never resends an accepted create after the peer disappears before any output', {
+  timeout: 8000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'b-siwc')
+  await f.bind('b-siwc')
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i, socket) => {
+    if (i !== 1) return [completion('resp_next')]
+    socket.terminate()
+    return []
+  })
+  const backup = await upstream.bindProxy('b-siwc')
+  const logs = []
+  const client = await wireClient(
+    await listenGateway(t, f, {
+      upstreamTransport: 'prefer_websocket',
+      logs,
+      failover: { max_same_account_retries: 2, max_account_switches: 1 },
+    }),
+  )
+  try {
+    const err = (await wsTurn(client, { model, input: 'only once' })).at(-1)
+    assert.equal(err.type, 'error')
+    assert.equal(upstream.requests.length, 1)
+    assert.equal(backup.length, 0)
+    assert.equal(logs.at(-1).attempt_count, 1)
+    assert.equal((await wsTurn(client, { model, input: 'new turn' })).at(-1).response.id, 'resp_next')
+  } finally {
+    client.terminate()
+  }
+})
+
+test('SIWC wire HTTP preserves an unknown generation outcome before the first output', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'b-siwc')
+  await f.bind('b-siwc')
+  const upstream = await listenSiwcWireProvider(t, f, () => [
+    { type: 'response.created', response: { id: 'accepted' } },
+  ])
+  const backup = await upstream.bindProxy('b-siwc')
+  const result = await infer(
+    f,
+    'openai.responses',
+    { input: 'once' },
+    {
+      pin: null,
+      extraRouting: {
+        ...routing,
+        failover: { max_same_account_retries: 2, max_account_switches: 1 },
+      },
+    },
+  )
+  assert.equal(result.logBag.failure_diagnostics.upstreamSent, 'unknown')
+  assert.equal(result.logBag.attempt_count, 1)
+  assert.equal(upstream.requests.length, 1)
+  assert.equal(backup.length, 0)
+})
+
+test('SIWC wire handshake rate limits preserve the upstream status without an HTTP generation', {
+  timeout: 8000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'b-ordinary')
+  const upstream = await listenSiwcWireProvider(t, f, () => [])
+  upstream.upgradeStatus = 429
+  upstream.upgradeError = 'subscription_sharing_usage_limit_exceeded'
+  const logs = []
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', logs }))
+  try {
+    const [frame] = await wsTurn(client, { model, input: 'limited' })
+    assert.equal(frame.status, 429)
+    assert.equal(frame.error.code, upstream.upgradeError)
+    assert.equal(logs.at(-1).failure_diagnostics.upstreamHttpStatus, 429)
+    assert.equal(logs.at(-1).failure_diagnostics.transport.inputBytes, 0)
+    assert.deepEqual([upstream.upgrades.length, upstream.requests.length], [1, 0])
+  } finally {
+    client.terminate()
+  }
+})
+
+test('SIWC wire cancels the active upstream socket and releases its lease when the client disconnects', {
+  timeout: 8000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const received = Promise.withResolvers()
+  const released = Promise.withResolvers()
+  const runtime = createMockSchedulerRuntime({
+    projectRoot: f.root,
+    onRelease: ({ payload }) => released.resolve(payload),
+  })
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, _i, socket) => {
+    received.resolve({ closed: once(socket, 'close') })
+    return [{ type: 'response.created', response: { id: 'active' } }]
+  })
+  const client = await wireClient(
+    await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', schedulerRuntime: runtime }),
+  )
+  // Wait for dispatch rather than an output frame: lifecycle events are buffered before commit.
+  try {
+    client.send(JSON.stringify({ type: 'response.create', model, input: 'cancel' }))
+    const { closed } = await received.promise
+    client.terminate()
+    await closed
+    assert.equal((await released.promise).outcome, 'aborted')
+    assert.equal(upstream.requests.length, 1)
+  } finally {
+    client.terminate()
+  }
+})
+
+test('SIWC wire matches masked history and restores output on an incremental WebSocket turn', {
+  skip: !process.env.KIN_REDACT_BIN,
+  timeout: 10000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const secret = 'synthetic-secret'
+  const upstream = await listenSiwcWireProvider(t, f, (wire, i) => {
+    const end = completion('resp_mask_' + i)
+    end.response.output[0].content[0].text = wire.input.at(-1).content[0].text
+    return [end]
+  })
+  const client = await wireClient(
+    await listenGateway(t, f, {
+      upstreamTransport: 'prefer_websocket',
+      redaction: { enabled: true, personal: false, secrets: false, words: [secret] },
+    }),
+  )
+  try {
+    const first = (await wsTurn(client, { model, input: secret })).at(-1)
+    assert.equal(first.response.output[0].content[0].text, secret)
+    await wsTurn(client, { model, previous_response_id: first.response.id, input: 'second ' + secret })
+    assert.equal(upstream.requests[1].wire.previous_response_id, first.response.id)
+    assert.equal(upstream.requests[1].wire.input.length, 1)
+    assert.ok(upstream.requests.every(({ wire }) => !JSON.stringify(wire.input).includes(secret)))
+  } finally {
+    client.terminate()
+    await ensureRedaction({})
+  }
+})
+
+test('tagged Codex runs a real tool continuation and resumes its older parent transcript over SIWC WebSocket', {
+  skip: !process.env.KIN_SIWC_CODEX_BIN,
+  timeout: 60000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'c-siwc')
+  await f.bind('c-siwc')
+  const tool = {
+    type: 'function_call',
+    namespace: 'functions',
+    name: 'update_plan',
+    id: 'fc_test',
+    call_id: 'c_test',
+    arguments: JSON.stringify({ plan: [{ step: 'Review the sample', status: 'completed' }] }),
+  }
+  const marker = 'Worker verified parent replay QC_9821.'
+  const upstream = await listenSiwcWireProvider(t, f, (wire, i) => {
+    if (i === 3)
+      return [
+        { type: 'response.created', sequence_number: 0, response: { id: 'partial', status: 'in_progress' } },
+        {
+          type: 'response.output_text.delta',
+          sequence_number: 1,
+          item_id: 'partial_msg',
+          output_index: 0,
+          content_index: 0,
+          delta: 'Partial',
+        },
+        {
+          type: 'error',
+          sequence_number: 2,
+          status: 503,
+          error: { code: 'server_is_overloaded', message: 'at capacity' },
+        },
+      ]
+    const end = completion('resp_cli_' + i)
+    if (i === 1) end.response.output = [tool]
+    else
+      end.response.output[0].content[0].text = JSON.stringify(wire.input).includes(marker)
+        ? 'Parent replay OK'
+        : 'Tool turn OK'
+    return [{ type: 'response.output_item.done', output_index: 0, item: end.response.output[0] }, end]
+  })
+  const backup = await upstream.bindProxy('c-siwc')
+  const logs = []
+  const host = await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', maxBodyBytes: 8 * 1024 * 1024, logs })
+  const home = path.join(f.root, 'codex-home')
+  const work = path.join(f.root, 'workspace')
+  fs.mkdirSync(home)
+  fs.mkdirSync(work)
+  fs.writeFileSync(
+    path.join(home, 'config.toml'),
+    [
+      'model_provider="fixture"',
+      'model="' + model + '"',
+      'approval_policy="never"',
+      'sandbox_mode="read-only"',
+      '[features]',
+      'multi_agent_v2=true',
+      '[model_providers.fixture]',
+      'name="fixture"',
+      'base_url="http://' + host + '/v1"',
+      'wire_api="responses"',
+      'supports_websockets=true',
+      'request_max_retries=0',
+      'stream_max_retries=2',
+      'stream_idle_timeout_ms=9000',
+      '[analytics]',
+      'enabled=false',
+    ].join('\n'),
+  )
+  async function run(args) {
+    const child = spawn(process.env.KIN_SIWC_CODEX_BIN, args, {
+      cwd: work,
+      env: { ...process.env, CODEX_HOME: home },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = '',
+      stderr = ''
+    child.stdout.on('data', (data) => {
+      stdout += data
+    })
+    child.stderr.on('data', (data) => {
+      stderr += data
+    })
+    const deadline = setTimeout(() => child.kill('SIGKILL'), 22000)
+    try {
+      const [exit] = await once(child, 'close')
+      assert.equal(exit, 0, stderr.slice(-1200) + stdout.slice(-1600))
+      const events = stdout
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+      assert.ok(
+        events.some((e) => e.type === 'turn.completed'),
+        stdout.slice(-1600),
+      )
+      return events
+    } finally {
+      clearTimeout(deadline)
+    }
+  }
+  const prompt = 'Review the sample text.\n' + 'Long parent context for a local transport test.\n'.repeat(420)
+  const events = await run(['exec', '--skip-git-repo-check', '--json', prompt])
+  const id = events.find((e) => e.type === 'thread.started')?.thread_id
+  assert.ok(id)
+  assert.equal(upstream.requests.length, 2)
+  assert.deepEqual(
+    upstream.requests.map((req) => req.websocket),
+    [true, true],
+  )
+  assert.equal(upstream.upgrades.length, 1)
+  const second = upstream.requests[1].wire
+  assert.equal(second.previous_response_id, 'resp_cli_1')
+  assert.ok(second.input.some((item) => item.type === 'function_call_output' && item.call_id === tool.call_id))
+  const incrementalBytes = Buffer.byteLength(JSON.stringify(second.input))
+  const fullBytes = Buffer.byteLength(JSON.stringify([...upstream.requests[0].wire.input, tool, ...second.input]))
+  assert.ok(incrementalBytes < Buffer.byteLength(prompt))
+  t.diagnostic('Second-turn input used ' + incrementalBytes + ' bytes. Full replay would use ' + fullBytes + ' bytes.')
+  const sessions = path.join(home, 'sessions')
+  const files = fs.readdirSync(sessions, { recursive: true }).filter((p) => p.endsWith(id + '.jsonl'))
+  assert.equal(files.length, 1)
+  const file = path.join(sessions, files[0])
+  const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n')
+  const at = lines.findLastIndex((line) => JSON.parse(line).type === 'response_item')
+  const message = {
+    type: 'agent_message',
+    author: '/root/worker',
+    recipient: '/root',
+    content: [
+      { type: 'input_text', text: 'Message Type: MESSAGE\nTask name: /root\nSender: /root/worker\nPayload:\n' },
+      { type: 'encrypted_content', encrypted_content: marker },
+    ],
+  }
+  lines.splice(
+    at + 1,
+    0,
+    JSON.stringify({ timestamp: JSON.parse(lines[at]).timestamp, type: 'response_item', payload: message }),
+  )
+  fs.writeFileSync(file, lines.join('\n') + '\n')
+  const resumed = await run(['exec', 'resume', '--skip-git-repo-check', '--json', id, 'Continue this review'])
+  assert.equal(resumed.find((e) => e.type === 'thread.started')?.thread_id, id)
+  assert.ok(resumed.some((e) => e.item?.text === 'Parent replay OK'))
+  assert.equal(upstream.requests.length, 4)
+  assert.equal(backup.length, 1)
+  assert.equal(
+    logs.find((log) => log.error_code === 'server_is_overloaded').failure_diagnostics.clientRetryAfterSource,
+    'gateway',
+  )
+  assert.equal(logs.at(-1).vm_id, 'c-siwc')
+  assert.equal(upstream.requests.at(-1).wire.previous_response_id, undefined)
+})
 
 test('SIWC replays wrapped V2 messages over WebSocket and keeps malformed parts out of history', { timeout: 5000 }, async (t) => {
   const f = fixture(t)
