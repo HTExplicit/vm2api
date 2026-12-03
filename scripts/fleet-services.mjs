@@ -17,8 +17,35 @@ import { pathToFileURL } from 'node:url'
 import { parseEnv } from 'node:util'
 import { isCodexVm } from '../src/lib/vm/vm-kind.mjs'
 
-const root = String(process.argv[2] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api').replace(/\/+$/, '')
-const concurrency = Number(process.argv[3] || 4)
+const rawArgs = process.argv.slice(2)
+if (rawArgs.includes('--maintain')) {
+  const { runVmMaintainCli } = await import('./vm-maintain.mjs')
+  const code = await runVmMaintainCli(rawArgs.filter((arg) => arg !== '--maintain'))
+  process.exit(code)
+}
+const flags = rawArgs.filter((arg) => arg.startsWith('--'))
+const positionals = rawArgs.filter((arg) => !arg.startsWith('--'))
+const flagValue = (name) => {
+  const prefix = `--${name}=`
+  const hit = flags.find((flag) => flag.startsWith(prefix))
+  return hit ? hit.slice(prefix.length) : ''
+}
+const hasFlag = (name) => flags.includes(`--${name}`)
+
+const root = String(positionals[0] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api').replace(/\/+$/, '')
+const concurrency = Number(flagValue('concurrency') || positionals[1] || 4)
+const reconcileMode = hasFlag('reconcile')
+const reconcileDryRun = hasFlag('dry-run')
+const reconcilePullCrag = hasFlag('pull-crag')
+const reconcileRecreateOutdated = hasFlag('recreate-outdated')
+const reconcileCragTag = flagValue('crag-tag')
+const reconcileComponentsRaw = flagValue('components')
+const reconcileComponents = reconcileComponentsRaw
+  ? reconcileComponentsRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  : undefined
 const port = String(process.env.PORT || '8787')
 const base = String(process.env.KIN_AUTO_SYNC_BASE || `http://127.0.0.1:${port}`).replace(/\/+$/, '')
 const envKey = String(process.env.VM2API_API_KEY || process.env.KIN_API_KEY || '').trim()
@@ -152,11 +179,34 @@ async function main() {
     const vms = await fleetSlots(key)
     const nodeIds = [...new Set(vms.map((vm) => vm.node_id).filter(Boolean))]
     let nodes = []
-    if (nodeIds.length) {
+    if (nodeIds.length && !(reconcileMode && reconcileDryRun)) {
       const links = await waitNodeLinks(key, nodeIds)
       nodes = links.nodes
       // Slots on these nodes fail below with node_not_ready; the rest still update.
       if (links.offline.length) console.warn(`[fleet-services] node link not ready: ${links.offline.join(', ')}`)
+    }
+    if (reconcileMode) {
+      const payload = {
+        dry_run: reconcileDryRun,
+        pull_crag: reconcilePullCrag,
+        recreate_outdated_images: reconcileRecreateOutdated,
+        concurrency,
+        ...(reconcileCragTag ? { crag_tag: reconcileCragTag } : {}),
+        ...(reconcileComponents ? { components: reconcileComponents } : {}),
+      }
+      const report = dataOf(
+        '/api/panel/fleet/reconcile',
+        await call(key, 'POST', '/api/panel/fleet/reconcile', payload, SYNC_TIMEOUT_MS),
+      )
+      console.log(JSON.stringify(report))
+      const deferred = (report.items || []).filter((item) => item.deferred)
+      if (deferred.length) {
+        console.warn(
+          `[fleet-services] deferred recreate (pass --recreate-outdated to confirm): ${deferred.map((item) => item.id).join(', ')}`,
+        )
+      }
+      if (!report.ok || Number(report.summary?.failed || 0) > 0) process.exit(1)
+      process.exit(0)
     }
     const refreshed = await refreshFleetKernels(
       root,

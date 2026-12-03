@@ -125,6 +125,7 @@ test('OpenAI API channels and account keys append the prompt to the actual Respo
     const result = await runApiInference({
       ...f.options,
       scope,
+      ...(scope ? { picked: f.scheduler.matchEndpoints(nativeResponsesBody.model, Date.now(), scope) } : {}),
       nativeResponsesBody,
       routing: { compatibility: { openai_system_prompt } },
       forwardImpl: async ({ body }) => {

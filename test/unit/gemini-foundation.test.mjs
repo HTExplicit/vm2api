@@ -241,6 +241,12 @@ function makeCircuitTracker() {
   }
 }
 
+// Gemini no longer drives the JS unit circuit (#2461): each failed attempt is reported to the Rust scheduler on lease
+// release / switch, and the scheduler's error_class decides whether the node is penalised. The mock runtime records
+// those reports, so these tests assert the reported class instead of unitCircuit counters.
+const reportedFailures = (scheduler) => scheduler._mockRuntime.failures.map((entry) => entry.failure)
+const reportShape = (failure) => [failure.http_status, failure.error_class]
+
 test('full 4-protocol streaming & non-streaming end-to-end on api_key environment', async () => {
   const inferCalls = []
   const usageRecords = []
@@ -623,7 +629,7 @@ test('CRAG capability-aware admission routes rich turns away from restricted slo
   assert.equal(res6.jsonBody().error.code, 'gemini_unsupported_turn')
 })
 
-test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disconnect infer-cancel', async () => {
+test('error handling: failure reporting, pre-stream vs mid-stream errors, and disconnect infer-cancel', async () => {
   const cancels = []
   const tracker = makeCircuitTracker()
   let mode = 'http429'
@@ -713,10 +719,10 @@ test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disc
   assert.equal(res429.statusCode, 429)
   assert.equal(res429.jsonBody().error.code, 'gemini_quota_exhausted')
   assert.equal(tracker.calls.failure.length, 0)
-  // 429 actively retries once on the same account with restart_resume before giving up (2 probes, 0 failures).
-  assert.equal(tracker.calls.probe.length, 2)
+  assert.equal(tracker.calls.probe.length, 0)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'rate_limit429']])
 
-  // 2. HTTP 502 DOES record circuit breaker failure
+  // 2. HTTP 502 is reported as a server5xx fault (the class that penalises the node in the Rust scheduler)
   mode = 'http502'
   const res502 = makeRes()
   await handler(
@@ -727,7 +733,11 @@ test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disc
     res502,
   )
   assert.equal(res502.statusCode, 502)
-  assert.equal(tracker.calls.failure.length, 1)
+  assert.equal(tracker.calls.failure.length, 0)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [
+    [429, 'rate_limit429'],
+    [502, 'server5xx'],
+  ])
 
   // 3. Pre-stream SSE error frame before any text returns HTTP 429 JSON (not HTTP 200 SSE!)
   mode = 'preStreamSseError'
@@ -758,7 +768,7 @@ test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disc
 
   // 5. Client disconnect mid-stream (after first chunk) aborts stream, triggers infer-cancel, does NOT record failure or success
   mode = 'slow'
-  const failureBeforeAbort = tracker.calls.failure.length
+  const reportedBeforeAbort = reportedFailures(scheduler).length
   const cancelsBeforeAbort = cancels.length
   const reqAbort = makeReq({
     url: '/v1/chat/completions',
@@ -771,7 +781,7 @@ test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disc
   await running
   assert.equal(cancels.length, cancelsBeforeAbort + 1)
   assert.equal(cancels[cancels.length - 1].id, 'env-1')
-  assert.equal(tracker.calls.failure.length, failureBeforeAbort)
+  assert.equal(reportedFailures(scheduler).length, reportedBeforeAbort)
   assert.equal(tracker.calls.success.length, 0)
 })
 
@@ -900,7 +910,7 @@ test('Google Gemini native auth headers (x-goog-api-key and /v1beta ?key=) extra
   assert.match(redacted, /key=\*\*\*REDACTED\*\*\*/)
 })
 
-test('Google account verification ineligibility returns 403 and counts toward circuit breaker', async () => {
+test('Google account verification ineligibility returns 403 and is reported to the scheduler as auth_error', async () => {
   const tracker = makeCircuitTracker()
   const scheduler = createGeminiScheduler({
     callHost: async (op) => {
@@ -942,11 +952,12 @@ test('Google account verification ineligibility returns 403 and counts toward ci
   )
   assert.equal(res.statusCode, 403)
   assert.equal(res.jsonBody().error.code, 'gemini_account_verification_required')
-  assert.equal(tracker.calls.failure.length, 1)
+  assert.equal(tracker.calls.failure.length, 0)
   assert.equal(tracker.calls.probe.length, 0)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[403, 'auth_error']])
 })
 
-test('Gemini upstream 400 counts toward circuit breaker without failover while local unsupported turn and license 403 do not', async () => {
+test('Gemini 400 invalid_request, local unsupported turn, and license 403 are reported as client4xx and never fail over', async () => {
   const tracker = makeCircuitTracker()
   let mode = 'http400'
   let inferCalls = 0
@@ -1004,7 +1015,7 @@ test('Gemini upstream 400 counts toward circuit breaker without failover while l
   })
   const handler = createGeminiPublicHandler({ json: jsonResponder, readBody: async () => ({}), scheduler })
 
-  // 1. Upstream 400 returns 400 without failover and records circuit failure.
+  // 1. Real upstream 400 returns HTTP 400 "上游不支持" (refusal_guard) without failover and never records circuit failure.
   const res400 = makeRes()
   await handler(
     makeReq({
@@ -1014,9 +1025,13 @@ test('Gemini upstream 400 counts toward circuit breaker without failover while l
     res400,
   )
   assert.equal(res400.statusCode, 400)
-  assert.equal(res400.jsonBody().error.code, 'gemini_invalid_request')
+  assert.equal(res400.headers['x-should-retry'], 'false')
+  assert.equal(res400.jsonBody().error.type, 'policy_blocked')
+  assert.equal(res400.jsonBody().error.code, 'refusal_guard')
+  assert.match(res400.jsonBody().error.message, /^上游不支持/)
   assert.equal(inferCalls, 1)
-  assert.equal(tracker.calls.failure.length, 1)
+  assert.equal(tracker.calls.failure.length, 0)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[400, 'client4xx']])
 
   // 2. Local unsupported turn 400 does NOT record circuit failure.
   mode = 'unsupported'
@@ -1029,8 +1044,11 @@ test('Gemini upstream 400 counts toward circuit breaker without failover while l
     resUnsupported,
   )
   assert.equal(resUnsupported.statusCode, 400)
-  assert.equal(tracker.calls.failure.length, 1)
-  assert.equal(tracker.calls.probe.length, 1)
+  assert.equal(tracker.calls.failure.length, 0)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [
+    [400, 'client4xx'],
+    [400, 'client4xx'],
+  ])
 
   // 3. Local license 403 does NOT record circuit failure.
   mode = 'license'
@@ -1043,8 +1061,13 @@ test('Gemini upstream 400 counts toward circuit breaker without failover while l
     resLicense,
   )
   assert.equal(resLicense.statusCode, 403)
-  assert.equal(tracker.calls.failure.length, 1)
-  assert.equal(tracker.calls.probe.length, 2)
+  assert.equal(tracker.calls.failure.length, 0)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [
+    [400, 'client4xx'],
+    [400, 'client4xx'],
+    [403, 'client4xx'],
+  ])
+  assert.equal(inferCalls, 3, 'none of the three local/client failures may fail over to the second account')
 })
 
 test('Gemini public ports support /v1 native generateContent, single-model GET, /v1/models ?key= auth, and CORS headers', async () => {
@@ -1116,17 +1139,19 @@ test('Gemini public ports support /v1 native generateContent, single-model GET, 
   const resMetaBeta = makeRes()
   await handler(makeReq({ method: 'GET', url: '/v1beta/models/gemini-4-neon-low' }), resMetaBeta)
   assert.equal(resMetaBeta.statusCode, 200)
-  assert.deepEqual(resMetaBeta.jsonBody(), {
-    name: 'models/gemini-4-neon-low',
-    baseModelId: 'gemini-4-neon-low',
-    displayName: 'gemini-4-neon-low',
-    supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
-  })
+  const metaBetaBody = resMetaBeta.jsonBody()
+  assert.equal(metaBetaBody.name, 'models/gemini-4-neon')
+  assert.equal(metaBetaBody.baseModelId, 'gemini-4-neon')
+  assert.equal(metaBetaBody.displayName, 'Gemini 4 Neon')
+  assert.deepEqual(metaBetaBody.supportedGenerationMethods, ['generateContent', 'streamGenerateContent'])
+  assert.equal(metaBetaBody.thinking, true)
+  assert.deepEqual(metaBetaBody.supportedThinkingLevels, ['low'])
+  assert.equal(metaBetaBody.defaultThinkingLevel, 'low')
 
   const resMetaV1 = makeRes()
   await handler(makeReq({ method: 'GET', url: '/v1/models/gemini-4-neon-low' }), resMetaV1)
   assert.equal(resMetaV1.statusCode, 200)
-  assert.equal(resMetaV1.jsonBody().id, 'gemini-4-neon-low')
+  assert.equal(resMetaV1.jsonBody().id, 'gemini-4-neon')
 
   const resMissing = makeRes()
   await handler(makeReq({ method: 'GET', url: '/v1beta/models/no-such-model' }), resMissing)
@@ -1372,7 +1397,14 @@ test('CRAGGemini end-to-end 4-protocol parity, early-stop cancel, and tool-conti
     assert.equal(res.statusCode, 200, `[${proto}] HTTP 200`)
     assert.equal(extractText(res.jsonBody()), '{"city":"Tokyo","temp":22}', `[${proto}] JSON fence unwrapped`)
     const lastSent = inferCalls[inferCalls.length - 1].body
-    assert.equal('generationConfig' in lastSent, false, `[${proto}] non-image generationConfig stripped`)
+    assert.equal('temperature' in (lastSent.generationConfig || {}), false, `[${proto}] temperature stripped`)
+    assert.equal('maxOutputTokens' in (lastSent.generationConfig || {}), false, `[${proto}] maxOutputTokens stripped`)
+    assert.equal('responseMimeType' in (lastSent.generationConfig || {}), false, `[${proto}] responseMimeType stripped`)
+    assert.deepEqual(
+      Object.keys(lastSent.generationConfig || {}),
+      ['thinkingConfig'],
+      `[${proto}] only default thinkingConfig retained on generationConfig`,
+    )
     assert.equal('safetySettings' in lastSent, false, `[${proto}] safetySettings stripped`)
   }
 
@@ -1591,7 +1623,9 @@ test('CRAGGemini resume keeps conversation_id on same account and always remints
   assert.equal(t3Attempts[1].convId, c1, 'same-account 429 retry keeps conv id for agy resume')
   assert.equal(t3Attempts[2].id, 'env-b')
   const c2 = t3Attempts[2].convId
-  assert.equal(c2, `${c1}_r1`)
+  // Cross-account recovery mints a completely uncorrelated cs_<24hex>: the previous account's id must not leak as a prefix (was `${c1}_r1`).
+  assert.match(c2, /^cs_[a-f0-9]{24}$/)
+  assert.equal(c2.startsWith(c1), false, 'cross-account recovery id must not carry the previous account id as a prefix')
   assert.equal(
     c2.includes(':'),
     false,
@@ -1634,7 +1668,9 @@ test('CRAGGemini resume keeps conversation_id on same account and always remints
   const t5Ok = t5Attempts[t5Attempts.length - 1]
   assert.equal(t5Ok.id, 'env-a')
   const c3 = t5Ok.convId
-  assert.equal(c3, `${c1}_r2`)
+  assert.match(c3, /^cs_[a-f0-9]{24}$/)
+  assert.equal(c3.startsWith(c1), false, 'cross-account recovery id must not carry the previous account id as a prefix')
+  assert.equal(c3.startsWith(c2), false, 'cross-account recovery id must not carry the previous account id as a prefix')
   assert.notEqual(c3, c2, 'switch back env-b -> env-a must not reuse env-b conversation_id')
   assert.notEqual(
     c3,
@@ -1857,7 +1893,11 @@ test('CRAGGemini suspended MCP tool continuation remints conversation_id and cle
   assert.equal(calls[2].convId, 'conv_mcp_orig_7', '429 restart_resume retry stays on env-a with same conv id')
   assert.equal(calls[3].id, 'env-b')
   const envBConvId = calls[3].convId
-  assert.match(envBConvId, /_r\d+$/)
+  assert.match(
+    envBConvId,
+    /^cs_[a-f0-9]{24}$/,
+    'failover account gets a fresh cs_<24hex>, never a suffix of the suspended conv id',
+  )
   assert.notEqual(envBConvId, 'conv_mcp_orig_7', 'failover account must never inherit suspended account conv id')
   assert.notEqual(envBConvId, calls[0].convId)
   assert.equal(calls[3].body.contents.length, 3, 'failover account must receive full tool history')
@@ -2025,9 +2065,13 @@ test('Gemini mode=ANY rejects plain-text STOP without functionCall while keeping
   assert.equal(r4.statusCode, 502)
   assert.equal(r4.jsonBody().error.details[0].reason, 'gemini_tool_call_required')
 
-  // Contract violations must NOT trip the account's infrastructure circuit breaker.
+  // Contract violations are reported as request_protocol (no node penalty), never as a node fault.
+  assert.deepEqual(
+    reportedFailures(scheduler).map((failure) => failure.error_class),
+    ['request_protocol', 'request_protocol', 'request_protocol', 'request_protocol'],
+  )
   assert.equal(circuitFailures, 0)
-  assert.equal(circuitProbesReleased, 4)
+  assert.equal(circuitProbesReleased, 0)
 
   // 5. Positive control: ANY + valid functionCall -> HTTP 200 with functionCall preserved.
   nextChunks = [
@@ -2113,7 +2157,7 @@ test('publicError sanitizes HOST_INFRASTRUCTURE_CODES details/retryAfter while f
       scheduler,
     })
 
-    // 1. Infrastructure error must be sanitized: 503 gemini_host_unavailable, no details, no Retry-After.
+    // 1. Infrastructure error on non-diagnostic client inference route maps 503 -> 429 '负载过高稍后重试' with sanitized details and Retry-After.
     nextErr = infraErr
     const resInfra = makeRes()
     await handler(
@@ -2123,10 +2167,11 @@ test('publicError sanitizes HOST_INFRASTRUCTURE_CODES details/retryAfter while f
       }),
       resInfra,
     )
-    assert.equal(resInfra.statusCode, 503)
-    assert.equal(resInfra.headers['retry-after'], undefined)
+    assert.equal(resInfra.statusCode, 429)
+    assert.equal(resInfra.headers['retry-after'], '1')
     const infraBody = resInfra.jsonBody()
     assert.equal(infraBody.error.code, 'gemini_host_unavailable')
+    assert.equal(infraBody.error.message, '负载过高稍后重试')
     assert.equal(infraBody.error.details, undefined)
     assert.doesNotMatch(resInfra.bodyText(), /private-gemini\.sock/)
 
@@ -2487,7 +2532,8 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
         geminiBody: { contents: [{ role: 'user', parts: [{ text: 'cool all' }] }] },
         apiKeyRecord: { id: 'k1', group_type: 'gemini' },
       }),
-    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 6,
+    // retry_after_ms of 15–90 s cannot be met by a same-account retry, so each account is tried once (#2554).
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 3,
   )
   assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-b:gemini-4-neon-xhigh'), clock + 15_000)
   assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-c:gemini-4-neon-xhigh'), clock + 45_000)
@@ -2604,7 +2650,7 @@ test('CRAGGemini gemini-4-carbon-high forwards high thinkingConfig and returns d
         messages: [{ role: 'user', content: 'Check carbon high' }],
       },
       verify: (out) => {
-        assert.equal(out.model, 'gemini-4-carbon-high')
+        assert.equal(out.model, 'gemini-4-carbon')
         assert.equal(out.choices[0].message.reasoning_content, 'Detailed agy thinking trace.')
         assert.equal(out.choices[0].message.content, 'Verified answer.')
         assert.equal(out.usage.completion_tokens_details.reasoning_tokens, 8)
@@ -2619,7 +2665,7 @@ test('CRAGGemini gemini-4-carbon-high forwards high thinkingConfig and returns d
         input: 'Check carbon high',
       },
       verify: (out) => {
-        assert.equal(out.model, 'gemini-4-carbon-high')
+        assert.equal(out.model, 'gemini-4-carbon')
         assert.equal(out.output[0].type, 'reasoning')
         assert.equal(out.output[0].summary[0].text, 'Detailed agy thinking trace.')
         assert.equal(out.output[0].encrypted_content, 'sig_carbon_high_1')
@@ -2635,7 +2681,7 @@ test('CRAGGemini gemini-4-carbon-high forwards high thinkingConfig and returns d
         messages: [{ role: 'user', content: 'Check carbon high' }],
       },
       verify: (out) => {
-        assert.equal(out.model, 'gemini-4-carbon-high')
+        assert.equal(out.model, 'gemini-4-carbon')
         assert.deepEqual(out.content[0], {
           type: 'thinking',
           thinking: 'Detailed agy thinking trace.',
@@ -3272,14 +3318,26 @@ function ccJsonResponder(res, status, body) {
 
 function ccMakeRecordingRuntime(recordedAcquires = []) {
   let seq = 0
+  const stickyBySession = new Map()
+  const activeLeases = new Map()
   return {
     async acquireNode(params) {
       recordedAcquires.push({ ...params })
+      if (params.pinNodeKey && !params.isAdminDiagnostic) {
+        throw new SchedulerApiError({
+          status: 403,
+          code: 'forbidden',
+          message: 'pin_node_key requires is_admin_diagnostic=true',
+        })
+      }
       const excluded = new Set(params.excludeNodes || [])
       const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const sticky = params.sessionId ? stickyBySession.get(params.sessionId) : null
       let key = null
       if (params.pinNodeKey && allowed.includes(params.pinNodeKey) && !excluded.has(params.pinNodeKey)) {
         key = params.pinNodeKey
+      } else if (sticky && allowed.includes(sticky) && !excluded.has(sticky)) {
+        key = sticky
       } else {
         key = allowed.find((k) => !excluded.has(k))
       }
@@ -3292,19 +3350,31 @@ function ccMakeRecordingRuntime(recordedAcquires = []) {
         })
       }
       const id = key.split(':').slice(1).join(':')
+      const leaseId = `gem-lease-${++seq}`
+      activeLeases.set(leaseId, { sessionId: params.sessionId || null, nodeKey: key })
       return {
-        lease_id: `gem-lease-${++seq}`,
+        lease_id: leaseId,
         lease_ttl_ms: 30_000,
         resolved_pool_id: params.originPoolId || '__default_gemini__',
         selected_node: { node_type: 'gemini_env', node_id: id, node_key: key },
-        explain: { affinity: { why: params.pinNodeKey === key ? 'pinned' : 'balanced' } },
+        explain: {
+          affinity: { why: params.pinNodeKey === key ? 'pinned' : sticky === key ? 'session_sticky' : 'balanced' },
+        },
       }
     },
     async switchNode(body) {
+      activeLeases.delete(body.release_lease_id)
       return this.acquireNode(body.next_attempt || {})
     },
-    async commitLease() {},
-    async releaseLease() {},
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      activeLeases.delete(leaseId)
+      if (rec?.sessionId && payload?.outcome === 'ok') stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
   }
 }
 
@@ -3407,6 +3477,116 @@ test('directClient openDirectStream emits frozen X-Craggemini-* headers over Uni
     assert.equal(captured[0].body.body.model, 'gemini-4-hydrogen-high')
     assert.deepEqual(captured[0].body.body.messages, [{ role: 'user', content: 'Inspect /mnt/x/vm2api' }])
   } finally {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('directClient openDirectStream returns 499 on pre-aborted signal without TDZ throw, dialing, or uncaughtException', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-direct-preabort-'))
+  const sockPath = path.join(tmpDir, 'worker.sock')
+  let dialCount = 0
+  const server = http.createServer((_req, res) => {
+    dialCount += 1
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+    res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  const uncaught = []
+  const onUncaught = (err) => uncaught.push(err)
+  process.prependListener('uncaughtException', onUncaught)
+  try {
+    const client = createDirectCragClient({ callHost: async () => null })
+    const target = {
+      socketPath: sockPath,
+      token: 'a'.repeat(32),
+      messagePath: '/internal/v1/messages',
+      cancelPath: '/internal/v1/cancel',
+      accountId: null,
+      epoch: '',
+      capabilities: [],
+      protocolCapabilities: { internal_wire_protocols: ['raw'], provider_result_v2: false },
+      ttlMs: 30_000,
+    }
+    const ac = new AbortController()
+    ac.abort()
+    const outcome = await client.openDirectStream(target, {
+      model: 'gemini-4-hydrogen-high',
+      requestId: 'req-direct-preabort-1',
+      bodyObj: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      signal: ac.signal,
+      timeoutMs: 5_000,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(outcome.ok, false)
+    assert.equal(outcome.fallback, false)
+    assert.equal(outcome.error?.status, 499)
+    assert.equal(outcome.error?.code, 'gemini_inference_cancelled')
+    assert.equal(dialCount, 0)
+    assert.equal(uncaught.length, 0, `unexpected uncaughtException: ${uncaught.map((e) => e?.message).join('; ')}`)
+  } finally {
+    process.removeListener('uncaughtException', onUncaught)
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('directClient openDirectStream mid-flight abort resolves 499 without uncaughtException', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-direct-midabort-'))
+  const sockPath = path.join(tmpDir, 'worker.sock')
+  const sockets = new Set()
+  let requestArrived
+  const arrivedPromise = new Promise((resolve) => {
+    requestArrived = resolve
+  })
+  const server = http.createServer((req, res) => {
+    req.resume()
+    requestArrived()
+    req.once('close', () => {
+      if (!res.writableEnded) res.destroy()
+    })
+  })
+  server.on('connection', (sock) => {
+    sockets.add(sock)
+    sock.once('close', () => sockets.delete(sock))
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  const uncaught = []
+  const onUncaught = (err) => uncaught.push(err)
+  process.prependListener('uncaughtException', onUncaught)
+  try {
+    const client = createDirectCragClient({ callHost: async () => null })
+    const target = {
+      socketPath: sockPath,
+      token: 'b'.repeat(32),
+      messagePath: '/internal/v1/messages',
+      cancelPath: '/internal/v1/cancel',
+      accountId: null,
+      epoch: '',
+      capabilities: [],
+      protocolCapabilities: { internal_wire_protocols: ['raw'], provider_result_v2: false },
+      ttlMs: 30_000,
+    }
+    const ac = new AbortController()
+    const pending = client.openDirectStream(target, {
+      model: 'gemini-4-hydrogen-high',
+      requestId: 'req-direct-midabort-1',
+      bodyObj: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      signal: ac.signal,
+      timeoutMs: 5_000,
+    })
+    await arrivedPromise
+    ac.abort()
+    const outcome = await pending
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(outcome.ok, false)
+    assert.equal(outcome.fallback, false)
+    assert.equal(outcome.error?.status, 499)
+    assert.equal(outcome.error?.code, 'gemini_inference_cancelled')
+    assert.equal(uncaught.length, 0, `unexpected uncaughtException: ${uncaught.map((e) => e?.message).join('; ')}`)
+  } finally {
+    process.removeListener('uncaughtException', onUncaught)
+    for (const sock of sockets) sock.destroy()
     await new Promise((resolve) => server.close(resolve))
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
@@ -3957,9 +4137,10 @@ test('(B) inbound conversationId extraction enforces metadata.user_id > headers 
   assert.equal(fromBody, 'body-conv')
 })
 
-test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continuationCallIds and pins continuation account', async () => {
+test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continuationCallIds and keeps sessionId stickiness without non-admin pinNodeKey', async () => {
   const envs = [ccMakeEnv('env-pin-a'), ccMakeEnv('env-pin-b')]
   const acquires = []
+  const hostCalls = []
   let turn = 0
 
   const scheduler = createRawGeminiScheduler({
@@ -3969,7 +4150,8 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
       if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
       throw new Error(`unexpected op ${op}`)
     },
-    callHostStream: async () => {
+    callHostStream: async (_op, payload) => {
+      hostCalls.push({ id: payload.id, conversationId: payload.conversation_id || payload.body?.conversation_id })
       turn += 1
       if (turn === 1) {
         return ccMakeSseStream([
@@ -4017,6 +4199,7 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
   assert.equal(r1.statusCode, 200)
 
   // Turn 2 sends [user(tool_result), user(<system-reminder>)] (Magpie / CC style trailing reminder turn)
+  // even without repeating metadata.user_id, continuation binding reuses Turn 1 sessionId (NO pinNodeKey).
   const r2 = ccMakeRes()
   await handler(
     ccMakeReq({
@@ -4024,7 +4207,6 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
       body: {
         model: 'gemini-4-hydrogen-high',
         max_tokens: 1024,
-        metadata: { user_id: 'user_a_session_33333333-4444-4555-8666-777777777777' },
         tools: [{ name: 'Read', input_schema: { type: 'object', properties: { path: { type: 'string' } } } }],
         messages: [
           { role: 'user', content: 'Read /etc/hosts' },
@@ -4047,7 +4229,14 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
   )
   assert.equal(r2.statusCode, 200)
   assert.equal(acquires.length, 2)
-  assert.equal(acquires[1].pinNodeKey, 'gemini_env:env-pin-a')
+  assert.equal(acquires[1].pinNodeKey ?? null, null, 'non-admin tool continuation must never send pinNodeKey')
+  assert.equal(
+    acquires[1].sessionId,
+    acquires[0].sessionId,
+    'tool continuation must reuse Turn 1 sessionId for Rust sticky affinity',
+  )
+  assert.equal(hostCalls[1].id, 'env-pin-a')
+  assert.equal(hostCalls[1].conversationId, 'sess-pin-1')
 })
 
 // ---------------------------------------------------------------------------
@@ -5066,7 +5255,7 @@ test('(P0-3) openai-chat passthrough locks system_prompt_mode, strips kin_provid
   assert.equal(chatJson.usage.completion_tokens, 15)
 })
 
-test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant isolation & _r<epoch> degradation', async () => {
+test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (no non-admin pinNodeKey), tenant isolation & _r<epoch> degradation', async () => {
   // 1. Unified identity extraction from prompt_cache_key, x-codex-window-id, session_id, x-session-id, previous_response_id
   assert.equal(resolveSchedulerIdentity({ inbound: { prompt_cache_key: 'pck_abc' } }).sessionId, 'pck_abc')
   assert.equal(resolveSchedulerIdentity({ headers: { 'x-codex-window-id': 'win_xyz' } }).sessionId, 'win_xyz')
@@ -5082,39 +5271,58 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
     'pck_thread_1',
   )
 
-  // 2. previous_response_id stickiness with pinNodeKey, tenant isolation, and degraded _r<epoch> recovery
+  // 2. previous_response_id stickiness via Rust sessionId sticky bindings (strictly enforcing
+  // Rust's 403 forbidden when pinNodeKey is passed without isAdminDiagnostic=true), tenant isolation,
+  // degraded _r<epoch> recovery, and forbidden fallback on admin pinNodeKey.
   const envs = [ccMakeEnv('env-p0-a'), ccMakeEnv('env-p0-b')]
-  let blockEnvAPin = false
+  let blockEnvASticky = false
+  let forbidAdminPin = false
   const acquireLog = []
   const directCalls = []
+  const stickyBySession = new Map()
+  const activeLeases = new Map()
   let nextRespId = 'resp_turn_1'
 
   const runtime = {
     async acquireNode(params) {
-      acquireLog.push({ pinNodeKey: params.pinNodeKey || null, sessionId: params.sessionId })
-      if (params.pinNodeKey === 'gemini_env:env-p0-a') {
-        if (blockEnvAPin) {
-          throw new SchedulerApiError({
-            status: 409,
-            code: 'pinned_node_unavailable',
-            message: 'pinned node unavailable',
-          })
-        }
-        return {
-          lease_id: `lease_${acquireLog.length}`,
-          selected_node: { node_type: 'gemini_env', node_id: 'env-p0-a', node_key: 'gemini_env:env-p0-a' },
-          explain: { affinity: { why: 'pinned' } },
-        }
+      acquireLog.push({
+        pinNodeKey: params.pinNodeKey || null,
+        isAdminDiagnostic: Boolean(params.isAdminDiagnostic),
+        sessionId: params.sessionId,
+      })
+      if (params.pinNodeKey && (!params.isAdminDiagnostic || forbidAdminPin)) {
+        throw new SchedulerApiError({
+          status: 403,
+          code: 'forbidden',
+          message: 'pin_node_key requires is_admin_diagnostic=true',
+        })
       }
-      const chosen = blockEnvAPin ? 'env-p0-b' : 'env-p0-a'
+      const sticky = params.sessionId ? stickyBySession.get(params.sessionId) : null
+      let chosen = 'env-p0-b'
+      let why = 'rust-scheduler'
+      if (sticky === 'gemini_env:env-p0-a' && !blockEnvASticky) {
+        chosen = 'env-p0-a'
+        why = 'session_sticky'
+      } else if (!sticky && !blockEnvASticky && params.sessionId === 'win-tenant-a') {
+        chosen = 'env-p0-a'
+      }
+      const leaseId = `lease_${acquireLog.length}`
+      activeLeases.set(leaseId, { sessionId: params.sessionId || null, nodeKey: `gemini_env:${chosen}` })
       return {
-        lease_id: `lease_${acquireLog.length}`,
+        lease_id: leaseId,
         selected_node: { node_type: 'gemini_env', node_id: chosen, node_key: `gemini_env:${chosen}` },
-        explain: { affinity: { why: 'rust-scheduler' } },
+        explain: { affinity: { why } },
       }
     },
-    async commitLease() {},
-    async releaseLease() {},
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      activeLeases.delete(leaseId)
+      if (rec?.sessionId && payload?.outcome === 'ok') stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
     async switchNode() {
       throw new Error('unexpected switchNode')
     },
@@ -5172,7 +5380,7 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
   })
   const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
 
-  // Turn 1 (Tenant A with x-codex-window-id): lands on env-p0-a and records resp_turn_1
+  // Turn 1 (Tenant A with x-codex-window-id): lands on env-p0-a and records resp_turn_1 + sessionId
   nextRespId = 'resp_turn_1'
   const r1 = ccMakeRes()
   await handler(
@@ -5188,7 +5396,8 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
   const turn1ConvId = directCalls[0].conversationId
   assert.match(turn1ConvId, /^cs_[a-f0-9]{24}$/)
 
-  // Turn 2 (Tenant A with ONLY previous_response_id): pins env-p0-a & reuses exact turn1ConvId
+  // Turn 2 (Tenant A with ONLY previous_response_id): reuses Turn 1 sessionId (NO pinNodeKey -> no 403),
+  // lands on env-p0-a via Rust sticky binding & reuses exact turn1ConvId.
   nextRespId = 'resp_turn_2'
   const r2 = ccMakeRes()
   await handler(
@@ -5205,12 +5414,37 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
     r2,
   )
   assert.equal(r2.statusCode, 200)
-  assert.equal(acquireLog[1].pinNodeKey, 'gemini_env:env-p0-a')
+  assert.equal(acquireLog[1].pinNodeKey, null, 'normal previous_response_id must NEVER send pinNodeKey')
+  assert.equal(
+    acquireLog[1].sessionId,
+    'win-tenant-a',
+    'previous_response_id must reuse Turn 1 sessionId for Rust sticky routing',
+  )
   assert.equal(directCalls[1].envId, 'env-p0-a')
   assert.equal(directCalls[1].conversationId, turn1ConvId)
 
-  // Turn 2b (Tenant B forging Tenant A's previous_response_id): NO pin, DIFFERENT conversationId,
-  // AND forged previous_response_id / prompt_cache_key / conversation_id MUST NOT be forwarded in outbound body.
+  // Turn 2b (Tenant B forging Tenant A's previous_response_id):
+  // - Delta-only input fails closed immediately with 404 conversation_not_found (0 worker calls).
+  // - Full-history input succeeds with 200, NO pin, DIFFERENT sessionId & conversationId,
+  //   and forged previous_response_id / prompt_cache_key / conversation_id / session_id stripped from outbound body.
+  const rOtherDelta = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      apiKeyRecord: { id: 'key-tenant-b', group_type: 'gemini' },
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: false,
+        previous_response_id: 'resp_turn_1',
+        input: 'cross-tenant delta probe',
+      },
+    }),
+    rOtherDelta,
+  )
+  assert.equal(rOtherDelta.statusCode, 404)
+  assert.equal(JSON.parse(rOtherDelta.chunks.join('')).error.code, 'conversation_not_found')
+  assert.equal(directCalls.length, 2, 'forged delta-only previous_response_id must fail before worker dispatch')
+
   nextRespId = 'resp_turn_other'
   const rOther = ccMakeRes()
   await handler(
@@ -5224,13 +5458,22 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
         prompt_cache_key: 'forged_cache_key',
         conversation_id: 'cs_forged_conv_id',
         session_id: 'forged_session_id',
-        input: 'cross-tenant probe',
+        input: [
+          { role: 'user', content: 'turn 1' },
+          { role: 'assistant', content: 'ok' },
+          { role: 'user', content: 'cross-tenant probe' },
+        ],
       },
     }),
     rOther,
   )
   assert.equal(rOther.statusCode, 200)
   assert.equal(acquireLog[2].pinNodeKey, null, 'cross-tenant previous_response_id must not pin another tenant node')
+  assert.notEqual(
+    acquireLog[2].sessionId,
+    'win-tenant-a',
+    'cross-tenant request must never inherit another tenant sessionId',
+  )
   assert.notEqual(
     directCalls[2].conversationId,
     turn1ConvId,
@@ -5245,8 +5488,28 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
   assert.equal(directCalls[2].bodyObj.conversation_id, undefined)
   assert.equal(directCalls[2].bodyObj.session_id, undefined)
 
-  // Turn 3 (Tenant A when pinned env-p0-a is unavailable): degrades unpinned -> env-p0-b + _r1 (zero colons)
-  blockEnvAPin = true
+  // Turn 3 (Tenant A when sticky env-p0-a is unavailable):
+  // - Delta-only input fails closed with 404 conversation_not_found so prior context is never silently dropped.
+  // - Full-history input degrades cleanly to env-p0-b with a fresh cs_<24hex> (zero colons).
+  blockEnvASticky = true
+  const r3Delta = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      apiKeyRecord: { id: 'key-tenant-a', group_type: 'gemini' },
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: false,
+        previous_response_id: 'resp_turn_2',
+        input: 'turn 3 delta without history',
+      },
+    }),
+    r3Delta,
+  )
+  assert.equal(r3Delta.statusCode, 404)
+  assert.equal(JSON.parse(r3Delta.chunks.join('')).error.code, 'conversation_not_found')
+  assert.equal(directCalls.length, 3, 'cross-account delta-only previous_response_id must not dispatch truncated turn')
+
   nextRespId = 'resp_turn_3'
   const r3 = ccMakeRes()
   await handler(
@@ -5257,19 +5520,46 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
         model: 'gemini-4-hydrogen-high',
         stream: false,
         previous_response_id: 'resp_turn_2',
-        input: 'turn 3 degraded',
+        input: [
+          { role: 'user', content: 'turn 1' },
+          { role: 'assistant', content: 'ok' },
+          { role: 'user', content: 'turn 3 degraded' },
+        ],
       },
     }),
     r3,
   )
   assert.equal(r3.statusCode, 200)
-  assert.equal(acquireLog[3].pinNodeKey, 'gemini_env:env-p0-a')
-  assert.equal(acquireLog[4].pinNodeKey, null, 'unavailable pinned node must degrade cleanly to unpinned acquire')
+  assert.equal(acquireLog[4].pinNodeKey, null)
+  assert.equal(acquireLog[4].sessionId, 'win-tenant-a')
   assert.equal(directCalls[3].envId, 'env-p0-b')
-  assert.equal(directCalls[3].conversationId, `${turn1ConvId}_r1`)
+  assert.match(directCalls[3].conversationId, /^cs_[a-f0-9]{24}$/)
+  assert.equal(
+    directCalls[3].conversationId.startsWith(turn1ConvId),
+    false,
+    'cross-account degrade must not carry the previous account conversation id as a prefix',
+  )
   assert.equal(directCalls[3].conversationId.includes(':'), false, 'recovery conversation_id must never contain ":"')
   assert.equal(directCalls[3].bodyObj.previous_response_id, undefined)
   assert.equal(directCalls[3].sessionReset, true)
+
+  // Turn 4 (Explicit admin pinNodeKey rejected with 403 forbidden): safely degrades to unpinned acquire
+  forbidAdminPin = true
+  const beforePinFallback = acquireLog.length
+  const rAdminFallback = await scheduler.complete({
+    model: 'gemini-4-hydrogen-high',
+    text: 'admin pin fallback',
+    pinNodeKey: 'gemini_env:env-p0-a',
+    isAdminDiagnostic: true,
+    apiKeyRecord: { id: 'key-tenant-a', group_type: 'gemini' },
+  })
+  assert.equal(rAdminFallback.account_id, 'env-p0-b')
+  assert.equal(acquireLog[beforePinFallback].pinNodeKey, 'gemini_env:env-p0-a')
+  assert.equal(
+    acquireLog[beforePinFallback + 1].pinNodeKey,
+    null,
+    '403 forbidden on pinNodeKey must degrade to unpinned acquire',
+  )
 })
 
 test('(P1-1) Anthropic passthrough preserves role:system inline tools, advisor/web_search history & output_config without 400 or false tool contract rejection', async () => {
@@ -5395,4 +5685,130 @@ test('(P1-1) Anthropic passthrough preserves role:system inline tools, advisor/w
   assert.equal(outJson.content[2].type, 'tool_use')
   assert.equal(outJson.content[2].name, 'DynamicTool')
   assert.deepEqual(outJson.content[2].input, { q: 'ok' })
+})
+
+test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gemini 409 non-conflict unwrapping', async () => {
+  const envs = [ccMakeEnv('env-s1'), ccMakeEnv('env-s0'), ccMakeEnv('env-s2')]
+  const acquires = []
+  const switchFailures = []
+  const baseRt = ccMakeRecordingRuntime(acquires)
+  const runtime = {
+    ...baseRt,
+    async switchNode(body) {
+      switchFailures.push(body.failure)
+      return baseRt.switchNode(body)
+    },
+  }
+
+  let directMode = 'sse_403_tos_on_s1'
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/${id}.sock`,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: ['internal_anthropic_wire_v1', 'internal_gemini_wire_v1', 'provider_result_v2'],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      directCalls.push({ envId: target.envId, wireProtocol: opts.wireProtocol })
+      if (directMode === 'sse_403_tos_on_s1' && target.envId === 'env-s1') {
+        return {
+          ok: true,
+          res: ccMakeSseStream([
+            `event: error\ndata: ${JSON.stringify({
+              type: 'error',
+              error: {
+                type: 'permission_error',
+                code: 'TOS_VIOLATION',
+                message: 'This service has been disabled in this account for violation of Terms of Service.',
+              },
+            })}\n\n`,
+          ]),
+        }
+      }
+      if (directMode === 'nb2_409_cancelled') {
+        const mapped = mapCragWorkerError(409, {
+          error: {
+            code: 409,
+            message: 'native turn cancelled',
+            status: 'ABORTED',
+            details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'cancelled' }],
+          },
+        })
+        return { ok: false, fallback: false, error: mapped }
+      }
+      return {
+        ok: true,
+        res: ccMakeSseStream([
+          `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_ok', type: 'message', role: 'assistant', model: 'gemini-4-hydrogen-high', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`,
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `ok-from-${target.envId}` } })}\n\n`,
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+          `event: kin_provider_result\ndata: ${JSON.stringify({ conversation_id: opts.conversationId, visible_output: true, provider_complete: true, finish_reason: 'STOP' })}\n\n`,
+        ]),
+      }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createRawGeminiScheduler({
+    schedulerRuntime: runtime,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+
+  // 1. Anthropic passthrough SSE 403 ToS error on env-s1 -> fails over cleanly to env-s0 (200)
+  const r1 = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        max_tokens: 256,
+        messages: [{ role: 'user', content: 'hello' }],
+      },
+    }),
+    r1,
+  )
+  assert.equal(r1.statusCode, 200)
+  assert.deepEqual(
+    directCalls.map((c) => c.envId),
+    ['env-s1', 'env-s0'],
+  )
+  assert.equal(switchFailures[0]?.error_class, 'permanent_ban')
+  assert.equal(r1.jsonBody().content[0].text, 'ok-from-env-s0')
+
+  // 2. Nested Gemini 409 cancelled error must NOT masquerade as suspended-tool gemini_session_conflict
+  directMode = 'nb2_409_cancelled'
+  directCalls.length = 0
+  const r2 = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1beta/models/gemini-4-hydrogen-high:generateContent',
+      body: { contents: [{ role: 'user', parts: [{ text: 'NB2 test' }] }] },
+    }),
+    r2,
+  )
+  assert.notEqual(r2.statusCode, 409, 'nested cancelled 409 must not be mislabeled as 409 gemini_session_conflict')
+  assert.equal(directCalls.length, 1, 'cancelled 409 must not trigger spurious session_retry')
 })

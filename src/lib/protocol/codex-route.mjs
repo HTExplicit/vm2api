@@ -8,11 +8,12 @@ import { normalizeCodexCatalogVersion } from './codex-models.mjs'
 
 export { isCodexVm, normalizeVmKind } from '../vm/vm-kind.mjs'
 
-export const DEFAULT_CODEX_USER_AGENT = 'codex_cli_rs/0.170.0 (linux x86_64)'
+export const DEFAULT_CODEX_USER_AGENT = 'auto'
 export const CODEX_UPSTREAM_TRANSPORTS = Object.freeze(['prefer_websocket', 'http'])
 
 export const DEFAULT_CODEX_ROUTING = Object.freeze({
   enabled: true,
+  skip_session_gate: false,
   official_passthrough: true,
   // `auto` resolves the official Codex catalog client version at sync time,
   // falling back to the verified release pin when the registry is unavailable.
@@ -62,7 +63,9 @@ export function normalizeInferenceWebsocket(raw = {}) {
 }
 
 function normalizeUserAgent(raw) {
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : DEFAULT_CODEX_USER_AGENT
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return DEFAULT_CODEX_USER_AGENT
+  return trimmed
 }
 
 function normalizeUpstreamTransport(raw) {
@@ -85,6 +88,12 @@ export function validateInferenceWebsocketPatch(body = {}) {
   if (!Object.prototype.hasOwnProperty.call(body, 'codex')) return
   if (!asObject(body.codex)) throw typedError('codex 必须是对象', 'invalid_codex_websocket')
   const codex = body.codex
+  if (
+    Object.prototype.hasOwnProperty.call(codex, 'skip_session_gate') &&
+    typeof codex.skip_session_gate !== 'boolean'
+  ) {
+    throw typedError('codex.skip_session_gate 必须是布尔', 'invalid_codex_skip_session_gate')
+  }
   if (
     Object.prototype.hasOwnProperty.call(codex, 'official_passthrough') &&
     typeof codex.official_passthrough !== 'boolean'
@@ -114,6 +123,10 @@ export function validateInferenceWebsocketPatch(body = {}) {
   if (Object.prototype.hasOwnProperty.call(codex, 'user_agent')) {
     if (typeof codex.user_agent !== 'string' || !codex.user_agent.trim()) {
       throw typedError('codex.user_agent 必须是非空字符串', 'invalid_user_agent')
+    }
+    const ua = codex.user_agent.trim()
+    if (Buffer.byteLength(ua, 'utf8') > 512 || /[\x00-\x08\x0a-\x1f\x7f]/.test(ua)) {
+      throw typedError('codex.user_agent 包含非法字符或超过 512 字节', 'invalid_user_agent')
     }
   }
   if (Object.prototype.hasOwnProperty.call(codex, 'client_features')) {
@@ -149,6 +162,7 @@ export function normalizeCodexRouting(raw = {}) {
   }
   return {
     enabled: src.enabled !== false,
+    skip_session_gate: src.skip_session_gate === true,
     official_passthrough: src.official_passthrough !== false,
     catalog_client_version:
       typeof src.catalog_client_version === 'string' && src.catalog_client_version.trim()

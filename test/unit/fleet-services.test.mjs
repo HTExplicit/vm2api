@@ -1,12 +1,28 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
 import http from 'node:http'
 import { refreshFleetKernels } from '../../scripts/fleet-services.mjs'
+import os from 'node:os'
+import path from 'node:path'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
+import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
+import { UnitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
+import { reconcileFleet } from '../../src/lib/vm/fleet-reconcile.mjs'
+import {
+  computeProactiveDiskGb,
+  formatMaintainTable,
+  maintainFleet,
+  parseDfPosix,
+  resizeSlotStateExt4,
+} from '../../src/lib/vm/vm-maintain.mjs'
 
-function runFleet(env) {
+function runFleet(env, extraArgs = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['scripts/fleet-services.mjs'], {
+    const child = spawn(process.execPath, ['scripts/fleet-services.mjs', ...extraArgs], {
       cwd: process.cwd(),
       env: { ...process.env, KIN_FLEET_POLL_MS: '10', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],

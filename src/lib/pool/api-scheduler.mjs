@@ -144,6 +144,68 @@ function keyReady(key, now, disableCooling) {
   return Date.parse(key.cooldown_until) <= now
 }
 
+export function evaluateEndpointKeyHealth(ep, now = Date.now()) {
+  const entries = Array.isArray(ep?.api_key_entries) ? ep.api_key_entries : null
+  if (!entries) {
+    return { enabledCount: 1, readyCount: 1, readyKeys: [], earliestCooldownUntilMs: null }
+  }
+  if (entries.length === 0) {
+    const hasLegacyKey = Boolean(ep?.api_key)
+    return {
+      enabledCount: hasLegacyKey ? 1 : 0,
+      readyCount: hasLegacyKey ? 1 : 0,
+      readyKeys: [],
+      earliestCooldownUntilMs: null,
+    }
+  }
+  const enabledKeys = entries.filter((k) => k && !k.disabled)
+  const readyKeys = enabledKeys.filter((k) => keyReady(k, now, ep?.disable_cooling))
+  let earliestCooldownUntilMs = null
+  if (readyKeys.length === 0 && enabledKeys.length > 0 && !ep?.disable_cooling) {
+    for (const k of enabledKeys) {
+      if (!k.cooldown_until) continue
+      const until = Date.parse(k.cooldown_until)
+      if (Number.isFinite(until) && until > now) {
+        earliestCooldownUntilMs = earliestCooldownUntilMs == null ? until : Math.min(earliestCooldownUntilMs, until)
+      }
+    }
+  }
+  return {
+    enabledCount: enabledKeys.length,
+    readyCount: readyKeys.length,
+    readyKeys,
+    earliestCooldownUntilMs,
+  }
+}
+
+export function buildApiEndpointTelemetryUpdate(ep, now = Date.now()) {
+  const nodeId = String(ep?.id || '').trim()
+  if (!nodeId) return null
+  const disabled = Boolean(ep?.disabled)
+  const health = evaluateEndpointKeyHealth(ep, now)
+  const schedulable = !disabled && health.readyCount > 0
+  const unschedulableReason = disabled
+    ? 'disabled'
+    : health.enabledCount === 0
+      ? 'no_api_key'
+      : health.readyCount === 0
+        ? 'no_ready_api_key'
+        : null
+  const hasCooldownWindow = !disabled && health.readyCount === 0 && health.earliestCooldownUntilMs != null
+  return {
+    node_key: formatNodeKey('api_endpoint', nodeId),
+    schedulable,
+    unschedulable_reason: unschedulableReason,
+    active_hours_ok: true,
+    host_memory_pressure: false,
+    proxy_ready: true,
+    crag_license_ok: true,
+    external_in_flight: 0,
+    temp_unschedulable_until_ms: hasCooldownWindow ? health.earliestCooldownUntilMs : 0,
+    temp_unschedulable_reason: hasCooldownWindow ? 'all_api_keys_cooling' : null,
+  }
+}
+
 function endpointMatchesFilters(
   ep,
   { group_type = 'all', groupType = group_type, endpointId = null, ownerScope = PLATFORM_SCOPE, allowedEndpointIds = null } = {},
@@ -168,6 +230,7 @@ export class ApiScheduler {
     this.onAccountKeyError = onAccountKeyError
     this.getAccountModels = getAccountModels || (() => accountApiModels(undefined, getRouting()))
     this.schedulerRuntime = schedulerRuntime || null
+    this.subKeyCursor = new Map()
   }
 
   setSchedulerRuntime(rt) {
@@ -176,6 +239,30 @@ export class ApiScheduler {
 
   reload(endpoints = []) {
     this.endpoints = Array.isArray(endpoints) ? endpoints : []
+    const liveIds = new Set(this.endpoints.map((ep) => String(ep?.id || '')))
+    for (const id of this.subKeyCursor.keys()) {
+      if (!liveIds.has(id)) this.subKeyCursor.delete(id)
+    }
+  }
+
+  selectSubKey(ep, now = Date.now(), readyKeys = (ep?.api_key_entries || []).filter((k) => keyReady(k, now, ep.disable_cooling))) {
+    if (!readyKeys.length) return null
+    const epId = String(ep.id || '')
+    const cursor = this.subKeyCursor.get(epId) || 0
+    const pickedKey = readyKeys[cursor % readyKeys.length]
+    this.subKeyCursor.set(epId, (cursor + 1) % 0x7fffffff)
+    return pickedKey
+  }
+
+  notifyEndpointHealth(endpointId, now = Date.now(), { schedulerRuntime = null } = {}) {
+    const rt = schedulerRuntime || this.schedulerRuntime
+    if (!rt || typeof rt.enqueueTelemetry !== 'function' || !endpointId) return null
+    const ep = this.endpoints.find((item) => item?.id === endpointId)
+    if (!ep) return null
+    const update = buildApiEndpointTelemetryUpdate(ep, now)
+    if (!update) return null
+    rt.enqueueTelemetry([update])
+    return update
   }
 
   scopedEndpoints(scope) {
@@ -303,8 +390,8 @@ export class ApiScheduler {
         message: `Selected API endpoint '${selectedEndpointId}' is no longer eligible`,
       }
     }
-    const readyKeys = this.readyKeys(ep, now, scope)
-    if (!readyKeys.length) {
+    const pickedKey = this.selectSubKey(ep, now, this.readyKeys(ep, now, scope))
+    if (!pickedKey) {
       return {
         ok: false,
         code: 'no_ready_api_key',
@@ -315,7 +402,7 @@ export class ApiScheduler {
     return {
       ok: true,
       endpoint: ep,
-      key: readyKeys[0],
+      key: pickedKey,
       upstream_model: upstreamModels[0] || norm(requestedModel),
     }
   }

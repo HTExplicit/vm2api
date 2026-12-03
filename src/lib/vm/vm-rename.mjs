@@ -9,6 +9,7 @@ import { atomicWriteJson, invalidateReadCache, invalidateVmSlotReadCache, isVali
 import { removeVmFromDb } from './vm-db-sync.mjs'
 import { encodeBoundVmIds, parseBoundVmIds } from './proxy-pool.mjs'
 import { cragLicenseDirectory } from './crag-license.mjs'
+import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 
 const ID_MAX = 64
 
@@ -66,6 +67,7 @@ export function retargetVmId(fromId, toId, { proxyPool, db = proxyPool?.db || (i
     }
     move('accounts')
     move('account_runtime')
+    move('codex_slot_runtime')
     move('sticky_sessions')
     move('slot_browser_profiles')
     if (tables.has('proxies') && columnNames(db, 'proxies').has('bound_vm_id')) {
@@ -96,6 +98,7 @@ export function retargetVmId(fromId, toId, { proxyPool, db = proxyPool?.db || (i
     }
   })
   proxyPool?.adoptRenamedVmId(fromId, toId)
+  getActiveCodexRuntimeStore()?.retargetVmId?.(fromId, toId)
 }
 
 /** Validate before the caller closes a browser or changes any slot state. */

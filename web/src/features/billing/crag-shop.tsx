@@ -1023,6 +1023,7 @@ function useHostStatus(enabled: boolean) {
     ...cragHostStatusQueryOptions(),
     enabled,
     refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
   })
 }
 
@@ -1031,6 +1032,7 @@ function useGeminiHostStatus(enabled: boolean) {
     ...geminiCragSubscriptionQueryOptions(),
     enabled,
     refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
   })
 }
 
@@ -1810,6 +1812,7 @@ function ShopOrders({
     enabled: isAdmin && !isGemini,
     retry: false,
     refetchInterval: catalogIntervalMs,
+    refetchIntervalInBackground: false,
   })
   const eligibleTargets =
     isAdmin && !targets.isError ? (targets.data?.targets ?? []) : []
@@ -1933,10 +1936,14 @@ function ShopOrders({
 
     refreshCatalog.current = (force = false) => loadCatalog(force)
     loadCatalog(false)
-    const interval = window.setInterval(
-      () => loadCatalog(false),
-      catalogIntervalMs
-    )
+    const interval = window.setInterval(() => {
+      if (
+        typeof document === 'undefined' ||
+        document.visibilityState !== 'hidden'
+      ) {
+        loadCatalog(false)
+      }
+    }, catalogIntervalMs)
     window.addEventListener('focus', onFocus)
     document.addEventListener('visibilitychange', onVisible)
     return () => {

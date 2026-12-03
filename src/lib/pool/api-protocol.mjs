@@ -49,6 +49,7 @@ import { fromClaudeToOpenAICompletions } from '../protocol/convert.mjs'
 import { keyScopeFromRequest, keyTierPolicyFromRecord } from '../admin/key-scope.mjs'
 import { ensureRedaction, maskJson, restoreJsonValue, createSseRestorer, restoreSseLine } from '../redaction/runtime.mjs'
 import { ownerScopeFromRequest } from '../admin/resource-owner.mjs'
+import { createPersonaResponseSseMasker } from '../identity/crs-persona-usage.mjs'
 
 export function resolveInferenceBackend(req) {
   if (req?.apiKeyKind !== 'managed') return 'oauth'
@@ -267,6 +268,23 @@ export async function readApiSseLines(stream, onLine, restorer = null) {
   if (restorer) for (const line of await restorer.finish()) await onLine(line, receivedAt)
 }
 
+const ABORT_READ_CODES = new Set(['ECONNRESET', 'ABORT_ERR', 'ERR_STREAM_PREMATURE_CLOSE'])
+
+function isAbortReadError(signal, error) {
+  return Boolean(signal?.aborted && (error?.name === 'AbortError' || ABORT_READ_CODES.has(error?.code)))
+}
+
+// A downstream close aborts the request signal and destroys the upstream response. That read failure
+// is a cancellation, not an upstream error: stop reading and let the caller report what was observed
+// (a complete stream stays verified; an incomplete one stays incomplete).
+async function readLinesUntilAbort(signal, stream, onLine, restorer = null) {
+  try {
+    await readApiSseLines(stream, onLine, restorer)
+  } catch (error) {
+    if (!isAbortReadError(signal, error)) throw error
+  }
+}
+
 function openAIResponsesSseEvent(line) {
   const raw = String(line || '').trim()
   if (!raw.startsWith('data:')) return null
@@ -337,17 +355,45 @@ function openAIResponsesFailure(event) {
   }
 }
 
+function buildUpstreamError(err, fallbackMessage = '') {
+  if (!err || typeof err !== 'object') {
+    return fallbackMessage ? { code: null, type: null, message: String(fallbackMessage) } : null
+  }
+  const src = err.error && typeof err.error === 'object' ? err.error : err
+  const code = src.code != null && String(src.code).trim() ? String(src.code).trim() : null
+  const type = src.type != null && String(src.type).trim() ? String(src.type).trim() : null
+  const message = String(src.message || fallbackMessage || '')
+  return { code, type, message }
+}
+
+function applyApiKeyCooldown({ store, scheduler, picked, retryAfter = 30 } = {}) {
+  if (!picked?.key?.id || picked?.endpoint?.disable_cooling) return
+  if (typeof store?.setKeyCooldown !== 'function') return
+  const retry = Number(retryAfter)
+  const delaySec = Number.isFinite(retry) && retry > 0 ? retry : 30
+  const until = new Date(Date.now() + delaySec * 1000).toISOString()
+  try {
+    store.setKeyCooldown(picked.key.id, until)
+  } catch {}
+  if (typeof scheduler?.reload === 'function' && typeof store?.listRaw === 'function') {
+    scheduler.reload(store.listRaw())
+  }
+  scheduler?.notifyEndpointHealth?.(picked.endpoint.id)
+}
+
 function mappedOpenAIResponsesFailure(resultBase, event, committed, extras = {}) {
   const declared = Number(event?.error?.status || event?.status)
+  const raw = String(event?.error?.code || event?.error?.type || '').toLowerCase()
+  const fallbackStatus = ['rate_limit_exceeded', 'rate_limit_error'].includes(raw) ? 429 : 500
   const preserved = event?.error?.code
     ? { ...event, error: { ...event.error, upstream_code: event.error.code } }
     : event
-  const mapped = mapUpstreamError(declared >= 400 && declared < 600 ? declared : 500, preserved)
+  const mapped = mapUpstreamError(declared >= 400 && declared < 600 ? declared : fallbackStatus, preserved)
   if (event?.error?.code && mapped.body?.error) mapped.body.error.upstream_code = event.error.code
   return {
     ...resultBase,
     ...mapped,
-    upstreamError: event.error,
+    upstreamError: buildUpstreamError(event),
     ok: false,
     terminalState: committed ? 'incomplete' : 'rejected',
     committed,
@@ -375,11 +421,8 @@ function recordApiKeyFailure(picked, { status, code, message, headers = {} }, st
     if (invalid) store.updateKey(picked.key.id, { disabled: true })
     else store.setKeyCooldown(picked.key.id, '9999-12-31T23:59:59.999Z')
     scheduler.reload(store.listRaw())
-  } else if (status === 429 && !picked.endpoint.disable_cooling) {
-    const retry = Number(headers['retry-after'] || 30)
-    const until = new Date(Date.now() + Math.max(1, retry) * 1000).toISOString()
-    store.setKeyCooldown(picked.key.id, until)
-    scheduler.reload(store.listRaw())
+  } else if (status === 429) {
+    applyApiKeyCooldown({ store, scheduler, picked, retryAfter: headers['retry-after'] })
   }
   if (accountKey)
     scheduler.onAccountKeyError?.(picked.key, {
@@ -433,7 +476,7 @@ export async function runApiInference(options = {}) {
     const picked =
       hop === 0 && options.picked
         ? options.picked
-        : options.scheduler.pick(model, Date.now(), scope, { excludedAccountIds, excludedKeyIds })
+        : options.scheduler.matchEndpoints(model, Date.now(), { ...scope, excludedAccountIds, excludedKeyIds })
     if (!picked.ok) {
       if (lastResult) break
       return { ...(await runApiAttempt({ ...attemptOptions, picked })), attemptCount }
@@ -582,6 +625,7 @@ async function runApiAttemptBody({
   signal,
   timeoutMs,
   personaHideTokens,
+  personaResponseMask = null,
   cacheTtl,
   converters,
   onPublicLine = null,
@@ -599,15 +643,16 @@ async function runApiAttemptBody({
   redactionSession = '',
   scope = apiScheduleScope(req),
 } = {}) {
-  const model = (nativeResponsesBody || convertedBody)?.model || inbound?.model || ''
-  const picked = selected || scheduler.pick(model, Date.now(), scope)
-  if (!picked.ok) {
+  const picked = selected
+  if (!picked?.ok) {
+    const code = picked?.code || 'scheduler_unavailable'
+    const message = picked?.message || 'API 调度器不可用'
     return {
       ok: false,
-      status: picked.code === 'model_not_found' ? 404 : 503,
+      status: code === 'model_not_found' ? 404 : 503,
       via: 'api-kernel',
-      body: { type: 'error', error: { type: 'api_error', code: picked.code, message: picked.message } },
-      terminalState: 'exhausted',
+      body: { type: 'error', error: { type: 'api_error', code, message } },
+      terminalState: picked?.code ? 'exhausted' : 'scheduler_unavailable',
     }
   }
 
@@ -763,7 +808,7 @@ async function runApiAttemptBody({
   let dispatchedKey = picked.key
   let dispatched = false
   try {
-    const currentKey = scheduler.resolveKey ? scheduler.resolveKey(picked.key, scope) : picked.key
+    const currentKey = scheduler?.resolveKey ? scheduler.resolveKey(picked.key, scope) : picked.key
     if (!currentKey) {
       return {
         ok: false,
@@ -819,6 +864,8 @@ async function runApiAttemptBody({
   }
 
   const status = Number(upstream.statusCode) || 502
+
+
   const resultBase = {
     ok: status >= 200 && status < 300,
     status,
@@ -855,7 +902,9 @@ async function runApiAttemptBody({
         error: {
           ...(requestContext ? payload?.error : {}),
           ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
-          ...(!requestContext && (contentCode || upstreamCode) ? { code: contentCode || upstreamCode } : {}),
+          ...(!requestContext && (contentCode || ((status === 400 || dispatchedKey.source_account_id) && upstreamCode))
+            ? { code: contentCode || upstreamCode }
+            : {}),
           type: requestContext ? payload?.error?.type || 'api_error' : 'api_error',
           message: String(message).slice(0, 300),
         },
@@ -873,7 +922,11 @@ async function runApiAttemptBody({
   if (isOpenAI) {
     const result = await runOpenAIResponsesUpstream({
       upstream,
+      signal,
       resultBase,
+      picked,
+      store,
+      scheduler,
       protocol,
       inbound,
       clientStream,
@@ -910,7 +963,8 @@ async function runApiAttemptBody({
   let streamedUsage = null
   const readUpstreamLines = async (onLine) => {
     try {
-      await readApiSseLines(
+      await readLinesUntilAbort(
+        signal,
         upstream,
         async (line, receivedAt) => {
           line = restoreToolNamesInSSELine(line, toolNames)
@@ -968,6 +1022,7 @@ async function runApiAttemptBody({
       ok: false,
       status,
       body,
+      upstreamError: buildUpstreamError(body),
       headers: {
         ...resultBase.headers,
         ...(body.error?.retry_after ? { 'retry-after': String(body.error.retry_after) } : {}),
@@ -1010,6 +1065,7 @@ async function runApiAttemptBody({
         ok: false,
         status,
         body: terminalError,
+        upstreamError: buildUpstreamError(terminalError),
         usage: assembler.message?.usage || null,
         terminalState: 'rejected',
         committed,
@@ -1054,7 +1110,9 @@ async function runApiAttemptBody({
 
   let committed = false
   let sawStop = false
-  await readUpstreamLines(async (line) => {
+  const sseMasker = personaResponseMask ? createPersonaResponseSseMasker(personaResponseMask) : null
+  const emitStreamLine = (rawLine) => {
+    let line = rawLine
     if (personaHideTokens) line = converters.hidePersonaUsageInSseLine(line, personaHideTokens, cacheTtl) || line
     if (String(line).includes('message_stop')) sawStop = true
     if (!committed && String(line).startsWith('data:')) {
@@ -1076,7 +1134,19 @@ async function runApiAttemptBody({
     else if (protocol === 'openai.completions')
       writeChunks(converters.claudeSSELineToOpenAICompletionChunks(line, state))
     else writeChunks(converters.claudeSSELineToResponsesEvents(line, state))
+  }
+  await readUpstreamLines(async (line) => {
+    if (redaction) line = await restoreSseLine(line, redaction)
+    if (hasToolNames) line = restoreToolNamesInSSELine(line, toolNames)
+    if (sseMasker) {
+      for (const maskedLine of sseMasker.transformLine(line)) emitStreamLine(maskedLine)
+      return
+    }
+    emitStreamLine(line)
   })
+  if (sseMasker) {
+    for (const tailLine of sseMasker.flush()) emitStreamLine(tailLine)
+  }
 
   const failure = classifierFailure()
   if (failure) return { ...failure, ...timing.snapshot(), committed }
@@ -1086,6 +1156,7 @@ async function runApiAttemptBody({
       ...resultBase,
       ...timing.snapshot(),
       body: streamError,
+      upstreamError: buildUpstreamError(streamError),
       status: mapUpstreamError(200, streamError).status,
       ok: false,
       committed,
@@ -1107,7 +1178,11 @@ async function runApiAttemptBody({
 
 async function runOpenAIResponsesUpstream({
   upstream,
+  signal,
   resultBase,
+  picked = null,
+  store = null,
+  scheduler = null,
   protocol,
   inbound,
   clientStream,
@@ -1181,7 +1256,8 @@ async function runOpenAIResponsesUpstream({
   }
 
   try {
-    await readApiSseLines(
+    await readLinesUntilAbort(
+      signal,
       upstream,
       async (line, receivedAt) => {
         if (conversionError) return
@@ -1232,12 +1308,14 @@ async function runOpenAIResponsesUpstream({
     }
   }
 
+  const finishTerminalFailure = () =>
+    mappedOpenAIResponsesFailure(resultBase, terminalFailure, committed, {
+      usage: streamedUsage,
+      ...timing.snapshot(),
+    })
+
   if (!clientStream) {
-    if (terminalFailure)
-      return mappedOpenAIResponsesFailure(resultBase, terminalFailure, committed, {
-        usage: streamedUsage,
-        ...timing.snapshot(),
-      })
+    if (terminalFailure) return finishTerminalFailure()
     let assembled
     let outBody
     try {
@@ -1271,11 +1349,7 @@ async function runOpenAIResponsesUpstream({
       committed,
     }
   }
-  if (terminalFailure)
-    return mappedOpenAIResponsesFailure(resultBase, terminalFailure, committed, {
-      usage: streamedUsage,
-      ...timing.snapshot(),
-    })
+  if (terminalFailure) return finishTerminalFailure()
   if (conversionError)
     return {
       ...resultBase,
@@ -1440,13 +1514,13 @@ async function runGeminiApiInference({
   }
 
   const status = Number(upstream.statusCode) || 502
-  if (status === 429 && !picked.endpoint.disable_cooling) {
-    const retry = Number(upstream.headers?.['retry-after'] || 30)
-    const until = new Date(Date.now() + Math.max(1, retry) * 1000).toISOString()
-    try {
-      store.setKeyCooldown(picked.key.id, until)
-    } catch {}
-    scheduler.reload(store.listRaw())
+  if (status === 429) {
+    applyApiKeyCooldown({
+      store,
+      scheduler,
+      picked,
+      retryAfter: upstream.headers?.['retry-after'],
+    })
   }
 
   const reasoningEffort = resolveGeminiReasoningEffort({
@@ -1526,6 +1600,7 @@ async function runGeminiApiInference({
     if (!clientStream || !encoder) return
     const chunk = encoder.push(event)
     if (!chunk) return
+    if (res.destroyed || res.closed || res.writableEnded) return
     if (!res.headersSent) converters.writeSSEHeaders(res)
     committed = true
     res.write(chunk)
@@ -1533,6 +1608,7 @@ async function runGeminiApiInference({
   const splitter = createSseFrameSplitter((frame) => {
     decoder.decodeSseFrame(frame, emit)
   })
+  try {
   for await (const chunk of upstream) {
     if (!sawFirstByte) {
       sawFirstByte = true
@@ -1541,11 +1617,21 @@ async function runGeminiApiInference({
     const piece = redaction ? await restoreSseLine(chunk.toString('utf8'), redaction) : chunk
     splitter.push(piece)
   }
+  } catch (error) {
+    if (!isAbortReadError(signal, error)) throw error
+  }
   splitter.flush()
   decoder.flush?.(emit)
 
   const collected = collector.result()
   const webSearches = Array.isArray(collected.searches) ? collected.searches.length : 0
+  const rawCacheWrite =
+    collected.usage?.cache_creation_input_tokens ??
+    collected.usage?.cache_creation_tokens ??
+    collected.usage?.cached_write_tokens ??
+    collected.usage?.cachedWriteTokens
+  const cacheWrite =
+    rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : null
   const usage = collected.usage
     ? {
         input_tokens: collected.usage.input_tokens || 0,
@@ -1554,6 +1640,12 @@ async function runGeminiApiInference({
           ? {
               cache_read_input_tokens: collected.usage.cache_read_tokens,
               cache_read_tokens: collected.usage.cache_read_tokens,
+            }
+          : {}),
+        ...(cacheWrite != null
+          ? {
+              cache_creation_input_tokens: cacheWrite,
+              cache_creation_tokens: cacheWrite,
             }
           : {}),
         ...(collected.usage.reasoning_tokens ? { reasoning_tokens: collected.usage.reasoning_tokens } : {}),
@@ -1566,6 +1658,14 @@ async function runGeminiApiInference({
       Number(streamError.status) >= 400 && Number(streamError.status) < 600 ? Number(streamError.status) : 502
     const errCode = streamError.code || 'gemini_inference_failed'
     const errMsg = streamError.message || 'Gemini stream error'
+    if (errStatus === 429) {
+      applyApiKeyCooldown({
+        store,
+        scheduler,
+        picked,
+        retryAfter: streamError.retry_after ?? resultBase?.headers?.['retry-after'],
+      })
+    }
     if (clientStream && res.headersSent) {
       try {
         res.write(formatGeminiProtocolStreamError(geminiProto, errStatus, errCode, errMsg))
@@ -1577,6 +1677,7 @@ async function runGeminiApiInference({
       ok: false,
       status: errStatus,
       body: { type: 'error', error: { type: 'api_error', code: errCode, message: errMsg } },
+      upstreamError: buildUpstreamError(streamError, errMsg),
       usage,
       committed,
       terminalState: committed ? 'incomplete' : 'rejected',
@@ -1587,6 +1688,18 @@ async function runGeminiApiInference({
     collected.sawFinish || collected.text || collected.toolCalls.length || collected.images.length,
   )
   if (!hasContent) {
+    if (signal?.aborted) {
+      return {
+        ...resultBase,
+        ...timing.snapshot(),
+        ok: false,
+        status: 499,
+        clientCancelled: true,
+        usage,
+        committed,
+        terminalState: 'cancelled',
+      }
+    }
     return {
       ...resultBase,
       ...timing.snapshot(),
@@ -1611,7 +1724,7 @@ async function runGeminiApiInference({
 
   if (clientStream) {
     const tail = encoder.finish()
-    if (tail) {
+    if (tail && !res.destroyed && !res.closed && !res.writableEnded) {
       if (!res.headersSent) converters.writeSSEHeaders(res)
       committed = true
       res.write(tail)

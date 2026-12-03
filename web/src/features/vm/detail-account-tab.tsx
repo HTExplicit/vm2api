@@ -1,6 +1,10 @@
-import type { ComponentProps } from 'react'
+import { useState, type ComponentProps } from 'react'
 import type { Dashboard } from '@/types/panel-overview'
-import type { Vm } from '@/types/panel-vm'
+import type {
+  CredentialLifecycleAggregate,
+  CredentialLifecycleSummary,
+  Vm,
+} from '@/types/panel-vm'
 import {
   type CredType,
   authSchemeLabel,
@@ -9,10 +13,11 @@ import {
 } from '@/lib/cred-type'
 import { extraUsageText } from '@/lib/fable-status'
 import { fmtExpiresAt, fmtNum, pct } from '@/lib/format'
-import { subscriptionInfoTitle } from '@/lib/subscription-expiry'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { isCodexVm, slotRawEmail } from '@/lib/vm-kind'
 import { claudeTier, credExpiry } from '@/lib/vm-status'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { TabsContent } from '@/components/ui/tabs'
@@ -28,6 +33,7 @@ import { CodexCredentialFields } from '@/features/vm/codex-credential-fields'
 import { CodexCredentialPanel } from '@/features/vm/codex-credential-panel'
 import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { CredentialEditorButton } from '@/features/vm/credential-editor'
+import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { CredentialPanel } from '@/features/vm/credential-panel'
 import { Field, Meter } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
@@ -41,6 +47,7 @@ import {
   type ProbeCheck,
 } from '@/features/vm/probe-status'
 import { SubscriptionRefreshButton } from '@/features/vm/subscription-refresh-button'
+import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { VmPackageButton } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
@@ -58,6 +65,9 @@ type VmAccountTabProps = {
   todayWriteCache: number
   todayHit: number | null
   today: VmTodayCounts
+  lifecycle?: CredentialLifecycleSummary | null
+  aggregate?: CredentialLifecycleAggregate | null
+  history?: CredentialLifecycleSummary[]
   canRefresh: boolean
   refreshBlocked: string
   busy: (path: string) => boolean
@@ -87,6 +97,9 @@ export function VmAccountTab(props: VmAccountTabProps) {
     onCredentialCommitted,
   } = props
   const perms = useVmPerms()
+  const now = useNow(60_000)
+  const [subDialogOpen, setSubDialogOpen] = useState(false)
+  const subExpiry = resolveSubscriptionExpiry(vm, now)
   const blocked = vm.can_import_credential === false
   const gpt = isCodexVm(vm)
   const remote = isRemoteVm(vm)
@@ -172,24 +185,42 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   )}
                 </Field>
               ) : null}
-              {gpt ? (
-                <Field label='订阅到期' compact>
-                  <div className='flex flex-wrap items-center gap-2'>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <span tabIndex={0} className='cursor-help'>
-                          {fmtExpiresAt(vm.chatgpt_subscription_active_until)}
-                        </span>
-                      </TooltipTrigger>
-                      <TooltipContent className='max-w-xs whitespace-pre-line'>
-                        {subscriptionInfoTitle(vm)}
-                      </TooltipContent>
-                    </Tooltip>
-                    <SubscriptionRefreshButton vm={vm} />
-                  </div>
-                </Field>
+              <Field label='订阅到期' compact>
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <span
+                    className={cn(
+                      subExpiry?.tone === 'bad' &&
+                        'text-[color:var(--status-bad)]',
+                      subExpiry?.tone === 'warn' &&
+                        'text-[color:var(--status-warn)]',
+                      subExpiry?.tone === 'caution' &&
+                        'text-[color:var(--status-caution)]',
+                      !subExpiry && 'text-muted-foreground'
+                    )}
+                    title={subExpiry?.title}
+                  >
+                    {subExpiry ? subExpiry.detailText : '—'}
+                  </span>
+                  {subExpiry ? (
+                    <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
+                      {subExpiry.source === 'manual' ? '手工' : '凭证'}
+                    </span>
               ) : null}
-              {gpt ? null : credType === 'apikey' ? (
+                  {perms.admin ? (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='ghost'
+                      className='h-5 px-1.5 text-xs text-primary'
+                      onClick={() => setSubDialogOpen(true)}
+                    >
+                      {subExpiry ? '修改' : '设置'}
+                    </Button>
+                  ) : null}
+                  {gpt ? <SubscriptionRefreshButton vm={vm} /> : null}
+                </div>
+              </Field>
+              {!gpt && credType === 'apikey' ? (
                 <Field label='Key' compact>
                   {vm.has_token ? '已写入' : '—'}
                 </Field>
@@ -217,6 +248,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
                     )}
                     <AuthSchemeEditor vm={vm} />
                   </div>
+                </Field>
+              )}
+              {gpt ? null : (
+                <Field label='邮箱' compact>
+                  <span className='text-sm break-all'>
+                    {slotRawEmail(vm) || '—'}
+                  </span>
                 </Field>
               )}
               <Field label={gpt ? 'ChatGPT 账号' : 'UUID'} compact>
@@ -356,6 +394,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
         </div>
       </div>
 
+      <CredentialLifecyclePanel
+        lifecycle={props.lifecycle ?? vm.credential_lifecycle}
+        aggregate={props.aggregate ?? vm.credential_aggregate}
+        history={props.history ?? vm.credential_history}
+        compact
+      />
+
       {gpt || !perms.admin ? null : officialCc ? (
         <OfficialCcCard
           vmId={id}
@@ -369,6 +414,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
       ) : null}
 
       <AllowedModelsCard vm={vm} />
+      {perms.admin ? (
+        <SubscriptionExpiryDialog
+          vm={vm}
+          open={subDialogOpen}
+          onOpenChange={setSubDialogOpen}
+        />
+      ) : null}
     </TabsContent>
   )
 }

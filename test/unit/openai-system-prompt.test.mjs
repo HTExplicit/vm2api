@@ -6,15 +6,15 @@ import { appendOpenAiSystemPrompt } from '../../src/lib/protocol/openai-system-p
 const prompt = { enabled: true, text: 'Gateway prompt\n' }
 const added = { type: 'message', role: 'developer', content: [{ type: 'input_text', text: prompt.text }] }
 
-test('the routing panel supplies the default and checks only the new config fields', () => {
+test('the routing panel supplies the default and checks only the new config fields', async () => {
   const compatibility = { openai_system_prompt: prompt }
   const stickyRouter = { stats: () => ({ active_sessions: 0 }) }
-  assert.deepEqual(buildRouting({ routingConfig: {}, stickyRouter }).data.compatibility.openai_system_prompt, {
+  assert.deepEqual((await buildRouting({ routingConfig: {}, stickyRouter })).data.compatibility.openai_system_prompt, {
     enabled: false,
     text: '',
   })
   assert.deepEqual(
-    buildRouting({ routingConfig: { compatibility }, stickyRouter }).data.compatibility.openai_system_prompt,
+    (await buildRouting({ routingConfig: { compatibility }, stickyRouter })).data.compatibility.openai_system_prompt,
     prompt,
   )
   assert.deepEqual(validatePersonaRoutingPatch({ compatibility }), [])

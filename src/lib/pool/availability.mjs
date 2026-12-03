@@ -580,6 +580,7 @@ export function resolveScheduleState({
   circuit = null,
   seats = null,
   sessions = null,
+  dailySessions = null,
   now = Date.now(),
 } = {}) {
   const record = vm || {
@@ -596,6 +597,7 @@ export function resolveScheduleState({
     circuit,
     seats,
     sessions,
+    dailySessions,
     now,
   })
 }
@@ -620,11 +622,6 @@ export function isQuotaLimitedAccount(account = {}, { now = Date.now(), policy =
 
 /** Panel + scheduler share this judgment. Green means the picker will select. */
 export function evaluateSlotView(input = {}) {
-  return evaluateAccount(input)
-}
-
-/** @deprecated use evaluateAccount */
-export function availabilityFromQuotaRefresh(input = {}) {
   return evaluateAccount(input)
 }
 

@@ -3,7 +3,7 @@ import type { ApiEndpoint } from '@/types/panel-api-endpoints'
 import type { ApiKeyItem, VmPool } from '@/types/panel-keys'
 import type { Vm } from '@/types/panel-vm'
 import { formatBalanceAmount } from '@/lib/decimal-display'
-import { slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -551,9 +551,11 @@ export function KeyLimitsDialog({
                               <span className='truncate' title={slotRawEmail(vm) || undefined}>
                                 {slotDisplayTitle(vm)}
                               </span>
-                              <span className='font-mono text-xs text-muted-foreground'>
-                                {vm.id}
-                              </span>
+                              {slotCodeOf(vm) && slotCodeOf(vm) !== slotDisplayTitle(vm) ? (
+                                <span className='font-mono text-xs text-muted-foreground'>
+                                  {slotCodeOf(vm)}
+                                </span>
+                              ) : null}
                             </>
                           )}
                         </label>

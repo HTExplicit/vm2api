@@ -33,6 +33,10 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import {
+  ZeroInjectConfirmDialog,
+  ZeroInjectNotice,
+} from '@/features/system/zero-inject-warning'
+import {
   buildPoolPayload,
   CLIENT_SYSTEM_POLICY_LABELS,
   createDefaultPoolDraft,
@@ -108,11 +112,13 @@ export function PoolFormDialog({
   const [slugTouched, setSlugTouched] = useState(false)
   const [customTag, setCustomTag] = useState('')
   const [error, setError] = useState<string | null>(null)
+  const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
   useEffect(() => {
     if (!open) return
     setError(null)
     setCustomTag('')
+    setZeroConfirmOpen(false)
     if (mode === 'edit' && initial) {
       setDraft(poolToDraft(initial))
       setSlugTouched(true)
@@ -171,7 +177,7 @@ export function PoolFormDialog({
     setCustomTag('')
   }
 
-  const handleSave = () => {
+  const submitPayload = () => {
     try {
       const payload = buildPoolPayload(draft)
       setError(null)
@@ -181,7 +187,20 @@ export function PoolFormDialog({
     }
   }
 
+  const handleSave = () => {
+    const enablingZero =
+      !promptLocked &&
+      draft.system_prompt_mode === 'zero_inject' &&
+      (mode === 'create' || initial?.system_prompt_mode !== 'zero_inject')
+    if (enablingZero) {
+      setZeroConfirmOpen(true)
+      return
+    }
+    submitPayload()
+  }
+
   return (
+    <>
     <Dialog open={open} onOpenChange={(v) => !pending && onOpenChange(v)}>
       <DialogContent className='flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-2xl'>
         <DialogHeader>
@@ -244,7 +263,9 @@ export function PoolFormDialog({
               <Select
                 value={draft.provider_scope}
                 disabled={pending}
-                onValueChange={(v) => handleProviderChange(v as ProviderScope)}
+                  onValueChange={(v) =>
+                    handleProviderChange(v as ProviderScope)
+                  }
               >
                 <SelectTrigger id='pool-form-provider'>
                   <SelectValue />
@@ -330,7 +351,10 @@ export function PoolFormDialog({
                 value={draft.description}
                 disabled={pending}
                 onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, description: e.target.value }))
+                    setDraft((prev) => ({
+                      ...prev,
+                      description: e.target.value,
+                    }))
                 }
               />
             </div>
@@ -365,7 +389,8 @@ export function PoolFormDialog({
               <div className='flex flex-wrap gap-1.5 pt-1'>
                 {draft.plan_tags
                   .filter(
-                    (t) => !(PRESET_PLAN_TAGS as readonly string[]).includes(t)
+                      (t) =>
+                        !(PRESET_PLAN_TAGS as readonly string[]).includes(t)
                   )
                   .map((tag) => (
                     <Badge key={tag} variant='secondary' className='gap-1'>
@@ -442,8 +467,9 @@ export function PoolFormDialog({
                 {draft.provider_scope === 'mixed' ||
                 draft.provider_scope === 'api' ? (
                   <p className='text-xs text-muted-foreground'>
-                    提示：混合 / API 池的 System Prompt 策略仅对路由至 Anthropic
-                    节点的请求生效，OpenAI / Google 节点恒定原样透传。
+                      提示：混合 / API 池的 System Prompt 策略仅对路由至
+                      Anthropic 节点的请求生效，OpenAI / Google
+                      节点恒定原样透传。
                   </p>
                 ) : null}
                 <div className='grid gap-3 sm:grid-cols-2'>
@@ -473,7 +499,9 @@ export function PoolFormDialog({
                   </div>
                   {draft.system_prompt_mode === 'official' ? (
                     <div className='space-y-1.5'>
-                      <Label htmlFor='pool-form-prompt-preset'>官方预设</Label>
+                        <Label htmlFor='pool-form-prompt-preset'>
+                          官方预设
+                        </Label>
                       <Select
                         value={draft.system_prompt_preset}
                         disabled={pending}
@@ -535,11 +563,16 @@ export function PoolFormDialog({
                     </div>
                   ) : null}
                 </div>
+                  {draft.system_prompt_mode === 'zero_inject' ? (
+                    <ZeroInjectNotice />
+                  ) : null}
                 {draft.system_prompt_mode === 'override' ||
                 draft.system_prompt_mode === 'append' ? (
                   <div className='space-y-1.5'>
                     <div className='flex items-center justify-between text-xs'>
-                      <Label htmlFor='pool-form-prompt-text'>提示词正文</Label>
+                        <Label htmlFor='pool-form-prompt-text'>
+                          提示词正文
+                        </Label>
                       <span
                         className={`font-mono tabular-nums ${
                           promptBytes > SYSTEM_PROMPT_MAX_BYTES
@@ -771,5 +804,14 @@ export function PoolFormDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+      <ZeroInjectConfirmDialog
+        open={zeroConfirmOpen}
+        onOpenChange={setZeroConfirmOpen}
+        confirmLabel={
+          mode === 'create' ? '已知晓风险，确认创建' : '已知晓风险，确认保存'
+        }
+        onConfirm={submitPayload}
+      />
+    </>
   )
 }

@@ -37,6 +37,7 @@ if (args[0] === 'compose') {
   console.log(process.env.SAME_CONTAINER === '1' ? 'old-id' : 'new-id')
 } else if (args[0] === 'exec') {
     const interactive = args[1] === '-i'
+  const fullCmd = args.slice(interactive ? 3 : 2)
     const cmd = args.slice(interactive ? 4 : 3)
     if (cmd.some((part) => String(part).includes('fleet-services.mjs'))) {
       process.exit(args[interactive ? 3 : 2] === 'node' && process.env.FAIL_FLEET === '1' ? 1 : 0)
@@ -374,4 +375,10 @@ test('panel upgrade preserves unmigrated SQLite installs instead of flipping the
     await new Promise((resolve) => server.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('panel upgrade leaves slot maintenance explicit', async () => {
+  const run = await runUpgrade({ source: false, env: { HAS_VM_MAINTAIN: '1' } })
+  assert.equal(run.code, 0, run.stderr)
+  assert.equal(run.calls.some((args) => args.includes('/opt/vm2api/scripts/vm-maintain.mjs')), false)
 })

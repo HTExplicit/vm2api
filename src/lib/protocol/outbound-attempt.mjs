@@ -14,7 +14,7 @@ import {
   modelSupportsMidConversationSystem,
 } from './anthropic-policy.mjs'
 import { liftMidConversationSystemMessages, mergeConsecutiveAnthropicMessages } from './sanitize.mjs'
-import { extractThirdPartySystemMessages } from './third-party-system.mjs'
+import { extractThirdPartySystemMessages, placeSystemTextInHistory } from './third-party-system.mjs'
 import { applyThinkingDisplay, thinkingDisplayMode } from './thinking.mjs'
 import { ensureOutputConfigSchema } from './request-rectifier.mjs'
 import {
@@ -39,6 +39,7 @@ import {
   ccEntrypointFromRouting,
 } from '../identity/crs-persona.mjs'
 import { sealClaudeCodeCch } from '../identity/cch.mjs'
+import { resolveZeroBillingConfig } from '../identity/persona-template.mjs'
 import {
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_AGENT_EXPANSION,
@@ -62,19 +63,30 @@ import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 
 export const INFERENCE_UA = 'kin-inference/1.0'
 
-const CLI_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const AGENT_SDK_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const ZERO_BILLING_PROMPT_RE = /\b(?:prompt|prompt_version)=</i
+
+function hasZeroBillingPrompt(text, routing = null) {
+  const s = String(text || '')
+  if (!/^x-anthropic-billing-header/i.test(s.trim())) return false
+  if (ZERO_BILLING_PROMPT_RE.test(s)) return true
+  const customKey = routing ? resolveZeroBillingConfig(routing?.compatibility).key : null
+  if (!customKey || customKey === 'prompt' || customKey === 'prompt_version') return false
+  const escaped = customKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`\\b${escaped}=`, 'i').test(s)
+}
 
 function systemBlockText(block) {
   if (typeof block === 'string') return block
   return String(block?.text || '')
 }
 
-export function isCliOwnedSystemText(text) {
+export function isCliOwnedSystemText(text, routing = null) {
   const t = String(text || '').trim()
   if (!t) return true
-  if (/^x-anthropic-billing-header/i.test(t)) return !/prompt_version=</.test(t)
+  if (/^x-anthropic-billing-header/i.test(t)) return !hasZeroBillingPrompt(t, routing)
   if (t.startsWith('# Environment')) return true
-  if (t === CLI_IDENTITY || t === CRS_OFFICIAL_SYSTEM || t === CRS_OFFICIAL_AGENT_IDENTITY) return true
+  if (t === AGENT_SDK_IDENTITY || t === CRS_OFFICIAL_SYSTEM || t === CRS_OFFICIAL_AGENT_IDENTITY) return true
   if (t === CRS_COMPACT_IDENTITY || t === CRS_OFFICIAL_CLI_SYSTEM) return true
   if (t.startsWith('You are Claude Code')) return true
   // Agent / expansion stay as leftover so wrap CLI identity/zero can still carry 官方完整提示词.
@@ -283,22 +295,25 @@ export function prepareCliPersonaInput(body, preset) {
  */
 export function foldThirdPartyRoleSystemMessages(body) {
   if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return body
-  const { moved: extracted, messages: kept, changed } = extractThirdPartySystemMessages(body.messages)
+  const { moved, movedAt, messages: kept, changed } = extractThirdPartySystemMessages(body.messages)
   if (!changed) return body
-  const merged = mergeConsecutiveAnthropicMessages(kept, { preserveConsecutiveSystem: true })
-  if (extracted.length) {
+  // Each text block rejoins the user turn before its system turn (see placeSystemTextInHistory),
+  // so a reminder added later never rewrites messages[0] and the cached prefix only grows.
+  const placed = placeSystemTextInHistory(kept, moved, movedAt)
+  const merged = mergeConsecutiveAnthropicMessages(placed.messages, { preserveConsecutiveSystem: true })
+  if (placed.lead.length) {
     const firstUser = merged.findIndex((m) => m?.role === 'user')
     if (firstUser >= 0) {
       const target = merged[firstUser]
       const content =
         typeof target.content === 'string'
-          ? [...extracted, { type: 'text', text: target.content }]
+          ? [...placed.lead, { type: 'text', text: target.content }]
           : Array.isArray(target.content)
-            ? [...extracted, ...target.content]
-            : extracted
+            ? [...placed.lead, ...target.content]
+            : placed.lead
       merged[firstUser] = { ...target, content }
     } else {
-      merged.unshift({ role: 'user', content: extracted })
+      merged.unshift({ role: 'user', content: placed.lead })
     }
   }
   return { ...body, messages: merged }
@@ -344,9 +359,7 @@ export function prepareCliHopBody(
     personaPreset === 'zero' ||
     (personaPreset == null &&
       Array.isArray(canonicalBody.system) &&
-      canonicalBody.system.some(
-        (block) => /^x-anthropic-billing-header/i.test(textOf(block)) && /prompt_version=</.test(textOf(block)),
-      ))
+      canonicalBody.system.some((block) => hasZeroBillingPrompt(textOf(block), routing)))
   const preShaped =
     !prePreparedZero &&
     (personaPreset != null ||
@@ -375,9 +388,7 @@ export function prepareCliHopBody(
     personaPreset === 'zero' ||
     (personaPreset == null &&
       Array.isArray(body.system) &&
-      body.system.some(
-        (block) => /^x-anthropic-billing-header/i.test(textOf(block)) && /prompt_version=</.test(textOf(block)),
-      ))
+      body.system.some((block) => hasZeroBillingPrompt(textOf(block), routing)))
   // Zero may forward a caller's boundary literal; it must keep zero's fallback
   // policy rather than trigger the official template/tool-marker policy.
   // Mode 1 (`official`, default) omits dynamic_boundary when harness/guidance are off,
@@ -542,8 +553,9 @@ export function prepareOutboundAttempt({
       extractCallerSession({ inbound, body: canonicalBody, headers: reqHeaders }),
       sessionContext,
     )
+  const isClassifier = requestContext?.purpose === 'auto_mode_classifier'
   let identified = applyCrsIdentityReplace(
-    officialMessagesBody(canonicalBody, { stream }),
+    officialMessagesBody(canonicalBody, { stream, preserveConsecutiveUser: isClassifier }),
     identity,
     inbound,
     reqHeaders,
@@ -558,8 +570,7 @@ export function prepareOutboundAttempt({
   if (stampOwnedBilling) {
     identified = stampBillingPromptId(identified, sessionId, firstUserText)
   }
-  if (requestContext?.purpose === 'auto_mode_classifier')
-    return { body: prepareClassifierBody(identified, { stream }), toolNames: {} }
+  if (isClassifier) return { body: prepareClassifierBody(identified, { stream }), toolNames: {} }
   // Official Claude Code places its own breakpoints; adding ours would shift the
   // prefix it already caches.
   let cleaned = prepareAnthropicRequest(identified, {

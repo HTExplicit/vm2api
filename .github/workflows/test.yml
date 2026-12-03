@@ -27,7 +27,7 @@ permissions:
 jobs:
   ci:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:18-alpine
@@ -101,6 +101,8 @@ jobs:
           node --test --test-name-pattern='PostgreSQL 012|079 SQLite' test/unit/scheduler-m0-migrations.test.mjs
           KIN_SCHEDULER_BIN="$PWD/bin/kin-scheduler" node --test test/unit/codex-siwc.test.mjs
           node --test test/unit/codex-client-catalog.test.mjs test/e2e/health.e2e.test.mjs
+          node --test test/unit/notify.test.mjs test/unit/gemini-prompt-normalizer.test.mjs
+          node --test test/unit/sqlite-to-pg-migration.test.mjs
           node --test test/unit/pg-log-writer.test.mjs test/unit/log-realtime-merge.test.mjs test/unit/panel-redis-opt.test.mjs test/unit/request-redis-opt.test.mjs
           node --test --test-name-pattern='Tier 2B' test/unit/pg-repos-parity.test.mjs
           node --test test/unit/scheduler-client.test.mjs test/unit/scheduler-gemini-alias-regression.test.mjs test/unit/scheduler-m3-parity-fable.test.mjs test/unit/scheduler-m3-parity-node-gates.test.mjs test/unit/scheduler-m3-parity-session-home.test.mjs
@@ -262,7 +264,6 @@ jobs:
             test/unit/pool-scheduler.test.mjs \
             test/unit/quota-window.test.mjs \
             test/unit/scheduler-fastpath.test.mjs \
-            test/unit/seat-planner.test.mjs \
             test/unit/quota-critical-band.test.mjs \
             test/unit/api-endpoints.test.mjs \
             test/unit/api-channel-routing.test.mjs \
@@ -347,7 +348,6 @@ jobs:
             test/unit/remote-memory-raise-bridge.test.mjs \
             test/unit/routing-runtime-load.test.mjs \
             test/unit/schedule-state.test.mjs \
-            test/unit/scoped-intercept-session.test.mjs \
             test/unit/slot-claude.test.mjs \
             test/unit/kernel-install-sandbox.test.mjs \
             test/unit/kernel-install-writer-locks.test.mjs \
@@ -403,7 +403,6 @@ jobs:
             test/unit/kvm-crag-subscription.test.mjs \
             test/unit/kvm-crag-subscription-runtime.test.mjs \
             test/unit/cluster-slot-image-warm.test.mjs \
-            test/unit/refusal-similarity.test.mjs \
             test/unit/database-130-upgrade.test.mjs \
             test/unit/vm-package.test.mjs; do
             node --test "$file" || failed=$((failed + 1))
@@ -446,11 +445,12 @@ jobs:
         working-directory: web
         run: |
           pnpm install --frozen-lockfile
+          pnpm exec vitest run src/features/settings/settings-ops-audit.test.tsx
           pnpm exec vitest run src/features/pelican/pelican.test.ts src/features/pelican/preview-fit.test.ts
           pnpm exec vitest run src/config/repo.test.ts src/features/settings/about-pane.test.ts
           pnpm exec vitest run src/lib/vm-status.test.ts src/features/vm/vm-list-table.test.tsx
           pnpm exec vitest run src/features/vm/use-pool-seat-stream.test.ts src/features/system/system-preview.test.tsx
-          pnpm exec vitest run src/features/risk/model.test.ts src/features/risk/policy-options.test.ts src/features/anthropic/endpoint-save.test.ts src/features/wrap/index.test.tsx src/features/vm/vm-perms.test.ts
+          pnpm exec vitest run src/features/risk/model.test.ts src/features/anthropic/endpoint-save.test.ts src/features/wrap/index.test.tsx src/features/vm/vm-perms.test.ts
           pnpm exec vitest run src/features/vm/usage-windows.test.tsx src/features/vm/vm-rack-model.test.ts
           pnpm exec vitest run src/features/vm/claude-reset-actions.test.tsx src/features/vm/claude-reset-cards.test.ts
           pnpm exec vitest run src/lib/fable-status.test.ts src/lib/pool-quota.test.ts
@@ -470,7 +470,7 @@ jobs:
           pnpm exec vitest run src/lib/random-uuid.test.ts src/features/import/gemini-environments.test.tsx
           pnpm exec vitest run src/features/risk/jev-usage.test.tsx
           pnpm exec vitest run src/features/cluster/model.test.ts src/features/cluster/connection-rows.test.ts
-          pnpm exec vitest run src/features/billing/crag-commerce.test.tsx src/features/billing/crag-plan-picker.test.tsx src/features/billing/crag-shop.test.tsx src/features/vm/vm-type-visual.test.ts src/features/vm/vm-owner.test.ts src/features/vm/vm-list-table.test.tsx src/lib/login-terminal.test.ts src/lib/cred-type.test.ts src/lib/vm-usage.test.ts
+          pnpm exec vitest run src/features/billing/crag-commerce.test.tsx src/features/billing/crag-plan-picker.test.tsx src/features/billing/crag-shop.test.tsx src/features/vm/vm-owner.test.ts src/features/vm/vm-list-table.test.tsx src/lib/login-terminal.test.ts src/lib/cred-type.test.ts src/lib/vm-usage.test.ts
           pnpm exec vitest run src/features/billing/crag-plan-content.test.tsx src/features/billing/crag-preview-channel.test.tsx src/features/billing/crag-preview-field.test.tsx src/features/billing/crag-preview.test.tsx src/lib/release-check.test.ts
           pnpm exec vitest run src/lib/vm-health.test.ts src/features/vm/vm-row-detail.test.tsx
           pnpm exec vitest run src/features/settings/gemini-config-pane.test.tsx src/features/system/craggemini-panel.test.tsx

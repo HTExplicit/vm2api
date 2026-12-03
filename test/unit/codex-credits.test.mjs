@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { getVm, listVms, persistCodexUsage } from '../../src/lib/vm/vm-registry.mjs'
 import { persistCodexQuotaSnapshot, upsertCodexAccount } from '../../src/lib/vm/codex-slot.mjs'
@@ -13,7 +14,6 @@ import {
   CHATGPT_RESET_CREDITS_URL,
 } from '../../src/lib/oauth/openai-quota.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
-import { SessionLimitRegistry } from '../../src/lib/pool/session-limit.mjs'
 import { captureOpenaiAuth } from '../../src/lib/oauth/openai-auth-state.mjs'
 import {
   CODEX_CREDITS_TTL_MS,
@@ -30,7 +30,6 @@ import {
   pickCodexSlots,
 } from '../../src/lib/pool/codex-slot-pool.mjs'
 import { evaluateOpenAIQuotaGate } from '../../src/lib/pool/openai-quota-policy.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
 beforeEach(() => {

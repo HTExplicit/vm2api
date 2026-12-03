@@ -13,7 +13,7 @@ import http from 'node:http'
 import fs from 'node:fs'
 import { Readable } from 'node:stream'
 import path from 'node:path'
-import { readRoutingConfigFile } from '../core/config.mjs'
+import { isBindWildcardHost, readRoutingConfigFile } from '../core/config.mjs'
 import { getVm, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { summarizeCodexSlot, readCodexAccounts, writeCodexAccounts } from '../vm/codex-slot.mjs'
@@ -64,7 +64,21 @@ import {
 
 const DEFAULT_PROMPT = 'hello'
 const DEFAULT_MAX_TOKENS = 64
-const DEFAULT_BASE_URL = 'http://127.0.0.1:8787'
+
+/**
+ * Resolve the local HTTP base URL for self-loopback requests (`/v1/messages`, `/v1/responses`).
+ * Wildcard / empty HOST (`0.0.0.0`, `::`, `[::]`) targets `127.0.0.1`; an explicit bind HOST
+ * (e.g. a dedicated host IP when `network_mode: host` does not bind `127.0.0.1`) targets that host.
+ */
+export function resolveSelfLoopbackBaseUrl(cfg = {}, env = process.env) {
+  const port = Number(cfg?.port || env?.PORT || 8787)
+  const rawHost = String((Object.hasOwn(cfg || {}, 'host') ? cfg.host : env?.HOST) ?? '').trim()
+  if (!rawHost || isBindWildcardHost(rawHost)) {
+    return `http://127.0.0.1:${port}`
+  }
+  const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost
+  return `http://${host}:${port}`
+}
 
 export function normalizeTestPlatform(platform) {
   const s = String(platform || '')
@@ -1044,7 +1058,7 @@ export async function runVmTestChat(opts = {}) {
       duration_ms: 0,
     })
   }
-  const baseUrl = String(opts.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, '')
+  const baseUrl = String(opts.baseUrl || resolveSelfLoopbackBaseUrl()).replace(/\/$/, '')
 
   const vm = getVm(projectRoot, vmId)
   if (!vm) {
@@ -1065,9 +1079,9 @@ export async function runVmTestChat(opts = {}) {
     dataplane === 'crag' && cragVersion === 'v2'
       ? 'CRAG v2 原生 worker'
       : dataplane === 'crag'
-        ? 'cc-node + CRAG kernel'
+        ? 'CRAG（旧配置已退役）'
         : dataplane === 'cc'
-          ? 'cc-node + wrap kernel'
+          ? 'wrap kernel（旧 cc 配置已退役）'
           : 'cli-node + wrap kernel'
   push(
     'info',

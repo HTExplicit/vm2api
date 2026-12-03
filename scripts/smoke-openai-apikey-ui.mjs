@@ -722,7 +722,7 @@ try {
   await page.reload()
   await vmTable.waitFor()
   assert.equal(await page.getByRole('button', { name: '列表视图' }).getAttribute('aria-pressed'), 'true')
-  const vmSearch = page.getByPlaceholder('搜索名称 / 邮箱 / 代理')
+  const vmSearch = page.getByPlaceholder('搜索编号 / 邮箱 / 名称 / 供应商 / 代理')
   await vmSearch.fill('vm-02')
   await vmTable.getByRole('row', { name: /^vm-02，/ }).waitFor()
   assert.equal(await vmTable.getByRole('row', { name: /^vm-01，/ }).count(), 0)

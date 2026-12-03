@@ -2,8 +2,10 @@ import {
   memo,
   type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
 } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Download, LifeBuoy, Link2, RefreshCw } from 'lucide-react'
@@ -11,9 +13,12 @@ import { sessionCapOf } from '@/lib/fable-status'
 import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
 import {
   geminiAccountStatus,
+  geminiBusinessEvidenceValid,
   geminiEligibilityNotice,
+  geminiEvidenceDetail,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
+  geminiQuotaLabel,
 } from '@/lib/gemini-account-status'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
@@ -27,9 +32,16 @@ import {
   vmFailedAt,
 } from '@/lib/vm-status'
 import { vmTotalCost, vmTotalTokens } from '@/lib/vm-usage'
+import { Checkbox } from '@/components/ui/checkbox'
 import { StatusMark } from '@/components/status-mark'
+import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
+import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { CodexCreditSummary } from '@/features/vm/codex-credit-summary'
+import {
+  GeminiInlineQuotaPanel,
+  GeminiProjectChip,
+} from '@/features/vm/gemini-account-quota'
 import {
   SchedulableSwitch,
   vmSchedulableProps,
@@ -42,6 +54,7 @@ import {
 import { VmAccountIdentity } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
+import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   bladeState,
@@ -72,11 +85,12 @@ const TIER_VARS: Record<string, CSSProperties> = {
 
 /** 不可调度里需要换票的原因（其余走「恢复服务」）。 */
 const CREDENTIAL_DEATH =
-  /^(oauth_|no_credential$|credential_|siwc_reauth_required$|organization_disabled$)/
+  /^(oauth_|no_credential$|credential_|siwc_reauth_required$|organization_disabled$|account_missing$|account_disabled$)/
 
 /** 等级只占左沿一截色标与徽标，不再整卡染色——机架是一块底，等级是标签。 */
 export function tierStyle(vm: Vm): CSSProperties | undefined {
-  return TIER_VARS[tierVisual(vm).key]
+  const skin = tierVisual(vm)
+  return TIER_VARS[skin.accent ?? skin.key]
 }
 
 export function TierBadge({ vm, className }: { vm: Vm; className?: string }) {
@@ -155,15 +169,29 @@ export function GeminiSlotStatus({
   const notice = geminiEligibilityNotice(environment.account, lastInference)
   const failed =
     lastInference?.state === 'failed'
-      ? geminiInferenceErrorLabel(lastInference.error_code)
+      ? geminiInferenceErrorLabel(
+          lastInference.error_code,
+          lastInference.upstream_reason
+        )
       : null
   const failureAction =
     lastInference?.state === 'failed'
-      ? geminiInferenceErrorAction(lastInference.error_code)
+      ? geminiInferenceErrorAction(
+          lastInference.error_code,
+          lastInference.upstream_reason
+        )
       : null
-  const at = lastInference?.finished_at ?? lastInference?.started_at
+  const business = geminiBusinessEvidenceValid(environment)
+    ? environment.last_business_success
+    : null
+  const at =
+    business?.finished_at ??
+    lastInference?.finished_at ??
+    lastInference?.started_at
   const age = at ? fmtAgo(at) || at : ''
-  const run = lastInference
+  const run = business
+    ? ['业务', business.model, age].filter(Boolean).join(' · ')
+    : lastInference
     ? [lastInference.model, age].filter(Boolean).join(' · ')
     : null
   // 只露出一条警示：阻断型资格提示优先，其次最近一次失败原因；参考性核验链接不覆盖正常状态。
@@ -173,6 +201,7 @@ export function GeminiSlotStatus({
   const title = [
     status.tone.text,
     authorization.text,
+    status.accountCheck,
     modelsLabel,
     blocker ??
       (environment.auth_state === 'authorized' ? '候选条件已满足' : null),
@@ -183,7 +212,17 @@ export function GeminiSlotStatus({
     notice ? `${notice.label}：${notice.action}` : null,
     [inference.text, run, failed].filter(Boolean).join(' · '),
     failureAction,
-    '仅显示最近一次宿主推理，不代表公共 API 端到端验证',
+    geminiEvidenceDetail(environment),
+    geminiQuotaLabel(environment),
+    environment.quota_status?.exhausted_models.join('、'),
+    environment.quota_status?.checked_at
+      ? `额度更新时间：${environment.quota_status.checked_at}`
+      : null,
+    environment.quota_status?.reset_at
+      ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
+      : null,
+    '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
+    '5H/7D 优先显示 Gemini 公共窗口的已用比例，缺少窗口时按模型额度估算',
   ]
     .filter(Boolean)
     .join('\n')
@@ -205,7 +244,7 @@ export function GeminiSlotStatus({
         title={title}
       >
         <StatusMark tone={status.tone} className='font-semibold' />
-        {note(warn ?? run ?? aside)}
+        {note(warn ?? geminiQuotaLabel(environment) ?? run ?? aside)}
       </span>
     )
   }
@@ -219,7 +258,7 @@ export function GeminiSlotStatus({
         <StatusMark variant='pill' tone={status.tone} />
         {note(aside, 'shrink-0')}
       </span>
-      {note(warn ?? run ?? inference.text)}
+      {note(warn ?? geminiQuotaLabel(environment) ?? run ?? inference.text)}
     </span>
   )
 }
@@ -238,10 +277,9 @@ export function VmSeats({
   const max = sessions?.max ?? vm.seats_max
   if (max == null) return null
   const used = sessions?.active ?? (Number(vm.seats_used) || 0)
-  const grace = Math.min(used, Number(vm.seats_grace) || 0)
   const queued = Number(vm.queue_depth) || 0
   const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
-  const active = share(used - grace)
+  const active = share(used)
   return (
     <span
       className='inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap'
@@ -259,10 +297,6 @@ export function VmSeats({
         <i
           className='absolute inset-y-0 left-0 bg-primary motion-safe:transition-[width] motion-safe:duration-300'
           style={{ width: `${active}%` }}
-        />
-        <i
-          className='absolute inset-y-0 bg-primary/35'
-          style={{ left: `${active}%`, width: `${share(grace)}%` }}
         />
       </span>
       <span className='tabular-nums'>
@@ -532,14 +566,20 @@ function BladeUsage({
   vm,
   accounts,
   now,
+  theme = 'default',
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
+  theme?: VmPageTheme
 }) {
   const isGeminiApiKey = vm.gemini?.auth_method === 'api_key'
+  const isGeminiOAuth = vm.gemini?.auth_method === 'oauth'
   return (
-    <div className='@container grid min-w-0 content-start gap-1.5'>
+    <div className='@container grid min-w-0 content-start gap-2'>
+      {isGeminiOAuth ? (
+        <GeminiInlineQuotaPanel vm={vm} now={now} theme={theme} />
+      ) : null}
       <div className='grid min-w-0 gap-x-3 gap-y-2 @min-[24rem]:grid-cols-[minmax(0,1fr)_auto]'>
         {isGeminiApiKey ? (
           <div className='grid min-w-0 content-center gap-1 text-xs text-muted-foreground'>
@@ -579,36 +619,114 @@ export const VmBlade = memo(function VmBlade({
   accounts,
   size,
   now,
+  showSlotCode = true,
+  theme = 'default',
+  selected = false,
+  onToggleSelect,
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   size: Exclude<RackSize, 's'>
   now: number
+  showSlotCode?: boolean
+  theme?: VmPageTheme
+  selected?: boolean
+  onToggleSelect?: (shiftKey: boolean) => void
 }) {
   const open = useOpenOnKey(vm)
+  const actions = useVmActions()
+  const me = useQuery(meQueryOptions())
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const state = bladeState(vm)
   const large = size === 'l'
+  const isOps = theme === 'ops'
   const restricted = zoneOf(vm) === 'restricted'
+  const cardInteract = onToggleSelect
+    ? {
+        onClick: (e: MouseEvent<HTMLElement>) => {
+          e.preventDefault()
+          onToggleSelect(e.shiftKey)
+        },
+        onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
+          if (e.target !== e.currentTarget) return
+          if (e.key !== 'Enter' && e.key !== ' ') return
+          e.preventDefault()
+          onToggleSelect(e.shiftKey)
+        },
+      }
+    : open
   return (
     <article
       role='button'
       tabIndex={0}
-      aria-label={`查看 ${vm.id} 详情`}
+      aria-label={
+        onToggleSelect
+          ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
+          : `查看 ${vm.id} 详情`
+      }
+      aria-pressed={onToggleSelect ? selected : undefined}
       style={tierStyle(vm)}
       className={cn(
-        'relative grid min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_1fr_auto] rounded-[10px] shadow-[inset_0_0_0_1px_var(--hairline)] transition-[background-color,box-shadow] duration-150 ease-out hover:bg-muted hover:shadow-[inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
+        'relative grid min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_1fr_auto] transition-[background-color,box-shadow,border-color] duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
         "before:absolute before:top-3 before:left-0 before:h-[18px] before:w-[3px] before:rounded-r-[2px] before:bg-[color:var(--tc,transparent)] before:content-['']",
+        isOps
+          ? 'rounded-[8px] border border-border bg-card hover:bg-[color:var(--ops-row-hover)]'
+          : 'rounded-[10px] shadow-[inset_0_0_0_1px_var(--hairline)] hover:bg-muted hover:shadow-[inset_0_0_0_1px_var(--border)]',
         large
           ? 'gap-2.5 px-3 ps-3.5 pt-3 pb-2'
           : 'gap-2 px-2.5 ps-3 pt-2.5 pb-1.5',
-        BLADE_STATE_CLASS[state],
-        zoneOf(vm) === 'off' && 'opacity-80'
+        !isOps && BLADE_STATE_CLASS[state],
+        isOps &&
+          state === 'dead' &&
+          'bg-[color:color-mix(in_oklch,var(--status-bad-bg)_28%,var(--card))]',
+        zoneOf(vm) === 'off' && 'opacity-80',
+        selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
-      {...open}
+      {...cardInteract}
     >
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
-        <div className='col-span-2 min-w-0'>
-          <VmAccountIdentity vm={vm} />
+        <div
+          className={cn(
+            'min-w-0',
+            onToggleSelect ? 'col-span-1' : 'col-span-2'
+          )}
+        >
+          <VmAccountIdentity
+            vm={vm}
+            now={now}
+            showSlotCode={showSlotCode}
+            theme={theme}
+          />
+        </div>
+        {onToggleSelect ? (
+          <span
+            className='shrink-0 self-start pt-0.5'
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
+            <Checkbox
+              checked={selected}
+              tabIndex={-1}
+              aria-label={`选择 ${vm.name || vm.id}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggleSelect(e.shiftKey)
+              }}
+            />
+          </span>
+        ) : null}
+        <div className='col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden'>
+          <GeminiMockBadge vm={vm} />
+          <SupplierBadge
+            vm={vm}
+            showUntagged={isAfoMode}
+            onClick={
+              actions.openSupplierTag
+                ? () => actions.openSupplierTag?.(vm)
+                : undefined
+            }
+          />
         </div>
         {vm.gemini ? (
           <div className='col-span-2 min-w-0'>
@@ -625,10 +743,18 @@ export const VmBlade = memo(function VmBlade({
           />
         ) : null}
       </div>
+      <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
       <ProxyChip vm={vm} className='min-w-0 justify-self-start' />
       {!vm.gemini && state !== 'live' ? <CodexCreditSummary vm={vm} /> : null}
+        {vm.gemini?.account?.project_id ? (
+          <GeminiProjectChip
+            projectId={vm.gemini.account.project_id}
+            theme={theme}
+          />
+        ) : null}
+      </div>
       {state === 'live' || (vm.gemini && state === 'unprobed') ? (
-        <BladeUsage vm={vm} accounts={accounts} now={now} />
+        <BladeUsage vm={vm} accounts={accounts} now={now} theme={theme} />
       ) : state === 'unprobed' ? (
         <div className='grid min-w-0 content-start gap-1.5'>
           <BladeCallout vm={vm} accounts={accounts} state={state} />

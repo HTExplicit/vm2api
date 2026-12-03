@@ -104,6 +104,9 @@ vi.mock('@/features/vm/allowed-models-card', () => ({
 vi.mock('@/features/vm/vm-package-dialog', () => ({
   VmPackageButton: () => null,
 }))
+vi.mock('@/features/vm/subscription-expiry-dialog', () => ({
+  SubscriptionExpiryDialog: () => null,
+}))
 vi.mock('@/features/import/import-proxy-step', () => ({
   ImportProxyStep: () => null,
 }))
@@ -259,7 +262,7 @@ describe('Claude credential entry surfaces', () => {
           body: JSON.stringify({ flavor: 'cai', force: false }),
         }
       )
-      expect(html).toContain('完整授权码，含 # 后半段')
+      expect(html).toContain('完整授权码（含 # 后半段）')
       expect(html).not.toContain('浏览器登录')
       click('Claude Code 授权')
       html = render(surface)

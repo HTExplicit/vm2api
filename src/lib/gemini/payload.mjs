@@ -148,10 +148,18 @@ function parseCragGeminiManifest(manifest, expectedPublicKey) {
   const names = Object.keys(shaMap)
   const files = []
   for (const [requiredName, mode] of CRAG_REQUIRED_FILES) {
+    if (requiredName === 'agy') {
+      const hasAgyDigest = Object.hasOwn(shaMap, requiredName)
+      const digest = hasAgyDigest ? shaMap[requiredName] : null
+      if (hasAgyDigest && !HEX64.test(digest || '')) reject('gemini_payload_invalid_manifest')
+      // CRAGGemini ACP dynamically binds to the host's installed official `agy` binary rather
+      // than locking a single historical agy digest across independent CLI upgrades.
+      files.push({ name: requiredName, sha256: digest, mode, dynamicDigest: true })
+      continue
+    }
     if (!Object.hasOwn(shaMap, requiredName)) reject('gemini_payload_invalid_manifest')
     const digest = shaMap[requiredName]
     if (!HEX64.test(digest || '')) reject('gemini_payload_invalid_manifest')
-    if (requiredName === 'agy' && digest !== AGY_SHA256) reject('gemini_payload_invalid_manifest')
     if (requiredName === 'craggemini.payload.enc' && digest !== payload.ciphertext_sha256) {
       reject('gemini_payload_invalid_manifest')
     }
@@ -263,7 +271,10 @@ async function checkMember(source, file, destination) {
         digest.update(chunk)
       }
     }
-    if ((file.size != null && bytes !== file.size) || digest.digest('hex') !== file.sha256) {
+    const actualSha = digest.digest('hex')
+    if (file.dynamicDigest) return
+    const agyPatchedUpgrade = file.name === 'agy' && file.sha256 === AGY_SHA256 && actualSha === AGY_PATCHED_SHA256
+    if ((file.size != null && bytes !== file.size) || (actualSha !== file.sha256 && !agyPatchedUpgrade)) {
       reject('gemini_payload_member_mismatch')
     }
   } finally {

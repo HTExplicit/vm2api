@@ -1287,8 +1287,8 @@ test('SIWC exposes a committed provider overload as one failed Responses turn on
         assert.equal(name, 'event: ' + frame.type)
         return frame
       })
-      for (const frames of [httpFrames, await wsTurn(ws, body)]) {
-        assert.deepEqual(frames.map((frame) => frame.type), ['response.created', 'response.output_text.delta', 'response.failed'])
+      for (const frames of [httpFrames, await wsTurn(ws, { ...body, prompt_cache_key: upstream.type })]) {
+        assert.deepEqual(frames.map((frame) => frame.type), ['response.created', 'response.output_text.delta', 'response.failed'], JSON.stringify(frames))
         const end = frames.at(-1)
         assert.equal(end.sequence_number, 2)
         assert.equal(end.response.id, upstream.response?.id || 'partial')
@@ -1302,7 +1302,7 @@ test('SIWC exposes a committed provider overload as one failed Responses turn on
       assert.equal(logs.at(-1).failure_diagnostics.upstreamErrorEventType, upstream.type)
     }
     f.setInference(() => sse([completion('next-turn')]))
-    assert.equal((await wsTurn(ws, body)).at(-1).response.id, 'next-turn')
+    assert.equal((await wsTurn(ws, { ...body, prompt_cache_key: 'next-turn' })).at(-1).response.id, 'next-turn')
     assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 7)
   } finally {
     ws.terminate()

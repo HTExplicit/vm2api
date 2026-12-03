@@ -385,6 +385,7 @@ export const maintenanceQueryOptions = queryOptions({
       ? 1500
       : false
   },
+  refetchIntervalInBackground: false,
 })
 
 export async function startMaintenance({

@@ -25,7 +25,7 @@ import { createPgPool } from '../src/lib/db/pg/pg-pool.mjs'
 import { applyPgMigrations } from '../src/lib/db/pg/migrations-runner.mjs'
 import { runDashboardAggregation } from '../src/lib/db/pg/dashboard-aggregator.mjs'
 
-// FK-safe migration order covering all 32 active vm2api tables + optional runtime table.
+// FK-safe migration order for active vm2api tables.
 // Legacy tables (accounts_legacy, account_runtime_states_legacy, panel_users_legacy) are intentionally skipped.
 export const MIGRATION_TABLES = [
   'settings',
@@ -39,6 +39,8 @@ export const MIGRATION_TABLES = [
   'api_endpoints',
   'api_endpoint_keys',
   'api_endpoint_models',
+  'openai_api_orgs',
+  'openai_api_accounts',
   'api_keys',
   'backup_records',
   'cluster_nodes',
@@ -54,6 +56,7 @@ export const MIGRATION_TABLES = [
   'risk_device_aliases',
   'refusal_guards',
   'refusal_session_blocks',
+  'refusal_evidence_logs',
   'request_attempts',
   'sticky_sessions',
   'vm_pools',
@@ -64,9 +67,17 @@ export const MIGRATION_TABLES = [
   'scheduler_sticky_bindings',
   'scheduler_node_penalties',
   'vms',
+  'slot_browser_profiles',
+  'codex_slot_runtime',
+  'slot_identities',
+  'credential_lifecycles',
+  'vm_daily_session_creations',
+  'vm_daily_session_reservations',
   'thinking_signature_owners',
   'usage_logs',
   'request_log_debug',
+  'notify_deliveries',
+  'notify_incident_state',
 ]
 
 export const LEGACY_SKIP_TABLES = new Set([

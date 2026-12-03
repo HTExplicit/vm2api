@@ -93,6 +93,13 @@ test('the fork appends migrations to the 13601 ledger and allows rollback', (t) 
     '079_openai_session_queue_timeout.sql',
     '080_siwc_completed_billing_tier.sql',
     '081_siwc_allowance_pricing.sql',
+    '082_codex_slot_runtime.sql',
+    '083_scheduler_pool_required_capabilities.sql',
+    '084_optimize_risk_indexes.sql',
+    '085_vm_daily_session_creations.sql',
+    '086_slot_identities_and_credential_lifecycles.sql',
+    '087_refusal_evidence_logs.sql',
+    '088_notify_audit.sql',
   ]
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-fork-migrations-'))
   t.after(() => fs.rmSync(root, { recursive: true }))

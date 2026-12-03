@@ -29,7 +29,7 @@ async function request(protocol) {
     res,
     cfg: {},
     scheduler: {
-      pick: (_model, _now, scope) => {
+      matchEndpoints: (_model, _now, scope) => {
         assert.deepEqual(scope.allowed_vms, ['A'])
         return {
           ok: true,
