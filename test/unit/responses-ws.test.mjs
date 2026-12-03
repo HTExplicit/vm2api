@@ -393,6 +393,18 @@ for (const [label, terminalOutput] of [
   })
 }
 
+test('SSE replay records a tool only once when the terminal supplies its item ID', () => {
+  const bridge = createSseJsonBridge()
+  const { id, ...call } = historyItems[1]
+  const message = { type: 'message', role: 'assistant', content: [] }
+  for (const event of [
+    { type: 'response.output_item.done', output_index: 0, item: call },
+    { type: 'response.output_item.done', output_index: 1, item: message },
+    { type: 'response.completed', response: { id: 'resp_replay', output: [historyItems[1], message] } },
+  ]) bridge.push('data: ' + JSON.stringify(event) + '\n\n')
+  assert.deepEqual(bridge.snapshot().output, [historyItems[1], message])
+})
+
 test('SSE replay never promotes an added-only tool item to a completed call', () => {
   const bridge = createSseJsonBridge()
   for (const event of [

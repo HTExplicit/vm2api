@@ -83,9 +83,11 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 
 `stream` 可省略，显式指定时必须为 `true`。每轮走既有鉴权、密钥范围、限流、调度、用量与日志链路；响应为独立 JSON `response.*` 事件，不带 `event:` / `data:` 或 `[DONE]`。同连接串行执行，接收队列最多 32 条，累计排队字节还受现有请求体上限约束；超过帧/字节上限关闭 1009，队列条数超限关闭 1008，二进制帧关闭 1003。客户端断开会取消当前 hop。普通 GET 未带 Upgrade 返回 426。
 
-同连接已完成响应的 `previous_response_id` 会展开为原输入与完整输出（含 reasoning / tool items）再执行，不依赖上游保留旧 WS。回放缓存最多 32 条 / 8 MiB。未知、已淘汰或另一连接的 ID 返回 `400 previous_response_not_found`，要求携带完整上下文重发；不会假装原生跨连接续接。当前只接受 `response.create`，未实现的控制事件返回明确协议错误，不伪装已转发或成功。
+每条客户端连接保存最多 32 条、共 8 MiB 的回放快照，包含本轮输入、推理和工具输出。引用未知、已淘汰或另一连接的 ID 时，网关返回 `400 previous_response_not_found`，客户端需要携带完整上下文重发。
 
-`websocket.enabled` 和 `codex.websocket.enabled` 必须同时为 true；任一关闭，新握手返回 `403 websocket_disabled`，已有连接的后续 create 也会复核。HTTP/SSE 不关闭，上游强制 HTTP。仅把 `codex.upstream_transport` 设为 `http` 时，入站 WS 仍可用，但每轮走 HTTP/SSE 上游；依赖 WS 的 `generate:false` 预热返回 `400 unsupported_prewarm`，零上游执行。配置入口见 [OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
+`websocket.enabled` 和 `codex.websocket.enabled` 同时开启时接受客户端 WS，关闭任一开关会使新握手和后续 create 返回 `403 websocket_disabled`。当 `codex.upstream_transport` 为 `http` 时，网关把客户端 WS 请求转为上游 HTTP/SSE。SIWC 可以在客户端 WS 本地完成 `generate:false` 预热，首次生成时携带完整输入。原生 Codex 在强制 HTTP 时对预热返回 `400 unsupported_prewarm`。[OpenAI 传输配置](PANEL_API.md#openai-传输与隐私)
+
+SIWC 在 `prefer_websocket` 下为每条客户端 WS 保留一条上游 WS。每轮重新选槽，同一认证连接上最近完成的响应与本轮适配后的历史前缀匹配时，仅发送 `previous_response_id` 和新增输入。换槽、换票、换出口或历史分支变化时发送完整输入。上游明确返回 `previous_response_not_found` 且本轮尚无有效输出时，以完整输入重放一次。上游握手返回 426 时，由原 SIWC 槽位改用 HTTP 完成本轮。生成请求发出后若断线且结果不明，网关结束本轮。HTTP 入口的 SIWC 请求按槽位和出口复用连接，每笔请求携带完整输入。
 
 握手后的失败形态为 `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"…","message":"…"}}`，保留已确认的真实错误；没有终态时报告 `incomplete_response`，不合成 `response.completed`。
 

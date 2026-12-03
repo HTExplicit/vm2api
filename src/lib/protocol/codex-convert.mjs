@@ -3,6 +3,7 @@
  * Native openai.responses bodies pass through after identity strip.
  * Request/usage shapes follow codex-proxy-rs (system→developer, extract_usage).
  */
+import { isDeepStrictEqual } from 'node:util'
 import { extractOpenaiUsage, openaiAnthropicUsageFromExtract, openaiChatUsageFromExtract } from './openai-usage.mjs'
 import { resolveGptSpeedAlias } from './gpt-model-policy.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
@@ -818,6 +819,23 @@ export function responsesSseToAnthropicEvents(line, state = createAnthropicSseSt
     return frames.join('')
   }
   return null
+}
+
+// Lite terminal frames can omit items delivered earlier in response.output_item.done.
+export function mergeCompletedResponseItems(output, completedItems) {
+  const merged = Array.isArray(output) ? [...output] : []
+  const callKey = (item) => item?.call_id && item.type + ':' + item.call_id
+  const ids = new Set(merged.map((item) => item?.id).filter(Boolean))
+  const calls = new Set(merged.map(callKey).filter(Boolean))
+  for (const [index, item] of [...completedItems].sort(([a], [b]) => a - b)) {
+    const call = callKey(item)
+    if (ids.has(item?.id) || calls.has(call)) continue
+    if (!item?.id && !call && isDeepStrictEqual(merged[index], item)) continue
+    merged.splice(Math.min(index, merged.length), 0, item)
+    if (item?.id) ids.add(item.id)
+    if (call) calls.add(call)
+  }
+  return merged
 }
 
 export function assembleCodexBodyFromSse(chunks = [], fallback = {}) {

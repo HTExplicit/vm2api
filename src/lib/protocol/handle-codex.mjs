@@ -12,7 +12,7 @@ import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions }
 import { getVm, listVms, persistCodexUsage, summarizeVm, syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
 import { listVmRecordFiles, readJsonCached } from '../vm/vm-file.mjs'
 import { readCodexSiwc, sameSiwcOwner } from '../vm/codex-siwc-store.mjs'
-import { formatSiwcBody, siwcFailedResponseEvent, siwcRequestProblem, streamSiwcResponses } from '../transport/siwc-responses.mjs'
+import { siwcFailedResponseEvent, siwcRequestProblem, streamSiwcResponses } from '../transport/siwc-responses.mjs'
 import { computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
@@ -303,8 +303,12 @@ function codexQuotaFailure(result) {
   return Number(result?.status) === 429 ? 'rate_limited' : null
 }
 
+function siwcProviderStatus(result) {
+  return result?.upstreamHttpStatus ?? result?.responseErrorStatus ?? null
+}
+
 function siwcModelOverloaded(result) {
-  return result?.upstreamHttpStatus != null && result.body?.error?.code === 'server_is_overloaded'
+  return siwcProviderStatus(result) != null && result.body?.error?.code === 'server_is_overloaded'
 }
 
 function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null, auth = null) {
@@ -1228,6 +1232,9 @@ export async function handleCodexProtocol({
       }
       const vm = getVm(projectRoot, activeVmId)
       const useSiwc = vm && readCodexSiwc(projectRoot, vm.id)?.enabled === true
+      const wsSession = req._kinResponsesWs?.siwcSocket
+      const useSiwcWs = useSiwc && wsSession && computedUpstreamTransport(routing) === 'prefer_websocket'
+      if (wsSession && !useSiwcWs) wsSession.close()
       const modeChanged = vm && (retryRoute || siwcFailover) && !useSiwc
       const tierDenied = vm && restrictedModel &&
         !siwcAllowsServiceTier(summarizeVm(vm, projectRoot, routing), converted.body.model, serviceTier)
@@ -1418,7 +1425,7 @@ export async function handleCodexProtocol({
         sessionMode,
       )
       const outboundHeaders = useSiwc ? {} : codexKernelHeaders(req.headers, outboundBody, session)
-      if (captureOutbound) logBag.outbound_body = useSiwc ? formatSiwcBody(outboundBody, outboundSessionId) : outboundBody
+      if (captureOutbound) logBag.outbound_body = useSiwc ? null : outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
       let hopEmitted = false
       let hopAuth = null
@@ -1438,11 +1445,14 @@ export async function handleCodexProtocol({
           return (ops.streamSiwcResponses || streamSiwcResponses)({
             ...args,
             siwc,
+            wsSession: useSiwcWs ? wsSession : undefined,
+            previousId: req._responsesWsReplay?.previous_response_id,
             excludedSiwcOwners: overloadedOwners,
-            onUpstreamRequest(sessionHeaders, cacheKey, owner) {
+            onUpstreamRequest(sessionHeaders, cacheKey, owner, wire) {
               siwcAttemptOwner = owner
               logBag.attempt_count += 1
-              logBag.sent_model = args.body.model || null
+              logBag.sent_model = wire?.model || null
+              if (captureOutbound) logBag.outbound_body = wire
               logBag.outbound_headers = redactHeaders(sessionHeaders)
               logBag.outbound_session_id = sessionIdForLog(cacheKey)
             },
@@ -1588,7 +1598,7 @@ export async function handleCodexProtocol({
 
       const runAttempt = async () => {
         let result = await runHop()
-        let policyRefusal = !useSiwc || result?.upstreamHttpStatus != null
+        let policyRefusal = !useSiwc || siwcProviderStatus(result) != null
           ? afterHop?.(result, { blockSessionOn400: false })
           : null
         const error = result?.body?.error
@@ -1684,7 +1694,7 @@ export async function handleCodexProtocol({
         const hold = codexFailureHold(result)
         if (hold && codexQuotaFailure(result) === 'rate_limited') holdOpenAIAccount(vm.id, hold)
         ingestCodexHop(projectRoot, vm.id, result, Date.now(), codex.quota, hopAuth)
-      } else if (result?.status === 429 && result.upstreamHttpStatus != null) {
+      } else if (result?.status === 429 && siwcProviderStatus(result) != null) {
         if (siwc?.inUse(vm.id, result.siwcRevision)) {
           const hold = codexFailureHold({ ...result, committed: false })
           if (hold) holdOpenAIAccount(vm.id, { ...hold, reason: 'siwc_rate_limited' })
@@ -1692,15 +1702,18 @@ export async function handleCodexProtocol({
       }
       if (result?.failureDiagnostics) logBag.failure_diagnostics = { ...result.failureDiagnostics, kernelRunId }
       if (useSiwc) {
-        logBag.upstream_status = result?.upstreamHttpStatus ?? null
+        logBag.upstream_status = siwcProviderStatus(result)
         const upstreamRequestId = sanitizeErrorToken(result?.headers?.['x-request-id'])
         logBag.failure_diagnostics = {
           component: 'codex-siwc',
           upstreamRequestId,
-          upstreamHttpStatus: logBag.upstream_status,
+          upstreamHttpStatus: result?.upstreamHttpStatus ?? null,
+          ...(result?.siwcTransport && { transport: { inbound: req._kinResponsesWs ? 'websocket' : 'http', ...result.siwcTransport } }),
+          ...(Number.isFinite(result?.firstOutputTextAt) && { firstOutputTextMs: Math.max(0, result.firstOutputTextAt - requestStartedAt) }),
           ...(result?.responseErrorStatus && { responseErrorStatus: result.responseErrorStatus }),
           ...(result?.upstreamErrorEventType && { upstreamErrorEventType: result.upstreamErrorEventType }),
           responseCommitted: result?.committed === true,
+          ...(result?.upstreamSent === 'unknown' && { upstreamSent: 'unknown' }),
           reason: result?.failureReason || result?.body?.error?.code || null,
           ...(retryRoute && { retryAfterOverload: true }),
         }
@@ -1708,7 +1721,7 @@ export async function handleCodexProtocol({
           excludedNodeKeys.add(formatNodeKey('codex_vm', vm.id))
           if (siwcAttemptOwner) overloadedOwners.push(siwcAttemptOwner)
         }
-        if (result?.upstreamHttpStatus != null && (result.status === 429 || siwcOverload)) {
+        if (siwcProviderStatus(result) != null && (result.status === 429 || siwcOverload)) {
           siwcFailover = {
             result, vmId: vm.id, attemptCount: logBag.attempt_count, diagnostics: logBag.failure_diagnostics,
           }
@@ -1866,7 +1879,7 @@ export async function handleCodexProtocol({
       }
 
       const failureReport = buildCodexFailureReport(result)
-      if (useSiwc && result.status === 400 && result.upstreamHttpStatus == null && !result.admissionBlocked) {
+      if (useSiwc && result.status === 400 && siwcProviderStatus(result) == null && !result.admissionBlocked) {
         await releaseActiveLeaseNow({ outcome: 'aborted' })
         break
       }
@@ -1942,15 +1955,15 @@ export async function handleCodexProtocol({
     logBag.vm_id = siwcFailover.vmId
     logBag.failure_diagnostics = siwcFailover.diagnostics
   }
-  if (last && !last.ok && !gone.signal.aborted && (logBag.via !== 'codex-siwc' || last.upstreamHttpStatus != null)) {
+  if (last && !last.ok && !gone.signal.aborted && (logBag.via !== 'codex-siwc' || siwcProviderStatus(last) != null)) {
     recordFinal400?.(last)
   }
   stats.errors++
   logBag.error_code = last?.body?.error?.code || 'codex_upstream'
   logBag.error_message ||= last?.body?.error?.message || ''
   logBag.final_state = last?.terminalState || 'error'
-  logBag.upstream_status = logBag.via === 'codex-siwc' ? last?.upstreamHttpStatus ?? null : last?.status || 0
-  if (logBag.via === 'codex-siwc' && last?.upstreamHttpStatus != null && last.headers?.['retry-after']) {
+  logBag.upstream_status = logBag.via === 'codex-siwc' ? siwcProviderStatus(last) : last?.status || 0
+  if (logBag.via === 'codex-siwc' && siwcProviderStatus(last) != null && last.headers?.['retry-after']) {
     res.setHeader?.('retry-after', last.headers['retry-after'])
   }
   return json(res, last?.status || 502, last?.body || { error: { type: 'api_error', code: 'codex_upstream' } })
