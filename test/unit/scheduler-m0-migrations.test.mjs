@@ -112,6 +112,7 @@ test('SQLite 076 upgrades pre-076 DB cleanly, preserves existing api_keys, and e
     '085_vm_daily_session_creations.sql',
     '086_slot_identities_and_credential_lifecycles.sql',
     '087_refusal_evidence_logs.sql',
+    '088_notify_audit.sql',
   ])
 
   // Re-applying is idempotent
@@ -814,6 +815,7 @@ test('077 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
     '085_vm_daily_session_creations.sql',
     '086_slot_identities_and_credential_lifecycles.sql',
     '087_refusal_evidence_logs.sql',
+    '088_notify_audit.sql',
   ])
 
   const modeOf = (id) =>
@@ -946,6 +948,7 @@ test('PostgreSQL 012 backfills body policies and 014 preserves the published led
     '023_vm_daily_session_creations.sql',
     '024_slot_identities_and_credential_lifecycles.sql',
     '025_refusal_evidence_logs.sql',
+    '026_notify_audit.sql',
   ])
   const column = await pool.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'usage_logs' AND column_name = 'completed_billing_tier'`)

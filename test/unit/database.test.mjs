@@ -315,6 +315,7 @@ test('migration 059 onward preserves the published 9102 ledger, browser state an
       '085_vm_daily_session_creations.sql',
       '086_slot_identities_and_credential_lifecycles.sql',
       '087_refusal_evidence_logs.sql',
+      '088_notify_audit.sql',
     ])
     assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version < '059' ORDER BY version").all(), ledger)
     for (const table of preservedTables)
@@ -649,6 +650,7 @@ test('migrations 054 and 055 preserve a published fork 054 database and do not r
       '085_vm_daily_session_creations.sql',
       '086_slot_identities_and_credential_lifecycles.sql',
       '087_refusal_evidence_logs.sql',
+      '088_notify_audit.sql',
     ])
     const { risk_review_enabled, body_policy, owner_user_id, ...after } = db
       .prepare('SELECT * FROM api_endpoints WHERE id = ?')
@@ -780,6 +782,7 @@ test('migration 072 upgrades pre-072 crag_shop_orders in place with NULL activat
       '085_vm_daily_session_creations.sql',
       '086_slot_identities_and_credential_lifecycles.sql',
       '087_refusal_evidence_logs.sql',
+      '088_notify_audit.sql',
     ])
     assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
     const row = db
@@ -823,6 +826,7 @@ test('migration 078 updates existing endpoint policies once and allows rollback 
       '085_vm_daily_session_creations.sql',
       '086_slot_identities_and_credential_lifecycles.sql',
       '087_refusal_evidence_logs.sql',
+      '088_notify_audit.sql',
     ])
     const policy = db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?')
     assert.equal(policy.get('ep_caller').body_policy, 'caller')

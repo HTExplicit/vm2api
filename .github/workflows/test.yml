@@ -101,6 +101,7 @@ jobs:
           node --test --test-name-pattern='PostgreSQL 012|079 SQLite' test/unit/scheduler-m0-migrations.test.mjs
           KIN_SCHEDULER_BIN="$PWD/bin/kin-scheduler" node --test test/unit/codex-siwc.test.mjs
           node --test test/unit/codex-client-catalog.test.mjs test/e2e/health.e2e.test.mjs
+          node --test test/unit/notify.test.mjs test/unit/gemini-prompt-normalizer.test.mjs
           node --test test/unit/pg-log-writer.test.mjs test/unit/log-realtime-merge.test.mjs test/unit/panel-redis-opt.test.mjs test/unit/request-redis-opt.test.mjs
           node --test --test-name-pattern='Tier 2B' test/unit/pg-repos-parity.test.mjs
           node --test test/unit/scheduler-client.test.mjs test/unit/scheduler-gemini-alias-regression.test.mjs test/unit/scheduler-m3-parity-fable.test.mjs test/unit/scheduler-m3-parity-node-gates.test.mjs test/unit/scheduler-m3-parity-session-home.test.mjs
@@ -446,6 +447,7 @@ jobs:
         working-directory: web
         run: |
           pnpm install --frozen-lockfile
+          pnpm exec vitest run src/features/settings/settings-ops-audit.test.tsx
           pnpm exec vitest run src/features/pelican/pelican.test.ts src/features/pelican/preview-fit.test.ts
           pnpm exec vitest run src/config/repo.test.ts src/features/settings/about-pane.test.ts
           pnpm exec vitest run src/lib/vm-status.test.ts src/features/vm/vm-list-table.test.tsx
