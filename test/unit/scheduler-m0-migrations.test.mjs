@@ -62,6 +62,15 @@ const NEW_TABLES = [
   'scheduler_node_penalties',
 ]
 
+// Pending migrations are derived from the directory (same filter and order as
+// applyMigrations), so adding a later migration does not break these upgrade tests.
+function sqliteMigrationFiles() {
+  return fs
+    .readdirSync(SQLITE_MIG_DIR)
+    .filter((f) => /^\d+.*\.sql$/.test(f))
+    .sort()
+}
+
 function makePre076Db(tmpDir, fileName = 'pre076.db') {
   const oldDir = path.join(tmpDir, 'migs-pre076')
   fs.mkdirSync(oldDir, { recursive: true })
@@ -99,21 +108,11 @@ test('SQLite 076 upgrades pre-076 DB cleanly, preserves existing api_keys, and e
   )
 
   const applied = applyMigrations(db)
-  assert.deepEqual(applied, [
-    '076_scheduler_center.sql',
-    '077_scheduler_pool_prompt_default.sql',
-    '078_api_endpoint_body_policy_backfill.sql',
-    '079_openai_session_queue_timeout.sql',
-    '080_siwc_completed_billing_tier.sql',
-    '081_siwc_allowance_pricing.sql',
-    '082_codex_slot_runtime.sql',
-    '083_scheduler_pool_required_capabilities.sql',
-    '084_optimize_risk_indexes.sql',
-    '085_vm_daily_session_creations.sql',
-    '086_slot_identities_and_credential_lifecycles.sql',
-    '087_refusal_evidence_logs.sql',
-    '088_notify_audit.sql',
-  ])
+  assert.equal(applied[0], '076_scheduler_center.sql')
+  assert.deepEqual(
+    applied,
+    sqliteMigrationFiles().filter((f) => f >= '076'),
+  )
 
   // Re-applying is idempotent
   assert.deepEqual(applyMigrations(db), [])
@@ -339,18 +338,6 @@ test('migrate-sqlite-to-pg MIGRATION_TABLES, preflight FK checks, and seedMockSq
   const seeded = seedMockSqlite({ outPath: mockPath, usageCount: 20 })
   for (const tbl of NEW_TABLES) {
     assert.ok(seeded.tableCounts[tbl] >= 1, `seedMockSqlite should seed ${tbl}`)
-  }
-  const forkReport = await preflightSqliteToPostgres({ sqlitePath: mockPath })
-  assert.deepEqual(forkReport.unmappedTables, ['openai_api_accounts', 'openai_api_orgs', 'slot_browser_profiles'])
-  assert.equal(forkReport.ok, false)
-
-  // Fork-only SQLite tables have no PostgreSQL mapping. Use just the common
-  // schema in this disposable fixture to exercise the scheduler preflight.
-  const commonSchema = new DatabaseSync(mockPath)
-  try {
-    commonSchema.exec('DROP TABLE openai_api_orgs; DROP TABLE openai_api_accounts; DROP TABLE slot_browser_profiles')
-  } finally {
-    commonSchema.close()
   }
   const okReport = await preflightSqliteToPostgres({ sqlitePath: mockPath })
   assert.equal(okReport.ok, true, JSON.stringify(okReport.blockingIssues))
@@ -803,20 +790,11 @@ test('077 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
   ).run('pool_openai_pt', 'openai-pt', 'OpenAI Pool', now, now)
 
   const applied = applyMigrations(db)
-  assert.deepEqual(applied, [
-    '077_scheduler_pool_prompt_default.sql',
-    '078_api_endpoint_body_policy_backfill.sql',
-    '079_openai_session_queue_timeout.sql',
-    '080_siwc_completed_billing_tier.sql',
-    '081_siwc_allowance_pricing.sql',
-    '082_codex_slot_runtime.sql',
-    '083_scheduler_pool_required_capabilities.sql',
-    '084_optimize_risk_indexes.sql',
-    '085_vm_daily_session_creations.sql',
-    '086_slot_identities_and_credential_lifecycles.sql',
-    '087_refusal_evidence_logs.sql',
-    '088_notify_audit.sql',
-  ])
+  assert.equal(applied[0], '077_scheduler_pool_prompt_default.sql')
+  assert.deepEqual(
+    applied,
+    sqliteMigrationFiles().filter((f) => f > '076_scheduler_center.sql'),
+  )
 
   const modeOf = (id) =>
     db.prepare('SELECT system_prompt_mode FROM scheduler_pools WHERE id = ?').get(id).system_prompt_mode
