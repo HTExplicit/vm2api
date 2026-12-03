@@ -102,6 +102,7 @@ jobs:
           KIN_SCHEDULER_BIN="$PWD/bin/kin-scheduler" node --test test/unit/codex-siwc.test.mjs
           node --test test/unit/codex-client-catalog.test.mjs test/e2e/health.e2e.test.mjs
           node --test test/unit/notify.test.mjs test/unit/gemini-prompt-normalizer.test.mjs
+          node --test test/unit/sqlite-to-pg-migration.test.mjs
           node --test test/unit/pg-log-writer.test.mjs test/unit/log-realtime-merge.test.mjs test/unit/panel-redis-opt.test.mjs test/unit/request-redis-opt.test.mjs
           node --test --test-name-pattern='Tier 2B' test/unit/pg-repos-parity.test.mjs
           node --test test/unit/scheduler-client.test.mjs test/unit/scheduler-gemini-alias-regression.test.mjs test/unit/scheduler-m3-parity-fable.test.mjs test/unit/scheduler-m3-parity-node-gates.test.mjs test/unit/scheduler-m3-parity-session-home.test.mjs

@@ -733,6 +733,19 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
     insEpKey.run('epk_1', 'ep_anth', 'sk-ant-mock-001', null, 0, null, nowIso, 'px_1')
     insEpKey.run('epk_2', 'ep_oai', 'sk-oai-mock-002', 'http://198.51.100.2:1082', 0, null, nowIso, 'px_2')
 
+    db.prepare(`
+      INSERT INTO openai_api_orgs (organization_id, endpoint_id, created_at, updated_at)
+      VALUES ('org_fixture', 'ep_oai', ?, ?)
+    `).run(nowIso, nowIso)
+    db.prepare(`
+      INSERT INTO openai_api_accounts (account_id, organization_id, key_id, created_at, updated_at)
+      VALUES ('openai_fixture', 'org_fixture', 'epk_2', ?, ?)
+    `).run(nowIso, nowIso)
+    db.prepare(`
+      INSERT INTO slot_browser_profiles (vm_id, account_id, created_at, updated_at)
+      VALUES ('vm-openai-fixture', 'openai_fixture', ?, ?)
+    `).run(nowIso, nowIso)
+
     const insEpModel = db.prepare(`
       INSERT INTO api_endpoint_models (id, endpoint_id, sort, upstream_name, alias, image, thinking_levels_json)
       VALUES (?, ?, ?, ?, ?, ?, ?)

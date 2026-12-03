@@ -258,7 +258,7 @@ export function queryTodayRevokedByPlatform({ db = null, dayStartIso }) {
 }
 
 function qualifyPred(pred, alias = 'u') {
-  return pred.replace(/\bstatus\b/g, `${alias}.status`).replace(/\berror_code\b/g, `${alias}.error_code`)
+  return pred.replace(/\b(status|error_code|final_state)\b/g, `${alias}.$1`)
 }
 
 export function queryPeriodStats({ db = null, sinceIso, label = '今日' }) {
@@ -315,7 +315,7 @@ export function queryPeriodStats({ db = null, sinceIso, label = '今日' }) {
            SUM(CASE WHEN u.status = 400 THEN 1 ELSE 0 END) AS downstream_400
          FROM usage_logs u
          LEFT JOIN slot_identities si ON si.slot_id = u.vm_id
-         WHERE u.ts >= ?
+         WHERE u.created_at >= ?
          GROUP BY 1`,
       )
       .all(sinceIso)

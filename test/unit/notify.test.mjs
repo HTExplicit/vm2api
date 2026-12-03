@@ -964,8 +964,8 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
       lifecycle_id TEXT PRIMARY KEY, credential_key TEXT, provider TEXT, status TEXT, ended_at TEXT
     );
     CREATE TABLE usage_logs (
-      id TEXT PRIMARY KEY, ts TEXT, vm_id TEXT, model TEXT, status INTEGER,
-      upstream_status INTEGER, error_code TEXT, total_cost REAL
+      id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, status INTEGER,
+      upstream_status INTEGER, error_code TEXT, total_cost REAL, final_state TEXT
     );
     CREATE TABLE request_attempts (
       id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, attempt_no INTEGER,
@@ -1050,7 +1050,7 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
   // Anthropic 400 dual metrics: 25 upstream attempts (request_attempts) vs 4 risk-audit (usage_logs)
   db.prepare(`INSERT INTO slot_identities VALUES ('vm-a1', 'anthropic')`).run()
   for (let i = 0; i < 4; i += 1) {
-    db.prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    db.prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       `u-${i}`,
       '2026-12-03T03:55:00.000Z',
       'vm-a1',
@@ -1059,6 +1059,7 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
       400,
       null,
       0.5,
+      'error',
     )
   }
   for (let i = 0; i < 25; i += 1) {
