@@ -927,6 +927,7 @@ test('PostgreSQL 012 backfills body policies and 014 preserves the published led
     '024_slot_identities_and_credential_lifecycles.sql',
     '025_refusal_evidence_logs.sql',
     '026_notify_audit.sql',
+    '027_subscription_request_pricing.sql',
   ])
   const column = await pool.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'usage_logs' AND column_name = 'completed_billing_tier'`)

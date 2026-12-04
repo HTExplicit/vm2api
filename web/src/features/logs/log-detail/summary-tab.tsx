@@ -351,6 +351,7 @@ export function SummaryTab({
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const totalTokens = row.totalTokens
   const breakdown = row.costBreakdown
+  const subscription = row.subscriptionBillingTier != null || row.subscriptionAllowanceMultiplier != null
   const tokenSplit = cacheWriteSplit({
     total: row.cacheCreationInputTokens,
     fiveM: row.cacheCreation5mInputTokens,
@@ -702,20 +703,20 @@ export function SummaryTab({
                 {formatTokenAmount(row.outputTokens)} tokens
                 <Cost value={breakdown?.output} />
               </BillingRow>
-              {row.siwcAllowanceMultiplier != null && (row.cacheCreationInputTokens ?? 0) > 0 ? (
+              {subscription && (row.cacheCreationInputTokens ?? 0) > 0 ? (
                 <BillingRow label='缓存写入'>
                   {siwcCacheWriteDetail(row)}
                   <Cost value={breakdown?.cacheCreation} />
                 </BillingRow>
               ) : null}
-              {row.siwcAllowanceMultiplier == null && tokenSplit.fiveM > 0 ? (
+              {!subscription && tokenSplit.fiveM > 0 ? (
                 <BillingRow label='缓存写入 (5m)'>
                   {formatTokenAmount(tokenSplit.fiveM)} tokens{' '}
                   <span className='text-orange-600'>(1.25x)</span>
                   <Cost value={costSplit.fiveM} />
                 </BillingRow>
               ) : null}
-              {row.siwcAllowanceMultiplier == null && tokenSplit.oneH > 0 ? (
+              {!subscription && tokenSplit.oneH > 0 ? (
                 <BillingRow label='缓存写入 (1h)'>
                   {formatTokenAmount(tokenSplit.oneH)} tokens{' '}
                   <span className='text-orange-600'>(2x)</span>
@@ -725,7 +726,7 @@ export function SummaryTab({
               {row.cacheReadInputTokens > 0 ? (
                 <BillingRow label='缓存读取'>
                   {formatTokenAmount(row.cacheReadInputTokens)} tokens{' '}
-                  {row.siwcAllowanceMultiplier == null && <span className='text-emerald-600'>(0.1x)</span>}
+                  {!subscription && <span className='text-emerald-600'>(0.1x)</span>}
                   <Cost value={breakdown?.cacheRead} />
                 </BillingRow>
               ) : null}
@@ -766,8 +767,8 @@ export function SummaryTab({
                     : breakdown.pricingModel}
                 </BillingRow>
               ) : null}
-              {row.siwcAllowanceMultiplier != null && (
-                <BillingRow label='SIWC 套餐倍率'>{row.siwcAllowanceMultiplier}×</BillingRow>
+              {row.subscriptionAllowanceMultiplier != null && (
+                <BillingRow label='订阅档位倍率'>{row.subscriptionAllowanceMultiplier}×</BillingRow>
               )}
               {breakdown?.baseTotal != null ? (
                 <BillingRow label='基础合计' className='border-t pt-2'>

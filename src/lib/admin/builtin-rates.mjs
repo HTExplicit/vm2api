@@ -146,6 +146,16 @@ const OPENAI = {
       long_fast: [8, 30, 0.4],
     },
   ),
+  'gpt-6.1-terra': openaiFrom(
+    { input: 1, output: 5, cache_read: 0.05, cache_write: 1.25 },
+    {
+      flex: [0.5, 2.5, 0.025],
+      fast: [2, 10, 0.1],
+      long_standard: [2, 7.5, 0.1],
+      long_flex: [1, 3.75, 0.05],
+      long_fast: [4, 15, 0.2],
+    },
+  ),
   'gpt-6-sol': openaiFrom(
     { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 },
     { flex: [1, 5, 0.1], fast: [4, 20, 0.4] },

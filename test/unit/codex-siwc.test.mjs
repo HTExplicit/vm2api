@@ -1248,7 +1248,7 @@ test('Sol Ultrafast rejects a pin and pool with no eligible account and admits a
   })
   const admitted = await infer(f, 'openai.responses', body)
   assert.equal(admitted.status, 200)
-  assert.equal(admitted.logBag.siwc_allowance_multiplier, 6)
+  assert.equal(admitted.logBag.subscription_allowance_multiplier, 6)
   assert.equal(admitted.logBag.input_tokens, 1000)
   assert.equal(admitted.logBag.usage.cache_write_12h_tokens, 4000)
   assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 1)
@@ -1388,11 +1388,11 @@ test('an alias-only managed key reaches the HTTP entry and retains its restricti
   assert.equal(f.hits.filter((hit) => hit.url.endsWith('/responses')).length, 1)
 })
 
-test('older SIWC Ultrafast models snapshot 8x only when the billing tier is Ultrafast', async (t) => {
+test('older SIWC Ultrafast models snapshot 8x for the requested tier', async (t) => {
   for (const slug of ['gpt-6-astra', 'gpt-6.1-sol']) {
     const f = fixture(t, {}, { catalogModel: slug })
     await f.bind()
-    for (const [returned, factor] of [['ultrafast', 8], ['default', null], [undefined, 8]]) {
+    for (const returned of ['ultrafast', 'default', undefined]) {
       f.setInference(() => {
         const end = completion()
         end.response.model = slug
@@ -1402,15 +1402,16 @@ test('older SIWC Ultrafast models snapshot 8x only when the billing tier is Ultr
       const { status, logBag } = await infer(f, 'openai.responses', { model: slug, service_tier: 'ultrafast', input: 'test', stream: false })
       assert.equal(status, 200)
       assert.equal(logBag.completed_billing_tier, returned ?? null)
-      assert.equal(logBag.siwc_allowance_multiplier, factor)
+      assert.equal(logBag.subscription_billing_tier, 'ultrafast')
+      assert.equal(logBag.subscription_allowance_multiplier, 8)
     }
   }
 })
 
-test('SIWC pricing uses only the completed response tier and keeps the requested and prior echo separate', async (t) => {
+test('SIWC keeps the requested billing tier independent of created and completed echoes', async (t) => {
   const f = fixture(t)
   await f.bind()
-  for (const [requested, terminalTier, type, billed] of [
+  for (const [requested, terminalTier, type, completed] of [
     ['ultrafast', 'default', 'response.completed', 'default'],
     ['ultrafast', 'ultrafast', 'response.completed', 'ultrafast'],
     ['priority', 'auto', 'response.completed', null],
@@ -1427,7 +1428,8 @@ test('SIWC pricing uses only the completed response tier and keeps the requested
     const result = await infer(f, 'openai.responses', { input: 'test', stream: false, service_tier: requested })
     assert.equal(result.logBag.upstream_service_tier, terminalTier ?? 'auto')
     assert.equal(result.logBag.usage.service_tier, requested ?? null)
-    assert.equal(result.logBag.completed_billing_tier, billed)
+    assert.equal(result.logBag.completed_billing_tier, completed)
+    assert.equal(result.logBag.subscription_billing_tier, requested === 'priority' ? 'fast' : requested ?? 'standard')
   }
 })
 
@@ -3193,7 +3195,7 @@ test('SIWC HTTP Responses dispatches each SSE event through response.completed',
   assert.deepEqual(types, ['response.created', 'response.output_text.delta', 'response.completed'])
 })
 
-test('a managed key is debited at the SIWC completion tier while the request keeps its Ultrafast label', async (t) => {
+test('a managed key is debited at the requested SIWC Ultrafast rate regardless of the completion echo', async (t) => {
   const astra = 'gpt-6.2-astra'
   t.after(resetGptModelPolicy)
   syncGptIdsIntoPolicy([{ id: astra }])
@@ -3220,7 +3222,7 @@ test('a managed key is debited at the SIWC completion tier while the request kee
     },
   })
   const standard = calculateCost({ input_tokens: 4, output_tokens: 2 }, astra).total_cost
-  for (const [echo, factor] of [['default', 1], ['priority', 2], ['ultrafast', 6], ['auto', 6], [undefined, 6]]) {
+  for (const echo of ['default', 'priority', 'ultrafast', 'auto', undefined]) {
     terminalTier = echo
     const response = await fetch('http://' + host + '/v1/responses', {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -3229,12 +3231,50 @@ test('a managed key is debited at the SIWC completion tier while the request kee
     assert.equal(response.status, 200, await response.text())
     assert.equal(logs.at(-1).usage.service_tier, 'ultrafast')
     assert.equal(logs.at(-1).completed_billing_tier, echo === 'auto' ? null : echo ?? null)
-    assert.equal(logs.at(-1).siwc_allowance_multiplier, factor)
-    assert.equal(debits.at(-1).usage.service_tier, echo && echo !== 'auto' ? echo : 'ultrafast')
+    assert.equal(logs.at(-1).subscription_billing_tier, 'ultrafast')
+    assert.equal(logs.at(-1).subscription_allowance_multiplier, 6)
+    assert.equal(debits.at(-1).usage.service_tier, 'ultrafast')
     assert.equal(debits.at(-1).rateMultiplier, 1.5)
-    assert.equal(debits.at(-1).officialCost, Number((standard * factor).toFixed(8)))
+    assert.equal(debits.at(-1).officialCost, Number((standard * 6).toFixed(8)))
   }
   assert.equal(debits.length, 5)
+})
+
+test('native Codex OAuth bills the requested subscription speed independently of the completion echo', async (t) => {
+  const slug = 'gpt-6.1-sol'
+  const f = fixture(t, {}, { catalogModel: slug })
+  const logs = []
+  const debits = []
+  const host = await listenGateway(t, f, {
+    logs,
+    managedKey: { id: 'k-oauth', group_id: 1, group_type: 'openai', allowed_vms: [f.vm.id] },
+    rateMultiplier: 1.5,
+    apiKeyStore: {
+      acquire: () => ({ ok: true }), release() {}, recordUsage(_key, _usage, pricing) { debits.push(pricing) },
+    },
+    codexOps: {
+      writeCodexKernelConfig: () => null, ensureCodexKernel: async () => ({ ok: true }),
+      streamCodexKernel: async ({ onEvent }) => {
+        const end = completion()
+        Object.assign(end.response, { model: slug, service_tier: 'default' })
+        await onEvent('data: ' + JSON.stringify(end))
+        return { ok: true, status: 200, body: end.response, terminalState: 'verified' }
+      },
+    },
+  })
+  const standard = calculateCost({ input_tokens: 4, output_tokens: 2 }, slug).total_cost
+  for (const [requested, factor] of [[undefined, 1], ['priority', 2.5], ['ultrafast', 8]]) {
+    const response = await fetch('http://' + host + '/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: slug, service_tier: requested, input: 'test', stream: false }),
+    })
+    assert.equal(response.status, 200, await response.text())
+    assert.equal(logs.at(-1).via, 'codex-kernel')
+    assert.equal(logs.at(-1).completed_billing_tier, 'default')
+    assert.equal(logs.at(-1).subscription_allowance_multiplier, factor)
+    assert.equal(debits.at(-1).officialCost, Number((standard * factor).toFixed(8)))
+    assert.equal(debits.at(-1).rateMultiplier, 1.5)
+  }
 })
 
 test('HTTP and WebSocket send the selected speed alias tier to SIWC', { timeout: 5000 }, async (t) => {

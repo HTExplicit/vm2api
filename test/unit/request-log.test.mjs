@@ -444,6 +444,36 @@ test('SIWC snapshot and valid write lifetimes survive backfill and reprice witho
   assert.equal(store.repo.repriceRange({}).changed, 0)
 })
 
+test('subscription log, model totals and reprice preserve the tier and multiplier used on each request', () => {
+  const store = tmpStore()
+  const model = 'gpt-6.2-sol'
+  const usage = { input_tokens: 270000, cache_read_tokens: 4000, cache_creation_tokens: 7000,
+    cache_write_12h_tokens: 4000, output_tokens: 1000, service_tier: 'ultrafast' }
+  const base = calculateCost({ ...usage, service_tier: 'default' }, model, undefined, 1).total_cost
+  for (const [via, snapshot, factor] of [
+    ['codex-siwc', { siwc_allowance_multiplier: 1 }, 1],
+    ['codex-siwc', { subscription_billing_tier: 'ultrafast', subscription_allowance_multiplier: 6 }, 6],
+    ['codex-kernel', { subscription_billing_tier: 'ultrafast', subscription_allowance_multiplier: 6 }, 6],
+  ]) {
+    const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'openai.responses', pathName: '/v1/responses' })
+    const row = store.finish(ctx, { status: 200, final_state: 'verified', via, model, usage, ...snapshot,
+      completed_billing_tier: 'default', upstream_service_tier: 'default', rate_multiplier: 1.5 })
+    const cost = Number((base * factor).toFixed(8))
+    assert.equal(row.long_context, 1)
+    assert.equal(row.total_cost, cost)
+    assert.equal(row.actual_cost, cost * 1.5)
+    const dto = new UsageLogsView(store.db).listBatch({}).logs.find((r) => r.id === row.id)
+    assert.equal(dto.subscriptionAllowanceMultiplier, factor)
+    assert.equal(dto.cacheTtlApplied, 'mixed')
+    assert.equal(dto.specialSettings.find((s) => s.key === 'billing_tier').value, factor === 1 ? 'default' : 'ultrafast')
+    store.db.prepare('UPDATE usage_logs SET total_cost = NULL, pricing_model = NULL WHERE id = ?').run(row.id)
+    assert.equal(store.repo.backfillMissingCosts(), 1)
+    assert.equal(store.db.prepare('SELECT total_cost FROM usage_logs WHERE id = ?').get(row.id).total_cost, cost)
+  }
+  assert.equal(store.repo.repriceRange({}).changed, 0)
+  assert.deepEqual(store.repo.costByModel({}).map((r) => [r.service_tier, r.requests]), [['ultrafast', 2], [null, 1]])
+})
+
 test('tier-unpriced rows stay unpriced after backfill', () => {
   const store = tmpStore('normal')
   // gpt-5.5 publishes no >272K fast column; gpt-5.3-codex has no flex band.

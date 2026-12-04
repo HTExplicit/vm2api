@@ -40,7 +40,7 @@ import {
   codexQuotaPark,
   CODEX_DEFAULT_PARK_MS,
 } from './codex-usage.mjs'
-import { completedBillingTier, siwcAllowanceMultiplier } from '../admin/pricing.mjs'
+import { completedBillingTier, normalizeOpenaiServiceTier, subscriptionAllowanceMultiplier } from '../admin/pricing.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { acquireCodexKernelInFlight, codexKernelHealth, streamCodexKernel } from '../transport/codex-kernel-client.mjs'
@@ -1844,13 +1844,13 @@ export async function handleCodexProtocol({
       const usage = mergeUsage(preferredUsage === hopUsage ? streamedUsage : hopUsage, preferredUsage)
       const delivered = !policyRefusal && !conversionError && result?.ok
       logBag.upstream_service_tier = responseServiceTier
-      logBag.completed_billing_tier = useSiwc && result.ok && result.terminalState === 'verified'
+      logBag.completed_billing_tier = result.ok && result.terminalState === 'verified'
         ? completedBillingTier(result.body?.service_tier)
         : null
       const sentTier = normalizeServiceTier(outboundBody.service_tier)
-      logBag.siwc_allowance_multiplier = useSiwc && usage
-        ? siwcAllowanceMultiplier(outboundBody.model, logBag.completed_billing_tier ?? sentTier) : null
-      if (logBag.siwc_allowance_multiplier != null) logBag.upstream_model = outboundBody.model
+      logBag.subscription_billing_tier = usage ? normalizeOpenaiServiceTier(sentTier) ?? sentTier : null
+      logBag.subscription_allowance_multiplier = usage ? subscriptionAllowanceMultiplier(outboundBody.model, sentTier) : null
+      if (usage) logBag.upstream_model = outboundBody.model
       const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: sentTier } : usage)
       logBag.usage = logged
       const imageUsage =

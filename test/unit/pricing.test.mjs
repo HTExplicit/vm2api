@@ -9,7 +9,7 @@ import {
   costColumnsFromUsage,
   imageCostFromUsage,
   normalizeUsage,
-  siwcAllowanceMultiplier,
+  subscriptionAllowanceMultiplier,
 } from '../../src/lib/admin/pricing.mjs'
 import { resolvePrice } from '../../src/lib/admin/price-catalog.mjs'
 
@@ -17,7 +17,7 @@ test('GPT-6.2 SIWC rates scale the Standard context band once, with disjoint rea
   const duringPromo = Date.parse('2027-02-28T12:00:00Z')
   for (const [model, input, output, read] of [['gpt-6.2-sol', 2, 10, 0.1], ['gpt-6.2-astra', 8, 40, 0.4]]) {
     for (const [tier, factor] of [['default', 1], ['priority', 2], ['fast', 2], ['ultrafast', 6]]) {
-      assert.equal(siwcAllowanceMultiplier(model, tier), factor)
+      assert.equal(subscriptionAllowanceMultiplier(model, tier), factor)
       for (const prompt of [272000, 272001]) {
         const usage = { input_tokens: prompt, output_tokens: 1000, service_tier: tier,
           input_tokens_details: { cached_tokens: 4000, cache_write_tokens: 7000,
@@ -40,12 +40,39 @@ test('GPT-6.2 SIWC rates scale the Standard context band once, with disjoint rea
   }
   for (const [model, input] of [['gpt-6-astra', 10], ['gpt-6.1-sol', 2]]) {
     const usage = { service_tier: 'ultrafast', input_tokens: 2000 }
-    assert.equal(siwcAllowanceMultiplier(model, 'ultrafast'), 8)
+    assert.equal(subscriptionAllowanceMultiplier(model, 'ultrafast'), 8)
     assert.equal(calculateCost(usage, model, duringPromo, 8).rates.input, input * 8)
     assert.equal(calculateCost(usage, model, duringPromo).rates.input, input * 6)
-    assert.equal(siwcAllowanceMultiplier(model, 'priority'), null)
+    assert.equal(subscriptionAllowanceMultiplier(model, 'priority'), 2.5)
   }
-  assert.equal(siwcAllowanceMultiplier('gpt-6.2-sol', 'flex'), null)
+  assert.equal(subscriptionAllowanceMultiplier('gpt-6.2-sol', 'flex'), null)
+  assert.equal(subscriptionAllowanceMultiplier('openai/gpt-5.6-sol', 'priority'), 2.5)
+})
+
+test('subscription charges use the requested tier, including fractional Fast rates, across the context boundary', () => {
+  for (const [model, input, output, read, longTier] of [
+    ['gpt-6.1-sol', 2, 10, 0.1, true], ['gpt-6.1-terra', 1, 5, 0.05, true],
+    ['gpt-6-astra', 10, 50, 1, true], ['gpt-6-sol', 2, 10, 0.2, false], ['gpt-6-luna', 0.1, 0.5, 0.01, false],
+  ]) {
+    const usage = { input_tokens: 272001, output_tokens: 1000, service_tier: 'priority',
+      input_tokens_details: { cached_tokens: 4000, cache_write_tokens: 7000,
+        cache_write_tokens_details: { ttl_30m_tokens: 3000, ttl_12h_tokens: 4000 } } }
+    const factor = subscriptionAllowanceMultiplier(model, 'priority')
+    assert.equal(factor, 2.5)
+    const subscription = { subscription_billing_tier: 'fast', subscription_allowance_multiplier: factor,
+      completed_billing_tier: 'default' }
+    const c = costColumnsFromUsage(usage, model, null, undefined, subscription)
+    const inRate = input * factor * (longTier ? 2 : 1)
+    assert.equal(c.long_context, Number(longTier))
+    assert.equal(c.input_cost, Number((261001 * inRate / 1e6).toFixed(8)))
+    assert.equal(c.output_cost, 1000 * output * factor * (longTier ? 1.5 : 1) / 1e6)
+    assert.equal(c.cache_read_cost, 4000 * read * factor * (longTier ? 2 : 1) / 1e6)
+    assert.equal(c.cache_creation_cost, (3000 * 1.25 + 4000 * 2.5) * inRate / 1e6)
+    assert.equal(costColumnsFromUsage(usage, model).input_cost, Number((261001 * inRate * 2 / 2.5 / 1e6).toFixed(8)))
+  }
+  const usage = { input_tokens: 100, service_tier: 'ultrafast' }
+  assert.equal(costColumnsFromUsage(usage, 'gpt-6-luna', null, undefined,
+    { subscription_billing_tier: 'ultrafast', completed_billing_tier: 'default' }).total_cost, null)
 })
 
 test('official family aliases resolve to current list prices', () => {

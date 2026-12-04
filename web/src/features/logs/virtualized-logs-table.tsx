@@ -144,7 +144,7 @@ function HeadCell({
 }
 
 function CostBadges({ row }: { row: UsageLogRow }) {
-  const tier = row.completedBillingTier ?? row.serviceTier
+  const tier = row.subscriptionBillingTier ?? row.completedBillingTier ?? row.serviceTier
   const speed = tier === 'ultrafast' ? 'Ultrafast' : hasFastMode(row) ? 'fast' : null
   const context1m = Boolean(row.context1mApplied)
   if (speed && context1m) {
@@ -380,7 +380,7 @@ function LogRow({
               </TooltipTrigger>
               <TooltipContent align='end' className='space-y-1 text-xs'>
                 <div className='font-medium'>缓存写入</div>
-                {row.siwcAllowanceMultiplier != null ? (
+                {row.subscriptionBillingTier != null || row.subscriptionAllowanceMultiplier != null ? (
                   <div className='pl-2'>{siwcCacheWriteDetail(row)}</div>
                 ) : (
                   <>

@@ -36,7 +36,7 @@ import {
 } from '../db/repos/usage-log-preds.mjs'
 import { cacheHitStats } from './cache-metrics.mjs'
 import { classifyRequestError, collectErrors, ingressAuthSql, resolveMutedErrorClasses } from './error-class.mjs'
-import { advisorUsageFromIterations, billingBandFromUsage, costColumnsFromUsage, normalizeUsage, usageAtBillingTier } from './pricing.mjs'
+import { advisorUsageFromIterations, billingBandFromUsage, costColumnsFromUsage, normalizeUsage } from './pricing.mjs'
 import { disjointOpenaiUsage } from '../protocol/openai-usage.mjs'
 import { REASONING_EFFORTS, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
 
@@ -414,14 +414,7 @@ function costColumnsForLog(usage, model, extra = {}) {
     for (const key of PRICED_COLUMN_KEYS) out[key] = extra[key] ?? null
     return out
   }
-  const via = extra.via || extra.hop_meta?.via || null
-  const priced = costColumnsFromUsage(
-    usageAtBillingTier(usage, extra.completed_billing_tier),
-    model,
-    imageForLog(extra),
-    undefined,
-    { via, siwcAllowanceMultiplier: extra.siwc_allowance_multiplier },
-  )
+  const priced = costColumnsFromUsage(usage, model, imageForLog(extra), undefined, extra)
   return {
     input_cost: priced.input_cost ?? null,
     output_cost: priced.output_cost ?? null,
@@ -1309,7 +1302,8 @@ export class RequestLogStore {
       return null
     }
     const usage = normalizeUsage(disjointOpenaiUsage(extra.usage || {}) || {})
-    const breakdown = extra.siwc_allowance_multiplier == null ? cacheCreationBreakdown(usage) : {}
+    const subscription = extra.subscription_billing_tier != null || extra.siwc_allowance_multiplier != null
+    const breakdown = subscription ? {} : cacheCreationBreakdown(usage)
     const webSearch = extra.web_search_requests ?? webSearchRequestsOf(usage)
     const billedUsage = {
       ...usage,
@@ -1414,10 +1408,12 @@ export class RequestLogStore {
       ...costColumnsForLog(billedUsage, extra.upstream_model || extra.model || extra.requested_model, extra),
       upstream_service_tier: extra.upstream_service_tier || null,
       completed_billing_tier: extra.completed_billing_tier ?? null,
+      subscription_billing_tier: extra.subscription_billing_tier ?? null,
+      subscription_allowance_multiplier: extra.subscription_allowance_multiplier ?? null,
       siwc_allowance_multiplier: extra.siwc_allowance_multiplier ?? null,
-      cache_write_12h_tokens: extra.siwc_allowance_multiplier != null ? usage.cache_write_12h_tokens ?? null : null,
+      cache_write_12h_tokens: subscription ? usage.cache_write_12h_tokens ?? null : null,
     }
-    // Unless supplied, actual_cost is the official cost × group rate (0 is valid).
+    // The managed key and the log use the same base cost × group rate (0 is valid).
     if (summary.total_cost != null) {
       summary.actual_cost = extra.actual_cost ?? summary.total_cost * summary.rate_multiplier
     }

@@ -3,7 +3,7 @@
  *
  * Replaces main-thread synchronous `Atomics.wait` per-row RPC writes on PG with:
  * - Bounded in-memory buffers (defaults: batchSize=256, flushIntervalMs=200, maxPending=20000)
- * - Fixed-parameter `UNNEST($1::type[], ...)` batch INSERTs for `usage_logs` (83 params),
+ * - Fixed-parameter `UNNEST($1::type[], ...)` batch INSERTs for `usage_logs`,
  *   `request_attempts` (32 params), and `request_log_debug` (3 params) — reusable PG prepared
  *   plans and completely free from PG's 65,535 bind-parameter ceiling
  * - Multi-channel concurrent writer pool (defaults: concurrency=2, configurable 1-4),
@@ -87,6 +87,8 @@ const USAGE_LOG_COLUMN_SPECS = Object.freeze([
   ['service_tier', 'text'],
   ['upstream_service_tier', 'text'],
   ['completed_billing_tier', 'text'],
+  ['subscription_billing_tier', 'text'],
+  ['subscription_allowance_multiplier', 'double precision'],
   ['siwc_allowance_multiplier', 'integer'],
   ['cache_write_12h_tokens', 'bigint'],
   ['speed', 'text'],

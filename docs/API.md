@@ -51,7 +51,11 @@ x-api-key: sk-vm-…
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
 原生 Codex OAuth 的速度别名由模型页配置。SIWC 的 `<model>-fast` 和 `<model>-ultrafast` 按调用者可访问的账号目录自动公开。账号目录中可见、支持 API 的基础模型列出 `priority` 时可接 Fast，列出 `ultrafast` 时可接 Ultrafast。别名请求和显式 `service_tier` 共用同一选槽规则，Fast 发往上游时统一为 `priority`。GPT-6.2 Astra Ultrafast 仅使用 SIWC。所有可访问账号都缺少所请求的档位时，返回 HTTP 400 `model_fast_unavailable` 或 `model_ultrafast_unavailable`。首次查询账号目录失败且没有已确认可接单的账号时，返回 HTTP 503 `siwc_catalog_unavailable`。
 
-SIWC 在绑定、重新启用和运行中每十分钟刷新账号目录，查询失败时使用同一绑定上次成功的结果。推理按完成事件明确返回的档位计价，缺少具体完成档位时按请求档位。GPT-6.2 Sol 和 Astra 的 SIWC 额度折算为 Standard 1×、Fast 2×、Ultrafast 6×，GPT-6 Astra 和 GPT-6.1 Sol 的 SIWC Ultrafast 为 8×。倍率作用于对应上下文档的 token 单价，分组倍率另计。价格面板分别展示 SIWC 套餐与普通 API 的价格。
+SIWC 在绑定、重新启用和运行中每十分钟刷新账号目录，查询失败时使用同一绑定上次成功的结果。
+
+SIWC 和原生 Codex OAuth 按请求档位折算订阅费用。速度别名等价于在基础模型上指定 `service_tier`。GPT-6.2 Sol 和 Astra 的 Fast 为 2×、Ultrafast 为 6×。GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra、GPT-6 Sol 和 GPT-6 Luna 的 Fast 为 2.5×，其中 GPT-6.1 Sol 和 GPT-6 Astra 的 Ultrafast 为 8×。其他可用的 Fast 档采用 Pro 通用倍率 2.5×。标准档为 1×。[逐模型套餐倍率](https://learn.chatgpt.com/docs/pricing) · [Pro 套餐说明](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers)
+
+vm2api 先选模型的上下文价格档，再将订阅倍率应用于输入、输出、缓存读取和缓存写入的单价，分组倍率另计。日志保留上游回显和当时的计价依据。价格面板中的美元为网关折算金额。
 
 图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
 `/v1/models` 列出的图像模型也可直接用在 `/v1/chat/completions` 与 `/v1/responses`：网关取最后一条 user 消息的文本作 prompt，经内置 Images 通道调用（该消息带 `image_url` / `input_image` 时走 `/images/edits`，否则 `/images/generations`）；顶层 `size`、`quality`、`background`、`output_format`、`output_compression`、`moderation`、`n`、`input_fidelity` 原样带上。Chat 返回 Markdown 图片（`![image 1](data:image/png;base64,…)`），Responses 返回 `image_generation_call` 输出项；`stream: true` 时等待期间发 SSE 注释保活。日志按 Images 行（`openai.images`）计费。此入口不拼接 system/developer、历史对话或 Responses instructions。`OpenAI(apikey)` 的聊天目录不包含图像模型，返回 `404 model_not_found`，不改走 OAuth Images。

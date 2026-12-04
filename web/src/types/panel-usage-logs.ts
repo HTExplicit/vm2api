@@ -257,8 +257,11 @@ export type UsageLogRow = {
   serviceTier: string | null
   /** 最近的上游档位回显，可能来自完成前的事件。 */
   upstreamServiceTier: string | null
-  /** Concrete tier confirmed by a SIWC completion. Older rows bill the request tier. */
+  /** Concrete tier reported in the completion. Historical SIWC bills may use it. */
   completedBillingTier?: string | null
+  /** Requested billing tier and allowance rate for ChatGPT subscription routes. */
+  subscriptionBillingTier?: string | null
+  subscriptionAllowanceMultiplier?: number | null
   siwcAllowanceMultiplier?: number | null
   cacheWrite12hTokens?: number | null
   /** Anthropic speed：`fast` | `standard`。 */

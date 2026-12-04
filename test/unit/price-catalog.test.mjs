@@ -155,6 +155,18 @@ test('SIWC panel and charges agree for materialized models.dev writes and Standa
   assert.equal(withImage.total_cost, Number((c.total_cost + 0.03).toFixed(8)))
 })
 
+test('subscription Flex on a model with API Flex rates needs an explicit administrator price', () => {
+  const model = 'gpt-6.1-sol'
+  const usage = { service_tier: 'flex', input_tokens: 100, cache_creation_tokens: 10, cache_write_12h_tokens: 4 }
+  const snapshot = { subscription_billing_tier: 'flex', completed_billing_tier: 'default' }
+  assert.equal(costColumnsFromUsage(usage, model, null, undefined, snapshot).total_cost, null)
+  const rates = { input: 4, output: 12, cache_read: 0.1, cache_5m: 6, cache_1h: 9 }
+  assert.equal(setPriceOverride('openai/' + model, { ...rates, modes: { flex: rates } }).ok, true)
+  const priced = costColumnsFromUsage(usage, model, null, undefined, snapshot)
+  assert.equal(priced.input_cost, 0.0004)
+  assert.equal(priced.cache_creation_cost, 0.000072)
+})
+
 test('a provider/* override on a dated id keeps the canonical model builtin fast mode', () => {
   assert.equal(setPriceOverride('anthropic/*', FULL).ok, true)
   const hit = resolvePrice('claude-opus-5-5-20261001')

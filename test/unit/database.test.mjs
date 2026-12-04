@@ -210,6 +210,8 @@ test('migration 053 adds unknown observed models without rewriting historical mo
       advisor_usage,
       advisor_cost,
       completed_billing_tier,
+      subscription_billing_tier,
+      subscription_allowance_multiplier,
       siwc_allowance_multiplier,
       cache_write_12h_tokens,
       ...after
@@ -218,6 +220,8 @@ test('migration 053 adds unknown observed models without rewriting historical mo
     assert.equal(usage_account_id, null)
     assert.equal(sent_model, null)
     assert.equal(upstream_response_model, null)
+    assert.equal(subscription_billing_tier, null)
+    assert.equal(subscription_allowance_multiplier, null)
     for (const field of [upstream_type, error_details, advisor_usage, advisor_cost, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens]) assert.equal(field, null)
     assert.deepEqual(after, before)
     assert.deepEqual(applyMigrations(db, { migrationsDir: migrations }), [])
@@ -316,6 +320,7 @@ test('migration 059 onward preserves the published 9102 ledger, browser state an
       '086_slot_identities_and_credential_lifecycles.sql',
       '087_refusal_evidence_logs.sql',
       '088_notify_audit.sql',
+      '089_subscription_request_pricing.sql',
     ])
     assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version < '059' ORDER BY version").all(), ledger)
     for (const table of preservedTables)
@@ -651,6 +656,7 @@ test('migrations 054 and 055 preserve a published fork 054 database and do not r
       '086_slot_identities_and_credential_lifecycles.sql',
       '087_refusal_evidence_logs.sql',
       '088_notify_audit.sql',
+      '089_subscription_request_pricing.sql',
     ])
     const { risk_review_enabled, body_policy, owner_user_id, ...after } = db
       .prepare('SELECT * FROM api_endpoints WHERE id = ?')
@@ -783,6 +789,7 @@ test('migration 072 upgrades pre-072 crag_shop_orders in place with NULL activat
       '086_slot_identities_and_credential_lifecycles.sql',
       '087_refusal_evidence_logs.sql',
       '088_notify_audit.sql',
+      '089_subscription_request_pricing.sql',
     ])
     assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
     const row = db
@@ -827,6 +834,7 @@ test('migration 078 updates existing endpoint policies once and allows rollback 
       '086_slot_identities_and_credential_lifecycles.sql',
       '087_refusal_evidence_logs.sql',
       '088_notify_audit.sql',
+      '089_subscription_request_pricing.sql',
     ])
     const policy = db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?')
     assert.equal(policy.get('ep_caller').body_policy, 'caller')
