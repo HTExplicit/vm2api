@@ -19,6 +19,10 @@ import {
   CHATGPT_RESET_CONSUME_URL,
 } from '../../src/lib/oauth/openai-quota.mjs'
 import { persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
+import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { CodexRuntimeStore, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { buildCodexUsageView, CODEX_CREDITS_TTL_MS, extraToCodexSnapshot } from '../../src/lib/protocol/codex-usage.mjs'
 import { holdOpenAIAccount, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { captureOpenaiAuth, recordOpenaiAuthResult } from '../../src/lib/oauth/openai-auth-state.mjs'
@@ -183,6 +187,75 @@ function seedMeasuredQuota(root) {
     sampledAt: extra.codex_usage_updated_at,
   }).codex
 }
+
+test('a successful weekly quota refresh updates the SQLite park read by the scheduler', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-weekly-park-'))
+  const vmId = 'vm-codex-01'
+  writeGptSlot(root, vmId)
+  const db = createDatabase({ dbPath: path.join(root, 'test.db') })
+  const store = new CodexRuntimeStore({ db })
+  setActiveCodexRuntimeStore(store)
+  t.after(async () => {
+    await store.close()
+    db.close()
+    fs.rmSync(root, { recursive: true })
+  })
+
+  const now = Date.now()
+  const reset = Math.floor(now / 1000) + 3600
+  const payload = (used_percent) => ({
+    primary_window: { used_percent, limit_window_seconds: 604800, reset_at: reset },
+  })
+  store.put(vmId, {
+    extra: extraFromRateLimit(payload(100), now - 1000),
+    temp_unschedulable_until_ms: reset * 1000,
+    temp_unschedulable_reason: 'quota_7d_header',
+  }, { now: now - 1000 })
+  const runtime = createSchedulerRuntime({
+    cfg: { paths: { project: root } },
+    getRoutingConfig: () => ({}),
+    getVms: () => listVms(root),
+    codexRuntimeStore: store,
+    accountQuota: {},
+    client: { isStandby: true, stopped: true },
+    telemetryIntervalMs: 0,
+  })
+  const telemetry = () => runtime.buildTelemetryBatch({ now }).find((node) => node.node_key === `codex_vm:${vmId}`)
+  const park = db.prepare('SELECT temp_unschedulable_reason, temp_unschedulable_until_ms FROM codex_slot_runtime WHERE vm_id = ?')
+  const refresh = (used, stamp) => queryOpenaiQuota({
+    projectRoot: root,
+    vmId,
+    now: stamp,
+    fetchImpl: async (url) => {
+      if (String(url) === CHATGPT_USAGE_URL) {
+        return { status: 200, json: async () => ({ rate_limit: payload(used), plan_type: 'promax' }) }
+      }
+      return { status: 200, json: async () => ({ credits: [] }) }
+    },
+  })
+  assert.equal(telemetry().unschedulable_reason, 'quota_7d_header')
+  assert.equal(getVm(root, vmId, { mergeRuntime: false }).temp_unschedulable_reason, undefined)
+
+  assert.equal((await refresh(0, now)).ok, true)
+  assert.equal(getVm(root, vmId).codex.usage.limits.used_7d_percent, 0)
+  assert.deepEqual({ ...park.get(vmId) }, { temp_unschedulable_reason: null, temp_unschedulable_until_ms: null })
+  assert.equal(telemetry().schedulable, true)
+  assert.equal(telemetry().temp_unschedulable_until_ms, 0)
+
+  assert.equal((await refresh(100, now + 1)).ok, true)
+  assert.equal(park.get(vmId).temp_unschedulable_reason, 'quota_7d_header')
+  assert.equal(getVm(root, vmId, { mergeRuntime: false }).temp_unschedulable_reason, 'quota_7d_header')
+  assert.equal(telemetry().schedulable, false)
+
+  // Inventory reconciliation also repairs stores already carrying the newer
+  // usage sample and the older park.
+  persistCodexQuotaSnapshot(root, vmId, { extra: extraFromRateLimit(payload(0), now + 2), now: now + 2 })
+  assert.equal(park.get(vmId).temp_unschedulable_reason, 'quota_7d_header')
+  const [slot] = listVms(root, {}, { reconcileCodexQuota: true })
+  assert.equal(slot.temp_unschedulable_reason, null)
+  assert.equal(park.get(vmId).temp_unschedulable_reason, null)
+  assert.equal(telemetry().schedulable, true)
+})
 
 test('empty WHAM responses fail without overwriting the last successful quota', async (t) => {
   for (const body of [
