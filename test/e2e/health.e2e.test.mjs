@@ -86,7 +86,14 @@ test('GET /v1/models advertises the SIWC speed alias to Codex on both public pat
         writeCodexSiwc(project, id, {
           enabled: true, state: 'ready', client_id: 'fixture-client', owner: { subject: id, workspace: 'catalog-fixture' },
           access_token: 'catalog-fixture', expires_at: Date.now() + 3600000,
-          models: [{ id: base, name: 'GPT Sol', visible: true }],
+          models_fetched_at: Date.now(),
+          models: [{
+            id: base, name: 'GPT Sol', visible: true,
+            catalog: {
+              supported_in_api: true,
+              service_tiers: plan === 'pro' ? [{ id: 'ultrafast', name: 'Ultrafast' }] : [],
+            },
+          }],
         })
       }
     }

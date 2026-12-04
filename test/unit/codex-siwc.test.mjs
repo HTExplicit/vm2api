@@ -109,12 +109,17 @@ function completion(id = 'resp_mock') {
   }
 }
 
+function listedModel(slug, tiers = ['priority', 'ultrafast']) {
+  return { slug, display_name: 'Mock GPT', visibility: 'list', supported_in_api: true, service_tiers: tiers.map((id) => ({ id })) }
+}
+
 function fixture(t, extra, { catalogModel = model } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-siwc-'))
   t.after(() => fs.rmSync(root, { recursive: true }))
   const vm = slot(root, 'a-siwc', extra)
   let now = Date.now()
   let authorize
+  let catalog = () => jsonResponse({ models: [listedModel(catalogModel)] })
   let refresh = () =>
     jsonResponse({
       access_token: 'new-access',
@@ -173,7 +178,7 @@ function fixture(t, extra, { catalogModel = model } = {}) {
       }
       if (url.endsWith('/models')) {
         assert.match(init.headers.authorization, /^Bearer (mock|new)-access$/)
-        return jsonResponse({ models: [{ slug: catalogModel, display_name: 'Mock GPT', visibility: 'list' }] })
+        return catalog(exit.vmId)
       }
       assert.equal(url, SIWC_RESOURCE + '/responses')
       assert.match(init.headers.authorization, /^Bearer (mock|new)-access$/)
@@ -196,6 +201,7 @@ function fixture(t, extra, { catalogModel = model } = {}) {
     setInference: (fn) => {
       inference = fn
     },
+    setCatalog: (fn) => { catalog = fn },
     async start(vmId = vm.id) {
       const session = await siwc.start(vmId)
       authorize = new URL(session.auth_url)
@@ -1029,6 +1035,38 @@ function rustScheduler(f) {
   })
 }
 
+test('Rust admits a key scoped to an automatic alias after its pinned legacy catalog refreshes', {
+  skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
+}, async (t) => {
+  t.after(resetGptModelPolicy)
+  const slug = 'gpt-6.1-sol', alias = slug + '-fast'
+  saveGptModelPolicy({ models: { [slug]: { enabled: true, expose_fast: false } } })
+  const f = fixture(t, {}, { catalogModel: slug })
+  await f.bind()
+  const old = { ...f.siwc.read(f.vm.id), models: [{ id: slug, visible: true }] }
+  delete old.models_fetched_at
+  writeCodexSiwc(f.root, f.vm.id, old)
+  const rt = rustScheduler(f)
+  f.siwc.onBindingChanged = (id, binding) => rt.updateSiwcBinding(id, binding)
+  try {
+    await rt.start({ waitMs: 5000, startLoops: false })
+    const response = await infer(f, 'openai.responses', { model: alias, input: 'test', stream: false }, {
+      schedulerRuntime: rt, key: { id: 'only-fast', group_type: 'openai', allowed_models: [alias], allowed_vms: [f.vm.id] },
+    })
+    assert.equal(response.status, 200, JSON.stringify(response.payload))
+    assert.equal(response.logBag.vm_id, f.vm.id)
+    assert.equal(f.hits.filter((hit) => hit.url.endsWith('/models')).length, 2)
+    f.setCatalog(() => jsonResponse({ models: [listedModel(slug, [])] }))
+    await f.siwc.refreshModels(f.vm.id)
+    const denied = await infer(f, 'openai.responses', { model: alias, input: 'test' }, { schedulerRuntime: rt })
+    assert.equal(denied.status, 400)
+    assert.equal(denied.payload.error.code, 'model_fast_unavailable')
+    assert.equal(f.hits.filter((hit) => hit.url.endsWith('/responses')).length, 1)
+  } finally {
+    await rt.shutdown({ drain: false, stopProcess: true })
+  }
+})
+
 test('Rust switches a native model overload to an eligible SIWC slot on the same request', {
   skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
 }, async (t) => {
@@ -1073,6 +1111,7 @@ for (const [speedModel, allowedPlan, deniedPlan, bindFirst] of [
 }, async (t) => {
   const entitled = { codex: { plan_type: allowedPlan } }
   const f = fixture(t, entitled, { catalogModel: speedModel })
+  f.setCatalog((id) => jsonResponse({ models: [listedModel(speedModel, id === 'b-ineligible' ? ['priority'] : ['ultrafast'])] }))
   await f.bind()
   slot(f.root, 'b-ineligible', { codex: { plan_type: deniedPlan } })
   if (bindFirst) await f.bind('b-ineligible')
@@ -1108,10 +1147,11 @@ for (const [speedModel, allowedPlan, deniedPlan, bindFirst] of [
   }
 })
 
-test('Astra Ultrafast rejects an incompatible pin or pool before admission and selects only Pro 500', async (t) => {
+test('Astra Ultrafast selects only SIWC accounts listing the tier, independently of the plan label', async (t) => {
   const astra = 'gpt-6.2-astra'
   const body = { model: astra, service_tier: 'ultrafast', input: 'test', stream: false }
-  const f = fixture(t, { codex: { plan_type: 'pro' } }, { catalogModel: astra })
+  const f = fixture(t, { codex: { plan_type: 'promax' } }, { catalogModel: astra })
+  f.setCatalog((id) => jsonResponse({ models: [listedModel(astra, id === f.vm.id ? ['priority'] : ['ultrafast'])] }))
   await f.bind()
   slot(f.root, 'native-prolite', { codex: { plan_type: 'prolite' } })
   slot(f.root, 'native-pro500', { codex: { plan_type: 'promax' } })
@@ -1122,7 +1162,7 @@ test('Astra Ultrafast rejects an incompatible pin or pool before admission and s
     assert.equal(denied.payload.error.code, 'model_ultrafast_unavailable')
   }
   assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 0)
-  slot(f.root, 'b-pro500', { codex: { plan_type: 'chatgptpromax' } })
+  slot(f.root, 'b-pro500', { codex: { plan_type: 'unknown' } })
   await f.bind('b-pro500')
   const success = await infer(f, 'openai.responses', body, { pin: null })
   assert.equal(success.status, 200)
@@ -1158,7 +1198,7 @@ test('Astra Ultrafast rechecks the SIWC binding after reservation', async (t) =>
   assert.equal(result.logBag.attempt_count, 1)
 })
 
-test('Astra Ultrafast reselects before sending if the reserved SIWC plan changed', async (t) => {
+test('Astra Ultrafast reselects before sending if the reserved account loses the tier', async (t) => {
   const astra = 'gpt-6.2-astra'
   const pro500 = { codex: { plan_type: 'promax' } }
   const f = fixture(t, pro500, { catalogModel: astra })
@@ -1168,7 +1208,10 @@ test('Astra Ultrafast reselects before sending if the reserved SIWC plan changed
   const sessions = {
     canAccept(id) {
       if (id === f.vm.id) {
-        fs.writeFileSync(path.join(f.root, 'vms', id + '.json'), JSON.stringify({ ...f.vm, codex: { plan_type: 'pro' } }))
+        const binding = f.siwc.read(id)
+        writeCodexSiwc(f.root, id, { ...binding, models: binding.models.map((row) => ({
+          ...row, catalog: { ...row.catalog, service_tiers: [{ id: 'priority' }] },
+        })) })
       }
       return { ok: true }
     },
@@ -1184,15 +1227,16 @@ test('Astra Ultrafast reselects before sending if the reserved SIWC plan changed
 test('Sol Ultrafast rejects a pin and pool with no eligible account and admits an explicitly entitled workspace', async (t) => {
   const sol = 'gpt-6.2-sol'
   const f = fixture(t, { codex: { plan_type: 'enterprise' } }, { catalogModel: sol })
+  f.setCatalog(() => jsonResponse({ models: [listedModel(sol, ['priority'])] }))
   await f.bind()
   const body = { model: sol, service_tier: 'ultrafast', stream: false, input: 'test' }
   for (const pin of [f.vm.id, null]) {
     const denied = await infer(f, 'openai.responses', body, { pin })
     assert.equal(denied.status, 400)
-    assert.match(denied.payload.error.message, /Sol Ultrafast/)
+    assert.equal(denied.payload.error.code, 'model_ultrafast_unavailable')
   }
   const record = f.siwc.read(f.vm.id)
-  record.models[0].catalog = { service_tiers: [{ id: 'ultrafast', name: 'Ultrafast' }] }
+  record.models[0].catalog.service_tiers = [{ id: 'ultrafast', name: 'Ultrafast' }]
   writeCodexSiwc(f.root, f.vm.id, record)
   f.setInference(() => {
     const end = completion()
@@ -1204,16 +1248,170 @@ test('Sol Ultrafast rejects a pin and pool with no eligible account and admits a
   })
   const admitted = await infer(f, 'openai.responses', body)
   assert.equal(admitted.status, 200)
-  assert.equal(admitted.logBag.siwc_allowance_multiplier, 6)
+  assert.equal(admitted.logBag.subscription_allowance_multiplier, 6)
   assert.equal(admitted.logBag.input_tokens, 1000)
   assert.equal(admitted.logBag.usage.cache_write_12h_tokens, 4000)
   assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 1)
 })
 
-test('SIWC pricing uses only the completed response tier and keeps the requested and prior echo separate', async (t) => {
+test('a cold SIWC speed shares one official lookup, retains a good catalog on failure, and applies removals', async (t) => {
   const f = fixture(t)
   await f.bind()
-  for (const [requested, terminalTier, type, billed] of [
+  const legacy = { ...f.siwc.read(f.vm.id), models: [{ id: model, visible: true }] }
+  delete legacy.models_fetched_at
+  writeCodexSiwc(f.root, f.vm.id, legacy)
+  const lookup = Promise.withResolvers(), started = Promise.withResolvers()
+  const before = f.hits.filter((hit) => hit.url.endsWith('/models')).length
+  f.setCatalog(() => { started.resolve(); return lookup.promise })
+  const body = { service_tier: 'fast', input: 'test', stream: false }
+  const requests = [infer(f, 'openai.responses', body), infer(f, 'openai.responses', body)]
+  await started.promise
+  lookup.resolve(jsonResponse({ models: [listedModel(model, ['priority'])] }))
+  for (const r of await Promise.all(requests)) assert.equal(r.status, 200, JSON.stringify(r.payload))
+  assert.equal(f.hits.filter((hit) => hit.url.endsWith('/models')).length, before + 1)
+  assert.ok(f.hits.filter((hit) => hit.url.endsWith('/responses')).every((hit) => JSON.parse(hit.init.body).service_tier === 'priority'))
+  const accepted = f.siwc.view(f.vm.id)
+  assert.deepEqual(accepted.models[0].catalog.service_tiers, [{ id: 'priority', name: 'Fast' }])
+  f.setCatalog(() => jsonResponse({ models: [] }))
+  await assert.rejects(f.siwc.refreshModels(f.vm.id), { code: 'siwc_catalog_unavailable' })
+  assert.equal(f.siwc.view(f.vm.id).models_fetched_at, accepted.models_fetched_at)
+  assert.equal((await infer(f, 'openai.responses', body)).status, 200)
+  f.setCatalog(() => jsonResponse({ models: [listedModel(model, [])] }))
+  await f.siwc.refreshModels(f.vm.id)
+  assert.equal((await infer(f, 'openai.responses', body)).payload.error.code, 'model_fast_unavailable')
+  writeCodexSiwc(f.root, f.vm.id, legacy)
+  f.setCatalog(() => jsonResponse({}, 502))
+  const unknown = await infer(f, 'openai.responses', body)
+  assert.equal(unknown.status, 503)
+  assert.equal(unknown.payload.error.code, 'siwc_catalog_unavailable')
+})
+
+test('maintenance warms legacy catalogs and refreshes enabled bindings every ten minutes', { timeout: 5000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'disabled-siwc')
+  await f.bind('disabled-siwc')
+  await f.siwc.setEnabled('disabled-siwc', false)
+  const legacy = { ...f.siwc.read(f.vm.id) }
+  delete legacy.models_fetched_at
+  writeCodexSiwc(f.root, f.vm.id, legacy)
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  t.after(() => f.siwc.stopMaintenance())
+  const changes = []
+  let done = Promise.withResolvers()
+  f.siwc.onBindingChanged = (id, view) => { changes.push([id, view]); done.resolve() }
+  f.siwc.startMaintenance(() => listVms(f.root))
+  await done.promise
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(changes.length, 1)
+  done = Promise.withResolvers()
+  f.setCatalog(() => jsonResponse({ models: [listedModel(model, ['priority'])] }))
+  f.addTime(600_000)
+  t.mock.timers.tick(600_000)
+  await done.promise
+  assert.deepEqual(changes.map(([id]) => id), [f.vm.id, f.vm.id])
+  assert.equal(changes[1][1].models_fetched_at - changes[0][1].models_fetched_at, 600_000)
+  assert.deepEqual(changes[1][1].models[0].catalog.service_tiers.map((tier) => tier.id), ['priority'])
+  const hits = f.hits.length
+  const reenabled = await f.siwc.setEnabled('disabled-siwc', true)
+  assert.equal(f.hits.length, hits + 1)
+  assert.deepEqual(reenabled.models[0].catalog.service_tiers.map((tier) => tier.id), ['priority'])
+})
+
+test('a new binding refreshes independently and rejects the old in-flight directory', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const pending = Promise.withResolvers(), started = Promise.withResolvers()
+  f.setCatalog(() => { started.resolve(); return pending.promise })
+  const old = f.siwc.refreshModels(f.vm.id)
+  const rejected = assert.rejects(old)
+  await started.promise
+  await f.siwc.unbind(f.vm.id)
+  f.setCatalog(() => jsonResponse({ models: [listedModel(model, ['priority'])] }))
+  const fresh = await f.bind()
+  pending.resolve(jsonResponse({ models: [listedModel(model, ['ultrafast'])] }))
+  await rejected
+  assert.deepEqual(f.siwc.view(f.vm.id).models, fresh.models)
+  assert.deepEqual(fresh.models[0].catalog.service_tiers.map((s) => s.id), ['priority'])
+})
+
+test('automatic Fast alias and explicit priority use account scope; a known capable slot needs no lookup', async (t) => {
+  t.after(resetGptModelPolicy)
+  const id = 'gpt-6.1-sol'
+  saveGptModelPolicy({ models: { [id]: { enabled: true, expose_fast: false } } })
+  const f = fixture(t, {}, { catalogModel: id })
+  f.setCatalog((vm) => jsonResponse({ models: [listedModel(id, vm === f.vm.id ? [] : ['priority'])] }))
+  await f.bind()
+  slot(f.root, 'b-fast')
+  await f.bind('b-fast')
+  slot(f.root, 'c-native')
+  slot(f.root, 'd-legacy')
+  await f.bind('d-legacy')
+  const legacy = { ...f.siwc.read('d-legacy'), models: [{ id, visible: true }] }
+  delete legacy.models_fetched_at
+  writeCodexSiwc(f.root, 'd-legacy', legacy)
+  f.setCatalog(() => assert.fail('no request may refresh a catalog with a known capable slot'))
+  for (const body of [{ model: id + '-fast' }, { model: id, service_tier: 'priority' }]) {
+    const confined = await infer(f, 'openai.responses', { ...body, input: 'test', stream: false },
+      { pin: null, key: { group_type: 'openai', allowed_vms: [f.vm.id, 'b-fast', 'd-legacy'] } })
+    assert.equal(confined.status, 200, JSON.stringify(confined.payload))
+    assert.equal(confined.logBag.vm_id, 'b-fast')
+    assert.equal((await infer(f, 'openai.responses', { ...body, input: 'test' })).payload.error.code, 'model_fast_unavailable')
+  }
+  assert.equal((await infer(f, 'openai.responses', { model: id + '-fast', input: 'test' }, { pin: 'c-native' })).status, 400)
+})
+
+test('an alias-only managed key reaches the HTTP entry and retains its restriction after the Rust model rewrite', async (t) => {
+  t.after(resetGptModelPolicy)
+  const slug = 'gpt-6.1-sol'
+  const id = slug + '-fast'
+  saveGptModelPolicy({ models: { [slug]: { enabled: true, expose_fast: false } } })
+  const f = fixture(t, {}, { catalogModel: slug })
+  await f.bind()
+  slot(f.root, 'ordinary')
+  const rt = createMockSchedulerRuntime({ projectRoot: f.root })
+  const acquire = rt.acquireNode.bind(rt)
+  rt.acquireNode = (params, options) => {
+    assert.equal(params.siwcOnly, true)
+    assert.deepEqual(params.allowedModels, [slug])
+    return acquire(params, options)
+  }
+  const managedKey = { id: 'tier-test', group_type: 'openai', allowed_models: [id], allowed_vms: [f.vm.id, 'ordinary'] }
+  const host = await listenGateway(t, f, { managedKey, schedulerRuntime: rt,
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} } })
+  const post = (model) => fetch('http://' + host + '/v1/responses', { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, input: 'test', stream: false }) })
+  const ok = await post(id)
+  assert.equal(ok.status, 200, await ok.text())
+  const denied = await post(slug)
+  assert.equal(denied.status, 400)
+  assert.equal(f.hits.filter((hit) => hit.url.endsWith('/responses')).length, 1)
+})
+
+test('older SIWC Ultrafast models snapshot 8x for the requested tier', async (t) => {
+  for (const slug of ['gpt-6-astra', 'gpt-6.1-sol']) {
+    const f = fixture(t, {}, { catalogModel: slug })
+    await f.bind()
+    for (const returned of ['ultrafast', 'default', undefined]) {
+      f.setInference(() => {
+        const end = completion()
+        end.response.model = slug
+        if (returned) end.response.service_tier = returned
+        return sse([end])
+      })
+      const { status, logBag } = await infer(f, 'openai.responses', { model: slug, service_tier: 'ultrafast', input: 'test', stream: false })
+      assert.equal(status, 200)
+      assert.equal(logBag.completed_billing_tier, returned ?? null)
+      assert.equal(logBag.subscription_billing_tier, 'ultrafast')
+      assert.equal(logBag.subscription_allowance_multiplier, 8)
+    }
+  }
+})
+
+test('SIWC keeps the requested billing tier independent of created and completed echoes', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  for (const [requested, terminalTier, type, completed] of [
     ['ultrafast', 'default', 'response.completed', 'default'],
     ['ultrafast', 'ultrafast', 'response.completed', 'ultrafast'],
     ['priority', 'auto', 'response.completed', null],
@@ -1230,7 +1428,8 @@ test('SIWC pricing uses only the completed response tier and keeps the requested
     const result = await infer(f, 'openai.responses', { input: 'test', stream: false, service_tier: requested })
     assert.equal(result.logBag.upstream_service_tier, terminalTier ?? 'auto')
     assert.equal(result.logBag.usage.service_tier, requested ?? null)
-    assert.equal(result.logBag.completed_billing_tier, billed)
+    assert.equal(result.logBag.completed_billing_tier, completed)
+    assert.equal(result.logBag.subscription_billing_tier, requested === 'priority' ? 'fast' : requested ?? 'standard')
   }
 })
 
@@ -1427,6 +1626,7 @@ test('Rust moves a committed SIWC session to an entitled backup on a WebSocket r
   const astra = 'gpt-6.2-astra'
   const pro500 = { codex: { plan_type: 'promax' } }
   const f = fixture(t, pro500, { catalogModel: astra })
+  f.setCatalog((id) => jsonResponse({ models: [listedModel(astra, id === 'c-pro200' ? ['priority'] : ['ultrafast'])] }))
   await f.bind()
   const rt = rustScheduler(f)
   let socket
@@ -2995,7 +3195,7 @@ test('SIWC HTTP Responses dispatches each SSE event through response.completed',
   assert.deepEqual(types, ['response.created', 'response.output_text.delta', 'response.completed'])
 })
 
-test('a managed key is debited at the SIWC completion tier while the request keeps its Ultrafast label', async (t) => {
+test('a managed key is debited at the requested SIWC Ultrafast rate regardless of the completion echo', async (t) => {
   const astra = 'gpt-6.2-astra'
   t.after(resetGptModelPolicy)
   syncGptIdsIntoPolicy([{ id: astra }])
@@ -3022,7 +3222,7 @@ test('a managed key is debited at the SIWC completion tier while the request kee
     },
   })
   const standard = calculateCost({ input_tokens: 4, output_tokens: 2 }, astra).total_cost
-  for (const [echo, factor] of [['default', 1], ['priority', 2], ['ultrafast', 6], ['auto', 6], [undefined, 6]]) {
+  for (const echo of ['default', 'priority', 'ultrafast', 'auto', undefined]) {
     terminalTier = echo
     const response = await fetch('http://' + host + '/v1/responses', {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -3031,12 +3231,50 @@ test('a managed key is debited at the SIWC completion tier while the request kee
     assert.equal(response.status, 200, await response.text())
     assert.equal(logs.at(-1).usage.service_tier, 'ultrafast')
     assert.equal(logs.at(-1).completed_billing_tier, echo === 'auto' ? null : echo ?? null)
-    assert.equal(logs.at(-1).siwc_allowance_multiplier, factor)
-    assert.equal(debits.at(-1).usage.service_tier, echo && echo !== 'auto' ? echo : 'ultrafast')
+    assert.equal(logs.at(-1).subscription_billing_tier, 'ultrafast')
+    assert.equal(logs.at(-1).subscription_allowance_multiplier, 6)
+    assert.equal(debits.at(-1).usage.service_tier, 'ultrafast')
     assert.equal(debits.at(-1).rateMultiplier, 1.5)
-    assert.equal(debits.at(-1).officialCost, Number((standard * factor).toFixed(8)))
+    assert.equal(debits.at(-1).officialCost, Number((standard * 6).toFixed(8)))
   }
   assert.equal(debits.length, 5)
+})
+
+test('native Codex OAuth bills the requested subscription speed independently of the completion echo', async (t) => {
+  const slug = 'gpt-6.1-sol'
+  const f = fixture(t, {}, { catalogModel: slug })
+  const logs = []
+  const debits = []
+  const host = await listenGateway(t, f, {
+    logs,
+    managedKey: { id: 'k-oauth', group_id: 1, group_type: 'openai', allowed_vms: [f.vm.id] },
+    rateMultiplier: 1.5,
+    apiKeyStore: {
+      acquire: () => ({ ok: true }), release() {}, recordUsage(_key, _usage, pricing) { debits.push(pricing) },
+    },
+    codexOps: {
+      writeCodexKernelConfig: () => null, ensureCodexKernel: async () => ({ ok: true }),
+      streamCodexKernel: async ({ onEvent }) => {
+        const end = completion()
+        Object.assign(end.response, { model: slug, service_tier: 'default' })
+        await onEvent('data: ' + JSON.stringify(end))
+        return { ok: true, status: 200, body: end.response, terminalState: 'verified' }
+      },
+    },
+  })
+  const standard = calculateCost({ input_tokens: 4, output_tokens: 2 }, slug).total_cost
+  for (const [requested, factor] of [[undefined, 1], ['priority', 2.5], ['ultrafast', 8]]) {
+    const response = await fetch('http://' + host + '/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: slug, service_tier: requested, input: 'test', stream: false }),
+    })
+    assert.equal(response.status, 200, await response.text())
+    assert.equal(logs.at(-1).via, 'codex-kernel')
+    assert.equal(logs.at(-1).completed_billing_tier, 'default')
+    assert.equal(logs.at(-1).subscription_allowance_multiplier, factor)
+    assert.equal(debits.at(-1).officialCost, Number((standard * factor).toFixed(8)))
+    assert.equal(debits.at(-1).rateMultiplier, 1.5)
+  }
 })
 
 test('HTTP and WebSocket send the selected speed alias tier to SIWC', { timeout: 5000 }, async (t) => {

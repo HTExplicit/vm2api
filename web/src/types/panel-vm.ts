@@ -388,6 +388,7 @@ export type CodexSiwcState = {
     outcome_unknown?: boolean
   }
   models: { id: string; name: string; visible: boolean }[] | null
+  models_fetched_at?: number | null
 }
 
 export type QuotaObservation = {

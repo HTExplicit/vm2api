@@ -177,6 +177,8 @@ const SUMMARY_COLUMNS = [
   'service_tier',
   'upstream_service_tier',
   'completed_billing_tier',
+  'subscription_billing_tier',
+  'subscription_allowance_multiplier',
   'siwc_allowance_multiplier',
   'cache_write_12h_tokens',
   'speed',
@@ -862,7 +864,7 @@ export class UsageLogsRepo {
       cache_creation_1h_tokens: row.cache_creation_1h_tokens,
       cache_write_12h_tokens: row.cache_write_12h_tokens,
       web_search_requests: row.web_search_requests,
-      service_tier: row.completed_billing_tier ?? row.service_tier,
+      service_tier: row.service_tier,
       speed: row.speed,
       ...(advisor_usage ? { advisor_usage } : {}),
     }
@@ -891,7 +893,7 @@ export class UsageLogsRepo {
         model,
         this._imageForPrice(r),
         Date.parse(r.created_at),
-        { via: r.via, siwcAllowanceMultiplier: r.siwc_allowance_multiplier },
+        r,
       )
       const nextPricingModel = priced.pricing_model ?? UNPRICED_MODEL
       const nextLongContext = priced.long_context == null ? null : priced.long_context ? 1 : 0
@@ -1032,6 +1034,7 @@ export class UsageLogsRepo {
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
              rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
+             subscription_billing_tier, subscription_allowance_multiplier,
              speed, protocol, via, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
@@ -1055,6 +1058,7 @@ export class UsageLogsRepo {
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
                rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
+               subscription_billing_tier, subscription_allowance_multiplier,
                speed, protocol, via, image_model, image_usage,
                advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
                web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
@@ -1095,6 +1099,7 @@ export class UsageLogsRepo {
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
              rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
+             subscription_billing_tier, subscription_allowance_multiplier,
              speed, protocol, via, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
@@ -1161,7 +1166,8 @@ export class UsageLogsRepo {
         SELECT id, created_at, model, upstream_model, requested_model,
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
+               rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
+               subscription_billing_tier, subscription_allowance_multiplier, speed, protocol, via, image_model, image_usage,
                advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
                web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
                price_source, price_version, long_context
@@ -1432,9 +1438,9 @@ export class UsageLogsRepo {
       .prepare(`
       SELECT COALESCE(NULLIF(upstream_model, ''), NULLIF(model, ''), NULLIF(requested_model, ''), '—') AS model,
              CASE
-               WHEN COALESCE(completed_billing_tier, service_tier, '') IN ('', 'default', 'auto', 'standard') THEN NULL
-               WHEN COALESCE(completed_billing_tier, service_tier) IN ('priority', 'fast') THEN 'fast'
-               ELSE COALESCE(completed_billing_tier, service_tier)
+               WHEN COALESCE(subscription_billing_tier, completed_billing_tier, service_tier, '') IN ('', 'default', 'auto', 'standard') THEN NULL
+               WHEN COALESCE(subscription_billing_tier, completed_billing_tier, service_tier) IN ('priority', 'fast') THEN 'fast'
+               ELSE COALESCE(subscription_billing_tier, completed_billing_tier, service_tier)
              END AS service_tier,
              CASE WHEN speed = 'fast' THEN 'fast' ELSE NULL END AS speed,
              COALESCE(long_context, 0) AS long_context,

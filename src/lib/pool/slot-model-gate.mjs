@@ -4,6 +4,7 @@ import { getModelEntry, getPolicyCatalogIds, resolvePolicyModelId } from '../pro
 import { getGptPolicyCatalogIds, listImageToolModels, resolveGptSpeedAlias } from '../protocol/gpt-model-policy.mjs'
 import { isCodexCatalogModel } from '../protocol/models.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
+import { siwcCatalogSupportsTier, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
 
 export function normalizeAllowedModels(raw) {
   if (raw == null) return null
@@ -159,12 +160,16 @@ export function slotDeniesFableForPlan({ vm, account = null, fableRequiresMax = 
 
 export function slotAllowsModel({ vm, account = null, model, fableRequiresMax = false } = {}) {
   const requestedModel = String(model || '').trim()
-  const alias = resolveGptSpeedAlias(requestedModel)
+  const binding = vm?.codex_siwc
+  const alias = resolveGptSpeedAlias(requestedModel, { allowSiwc: binding?.enabled === true })
   if (alias.kind === 'unavailable') return { ok: false, reason: alias.errorCode }
   const modelKey = alias.kind === 'tier' ? alias.base : requestedModel
   if (!modelKey) return { ok: true }
   if (isCodexVm(vm)) {
     if (!isCodexCatalogModel(modelKey)) return { ok: false, reason: 'codex_model_required' }
+    if (binding?.enabled && alias.kind === 'tier' && !siwcCatalogSupportsTier(binding, modelKey, alias.service_tier)) {
+      return { ok: false, reason: siwcSpeedError(modelKey, alias.service_tier).code }
+    }
   } else if (isCodexCatalogModel(modelKey)) {
     return { ok: false, reason: 'claude_model_required' }
   }

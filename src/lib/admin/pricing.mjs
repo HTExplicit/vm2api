@@ -4,7 +4,6 @@
  * input_tokens excludes cache read/write.
  */
 import { extractOpenaiUsage, isOpenaiWireUsage, openaiCacheWrite12h } from '../protocol/openai-usage.mjs'
-import { gpt62SpeedModelId } from '../protocol/gpt-ids.mjs'
 import { scaleRates } from './builtin-rates.mjs'
 import { resolvePrice } from './price-catalog.mjs'
 
@@ -32,21 +31,33 @@ export function normalizeOpenaiServiceTier(raw) {
   return null
 }
 
-// Only a concrete tier in the SIWC completion is evidence for pricing this attempt.
+// Preserve a concrete completion echo for diagnostics and for historical SIWC bills.
 export function completedBillingTier(raw) {
   const tier = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
   return tier && tier !== 'auto' && normalizeOpenaiServiceTier(tier) ? tier : null
 }
 
-export function usageAtBillingTier(usage, completedTier) {
-  return completedTier ? { ...usage, service_tier: completedTier } : usage
-}
+// Included plan allowance, relative to Standard. https://learn.chatgpt.com/docs/pricing
+const GPT62_ALLOWANCE = { standard: 1, fast: 2, ultrafast: 6 }
+const PRO_FAST_ALLOWANCE = { standard: 1, fast: 2.5 }
+export const SUBSCRIPTION_ALLOWANCE_RATES = new Map([
+  ['gpt-6.2-sol', GPT62_ALLOWANCE],
+  ['gpt-6.2-astra', GPT62_ALLOWANCE],
+  ['gpt-6-astra', { ...PRO_FAST_ALLOWANCE, ultrafast: 8 }],
+  ['gpt-6.1-sol', { ...PRO_FAST_ALLOWANCE, ultrafast: 8 }],
+  ['gpt-6.1-terra', PRO_FAST_ALLOWANCE],
+  ['gpt-6-sol', PRO_FAST_ALLOWANCE],
+  ['gpt-6-luna', PRO_FAST_ALLOWANCE],
+])
 
-const SIWC_SPEED_MULTIPLIERS = { standard: 1, fast: 2, ultrafast: 6 }
-
-export function siwcAllowanceMultiplier(model, tier) {
-  if (!gpt62SpeedModelId(model)) return null
-  return SIWC_SPEED_MULTIPLIERS[normalizeOpenaiServiceTier(tier)] ?? null
+export function subscriptionAllowanceMultiplier(model, tier) {
+  const band = normalizeOpenaiServiceTier(tier)
+  if (band === 'standard') return 1
+  const rates = SUBSCRIPTION_ALLOWANCE_RATES.get(String(model || '').split('/').at(-1).trim().toLowerCase())
+  // For an admitted Fast request without a model-specific rate, the Pro rate is 2.5×.
+  // https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers
+  if (band === 'fast') return rates?.fast ?? PRO_FAST_ALLOWANCE.fast
+  return rates?.[band] ?? null
 }
 
 export function shanghaiDay(d = new Date()) {
@@ -282,8 +293,8 @@ function selectBand(price, mode, prompt) {
   return { rates: band, mode: selectedMode, long_context, unpriced: false }
 }
 
-// SIWC speeds scale the effective Standard context band, including cache writes.
-export function siwcAllowanceBand(resolved, prompt, multiplier) {
+// Subscription speeds scale vm2api's Standard context band, including cache writes.
+export function subscriptionAllowanceBand(resolved, prompt, multiplier) {
   const selected = selectBand(resolved.price, 'standard', prompt)
   if (selected.unpriced) return selected
   const band = selected.rates
@@ -306,7 +317,8 @@ const GEMINI_OAUTH_MODEL_MULTIPLIERS = {
  */
 export function channelBillingMultiplier(pricingKey, opts = null) {
   if (!opts || typeof opts !== 'object') return 1
-  const via = typeof opts.via === 'string' ? opts.via.trim().toLowerCase() : ''
+  const channel = opts.via || opts.hop_meta?.via
+  const via = typeof channel === 'string' ? channel.trim().toLowerCase() : ''
   const authMethod = typeof opts.authMethod === 'string' ? opts.authMethod.trim().toLowerCase() : ''
   const isGeminiOAuth = via === 'craggemini' || authMethod === 'oauth'
   if (!isGeminiOAuth) return 1
@@ -314,15 +326,18 @@ export function channelBillingMultiplier(pricingKey, opts = null) {
 }
 
 function calculateSingleModelCost(u, model = null, at, opts = null) {
-  const siwcMultiplier = typeof opts === 'number' ? opts : opts?.siwcAllowanceMultiplier ?? null
+  const allowanceMultiplier = typeof opts === 'number'
+    ? opts
+    : opts?.subscription_allowance_multiplier ?? opts?.siwc_allowance_multiplier ?? opts?.siwcAllowanceMultiplier
   const mid = model || u.model || u.upstream_model || u.requested_model || ''
   const resolved = resolvePrice(mid, at)
   const outputTokens = n(u.output_tokens)
   const cacheRead = n(u.cache_read_tokens)
   const longWrite = n(u.cache_write_12h_tokens)
-  const { cache5m, cache1h } = siwcMultiplier == null
-    ? cacheSplit(u)
-    : { cache5m: n(u.cache_creation_tokens) - longWrite, cache1h: longWrite }
+  const subscription = opts?.subscription_billing_tier != null || allowanceMultiplier != null
+  const { cache5m, cache1h } = subscription
+    ? { cache5m: n(u.cache_creation_tokens) - longWrite, cache1h: longWrite }
+    : cacheSplit(u)
   const inputTokens = n(u.input_tokens)
   const webSearchRequests = n(u.web_search_requests)
   const tokens = {
@@ -364,9 +379,11 @@ function calculateSingleModelCost(u, model = null, at, opts = null) {
   }
 
   const prompt = inputTokens + cacheRead + cache5m + cache1h
-  const selected = siwcMultiplier == null
-    ? selectBand(price, mode, prompt)
-    : siwcAllowanceBand(resolved, prompt, siwcMultiplier)
+  // An unpublished subscription speed may be explicitly priced by the administrator.
+  // A missing allowance rate must not silently pick up the public API speed price.
+  const selected = allowanceMultiplier != null
+    ? subscriptionAllowanceBand(resolved, prompt, allowanceMultiplier)
+    : selectBand(subscription ? resolved.override || {} : price, mode, prompt)
   if (selected.unpriced) {
     return emptyCost({
       model: mid || null,
@@ -508,7 +525,7 @@ export function calculateCost(usage = {}, model = null, at, opts = null) {
   }
 }
 
-/** Raw request band inputs. A confirmed SIWC billing tier is stored separately. */
+/** Raw request band inputs. Historical completion-based bills keep their original tier separately. */
 export function billingBandFromUsage(usage = {}) {
   const tier = String(usage?.service_tier ?? '')
     .trim()
@@ -591,7 +608,8 @@ export function imageCostFromUsage(usage, imageModel = null) {
  */
 export function costColumnsFromUsage(usage, model, image = null, at, opts = null) {
   const img = image ? imageCostFromUsage(image.usage, image.model) : null
-  const normalized = normalizeUsage(usage)
+  const tier = opts?.subscription_billing_tier ?? opts?.completed_billing_tier
+  const normalized = normalizeUsage(tier ? { ...usage, service_tier: tier } : usage)
   const band = billingBandFromUsage(normalized)
   if (image?.only) {
     const known = img.known

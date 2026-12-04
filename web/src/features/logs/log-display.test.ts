@@ -10,6 +10,7 @@ import {
   dedupeUsageLogs,
   finalChainItem,
   finalProviderName,
+  hasFastMode,
   formatShortDistance,
   isGeminiTierEquivalentModel,
   isInFlightLog,
@@ -234,6 +235,12 @@ describe('provider chain', () => {
 })
 
 describe('display helpers', () => {
+  it('labels subscription costs by the billed request tier and historic costs by their completion', () => {
+    const old = { serviceTier: 'priority', completedBillingTier: 'default' } as UsageLogRow
+    expect(hasFastMode(old)).toBe(false)
+    expect(hasFastMode({ ...old, subscriptionBillingTier: 'fast' })).toBe(true)
+    expect(hasFastMode({ ...old, subscriptionBillingTier: 'standard', completedBillingTier: 'priority' })).toBe(false)
+  })
   it('maps status codes to hub badge colours', () => {
     expect(statusBadgeClass(200)).toContain('bg-green-100')
     expect(statusBadgeClass(429)).toContain('bg-yellow-100')

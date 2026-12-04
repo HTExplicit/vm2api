@@ -120,6 +120,7 @@ function isCodexRequestSlug(id) {
 }
 
 const CATALOG_VISIBILITY = new Set(['list', 'hide', 'none'])
+const SPEED_NAMES = new Map([['priority', 'Fast'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast']])
 
 function boundedText(value, maxBytes) {
   if (typeof value !== 'string') return undefined
@@ -135,7 +136,7 @@ function positiveInt(value) {
  * Whitelisted upstream facts for one catalog row (codex-proxy-rs `transport/catalog.rs`).
  * A malformed field is dropped on its own; nothing is inferred from the model name.
  */
-export function sanitizeCodexCatalogMetadata(row = {}) {
+export function sanitizeCodexCatalogMetadata(row = {}, { siwc = false } = {}) {
   const out = {}
   const put = (key, value) => {
     if (value !== undefined) out[key] = value
@@ -162,7 +163,7 @@ export function sanitizeCodexCatalogMetadata(row = {}) {
     const tiers = []
     for (const tier of row.service_tiers) {
       const id = boundedText(tier?.id, 64)
-      const name = boundedText(tier?.name, 256) || (id === 'ultrafast' ? 'Ultrafast' : null)
+      const name = boundedText(tier?.name, 256) || (siwc ? SPEED_NAMES.get(id) : id === 'ultrafast' ? 'Ultrafast' : null)
       if (!id || !name) continue
       const description = boundedText(tier?.description, 4 * 1024)
       tiers.push(description ? { id, name, description } : { id, name })

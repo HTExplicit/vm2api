@@ -100,6 +100,7 @@ test('the fork appends migrations to the 13601 ledger and allows rollback', (t) 
     '086_slot_identities_and_credential_lifecycles.sql',
     '087_refusal_evidence_logs.sql',
     '088_notify_audit.sql',
+    '089_subscription_request_pricing.sql',
   ]
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-fork-migrations-'))
   t.after(() => fs.rmSync(root, { recursive: true }))
@@ -150,6 +151,8 @@ test('the fork appends migrations to the 13601 ledger and allows rollback', (t) 
       advisor_usage: null,
       advisor_cost: null,
       completed_billing_tier: null,
+      subscription_billing_tier: null,
+      subscription_allowance_multiplier: null,
       siwc_allowance_multiplier: null,
       cache_write_12h_tokens: null,
     })

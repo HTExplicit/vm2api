@@ -421,7 +421,7 @@ export async function lookupNamesAsync(
 }
 
 function cacheTtlApplied(row) {
-  if (row.siwc_allowance_multiplier != null) {
+  if (row.subscription_billing_tier != null || row.siwc_allowance_multiplier != null) {
     if (row.cache_write_12h_tokens == null || !num(row.cache_creation_tokens)) return null
     if (!num(row.cache_write_12h_tokens)) return '30m'
     return num(row.cache_write_12h_tokens) === num(row.cache_creation_tokens) ? '12h' : 'mixed'
@@ -472,15 +472,15 @@ function specialSettings(row) {
   if (effectiveModelMismatch(row) === 1)
     out.push({ key: 'mismatch', label: '模型重定向', value: `${row.requested_model} → ${row.upstream_model}` })
   if (row.speed === 'fast') out.push({ key: 'fast', label: 'Fast 模式', value: row.speed })
-  if (row.via === 'codex-siwc') {
+  if (row.via === 'codex-siwc' || row.subscription_billing_tier != null) {
     out.push({ key: 'service_tier', label: '请求档位', value: row.service_tier || '未指定' })
     if (row.upstream_service_tier)
       out.push({ key: 'upstream_service_tier', label: '上游最近回显', value: row.upstream_service_tier })
     if (row.pricing_model && row.pricing_model !== 'unpriced')
       out.push({
         key: 'billing_tier',
-        label: row.completed_billing_tier ? '计价档位（完成回显）' : '计价档位（按请求）',
-        value: row.completed_billing_tier || (row.service_tier === 'auto' ? 'standard' : row.service_tier) || 'standard',
+        label: row.subscription_billing_tier == null && row.completed_billing_tier ? '计价档位（完成回显）' : '计价档位（按请求）',
+        value: row.subscription_billing_tier || row.completed_billing_tier || (row.service_tier === 'auto' ? 'standard' : row.service_tier) || 'standard',
       })
   } else {
     if (row.service_tier === 'priority') out.push({ key: 'priority', label: 'Priority', value: row.service_tier })
@@ -653,7 +653,10 @@ export function toUsageLogRow(row, names, chain = [], toolContinuations = []) {
     serviceTier: row.service_tier ?? null,
     upstreamServiceTier: row.upstream_service_tier ?? null,
     completedBillingTier: row.completed_billing_tier ?? null,
-    siwcAllowanceMultiplier: nullableNum(row.siwc_allowance_multiplier),
+    subscriptionBillingTier: row.subscription_billing_tier ?? null,
+    subscriptionAllowanceMultiplier: nullableNum(row.subscription_allowance_multiplier ?? row.siwc_allowance_multiplier),
+    siwcAllowanceMultiplier: nullableNum(row.siwc_allowance_multiplier ??
+      (row.via === 'codex-siwc' ? row.subscription_allowance_multiplier : null)),
     cacheWrite12hTokens: nullableNum(row.cache_write_12h_tokens),
     speed: row.speed ?? null,
     context1mApplied: row.long_context == null ? null : row.long_context === 1,

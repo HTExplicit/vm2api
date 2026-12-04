@@ -276,13 +276,13 @@ Claude 的 `PATCH /api/panel/vms/:id` 亦支持 `quota_override.daily_session_li
 |------|------|
 | GET | `/model-policy` → `{ policy, models, effective }` |
 | PUT | `/model-policy` |
-| PATCH | `/model-policy?platform=openai` | 管理员按模型更新 Ultrafast 别名。例如正文 `{"models":{"gpt-6.2-sol":true}}`。传 `false` 关闭。 |
+| PATCH | `/model-policy?platform=openai` | 管理员按模型更新原生 Codex OAuth 的 Ultrafast 别名。例如正文 `{"models":{"gpt-6.2-sol":true}}`。SIWC 别名按账号目录自动公开。 |
 | POST | `/model-policy/reset` |
 | POST | `/model-policy/sync-worker` | 经一个 Claude OAuth 槽拉 Anthropic `/v1/models`（最多合并 3 个号的目录）并入矩阵。返回 `added` 和 `catalog_sync`。无可用槽 400 `no_claude_slot` |
 | POST | `/model-policy/sync-codex` | 经 GPT OAuth 槽 SOCKS 拉 ChatGPT 模型目录并入矩阵。票过期时用 refresh_token 换一次新 access，写入 `codex-credentials.json`。无 Codex 槽 400 `no_codex_slot`。 |
 | POST | `/model-policy/sync-gemini` | 汇总已授权 Gemini 环境的模型目录并入 `platform=google` 策略：将 Google 分档变体折叠为基础模型并聚合 `supported_efforts`；保留 `ag-*` 等第三方模型。 |
 
-上游目录启动 5 秒后和每 6 小时自动同步一次，结果写在 settings `model_catalog_sync`。已有条目的编辑一律保留。新 Claude id 只在 `worker_only` 下直接对外，其他模式加入后默认关闭；新 GPT id 一律默认关闭，等管理员打开。OpenAI 行的「Fast 别名」开关另存 `expose_fast`，只有同步目录声明 `service_tiers[].id = "priority"` 时才可打开；公开别名为 `<model>-fast`，请求会在调度前还原基模型并发送 `service_tier: "priority"`。models.dev 只提供新条目的显示名。
+上游目录启动 5 秒后和每 6 小时自动同步一次，结果写在 settings `model_catalog_sync`。已有条目的编辑一律保留。新 Claude id 只在 `worker_only` 下直接对外，其他模式加入后默认关闭；新 GPT id 一律默认关闭，等管理员打开。原生 Codex OAuth 的「Fast 别名」开关另存 `expose_fast`，只有同步目录声明 `service_tiers[].id = "priority"` 时才可打开；公开别名为 `<model>-fast`，请求会在调度前还原基模型并发送 `service_tier: "priority"`。SIWC 按可访问账号目录自动公开速度别名，见[接口说明](API.md)。models.dev 只提供新条目的显示名。
 
 OpenAI 图像模型不进入 GPT 对话矩阵，单独由 `image_tools` 管理；当前目录包括 `gpt-image-2`（快照 `gpt-image-2-2026-04-21`）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`。启用后可在 Codex 槽模型白名单中选择其规范 ID 或快照，Images 与 Responses `image_generation` 工具共用该开关。
 

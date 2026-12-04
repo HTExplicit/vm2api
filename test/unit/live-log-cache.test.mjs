@@ -399,7 +399,8 @@ test('LiveLogCache Redis mode coalesces rapid updatePhase calls in 1 pipeline an
   assert.equal((await live.getActiveSessionCounts(['sess_r1'])).get('sess_r1'), 1)
 
   // Finish atomically removes inflight, DELs zeroed session counter, writes recent
-  await live.finishRequest('req_redis_1', { status: 200, duration_ms: 350, input_tokens: 100, output_tokens: 40 })
+  await live.finishRequest('req_redis_1', { status: 200, duration_ms: 350, input_tokens: 100, output_tokens: 40,
+    subscription_billing_tier: 'fast', subscription_allowance_multiplier: 2.5, completed_billing_tier: 'default' })
   await live.flushPending()
   assert.equal(mockRedis.store.has('vm2api:live:req:req_redis_1'), false)
   assert.equal(
@@ -414,6 +415,9 @@ test('LiveLogCache Redis mode coalesces rapid updatePhase calls in 1 pipeline an
   assert.equal(after[0].request_id, 'req_redis_1')
   assert.equal(after[0].in_flight, false)
   assert.equal(after[0].status, 200)
+  assert.equal(after[0].subscription_billing_tier, 'fast')
+  assert.equal(after[0].subscription_allowance_multiplier, 2.5)
+  assert.equal(after[0].completed_billing_tier, 'default')
 
   // Fail-Open: if Redis starts failing mid-flight, start/update/finish/list degrade to local without throwing
   mockRedis.failWrites = true

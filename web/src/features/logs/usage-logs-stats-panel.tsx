@@ -87,7 +87,7 @@ export function UsageLogsStatsPanel({ filters }: { filters: UsageLogFilters }) {
               <Tile
                 label='总消耗金额'
                 value={formatCurrency(data.totalActualCost)}
-                rows={[['官方价', formatCurrency(data.totalCost)]]}
+                rows={[['分组倍率前', formatCurrency(data.totalCost)]]}
               />
               <Tile
                 label='总 Token 数'

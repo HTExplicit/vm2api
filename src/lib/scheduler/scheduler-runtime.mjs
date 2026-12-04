@@ -1615,6 +1615,11 @@ export class SchedulerRuntime {
     return Array.from(this.#inventoryByKey.values()).filter((entry) => entry.kind === 'vm').map((entry) => entry.item)
   }
 
+  updateSiwcBinding(vmId, binding) {
+    const entry = this.#inventoryByKey.get(formatNodeKey('codex_vm', vmId))
+    if (entry) entry.item = { ...entry.item, codex_siwc: binding }
+  }
+
   setExternalLoadProvider(fn) {
     this.#externalLoadProvider = typeof fn === 'function' ? fn : null
   }

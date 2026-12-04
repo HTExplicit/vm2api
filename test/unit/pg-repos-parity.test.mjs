@@ -960,6 +960,22 @@ test('Tier 2: All 22 repositories + ThinkingOwnerStore produce identical behavio
     assert.deepEqual(pgSnap.backups, sqliteSnap.backups, 'BackupRepo mismatch')
     assert.deepEqual(pgSnap.usage, sqliteSnap.usage, 'UsageLogsRepo/View/StatisticsRepo mismatch')
     assert.deepEqual(pgSnap.thinking, sqliteSnap.thinking, 'ThinkingOwnerStore mismatch')
+
+    const pricedAt = '2026-12-04T12:00:00.000Z'
+    await pgPool.query(`INSERT INTO usage_logs (id, request_id, created_at, model, input_tokens,
+      cache_creation_tokens, cache_write_12h_tokens, service_tier, completed_billing_tier,
+      subscription_billing_tier, subscription_allowance_multiplier, siwc_allowance_multiplier, actual_cost)
+      VALUES ('rq-fast','rq-fast',$1,'gpt-6.1-sol',1000,400,300,'priority','default','fast',2.5,NULL,0.04),
+             ('old-siwc','old-siwc',$1,'gpt-6.1-sol',1000,400,300,'priority','default',NULL,NULL,1,0.02)`, [pricedAt])
+    const reprice = await new UsageLogsRepo(pgSyncDb).repriceRangeAsync({
+      since: pricedAt, until: pricedAt, pgPool, awaitAggregation: true,
+    })
+    assert.equal(reprice.changed, 2)
+    const subscriptionCosts = await pgPool.query('SELECT total_cost, actual_cost FROM usage_logs WHERE created_at = $1 ORDER BY id', [pricedAt])
+    assert.deepEqual(subscriptionCosts.rows, [
+      { total_cost: 0.00375, actual_cost: 0.02 },
+      { total_cost: 0.009375, actual_cost: 0.04 },
+    ])
   } finally {
     try {
       closeDatabase()

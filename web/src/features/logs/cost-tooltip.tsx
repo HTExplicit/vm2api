@@ -47,7 +47,7 @@ function TtlChip({ ttl }: { ttl: '5m' | '1h' }) {
 }
 
 /**
- * 成本列 tooltip（hub `renderCostTooltip`）。明细金额是官方标准价，
+ * 成本列 tooltip（hub `renderCostTooltip`）。明细金额按本次请求的计价规则折算，
  * 分组倍率生效时总费用 = 实收，基础合计划线展示。
  */
 export function CostTooltipContent({ row }: { row: UsageLogRow }) {
@@ -57,6 +57,7 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
   )
   const total = row.actualCostUsd ?? row.costUsd
   const baseTotal = breakdown?.baseTotal ?? row.costUsd
+  const subscription = row.subscriptionBillingTier != null || row.subscriptionAllowanceMultiplier != null
 
   const tokenSplit = cacheWriteSplit({
     total: row.cacheCreationInputTokens,
@@ -99,14 +100,14 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
               tokens={row.outputTokens}
             />
           ) : null}
-          {row.siwcAllowanceMultiplier != null && (breakdown.cacheCreation ?? 0) > 0 ? (
+          {subscription && (breakdown.cacheCreation ?? 0) > 0 ? (
             <CostRow
               label={`缓存写入 · ${siwcCacheWriteDetail(row)}`}
               amount={breakdown.cacheCreation ?? 0}
               tokens={row.cacheCreationInputTokens ?? 0}
             />
           ) : null}
-          {row.siwcAllowanceMultiplier == null && costSplit.fiveM > 0 ? (
+          {!subscription && costSplit.fiveM > 0 ? (
             <CostRow
               label={
                 <>
@@ -118,7 +119,7 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
               tokens={tokenSplit.fiveM}
             />
           ) : null}
-          {row.siwcAllowanceMultiplier == null && costSplit.oneH > 0 ? (
+          {!subscription && costSplit.oneH > 0 ? (
             <CostRow
               label={
                 <>
@@ -137,10 +138,10 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
               tokens={row.cacheReadInputTokens}
             />
           ) : null}
-          {row.siwcAllowanceMultiplier != null && (
+          {row.subscriptionAllowanceMultiplier != null && (
             <div className='flex items-center justify-between gap-3'>
-              <span className={LABEL}>SIWC 套餐倍率</span>
-              <span>{row.siwcAllowanceMultiplier}×</span>
+              <span className={LABEL}>订阅档位倍率</span>
+              <span>{row.subscriptionAllowanceMultiplier}×</span>
             </div>
           )}
           {multiplier != null && baseTotal != null ? (

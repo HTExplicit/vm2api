@@ -56,7 +56,7 @@ export function seedModelCatalog() {
   return setModelCatalog(ids, { source: 'model-policy' })
 }
 
-export function listGptPublicModels(mappingKeys = []) {
+export function listGptPublicModels(mappingKeys = [], siwcSlots = []) {
   try {
     const models = listGptPolicyModels().map((m) => ({
       id: m.id,
@@ -70,7 +70,7 @@ export function listGptPublicModels(mappingKeys = []) {
     }))
     return [
       ...models,
-      ...listGptSpeedAliases({ mappingKeys }).map((m) => ({
+      ...listGptSpeedAliases({ mappingKeys, siwcSlots }).map((m) => ({
         ...m,
         object: 'model',
         type: 'model',
@@ -106,12 +106,12 @@ function listImagePublicModels() {
  * Local catalog for GET /v1/models and boot. Does not touch workers.
  * groupType is the key's group_type: openai lists GPT only, anthropic lists Claude only, all lists both.
  */
-export function gatewayModelCatalog({ groupType = 'all', mappingKeys = [] } = {}) {
+export function gatewayModelCatalog({ groupType = 'all', mappingKeys = [], siwcSlots = [] } = {}) {
   seedModelCatalog()
   try {
     loadModelPolicy()
   } catch {}
-  const gpt = groupType === 'anthropic' ? [] : [...listGptPublicModels(mappingKeys), ...listImagePublicModels()]
+  const gpt = groupType === 'anthropic' ? [] : [...listGptPublicModels(mappingKeys, siwcSlots), ...listImagePublicModels()]
   const claude = groupType === 'openai' ? [] : listOfficialModels()
   return {
     object: 'list',

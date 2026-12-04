@@ -3,6 +3,7 @@
  * Live ids from ChatGPT sync; seed is empty-catalog fallback.
  */
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
+import { siwcCatalogSupportsTier } from '../vm/codex-siwc-store.mjs'
 import { isGptSeriesId, isPublishedGptUltrafastModel, isSyncableGptCatalogId } from './gpt-ids.mjs'
 import { IMAGE_TOOL_MODELS, canonicalImageToolModel } from './image-tool-models.mjs'
 
@@ -85,7 +86,7 @@ function aliasUnavailableReason(speed, id, row) {
 }
 
 /** Resolve a speed alias. An actual upstream catalog id always takes precedence. */
-export function resolveGptSpeedAlias(model) {
+export function resolveGptSpeedAlias(model, { allowSiwc = false } = {}) {
   if (!loaded) loadGptModelPolicy()
   const alias = bareModelId(model)
   const suffix = /-(fast|ultrafast)$/i.exec(alias)?.[1].toLowerCase()
@@ -97,6 +98,9 @@ export function resolveGptSpeedAlias(model) {
   const speed = SPEED_ALIASES[suffix]
   const base = exactPolicyModelId(alias.slice(0, -suffix.length - 1))
   const reason = aliasUnavailableReason(speed, base, policy.models?.[base])
+  if (allowSiwc && reason && base && policy.models[base].enabled !== false) {
+    return { kind: 'tier', alias, base, service_tier: speed.tier, siwcOnly: true }
+  }
   if (reason) {
     return { kind: 'unavailable', alias, base, reason, label: speed.label, errorCode: `model_${suffix}_unavailable` }
   }
@@ -107,7 +111,7 @@ export function isGptFastAliasAvailable(model) {
   return resolveGptSpeedAlias(model).service_tier === 'priority'
 }
 
-export function listGptSpeedAliases({ mappingKeys = [] } = {}) {
+export function listGptSpeedAliases({ mappingKeys = [], siwcSlots = [] } = {}) {
   if (!loaded) loadGptModelPolicy()
   const actualIds = new Set(Object.keys(policy.models || {}).map((id) => id.toLowerCase()))
   const mapped = new Set(
@@ -115,11 +119,15 @@ export function listGptSpeedAliases({ mappingKeys = [] } = {}) {
   )
   const aliases = []
   for (const [id, row] of Object.entries(policy.models || {})) {
-    if (!/^gpt-/i.test(id)) continue
+    if (!/^gpt-/i.test(id) || row.enabled === false) continue
     for (const [suffix, speed] of Object.entries(SPEED_ALIASES)) {
       const alias = `${id}-${suffix}`
       const lowerAlias = alias.toLowerCase()
-      if (actualIds.has(lowerAlias) || mapped.has(lowerAlias) || aliasUnavailableReason(speed, id, row)) continue
+      if (actualIds.has(lowerAlias) || mapped.has(lowerAlias)) continue
+      if (aliasUnavailableReason(speed, id, row) &&
+          !siwcSlots.some((vm) => vm.codex_siwc?.enabled && siwcCatalogSupportsTier(vm.codex_siwc, id, speed.tier))) {
+        continue
+      }
       aliases.push({
         id: alias,
         display_name: `${row.display_name || id} ${speed.label}`,

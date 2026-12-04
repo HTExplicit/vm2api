@@ -378,7 +378,7 @@ export function ModelRow({
                     整流，因此这里没有参数可调。别名请用上方的「模型映射」。
                   </p>
                   {fast ? (
-                    <EditorRow label='Fast 别名'>
+                    <EditorRow label='原生 OAuth Fast 别名'>
                       <div className='flex min-w-0 flex-wrap items-center gap-2'>
                         <Checkbox
                           checked={fast.enabled}
@@ -392,14 +392,14 @@ export function ModelRow({
                         />
                         <span className='font-mono text-xs'>{fast.alias}</span>
                         <span className='text-xs text-muted-foreground'>
-                          使用 priority
+                          使用 priority。SIWC 按账号目录自动公开。
                         </span>
                       </div>
                     </EditorRow>
                   ) : null}
                   {fast && !fast.available ? (
                     <p className='text-xs leading-5 text-muted-foreground'>
-                      {fast.reason}，因此不会公开或接受此 Fast 别名。
+                      原生 OAuth Fast 别名不可用。{fast.reason}。
                     </p>
                   ) : null}
                 </div>

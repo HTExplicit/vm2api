@@ -398,7 +398,8 @@ export function effectiveMultiplier(value: number | null): number | null {
 
 /** Use the effective billing band for cost labels. */
 export function hasFastMode(row: UsageLogRow): boolean {
-  if (row.completedBillingTier) return row.completedBillingTier === 'fast' || row.completedBillingTier === 'priority'
+  const tier = row.subscriptionBillingTier ?? row.completedBillingTier
+  if (tier) return tier === 'fast' || tier === 'priority'
   return row.speed === 'fast' || row.serviceTier === 'priority' || row.serviceTier === 'fast'
 }
 

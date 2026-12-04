@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { codexCatalogSlots, codexClientCatalog, filterCodexTierAliases } from '../../src/lib/protocol/codex-client-catalog.mjs'
-import { syncGptIdsIntoPolicy, resetGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
+import { getGptModelPolicy, saveGptModelPolicy, syncGptIdsIntoPolicy, resetGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
+import { gatewayModelCatalog } from '../../src/lib/protocol/models.mjs'
+import { filterModelCatalogForKey } from '../../src/lib/admin/key-models.mjs'
 
 const base = 'gpt-6.2-sol'
 const alias = base + '-ultrafast'
 const list = { data: [{ id: alias, family: 'codex', alias_of: base, service_tier: 'ultrafast', display_name: 'GPT Sol Ultrafast' }] }
 const ordinary = { id: 'ordinary', platform: 'openai', schedulable: true, has_token: true }
-const siwc = { ...ordinary, id: 'siwc', plan_type: 'pro', codex_siwc: { enabled: true, models: [{ id: base, visible: true }] } }
+const ultra = { id: 'ultrafast', name: 'Ultrafast' }
+const fast = { id: 'priority', name: 'Fast' }
+function entry(id, tiers, catalog = {}) {
+  return { id, visible: true, catalog: { supported_in_api: true, service_tiers: tiers, ...catalog } }
+}
+const siwc = { ...ordinary, id: 'siwc', plan_type: 'pro', codex_siwc: { enabled: true, models: [entry(base, [ultra])] } }
 
 test('versioned model aliases inherit account facts and publish the capabilities common to their routes', (t) => {
   t.after(resetGptModelPolicy)
@@ -26,6 +33,7 @@ test('versioned model aliases inherit account facts and publish the capabilities
       },
     },
   ])
+  saveGptModelPolicy({ models: { [base]: { ...getGptModelPolicy().models[base], enabled: true, expose_ultrafast: true } } })
   const format = (slots, clientVersion = '0.169.0') => codexClientCatalog(list, { slots, clientVersion }).models[0]
   const oauth = format([ordinary])
   assert.equal(oauth.supports_search_tool, true)
@@ -45,7 +53,7 @@ test('versioned model aliases inherit account facts and publish the capabilities
     ...siwc,
     codex_siwc: {
       enabled: true,
-      models: [{ id: base, visible: true, catalog: { input_modalities: ['text'], web_search_tool_type: 'text' } }],
+      models: [entry(base, [ultra], { input_modalities: ['text'], web_search_tool_type: 'text' })],
     },
   }
   assert.deepEqual(format([ordinary, textOnly]).input_modalities, ['text'])
@@ -61,16 +69,16 @@ test('plain and Codex catalogs expose Astra Ultrafast only on eligible visible r
   const astra = 'gpt-6.2-astra'
   const ultra = { id: astra + '-ultrafast', family: 'codex', alias_of: astra, service_tier: 'ultrafast' }
   const catalog = { data: [{ id: astra, family: 'codex' }, ultra] }
-  const slot = (plan_type) => ({ ...siwc, plan_type, codex_siwc: { enabled: true, models: [{ id: astra }] } })
+  const slot = (plan_type, tiers = []) => ({ ...siwc, plan_type, codex_siwc: { enabled: true, models: [entry(astra, tiers)] } })
   t.after(resetGptModelPolicy)
   syncGptIdsIntoPolicy([{ id: astra, catalog: { service_tiers: [{ id: 'ultrafast', name: 'Ultrafast' }] } }])
   for (const [slots, apiModelIds, allowed] of [
     [[slot('pro'), slot(null)], new Set(), false],
-    [[slot('pro'), slot('chatgptpromax')], new Set(), true],
+    [[slot('promax'), slot('pro', [{ id: 'ultrafast' }])], new Set(), true],
     [[slot('pro')], new Set([ultra.id]), false],
     [[ordinary, { ...ordinary, plan_type: 'promax' }], new Set(), false],
     [[{ ...slot('promax'), codex_siwc: { enabled: false } }], new Set([astra, ultra.id]), false],
-    [[ordinary, slot('promax')], new Set(), true],
+    [[ordinary, slot('unknown', [{ id: 'ultrafast' }])], new Set(), true],
   ]) {
     const ids = filterCodexTierAliases(catalog, slots, apiModelIds).data.map((row) => row.id)
     assert.equal(ids.includes(ultra.id), allowed)
@@ -85,23 +93,22 @@ test('plain and Codex catalogs expose Astra Ultrafast only on eligible visible r
   assert.deepEqual(codexClientCatalog(endpointRows, { apiModelIds: endpointIds }).models.map((row) => row.slug), [astra])
 })
 
-test('Sol Ultrafast follows the personal plan or the workspace’s own Sol entry in both catalogs', (t) => {
+test('Sol Ultrafast uses the account’s own Sol entry for every plan in both catalogs', (t) => {
   t.after(resetGptModelPolicy)
   const ultra = { id: 'ultrafast', name: 'Ultrafast' }
   syncGptIdsIntoPolicy([{ id: base, catalog: { service_tiers: [ultra] } }])
   const catalog = { data: [{ id: base, family: 'codex' }, ...list.data] }
   const slot = (plan_type, solTiers) => ({
     ...siwc, plan_type, codex_siwc: { enabled: true, models: [
-      { id: base, catalog: { service_tiers: solTiers } },
-      { id: 'gpt-6.2-astra', catalog: { service_tiers: [ultra] } },
+      entry(base, solTiers), entry('gpt-6.2-astra', [ultra]),
     ] },
   })
   for (const [plan, solTiers, allowed] of [
-    ['pro', [], true], ['chatgptpro', [], true], ['promax', [], true],
-    ['prolite', [ultra], false], ['plus', [ultra], false], [null, [ultra], false],
-    ['team', [ultra], false], ['self_serve_business_usage_based', [ultra], false],
+    ['pro', [], false], ['chatgptpro', [], false], ['promax', [], false],
+    ['prolite', [ultra], true], ['plus', [ultra], true], [null, [ultra], true],
+    ['team', [ultra], true], ['self_serve_business_usage_based', [ultra], true],
     ['enterprise', [ultra], true], ['enterprise', [], false], ['business', [ultra], true],
-    ['edu', [ultra], true], ['edu_pro', undefined, false], ['unknown', [ultra], false],
+    ['edu', [ultra], true], ['edu_pro', undefined, false], ['unknown', [ultra], true],
   ]) {
     const slots = [slot(plan, solTiers)]
     assert.equal(filterCodexTierAliases(catalog, slots, new Set()).data.some((r) => r.id === alias), allowed, plan)
@@ -115,6 +122,32 @@ test('Sol Ultrafast follows the personal plan or the workspace’s own Sol entry
     const row = codexClientCatalog(catalog, { slots }).models.find((r) => r.slug === base)
     assert.deepEqual(row.service_tiers.map((tier) => tier.id), ['ultrafast'])
   }
+})
+
+test('both model lists automatically offer the accessible SIWC speeds with the native switches off', (t) => {
+  t.after(resetGptModelPolicy)
+  const id = 'gpt-6.1-sol'
+  saveGptModelPolicy({ models: { [id]: { id, enabled: true, expose_fast: false, expose_ultrafast: false } } })
+  const slot = (tiers, extra = {}) => ({ ...siwc, codex_siwc: { enabled: true, models: [entry(id, tiers, extra)] } })
+  const a = slot([fast]), b = slot([ultra])
+  const listFor = (slots, mappingKeys = []) => filterCodexTierAliases(
+    gatewayModelCatalog({ groupType: 'openai', siwcSlots: slots, mappingKeys }), slots, new Set())
+  const speeds = (catalog) => catalog.data.filter((row) => row.alias_of === id).map((row) => row.id)
+  const both = listFor([a, b])
+  assert.deepEqual(speeds(both), [id + '-fast', id + '-ultrafast'])
+  const clients = codexClientCatalog(both, { slots: [a, b] }).models
+  assert.deepEqual(clients.find((m) => m.slug === id).service_tiers.map((tier) => tier.id), ['priority', 'ultrafast'])
+  assert.deepEqual(speeds(listFor([a, ordinary])), [id + '-fast'])
+  assert.deepEqual(speeds(listFor([ordinary, slot([ultra], { supported_in_api: false })])), [])
+  const hidden = slot([fast])
+  hidden.codex_siwc.models[0].visible = false
+  assert.deepEqual(speeds(listFor([hidden])), [])
+  assert.deepEqual(speeds(listFor([{ ...b, allowed_models: ['gpt-6-luna'] }])), [])
+  assert.deepEqual(speeds(listFor([a, b], [id + '-ultrafast'])), [id + '-fast'])
+  const key = { apiKeyKind: 'managed', apiKeyRecord: { allowed_models: [id + '-fast'] } }
+  assert.deepEqual(filterModelCatalogForKey(both, key).data.map((row) => row.id), [id + '-fast'])
+  saveGptModelPolicy({ models: { [id]: { enabled: false } } })
+  assert.deepEqual(speeds(listFor([a, b])), [])
 })
 
 test('catalog route capabilities respect owner, pin, managed pool and authorized fallback membership', () => {

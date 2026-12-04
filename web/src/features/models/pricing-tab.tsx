@@ -92,8 +92,8 @@ function RateCell({ value }: { value: number | null | undefined }) {
 function SiwcAllowanceTable({ rows }: { rows: SiwcAllowanceRate[] }) {
   return (
     <section className='space-y-3 rounded-2xl border border-border/70 bg-card p-4 shadow-sm'>
-      <h3 id='siwc-pricing-title' className='text-lg font-semibold'>SIWC 套餐计价</h3>
-      <p className='text-xs text-muted-foreground'>所有支持的槽位按 Pro 套餐倍率折算。单价为美元 / 百万 tokens。</p>
+      <h3 id='siwc-pricing-title' className='text-lg font-semibold'>ChatGPT 订阅计价</h3>
+      <p className='text-xs text-muted-foreground'>SIWC 和原生 Codex OAuth 按请求档位使用 Pro 套餐倍率。表中为 vm2api 折算价，单位为美元 / 百万 tokens。</p>
       <Table density='compact' aria-labelledby='siwc-pricing-title'>
         <TableHeader>
           <TableRow>

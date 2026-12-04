@@ -12,10 +12,13 @@ import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions }
 import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import { getVm, listVms, markUnschedulable, persistCodexUsage, summarizeVm, syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
 import { listVmRecordFiles, readJsonCached } from '../vm/vm-file.mjs'
-import { readCodexSiwc, sameSiwcOwner } from '../vm/codex-siwc-store.mjs'
+import { readCodexSiwc, sameSiwcOwner, siwcCatalogSupportsTier, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
+import { codexSpeedTier, isAstraUltrafast } from './gpt-ids.mjs'
+import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
 import { siwcFailedResponseEvent, siwcRequestProblem, streamSiwcResponses } from '../transport/siwc-responses.mjs'
 import { computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
+import { keyAllowsModel, parseKeyAllowedModels } from '../admin/key-models.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { restrictCodexClient } from './codex-restriction.mjs'
@@ -37,7 +40,7 @@ import {
   codexQuotaPark,
   CODEX_DEFAULT_PARK_MS,
 } from './codex-usage.mjs'
-import { completedBillingTier, siwcAllowanceMultiplier } from '../admin/pricing.mjs'
+import { completedBillingTier, normalizeOpenaiServiceTier, subscriptionAllowanceMultiplier } from '../admin/pricing.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { acquireCodexKernelInFlight, codexKernelHealth, streamCodexKernel } from '../transport/codex-kernel-client.mjs'
@@ -82,13 +85,13 @@ import { codexScopedSlots } from './codex-client-catalog.mjs'
 import {
   classifyCodexFailure,
   codexAdmissionBlock, codexMaxSessions, codexSlotAllowsModel, isCodexFailoverError,
-  siwcUltrafastModel, siwcAllowsServiceTier, siwcUltrafastError,
+  isCodexSlotReady, siwcAllowsServiceTier,
 } from '../pool/codex-slot-pool.mjs'
 import { CLIENT_POOL_BUSY_MESSAGE, CLIENT_POOL_UNAVAILABLE_MESSAGE, ErrorCode, makeClientOverload429Error, retryAfterSeconds, sanitizeErrorToken } from '../core/errors.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { appendOpenAiSystemPrompt } from './openai-system-prompt.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
-import { isImageToolModelEnabled, resolveGptSpeedAlias } from './gpt-model-policy.mjs'
+import { isGptModelEnabled, isImageToolModelEnabled, resolveGptSpeedAlias } from './gpt-model-policy.mjs'
 import { sessionIdForLog } from './log-fields.mjs'
 import { redactHeaders } from '../admin/request-log.mjs'
 import {
@@ -394,8 +397,8 @@ export function codexFailureHold(result, now = Date.now()) {
 }
 
 function blockedCodexResult(block = { error: 'credential_blocked' }) {
-  if (block.error === 'model_ultrafast_unavailable') {
-    return { ok: false, status: 400, committed: false, admissionBlocked: true, terminalState: 'rejected', body: { error: siwcUltrafastError(block.model) } }
+  if (block.code && block.param === 'service_tier') {
+    return { ok: false, status: 400, committed: false, admissionBlocked: true, terminalState: 'rejected', body: { error: block } }
   }
   const status = block.error === 'capacity_unavailable' ? 429 : 503
   const message =
@@ -416,17 +419,39 @@ function blockedCodexResult(block = { error: 'credential_blocked' }) {
   }
 }
 
-function liveCodexAdmissionBlock(projectRoot, vmId, routing, forSearch = false, restrictedModel = null) {
+function liveCodexAdmissionBlock(projectRoot, vmId, routing, forSearch = false, model = null, tier = null) {
   const vm = getVm(projectRoot, vmId)
   if (!vm) return { error: 'no_codex_vm' }
   const now = Date.now()
   const slot = forSearch ? summarizeCodexSearchSlot(vm, projectRoot, routing) : summarizeVm(vm, projectRoot, routing)
-  if (restrictedModel && !siwcAllowsServiceTier(slot, restrictedModel, 'ultrafast')) {
-    return { error: 'model_ultrafast_unavailable', model: restrictedModel }
-  }
+  if (tier && !siwcAllowsServiceTier(slot, model, tier)) return siwcSpeedError(model, tier)
   if (forSearch && (!hasCodexSearchCredential(slot, now) || openaiAuthBlock(slot))) return { error: 'credential_blocked' }
   if (forSearch && slot.schedulable === false && !isLeftoverQuotaScheduleOff(slot)) return { error: 'no_codex_vm' }
   return codexAdmissionBlock(slot, now, normalizeCodexRouting(routing.codex).quota)
+}
+
+async function checkSiwcSpeed(slots, model, tier, siwcOnly, siwc) {
+  if (!siwcOnly && !slots.some((slot) => slot.codex_siwc?.enabled)) return null
+  const candidates = slots.filter((slot) =>
+    (!siwcOnly || slot.codex_siwc?.enabled) && modelMatchesAllowlist(model, slot.allowed_models ?? slot.policy?.allowed_models))
+  const ready = candidates.filter((slot) => isCodexSlotReady(slot) && !slot.unschedulable)
+  const supports = (slot) => siwcAllowsServiceTier(slot, model, tier)
+  if (ready.some(supports)) return null
+  if (!isGptModelEnabled(String(model).split('/').at(-1)) && (siwcOnly || candidates.every((slot) => slot.codex_siwc?.enabled))) {
+    return { type: 'invalid_request_error', code: 'model_disabled', param: 'model', message: `基础模型 ${model} 已停用。` }
+  }
+  const unknown = ready.filter((slot) => slot.codex_siwc?.enabled && siwcCatalogSupportsTier(slot.codex_siwc, model, tier) === null)
+  const refreshed = await Promise.allSettled(unknown.map(async (slot) => {
+    await siwc.refreshModels(slot.id)
+    const binding = siwc.view(slot.id)
+    return binding.enabled && siwcCatalogSupportsTier(binding, model, tier)
+  }))
+  if (refreshed.some((r) => r.status === 'fulfilled' && r.value === true)) return null
+  if (refreshed.some((r) => r.status === 'rejected' || r.value === null)) {
+    return { type: 'api_error', code: 'siwc_catalog_unavailable', message: '暂时无法确认可访问账号的 SIWC 速度档位。' }
+  }
+  // Capacity and availability errors for a known eligible slot belong to the scheduler.
+  return candidates.some(supports) ? null : siwcSpeedError(model, tier)
 }
 
 /** Idle SOCKS / first hop 502 is retryable only before any SSE byte is committed. */
@@ -571,7 +596,6 @@ function validateCodexPreconditions({
   ownerScope,
   pinVmId,
   model,
-  serviceTier,
   protocol,
   res,
   json,
@@ -618,11 +642,6 @@ function validateCodexPreconditions({
       const response = json(res, 403, {
         error: { type: 'permission_error', code: 'key_group_mismatch', message: '此密钥不能调用 openai' },
       })
-      return { ok: false, response, scope, pin }
-    }
-    const restrictedModel = protocol === 'openai.search' ? null : siwcUltrafastModel(model, serviceTier)
-    if (restrictedModel && !siwcAllowsServiceTier(summarizeVm(vm, projectRoot), model, serviceTier)) {
-      const response = rejectCodexAdmission({ res, json, stats, logBag, picked: siwcUltrafastError(restrictedModel) })
       return { ok: false, response, scope, pin }
     }
     if (!codexSlotAllowsModel(vm, model, undefined, protocol)) {
@@ -825,9 +844,9 @@ export async function handleCodexProtocol({
       })
       .catch(() => {})
   }
+  const alias = resolveGptSpeedAlias(ctx.body?.model, { allowSiwc: true })
   let converted
   if (pfMode === 'go' && pfCompile) {
-    const alias = resolveGptSpeedAlias(ctx.body?.model)
     if (alias.kind === 'unavailable') {
       converted = { ok: false, code: alias.reason === 'base_disabled' ? 'model_disabled' : alias.errorCode }
     } else if (!pfCompile.ok) {
@@ -859,7 +878,7 @@ export async function handleCodexProtocol({
       converted = { ok: true, converted: pfCompile.mode !== 'passthrough', body: goBody }
     }
   } else {
-    converted = toCodexResponses(protocol, ctx.body, codex.convert)
+    converted = toCodexResponses(protocol, ctx.body, codex.convert, alias)
   }
   if (!converted.ok) {
     stats.errors++
@@ -950,7 +969,6 @@ export async function handleCodexProtocol({
     ownerScope,
     pinVmId,
     model: converted.body?.model,
-    serviceTier: converted.body?.service_tier,
     res,
     json,
     stats,
@@ -1026,21 +1044,13 @@ export async function handleCodexProtocol({
     preCheck.scope?.vm_pool_id ||
     VIRTUAL_POOL_IDS.codex
   const isManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
-  const serviceTier = normalizeServiceTier(converted.body.service_tier)
-  const restrictedModel = siwcUltrafastModel(converted.body.model, serviceTier)
-  if (!preCheck.pin && restrictedModel) {
-    const slots = codexScopedSlots(rt.inventoryVms ?? listVms(projectRoot), {
-      keyScope: preCheck.scope,
-      ownerScope: preCheck.owner,
-      poolAccess: effectivePoolAccess,
-      snapshot: rt.lastSnapshot,
-      pin: preCheck.pin,
-    }).filter((slot) => codexSlotAllowsModel(slot, converted.body.model))
-    // Capacity is checked separately; busy accounts keep their speed entitlement.
-    if (!slots.some((slot) => siwcAllowsServiceTier(slot, converted.body.model, serviceTier))) {
-      return rejectCodexAdmission({ res, json, stats, logBag, picked: siwcUltrafastError(restrictedModel) })
-    }
-  }
+  const speedTier = codexSpeedTier(converted.body.service_tier)
+  const serviceTier = speedTier || normalizeServiceTier(converted.body.service_tier)
+  const siwcOnly = ctx.siwcOnly || alias.siwcOnly || isAstraUltrafast(converted.body.model, speedTier)
+  const requestedAlias = ctx.requestedSpeedAlias || (alias.kind === 'tier' ? ctx.body.model : null)
+  const keyModels = effectivePoolAccess?.allowedModels?.length
+    ? effectivePoolAccess.allowedModels
+    : parseKeyAllowedModels(req.apiKeyRecord?.allowed_models)
   const resolvedAllowedNodeKeys =
     !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
       ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
@@ -1054,10 +1064,13 @@ export async function handleCodexProtocol({
     poolAccess: effectivePoolAccess,
     ownerScope: preCheck.owner,
     allowedNodeKeys: resolvedAllowedNodeKeys,
+    // Rust checks the wire model. Carry this one authorized alias through its exact-ID check.
+    ...(requestedAlias && keyModels.length && keyAllowsModel(keyModels, requestedAlias) &&
+      { allowedModels: [converted.body.model] }),
     nodeTypes: ['codex_vm'],
     model: String(converted.body?.model || ''),
     serviceTier,
-    ...(restrictedModel === 'gpt-6.2-astra' && { siwcOnly: true }),
+    ...(siwcOnly && { siwcOnly: true }),
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
@@ -1110,6 +1123,13 @@ export async function handleCodexProtocol({
     return [...keys]
   }
   const gone = clientGoneSignal(req, res)
+  const speedAdmission = (onlySiwc, exclusions) => {
+    const slots = codexScopedSlots(rt.inventoryVms ?? listVms(projectRoot), {
+      keyScope: preCheck.scope, ownerScope: preCheck.owner, poolAccess: effectivePoolAccess,
+      snapshot: rt.lastSnapshot, pin: preCheck.pin,
+    }).filter((vm) => !exclusions.includes(formatNodeKey('codex_vm', vm.id)))
+    return checkSiwcSpeed(slots, converted.body.model, speedTier, onlySiwc, siwc)
+  }
   const codexTimingAttempts = []
   const failoverBudget = codexFailoverBudget(routing)
   const sameRetryDelay = Number(routing?.failover?.same_account_retry_delay_ms)
@@ -1156,6 +1176,7 @@ export async function handleCodexProtocol({
     const excludeNodes = retryExclusions()
     const error = frame.response.error
     const advice = error.headers?.['retry-after'] ?? error.headers?.['Retry-After']
+    if (speedTier) await speedAdmission(true, excludeNodes)
     const preview = await rt.explainDispatch(
       { ...baseAcquireParams, siwcOnly: true, noQueue: true, excludeNodes },
       { signal: gone.signal },
@@ -1183,8 +1204,16 @@ export async function handleCodexProtocol({
   try {
     let acquired
     try {
+      const excludeNodes = retryExclusions()
+      if (speedTier) {
+        const denied = await speedAdmission(baseAcquireParams.siwcOnly, excludeNodes)
+        if (denied) {
+          if (retryRoute && denied.code !== 'siwc_catalog_unavailable') return rejectUnavailableRetry()
+          return rejectCodexAdmission({ res, json, stats, logBag, picked: denied })
+        }
+      }
       acquired = await rt.acquireNode(
-        { ...baseAcquireParams, attemptNo: 1, excludeNodes: retryExclusions() },
+        { ...baseAcquireParams, attemptNo: 1, excludeNodes },
         { signal: gone.signal },
       )
     } catch (err) {
@@ -1219,6 +1248,8 @@ export async function handleCodexProtocol({
       }
       const prevLeaseId = activeLeaseId
       try {
+        const excludeNodes = retryExclusions()
+        if (speedTier) await speedAdmission(!!siwcFailover || baseAcquireParams.siwcOnly, excludeNodes)
         const switched = await rt.switchNode(
           {
             release_lease_id: prevLeaseId,
@@ -1227,7 +1258,7 @@ export async function handleCodexProtocol({
               ...baseAcquireParams,
               ...(siwcFailover && { siwcOnly: true, noQueue: true }),
               attemptNo: attempts + 1,
-              excludeNodes: retryExclusions(),
+              excludeNodes,
             },
           },
           { signal: gone.signal },
@@ -1272,16 +1303,16 @@ export async function handleCodexProtocol({
       const wsSession = req._kinResponsesWs?.siwcSocket
       const useSiwcWs = useSiwc && wsSession && computedUpstreamTransport(routing) === 'prefer_websocket'
       if (wsSession && !useSiwcWs) wsSession.close()
-      const modeChanged = vm && (retryRoute || siwcFailover) && !useSiwc
-      const tierDenied = vm && restrictedModel &&
+      const modeChanged = vm && (baseAcquireParams.siwcOnly || siwcFailover) && !useSiwc
+      const tierDenied = vm && speedTier &&
         !siwcAllowsServiceTier(summarizeVm(vm, projectRoot, routing), converted.body.model, serviceTier)
       if (!vm || !isCodexVm(vm) || modeChanged || tierDenied) {
         if (tierDenied) {
-          last = { ok: false, status: 400, terminalState: 'rejected', body: { error: siwcUltrafastError(restrictedModel) } }
+          last = blockedCodexResult(siwcSpeedError(converted.body.model, speedTier))
           logBag.via = 'codex-siwc'
         }
         const report = tierDenied
-          ? { http_status: 400, error_class: 'request_protocol', error_signature: 'model_ultrafast_unavailable' }
+          ? { http_status: 400, error_class: 'request_protocol', error_signature: last.body.error.code }
           : modeChanged
             ? buildCodexFailureReport(blockedCodexResult({ error: 'siwc_mode_changed' }))
             : { http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' }
@@ -1466,6 +1497,7 @@ export async function handleCodexProtocol({
         outboundSessionId,
         sessionMode,
       )
+      if (useSiwc && speedTier) outboundBody.service_tier = speedTier
       const outboundHeaders = useSiwc ? {} : codexKernelHeaders(req.headers, outboundBody, session)
       if (captureOutbound) logBag.outbound_body = useSiwc ? null : outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
@@ -1482,7 +1514,7 @@ export async function handleCodexProtocol({
           const blocked = pelicanTestAdmission({ projectRoot, vmId: vm.id, model: outboundBody.model, routing })
           if (blocked) return blockedCodexResult({ error: blocked.code })
         }
-        const blocked = liveCodexAdmissionBlock(projectRoot, vm.id, routing, false, restrictedModel)
+        const blocked = liveCodexAdmissionBlock(projectRoot, vm.id, routing, false, outboundBody.model, speedTier)
         if (blocked) return blockedCodexResult(blocked)
         logBag.upstream_response_model = null
         if (useSiwc) {
@@ -1812,13 +1844,13 @@ export async function handleCodexProtocol({
       const usage = mergeUsage(preferredUsage === hopUsage ? streamedUsage : hopUsage, preferredUsage)
       const delivered = !policyRefusal && !conversionError && result?.ok
       logBag.upstream_service_tier = responseServiceTier
-      logBag.completed_billing_tier = useSiwc && result.ok && result.terminalState === 'verified'
+      logBag.completed_billing_tier = result.ok && result.terminalState === 'verified'
         ? completedBillingTier(result.body?.service_tier)
         : null
       const sentTier = normalizeServiceTier(outboundBody.service_tier)
-      logBag.siwc_allowance_multiplier = useSiwc && usage
-        ? siwcAllowanceMultiplier(outboundBody.model, logBag.completed_billing_tier ?? sentTier) : null
-      if (logBag.siwc_allowance_multiplier != null) logBag.upstream_model = outboundBody.model
+      logBag.subscription_billing_tier = usage ? normalizeOpenaiServiceTier(sentTier) ?? sentTier : null
+      logBag.subscription_allowance_multiplier = usage ? subscriptionAllowanceMultiplier(outboundBody.model, sentTier) : null
+      if (usage) logBag.upstream_model = outboundBody.model
       const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: sentTier } : usage)
       logBag.usage = logged
       const imageUsage =
@@ -1993,7 +2025,7 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      const localAdmissionChanged = ['credential_blocked', 'quota_exhausted', 'vm_stopped', 'siwc_mode_changed', 'model_ultrafast_unavailable'].includes(
+      const localAdmissionChanged = ['credential_blocked', 'quota_exhausted', 'vm_stopped', 'siwc_mode_changed', 'model_fast_unavailable', 'model_ultrafast_unavailable'].includes(
         result?.body?.error?.code,
       )
       if (!policyRefusal && (localAdmissionChanged || overloadBeforeDelivery || isCodexFailoverError(result))) {
@@ -2059,9 +2091,9 @@ export async function handleCodexProtocol({
 function rejectCodexAdmission({ res, json, stats, logBag, picked, model }) {
   stats.errors++
   logBag.error_code = picked.error || picked.code || 'no_codex_vm'
-  if (picked.code === 'model_ultrafast_unavailable') {
+  if (picked.param === 'service_tier' || picked.code === 'model_disabled' || picked.code === 'siwc_catalog_unavailable') {
     Object.assign(logBag, { via: 'codex-siwc', final_state: 'rejected', upstream_status: null, error_message: picked.message })
-    return json(res, 400, { error: picked })
+    return json(res, picked.code === 'siwc_catalog_unavailable' ? 503 : 400, { error: picked })
   }
   if (picked.error === 'credential_blocked') return json(res, 503, blockedCodexResult().body)
   if (picked.error === 'vm_stopped') {
