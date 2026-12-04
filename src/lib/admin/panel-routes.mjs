@@ -2991,7 +2991,6 @@ export function createPanelHandler(ctx) {
             routing: ctx.routingConfig,
             proxyPool,
             watchdog: ctx.kernelWatchdog,
-            poolScheduler: ctx.poolScheduler,
             bindSubscription,
             ops: ctx.slotMigrationOps,
           })
