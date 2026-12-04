@@ -1,7 +1,12 @@
 import { OFFICIAL_CLAUDE_CLI_UA } from '../identity/vm-identity.mjs'
 import { stripIllegalCacheControlFields } from '../protocol/cache-ttl.mjs'
 import { officialMessagesBody } from '../protocol/anthropic-messages.mjs'
-import { restoreToolNames, restoreToolNamesInSSELine } from '../protocol/anthropic-policy.mjs'
+import {
+  alignSamplingWithThinking,
+  restoreToolNames,
+  restoreToolNamesInSSELine,
+} from '../protocol/anthropic-policy.mjs'
+import { normalizeThinkingForModel, stripUnsupportedEffort } from '../protocol/thinking.mjs'
 import { prepareClassifierBody } from '../protocol/request-purpose.mjs'
 import { consumeClaudeSSEData } from '../protocol/convert.mjs'
 import { clientCancelledResult, isCompleteAssistantMessage, mapUpstreamError } from '../core/errors.mjs'
@@ -769,6 +774,10 @@ async function runApiAttemptBody({
       if (Object.keys(nextReasoning).length) body.reasoning = nextReasoning
       else delete body.reasoning
     }
+  } else if (!requestContext && !passthrough) {
+    body = stripUnsupportedEffort(body)
+    normalizeThinkingForModel(body)
+    body = alignSamplingWithThinking(body)
   }
   if (isOpenAI) body = appendOpenAiSystemPrompt(body, openAiSystemPrompt)
   if (requestContext) Object.assign(body, prepareClassifierBody(body))

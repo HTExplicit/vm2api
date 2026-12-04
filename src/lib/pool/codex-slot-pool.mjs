@@ -405,11 +405,7 @@ export function classifyCodexFailure(
     })
   }
 
-  if (
-    status === 429 ||
-    /usage_limit_reached/.test(code) ||
-    CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
-  ) {
+  if (status === 429 || /usage_limit_reached/.test(code) || CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)) {
     const isUsageLimit = code === 'usage_limit_reached' || CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
     return attachFailureDecision({
       ...base,
@@ -431,10 +427,11 @@ export function classifyCodexFailure(
     status === 503 &&
     (['no_capacity', 'overloaded', 'server_is_overloaded'].includes(code) ||
       /^(siwc_(catalog_unavailable|refresh_pending|mode_changed|unavailable|upstream_error)|subscription_sharing_.*_unavailable)$/.test(code) ||
-      /server_error|provider_error/i.test(code))
+      /server_error|provider_error|upstream_error|overloaded_error|internal_error/i.test(code))
   const is5xxFailover =
     (status === 500 || status === 502 || status === 504) &&
-    (code === '' || /server_error|provider_error|upstream_error|overloaded_error|internal_error/i.test(code))
+    (code === '' ||
+      /server_error|provider_error|upstream_error|overloaded_error|server_is_overloaded|internal_error/i.test(code))
   const isTokenCodeFailover = /usage_limit_reached|upstream_auth|no_credential|sticky_unavailable/.test(code)
   const isServer503Same =
     status === 503 &&

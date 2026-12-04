@@ -884,40 +884,40 @@ export class UsageLogsRepo {
     let still_unpriced = 0
     let delta_usd = 0
     const updates = []
-      for (const r of rows) {
-        const model = r.upstream_model || r.model || r.requested_model
-        const priced = costColumnsFromUsage(
-          this._usageForPrice(r),
-          model,
-          this._imageForPrice(r),
-          Date.parse(r.created_at),
-          r.siwc_allowance_multiplier,
-        )
+    for (const r of rows) {
+      const model = r.upstream_model || r.model || r.requested_model
+      const priced = costColumnsFromUsage(
+        this._usageForPrice(r),
+        model,
+        this._imageForPrice(r),
+        Date.parse(r.created_at),
+        { via: r.via, siwcAllowanceMultiplier: r.siwc_allowance_multiplier },
+      )
       const nextPricingModel = priced.pricing_model ?? UNPRICED_MODEL
       const nextLongContext = priced.long_context == null ? null : priced.long_context ? 1 : 0
-        const same =
-          (r.input_cost ?? null) === (priced.input_cost ?? null) &&
-          (r.output_cost ?? null) === (priced.output_cost ?? null) &&
-          (r.cache_read_cost ?? null) === (priced.cache_read_cost ?? null) &&
-          (r.cache_creation_cost ?? null) === (priced.cache_creation_cost ?? null) &&
-          (r.web_search_cost ?? null) === (priced.web_search_cost ?? null) &&
-          (r.image_cost ?? null) === (priced.image_cost ?? null) &&
-          (r.advisor_cost ?? null) === (priced.advisor_cost ?? null) &&
-          (r.total_cost ?? null) === (priced.total_cost ?? null) &&
-          (r.pricing_model ?? null) === (priced.pricing_model ?? null) &&
-          (r.price_source ?? null) === (priced.price_source ?? null) &&
-          (r.price_version ?? null) === (priced.price_version ?? null) &&
-          (r.long_context ?? null) === (priced.long_context ?? null)
-        if (priced.pricing_model === UNPRICED_MODEL || priced.total_cost == null) still_unpriced += 1
-        if (!same) {
-          changed += 1
-          delta_usd +=
-            (Number(priced.total_cost) || 0) - (Number.isFinite(Number(r.total_cost)) ? Number(r.total_cost) : 0)
-        }
+      const same =
+        (r.input_cost ?? null) === (priced.input_cost ?? null) &&
+        (r.output_cost ?? null) === (priced.output_cost ?? null) &&
+        (r.cache_read_cost ?? null) === (priced.cache_read_cost ?? null) &&
+        (r.cache_creation_cost ?? null) === (priced.cache_creation_cost ?? null) &&
+        (r.web_search_cost ?? null) === (priced.web_search_cost ?? null) &&
+        (r.image_cost ?? null) === (priced.image_cost ?? null) &&
+        (r.advisor_cost ?? null) === (priced.advisor_cost ?? null) &&
+        (r.total_cost ?? null) === (priced.total_cost ?? null) &&
+        (r.pricing_model ?? null) === (priced.pricing_model ?? null) &&
+        (r.price_source ?? null) === (priced.price_source ?? null) &&
+        (r.price_version ?? null) === (priced.price_version ?? null) &&
+        (r.long_context ?? null) === (priced.long_context ?? null)
+      if (priced.pricing_model === UNPRICED_MODEL || priced.total_cost == null) still_unpriced += 1
+      if (!same) {
+        changed += 1
+        delta_usd +=
+          (Number(priced.total_cost) || 0) - (Number.isFinite(Number(r.total_cost)) ? Number(r.total_cost) : 0)
+      }
       const needsWrite = writeActualCost || !same || (r.pricing_model ?? null) !== nextPricingModel
       if (!needsWrite) continue
-          const parsedRate = r.rate_multiplier == null ? 1 : Number(r.rate_multiplier)
-          const rate = Number.isFinite(parsedRate) ? parsedRate : 1
+      const parsedRate = r.rate_multiplier == null ? 1 : Number(r.rate_multiplier)
+      const rate = Number.isFinite(parsedRate) ? parsedRate : 1
       const actual = writeActualCost ? (priced.total_cost == null ? null : priced.total_cost * rate) : undefined
       updates.push({
         id: String(r.id),
@@ -1032,7 +1032,7 @@ export class UsageLogsRepo {
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
              rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
-             speed, protocol, image_model, image_usage,
+             speed, protocol, via, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
              price_source, price_version, long_context
@@ -1055,7 +1055,7 @@ export class UsageLogsRepo {
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
                rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
-               speed, protocol, image_model, image_usage,
+               speed, protocol, via, image_model, image_usage,
                advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
                web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
                price_source, price_version, long_context
@@ -1095,7 +1095,7 @@ export class UsageLogsRepo {
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
              rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
-             speed, protocol, image_model, image_usage,
+             speed, protocol, via, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
              price_source, price_version, long_context
@@ -1161,7 +1161,7 @@ export class UsageLogsRepo {
         SELECT id, created_at, model, upstream_model, requested_model,
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, speed, protocol, image_model, image_usage,
+               rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
                advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
                web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
                price_source, price_version, long_context
