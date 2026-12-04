@@ -1699,7 +1699,7 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   dbNoSlotIdent.exec(`
     CREATE TABLE usage_logs (
       id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, upstream_type TEXT,
-      status INTEGER, upstream_status INTEGER, error_code TEXT, total_cost REAL
+      status INTEGER, upstream_status INTEGER, error_code TEXT, total_cost REAL, final_state TEXT
     );
     CREATE TABLE request_attempts (
       id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, attempt_no INTEGER,
@@ -1710,13 +1710,13 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   const sinceIso = '2026-12-02T16:00:00.000Z'
   // Custom model names routed via API channels attributed via upstream_type
   dbNoSlotIdent
-    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`)
     .run('u1', '2026-12-03T03:59:30.000Z', 'channel:oai-1', 'deepseek-r1', 'openai', 200, 200, null, 1.25)
   dbNoSlotIdent
-    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`)
     .run('u2', '2026-12-03T03:59:40.000Z', 'channel:gem-1', 'custom-flash', 'gemini', 200, 200, null, 0.75)
   dbNoSlotIdent
-    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`)
     .run('u3', '2026-12-03T03:59:50.000Z', 'vm-01', 'claude-sonnet-4-6', 'anthropic', 400, 400, null, 0.5)
   dbNoSlotIdent
     .prepare(
