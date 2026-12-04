@@ -4,7 +4,6 @@
  * input_tokens excludes cache read/write.
  */
 import { extractOpenaiUsage, isOpenaiWireUsage, openaiCacheWrite12h } from '../protocol/openai-usage.mjs'
-import { gpt62SpeedModelId } from '../protocol/gpt-ids.mjs'
 import { scaleRates } from './builtin-rates.mjs'
 import { resolvePrice } from './price-catalog.mjs'
 
@@ -42,11 +41,17 @@ export function usageAtBillingTier(usage, completedTier) {
   return completedTier ? { ...usage, service_tier: completedTier } : usage
 }
 
-const SIWC_SPEED_MULTIPLIERS = { standard: 1, fast: 2, ultrafast: 6 }
+const GPT62_SIWC_RATES = { standard: 1, fast: 2, ultrafast: 6 }
+export const SIWC_ALLOWANCE_RATES = new Map([
+  ['gpt-6.2-sol', GPT62_SIWC_RATES],
+  ['gpt-6.2-astra', GPT62_SIWC_RATES],
+  ['gpt-6-astra', { ultrafast: 8 }],
+  ['gpt-6.1-sol', { ultrafast: 8 }],
+])
 
 export function siwcAllowanceMultiplier(model, tier) {
-  if (!gpt62SpeedModelId(model)) return null
-  return SIWC_SPEED_MULTIPLIERS[normalizeOpenaiServiceTier(tier)] ?? null
+  const rates = SIWC_ALLOWANCE_RATES.get(String(model || '').split('/').at(-1).trim().toLowerCase())
+  return rates?.[normalizeOpenaiServiceTier(tier)] ?? null
 }
 
 export function shanghaiDay(d = new Date()) {

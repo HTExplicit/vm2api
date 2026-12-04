@@ -70,7 +70,7 @@ import { fingerprintRequest } from './client-fingerprint.mjs'
 import { validateOfficialModel } from './models.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
 import { isAstraUltrafast } from './gpt-ids.mjs'
-import { siwcUltrafastError } from '../pool/codex-slot-pool.mjs'
+import { siwcSpeedError } from '../vm/codex-siwc-store.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
@@ -2308,7 +2308,7 @@ export function createHandleProtocol(deps) {
     }
     let want1m = hasClaudeCode1mSuffix(inbound?.model) || hasClaudeCode1mSuffix(ctx.body?.model)
     const modelRewrite =
-      inferenceBackend === 'api' ? { ok: true } : applyCodexInboundModelRewrite(ctx.body, getRouting() || {})
+      inferenceBackend === 'api' ? { ok: true } : applyCodexInboundModelRewrite(ctx.body, getRouting() || {}, { allowSiwc: true })
     if (!modelRewrite.ok) {
       stats.errors++
       const errorResult = makeError({
@@ -2323,14 +2323,15 @@ export function createHandleProtocol(deps) {
       return json(res, errorResult.status, errorResult.body)
     }
     if (modelRewrite.mapped) {
-      ctx = { ...ctx, body: modelRewrite.body }
+      ctx = { ...ctx, body: modelRewrite.body, siwcOnly: modelRewrite.siwcOnly === true,
+        ...(modelRewrite.serviceTier && { requestedSpeedAlias: modelRewrite.requestedModel }) }
       logBag.upstream_model = modelRewrite.upstreamModel || null
     }
     // Pick through the caller's catalog before validating protocol-specific fields.
     // Account retries reuse this first choice and reselect within the same scope.
     if (inferenceBackend === 'api') ctx = applyIntercept(cfg.intercept.rules, 'before_upstream', ctx)
     if (inferenceBackend === 'api' && (astraSiwcOnly || isAstraUltrafast(ctx.body?.model, ctx.body?.service_tier))) {
-      const error = siwcUltrafastError('gpt-6.2-astra')
+      const error = siwcSpeedError('gpt-6.2-astra', 'ultrafast')
       stats.errors++
       Object.assign(logBag, { via: 'api-kernel', attempt_count: 0, final_state: 'rejected', error_code: error.code, error_message: error.message })
       return json(res, 400, { error })
@@ -2709,7 +2710,7 @@ export function createHandleProtocol(deps) {
         logBag.upstream_model = route.target
       }
       if (inferenceBackend === 'api') {
-        if (isAstraUltrafast(ctx.body?.model, ctx.body?.service_tier)) return unavailable()
+        if (ctx.siwcOnly || isAstraUltrafast(ctx.body?.model, ctx.body?.service_tier)) return unavailable()
         if (apiScope.endpointId && route.kind === 'endpoint' && route.target !== apiScope.endpointId)
           return unavailable()
         if (

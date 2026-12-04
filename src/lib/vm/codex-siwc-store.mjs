@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { decodeJwtPayload } from '../oauth/openai-jwt.mjs'
+import { codexSpeedTier } from '../protocol/gpt-ids.mjs'
 import { atomicWriteJson, readJsonCached } from './vm-file.mjs'
 
 export const SIWC_CREDENTIAL_FILE = 'codex-siwc.json'
@@ -38,6 +39,28 @@ export function sameSiwcOwner(left, right) {
 
 export function siwcModelAvailable(models, model) {
   return !models || !model || models.some((entry) => entry.id === String(model).split('/').at(-1))
+}
+
+// null means a legacy or missing catalog still needs its first successful refresh.
+export function siwcCatalogSupportsTier(binding, model, tier) {
+  if (!binding || binding.bound === false) return false
+  const entry = binding.models?.find((row) => row.id === String(model).split('/').at(-1))
+  const catalog = entry?.catalog
+  if (binding.models_fetched_at == null && (!Array.isArray(catalog?.service_tiers) || catalog.supported_in_api == null)) {
+    return null
+  }
+  if (!entry?.visible || catalog?.supported_in_api !== true) return false
+  return catalog.service_tiers?.some((item) => codexSpeedTier(item.id) === tier) === true
+}
+
+export function siwcSpeedError(model, tier) {
+  const speed = tier === 'priority' ? 'Fast' : 'Ultrafast'
+  return {
+    type: 'invalid_request_error',
+    code: 'model_' + speed.toLowerCase() + '_unavailable',
+    param: 'service_tier',
+    message: `可访问的账号目录没有为 ${model} 开放 ${speed}。`,
+  }
 }
 
 export function siwcRefreshDue(record) {
@@ -89,5 +112,6 @@ export function summarizeCodexSiwc(record, owner, now = Date.now()) {
       },
     }),
     models: bound ? record.models || null : null,
+    models_fetched_at: bound ? record.models_fetched_at ?? null : null,
   }
 }

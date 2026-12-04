@@ -1176,7 +1176,7 @@ export async function runVmTestChat(opts = {}) {
   push('info', `模型 ${model}`)
 
   if (codex) {
-    const alias = resolveGptSpeedAlias(model)
+    const alias = resolveGptSpeedAlias(model, { allowSiwc: !!siwc })
     if (alias.kind === 'unavailable') {
       push('error', `模型不可用: ${model}`)
       return done({

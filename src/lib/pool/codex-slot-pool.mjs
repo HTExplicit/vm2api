@@ -5,10 +5,10 @@
  * All OpenAI/Codex slot selection, tier ranking, SWRR, sticky routing, and
  * session serialization are delegated solely to Rust `kin-scheduler`.
  */
-import { gpt62SpeedModelId, isAstraUltrafast } from '../protocol/gpt-ids.mjs'
+import { codexSpeedTier, isAstraUltrafast } from '../protocol/gpt-ids.mjs'
+import { isGptModelEnabled } from '../protocol/gpt-model-policy.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
-import { normalizeCodexSubscriptionPlan } from '../vm/codex-slot.mjs'
-import { siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
+import { siwcCatalogSupportsTier, siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
 import {
   extraToCodexSnapshot,
   extractCodexWindows,
@@ -191,39 +191,11 @@ export function codexAccountStatus(vm, now = Date.now(), policy = null) {
   return 'normal'
 }
 
-const WORKSPACE_ULTRAFAST_PLANS = new Set([
-  'enterprise', 'ent26', 'enterprise_cbp_automation', 'enterprise_cbp_usage_based', 'hc', 'business',
-  'edu', 'education', 'edu_plus', 'edu_pro',
-])
-
-export function siwcUltrafastModel(model, serviceTier) {
-  if (isAstraUltrafast(model, serviceTier)) return 'gpt-6.2-astra'
-  if (String(serviceTier || '').trim().toLowerCase() !== 'ultrafast') return null
-  return gpt62SpeedModelId(model)
-}
-
 export function siwcAllowsServiceTier(vm, model, serviceTier) {
-  const id = siwcUltrafastModel(model, serviceTier)
-  if (!id) return true
-  if (!vm?.codex_siwc?.enabled) return id !== 'gpt-6.2-astra'
-  const plan = normalizeCodexSubscriptionPlan(vm.plan_type || vm.chatgpt_plan_type)?.toLowerCase()
-  if (plan === 'promax') return true
-  if (id === 'gpt-6.2-astra') return false
-  if (plan === 'pro') return true
-  if (!WORKSPACE_ULTRAFAST_PLANS.has(plan)) return false
-  const entry = vm.codex_siwc.models?.find((row) => row.id === id)
-  return entry?.catalog?.service_tiers?.some((tier) => tier.id === 'ultrafast') === true
-}
-
-export function siwcUltrafastError(model) {
-  return {
-    type: 'invalid_request_error',
-    code: 'model_ultrafast_unavailable',
-    param: 'service_tier',
-    message: model === 'gpt-6.2-astra'
-      ? 'Astra Ultrafast 需要授权池内的 Pro 500 SIWC 槽位。'
-      : 'Sol Ultrafast 需要 Pro 200、Pro 500，或账号目录明确支持该档位的 Enterprise/Edu SIWC 槽位。',
-  }
+  const tier = codexSpeedTier(serviceTier)
+  if (!tier) return true
+  if (!vm?.codex_siwc?.enabled) return !isAstraUltrafast(model, tier)
+  return isGptModelEnabled(String(model).split('/').at(-1)) && siwcCatalogSupportsTier(vm.codex_siwc, model, tier) === true
 }
 
 /** Panel allowlist, account catalog and subscription speed entitlement. */

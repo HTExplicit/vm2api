@@ -32,6 +32,7 @@ const DYNAMIC_CLIENT = 'dynamic_agent_client'
 const PLAN_SCOPE = 'chatgpt.tokens.use.direct'
 const SCOPES = 'openid profile email offline_access resource.invoke ' + PLAN_SCOPE
 const BIND_TTL = 5 * 60_000
+const CATALOG_INTERVAL_MS = 10 * 60_000
 const RENEWAL_BACKOFF_START = 30_000
 const RENEWAL_BACKOFF_MAX = 5 * 60_000
 const REJECTED_GRANTS = new Set([
@@ -206,8 +207,8 @@ function tokenFields(payload, now, previous = {}) {
 
 /** One control-plane owner for each slot's SIWC grant, including across restart. */
 export class CodexSiwcService {
-  constructor({ projectRoot, getVm, proxyPool, fetchImpl = fetch, now = Date.now, responsesUrl = SIWC_RESOURCE + '/responses' }) {
-    Object.assign(this, { projectRoot, getVm, proxyPool, fetchImpl, now, responsesUrl })
+  constructor({ projectRoot, getVm, proxyPool, fetchImpl = fetch, now = Date.now, onBindingChanged, responsesUrl = SIWC_RESOURCE + '/responses' }) {
+    Object.assign(this, { projectRoot, getVm, proxyPool, fetchImpl, now, onBindingChanged, responsesUrl })
     this.attempts = new Map()
     this.refreshes = new Map()
     this.catalogs = new Map()
@@ -410,6 +411,7 @@ export class CodexSiwcService {
           revision: randomUUID(),
           ...fields,
         })
+        this.onBindingChanged?.(vmId, this.view(vmId))
         this.clearSiwcHold(vmId)
       })
     } finally {
@@ -423,19 +425,22 @@ export class CodexSiwcService {
     if (openAIAccountHold(vmId)?.reason === 'siwc_rate_limited') clearOpenAIAccountHold(vmId)
   }
 
-  setEnabled(vmId, enabled) {
-    return this.locked(vmId, () => {
+  async setEnabled(vmId, enabled) {
+    const activated = await this.locked(vmId, () => {
       const { owner } = this.slot(vmId)
       const record = this.read(vmId)
       if (enabled && !summarizeCodexSiwc(record, owner, this.now())?.has_token) throw needSignIn()
       this.cancel(vmId)
       if (record) this.write(vmId, { ...record, enabled })
+      if (record && enabled !== record.enabled) this.onBindingChanged?.(vmId, this.view(vmId))
       if (!enabled) {
         this.retireInferenceExit(vmId)
         this.clearSiwcHold(vmId)
       }
-      return this.view(vmId)
+      return enabled && !record?.enabled
     })
+    if (activated) await this.refreshModels(vmId).catch(() => {})
+    return this.view(vmId)
   }
 
   unbind(vmId) {
@@ -446,6 +451,7 @@ export class CodexSiwcService {
       if (record) {
         const { host_id, owner, client_id, siwc_subject } = record
         this.write(vmId, { host_id, owner, client_id, siwc_subject, enabled: false, state: 'unbound' })
+        this.onBindingChanged?.(vmId, this.view(vmId))
       }
       this.retireInferenceExit(vmId)
       this.clearSiwcHold(vmId)
@@ -599,15 +605,19 @@ export class CodexSiwcService {
   }
 
   refreshModels(vmId) {
+    const revision = this.read(vmId)?.revision
     const pending = this.catalogs.get(vmId)
-    if (pending) return pending
-    const lookup = this.fetchModels(vmId).finally(() => this.catalogs.delete(vmId))
-    this.catalogs.set(vmId, lookup)
+    if (pending && pending.revision === revision) return pending.lookup
+    const lookup = this.fetchModels(vmId, revision).finally(() => {
+      if (this.catalogs.get(vmId)?.lookup === lookup) this.catalogs.delete(vmId)
+    })
+    this.catalogs.set(vmId, { revision, lookup })
     return lookup
   }
 
-  async fetchModels(vmId) {
+  async fetchModels(vmId, revision = this.read(vmId)?.revision) {
     const record = await this.access(vmId, { enabled: false })
+    if (record.revision !== revision) throw needSignIn()
     const response = await this.request(vmId, SIWC_RESOURCE + '/models', {
       headers: { authorization: 'Bearer ' + record.access_token },
       signal: AbortSignal.timeout(15_000),
@@ -622,19 +632,32 @@ export class CodexSiwcService {
         id: row.slug,
         name: row.display_name || row.slug,
         visible: row.visibility === 'list',
-        catalog: sanitizeCodexCatalogMetadata(row),
+        catalog: sanitizeCodexCatalogMetadata(row, { siwc: true }),
       }))
+    if (!catalog.length) {
+      throw issue('siwc_catalog_unavailable', '该账号的 SIWC 模型目录没有可用条目。', 503)
+    }
     return this.locked(vmId, () => {
       const current = this.read(vmId)
       if (current?.revision !== record.revision || !sameSiwcOwner(current.owner, this.slot(vmId).owner)) {
         throw needSignIn()
       }
-      this.write(vmId, { ...current, models: catalog })
+      this.write(vmId, { ...current, models: catalog, models_fetched_at: this.now() })
+      this.onBindingChanged?.(vmId, this.view(vmId))
       return catalog
     })
   }
 
   startMaintenance(listSlots) {
+    const updateCatalogs = (initial) => {
+      for (const vm of listSlots()) {
+        const binding = vm.codex_siwc
+        if (vm.status === 'disabled' || vm.status === 'stopped' || vm.runtime?.stopped || !binding?.enabled || !binding.has_token) continue
+        if (!initial || binding.models_fetched_at == null || this.now() - binding.models_fetched_at >= CATALOG_INTERVAL_MS) {
+          void this.refreshModels(vm.id).catch(() => {})
+        }
+      }
+    }
     const tick = () => {
       for (const vm of listSlots()) {
         if (vm.codex_siwc?.has_refresh && vm.status !== 'disabled') {
@@ -643,11 +666,14 @@ export class CodexSiwcService {
       }
     }
     this.timer = setInterval(tick, 30_000).unref()
+    this.catalogTimer = setInterval(() => updateCatalogs(false), CATALOG_INTERVAL_MS).unref()
     tick()
+    updateCatalogs(true)
   }
 
   stopMaintenance() {
     clearInterval(this.timer)
+    clearInterval(this.catalogTimer)
   }
 
   cancelBindings() {

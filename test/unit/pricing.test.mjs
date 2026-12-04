@@ -38,7 +38,13 @@ test('GPT-6.2 SIWC rates scale the Standard context band once, with disjoint rea
     assert.equal(calculateCost(spoof, model, duringPromo).rates.input, input * 3)
     assert.equal(calculateCost(spoof, model, Date.parse('2027-03-02')).rates.input, input * 6)
   }
-  assert.equal(siwcAllowanceMultiplier('gpt-6.1-sol', 'ultrafast'), null)
+  for (const [model, input] of [['gpt-6-astra', 10], ['gpt-6.1-sol', 2]]) {
+    const usage = { service_tier: 'ultrafast', input_tokens: 2000 }
+    assert.equal(siwcAllowanceMultiplier(model, 'ultrafast'), 8)
+    assert.equal(calculateCost(usage, model, duringPromo, 8).rates.input, input * 8)
+    assert.equal(calculateCost(usage, model, duringPromo).rates.input, input * 6)
+    assert.equal(siwcAllowanceMultiplier(model, 'priority'), null)
+  }
   assert.equal(siwcAllowanceMultiplier('gpt-6.2-sol', 'flex'), null)
 })
 

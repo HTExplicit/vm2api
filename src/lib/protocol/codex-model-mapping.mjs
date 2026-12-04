@@ -58,7 +58,7 @@ export function normalizeCodexModelMappings(raw) {
   return merged
 }
 
-export function validateCodexModelMappingTarget(target) {
+export function validateCodexModelMappingTarget(target, options) {
   const id = String(target || '').trim()
   if (!id || !isGptSeriesId(id)) {
     return {
@@ -67,7 +67,7 @@ export function validateCodexModelMappingTarget(target) {
       message: `model mapping target '${id || ''}' must be an enabled GPT chat model id`,
     }
   }
-  const alias = resolveGptSpeedAlias(id)
+  const alias = resolveGptSpeedAlias(id, options)
   if (alias.kind === 'unavailable') {
     return {
       ok: false,
@@ -76,7 +76,8 @@ export function validateCodexModelMappingTarget(target) {
     }
   }
   if (alias.kind === 'tier')
-    return { ok: true, target: alias.base, service_tier: alias.service_tier, alias: alias.alias }
+    return { ok: true, target: alias.base, service_tier: alias.service_tier, alias: alias.alias,
+      ...(alias.siwcOnly && { siwcOnly: true }) }
   const actual = alias.kind === 'actual' ? alias.model : id
   if (!isGptModelEnabled(actual)) {
     return {
@@ -116,7 +117,7 @@ export function validateCodexModelMappingsPatch(raw, path = 'codex.model_mapping
     if (typeof value !== 'string' || !value.trim()) {
       throw typedError(`${path}.${alias} 必须是字符串、null 或空字符串`, 'invalid_codex_model_mappings')
     }
-    const check = validateCodexModelMappingTarget(value.trim())
+    const check = validateCodexModelMappingTarget(value.trim(), { allowSiwc: true })
     if (!check.ok) throw typedError(`${path}.${alias}: ${check.message}`, check.code)
   }
 }
@@ -138,7 +139,7 @@ function rewriteModelField(model, upstreamId) {
 /**
  * @returns {{ ok: true, body: object, mapped?: boolean, requestedModel?: string, upstreamModel?: string | null } | { ok: false, code: string, message: string }}
  */
-export function applyCodexInboundModelRewrite(body, routing = {}) {
+export function applyCodexInboundModelRewrite(body, routing = {}, options) {
   if (!body || typeof body !== 'object') return { ok: true, body: body || {} }
   const model = body.model
   if (typeof model !== 'string' || !model.trim()) return { ok: true, body }
@@ -146,7 +147,7 @@ export function applyCodexInboundModelRewrite(body, routing = {}) {
   const mappings = normalizeCodexModelMappings(codex?.model_mappings)
   const target = mappingLookup(mappings, model)
   const requestedModel = model.trim()
-  const alias = target == null ? resolveGptSpeedAlias(requestedModel) : null
+  const alias = target == null ? resolveGptSpeedAlias(requestedModel, options) : null
   if (target == null && alias?.kind === 'unavailable') {
     return {
       ok: false,
@@ -157,7 +158,7 @@ export function applyCodexInboundModelRewrite(body, routing = {}) {
   if (target == null && alias?.kind !== 'tier') {
     return { ok: true, body, requestedModel, upstreamModel: null, mapped: false }
   }
-  const validated = validateCodexModelMappingTarget(target == null ? requestedModel : target)
+  const validated = validateCodexModelMappingTarget(target == null ? requestedModel : target, options)
   if (!validated.ok) return validated
   const upstreamModel = validated.target
   const nextBody = { ...body, model: rewriteModelField(model, upstreamModel) }
@@ -169,5 +170,6 @@ export function applyCodexInboundModelRewrite(body, routing = {}) {
     requestedModel,
     upstreamModel,
     serviceTier: validated.service_tier || null,
+    ...(validated.siwcOnly && { siwcOnly: true }),
   }
 }

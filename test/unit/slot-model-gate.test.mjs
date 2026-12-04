@@ -11,6 +11,17 @@ import {
   normalizeAllowedModels,
 } from '../../src/lib/pool/slot-model-gate.mjs'
 import { persistAllowedModels, summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
+import { resetGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
+
+test('the pinned probe gate uses the SIWC catalog even with native aliases disabled', (t) => {
+  t.after(resetGptModelPolicy)
+  const base = 'gpt-6.1-sol'
+  saveGptModelPolicy({ models: { [base]: { enabled: true, expose_fast: false, expose_ultrafast: false } } })
+  const vm = { platform: 'openai', codex_siwc: { enabled: true, models_fetched_at: Date.now(),
+    models: [{ id: base, visible: true, catalog: { supported_in_api: true, service_tiers: [{ id: 'priority' }] } }] } }
+  assert.deepEqual(slotAllowsModel({ vm, model: base + '-fast' }), { ok: true })
+  assert.deepEqual(slotAllowsModel({ vm, model: base + '-ultrafast' }), { ok: false, reason: 'model_ultrafast_unavailable' })
+})
 
 test('empty allowlist inherits all models', () => {
   assert.equal(normalizeAllowedModels(null), null)

@@ -121,6 +121,15 @@ test('Ultrafast price overrides are resolved independently of the builtin promot
   assert.equal(resolvePrice(model, during + 1).price.modes.ultrafast.output, FULL.output)
 })
 
+test('the SIWC panel shows the verified model-specific Ultrafast allowance rates', () => {
+  const rows = buildPricing().siwc_allowance_rates.filter((row) => row.tier === 'ultrafast' && row.above === null)
+  for (const [model, multiplier] of [['gpt-6.2-sol', 6], ['gpt-6.2-astra', 6], ['gpt-6.1-sol', 8], ['gpt-6-astra', 8]]) {
+    const row = rows.find((entry) => entry.model === model)
+    assert.equal(row.multiplier, multiplier)
+    assert.equal(row.rates.output, resolvePrice(model).price.output * multiplier)
+  }
+})
+
 test('SIWC panel and charges agree for materialized models.dev writes and Standard rate overrides', async () => {
   const model = 'gpt-6.2-sol'
   await syncModelsDev({ fetchImpl: async () => jsonResponse({ openai: { models: {

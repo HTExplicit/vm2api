@@ -34,9 +34,8 @@ export function stripCodexIdentity(body = {}) {
   return next
 }
 
-function normalizeSpeedAliasBody(body = {}) {
+function normalizeSpeedAliasBody(body = {}, alias = resolveGptSpeedAlias(body?.model)) {
   if (!body || typeof body !== 'object') return { ok: true, body }
-  const alias = resolveGptSpeedAlias(body.model)
   if (alias.kind === 'unavailable') {
     return { ok: false, code: alias.reason === 'base_disabled' ? 'model_disabled' : alias.errorCode }
   }
@@ -423,9 +422,9 @@ export function anthropicToCodexResponses(body = {}) {
   })
 }
 
-export function toCodexResponses(protocol, body, convert = {}) {
+export function toCodexResponses(protocol, body, convert = {}, alias) {
   const stripped = stripCodexIdentity(body)
-  const fast = normalizeSpeedAliasBody(stripped)
+  const fast = normalizeSpeedAliasBody(stripped, alias)
   if (!fast.ok) return fast
   const normalized = fast.body
   if (protocol === 'openai.responses') {

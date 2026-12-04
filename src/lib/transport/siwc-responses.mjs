@@ -1,5 +1,6 @@
 import { mergeCompletedResponseItems } from '../protocol/codex-convert.mjs'
-import { sameSiwcOwner, siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
+import { sameSiwcOwner, siwcCatalogSupportsTier, siwcModelAvailable, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
+import { codexSpeedTier } from '../protocol/gpt-ids.mjs'
 import { isOpenAIResponsesCommitEvent, readApiSseLines } from '../pool/api-protocol.mjs'
 import { parseSseDataLine } from '../protocol/stream-keepalive.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
@@ -118,6 +119,8 @@ export function siwcRequestProblem(body, nativeOnly = false) {
 
 function prepareSiwcBody(body, outboundSessionId) {
   const next = { ...body, model: String(body.model).split('/').at(-1), stream: true, store: false }
+  const tier = codexSpeedTier(next.service_tier)
+  if (tier) next.service_tier = tier
   if (typeof next.prompt_cache_key !== 'string' || !next.prompt_cache_key.trim()) {
     if (outboundSessionId) next.prompt_cache_key = outboundSessionId
     else delete next.prompt_cache_key
@@ -359,7 +362,10 @@ export async function streamSiwcResponses({
     }
     combined.throwIfAborted()
     used = await waitForShared(siwc.access(vmId), combined)
-    const models = used.models || (await waitForShared(siwc.refreshModels(vmId), combined))
+    const sourceBody = envelope?.body || body
+    const tier = codexSpeedTier(sourceBody.service_tier)
+    const needsCatalog = !used.models || (tier && siwcCatalogSupportsTier(used, sourceBody.model, tier) === null)
+    const models = needsCatalog ? await waitForShared(siwc.refreshModels(vmId), combined) : used.models
     if (!siwcModelAvailable(models, body.model))
       return failure(400, 'model_not_allowed', '此 SIWC 账号的模型目录不包含所选模型。')
     const state = await ensureRedaction(routing || {}, { projectRoot: siwc.projectRoot })
@@ -371,6 +377,10 @@ export async function streamSiwcResponses({
     const checkBinding = () => {
       combined.throwIfAborted()
       siwc.assertInUse(vmId, used)
+      if (tier && !siwcCatalogSupportsTier(siwc.read(vmId), sourceBody.model, tier)) {
+        const denial = siwcSpeedError(sourceBody.model, tier)
+        throw Object.assign(new Error(denial.message), { denial })
+      }
     }
     checkBinding()
     if (excludedSiwcOwners?.some((owner) => sameSiwcOwner(owner, used.owner))) {
@@ -544,6 +554,10 @@ export async function streamSiwcResponses({
     )
   } catch (error) {
     wsSession?.close()
+    if (error.denial) {
+      return result({ ok: false, status: 400, committed: false, admissionBlocked: true,
+        terminalState: 'rejected', upstreamSent, body: { error: error.denial } })
+    }
     const committed = turn?.committed === true
     return result(
       failure(

@@ -950,6 +950,7 @@ proxyPool = new ProxyPool({
   repairEgress: (proxy, shouldStart) => ensureProxyEgress(cfg.paths.project, proxy, { shouldStart }),
 })
 const codexSiwc = new CodexSiwcService({
+  onBindingChanged: (id, binding) => schedulerRuntime?.updateSiwcBinding(id, binding),
   projectRoot: cfg.paths.project,
   getVm: (id) => getVm(cfg.paths.project, id),
   proxyPool,
@@ -2765,7 +2766,7 @@ const server = http.createServer(async (req, res) => {
     ) {
       if (!(await requireAuthAsync(req, res))) return
       const modelOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
-      const modelVms = listVms(cfg.paths.project)
+      let modelVms = listVms(cfg.paths.project)
       const modelApiEndpoints = apiEndpointStore.listRaw()
       const modelPoolAccess = resolvePoolAccessForKey({
         key: req.apiKeyRecord || null,
@@ -2802,7 +2803,15 @@ const server = http.createServer(async (req, res) => {
         ownerScope: modelOwnerScope, poolAccess: modelPoolAccess,
         snapshot: schedulerRuntime?.lastSnapshot, pin: pinnedVmIdFromRequest(req, apiKeyStore?.users),
       }
-      const slots = backend === 'api' ? [] : codexCatalogSlots(modelVms, catalogScope)
+      let slots = backend === 'api' ? [] : codexCatalogSlots(modelVms, catalogScope)
+      if ((groupType === 'openai' || groupType === 'all') && p !== '/v1beta/models' && singleModelGet?.version !== 'v1beta') {
+        const missing = slots.filter((vm) => vm.codex_siwc?.enabled && vm.codex_siwc.models_fetched_at == null)
+        if (missing.length) {
+          await Promise.allSettled(missing.map((vm) => codexSiwc.refreshModels(vm.id)))
+          modelVms = listVms(cfg.paths.project)
+          slots = codexCatalogSlots(modelVms, catalogScope)
+        }
+      }
       const modelList = (catalog, apiModels = []) => {
         if (p === '/v1beta/models') return formatGoogleModelList(catalog.data || [])
         if (clientVersion === null) return catalog
@@ -2917,7 +2926,7 @@ const server = http.createServer(async (req, res) => {
         }
         return handleGeminiPublic(req, res)
       }
-      const result = await fetchWorkerModels({ groupType })
+      const result = await fetchWorkerModels({ groupType, siwcSlots: slots })
       let gemAccountsForAll = null
       if (groupType === 'all') {
         try {
