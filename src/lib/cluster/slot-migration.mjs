@@ -101,20 +101,6 @@ function bootFailure(result) {
   return result.boot?.rust_ok === false ? 'rust_not_ready' : 'kernel_not_ready'
 }
 
-async function drain(scheduler, id, { wait = sleep, now = Date.now } = {}) {
-  if (!(scheduler?.vmInflight instanceof Map))
-    throw migrationError('migration_drain_unavailable', '无法确认在途请求，未停止原槽')
-  const deadline = now() + 120_000
-  let quiet = 0
-  do {
-    if ((Number(scheduler.vmInflight.get(id)) || 0) === 0) quiet++
-    else quiet = 0
-    if (quiet >= 2) return
-    await wait(3000)
-  } while (now() < deadline)
-  throw migrationError('migration_slots_busy', '在途请求未排空，已放弃迁移')
-}
-
 export function startSlotMigration(args) {
   const { projectRoot, id, body, routing } = args
   if (!isValidVmId(id)) throw migrationError('invalid_vm_id', '非法槽位 ID', 400)
@@ -148,7 +134,6 @@ async function runMigration(args, job) {
     routing,
     proxyPool,
     watchdog,
-    poolScheduler,
     bindSubscription = false,
     ops = {},
   } = args

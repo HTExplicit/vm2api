@@ -226,7 +226,9 @@ async function runCase(
   assert.equal(hops.length, switchAfterRepair || repeatWithCachedSearchRepair ? 3 : 2)
   for (const [index, hop] of hops.entries()) {
     assert.equal(JSON.stringify(hop.body).split(rule).length - 1, 1)
-    assert.equal(hop.repaired, !repeatAfterEntitlement && index > 0 && !(repeatWithCachedSearchRepair && index === 2))
+    // `meta.repaired` tells the transport not to re-inject thinking; only a
+    // repair that touched thinking sets it, so a search-only repair leaves it off.
+    assert.equal(hop.repaired, !repeatAfterEntitlement && index > 0 && fixture.name !== 'search')
     assert.equal(hop.body.system.some((block) => /\b(?:prompt|prompt_version)=</.test(block.text)), hop.preset === 'zero')
     // Mode 3 (zero) preserves caller system verbatim in system[] without relocating to messages[0];
     // non-zero presets relocate third-party caller system to the head of the first user turn.

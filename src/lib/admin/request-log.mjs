@@ -414,8 +414,13 @@ function costColumnsForLog(usage, model, extra = {}) {
     for (const key of PRICED_COLUMN_KEYS) out[key] = extra[key] ?? null
     return out
   }
+  const via = extra.via || extra.hop_meta?.via || null
   const priced = costColumnsFromUsage(
-    usageAtBillingTier(usage, extra.completed_billing_tier), model, imageForLog(extra), undefined, extra.siwc_allowance_multiplier,
+    usageAtBillingTier(usage, extra.completed_billing_tier),
+    model,
+    imageForLog(extra),
+    undefined,
+    { via, siwcAllowanceMultiplier: extra.siwc_allowance_multiplier },
   )
   return {
     input_cost: priced.input_cost ?? null,
@@ -1243,7 +1248,9 @@ export class RequestLogStore {
     }
     res.end = function tappedEnd(chunk, encoding, cb) {
       take(chunk, encoding)
-      return end.call(this, chunk, encoding, cb)
+      const out = end.call(this, chunk, encoding, cb)
+      captureResponseMetadata()
+      return out
     }
     res.once('finish', captureResponseMetadata)
   }

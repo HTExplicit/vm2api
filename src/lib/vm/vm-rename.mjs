@@ -22,12 +22,14 @@ export function parseVmRenameId(value) {
 }
 
 /** File-level refusal. A live container is checked separately. */
-export function vmRenameBlock(vm) {
+export function vmRenameBlock(vm, { trustLiveContainerCheck = false } = {}) {
   if (!vm) return { status: 404, code: 'vm_not_found', message: 'vm not found' }
   if (vm.node_id) {
     return { status: 409, code: 'remote_vm', message: '远程节点上的槽不能改编号' }
   }
-  const running = String(vm.status || '').toLowerCase() === 'running' || vm.runtime?.stopped === false
+  const status = String(vm.status || '').toLowerCase()
+  const allowStaleStoppedRuntime = status === 'stopped' && trustLiveContainerCheck
+  const running = status === 'running' || (!allowStaleStoppedRuntime && vm.runtime?.stopped === false)
   if (running) {
     return { status: 409, code: 'vm_running', message: '运行中的槽不能改编号，请先关机' }
   }
@@ -102,7 +104,7 @@ export function retargetVmId(fromId, toId, { proxyPool, db = proxyPool?.db || (i
 }
 
 /** Validate before the caller closes a browser or changes any slot state. */
-export function preflightVmRename(projectRoot, fromId, toId, { proxyPool } = {}) {
+export function preflightVmRename(projectRoot, fromId, toId, { proxyPool, trustLiveContainerCheck = false } = {}) {
   const parsed = parseVmRenameId(toId)
   if (!parsed.ok) return { ok: false, status: 400, code: 'invalid_id', message: parsed.error }
   const nextId = parsed.value
@@ -121,7 +123,7 @@ export function preflightVmRename(projectRoot, fromId, toId, { proxyPool } = {})
   } catch {
     return { ok: false, status: 404, code: 'vm_not_found', message: 'vm not found' }
   }
-  const blocked = vmRenameBlock(vm)
+  const blocked = vmRenameBlock(vm, { trustLiveContainerCheck })
   if (blocked) return { ok: false, ...blocked }
   if (fs.existsSync(toFile) || fs.existsSync(toHome)) {
     return { ok: false, status: 409, code: 'vm_id_taken', message: '这个编号已经有槽' }
@@ -159,7 +161,10 @@ export function preflightVmRename(projectRoot, fromId, toId, { proxyPool } = {})
 
 /** Move one stopped slot after lifecycle and browser ownership have been settled. */
 export function renameVmId(projectRoot, fromId, toId, { discardContainer, proxyPool } = {}) {
-  const checked = preflightVmRename(projectRoot, fromId, toId, { proxyPool })
+  const checked = preflightVmRename(projectRoot, fromId, toId, {
+    proxyPool,
+    trustLiveContainerCheck: Boolean(discardContainer),
+  })
   if (!checked.ok || checked.unchanged) return checked
   const nextId = checked.id
   const vm = checked.vm
@@ -186,7 +191,7 @@ export function renameVmId(projectRoot, fromId, toId, { discardContainer, proxyP
   const activeFile = path.join(dir, 'active.json')
   const next = { ...vm, id: nextId, updated_at: new Date().toISOString() }
   if (vm.runtime) {
-    next.runtime = { ...vm.runtime }
+    next.runtime = { ...vm.runtime, stopped: true }
     // The stopped container has been discarded. Rebuild its id-derived addresses on the next start.
     for (const key of [
       'container',
