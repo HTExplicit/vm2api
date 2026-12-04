@@ -524,7 +524,7 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
   if (!projectRoot || !vm?.id) return { action: 'keep', reason: null, changed: false }
   const store = getActiveCodexRuntimeStore()
   const bypassVmJson = store?.shouldBypassVmJsonHotWrite?.()
-  if (bypassVmJson) vm = store.mergeVm(vm)
+  if (store) vm = store.mergeVm(vm)
   const ev = evaluateCodexQuotaSchedule(vm, now, policy)
   const file = path.join(projectRoot, 'vms', `${vm.id}.json`)
   const leftover = isLeftoverQuotaScheduleOff(vm)
@@ -547,18 +547,16 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
     let next
     if (bypassVmJson) {
       store.noteVmJsonWriteAvoided(1)
-      store.patch(vm.id, vm, (draft) => {
-        draft.temp_unschedulable_until_ms = untilMs > now ? untilMs : null
-        draft.temp_unschedulable_reason = ev.reason
-      }, { critical: true, now })
-      next = vm
-      setVmTempPark(next, { until, reason: ev.reason, now })
+      next = setVmTempPark(vm, { until, reason: ev.reason, now })
     } else {
-      if (clearUntil) clearVmQuotaRestriction(file)
       next = markVmRestriction(file, { until, reason: ev.reason })
     }
     let changed = !!next
     if (next) {
+      store?.patch(vm.id, next, {
+        temp_unschedulable_until_ms: untilMs > now ? untilMs : null,
+        temp_unschedulable_reason: ev.reason,
+      }, { critical: true, now })
       vm.claude = next.claude
       vm.temp_unschedulable_until = next.temp_unschedulable_until
       vm.temp_unschedulable_reason = next.temp_unschedulable_reason
@@ -571,24 +569,28 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
     return { ...ev, action: leftover ? 'restore' : 'restrict', changed }
   }
   if (ev.action === 'clear' || ev.action === 'enable') {
+    const clearsRuntimeQuota = isQuotaParkReason(readVmTempPark(vm, { now }).reason)
     let next
     if (bypassVmJson) {
-      if (isQuotaParkReason(readVmTempPark(vm, { now }).reason)) {
+      if (clearsRuntimeQuota) {
         store.noteVmJsonWriteAvoided(1)
-        store.patch(vm.id, vm, (draft) => {
-          draft.temp_unschedulable_until_ms = null
-          draft.temp_unschedulable_reason = null
-        }, { critical: true, now })
-        next = vm
-        clearVmTempPark(next)
+        next = clearVmTempPark(vm)
       }
     } else {
       next = clearVmQuotaRestriction(file)
     }
     if (next) {
+      // The scheduler overlays this row on the slot file in SQLite mode too.
+      if (store && clearsRuntimeQuota) {
+        const remaining = readVmTempPark(next, { now })
+        store.patch(vm.id, next, {
+          temp_unschedulable_until_ms: remaining.until,
+          temp_unschedulable_reason: remaining.reason,
+        }, { critical: true, now })
+      }
       vm.claude = next.claude
-      delete vm.temp_unschedulable_until
-      delete vm.temp_unschedulable_reason
+      vm.temp_unschedulable_until = next.temp_unschedulable_until
+      vm.temp_unschedulable_reason = next.temp_unschedulable_reason
     }
     if (leftover || ev.action === 'enable') {
       const migrated = migrateVmSchedule(projectRoot, vm.id)
