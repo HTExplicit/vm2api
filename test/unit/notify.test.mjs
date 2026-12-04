@@ -1752,7 +1752,7 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
 
   // 3. NotifyAuditRepo.listDeliveries composite cursor preserves all rows sharing identical created_at
   const auditDb = new DatabaseSync(':memory:')
-  const migSql = fs.readFileSync(path.resolve('src/lib/db/migrations/080_notify_audit.sql'), 'utf8')
+  const migSql = fs.readFileSync(path.resolve('src/lib/db/migrations/088_notify_audit.sql'), 'utf8')
   auditDb.exec(migSql)
   const repo = new NotifyAuditRepo(auditDb)
   const sameTs = '2026-12-03T10:00:00.000Z'
