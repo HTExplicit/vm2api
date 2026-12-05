@@ -3247,6 +3247,110 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
 }
 
 #[tokio::test]
+async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_1"),
+                members: vec![
+                    member_cfg("codex_vm:home", NodeType::CodexVm, "home", 1),
+                    member_cfg("codex_vm:backup", NodeType::CodexVm, "backup", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "codex_vm:home",
+                    NodeType::CodexVm,
+                    "home",
+                    Provider::Openai,
+                    10,
+                    5,
+                    5,
+                ),
+                node_cfg(
+                    "codex_vm:backup",
+                    NodeType::CodexVm,
+                    "backup",
+                    Provider::Openai,
+                    1,
+                    5,
+                    5,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let request = |id| {
+        let mut req = base_req(
+            id,
+            "pool_1",
+            "gpt-6.2-sol",
+            ModelFamily::Openai,
+            "session",
+            None,
+        );
+        req.protocol = CompactString::const_new("openai.responses");
+        req.session_affinity_first = false;
+        req
+    };
+    let home = eng.acquire(request("home")).await.unwrap();
+    assert_eq!(home.selected_node.node_key, "codex_vm:home");
+    eng.commit(CommitRequest {
+        lease_id: home.lease_id.clone(),
+    });
+    eng.release(ReleaseRequest {
+        lease_id: home.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(502),
+        error_class: Some(ErrorClass::Unknown),
+        error_signature: Some("siwc_upstream_stream_incomplete".to_owned()),
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    for (id, why) in [
+        ("first-stand-in", AffinityWhy::TierRanked),
+        ("second-stand-in", AffinityWhy::SessionStandInHit),
+    ] {
+        let stand_in = eng.acquire(request(id)).await.unwrap();
+        assert_eq!(stand_in.selected_node.node_key, "codex_vm:backup");
+        assert_eq!(stand_in.explain.affinity.why, Some(why));
+        assert!(
+            stand_in.keep_session_pin,
+            "{id} replaced the session's home"
+        );
+        eng.commit(CommitRequest {
+            lease_id: stand_in.lease_id.clone(),
+        });
+        release_ok(&eng, &stand_in.lease_id);
+    }
+
+    let recovered = eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("codex_vm:home"),
+        model_scope: None,
+    });
+    assert_eq!(recovered.cleared_cooldowns, 1);
+    let next = eng.acquire(request("after-cooldown")).await.unwrap();
+    assert_eq!(next.selected_node.node_key, "codex_vm:home");
+    assert_eq!(next.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &next.lease_id);
+}
+
+#[tokio::test]
 async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
     let eng = SchedulerEngine::new(EngineOptions::default());
     eng.bootstrap(BootstrapRequest {

@@ -52,6 +52,7 @@ import {
 import { RelativeTime } from './relative-time'
 
 const ROW_HEIGHT = 52
+const COST_COLUMN = 'min-w-24 flex-[0.6] text-right'
 const SCROLL_TOP_THRESHOLD = 500
 const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
 
@@ -204,6 +205,7 @@ function LogRow({
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const showRate = rate != null
   const effectiveTtftMs = live?.ttftMs ?? row.ttftMs
+  const showTtft = effectiveTtftMs != null && effectiveTtftMs > 0
   const hidePendingTokens = inFlight && !row.inputTokens && !row.outputTokens
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
@@ -398,14 +400,16 @@ function LogRow({
         </div>
       )}
       {hidden('cost') ? null : (
-        <div className='min-w-[50px] flex-[0.6] px-1.5 text-right font-mono text-xs'>
+        <div className={cn(COST_COLUMN, 'px-1.5 font-mono text-xs')}>
           {nonBilling || row.costUsd == null ? (
             '-'
           ) : (
             <Tooltip delayDuration={250}>
               <TooltipTrigger asChild>
-                <span className='inline-flex cursor-help items-center gap-1'>
-                  {formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
+                <span className='flex cursor-help flex-wrap items-center justify-end gap-x-1 gap-y-0.5 leading-tight tabular-nums'>
+                  <span className='max-w-full truncate'>
+                    {formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
+                  </span>
                   <CostBadges row={row} />
                 </span>
               </TooltipTrigger>
@@ -429,18 +433,19 @@ function LogRow({
                 ) : (
                   <span>{formatDuration(row.durationMs)}</span>
                 )}
-                {(effectiveTtftMs != null && effectiveTtftMs > 0) ||
-                showRate ? (
-                  <span className='truncate text-[11px] text-muted-foreground'>
-                    {[
-                      effectiveTtftMs != null && effectiveTtftMs > 0
-                        ? `TTFT ${formatDuration(effectiveTtftMs)}`
-                        : null,
-                      showRate ? `${rate.toFixed(0)} t/s` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </span>
+                {showTtft || showRate ? (
+                  <div className='flex max-w-full flex-wrap justify-end gap-x-1.5 text-[11px] text-muted-foreground'>
+                    {showTtft ? (
+                      <span className='max-w-full truncate'>
+                        TTFT {formatDuration(effectiveTtftMs)}
+                      </span>
+                    ) : null}
+                    {showRate ? (
+                      <span className='max-w-full truncate'>
+                        {rate.toFixed(0)} t/s
+                      </span>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
             </TooltipTrigger>
@@ -813,9 +818,7 @@ export function VirtualizedLogsTable({
                 </HeadCell>
               )}
               {isHidden('cost') ? null : (
-                <HeadCell className='min-w-[50px] flex-[0.6] text-right'>
-                  成本
-                </HeadCell>
+                <HeadCell className={COST_COLUMN}>成本</HeadCell>
               )}
               {isHidden('performance') ? null : (
                 <HeadCell className='min-w-[92px] flex-[0.85] text-right'>

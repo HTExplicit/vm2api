@@ -1000,7 +1000,7 @@ impl SchedulerEngine {
                                     &mut gate_guard,
                                     dry_run,
                                 ) {
-                                    if borrow_session_pin {
+                                    if borrow_session_pin || !req.session_affinity_first {
                                         self.mark_session_pin_borrowed(&mut lease, dry_run);
                                     }
                                     explain.set_affinity(
