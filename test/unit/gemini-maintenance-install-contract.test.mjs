@@ -1,10 +1,22 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import os from 'node:os'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+function seedEgress(bundle, install) {
+  const binary = Buffer.from('fixture egress')
+  fs.mkdirSync(path.join(install, 'bin'), { recursive: true })
+  fs.writeFileSync(path.join(install, 'bin/kin-egress'), binary)
+  const digest = 'sha256:' + createHash('sha256').update(binary).digest('hex')
+  fs.writeFileSync(path.join(bundle, 'build-provenance.json'), JSON.stringify({
+    assets: [{ name: 'kin-egress', size: binary.length, digest }],
+  }))
+}
 
 test('prepare_gemini_maintenance atomically installs gemini_host_apparmor.py beside daemon', () => {
   const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
@@ -31,6 +43,7 @@ test('maintenance bootstrap writes an empty catalog for the shipped local-only d
   t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
   fs.mkdirSync(path.join(dest, 'deploy'))
   fs.copyFileSync(path.join(root, 'deploy/payload.json'), path.join(dest, 'deploy/payload.json'))
+  seedEgress(dest, dest)
   const result = spawnSync('python3', ['-B', '-c', body, dest, dest], { encoding: 'utf8', timeout: 10_000 })
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dest, 'catalog.json'))), [])
@@ -118,6 +131,7 @@ for (const scenario of [
         geminiDefaultLinuxAmd64: { tag: 'payload-2026.12.01-gemini-0.6.1' },
       }),
     )
+    seedEgress(bundle, install)
     const agy = path.join(current, 'agy')
     let owner = ''
     if (scenario === 'directory') fs.mkdirSync(agy)

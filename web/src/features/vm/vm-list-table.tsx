@@ -1373,7 +1373,7 @@ function slotAccountSummary(vm: Vm, now: number): string {
       : vm.runtime_type === 'kvm'
         ? 'kvm'
         : 'vm',
-    registration === 'none' ? '无凭证' : registration,
+    credentialRegistrationLabel(vm),
     node,
     sub ? `订阅 ${sub.detailText}` : null,
   ]
