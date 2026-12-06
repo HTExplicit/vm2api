@@ -45,6 +45,7 @@ function normalizeProviderAttemptId(value) {
   return null
 }
 
+/** Tenants can read these rows: selection_notes_json names other accounts, so it stays in the database. */
 export function rowToAttempt(row) {
   if (!row) return null
   const errorDetails = parse(row.error_details_json)
@@ -98,8 +99,8 @@ export class RequestAttemptsRepo {
         wait_ms, ttft_ms, latency_ms, queue_wait_ms, scheduling_ms,
         error_code, upstream_type, error_details_json,
         hop_request_id, provider_run_id, provider_turn_id, provider_attempt_id, provider_request_id,
-        source_account_id, source_vm_id, source_email
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        source_account_id, source_vm_id, source_email, selection_notes_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     this._complete = db.prepare(`
       UPDATE request_attempts SET
@@ -142,6 +143,7 @@ export class RequestAttemptsRepo {
     sourceEmail = null,
     model,
     selectionReason,
+    selectionNotes = null,
     waitMs = 0,
     queueWaitMs = null,
     schedulingMs = null,
@@ -149,6 +151,7 @@ export class RequestAttemptsRepo {
   }) {
     const startedAt = new Date().toISOString()
     const safeHopRequestId = correlationIdForLog(hopRequestId)
+    const notesJson = Array.isArray(selectionNotes) && selectionNotes.length > 0 ? JSON.stringify(selectionNotes) : null
     const pgWriter = this._activePgLogWriter()
     if (pgWriter) {
       pgWriter.enqueueAttempt({
@@ -156,8 +159,12 @@ export class RequestAttemptsRepo {
         attempt_no: attemptNo,
         vm_id: vmId ?? null,
         account_id: accountId ?? null,
+        source_account_id: sourceAccountId,
+        source_vm_id: sourceVmId,
+        source_email: sourceEmail,
         model: model ?? null,
         selection_reason: selectionReason ?? null,
+        selection_notes_json: notesJson,
         started_at: startedAt,
         completed_at: null,
         upstream_status: null,
@@ -216,6 +223,7 @@ export class RequestAttemptsRepo {
         sourceAccountId,
         sourceVmId,
         sourceEmail,
+        notesJson,
       )
     }
     if (writeBehindArmed()) {
@@ -346,11 +354,19 @@ export class RequestAttemptsRepo {
           ? JSON.stringify(errorDetails)
           : null
 
+    const sourceAccountId = attempt.source_account_id ?? attempt.sourceAccountId ?? null
+    const sourceVmId = attempt.source_vm_id ?? attempt.sourceVmId ?? null
+    const sourceEmail = attempt.source_email ?? attempt.sourceEmail ?? null
+    const notesJson = attempt.selection_notes_json ?? null
     const pgWriter = this._activePgLogWriter()
     if (pgWriter) {
       pgWriter.enqueueAttempt({
         request_id: requestId,
         attempt_no: attemptNo,
+        source_account_id: sourceAccountId,
+        source_vm_id: sourceVmId,
+        source_email: sourceEmail,
+        selection_notes_json: notesJson,
         vm_id: attempt.vm_id ?? attempt.vmId ?? null,
         account_id: attempt.account_id ?? attempt.accountId ?? null,
         model: attempt.model ?? null,
@@ -411,6 +427,10 @@ export class RequestAttemptsRepo {
         providerTurnId,
         providerAttemptId,
         providerRequestId,
+        sourceAccountId,
+        sourceVmId,
+        sourceEmail,
+        notesJson,
       )
     }
     if (writeBehindArmed()) {

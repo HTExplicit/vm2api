@@ -2,7 +2,11 @@ import {
   personaInjectFromPreset,
   personaPresetFromCompat,
 } from '@/lib/persona-template'
-import { cragGeminiPersonaFromCompat } from './google-prompt'
+import {
+  cragGeminiInboundModeFromCompat,
+  cragGeminiPersonaFromCompat,
+  cragGeminiSystemPromptRulesFromCompat,
+} from './google-prompt'
 import { anthropicPresetLabel } from './prompt-presentation'
 
 type Compat = Record<string, unknown>
@@ -16,7 +20,14 @@ export function systemPromptSaveToast(
   if (brand === 'google') {
     const label =
       cragGeminiPersonaFromCompat(compat) === 'zero' ? '0注入' : '官方提示词'
-    return `已保存 · Google · ${label}`
+    const inboundMode = cragGeminiInboundModeFromCompat(compat)
+    const inboundSuffix =
+      inboundMode === 'strict_pure'
+        ? ' · 严格纯净模式'
+        : inboundMode === 'keyword_replace'
+          ? ' · 关键字过滤'
+          : ''
+    return `已保存 · Google · ${label}${inboundSuffix}`
   }
   const label = anthropicPresetLabel(personaPresetFromCompat(compat))
   if (sync && typeof sync.updated === 'number') {
@@ -46,6 +57,12 @@ export function compatibilityPatch(
     if (key === 'crag_persona_preset') continue
     if (JSON.stringify(value) !== JSON.stringify(server?.[key]))
       out[key] = value
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'craggemini_inbound_system_mode')) {
+    out.craggemini_inbound_system_mode = cragGeminiInboundModeFromCompat(draft)
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'craggemini_system_prompt_rules')) {
+    out.craggemini_system_prompt_rules = cragGeminiSystemPromptRulesFromCompat(draft)
   }
   if (!isOpenAiPromptOnlyPatch(out)) {
     const preset = personaPresetFromCompat(draft)

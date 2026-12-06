@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   AGY_SHA256,
   CRAG_GEMINI_PRODUCT,
@@ -28,6 +29,14 @@ import {
 } from '../../src/lib/gemini/subscription.mjs'
 
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex')
+
+test('shipped payload keeps the local CRAGGemini public key trust anchor', () => {
+  const projectRoot = fileURLToPath(new URL('../../', import.meta.url))
+  assert.equal(
+    readPinnedCragGeminiPublicKeySha256(projectRoot),
+    'f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a',
+  )
+})
 
 function makeAuthority() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519')
@@ -269,8 +278,8 @@ test('readCragGeminiPackageAuthority enforces independent trust root and rejects
   fs.writeFileSync(
     path.join(proj, 'deploy', 'payload.json'),
     JSON.stringify({
-      geminiDefaultLinuxAmd64: {
-        assets: { 'crag-license-public.pem': { sha256: pinnedSha } },
+      geminiPublicKeyPin: {
+        'crag-license-public.pem': { sha256: pinnedSha },
       },
     }),
   )
@@ -330,7 +339,7 @@ test('createGeminiCragSubscription resolves trust root from deploy/payload.json 
   fs.writeFileSync(
     payloadJsonPath,
     JSON.stringify({
-      geminiDefaultLinuxAmd64: { assets: { 'crag-license-public.pem': { sha256: pinnedSha } } },
+      geminiPublicKeyPin: { 'crag-license-public.pem': { sha256: pinnedSha } },
     }),
   )
   const pinnedStatus = await unpinned.status()
@@ -342,8 +351,8 @@ test('createGeminiCragSubscription resolves trust root from deploy/payload.json 
   fs.writeFileSync(
     payloadJsonPath,
     JSON.stringify({
-      geminiDefaultLinuxAmd64: {
-        assets: { 'crag-license-public.pem': { sha256: sha256(Buffer.from(wrongAuthority.publicPem)) } },
+      geminiPublicKeyPin: {
+        'crag-license-public.pem': { sha256: sha256(Buffer.from(wrongAuthority.publicPem)) },
       },
     }),
   )
@@ -368,7 +377,7 @@ test('createGeminiCragSubscription resolves trust root from deploy/payload.json 
   fs.writeFileSync(
     payloadJsonPath,
     JSON.stringify({
-      geminiDefaultLinuxAmd64: { assets: { 'crag-license-public.pem': { sha256: pinnedSha } } },
+      geminiPublicKeyPin: { 'crag-license-public.pem': { sha256: pinnedSha } },
     }),
   )
   const missingKeySub = createGeminiCragSubscription({

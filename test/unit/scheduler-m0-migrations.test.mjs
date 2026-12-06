@@ -32,6 +32,32 @@ const PG_019 = path.join(ROOT, 'src/lib/db/pg/pg-migrations/019_scheduler_pool_r
 const GUARD_SCRIPT = path.join(ROOT, 'deploy/bluegreen/migration-guard.mjs')
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 
+test('090 SQLite adds scheduler logging and evidence to the published 089 ledger', (t) => {
+  const oldDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-before090-'))
+  const db = new DatabaseSync(':memory:')
+  t.after(() => {
+    db.close()
+    fs.rmSync(oldDir, { recursive: true })
+  })
+  for (const file of fs.readdirSync(SQLITE_MIG_DIR)) {
+    if (file.endsWith('.sql') && file < '090') fs.copyFileSync(path.join(SQLITE_MIG_DIR, file), path.join(oldDir, file))
+  }
+  applyMigrations(db, { migrationsDir: oldDir })
+  const oldLedger = () => db.prepare("SELECT * FROM schema_migrations WHERE version <= '089' ORDER BY version").all()
+  const before = oldLedger()
+  assert.equal(before.at(-1).version, '089')
+  assert.deepEqual(applyMigrations(db), [
+    '090_usage_logs_scheduler_session.sql',
+    '091_evidence_files.sql',
+    '092_usage_logs_scheduler_session_index.sql',
+  ])
+  assert.deepEqual(oldLedger(), before)
+  assert.deepEqual(applyMigrations(db, { migrationsDir: oldDir }), [])
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_usage_logs_scheduler_session_created'").get()?.name,
+    'idx_usage_logs_scheduler_session_created')
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM evidence_files").get().n, 0)
+})
+
 test('079 SQLite migration changes only pure OpenAI pool waits and increments changed rows once', (t) => {
   const old = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pre079-'))
   t.after(() => fs.rmSync(old, { recursive: true }))
@@ -928,7 +954,12 @@ test('PostgreSQL 012 backfills body policies and 014 preserves the published led
     '025_refusal_evidence_logs.sql',
     '026_notify_audit.sql',
     '027_subscription_request_pricing.sql',
+    '028_usage_logs_scheduler_session.sql',
+    '029_evidence_files.sql',
+    '030_usage_logs_scheduler_session_index_notx.sql',
   ])
+  const schedulerIndex = await pool.query("SELECT indisvalid FROM pg_index WHERE indexrelid = 'idx_usage_logs_scheduler_session_created'::regclass")
+  assert.deepEqual(schedulerIndex.rows, [{ indisvalid: true }])
   const column = await pool.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'usage_logs' AND column_name = 'completed_billing_tier'`)
   assert.deepEqual(column.rows, [{ data_type: 'text', is_nullable: 'YES', column_default: null }])

@@ -3340,6 +3340,7 @@ async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
     }
 
     let recovered = eng.unrest(UnrestRequest {
+        permanent_only: false,
         node_key: CompactString::const_new("codex_vm:home"),
         model_scope: None,
     });

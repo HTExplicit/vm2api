@@ -137,7 +137,13 @@ export function VmAccountIdentity({
         )}
         <span aria-hidden='true'>|</span>
         <span>
-          {vm.gemini ? '宿主机' : vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}
+          {vm.gemini ||
+          vm.runtime_type === 'host' ||
+          (vm.runtime as { type?: unknown } | undefined)?.type === 'host'
+            ? '宿主机'
+            : vm.runtime_type === 'kvm'
+              ? 'kvm'
+              : 'vm'}
         </span>
         <span aria-hidden='true'>|</span>
         <span>{credentialRegistrationLabel(vm)}</span>
