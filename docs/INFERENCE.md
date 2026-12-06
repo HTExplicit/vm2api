@@ -179,14 +179,14 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 
 ## Codex 宿主机内核（ABI 2 共享守护与回退）
 
-OpenAI/Codex 槽位默认采用 `runtime_type: "host"`，直接由控制面宿主机托管 Rust `kin-codex-kernel` 执行推理、Web Search、Images 与配额探针，不再为 Codex 创建 Docker/KVM 空壳容器。每个槽位在 `data/computers/<id>/computer-profile.json` 维护独立的 Linux `x86_64` 物理档案与出口代理绑定（详见 [面板 API · OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)）。
+新建 OpenAI/Codex 槽位可显式选择 `runtime_type: "host"`，由控制面宿主机托管 Rust `kin-codex-kernel` 执行推理、Web Search、Images 与配额探针。已有 Docker 槽位保留原有容器。每个槽位在 `data/computers/<id>/computer-profile.json` 维护独立的 Linux `x86_64` 物理档案与出口代理绑定（详见 [面板 API · OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)）。
 
 运行模式由环境变量 `KIN_CODEX_KERNEL_MODE` 控制：
 
 | 值 | 行为 |
 |---|---|
-| `shared`（默认） | 宿主机单实例 ABI 2 共享守护（`--shared`），通过控制面 UDS 维护多账号注册表、逐账号代理出口与独立凭据状态；若本地内核二进制不声明 `abi: 2` / `multi_account` 能力，自动按能力门禁回退到单槽模式。 |
-| `per-slot`（别名 `perslot` / `single` / `abi1`） | 显式回退至 ABI 1 逐槽独立进程模式，兼容旧版二进制与灰度排障。 |
+| `shared` | 宿主机单实例 ABI 2 共享守护（`--shared`），通过控制面 UDS 维护多账号注册表、逐账号代理出口与独立凭据状态；若本地内核二进制不声明 `abi: 2` / `multi_account` 能力，自动按能力门禁回退到单槽模式。 |
+| `per-slot`（别名 `perslot` / `single` / `abi1`） | 默认，逐槽独立进程，使用 ABI 1。 |
 
 ABI 2 共享模式下的关键运行契约：
 

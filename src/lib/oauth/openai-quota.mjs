@@ -786,7 +786,9 @@ async function queryUpstream(
   const credits = normalizeCodexCredits(pack.usage.payload?.credits, stampNow)
   const extra = extraFromRateLimit(pack.usage.payload?.rate_limit || pack.usage.payload?.rateLimit || {}, stampNow)
   if (!extra) {
-    persistCodexQuotaSnapshot(projectRoot, vmId, { credits, checkedAt: new Date(stampNow).toISOString(), now: stampNow })
+    if (pack.usage.payload && typeof pack.usage.payload === 'object') {
+      persistCodexQuotaSnapshot(projectRoot, vmId, { credits, checkedAt: new Date(stampNow).toISOString(), now: stampNow })
+    }
     markCodexQuotaRefreshPending(projectRoot, vmId, { reason: 'quota_sample_missing' })
     return fail('quota_sample_missing', '未取得有效额度数据，保留上次结果', 502)
   }

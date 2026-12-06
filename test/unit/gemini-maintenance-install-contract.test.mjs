@@ -128,6 +128,7 @@ for (const scenario of [
     fs.writeFileSync(
       path.join(bundle, 'deploy/payload.json'),
       JSON.stringify({
+        files: [],
         geminiDefaultLinuxAmd64: { tag: 'payload-2026.12.01-gemini-0.6.1' },
       }),
     )

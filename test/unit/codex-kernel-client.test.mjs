@@ -814,10 +814,10 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)))
   fs.renameSync(tmp, binPath)
 }
 
-test('getCodexKernelMode defaults to shared and honors KIN_CODEX_KERNEL_MODE=per-slot', (t) => {
+test('getCodexKernelMode defaults to per-slot and honors KIN_CODEX_KERNEL_MODE=shared', (t) => {
   setEnv(t, {})
   delete process.env.KIN_CODEX_KERNEL_MODE
-  assert.equal(getCodexKernelMode(), 'shared')
+  assert.equal(getCodexKernelMode(), 'per-slot')
   setEnv(t, { KIN_CODEX_KERNEL_MODE: 'per-slot' })
   assert.equal(getCodexKernelMode(), 'per-slot')
   setEnv(t, { KIN_CODEX_KERNEL_MODE: 'shared' })
