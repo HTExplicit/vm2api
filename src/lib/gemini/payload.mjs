@@ -273,8 +273,7 @@ async function checkMember(source, file, destination) {
     }
     const actualSha = digest.digest('hex')
     if (file.dynamicDigest) return
-    const agyPatchedUpgrade = file.name === 'agy' && file.sha256 === AGY_SHA256 && actualSha === AGY_PATCHED_SHA256
-    if ((file.size != null && bytes !== file.size) || (actualSha !== file.sha256 && !agyPatchedUpgrade)) {
+    if ((file.size != null && bytes !== file.size) || actualSha !== file.sha256) {
       reject('gemini_payload_member_mismatch')
     }
   } finally {

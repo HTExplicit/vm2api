@@ -1792,7 +1792,7 @@ export async function handleCodexProtocol({
 
       const runAttempt = async () => {
         let result = await runHop()
-        if (!useSiwc && !triedNativeRefresh && !result?.committed && !hopEmitted && !res.headersSent &&
+        if (!useSiwc && !isSharedMode && !triedNativeRefresh && !result?.committed && !hopEmitted && !res.headersSent &&
             !gone.signal.aborted && attempts < failoverBudget.maxAttempts && classifyCodexFailure(result)?.tokenExpired) {
           triedNativeRefresh = true
           const recovered = await refreshSearchAccess(projectRoot, vm, nativeAccessUsed, {
@@ -1865,39 +1865,6 @@ export async function handleCodexProtocol({
       }
       if (isKernelReauthRequired(result)) {
         result = { ...result, grantDead: true, reauthRequired: true }
-      }
-      // Self-heal an expired access token before any failover decision (ABI 1
-      // per-slot only — NEVER race with ABI 2 shared kernel's single writer!).
-      if (
-        !useSiwc &&
-        !isSharedMode &&
-        !policyRefusal &&
-        isCodexTokenExpired(result) &&
-        !res.headersSent &&
-        !hopEmitted &&
-        !result.committed &&
-        !gone.signal.aborted &&
-        attempts < failoverBudget.maxAttempts
-      ) {
-        const heal = await rotateCodexAccessForRequest(projectRoot, vm, {
-          proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
-          fetchImpl: ops.fetchImpl,
-          refresh: ops.refreshCodexAccessToken,
-        })
-        if (heal.grantDead) {
-          // The token endpoint answered revocation: park the slot through the grant-dead branch
-          // below, otherwise every request would hit the token endpoint again with a dead RT.
-          result = { ...result, grantDead: true }
-        } else if (heal.rotated) {
-          attempts += 1
-          hops += 1
-          logBag.attempt_count += 1
-          logBag.codex_access_rotated = true
-          hopEmitted = false
-          const healed = await runAttempt()
-          result = healed.result
-          policyRefusal = healed.policyRefusal
-        }
       }
       let sameAccountRetries = result?.transport_retried || result?.reasoning_history_retried ? 1 : 0
       while (
@@ -2400,11 +2367,6 @@ function hasCodexSearchCredential(slot, now) {
   return slot.has_token && (slot.has_refresh || !slot.expires_at || slot.expires_at > now)
 }
 
-/**
- * Access token to retry with after a 401/403. The kernel refreshes the same rotating
- * refresh token on its own, so first adopt a token it wrote meanwhile; otherwise refresh
- * once per slot, shared by concurrent callers.
- */
 function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl, refresh, auth }) {
   if (!isOpenaiCredentialCurrent(auth)) return null
   const now = searchCredentials(projectRoot, vm)
