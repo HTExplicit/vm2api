@@ -1226,11 +1226,12 @@ test('SchedulerRuntime.buildConfigSnapshot inherits global inference.session_slo
   )
   // 512m Max 5x V4 headless slot is bounded by plan/effectiveSlotCount (12), not over-allocated to 20 or stuck at 5.
   assert.equal(byId20.get('vm-new-max5x').capacity.max_sessions, 12)
-  // Pinned VM keeps 8; sized 8g Max 20x wrap VM gets 20; bare 512m legacy wrap VM keeps maxConc=5; Codex keeps maxConc=3.
+  // Pinned VM keeps 8, sized wrap gets 20, and bare legacy wrap keeps its concurrency cap of 5.
   assert.equal(byId20.get('vm-pinned-8').capacity.max_sessions, 8)
   assert.equal(byId20.get('vm-wrap-max20').capacity.max_sessions, 20)
   assert.equal(byId20.get('vm-legacy-wrap').capacity.max_sessions, 5)
-  assert.equal(byId20.get('vm-codex-unlim').capacity.max_sessions, 3)
+  assert.equal(byId20.get('vm-codex-unlim').capacity.max_concurrency, 3)
+  assert.equal(byId20.get('vm-codex-unlim').capacity.max_sessions, 0)
 
   // Lowering global inference.session_slots to 10 clamps both old & new following VMs while keeping pinned VM at 8.
   routing = { ...routing, inference: { engine: 'rust', session_slots: 10 } }

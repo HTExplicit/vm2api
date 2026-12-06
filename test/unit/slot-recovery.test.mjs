@@ -475,6 +475,7 @@ test('boot revival starts only running-intent slots whose container is down', as
     'vm-exited': { exists: true, running: false, status: 'exited' },
     'vm-gone': { exists: false, running: false },
     'vm-up': { exists: true, running: true },
+    'vm-codex-legacy': { exists: true, running: true },
   }
   const revived = await reviveDownSlots({
     vms: [
@@ -503,8 +504,8 @@ test('boot revival starts only running-intent slots whose container is down', as
   assert.equal(inspected.includes('vm-codex-host'), false, 'host Codex slots must not trigger container inspect')
   assert.equal(
     inspected.includes('vm-codex-legacy'),
-    false,
-    'host-first Codex slots must not trigger container inspect',
+    true,
+    'legacy Docker Codex slots still use their containers',
   )
   assert.deepEqual(revived, [
     { id: 'vm-exited', ok: true, code: null },

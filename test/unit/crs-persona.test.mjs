@@ -615,7 +615,8 @@ test('routing entrypoint switches rendered billing between cli and sdk-cli', () 
         out.system[1].text,
         "You are Claude Code, Anthropic's official CLI for Claude.",
       )
-      assert.doesNotMatch(out.system.map((block) => block.text).join('\n'), /! <command>/)
+      const system = out.system.map((block) => block.text).join('\n')
+      assert.equal(/! <command>/.test(system), entrypoint === 'cli')
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
