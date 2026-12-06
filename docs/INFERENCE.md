@@ -179,7 +179,7 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 
 ## Codex 宿主机内核（ABI 2 共享守护与回退）
 
-新建 OpenAI/Codex 槽位可显式选择 `runtime_type: "host"`，由控制面宿主机托管 Rust `kin-codex-kernel` 执行推理、Web Search、Images 与配额探针。已有 Docker 槽位保留原有容器。每个槽位在 `data/computers/<id>/computer-profile.json` 维护独立的 Linux `x86_64` 物理档案与出口代理绑定（详见 [面板 API · OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)）。
+新建 OpenAI/Codex 槽位默认采用 `runtime_type: "host"`，由控制面宿主机托管 Rust `kin-codex-kernel` 执行推理、Web Search、Images 与配额探针。已有 Docker 槽位保留原有容器。每个槽位在 `data/computers/<id>/computer-profile.json` 维护独立的 Linux `x86_64` 物理档案与出口代理绑定（详见 [面板 API · OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)）。
 
 运行模式由环境变量 `KIN_CODEX_KERNEL_MODE` 控制：
 
