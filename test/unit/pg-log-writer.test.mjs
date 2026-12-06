@@ -84,7 +84,11 @@ function createTransactionalMockPool(handler) {
 
 function parsePgTableColumnTypes(tableName) {
   const typeMap = new Map()
-  const files = ['001_init.sql', '006_log_error_details_and_hop_correlation.sql', '007_usage_logs_advisor_billing.sql', '013_fork_api_log_metadata.sql', '016_siwc_completed_billing_tier.sql', '017_siwc_allowance_pricing.sql', '027_subscription_request_pricing.sql']
+  const files = [
+    '001_init.sql', '006_log_error_details_and_hop_correlation.sql', '007_usage_logs_advisor_billing.sql',
+    '013_fork_api_log_metadata.sql', '016_siwc_completed_billing_tier.sql', '017_siwc_allowance_pricing.sql',
+    '027_subscription_request_pricing.sql', '028_usage_logs_scheduler_session.sql',
+  ]
   for (const f of files) {
     const sql = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, f), 'utf8')
     const createRe = new RegExp(`CREATE TABLE IF NOT EXISTS ${tableName}\\s*\\(([\\s\\S]*?)\\);`, 'i')
@@ -277,16 +281,16 @@ test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 10
   }
 
   // Exact column-by-column PG DDL type verification (prevents PG 18 UNNEST cast mismatches)
-  assert.equal(USAGE_LOG_COLUMNS.length, 87)
-  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 87)
+  assert.equal(USAGE_LOG_COLUMNS.length, 88)
+  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 88)
   const usageDdlTypes = parsePgTableColumnTypes('usage_logs')
   for (let i = 0; i < USAGE_LOG_COLUMNS.length; i += 1) {
     const col = USAGE_LOG_COLUMNS[i]
     assert.equal(USAGE_LOG_COLUMN_TYPES[i], usageDdlTypes.get(col), `usage_logs.${col} UNNEST type must match PG DDL`)
   }
 
-  assert.equal(REQUEST_ATTEMPT_COLUMNS.length, 32)
-  assert.equal(REQUEST_ATTEMPT_COLUMN_TYPES.length, 32)
+  assert.equal(REQUEST_ATTEMPT_COLUMNS.length, 33)
+  assert.equal(REQUEST_ATTEMPT_COLUMN_TYPES.length, 33)
   const attemptDdlTypes = parsePgTableColumnTypes('request_attempts')
   for (let i = 0; i < REQUEST_ATTEMPT_COLUMNS.length; i += 1) {
     const col = REQUEST_ATTEMPT_COLUMNS[i]
@@ -370,7 +374,7 @@ test('PgLogWriter batches usage_logs via fixed-parameter UNNEST INSERT with scal
   assert.equal(pool.calls.length, 1)
   assert.match(
     pool.calls[0].sql,
-    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$87::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
+    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$88::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
   )
   assert.deepEqual(pool.calls[0].params[USAGE_LOG_COLUMNS.indexOf('subscription_allowance_multiplier')], [2.5, null])
   assert.equal(pool.calls[0].params.length, USAGE_LOG_COLUMNS.length)
@@ -449,7 +453,7 @@ test('PgLogWriter legacy VALUES mode chunks multi-row INSERTs below maxParamsPer
   assert.throws(() => buildUnnestInsert('t', ['a', 'b'], ['text'], [['x', 'y']]), TypeError)
 })
 
-test('PgLogWriter coalesces same-batch begin+complete request_attempts into fixed-32-param UNNEST upsert', async () => {
+test('PgLogWriter coalesces same-batch begin+complete request_attempts into fixed-33-param UNNEST upsert', async () => {
   const pool = createMockPool()
   const writer = createPgLogWriter(pool, { batchSize: 128, flushIntervalMs: 5000 })
   const isoCooldown = '2026-11-28T12:00:00.000Z'
@@ -498,9 +502,9 @@ test('PgLogWriter coalesces same-batch begin+complete request_attempts into fixe
   assert.equal(pool.calls.length, 1)
   assert.match(
     pool.calls[0].sql,
-    /^INSERT INTO request_attempts \(.*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::integer\[\], .*\$32::text\[\]\) ON CONFLICT \(request_id, attempt_no\) DO UPDATE SET/s,
+    /^INSERT INTO request_attempts \(.*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::integer\[\], .*\$33::text\[\]\) ON CONFLICT \(request_id, attempt_no\) DO UPDATE SET/s,
   )
-  // Fixed 32 column arrays, each holding 2 coalesced rows
+  // Fixed 33 column arrays, each holding 2 coalesced rows
   assert.equal(pool.calls[0].params.length, REQUEST_ATTEMPT_COLUMNS.length)
   assert.equal(pool.calls[0].params[0].length, 2)
 

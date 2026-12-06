@@ -98,6 +98,7 @@ import {
   OFFICIAL_303_AGENT_IDENTITY,
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_ENV_INSTRUCTIONS,
+  OFFICIAL_321_FULL_AGENT_PROMPT,
   buildOfficial303Environment,
   officialModelLine,
   profileForPreset,
@@ -522,6 +523,7 @@ const KNOWN_OFFICIAL_SYSTEM_TEXTS = new Set(
   [
     CRS_OFFICIAL_AGENT_PROMPT,
     CRS_OFFICIAL_AGENT_PROMPT_303,
+    OFFICIAL_321_FULL_AGENT_PROMPT,
     CRS_AGENT_EXPANSION,
     CRS_OFFICIAL_CONTINUATION,
     OFFICIAL_303_HARNESS,
@@ -952,12 +954,22 @@ export function personaTemplateVars({
     keep_dynamic_boundary: ['official', 'official_full', OFFICIAL_303_PRESET].includes(preset),
     main_prompt_303: () =>
       isPresetGuidanceEnabled(compat, preset)
-        ? renderOfficial303MainPrompt({ cwd: env?.cwd, memoryDir: env?.memoryDir, entrypoint })
+        ? renderOfficial303MainPrompt({
+            cwd: env?.cwd,
+            memoryDir: env?.memoryDir,
+            entrypoint,
+            model: model || env?.modelId,
+          })
         : OFFICIAL_303_HARNESS,
     harness_303: OFFICIAL_303_HARNESS,
     guidance_303: () =>
       isPresetGuidanceEnabled(compat, preset)
-        ? renderOfficial303Guidance({ cwd: env?.cwd, memoryDir: env?.memoryDir, entrypoint })
+        ? renderOfficial303Guidance({
+            cwd: env?.cwd,
+            memoryDir: env?.memoryDir,
+            entrypoint,
+            model: model || env?.modelId,
+          })
         : '',
     env_303: () => (withEnv ? buildOfficial303Environment(env, { model: model || env?.modelId }) : ''),
     env_instructions_303: () =>
@@ -1972,7 +1984,13 @@ function mergeTemplateCache(body, templateOwned, cacheTtl) {
     }
     if (ttl !== '1h') short = true
     marked.push(block)
-    if (control.ttl == null && ttl != null) replacements.set(block, { ...block, cache_control: { ...control, ttl } })
+    const dropGlobalScope = ttl !== '1h' && control.scope === 'global'
+    if ((control.ttl == null && ttl != null) || dropGlobalScope) {
+      const nextControl = { ...control }
+      if (control.ttl == null && ttl != null) nextControl.ttl = ttl
+      if (dropGlobalScope) delete nextControl.scope
+      replacements.set(block, { ...block, cache_control: nextControl })
+    }
   })
   for (const block of marked.slice(0, Math.max(0, marked.length - available))) {
     replacements.set(block, withoutMarker(block))
@@ -2583,6 +2601,7 @@ export function extractPromptSpecInjectedBlocks({
     const guidance = renderOfficial303Guidance({
       cwd: identity?.cwd || '',
       entrypoint,
+      model: model || outbound?.model || '',
     })
     if (guidance && !outboundJoined.includes(guidance.slice(0, 80))) {
       cachedBlocks.push(guidance)

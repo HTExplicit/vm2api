@@ -188,6 +188,8 @@ for (const cleanupFails of [false, true]) {
       foreignLoadWriter: null,
       stopRiskGcTimer() {},
       handoverRole: () => 'single',
+      isOverlap: () => false,
+      cfg: { paths: { project: dir } },
       geminiTerminal: {
         close: async () => {
           events.push('gemini-terminal')
@@ -225,6 +227,10 @@ for (const cleanupFails of [false, true]) {
       stopAllRustKernels() {
         events.push('kernels')
       },
+      stopSharedCodexKernel: async () => {},
+      stopAllCodexKernels() {},
+      evidenceStore: { close: async () => { events.push('evidence') } },
+      requestLog: logs,
       clusterManager: stop('cluster'),
       async closeDatabaseAsync() {
         events.push('database')
@@ -252,6 +258,8 @@ for (const cleanupFails of [false, true]) {
         assert.equal(events.filter((name) => name === service).length, 1)
       assert.ok(events.indexOf('database') > events.indexOf('account-api'))
       assert.ok(events.indexOf('database') > events.indexOf('browser-runtime'))
+      assert.ok(events.indexOf('evidence') > events.indexOf('browser-runtime'))
+      assert.ok(events.indexOf('database') > events.indexOf('evidence'))
       assert.ok(events.indexOf('jev-recorder-off') < events.indexOf('database'))
       assert.equal(events.at(-1), `exit:${cleanupFails ? 1 : 0}`)
       persisted = new DatabaseSync(path.join(dir, 'kin.db'), { readOnly: true })

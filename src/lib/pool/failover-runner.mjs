@@ -26,7 +26,9 @@ import {
 import { extractProviderCorrelation } from '../protocol/log-fields.mjs'
 import { hasRefreshPresence, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
-import { kernelFaults } from '../transport/rust-kernel-client.mjs'
+import fs from 'node:fs'
+import { kernelFaults, rustKernelPaths } from '../transport/rust-kernel-client.mjs'
+import { requestKernelReloadWhenIdle } from '../transport/rust-kernel-supervisor.mjs'
 import { attachFailureDecision, AttemptCoordinator } from './unit-decision.mjs'
 import { SOFT_COOLDOWN_REASONS } from './pool-scheduler.mjs'
 import { PoisonRequestGuard } from './poison-request-guard.mjs'
@@ -56,6 +58,7 @@ const TIMEOUT_HOLD_MAX_MS = 60 * 60_000
 export const vmTimeoutTracker = {
   counts: new Map(),
   trips: new Map(),
+  holds: new Map(),
   recordTimeout(vmId, threshold = 3) {
     if (!vmId) return false
     const entry = this.counts.get(vmId) || { count: 0, lastAt: 0 }
@@ -64,12 +67,19 @@ export const vmTimeoutTracker = {
     this.counts.set(vmId, entry)
     return entry.count >= threshold
   },
-  /** The circuit opened for this VM: remember when, for the repeat-trip hold. */
+  /**
+   * The circuit opened for this VM: remember when, and fix the repeat-trip hold now. The hold
+   * is decided by the trips inside the window at trip time; an earlier trip aging out of the
+   * window later must not cut a hold that is already running.
+   */
   recordTrip(vmId, now = Date.now()) {
     if (!vmId) return 0
     const recent = (this.trips.get(vmId) || []).filter((at) => now - at < TIMEOUT_TRIP_WINDOW_MS)
     recent.push(now)
     this.trips.set(vmId, recent)
+    if (recent.length >= 2) {
+      this.holds.set(vmId, now + Math.min(TIMEOUT_HOLD_MAX_MS, TIMEOUT_HOLD_BASE_MS * 2 ** (recent.length - 2)))
+    }
     return recent.length
   },
   tripCount(vmId, now = Date.now()) {
@@ -80,21 +90,23 @@ export const vmTimeoutTracker = {
     return recent.length
   },
   faultHoldUntil(vmId, now = Date.now()) {
-    const recent = (this.trips.get(vmId) || []).filter((at) => now - at < TIMEOUT_TRIP_WINDOW_MS)
-    if (recent.length < 2) return 0
-    const holdMs = Math.min(TIMEOUT_HOLD_MAX_MS, TIMEOUT_HOLD_BASE_MS * 2 ** (recent.length - 2))
-    return recent[recent.length - 1] + holdMs
+    const until = this.holds.get(vmId) || 0
+    if (until > now) return until
+    this.holds.delete(vmId)
+    return 0
   },
   recordSuccess(vmId) {
     if (!vmId) return
     this.counts.delete(vmId)
     this.trips.delete(vmId)
+    this.holds.delete(vmId)
   },
   reset(vmId) {
     if (vmId) this.counts.delete(vmId)
     else {
       this.counts.clear()
       this.trips.clear()
+      this.holds.clear()
     }
   },
 }
@@ -827,6 +839,12 @@ export class FailoverRunner {
       if (verifiedSuccess(result)) {
         vmTimeoutTracker.recordSuccess(vmId)
       } else {
+        if (policy?.reason === 'principal_identity_drift' && selected?.exec) {
+          const { socketPath } = rustKernelPaths(selected.exec)
+          if (socketPath && fs.existsSync(socketPath)) {
+            requestKernelReloadWhenIdle(selected.exec, { requireLiveKernel: true })
+          }
+        }
         const isTimeout =
           policy?.reason === 'worker_timeout' ||
           policy?.reason === 'provider_timeout' ||
@@ -1020,6 +1038,7 @@ export class FailoverRunner {
     requestLog = null,
     lifecycleTracker = null,
     onPhase = null,
+    onSchedulerSession = null,
   } = {}) {
     if (typeof callAttempt !== 'function') throw new Error('FailoverRunner requires callAttempt')
     const activeLifecycleTracker = lifecycleTracker || this.lifecycleTracker || null
@@ -1072,6 +1091,7 @@ export class FailoverRunner {
       inboundIdentity?.sessionId ||
       (stickyKey ? String(stickyKey) : '') ||
       crypto.randomUUID()
+    onSchedulerSession?.(resolvedSessionId)
     const resolvedMachineId = inboundIdentity?.machineId || stickyDeviceId || deviceKey || null
     const isManagedPool = Boolean(poolAccess && poolAccess.legacy === false)
     const resolvedAllowedKeys = Array.isArray(allowedNodeKeys)
@@ -1530,6 +1550,7 @@ export class FailoverRunner {
             accountId: selected.accountId,
             model,
             selectionReason: selected.selectionReason,
+            selectionNotes: selected.explain?.affinity?.notes,
             waitMs: selected.waitMs,
             queueWaitMs: selected.queueWaitMs,
             schedulingMs: selected.schedulingMs,

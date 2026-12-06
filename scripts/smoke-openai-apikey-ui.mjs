@@ -727,9 +727,10 @@ try {
   await vmTable.getByRole('row', { name: /^vm-02，/ }).waitFor()
   assert.equal(await vmTable.getByRole('row', { name: /^vm-01，/ }).count(), 0)
   await vmSearch.clear()
-  await vmTable.getByRole('button', { name: '5H', exact: true }).click()
+  const quotaSort = page.getByRole('button', { name: '5H', exact: true })
+  await vmTable.locator(quotaSort).click()
   assert.equal(
-    await vmTable.getByRole('columnheader', { name: '5H', exact: true }).getAttribute('aria-sort'),
+    await vmTable.getByRole('columnheader').filter({ has: quotaSort }).getAttribute('aria-sort'),
     'descending',
   )
   const vmRow = vmTable.getByRole('row', { name: /^vm-01，/ })

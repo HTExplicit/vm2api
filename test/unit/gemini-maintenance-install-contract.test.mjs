@@ -1,10 +1,22 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import os from 'node:os'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+function seedEgress(bundle, install) {
+  const binary = Buffer.from('fixture egress')
+  fs.mkdirSync(path.join(install, 'bin'), { recursive: true })
+  fs.writeFileSync(path.join(install, 'bin/kin-egress'), binary)
+  const digest = 'sha256:' + createHash('sha256').update(binary).digest('hex')
+  fs.writeFileSync(path.join(bundle, 'build-provenance.json'), JSON.stringify({
+    assets: [{ name: 'kin-egress', size: binary.length, digest }],
+  }))
+}
 
 test('prepare_gemini_maintenance atomically installs gemini_host_apparmor.py beside daemon', () => {
   const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
@@ -19,4 +31,224 @@ test('prepare_gemini_maintenance atomically installs gemini_host_apparmor.py bes
     'bootstrap must commit apparmor helper into maintenance scripts dir',
   )
   assert.match(block, /"\$backup\/apparmor\.py"/, 'rollback must restore prior apparmor helper')
+  assert.doesNotMatch(block, /'cli_version':\s*'1\.5\.9'/, 'catalog.json must not hardcode legacy agy 1.5.9')
+  assert.match(block, /probe_cli_version\(\)/, 'prepare_gemini_maintenance must probe active agy cli_version')
+})
+
+test('maintenance bootstrap writes an empty catalog for the shipped local-only descriptor', (t) => {
+  const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+  const marker = '  python3 - "$bundle" "$INSTALL_DIR" <<\'PY\' || return 1\n'
+  const body = script.split(marker)[1].split('\nPY\n')[0]
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'maintenance-local-'))
+  t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(dest, 'deploy'))
+  fs.copyFileSync(path.join(root, 'deploy/payload.json'), path.join(dest, 'deploy/payload.json'))
+  seedEgress(dest, dest)
+  const result = spawnSync('python3', ['-B', '-c', body, dest, dest], { encoding: 'utf8', timeout: 10_000 })
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dest, 'catalog.json'))), [])
+})
+
+for (const installed of [false, true]) {
+  for (const required of [false, true]) {
+    test(`local-only installer guidance: installed=${installed}, required=${required}`, (t) => {
+      const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+      const start = script.indexOf('prepare_gemini_host() (')
+      const body = script.slice(start, script.indexOf('\n)', start) + 2)
+      const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-local-install-'))
+      t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+      if (installed) {
+        fs.mkdirSync(path.join(dest, 'share/gemini/current'), { recursive: true })
+        fs.writeFileSync(path.join(dest, 'share/gemini/current/manifest.json'), '{"family":"crag","encrypted":true}')
+      }
+      const harness = `
+${body}
+INSTALL_DIR="$1"; NO_START=0; HOST_ARCH=amd64; GEMINI_PAYLOAD_SOURCE=; VM2API_GEMINI_PAYLOAD_SOURCE=
+fixture_manifest="$2"
+env_get() { :; }
+prepare_gemini_maintenance() { :; }
+info() { echo "$*"; }
+err() { echo "$*" >&2; }
+# Reaching the service checks means prepare_gemini_host continued past the payload guidance.
+systemctl() { if [ "$1" = is-active ]; then echo REACHED_SERVICE_CHECKS; exit 0; fi; return 0; }
+fetch_gemini_host_file() {
+  [ "$3" = deploy/payload.json ] || { echo "unexpected fetch: $3" >&2; return 99; }
+  mkdir -p "$(dirname "$4")"
+  cp "$fixture_manifest" "$4"
+}
+prepare_gemini_host v1.5.091 source "$3"
+`
+      const result = spawnSync(
+        'bash',
+        ['-c', harness, 'local-install', dest, path.join(root, 'deploy/payload.json'), required ? 'required' : ''],
+        { encoding: 'utf8' },
+      )
+      assert.equal(result.status, 0, result.stderr)
+      assert.doesNotMatch(result.stderr, /unexpected fetch|Traceback/)
+      if (installed) {
+        // An installed host keeps its payload but still refreshes host scripts on upgrade.
+        assert.match(result.stdout, /保留已安装的载荷，只更新宿主服务/)
+        assert.match(result.stdout, /REACHED_SERVICE_CHECKS/)
+      } else {
+        assert.match(result.stdout, /--gemini-payload-source DIR/)
+        // Explicit prepare-gemini keeps the previous behaviour and continues; a plain upgrade without
+        // a unit stops after the guidance.
+        if (required) assert.match(result.stdout, /REACHED_SERVICE_CHECKS/)
+        else assert.doesNotMatch(result.stdout, /REACHED_SERVICE_CHECKS/)
+      }
+    })
+  }
+}
+
+for (const scenario of [
+  'trusted',
+  'internal-symlink',
+  'outside-symlink',
+  'user-file',
+  'group-file',
+  'other-file',
+  'user-parent',
+  'group-parent',
+  'other-parent',
+  'writable-link-parent',
+  'directory',
+]) {
+  test(`maintenance agy version probe: ${scenario}`, (t) => {
+    const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+    const marker = '  python3 - "$bundle" "$INSTALL_DIR" <<\'PY\' || return 1\n'
+    assert.equal(script.split(marker).length, 2)
+    const body = script.split(marker)[1].split('\nPY\n')[0]
+    const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'maintenance-agy-'))
+    t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+    const bundle = path.join(dest, 'bundle')
+    const install = path.join(dest, 'app')
+    const current = path.join(install, 'share/gemini/current')
+    fs.mkdirSync(path.join(bundle, 'deploy'), { recursive: true })
+    fs.mkdirSync(current, { recursive: true })
+    fs.writeFileSync(
+      path.join(bundle, 'deploy/payload.json'),
+      JSON.stringify({
+        files: [],
+        geminiDefaultLinuxAmd64: { tag: 'payload-2026.12.01-gemini-0.6.1' },
+      }),
+    )
+    seedEgress(bundle, install)
+    const agy = path.join(current, 'agy')
+    let owner = ''
+    if (scenario === 'directory') fs.mkdirSync(agy)
+    else if (scenario === 'internal-symlink' || scenario === 'writable-link-parent') {
+      const versionDir = path.join(install, 'share/gemini/versions/1.7.0')
+      fs.mkdirSync(versionDir, { recursive: true })
+      fs.copyFileSync('/bin/true', path.join(versionDir, 'agy'))
+      fs.chmodSync(path.join(versionDir, 'agy'), 0o755)
+      fs.rmdirSync(current)
+      fs.symlinkSync('versions/1.7.0', current)
+      if (scenario === 'writable-link-parent') fs.chmodSync(path.dirname(versionDir), 0o777)
+    } else if (scenario === 'outside-symlink') {
+      const outside = path.join(dest, 'outside-agy')
+      fs.copyFileSync('/bin/true', outside)
+      fs.chmodSync(outside, 0o777)
+      fs.symlinkSync(outside, agy)
+      owner = outside
+    } else {
+      fs.copyFileSync('/bin/true', agy)
+      fs.chmodSync(agy, 0o755)
+      if (scenario === 'user-file') owner = agy
+      if (scenario === 'user-parent') owner = current
+      if (scenario === 'group-file') fs.chmodSync(agy, 0o775)
+      if (scenario === 'other-file') fs.chmodSync(agy, 0o757)
+      if (scenario === 'group-parent') fs.chmodSync(current, 0o775)
+      if (scenario === 'other-parent') fs.chmodSync(current, 0o757)
+    }
+    // Model a root-owned installation without requiring root/chown. Keep real
+    // file types, symlink resolution and permission bits; spy on execution.
+    const harness = `
+import os, pathlib, shutil, subprocess, sys
+from types import SimpleNamespace
+fixture, untrusted_owner = pathlib.Path(sys.argv[3]), sys.argv[4]
+original_lstat = pathlib.Path.lstat
+original_read_bytes = pathlib.Path.read_bytes
+original_is_dir = pathlib.Path.is_dir
+def fixture_lstat(p, *args, **kwargs):
+    info = list(original_lstat(p, *args, **kwargs))
+    info[4] = 1000 if str(p) == untrusted_owner else 0
+    if p == fixture.parent:
+        info[0] &= ~0o022
+    return os.stat_result(info)
+def fixture_read_bytes(p):
+    if not p.is_relative_to(fixture):
+        raise FileNotFoundError(str(p))
+    return original_read_bytes(p)
+pathlib.Path.lstat = fixture_lstat
+pathlib.Path.read_bytes = fixture_read_bytes
+pathlib.Path.is_dir = lambda p: p.is_relative_to(fixture) and original_is_dir(p)
+shutil.which = lambda _: None
+def record_execution(argv, **kwargs):
+    assert argv[1:] == ['--version'], argv
+    (fixture / 'executed').write_text(str(argv[0]))
+    return SimpleNamespace(returncode=0, stdout='1.7.0\\n')
+subprocess.run = record_execution
+`
+    const result = spawnSync(
+      'bash',
+      ['-c', `python3 - "$@" <<'PY'\n${harness}\n${body}\nPY`, 'agy-probe', bundle, install, dest, owner],
+      { encoding: 'utf8', timeout: 10_000 },
+    )
+    assert.equal(result.status, 0, result.stderr)
+    const trusted = scenario === 'trusted' || scenario === 'internal-symlink'
+    assert.equal(fs.existsSync(path.join(dest, 'executed')), trusted, 'untrusted agy must never execute')
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(bundle, 'catalog.json')))[0].cli_version,
+      trusted ? '1.7.0' : 'latest',
+    )
+    if (!trusted) assert.match(result.stderr, /Gemini agy version unknown:/)
+  })
+}
+
+test('gemini-host.py and gemini-maintenance.py enforce min_agy_version 1.5.20, pass through /status capabilities, and serialize validation_url in send_json_error', () => {
+  const pyCheck = `
+import importlib.util, io, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / 'scripts'))
+
+def load_mod(name, rel):
+    spec = importlib.util.spec_from_file_location(name, root / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+host_mod = load_mod('gemini_host_contract', 'scripts/gemini-host.py')
+assert host_mod.MIN_AGY_VERSION == '1.5.20', host_mod.MIN_AGY_VERSION
+assert host_mod.agy_version_meets_min('1.5.20') is True
+assert host_mod.agy_version_meets_min('1.5.21') is True
+assert host_mod.agy_version_meets_min('1.5.9') is False
+
+# ControlHandler.send_json_error accepts validation_url without TypeError and emits it in JSON
+captured = {}
+class DummyHandler(host_mod.ControlHandler):
+    def __init__(self):
+        self._headers_sent = False
+        self.wfile = io.BytesIO()
+    def send_response(self, status):
+        captured['status'] = status
+    def send_header(self, k, v):
+        captured.setdefault('headers', {})[k] = v
+    def end_headers(self):
+        pass
+
+h = DummyHandler()
+h.send_json_error(403, 'gemini_account_ineligible', 'ToS disabled', upstream_reason='TOS_VIOLATION', validation_url='https://forms.gle/test123')
+body = json.loads(h.wfile.getvalue().decode('utf-8'))
+assert captured['status'] == 403
+assert body['validation_url'] == 'https://forms.gle/test123', body
+
+maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
+assert maint_mod.MIN_AGY_VERSION == '1.5.20', maint_mod.MIN_AGY_VERSION
+assert maint_mod.version_order('1.5.9') < maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
+assert maint_mod.version_order('1.5.20') >= maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
+print('PY_CONTRACT_OK')
+`
+  const res = spawnSync('python3', ['-c', pyCheck, root], { encoding: 'utf8', timeout: 15_000 })
+  assert.equal(res.status, 0, res.stderr || res.stdout)
+  assert.match(res.stdout, /PY_CONTRACT_OK/)
 })

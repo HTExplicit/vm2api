@@ -9,6 +9,8 @@ import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
 import {
+  getCodexSlotTrackers,
+  persistCodexCredentialState,
   readCodexAccounts,
   upsertCodexAccount,
   persistCodexQuotaSnapshot,
@@ -23,6 +25,13 @@ import {
   normalizeCodexExtra,
 } from '../protocol/codex-usage.mjs'
 import { CODEX_OAUTH_ORIGINATOR, makeProxyFetch, refreshCodexAccessToken } from '../protocol/codex-models.mjs'
+import { callCodexAccountOp } from '../transport/codex-kernel-client.mjs'
+import {
+  getCodexKernelMode,
+  getSharedCodexAccountGen,
+  getSharedCodexKernelInfo,
+  upsertSharedCodexAccount,
+} from '../transport/codex-kernel-supervisor.mjs'
 import { openaiIdentityFromJwt } from './openai-jwt.mjs'
 import { expiresAtToMs } from './oauth-credentials.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
@@ -576,87 +585,227 @@ export async function refreshStaleCodexCreditsForVm(
   return raced.value
 }
 
-async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId, policy = null, now } = {}) {
-  if (!slot.proxyUrl && !fetchImpl && !slot.direct) {
-    return fail('proxy_required', 'GPT 槽未绑定 SOCKS5', 400)
+async function resolveSharedQuotaContext(
+  slot,
+  projectRoot,
+  vmId,
+  { fetchImpl, sharedKernel = null, callAccountOp = null } = {},
+) {
+  if (sharedKernel && typeof sharedKernel === 'object') {
+    const envGen = Number(sharedKernel.envGeneration ?? sharedKernel.env_generation ?? 0)
+    if (sharedKernel.socketPath && envGen >= 1) {
+      return {
+        target: {
+          mode: 'shared',
+          socketPath: sharedKernel.socketPath,
+          tokenPath: sharedKernel.tokenPath,
+          token: sharedKernel.token,
+        },
+        ref: String(sharedKernel.accountRef || sharedKernel.ref || vmId),
+        envGeneration: envGen,
+        explicit: true,
+        upsertShared: typeof sharedKernel.upsertShared === 'function' ? sharedKernel.upsertShared : null,
+        callOp: callAccountOp || callCodexAccountOp,
+      }
+    }
   }
+  if (fetchImpl && !callAccountOp) return null
+  if (getCodexKernelMode() !== 'shared') return null
+  const info = getSharedCodexKernelInfo({ projectRoot })
+  if (!info.running || !info.socketPath) return null
+  let envGen = getSharedCodexAccountGen(vmId)
+  let token = ''
+  if (!(envGen >= 1)) {
+    const up = await upsertSharedCodexAccount(slot.vm, {
+      projectRoot,
+      proxyUrl: slot.direct ? '' : slot.proxyUrl,
+      proxyRequired: !slot.direct || !!slot.proxyUrl,
+    }).catch(() => null)
+    if (!up?.ok || !(Number(up.envGeneration) >= 1)) return null
+    envGen = Number(up.envGeneration)
+    token = up.token || ''
+  }
+  return {
+    target: {
+      mode: 'shared',
+      socketPath: info.socketPath,
+      tokenPath: info.tokenPath,
+      ...(token ? { token } : {}),
+    },
+    ref: String(vmId),
+    envGeneration: envGen,
+    explicit: false,
+    callOp: callAccountOp || callCodexAccountOp,
+  }
+}
+
+async function runSharedQuotaOp(ctx, slot, projectRoot, op, body = null) {
+  const execOp = (gen) =>
+    ctx.callOp(ctx.target, ctx.ref, op, body, {
+      env_generation: gen,
+      timeoutMs: OPENAI_QUOTA_TIMEOUT_MS,
+    })
+  let res = await execOp(ctx.envGeneration)
+  if (
+    !res.ok &&
+    Number(res.status) === 409 &&
+    String(res.code || res.body?.error?.code || '') === 'account_generation_mismatch' &&
+    String(res.upstreamSent || '') === '0' &&
+    (!ctx.explicit || typeof ctx.upsertShared === 'function')
+  ) {
+    const syncFn =
+      typeof ctx.upsertShared === 'function'
+        ? () => ctx.upsertShared(slot.vm, { projectRoot, force: true })
+        : () =>
+            upsertSharedCodexAccount(slot.vm, {
+              projectRoot,
+              proxyUrl: slot.direct ? '' : slot.proxyUrl,
+              proxyRequired: !slot.direct || !!slot.proxyUrl,
+              force: true,
+            })
+    const synced = await Promise.resolve()
+      .then(syncFn)
+      .catch(() => null)
+    if (synced?.ok && Number(synced.envGeneration) >= 1) {
+      ctx.envGeneration = Number(synced.envGeneration)
+      res = await execOp(ctx.envGeneration)
+    }
+  }
+  return res
+}
+
+function handleSharedReauthDead(projectRoot, vmId, res, { lifecycleTracker = null } = {}) {
+  const trackers = getCodexSlotTrackers()
+  const resolvedLifecycleTracker = lifecycleTracker || trackers.lifecycleTracker
+  try {
+    persistCodexCredentialState(projectRoot, vmId, { error: 'oauth_revoked' })
+    markCodexGrantDead(
+      projectRoot,
+      vmId,
+      { status: 401, description: res?.error || 'reauth_required' },
+      { lifecycleTracker: resolvedLifecycleTracker },
+    )
+  } catch {}
+  return fail('oauth_revoked', 'GPT OAuth 凭证已被吊销，需重新授权导入', 502, { reauth_required: true })
+}
+
+async function queryUpstream(
+  slot,
+  {
+    fetchImpl,
+    rotate = true,
+    projectRoot,
+    vmId,
+    policy = null,
+    now,
+    slotRegistry = null,
+    lifecycleTracker = null,
+    sharedKernel = null,
+    callAccountOp = null,
+  } = {},
+) {
+  let pack = null
   let current = slot
-  const headersOf = (access) => buildOpenaiQuotaHeaders({ accessToken: access, accountId: current.accountId })
-
-  const run = async (access) => {
-    const usage = await quotaFetch(CHATGPT_USAGE_URL, {
-      headers: headersOf(access),
-      proxyUrl: current.proxyUrl,
-      fetchImpl,
-      direct: current.direct,
-      auth: current.auth,
-    })
-    if (!usage.ok && usage.error) return usage
-    if (usage.status === 401 || usage.status === 403) {
-      return { ...usage, ok: false, error: 'upstream_auth' }
+  const sharedCtx = await resolveSharedQuotaContext(slot, projectRoot, vmId, {
+    fetchImpl,
+    sharedKernel,
+    callAccountOp,
+  })
+  if (sharedCtx) {
+    const usageRes = await runSharedQuotaOp(sharedCtx, slot, projectRoot, 'usage', null)
+    if (usageRes.reauthRequired || (Number(usageRes.status) === 401 && usageRes.code === 'reauth_required')) {
+      return handleSharedReauthDead(projectRoot, vmId, usageRes, { lifecycleTracker })
     }
-    if (!usage.ok) {
-      return fail('upstream_error', `上游返回 ${usage.status || 0}`, mapUpstreamStatus(usage.status), {
-        upstream_status: usage.status,
+    if (!usageRes.ok && !usageRes.status) {
+      return fail(usageRes.code || 'fetch_failed', usageRes.error || '上游请求失败', 502)
+    }
+    if (usageRes.status === 401 || usageRes.status === 403) {
+      return fail('upstream_auth', 'GPT 凭证已失效，请重新导入', mapUpstreamStatus(usageRes.status), {
+        upstream_status: usageRes.status,
       })
     }
-    const stampNow = Number.isFinite(now) ? Number(now) : Date.now()
-    const credits = normalizeCodexCredits(usage.payload?.credits, stampNow)
-    if (
-      usage.status >= 200 &&
-      usage.status < 300 &&
-      usage.payload &&
-      typeof usage.payload === 'object' &&
-      isOpenaiAuthCurrent(current.auth)
-    ) {
-      persistCodexQuotaSnapshot(projectRoot, vmId, {
-        credits,
-        checkedAt: new Date(stampNow).toISOString(),
-        now: stampNow,
+    if (!usageRes.ok) {
+      return fail('upstream_error', `上游返回 ${usageRes.status || 0}`, mapUpstreamStatus(usageRes.status), {
+        upstream_status: usageRes.status,
       })
     }
-    const extra = extraFromRateLimit(usage.payload?.rate_limit || usage.payload?.rateLimit || {}, stampNow)
-    if (!extra) {
-      if (isOpenaiAuthCurrent(current.auth)) {
-        markCodexQuotaRefreshPending(projectRoot, vmId, { reason: 'quota_sample_missing' })
-      }
-      return fail('quota_sample_missing', '未取得有效额度数据，保留上次结果', 502)
+    pack = { usage: { ok: true, status: usageRes.status, payload: usageRes.body } }
+  } else {
+    if (!slot.proxyUrl && !fetchImpl && !slot.direct) {
+      return fail('proxy_required', 'GPT 槽未绑定 SOCKS5', 400)
     }
-    const details = await quotaFetch(CHATGPT_RESET_CREDITS_URL, {
-      headers: headersOf(access),
-      proxyUrl: current.proxyUrl,
-      fetchImpl,
-      direct: current.direct,
-      auth: current.auth,
-    })
-    return { usage, details, extra, credits, stampNow }
-  }
+    const headersOf = (access) => buildOpenaiQuotaHeaders({ accessToken: access, accountId: current.accountId })
 
-  let pack = await run(current.access)
-  if (pack.error === 'upstream_auth' && rotate && current.refresh) {
-    current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl)
-    if (!current.access || current.rotateError) {
-      if (current.rotateError === 'credential_changed')
-        return fail('credential_changed', '账号或凭据已更新，请重试', 409)
-      // 吊销（token_revoked）与普通刷新失败分开说，面板可据此显示具体状态。
-      if (current.rotateError === 'oauth_revoked') {
-        return fail('oauth_revoked', 'GPT OAuth 凭证已被吊销，需重新授权导入', 502)
+    const run = async (access) => {
+      const usage = await quotaFetch(CHATGPT_USAGE_URL, {
+        headers: headersOf(access),
+        proxyUrl: current.proxyUrl,
+        fetchImpl,
+        direct: current.direct,
+        auth: current.auth,
+      })
+      if (!usage.ok && usage.error) return usage
+      if (usage.status === 401 || usage.status === 403) {
+        return { ...usage, ok: false, error: 'upstream_auth' }
       }
-      return fail(current.rotateError || 'refresh_failed', 'GPT OAuth 刷新失败，请重新导入', 502)
+      if (!usage.ok) {
+        return fail('upstream_error', `上游返回 ${usage.status || 0}`, mapUpstreamStatus(usage.status), {
+          upstream_status: usage.status,
+        })
+      }
+      return { usage }
     }
+
     pack = await run(current.access)
+    if (pack.error === 'upstream_auth' && rotate && current.refresh) {
+      current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl, { slotRegistry, lifecycleTracker })
+      if (!current.access || current.rotateError) {
+        if (current.rotateError === 'credential_changed') {
+          return fail('credential_changed', '账号或凭据已更新，请重试', 409)
+        }
+        // 吊销（token_revoked）与普通刷新失败分开说，面板可据此显示具体状态。
+        if (current.rotateError === 'oauth_revoked') {
+          return fail('oauth_revoked', 'GPT OAuth 凭证已被吊销，需重新授权导入', 502)
+        }
+        return fail(current.rotateError || 'refresh_failed', 'GPT OAuth 刷新失败，请重新导入', 502)
+      }
+      pack = await run(current.access)
+    }
+    if (pack.error === 'upstream_auth') {
+      return fail('upstream_auth', 'GPT 凭证已失效，请重新导入', mapUpstreamStatus(pack.status || 401), {
+        upstream_status: pack.status,
+      })
+    }
+    if (pack.ok === false || pack.error) return pack
   }
-  if (pack.error === 'upstream_auth') {
-    return fail('upstream_auth', 'GPT 凭证已失效，请重新导入', mapUpstreamStatus(pack.status || 401), {
-      upstream_status: pack.status,
-    })
-  }
-  if (pack.ok === false || pack.error) return pack
-  if (!isOpenaiAuthCurrent(current.auth)) return fail('credential_changed', '账号或凭据已更新，未写入旧额度结果', 409)
 
-  const { extra, stampNow } = pack
+  if (!sharedCtx && !isOpenaiAuthCurrent(current.auth)) {
+    return fail('credential_changed', '账号或凭据已更新，未写入旧额度结果', 409)
+  }
+  const stampNow = Number.isFinite(now) ? Number(now) : Date.now()
+  const credits = normalizeCodexCredits(pack.usage.payload?.credits, stampNow)
+  const extra = extraFromRateLimit(pack.usage.payload?.rate_limit || pack.usage.payload?.rateLimit || {}, stampNow)
+  if (!extra) {
+    if (pack.usage.payload && typeof pack.usage.payload === 'object') {
+      persistCodexQuotaSnapshot(projectRoot, vmId, { credits, checkedAt: new Date(stampNow).toISOString(), now: stampNow })
+    }
+    markCodexQuotaRefreshPending(projectRoot, vmId, { reason: 'quota_sample_missing' })
+    return fail('quota_sample_missing', '未取得有效额度数据，保留上次结果', 502)
+  }
+  const details = sharedCtx
+    ? await runSharedQuotaOp(sharedCtx, slot, projectRoot, 'reset_credits', null).then((r) => ({ ok: r.ok, payload: r.body }))
+    : await quotaFetch(CHATGPT_RESET_CREDITS_URL, {
+        headers: buildOpenaiQuotaHeaders({ accessToken: current.access, accountId: current.accountId }),
+        proxyUrl: current.proxyUrl,
+        fetchImpl,
+        direct: current.direct,
+        auth: current.auth,
+      })
+  if (!sharedCtx && !isOpenaiAuthCurrent(current.auth)) {
+    return fail('credential_changed', '账号或凭据已更新，未写入旧额度结果', 409)
+  }
   const usageCredits = pack.usage.payload?.rate_limit_reset_credits || pack.usage.payload?.rateLimitResetCredits
-  const detailCredits = pack.details?.ok ? parseResetCreditDetails(pack.details.payload) : null
+  const detailCredits = details.ok ? parseResetCreditDetails(details.payload) : null
   const resetCredits = mergeResetCredits(
     usageCredits && typeof usageCredits === 'object'
       ? {
@@ -669,14 +818,48 @@ async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId
     detailCredits,
   )
   const persistable = resetCredits.available_count <= 0 || resetCredits.credits.length > 0 ? resetCredits : null
-  const credits = pack.credits
+  const cleanEmail = firstString(pack.usage.payload?.email)
   const saved = persistCodexQuotaSnapshot(projectRoot, vmId, {
     extra,
+    credits,
+    checkedAt: new Date(stampNow).toISOString(),
     sampledAt: extra.codex_usage_updated_at,
     planType: pack.usage.payload?.plan_type || pack.usage.payload?.planType,
+    // ABI 2 single-writer redline: persistCodexQuotaSnapshot backfills email into
+    // codex-credentials.json via writeCodexAccounts, which would race with the
+    // shared Rust daemon's credential writer. In shared mode, persist email only
+    // to vm.json + slotRegistry + lifecycleTracker without touching credentials.
+    email: sharedCtx ? null : cleanEmail || null,
     now: stampNow,
     ...(persistable ? { resetCredits: persistable } : {}),
   })
+  if (sharedCtx && cleanEmail) {
+    try {
+      patchVmRecord(projectRoot, vmId, (vm) => {
+        vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
+        vm.codex.email = cleanEmail
+      })
+    } catch {}
+    const trackers = getCodexSlotTrackers()
+    const reg = slotRegistry || trackers.slotRegistry
+    const tracker = lifecycleTracker || trackers.lifecycleTracker
+    try {
+      reg?.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email: cleanEmail })
+    } catch {}
+    try {
+      const active = tracker?.getSlotLifecycleSummary?.(vmId)
+      if (active && (!active.email || active.email !== cleanEmail)) {
+        tracker?.onCredentialLoaded?.({
+          slotId: vmId,
+          provider: 'openai',
+          credentialKey: active.credential_key,
+          authMethod: active.auth_method,
+          externalAccountId: slot.accountId || null,
+          email: cleanEmail,
+        })
+      }
+    } catch {}
+  }
   const syncedVm = getVm(projectRoot, vmId)
   syncCodexQuotaSchedule(projectRoot, syncedVm, {
     now: stampNow,
@@ -693,10 +876,32 @@ async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId
   }
 }
 
-export async function queryOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = true, policy = null, now } = {}) {
+export async function queryOpenaiQuota({
+  projectRoot,
+  vmId,
+  fetchImpl,
+  rotate = true,
+  policy = null,
+  now,
+  slotRegistry = null,
+  lifecycleTracker = null,
+  sharedKernel = null,
+  callAccountOp = null,
+} = {}) {
   const slot = await loadSlot(projectRoot, vmId)
   if (!slot.ok) return slot
-  const result = await queryUpstream(slot, { fetchImpl, rotate, projectRoot, vmId, policy, now })
+  const result = await queryUpstream(slot, {
+    fetchImpl,
+    rotate,
+    projectRoot,
+    vmId,
+    policy,
+    now,
+    slotRegistry,
+    lifecycleTracker,
+    sharedKernel,
+    callAccountOp,
+  })
   if (result.ok) {
     const refreshed = await refreshOpenaiSubscription({ projectRoot, vmId, fetchImpl })
     result.subscription = refreshed.subscription
@@ -704,41 +909,71 @@ export async function queryOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = 
   return result
 }
 
-export async function resetOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = true, policy = null } = {}) {
+export async function resetOpenaiQuota({
+  projectRoot,
+  vmId,
+  fetchImpl,
+  rotate = true,
+  policy = null,
+  sharedKernel = null,
+  callAccountOp = null,
+} = {}) {
   const slot = await loadSlot(projectRoot, vmId)
   if (!slot.ok) return slot
-  if (!slot.proxyUrl && !fetchImpl && !slot.direct) return fail('proxy_required', 'GPT 槽未绑定 SOCKS5', 400)
-
-  let current = slot
-  const headersOf = (access) => ({
-    ...buildOpenaiQuotaHeaders({ accessToken: access, accountId: current.accountId }),
-    'content-type': 'application/json',
-  })
   const redeemId = redeemRequestId()
+  const sharedCtx = await resolveSharedQuotaContext(slot, projectRoot, vmId, {
+    fetchImpl,
+    sharedKernel,
+    callAccountOp,
+  })
 
-  const consume = async (access) =>
-    quotaFetch(CHATGPT_RESET_CONSUME_URL, {
-      method: 'POST',
-      headers: headersOf(access),
-      body: JSON.stringify({ redeem_request_id: redeemId }),
-      proxyUrl: current.proxyUrl,
-      fetchImpl,
-      direct: current.direct,
-      auth: current.auth,
+  let res
+  let current = slot
+  if (sharedCtx) {
+    const consumeRes = await runSharedQuotaOp(sharedCtx, slot, projectRoot, 'consume_credit', {
+      redeem_request_id: redeemId,
     })
-
-  let res = await consume(current.access)
-  if ((res.status === 401 || res.status === 403) && rotate && current.refresh) {
-    current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl)
-    if (!current.access || current.rotateError) {
-      if (current.rotateError === 'credential_changed')
-        return fail('credential_changed', '账号或凭据已更新，请重试', 409)
-      if (current.rotateError === 'oauth_revoked') {
-        return fail('oauth_revoked', 'GPT OAuth 凭证已被吊销，需重新授权导入', 502)
-      }
-      return fail(current.rotateError || 'refresh_failed', 'GPT OAuth 刷新失败，请重新导入', 502)
+    if (consumeRes.reauthRequired || (Number(consumeRes.status) === 401 && consumeRes.code === 'reauth_required')) {
+      return handleSharedReauthDead(projectRoot, vmId, consumeRes)
     }
+    res = {
+      ok: consumeRes.ok,
+      status: Number(consumeRes.status) || 0,
+      payload: consumeRes.body,
+      error: !consumeRes.ok && !consumeRes.status ? consumeRes.code || 'fetch_failed' : undefined,
+      message: !consumeRes.ok && !consumeRes.status ? consumeRes.error || '上游请求失败' : undefined,
+    }
+  } else {
+    if (!slot.proxyUrl && !fetchImpl && !slot.direct) return fail('proxy_required', 'GPT 槽未绑定 SOCKS5', 400)
+    const headersOf = (access) => ({
+      ...buildOpenaiQuotaHeaders({ accessToken: access, accountId: current.accountId }),
+      'content-type': 'application/json',
+    })
+    const consume = async (access) =>
+      quotaFetch(CHATGPT_RESET_CONSUME_URL, {
+        method: 'POST',
+        headers: headersOf(access),
+        body: JSON.stringify({ redeem_request_id: redeemId }),
+        proxyUrl: current.proxyUrl,
+        fetchImpl,
+        direct: current.direct,
+        auth: current.auth,
+      })
+
     res = await consume(current.access)
+    if ((res.status === 401 || res.status === 403) && rotate && current.refresh) {
+      current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl)
+      if (!current.access || current.rotateError) {
+        if (current.rotateError === 'credential_changed') {
+          return fail('credential_changed', '账号或凭据已更新，请重试', 409)
+        }
+        if (current.rotateError === 'oauth_revoked') {
+          return fail('oauth_revoked', 'GPT OAuth 凭证已被吊销，需重新授权导入', 502)
+        }
+        return fail(current.rotateError || 'refresh_failed', 'GPT OAuth 刷新失败，请重新导入', 502)
+      }
+      res = await consume(current.access)
+    }
   }
   if (res.error && !res.status) return res
   if (res.status === 401 || res.status === 403) {
@@ -752,7 +987,23 @@ export async function resetOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = 
     })
   }
 
-  const after = await queryUpstream(current, { fetchImpl, rotate: false, projectRoot, vmId, policy })
+  const after = await queryUpstream(current, {
+    fetchImpl,
+    rotate: false,
+    projectRoot,
+    vmId,
+    policy,
+    sharedKernel: sharedCtx
+      ? {
+          socketPath: sharedCtx.target.socketPath,
+          tokenPath: sharedCtx.target.tokenPath,
+          token: sharedCtx.target.token,
+          accountRef: sharedCtx.ref,
+          envGeneration: sharedCtx.envGeneration,
+        }
+      : sharedKernel,
+    callAccountOp,
+  })
   if (!after.ok) {
     return {
       ok: true,

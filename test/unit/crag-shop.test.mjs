@@ -112,6 +112,9 @@ test('new shop migrations preserve existing orders and apply once after the publ
     '087_refusal_evidence_logs.sql',
     '088_notify_audit.sql',
     '089_subscription_request_pricing.sql',
+    '090_usage_logs_scheduler_session.sql',
+    '091_evidence_files.sql',
+    '092_usage_logs_scheduler_session_index.sql',
   ])
   assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version < '061' ORDER BY version").all(), ledger)
   for (const old of before) {

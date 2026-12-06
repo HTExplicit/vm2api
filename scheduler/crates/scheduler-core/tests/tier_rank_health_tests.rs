@@ -564,6 +564,119 @@ async fn full_pool_bounded_queue_reincludes_spill_exclude_and_enforces_queue_max
     release_ok(&eng, &r2.lease_id);
 }
 
+/// A queued request is admitted once (Stage 0) and woken later by
+/// `try_reserve_node`. If the node turns continuing-only while the request
+/// waits, its freed slot must not go to a brand-new conversation; sessions
+/// pinned there (own/parent stick, `continuing_node_keys`) still wake onto it.
+async fn queue_wake_rechecks_new_session_gate(
+    flip: NodeTelemetryUpdate,
+    honors_continuing_keys: bool,
+) {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        queue_wait_ms: 300,
+        queue_max: 4,
+        members: vec![member("claude_vm:only", "only", MemberRole::Active, 1)],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![node_cfg("claude_vm:only", "only", 8, 10, 1, 8)],
+        vec![],
+    );
+
+    // s1 fills the only slot and pins its conversation there.
+    let r1 = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
+    eng.commit(CommitRequest {
+        lease_id: r1.lease_id.clone(),
+    });
+
+    // A new conversation is admitted while the node is open and queues.
+    let eng2 = Arc::clone(&eng);
+    let h_new = tokio::spawn(async move { eng2.acquire(req("r2", "p1", "m", "s2")).await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // The node closes to new conversations, then frees its slot.
+    eng.update_telemetry(TelemetryBatchRequest { nodes: vec![flip] });
+    release_ok(&eng, &r1.lease_id);
+    let err = tokio::time::timeout(Duration::from_secs(2), h_new)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("queued new conversation must not wake onto a continuing-only node");
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+
+    // A sub-agent of the pinned conversation still wakes onto it.
+    let r3 = eng.acquire(req("r3", "p1", "m", "s1")).await.unwrap();
+    assert_eq!(r3.selected_node.node_key, "claude_vm:only");
+    let eng3 = Arc::clone(&eng);
+    let h_sub = tokio::spawn(async move {
+        let mut sub = req("r4", "p1", "m", "s1-sub");
+        sub.parent_session_id = Some(CompactString::const_new("s1"));
+        eng3.acquire(sub).await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    release_ok(&eng, &r3.lease_id);
+    let r4 = tokio::time::timeout(Duration::from_secs(2), h_sub)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(r4.selected_node.node_key, "claude_vm:only");
+    assert_eq!(
+        r4.explain.affinity.why,
+        Some(AffinityWhy::PoolFullQueueWake)
+    );
+
+    // So does a verified committed session passed via `continuing_node_keys`.
+    if honors_continuing_keys {
+        let eng5 = Arc::clone(&eng);
+        let h_old = tokio::spawn(async move {
+            let mut old = req("r5", "p1", "m", "s-old");
+            old.continuing_node_keys = vec![CompactString::const_new("claude_vm:only")];
+            eng5.acquire(old).await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        release_ok(&eng, &r4.lease_id);
+        let r5 = tokio::time::timeout(Duration::from_secs(2), h_old)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(r5.selected_node.node_key, "claude_vm:only");
+        release_ok(&eng, &r5.lease_id);
+    } else {
+        release_ok(&eng, &r4.lease_id);
+    }
+}
+
+#[tokio::test]
+async fn queue_wake_rechecks_new_sessions_blocked() {
+    queue_wake_rechecks_new_session_gate(
+        NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:only"),
+            new_sessions_blocked: Some(true),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn queue_wake_rechecks_host_memory_pressure() {
+    queue_wake_rechecks_new_session_gate(
+        NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:only"),
+            host_memory_pressure: Some(true),
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn max_rpm_enforced_within_60s_window() {
     let mut n1 = node_cfg("claude_vm:n1", "n1", 9, 10, 8, 8);
@@ -1048,6 +1161,7 @@ async fn admin_unrest_clears_cooldown_sink_permanent_and_wakes_waiters() {
     let u = eng.unrest(UnrestRequest {
         node_key: CompactString::const_new("claude_vm:n1"),
         model_scope: None,
+        permanent_only: false,
     });
     assert!(u.ok);
     assert!(u.cleared_cooldowns >= 1);
@@ -2674,4 +2788,144 @@ async fn concurrent_commit_and_release_never_leaks_committed_in_flight_or_blocks
         eng.node_health_snapshot("gemini_env:g1").0 > 0,
         "concurrent commit/release must never leak committed_leases or block timeout node escalation"
     );
+}
+
+#[tokio::test]
+async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 8, 16);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_gem_429"),
+                provider_scope: ProviderScope::Google,
+                unbound_idle_first_window_seconds: 0,
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("gemini_env:g1"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("g1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 0,
+                }],
+                ..Default::default()
+            }],
+            nodes: vec![g1],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let gem_req = |rid: &str, sid: &str| AcquireRequest {
+        request_id: CompactString::from(rid),
+        attempt_no: 1,
+        controller_epoch: CompactString::const_new("ep1"),
+        min_config_version: 1,
+        origin_pool_id: CompactString::const_new("p_gem_429"),
+        jev_downgrade_pool_id: None,
+        api_key_scope: ApiKeyScope {
+            api_key_id: CompactString::const_new("k1"),
+            pool_binding_mode: PoolBindingMode::StrictPool,
+            default_pool_id: Some(CompactString::const_new("p_gem_429")),
+            allowed_pool_ids: vec![CompactString::const_new("p_gem_429")],
+            ..Default::default()
+        },
+        model: CompactString::const_new("gemini-4-neon-high"),
+        model_family: ModelFamily::Gemini,
+        protocol: CompactString::const_new("google"),
+        machine_id: None,
+        session_id: CompactString::from(sid),
+        session_id_source: Some(CompactString::const_new("caller")),
+        parent_session_id: None,
+        is_ephemeral_probe: false,
+        no_queue: true,
+        is_admin_diagnostic: false,
+        pin_node_key: None,
+        exclude_nodes: vec![],
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: vec![],
+        skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
+    };
+
+    // 1. Bind session s1 to g1 via an initial successful turn.
+    let l0 = eng.acquire(gem_req("r0", "s1")).await.unwrap();
+    assert_eq!(l0.selected_node.node_key, "gemini_env:g1");
+    eng.commit(CommitRequest {
+        lease_id: l0.lease_id.clone(),
+    });
+    release_ok(&eng, &l0.lease_id);
+    assert_eq!(
+        eng.query_sticky(&StickyQuery {
+            session_id: Some(CompactString::const_new("s1")),
+            ..Default::default()
+        })
+        .bindings
+        .len(),
+        1
+    );
+
+    // 2. Next turn hits 429 QuotaExhausted (300s cooldown) during switch -> must unbind s1 and return PoolExhausted.
+    let l1 = eng.acquire(gem_req("r1", "s1")).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
+    let sw_err = eng
+        .switch(SwitchRequest {
+            release_lease_id: l1.lease_id,
+            failure: FailureReport {
+                http_status: 429,
+                error_class: ErrorClass::QuotaExhausted,
+                error_signature: Some("gemini_quota_exhausted".to_owned()),
+                error_message: None,
+                retry_after_sec: Some(300),
+                quota_headers: None,
+            },
+            next_attempt: AcquireRequest {
+                attempt_no: 2,
+                ..gem_req("r1", "s1")
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(sw_err, ScheduleError::PoolExhausted { .. }),
+        "expected PoolExhausted on switch with no alternates, got {sw_err:?}"
+    );
+    assert!(
+        eng.query_sticky(&StickyQuery {
+            session_id: Some(CompactString::const_new("s1")),
+            ..Default::default()
+        })
+        .bindings
+        .is_empty(),
+        "429 switch must unbind stale session stickiness to g1 even when no alternates exist"
+    );
+
+    // 3. During the 300s quota_exhausted cooldown, a new request MUST NOT be admitted via probeOne.
+    let err = eng.acquire(gem_req("r2", "s2")).await.unwrap_err();
+    match err {
+        ScheduleError::PoolExhausted { explain } => {
+            assert!(
+                explain
+                    .excluded
+                    .iter()
+                    .any(|e| e.node == "gemini_env:g1" && e.reason == ExcludeReason::NodeCooldown),
+                "expected NodeCooldown exclusion for gemini_env:g1, got {:?}",
+                explain.excluded
+            );
+        }
+        other => panic!("expected PoolExhausted during Gemini 429 cooldown, got {other:?}"),
+    }
 }

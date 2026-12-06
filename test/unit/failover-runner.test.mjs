@@ -3496,6 +3496,20 @@ test('timeout tracker: repeat trips back off 15/30/60 minutes; success forgets t
   vmTimeoutTracker.reset()
 })
 
+test('timeout tracker: a running hold survives the earlier trip aging out of the window', async () => {
+  const { vmTimeoutTracker } = await import('../../src/lib/pool/failover-runner.mjs')
+  vmTimeoutTracker.reset()
+  const m = 60_000
+  vmTimeoutTracker.recordTrip('vm-t', 0)
+  vmTimeoutTracker.recordTrip('vm-t', 119 * m)
+  assert.equal(vmTimeoutTracker.faultHoldUntil('vm-t', 119 * m), 134 * m)
+  // The trip at 0 leaves the 2h window at 120m; the hold set at 119m still runs to 134m.
+  assert.equal(vmTimeoutTracker.tripCount('vm-t', 120 * m), 1)
+  assert.equal(vmTimeoutTracker.faultHoldUntil('vm-t', 120 * m), 134 * m)
+  assert.equal(vmTimeoutTracker.faultHoldUntil('vm-t', 134 * m), 0, 'the hold ends on time')
+  vmTimeoutTracker.reset()
+})
+
 test('timeout tracker: tripCount only counts trips inside the window and prunes the rest', async () => {
   const { vmTimeoutTracker } = await import('../../src/lib/pool/failover-runner.mjs')
   vmTimeoutTracker.reset()
@@ -4640,4 +4654,99 @@ test('FailoverRunner post-commit HTTP 200 stream tail timeout awaits commitLease
   assert.deepEqual(callOrder, ['commit:lease-http200-tail', 'release:lease-http200-tail'])
   assert.equal(releasePayload?.outcome, 'timeout')
   assert.equal(releasePayload?.error_class, 'timeout')
+})
+
+test('FailoverRunner switches away from CRAG 409 principal_identity_drift to a sibling slot sharing the same account without account-wide cooldown', async () => {
+  const switchCalls = []
+  const cooldowns = []
+  const sharedAccountId = '0838af1d-a390-4ac7-87df-f3b91e67bbf5'
+  const candidates = {
+    'claude_vm:vm-34': {
+      vmId: 'vm-34',
+      accountId: sharedAccountId,
+      nodeKey: 'claude_vm:vm-34',
+      selectionReason: 'tier_ranked',
+      waitMs: 0,
+    },
+    'claude_vm:vm-32': {
+      vmId: 'vm-32',
+      accountId: sharedAccountId,
+      nodeKey: 'claude_vm:vm-32',
+      selectionReason: 'tier_ranked',
+      waitMs: 0,
+    },
+  }
+  const scheduler = {
+    resolveCandidateForNode: (node) => candidates[node.node_key] || null,
+    bumpInflight() {},
+    markSuccess() {},
+    markCooldown(sel, info) {
+      cooldowns.push({ vmId: sel?.vmId, accountId: sel?.accountId, reason: info?.reason })
+    },
+  }
+  const runtime = {
+    async acquireNode() {
+      return {
+        lease_id: 'lease-drift-1',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-34', node_key: 'claude_vm:vm-34' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    },
+    async switchNode(payload) {
+      switchCalls.push(payload)
+      return {
+        lease_id: 'lease-drift-2',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-32', node_key: 'claude_vm:vm-32' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    },
+    async commitLease() {
+      return { ok: true, committed: true }
+    },
+    async releaseLease() {
+      return { ok: true, released: true }
+    },
+  }
+  const runner = new RawFailoverRunner({ scheduler, schedulerRuntime: runtime })
+  const res = await runner.run({
+    requestId: 'req-principal-drift',
+    model: 'claude-sonnet-4-6',
+    canonicalBody: { model: 'claude-sonnet-4-6' },
+    callAttempt: ({ candidate }) => {
+      if (candidate.vmId === 'vm-34') {
+        return {
+          ok: false,
+          status: 409,
+          committed: false,
+          body: {
+            type: 'error',
+            error: {
+              type: 'principal_identity_drift',
+              message:
+                'incoming credential account_uuid (0838af1d-a390-4ac7-87df-f3b91e67bbf5) drifted from locked principal (8be755aa-455e-494a-95fc-5e61c5c2c7d9)',
+            },
+          },
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        terminalState: 'verified',
+        body: {
+          id: 'msg_ok',
+          type: 'message',
+          role: 'assistant',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'ok' }],
+        },
+      }
+    },
+  })
+  assert.equal(res.ok, true)
+  assert.equal(switchCalls.length, 1)
+  assert.deepEqual(switchCalls[0].next_attempt.excludeNodes, ['claude_vm:vm-34'])
+  assert.equal(switchCalls[0].failure.http_status, 409)
+  assert.equal(switchCalls[0].failure.error_class, 'server5xx')
+  assert.equal(switchCalls[0].failure.error_signature, 'principal_identity_drift')
+  assert.deepEqual(cooldowns, [])
 })
