@@ -405,14 +405,17 @@ export class ApiEndpointsRepo {
   async insertKeyAsync(rec) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.insertKey(rec)
+    const placeholders = KEY_COLS.map((_, i) => '$' + (i + 1)).join(',')
     const { rows } = await pgPool.query(
-      `INSERT INTO api_endpoint_keys (${KEY_COLS.join(',')}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      `INSERT INTO api_endpoint_keys (${KEY_COLS.join(',')}) VALUES (${placeholders}) RETURNING *`,
       [
         rec.id,
         rec.endpoint_id,
-        rec.api_key,
+        maybeEncrypt(rec.api_key),
         rec.proxy_url || '',
         rec.proxy_id || '',
+        rec.source_vm_id || '',
+        rec.source_account_id || '',
         bool01(rec.disabled),
         rec.cooldown_until || null,
         rec.created_at,
@@ -443,11 +446,20 @@ export class ApiEndpointsRepo {
     }
     if (patch.proxy_url != null) rec.proxy_url = String(patch.proxy_url).trim()
     if (patch.proxy_id != null) rec.proxy_id = String(patch.proxy_id).trim()
+    if (patch.source_vm_id != null) rec.source_vm_id = String(patch.source_vm_id).trim()
+    if (patch.source_account_id != null) rec.source_account_id = String(patch.source_account_id).trim()
     if (patch.disabled != null) rec.disabled = !!patch.disabled
     if (patch.cooldown_until !== undefined) rec.cooldown_until = patch.cooldown_until || null
     const { rows } = await pgPool.query(
-      'UPDATE api_endpoint_keys SET api_key = $1, proxy_url = $2, proxy_id = $3, disabled = $4, cooldown_until = $5 WHERE id = $6 RETURNING *',
-      [rec.api_key, rec.proxy_url || '', rec.proxy_id || '', bool01(rec.disabled), rec.cooldown_until, rec.id],
+      `UPDATE api_endpoint_keys
+       SET api_key = $1, proxy_url = $2, proxy_id = $3, source_vm_id = $4, source_account_id = $5,
+           disabled = $6, cooldown_until = $7
+       WHERE id = $8 RETURNING *`,
+      [
+        maybeEncrypt(rec.api_key), rec.proxy_url || '', rec.proxy_id || '',
+        rec.source_vm_id || '', rec.source_account_id || '',
+        bool01(rec.disabled), rec.cooldown_until, rec.id,
+      ],
     )
     notifyPrimaryTablesMutated(this.db, ['api_endpoint_keys'])
     return rowKey(rows[0])
