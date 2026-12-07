@@ -31,6 +31,7 @@ const state = vi.hoisted(() => ({
   maintenanceFetchStatus: 'idle' as 'idle' | 'fetching' | 'paused',
   refetch: vi.fn(),
   inventory: undefined as GeminiInventory | undefined,
+  downloadAvailable: true,
   values: [] as unknown[],
   cursor: 0,
   buttons: [] as ButtonProps[],
@@ -92,6 +93,29 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
     if (queryKey.includes('gemini-environments')) {
       return {
         data: state.inventory,
+        isPending: false,
+        isError: false,
+      }
+    }
+    if (queryKey.includes('artifact-access')) {
+      return {
+        data: {
+          products: {
+            craggemini: {
+              download_available: state.downloadAvailable,
+              ...(state.downloadAvailable
+                ? {}
+                : { code: 'gemini_purchase_required' }),
+            },
+          },
+        },
+        isPending: false,
+        isError: false,
+      }
+    }
+    if (queryKey.includes('artifact-catalog')) {
+      return {
+        data: { product: 'craggemini', arch: 'linux-amd64', releases: [] },
         isPending: false,
         isError: false,
       }

@@ -88,6 +88,7 @@ const USER_EXACT_GET = new Set([
   '/api/panel/vms',
   '/api/panel/vms/create-options',
   '/api/panel/credentials/lifecycles',
+  '/api/panel/credentials/lifecycles/events',
   '/api/panel/pool/stream',
   '/api/panel/api-keys',
   '/api/panel/request-logs',
@@ -184,6 +185,7 @@ function userVmPathAllowed(method, path) {
       rest === 'count-tokens' ||
       rest === 'start' ||
       rest === 'stop' ||
+      rest === 'auto-stop/cancel' ||
       rest === 'recover' ||
       rest === 'openai-quota/refresh' ||
       rest === 'openai-quota/reset' ||
@@ -218,6 +220,7 @@ function isUserAllowed(method, path) {
   if (m === 'PUT' && p === '/api/panel/onboarding') return true
   if (m === 'POST' && USER_EXACT_POST.has(p)) return true
   if (p.startsWith('/api/panel/vms')) return userVmPathAllowed(m, p)
+  if (m === 'POST' && /^\/api\/panel\/gemini\/environments\/[^/]+\/auto-stop\/cancel$/.test(p)) return true
   if (p.startsWith('/api/panel/proxies')) return userProxyPathAllowed(m, p)
   if (p.startsWith('/api/panel/api-keys')) return userKeyPathAllowed(m, p)
   return false
@@ -241,6 +244,9 @@ export function authorizePanelRoute(method, path, role) {
   }
 
   // Kernel cache, license inventory and installation are operator-only, like /wrap-cli.
+  if (p === '/api/panel/artifacts' || p.startsWith('/api/panel/artifacts/')) {
+    return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以管理制品下载' }
+  }
   if (p === '/api/panel/kernels' || p.startsWith('/api/panel/kernels/')) {
     return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以管理内核' }
   }
@@ -266,6 +272,7 @@ export function authorizePanelRoute(method, path, role) {
       p === '/api/panel/usage' ||
       p === '/api/panel/vms' ||
       p === '/api/panel/credentials/lifecycles' ||
+      p === '/api/panel/credentials/lifecycles/events' ||
       p === '/api/panel/pool/stream' ||
       p === '/api/panel/cluster/nodes' ||
       p === '/api/panel/cluster/local' ||

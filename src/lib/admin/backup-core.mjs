@@ -1,9 +1,8 @@
 /**
- * Backup pipeline primitives (supports both SQLite and PostgreSQL).
+ * PostgreSQL 18 backup pipeline primitives.
  *
- * SQLite mode: VACUUM INTO online-consistent snapshot + tar.gz.
- * PostgreSQL mode: `pg_dump --format=custom` (preferred) with a streaming
- * pure-JS NDJSON.gz logical snapshot fallback when `pg_dump` is not installed.
+ * Uses `pg_dump --format=custom` (preferred) with a streaming pure-JS NDJSON.gz
+ * logical snapshot fallback when `pg_dump` is not installed.
  *
  * Always runs in `backup-worker.mjs` off the main event loop.
  */
@@ -14,7 +13,7 @@ import crypto from 'node:crypto'
 import readline from 'node:readline'
 import zlib from 'node:zlib'
 import { spawnSync } from 'node:child_process'
-import { getDb, getPgConfig, getPgPool, vacuumInto } from '../db/database.mjs'
+import { getDb, getPgConfig, getPgPool } from '../db/database.mjs'
 import { buildPgConnectionString } from '../db/pg/config.mjs'
 import { BackupRepo } from '../db/repos/backup-repo.mjs'
 import { isValidVmId } from '../vm/vm-file.mjs'
@@ -727,97 +726,6 @@ export async function runPgBackupJob(ctx, { id, createdAt, kind = 'manual', note
       includes,
       error: null,
       note: noteOut,
-    })
-    applyRetention(repo, retention)
-    return rec
-  } catch (e) {
-    try {
-      repo.insert({
-        id,
-        created_at: createdAt,
-        kind,
-        status: 'failed',
-        file_path: null,
-        file_name: null,
-        size_bytes: null,
-        sha256: null,
-        db_bytes: null,
-        includes: null,
-        error: String(e.message || e).slice(0, 500),
-        note,
-      })
-    } catch {}
-    throw e
-  } finally {
-    if (tmp) {
-      try {
-        fs.rmSync(tmp, { recursive: true, force: true })
-      } catch {}
-    }
-  }
-}
-
-/**
- * Run one SQLite backup job end to end. Blocking by design — call it from a worker
- * thread (or the test process), never from the gateway's main thread.
- */
-export function runBackupJob(ctx, { id, createdAt, kind = 'manual', note = null, retention = 7 }) {
-  const repo = new BackupRepo(getDb())
-  let tmp = null
-  try {
-    if (!tarAvailable()) throw new Error('tar is required to back up slot credentials and configuration')
-    fs.mkdirSync(ctx.backupDir, { recursive: true, mode: 0o700 })
-    try {
-      fs.chmodSync(ctx.backupDir, 0o700)
-    } catch {}
-    tmp = mkdtempOnDataVolume(ctx)
-
-    // 1. online-consistent DB snapshot (WAL-safe)
-    const dbSnap = path.join(tmp, 'db', 'kin.db')
-    vacuumInto(getDb(), dbSnap)
-    const dbBytes = fs.statSync(dbSnap).size
-
-    // 2. vm files + config files
-    const includes = { db: true, vms: 0, config: 0 }
-    const sha256s = { 'db/kin.db': sha256File(dbSnap) }
-    stageVmsAndConfig(ctx, tmp, includes, sha256s)
-
-    // 3. manifest
-    const manifest = {
-      version: 1,
-      tool: 'kin-gateway',
-      created_at: createdAt,
-      kind,
-      includes,
-      sha256s,
-    }
-    fs.writeFileSync(path.join(tmp, 'manifest.json'), JSON.stringify(manifest, null, 2))
-
-    // 4. archive
-    const fileName = `kin-backup-${stamp(new Date(createdAt))}.tar.gz`
-    const filePath = path.join(ctx.backupDir, fileName)
-    const r = spawnSync('tar', ['-czf', filePath, '-C', tmp, '.'], { stdio: 'pipe' })
-    if (r.status !== 0) {
-      fs.rmSync(filePath, { force: true })
-      throw new Error(`tar failed: ${String(r.stderr || '').slice(0, 300)}`)
-    }
-    try {
-      fs.chmodSync(filePath, 0o600)
-    } catch {}
-
-    const rec = repo.insert({
-      id,
-      created_at: createdAt,
-      kind,
-      status: 'ok',
-      file_path: filePath,
-      file_name: fileName,
-      size_bytes: fs.statSync(filePath).size,
-      sha256: sha256File(filePath),
-      db_bytes: dbBytes,
-      includes,
-      error: null,
-      note,
     })
     applyRetention(repo, retention)
     return rec

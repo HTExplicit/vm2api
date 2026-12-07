@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import type { MainPoolKind, MainPoolLiveSummary } from '@/types/panel-pools'
 import type {
   PoolProxySnapshot,
   PoolQueueSummary,
@@ -77,6 +78,13 @@ export function isLiveSeatQueryKey(key: readonly unknown[]): boolean {
   return false
 }
 
+function sameStringArray(a: string[] | undefined, b: string[] | undefined) {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  return a.every((item, i) => item === b[i])
+}
+
+/** 席位快照只覆盖 Claude 行（`seats_max` 非空）的实时字段；缺席即空闲。 */
 /** 席位快照更新 Claude 的席位和 Codex 的请求数；缺席即空闲。 */
 export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   if (isCodexVm(vm)) {
@@ -96,10 +104,27 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     inflight: live?.inflight ?? 0,
     schedule_rank: live?.schedule_rank ?? null,
     schedule_rank_reason: live?.schedule_rank_reason ?? null,
+    ...(live?.availability_state !== undefined
+      ? { availability_state: live.availability_state }
+      : {}),
+    ...(live?.restricted !== undefined ? { restricted: live.restricted } : {}),
+    ...(live?.restrict_reasons !== undefined
+      ? { restrict_reasons: live.restrict_reasons }
+      : {}),
+    ...(live?.unavailable_reasons !== undefined
+      ? { unavailable_reasons: live.unavailable_reasons }
+      : {}),
   }
   if (
     SEAT_FIELDS.every((key) => vm[key] === next[key]) &&
-    sameSessions(vm.seat_sessions, next.seat_sessions)
+    sameSessions(vm.seat_sessions, next.seat_sessions) &&
+    (live?.availability_state === undefined ||
+      vm.availability_state === live.availability_state) &&
+    (live?.restricted === undefined || vm.restricted === live.restricted) &&
+    (live?.restrict_reasons === undefined ||
+      sameStringArray(vm.restrict_reasons, live.restrict_reasons)) &&
+    (live?.unavailable_reasons === undefined ||
+      sameStringArray(vm.unavailable_reasons, live.unavailable_reasons))
   ) {
     return vm
   }
@@ -149,7 +174,11 @@ export function mergePoolQueue(
   }
 }
 
-type VmList = { items: Vm[]; pool_queue?: PoolQueueSummary }
+type VmList = {
+  items: Vm[]
+  pool_queue?: PoolQueueSummary
+  main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
+}
 type Dashboard = { vms?: Vm[] }
 
 /**
@@ -174,7 +203,12 @@ export function usePoolSeatStream() {
               ...prev,
               items: prev.items.map(patch),
               ...(queue
-                ? { pool_queue: mergePoolQueue(prev.pool_queue, queue) }
+                ? {
+                    pool_queue: mergePoolQueue(prev.pool_queue, queue),
+                    ...(queue.main_pools
+                      ? { main_pools: queue.main_pools }
+                      : {}),
+                  }
                 : {}),
             }
           : prev

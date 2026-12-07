@@ -1469,6 +1469,16 @@ export class RequestLogStore {
       } catch {}
     }
 
+    let liveActualInputTokens = null
+    if (extra.raw_usage && typeof extra.raw_usage === 'object') {
+      const rawNormalized = normalizeUsage(disjointOpenaiUsage(extra.raw_usage) || extra.raw_usage)
+      const rawTotal =
+        Math.max(0, Number(rawNormalized.input_tokens) || 0) +
+        Math.max(0, Number(rawNormalized.cache_read_tokens ?? rawNormalized.cache_read_input_tokens) || 0) +
+        Math.max(0, Number(rawNormalized.cache_creation_tokens ?? rawNormalized.cache_creation_input_tokens) || 0)
+      if (rawTotal > 0) liveActualInputTokens = rawTotal
+    }
+
     this._finishLive(ctx.request_id, {
       ...summary,
       created_at: summary.ts,
@@ -1476,6 +1486,7 @@ export class RequestLogStore {
       completed_at: Date.now(),
       owner_user_id: summary.user_id ?? summary.vm_owner_user_id ?? null,
       session_key: summary.session_id || summary.outbound_session_id || null,
+      ...(liveActualInputTokens != null ? { actual_input_tokens: liveActualInputTokens } : {}),
     })
 
     this._recentNormalCount = Math.min(this._memMax, this._recentNormalCount + 1)
@@ -1579,9 +1590,12 @@ export class RequestLogStore {
     return { pending: this._jsonlQueue.length, dropped: this._jsonlDropped }
   }
 
-  /** Graceful shutdown helper: stop retention scheduler and drain pending JSONL mirror writes. */
+  /** Graceful shutdown helper: stop retention scheduler, await in-flight cleanup, and drain pending JSONL writes. */
   async close() {
     this.stopCleanupScheduler()
+    if (this._cleanupInFlight) {
+      await this._cleanupInFlight.catch(() => {})
+    }
     await this.flushJsonl()
   }
 
@@ -1638,9 +1652,8 @@ export class RequestLogStore {
   }
 
   _dashboardCacheScope() {
-    if (this.db?.engine === 'postgres') return 'pg'
-    if (isDbOpen() && this.db === getDb()) return 'sqlite'
-    return String(this.db?.[DB_INSTANCE_ID] || 'isolated')
+    if (isDbOpen() && this.db === getDb()) return 'pg'
+    return String(this.db?.[DB_INSTANCE_ID] || 'pg')
   }
 
   totals() {
@@ -2125,7 +2138,7 @@ export class RequestLogStore {
       max_mb: this.maxMb,
       muted_error_classes: this.mutedErrorClasses.slice(),
       recent_normal: this._recentNormalCount,
-      backend: this.db?.engine === 'postgres' ? 'postgres' : 'sqlite',
+      backend: 'postgres',
       jsonl_mirror: this.jsonlMirror,
       total_rows: this._snapshotTotalRows(),
       inflight_count: this._snapshotInflightCount(),
@@ -2133,11 +2146,38 @@ export class RequestLogStore {
     }
   }
 
+  _runAsyncCleanup(runner) {
+    if (this._cleanupInFlight) return this._cleanupInFlight
+    const task = (async () => {
+      try {
+        const result = await runner()
+        this._invalidateTotalRowsCache()
+        if (result && !result.skipped) {
+          if (result.usage_logs > 0) this.repo.invalidateBillingCache?.()
+          if (result.usage_logs > 0 || result.request_log_debug > 0 || result.request_attempts > 0) {
+            await this._getCache()
+              ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
+              .catch(() => {})
+          }
+        }
+        this._cleanupLegacyFiles(this.retainDays, this.root)
+        this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
+        await this._cleanupEvidenceAsync()
+        return result
+      } catch (err) {
+        console.warn('[request-log] async retention cleanup failed:', err?.message || err)
+        return null
+      } finally {
+        this._cleanupInFlight = null
+      }
+    })()
+    this._cleanupInFlight = task
+    return task
+  }
+
   /**
    * Retention: delete rows older than retain windows, then enforce max_mb.
-   * On PostgreSQL with an async pool, runs non-blocking ctid-batched cleanup off
-   * the main thread and invalidates dashboard caches afterward; on SQLite runs
-   * the synchronous repository cleanup.
+   * Runs non-blocking ctid-batched cleanup on PostgreSQL when an async pool is available.
    */
   cleanup() {
     const opts = {
@@ -2148,35 +2188,11 @@ export class RequestLogStore {
     this._invalidateTotalRowsCache()
 
     const pool = this._resolvePgPool()
-    if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
-      if (this._cleanupInFlight) return this._cleanupInFlight
-      const task = (async () => {
-        try {
-          const result = await runRetentionCleanupAsync(pool, opts)
-          this._invalidateTotalRowsCache()
-          if (
-            result &&
-            !result.skipped &&
-            (result.usage_logs > 0 || result.request_log_debug > 0 || result.request_attempts > 0)
-          ) {
-            await this._getCache()
-              ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
-              .catch(() => {})
-          }
-          this._cleanupLegacyFiles(this.retainDays, this.root)
-          this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
-          this._cleanupEvidence()
-          return result
-        } catch (err) {
-          console.warn('[request-log] async retention cleanup failed:', err?.message || err)
-          return null
-        } finally {
-          this._cleanupInFlight = null
-        }
-      })()
-      this._cleanupInFlight = task
-      return task
+    if (pool && typeof pool.query === 'function') {
+      return this._runAsyncCleanup(() => runRetentionCleanupAsync(pool, opts))
     }
+
+    const attemptsCutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
 
     let result = null
     try {
@@ -2184,9 +2200,8 @@ export class RequestLogStore {
     } catch {}
     let attemptsDeleted = 0
     try {
-      const cutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
       attemptsDeleted = Number(
-        this.db.prepare('DELETE FROM request_attempts WHERE started_at < ?').run(cutoff).changes || 0,
+        this.db.prepare('DELETE FROM request_attempts WHERE started_at < ?').run(attemptsCutoff).changes || 0,
       )
     } catch {}
     if (result && typeof result === 'object') {
@@ -2206,6 +2221,16 @@ export class RequestLogStore {
   _cleanupEvidence() {
     try {
       this._evidenceStore?.cleanup?.()
+    } catch {}
+  }
+
+  async _cleanupEvidenceAsync() {
+    try {
+      if (typeof this._evidenceStore?.cleanupAsync === 'function') {
+        await this._evidenceStore.cleanupAsync()
+      } else {
+        this._evidenceStore?.cleanup?.()
+      }
     } catch {}
   }
 

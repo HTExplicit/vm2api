@@ -1222,7 +1222,7 @@ test('#A04: the fifth GPT slot is reached after four slots fail over', async () 
           return { ok: true, status: 200, terminalState: 'verified' }
         },
       },
-      { logBag, routing: { failover: { max_account_switches: 10 } } },
+      { logBag, routing: { failover: { max_account_switches: 10, max_accounts_per_request: 3 } } },
     ),
   )
   assert.equal(out.status, 200)
@@ -1433,8 +1433,21 @@ test('Codex failover stops at the configured attempt budget', async () => {
   const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
   rt.resetOpenAIAccountRuntime()
   assert.deepEqual(codexFailoverBudget({ failover: { max_total_attempts: 3, max_account_switches: 2 } }), {
+    maxAccounts: 3,
     maxAttempts: 3,
     maxSwitches: 2,
+    maxSameAccountRetries: 3,
+  })
+  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 3 } }), {
+    maxAccounts: 3,
+    maxAttempts: 12,
+    maxSwitches: 2,
+    maxSameAccountRetries: 3,
+  })
+  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 2 } }), {
+    maxAccounts: 2,
+    maxAttempts: 12,
+    maxSwitches: 1,
     maxSameAccountRetries: 3,
   })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-budget-'))

@@ -21,6 +21,8 @@ import { isKvmRuntime } from './runtime-kind.mjs'
 import { publishKvmCragLicense } from './kvm-crag-license.mjs'
 import { publishClusterSubscription } from '../cluster/crag-subscription-files.mjs'
 import { blockKvmCragSubscription, holdKvmCragSubscriptionPublications } from './kvm-crag-subscription.mjs'
+import { validateArtifactGrantResponse } from '../admin/artifact-grant.mjs'
+import { readArtifactIssuer } from '../admin/artifact-download.mjs'
 
 const AUTHORITY = 'https://www.vm2api.org'
 const HOST_ID_MOUNT = '/run/crag-host-machine-id'
@@ -639,6 +641,33 @@ export function createCragSubscription({
   let expiryProbe
   let lastExpiryProbe
   let lastForceStatusProbe = 0
+  let localRightsCache = null
+
+  function fileStatSig(file) {
+    try {
+      const st = fs.lstatSync(file, { bigint: true })
+      return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}:${st.uid}`
+    } catch (err) {
+      return err?.code === 'ENOENT' ? 'ENOENT' : `ERR:${err?.code || 'unknown'}`
+    }
+  }
+
+  function localRightsSig() {
+    const files = [
+      publicDir,
+      privateDir,
+      hostFile,
+      `${hostFile}.legacy`,
+      uuidFile,
+      entitlementFile,
+      marker,
+      intentFile,
+      rosterIntentFile,
+      ...(machineIdFile ? [machineIdFile].flat() : [HOST_ID_MOUNT]),
+      path.join(projectRoot, 'deploy', 'payload.json'),
+    ]
+    return files.map(fileStatSig).join('|')
+  }
 
   function machineIdRaw(file, native) {
     let raw
@@ -1011,6 +1040,10 @@ export function createCragSubscription({
   }
 
   function readLocalRights() {
+    const sig = process.platform === 'linux' ? localRightsSig() : null
+    if (sig && localRightsCache && localRightsCache.sig === sig) {
+      return { ...localRightsCache.value }
+    }
     // One resolution yields all three: the identity is resolved here anyway, so
     // carrying the displayable form and its source along costs nothing.
     const { hostId, uuid, source } = deviceIdentity()
@@ -1021,7 +1054,14 @@ export function createCragSubscription({
       load(rosterIntentFile, 0o600, 1024) != null
     const claims = previous?.claims ?? null
     if (claims && (!safeTime(claims.expires_at) || !safeTime(claims.revision))) throw fail()
-    return { hostId, uuid, source, claims, pending, previous }
+    const value = { hostId, uuid, source, claims, pending, previous }
+    if (sig && previous && !pending && uuid) {
+      const afterSig = localRightsSig()
+      localRightsCache = afterSig === sig ? { sig, value } : null
+    } else {
+      localRightsCache = null
+    }
+    return { ...value }
   }
 
   function unchangedRights(before, after) {
@@ -2982,6 +3022,58 @@ export function createCragSubscription({
           )
         }
         await bindForStart(vm, previous, hostId, payloadKeyId, { install: true })
+      })
+    },
+    async requestArtifactGrant({ arch = 'linux-amd64' } = {}) {
+      if (arch !== 'linux-amd64') throw fail('invalid_request', 400)
+      const hostId = identity()
+      await ensureCredential(hostId).catch(() => {})
+      let key = optionalCredential(hostId)
+      const bootstrapPlaceholderIfNeeded = async () => {
+        try {
+          const remote = await authority('status', hostId, null, {}, false)
+          if (typeof remote?.entitlement === 'string' && remote.entitlement.trim()) {
+            const trimmed = remote.entitlement.trim()
+            verifyCragHostEntitlement(projectRoot, trimmed, hostId, { allowExpired: true })
+            publish(entitlementFile, trimmed, 0o644)
+            if (!load(hostFile, 0o644, 64)) publish(hostFile, hostId, 0o644, true)
+            const replacement = optionalCredential(hostId) || randomBytes(32).toString('base64url')
+            await authority('recover', hostId, replacement, { entitlement: trimmed }, false)
+            publish(keyFile, replacement, 0o600)
+            key = replacement
+            return true
+          }
+        } catch {}
+        return false
+      }
+      if (!key) {
+        await bootstrapPlaceholderIfNeeded()
+      }
+      if (!key) throw fail('crag_purchase_required', 403)
+      let data
+      try {
+        data = await authority('artifact-grant', hostId, key, { arch })
+      } catch (error) {
+        if (error?.code === 'auth_forbidden' && (await bootstrapPlaceholderIfNeeded())) {
+          try {
+            data = await authority('artifact-grant', hostId, key, { arch }, false)
+          } catch (retryError) {
+            if (['not_found', 'host_subscription_inactive', 'auth_forbidden'].includes(retryError?.code)) {
+              throw fail('crag_purchase_required', 403)
+            }
+            throw retryError
+          }
+        } else {
+          if (['not_found', 'host_subscription_inactive', 'auth_forbidden'].includes(error?.code)) {
+            throw fail('crag_purchase_required', 403)
+          }
+          throw error
+        }
+      }
+      return validateArtifactGrantResponse(data, {
+        product: 'crag',
+        hostId,
+        publicKey: readArtifactIssuer(projectRoot, 'crag'),
       })
     },
   }

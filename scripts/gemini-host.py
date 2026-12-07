@@ -1916,8 +1916,6 @@ def strip_unsupported_kernel_policy(kernel_cfg, version, *, capabilities=None):
 BLOCKING_ACCOUNT_ELIGIBILITIES = frozenset(
     {
         "verification_required",
-        "location_unsupported",
-        "client_unsupported",
         "ineligible",
     }
 )
@@ -2637,11 +2635,15 @@ def _resolve_host_oauth_clients(agy_path=None):
 
 OAUTH_ACCOUNT_READ_TIMEOUT = 35
 PERIODIC_CHECK_TRANSIENT_ERROR_THRESHOLD = 2
+REAUTH_CONFIRM_THRESHOLD = 2
+REAUTH_CONFIRM_DELAY_SECS = 0.5
 TRANSIENT_ACCOUNT_CHECK_ERROR_CODES = frozenset(
     {
         "gemini_inference_timeout",
         "gemini_proxy_error",
         "gemini_upstream_unavailable",
+        "gemini_oauth_client_not_configured",
+        "gemini_oauth_client_mismatch",
     }
 )
 
@@ -2656,12 +2658,18 @@ def read_account(
     *,
     timeout=17,
     agy_path=None,
+    skew_seconds=None,
+    force=False,
 ):
     payload = {"proxy_url": proxy_url, "api_key": api_key, "oauth_token": oauth_token}
-    if method in ("oauth_refresh_import", "oauth", "oauth-models"):
+    if method in ("oauth_refresh_import", "oauth", "oauth-models", "oauth-token-refresh"):
         oauth_clients = _resolve_host_oauth_clients(agy_path=agy_path)
         if oauth_clients:
             payload["oauth_clients"] = oauth_clients
+    if method == "oauth-token-refresh":
+        if skew_seconds is not None:
+            payload["skew_seconds"] = skew_seconds
+        payload["force"] = bool(force)
     try:
         result = subprocess.run(
             account_command(uid, method, profile),
@@ -3865,6 +3873,24 @@ _MAX_USAGE_STDERR = 128 * 1024
 _USAGE_IO_CHUNK = 64 * 1024
 
 
+def _normalize_usage_reset_at(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()[:64]
+    if not cleaned:
+        return None
+    try:
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        parsed = datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if parsed.timestamp() <= 0:
+            return None
+    except ValueError:
+        pass
+    return cleaned
+
+
 def _normalize_usage_quota_groups(parsed):
     """Project `parse_usage_json` output into canonical `account.quota_groups` shape.
 
@@ -3916,11 +3942,7 @@ def _normalize_usage_quota_groups(parsed):
                 continue
             remaining = max(0.0, min(1.0, float(remaining)))
             reset_raw = bucket.get("reset_at") or bucket.get("reset_time")
-            reset_at = (
-                reset_raw.strip()[:64]
-                if isinstance(reset_raw, str) and reset_raw.strip()
-                else None
-            )
+            reset_at = _normalize_usage_reset_at(reset_raw)
             seen_ids.add(bucket_id)
             windows.append(
                 {
@@ -9306,12 +9328,11 @@ class Host:
             updated_account = dict(current.get("account") or {})
             updated_account["usage_source"] = "agy_usage"
             updated_account["usage_probed_at"] = probed_at
-            updated_account["checked_at"] = probed_at
             updated_account["data_at"] = probed_at
             updated_account["quota_groups"] = normalized_groups
             updated_account["usage_groups"] = parsed_groups
             updated_account["usage_probe_error"] = None
-            if updated_account.get("state") in (None, "", "error", "unknown"):
+            if updated_account.get("state") in (None, "", "unknown"):
                 updated_account["state"] = "ok"
                 for err_key in ("error_code", "error_message", "http_status"):
                     updated_account.pop(err_key, None)
@@ -9322,7 +9343,7 @@ class Host:
                 "ok": True,
                 "id": identifier,
                 "source": "agy_usage",
-                "checked_at": probed_at,
+                "checked_at": updated_account.get("checked_at"),
                 "data_at": probed_at,
                 "usage_probed_at": probed_at,
                 "quota_groups": normalized_groups,
@@ -10708,6 +10729,25 @@ class Host:
             if account.get("state") == "reauth_required" and agy_non_auth_error:
                 account["state"] = "error"
             if (
+                account.get("state") == "reauth_required"
+                and has_refresh
+                and account.get("error_kind") == "grant_revoked"
+            ):
+                if REAUTH_CONFIRM_DELAY_SECS > 0:
+                    time.sleep(REAUTH_CONFIRM_DELAY_SECS)
+                confirm = read_account(
+                    self.env_uid(env),
+                    proxy_url,
+                    "oauth",
+                    profile=directory / env["profile"],
+                    timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
+                    agy_path=self._agy_path(),
+                )
+                if confirm.get("state") != "reauth_required":
+                    account = confirm
+                else:
+                    account = {**account, **confirm}
+            if (
                 account.get("state") in ("ok", "partial")
                 and auto_pull_models
                 and not env.get("call_models")
@@ -10758,6 +10798,22 @@ class Host:
             if streaks is None:
                 streaks = {}
                 self._periodic_check_error_streaks = streaks
+            reauth_streaks = getattr(self, "_reauth_confirm_streaks", None)
+            if reauth_streaks is None:
+                reauth_streaks = {}
+                self._reauth_confirm_streaks = reauth_streaks
+            if (
+                periodic
+                and account.get("state") == "reauth_required"
+                and account.get("error_kind") == "grant_revoked"
+                and env.get("auth_state") == "authorized"
+            ):
+                reauth_streak = reauth_streaks.get(env["id"], 0) + 1
+                reauth_streaks[env["id"]] = reauth_streak
+                if reauth_streak < REAUTH_CONFIRM_THRESHOLD:
+                    account = {**account, "state": "error"}
+            elif account.get("state") != "reauth_required":
+                reauth_streaks.pop(env["id"], None)
             is_transient_error = (
                 account.get("state") == "error"
                 and not account.get("eligibility")
@@ -10820,7 +10876,6 @@ class Host:
                 self.stop_run(env["id"])
                 self.stop_native_session(env["id"])
                 self._clear_runtime_proxy(env["id"])
-                env.pop("call_models", None)
                 self.stop_terminal(env["id"])
                 env["auth_state"] = "reauth_required"
             elif account.get("state") in ("ok", "partial"):
@@ -11007,11 +11062,434 @@ class Host:
             "ttl_ms": 30000,
         }
 
+    def token_refresh_request(self, body, *, locked=False):
+        identifier = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(identifier, str) or not ID.fullmatch(identifier):
+            raise Failure(400)
+        raw_skew = body.get("skew_seconds", 600)
+        try:
+            skew_seconds = max(0, min(int(raw_skew), 3600))
+        except (TypeError, ValueError):
+            skew_seconds = 600
+        force = bool(body.get("force"))
+        periodic = bool(body.get("periodic"))
+
+        def _prepare():
+            env = self.environments.get(identifier)
+            if env is None:
+                raise Failure(404)
+            if body.get("proxy_id") != env["proxy_id"]:
+                raise Failure(409)
+            proxy_url = body.get("proxy_url")
+            proxy_config(proxy_url)
+            verify_proxy_sha256(body, proxy_url)
+            egress_opts = normalize_egress_options(body.get("egress_options"))
+            if (
+                env.get("auth_method", "oauth") != "oauth"
+                or env.get("oauth_imported")
+                or not env.get("profile")
+                or env.get("auth_state") not in ("authorized", "reauth_required")
+            ):
+                raise Failure(409)
+            self._remember_runtime_proxy(env, proxy_url, egress_opts)
+            self._heal_env_dir_perms(env)
+            return (
+                env,
+                self.env_uid(env),
+                self.directory / env["id"] / env["profile"],
+                proxy_url,
+            )
+
+        if locked:
+            env, uid, profile_path, proxy_url = _prepare()
+        else:
+            with self.lock:
+                env, uid, profile_path, proxy_url = _prepare()
+
+        res = read_account(
+            uid,
+            proxy_url,
+            "oauth-token-refresh",
+            profile=profile_path,
+            timeout=20,
+            agy_path=self._agy_path(),
+            skew_seconds=skew_seconds,
+            force=force,
+        )
+        if (
+            res.get("state") == "reauth_required"
+            and res.get("error_kind") == "grant_revoked"
+        ):
+            if REAUTH_CONFIRM_DELAY_SECS > 0:
+                time.sleep(REAUTH_CONFIRM_DELAY_SECS)
+            confirm = read_account(
+                uid,
+                proxy_url,
+                "oauth-token-refresh",
+                profile=profile_path,
+                timeout=20,
+                agy_path=self._agy_path(),
+                skew_seconds=skew_seconds,
+                force=True,
+            )
+            if confirm.get("state") != "reauth_required":
+                res = confirm
+            else:
+                res = {**res, **confirm}
+
+        def _commit():
+            current = self.environments.get(identifier)
+            if current is not env:
+                raise Failure(404)
+            reauth_streaks = getattr(self, "_reauth_confirm_streaks", None)
+            if reauth_streaks is None:
+                reauth_streaks = {}
+                self._reauth_confirm_streaks = reauth_streaks
+            state = res.get("state")
+            if state == "ok":
+                reauth_streaks.pop(identifier, None)
+                getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+                changed = False
+                if res.get("refreshed"):
+                    if isinstance(current.get("account"), dict) and res.get("expires_at") is not None:
+                        current["account"]["expires_at"] = res["expires_at"]
+                    if current.get("auth_state") == "reauth_required":
+                        current["auth_state"] = "authorized"
+                    changed = True
+                if changed:
+                    self.touch_environment(current, invalidate_business=False)
+                    self.save()
+                return {
+                    "ok": True,
+                    "id": identifier,
+                    "state": "ok",
+                    "refreshed": bool(res.get("refreshed")),
+                    "skipped": bool(res.get("skipped")),
+                    **({"reason": res["reason"]} if res.get("reason") else {}),
+                    **({"expires_at": res["expires_at"]} if res.get("expires_at") is not None else {}),
+                    "environment": self.view(current),
+                }
+            if state == "reauth_required":
+                if (
+                    periodic
+                    and res.get("error_kind") == "grant_revoked"
+                    and current.get("auth_state") == "authorized"
+                ):
+                    streak = reauth_streaks.get(identifier, 0) + 1
+                    reauth_streaks[identifier] = streak
+                    if streak < REAUTH_CONFIRM_THRESHOLD:
+                        return {
+                            "ok": False,
+                            "id": identifier,
+                            "state": "error",
+                            "refreshed": False,
+                            "debounced": True,
+                            "error_code": res.get("error_code") or "gemini_oauth_required",
+                            "error_message": res.get("error_message"),
+                            "http_status": res.get("http_status") or 401,
+                            "environment": self.view(current),
+                        }
+                self.stop_run(identifier)
+                self.stop_native_session(identifier)
+                self._clear_runtime_proxy(identifier)
+                self.stop_terminal(identifier)
+                current["auth_state"] = "reauth_required"
+                acc = dict(current.get("account") or {})
+                if acc.get("state") in ("ok", "partial") and not acc.get("data_at"):
+                    acc["data_at"] = acc.get("checked_at")
+                acc["state"] = "reauth_required"
+                acc["checked_at"] = res.get("checked_at") or now()
+                for err_key in ("error_code", "error_message", "http_status"):
+                    if res.get(err_key) is not None:
+                        acc[err_key] = res[err_key]
+                current["account"] = acc
+                self.touch_environment(current, invalidate_business=True)
+                self.save()
+                return {
+                    "ok": False,
+                    "id": identifier,
+                    "state": "reauth_required",
+                    "refreshed": False,
+                    "error_code": res.get("error_code") or "gemini_oauth_required",
+                    "error_message": res.get("error_message"),
+                    "http_status": res.get("http_status") or 401,
+                    "environment": self.view(current),
+                }
+            return {
+                "ok": False,
+                "id": identifier,
+                "state": "error",
+                "refreshed": False,
+                "error_code": res.get("error_code") or "gemini_proxy_error",
+                "error_message": res.get("error_message"),
+                "http_status": res.get("http_status") or 502,
+                "environment": self.view(current),
+            }
+
+        if locked:
+            return _commit()
+        with self.lock:
+            return _commit()
+
+    def export_credential_json(self, env):
+        if env.get("auth_method", "oauth") == "api_key":
+            raise Failure(409, "gemini_credential_json_oauth_only")
+        identifier = env["id"]
+        directory = self.directory / identifier
+        if env.get("oauth_imported"):
+            target = directory / "oauth-import.json"
+            try:
+                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 16384:
+                        raise Failure(404, "gemini_credential_not_found")
+                    raw = stream.read(16385)
+                raw_doc = json.loads(raw) if len(raw) <= 16384 else None
+            except Failure:
+                raise
+            except (OSError, ValueError):
+                raise Failure(404, "gemini_credential_not_found") from None
+            if not isinstance(raw_doc, dict):
+                raise Failure(404, "gemini_credential_not_found")
+            doc = dict(raw_doc)
+            acc = env.get("account") if isinstance(env.get("account"), dict) else {}
+            if not doc.get("email") and isinstance(acc.get("email"), str) and acc["email"]:
+                doc["email"] = acc["email"]
+            if not doc.get("project_id") and isinstance(acc.get("project_id"), str) and acc["project_id"]:
+                doc["project_id"] = acc["project_id"]
+            rt = doc.get("refresh_token")
+            has_rt = isinstance(rt, str) and bool(OAUTH_REFRESH_TOKEN.fullmatch(rt))
+            return {
+                "id": identifier,
+                "auth_method": "oauth",
+                "format": "oauth_import",
+                "has_refresh_token": has_rt,
+                "credential": doc,
+            }
+        profile_name = env.get("profile")
+        if not isinstance(profile_name, str) or not profile_name:
+            raise Failure(404, "gemini_credential_not_found")
+        self._heal_env_dir_perms(env)
+        loaded = profile_secrets(directory / profile_name, self.env_uid(env), include_raw=True)
+        if not loaded:
+            raise Failure(404, "gemini_credential_not_found")
+        try:
+            raw_doc = json.loads(loaded[1])
+        except (ValueError, UnicodeDecodeError):
+            raise Failure(404, "gemini_credential_not_found") from None
+        if not isinstance(raw_doc, dict):
+            raise Failure(404, "gemini_credential_not_found")
+        doc = dict(raw_doc)
+        acc = env.get("account") if isinstance(env.get("account"), dict) else {}
+        if not doc.get("email") and isinstance(acc.get("email"), str) and acc["email"]:
+            doc["email"] = acc["email"]
+        if not doc.get("project_id") and isinstance(acc.get("project_id"), str) and acc["project_id"]:
+            doc["project_id"] = acc["project_id"]
+        token_obj = doc.get("token") if isinstance(doc.get("token"), dict) else doc
+        rt = token_obj.get("refresh_token") or token_obj.get("refreshToken")
+        has_rt = isinstance(rt, str) and bool(OAUTH_REFRESH_TOKEN.fullmatch(rt))
+        return {
+            "id": identifier,
+            "auth_method": "oauth",
+            "format": "antigravity_oauth_token",
+            "has_refresh_token": has_rt,
+            "credential": doc,
+        }
+
+    def authorize_with_refresh_token(self, env, proxy_url, body, *, egress_options=None):
+        if env.get("auth_method", "oauth") != "oauth":
+            raise Failure(409)
+        identifier = env["id"]
+        if identifier in self.terminals or self.running(identifier):
+            raise Failure(409, "gemini_terminal_conflict")
+        imported = body.get("oauth_account")
+        if not isinstance(imported, dict):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        refresh = imported.get("refresh_token")
+        if not isinstance(refresh, str) or not OAUTH_REFRESH_TOKEN.fullmatch(refresh):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        auth_method_hint = imported.get("auth_method")
+        wif_provider = imported.get("wif_provider")
+        oauth_client_key = imported.get("oauth_client_key")
+        oauth_client_id = imported.get("oauth_client_id")
+        is_gcp_tos = imported.get("is_gcp_tos")
+        tos_accepted = imported.get("tos_accepted")
+        imported_project_id = imported.get("project_id")
+        imported_email = imported.get("email")
+        imported_principal_email = imported.get("principal_email")
+        firebase_id_token = imported.get("firebase_id_token")
+        if auth_method_hint is not None and (
+            not isinstance(auth_method_hint, str)
+            or auth_method_hint.strip().lower() not in OAUTH_AUTH_METHODS
+        ):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if wif_provider is not None and (
+            not isinstance(wif_provider, str) or not WIF_PROVIDER.fullmatch(wif_provider)
+        ):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if oauth_client_key is not None and (
+            not isinstance(oauth_client_key, str)
+            or not OAUTH_CLIENT_KEY.fullmatch(oauth_client_key.strip())
+        ):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if oauth_client_id is not None and (
+            not isinstance(oauth_client_id, str)
+            or not OAUTH_CLIENT_ID.fullmatch(oauth_client_id.strip())
+        ):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if is_gcp_tos is not None and type(is_gcp_tos) is not bool:
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if tos_accepted is not None and type(tos_accepted) is not bool:
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if imported_project_id is not None and (
+            not isinstance(imported_project_id, str)
+            or not OAUTH_PROJECT_ID.fullmatch(imported_project_id.strip())
+        ):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if imported_email is not None and (
+            not isinstance(imported_email, str)
+            or not 1 <= len(imported_email.strip()) <= 254
+            or any(ch in imported_email for ch in "\r\n\x00")
+        ):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if imported_principal_email is not None and (
+            not isinstance(imported_principal_email, str)
+            or not 1 <= len(imported_principal_email.strip()) <= 254
+            or any(ch in imported_principal_email for ch in "\r\n\x00")
+        ):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if firebase_id_token is not None and (
+            not isinstance(firebase_id_token, str)
+            or not FIREBASE_ID_TOKEN.fullmatch(firebase_id_token.strip())
+        ):
+            raise Failure(400, "gemini_oauth_import_invalid")
+        refresh_credential = {
+            "refresh_token": refresh,
+            **({"auth_method": auth_method_hint.strip().lower()} if auth_method_hint else {}),
+            **({"wif_provider": wif_provider} if wif_provider else {}),
+            **({"oauth_client_key": oauth_client_key.strip()} if oauth_client_key else {}),
+            **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
+            **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
+            **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
+            **({"project_id": imported_project_id.strip()} if imported_project_id else {}),
+            **(
+                {"principal_email": (imported_principal_email or imported_email).strip()}
+                if (imported_principal_email or imported_email)
+                else {}
+            ),
+            **({"firebase_id_token": firebase_id_token.strip()} if firebase_id_token else {}),
+        }
+        self.ensure_payload(legacy_install=False)
+        refresh_result = self.probe_refresh_imported_account(
+            env["slot"], proxy_url, refresh_credential
+        )
+        account = refresh_result.get("account") or {"state": "error", "checked_at": now()}
+        err_msg = refresh_result.get("error_message") or account.get("error_message")
+        if (
+            refresh_result.get("error") == "oauth_client_not_configured"
+            or account.get("error_code") == "oauth_client_not_configured"
+        ):
+            raise Failure(503, "gemini_oauth_client_not_configured", message=err_msg)
+        if account.get("state") == "reauth_required":
+            raise Failure(400, "gemini_oauth_import_rejected", message=err_msg)
+        if account.get("state") not in ("ok", "partial") or not isinstance(
+            refresh_result.get("token_doc"), dict
+        ):
+            raise Failure(502, "gemini_account_read_failed", message=err_msg)
+
+        token_doc = refresh_result["token_doc"]
+        directory = self.directory / identifier
+        old_profile = env.get("profile")
+        self.cancel(identifier)
+        self.stop_run(identifier)
+        self.stop_native_session(identifier)
+        self._remove_account_from_shard(identifier)
+        self.stop_terminal(identifier)
+        new_profile_id = self._write_imported_profile(
+            directory,
+            self.env_uid(env),
+            token_doc,
+            project_id=account.get("project_id") or refresh_credential.get("project_id"),
+            installation_id=env_installation_id(env),
+        )
+        env["profile"] = new_profile_id
+        env.pop("oauth_imported", None)
+        env["auth_state"] = "authorized"
+        env["account"] = account
+        discovered = [
+            m
+            for m in (account.get("models") or ())
+            if isinstance(m, str) and MODEL.fullmatch(m)
+        ]
+        if discovered:
+            env["call_models"] = discovered
+        getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+        getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
+        self._sync_account_meta_into_computer_profile(env)
+        self.touch_environment(env, invalidate_business=True)
+        self.save()
+        if isinstance(old_profile, str) and old_profile and old_profile != new_profile_id:
+            try:
+                shutil.rmtree(directory / old_profile)
+            except FileNotFoundError:
+                pass
+        try:
+            (directory / "oauth-import.json").unlink()
+        except FileNotFoundError:
+            pass
+        self._remember_runtime_proxy(env, proxy_url, egress_options)
+        self._schedule_provision_locked(identifier, proxy_url, egress_options)
+        self._schedule_warm_locked(identifier, force=True)
+        return self.view(env)
+
+    def enable_environment(self, env):
+        identifier = env["id"]
+        if env.get("auth_state") != "disabled":
+            return {
+                "enabled": True,
+                "already_enabled": True,
+                "environment": self.view(env),
+            }
+        method = env.get("auth_method", "oauth")
+        directory = self.directory / identifier
+        if method == "api_key":
+            target_state = (
+                "authorized" if (directory / "credential.json").is_file() else "unverified"
+            )
+        elif env.get("oauth_imported"):
+            target_state = (
+                "authorized"
+                if (directory / "oauth-import.json").is_file()
+                else "reauth_required"
+            )
+        else:
+            health = self._profile_credential_health(env)
+            target_state = (
+                "authorized"
+                if health
+                and health.get("present")
+                and (health.get("has_access") or health.get("has_refresh"))
+                else "reauth_required"
+            )
+        getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+        getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
+        env["auth_state"] = target_state
+        self.touch_environment(env, invalidate_business=True)
+        self.save()
+        return {
+            "enabled": True,
+            "already_enabled": False,
+            "environment": self.view(env),
+        }
+
     def request(self, operation, body):
         if operation == "infer-target":
             return self._resolve_infer_target(body)
         if operation == "usage-probe":
             return self.usage_probe_request(body, locked=False)
+        if operation == "token-refresh":
+            return self.token_refresh_request(body, locked=False)
         # Evaluate any uncached CRAGGemini license checks outside the global Host lock
         # so bwrap forks never stall concurrent infer/list/get traffic.
         if operation == "list":
@@ -11042,6 +11520,7 @@ class Host:
         if operation in {
             "list",
             "get",
+            "credential-json",
             "daemon-status",
             "maintenance-status",
             "maintenance-quiesce",
@@ -11583,6 +12062,7 @@ class Host:
                 except FileNotFoundError:
                     pass
             getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+            getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
             env.pop("account", None)
             env.pop("call_models", None)
             if env["auth_state"] != "disabled":
@@ -11604,13 +12084,20 @@ class Host:
             self.save()
             if operation == "delete":
                 getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+                getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
                 self._invalidate_license_cache(identifier)
                 shutil.rmtree(self.directory / identifier)
                 del self.environments[identifier]
                 self.save()
             return {}
+        if operation == "enable":
+            return self.enable_environment(env)
+        if operation == "credential-json":
+            return self.export_credential_json(env)
         if operation == "usage-probe":
             return self.usage_probe_request(body, locked=True)
+        if operation == "token-refresh":
+            return self.token_refresh_request(body, locked=True)
         if body.get("proxy_id") != env["proxy_id"]:
             raise Failure(409)
         proxy_url = body.get("proxy_url")
@@ -11650,6 +12137,13 @@ class Host:
             )
         if env.get("auth_method", "oauth") != "oauth":
             raise Failure(409)
+        if operation == "authorize-rt":
+            return self.authorize_with_refresh_token(
+                env,
+                proxy_url,
+                body,
+                egress_options=egress_opts,
+            )
         if operation == "authorize":
             if identifier in self.terminals or self.running(identifier):
                 raise Failure(409, "gemini_terminal_conflict")
@@ -12777,7 +13271,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                 return
             if length < 1 or length > (
                 131072
-                if operation in ("create", "proxy-bind", "fingerprint-reset", "telemetry-set", "test-chat")
+                if operation in ("create", "authorize-rt", "proxy-bind", "fingerprint-reset", "telemetry-set", "test-chat")
                 else 16384
                 if operation == "license-activate"
                 else 8192
@@ -12787,11 +13281,15 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "list",
                 "redeem",
                 "get",
+                "credential-json",
                 "create",
                 "authorize",
+                "authorize-rt",
                 "complete",
                 "refresh",
+                "token-refresh",
                 "disable",
+                "enable",
                 "delete",
                 "logout",
                 "terminal-start",

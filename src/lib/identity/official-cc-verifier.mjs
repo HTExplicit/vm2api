@@ -13,6 +13,7 @@ import {
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_IDENTITY,
   OFFICIAL_321_FULL_AGENT_PROMPT,
+  OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
   classifySystemText,
 } from './official-profiles.mjs'
 import {
@@ -109,6 +110,7 @@ export const OFFICIAL_CLAUDE_CODE_TOOL_NAMES = Object.freeze(
     'Sleep',
     'Snip',
     'StructuredOutput',
+    'SubagentHandback',
     'SubscribePR',
     'Task',
     'TaskCreate',
@@ -221,6 +223,7 @@ const KNOWN_OFFICIAL_SYSTEM_SET = new Set(
     CRS_OFFICIAL_AGENT_PROMPT,
     CRS_OFFICIAL_AGENT_PROMPT_303,
     OFFICIAL_321_FULL_AGENT_PROMPT,
+    ...OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
     CRS_AGENT_EXPANSION,
     CRS_OFFICIAL_CONTINUATION,
     OFFICIAL_303_HARNESS,
@@ -705,19 +708,78 @@ function stripLeadingMetaWrappers(text) {
   return parsed.stripped
 }
 
+function textFromContentBlock(block) {
+  if (typeof block === 'string') return block
+  if (block?.type === 'text' && typeof block.text === 'string') return block.text
+  return ''
+}
+
 function firstTextFromMessage(msg) {
   const content = msg?.content
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
     for (const block of content) {
-      if (typeof block === 'string') return block
-      if (block?.type === 'text' && typeof block.text === 'string') return block.text
+      if (typeof block === 'string' || (block?.type === 'text' && typeof block.text === 'string')) {
+        return textFromContentBlock(block)
+      }
     }
   }
   return ''
 }
 
-function candidateFirstUserTexts(messages) {
+const LOCAL_COMMAND_RECORD_RE =
+  /^<command-name>\/([A-Za-z][A-Za-z0-9:_-]*)<\/command-name>[ \t\r\n]*<command-message>([A-Za-z][A-Za-z0-9:_-]*)<\/command-message>[ \t\r\n]*<command-args>([\s\S]*)<\/command-args>$/
+const LOCAL_COMMAND_ARG_TAG_RE =
+  /<\/?(?:command-name|command-message|command-args|local-command-stdout|system-reminder|local-command-caveat)>/
+const LOCAL_COMMAND_STDOUT_TAG_RE = /<\/?local-command-stdout>/
+
+function isLocalCommandRecord(text) {
+  const match = LOCAL_COMMAND_RECORD_RE.exec(trimAscii(text))
+  return match !== null && match[1] === match[2] && !LOCAL_COMMAND_ARG_TAG_RE.test(asciiLower(match[3]))
+}
+
+function isLocalCommandStdout(text) {
+  const t = trimAscii(text)
+  const open = '<local-command-stdout>'
+  const close = '</local-command-stdout>'
+  if (!t.startsWith(open) || !t.endsWith(close)) return false
+  return !LOCAL_COMMAND_STDOUT_TAG_RE.test(asciiLower(t.slice(open.length, -close.length)))
+}
+
+// Some CC versions hash the first real instruction after local command history.
+// Only traverse a leading run of complete command/meta blocks, never later turns
+// or text inside tool results. Keep this in sync with Go firstUserTextAfterLocalCommands.
+function firstUserTextAfterLocalCommands(messages) {
+  let sawUser = false
+  let sawCommand = false
+  for (const msg of messages) {
+    if (msg?.role !== 'user') {
+      if (sawUser) return null
+      continue
+    }
+    sawUser = true
+    const content = Array.isArray(msg.content) ? msg.content : [msg.content]
+    for (const block of content) {
+      const text = typeof block === 'string' ? block : block?.type === 'text' ? block.text : null
+      if (typeof text !== 'string') return null
+      if (text === '') continue
+      const parsed = consumeLeadingMetaWrappers(text)
+      if (!parsed.valid) return null
+      if (parsed.count > 0 && parsed.stripped === '') continue
+      if (isLocalCommandRecord(parsed.stripped)) {
+        sawCommand = true
+        continue
+      }
+      if (sawCommand && isLocalCommandStdout(parsed.stripped)) continue
+      const lower = asciiLower(trimLeftAscii(parsed.stripped))
+      if (lower.startsWith('<command-') || lower.startsWith('<local-command-stdout')) return null
+      return sawCommand ? text : null
+    }
+  }
+  return null
+}
+
+function candidateFirstUserTexts(messages, { allowAllFirstUserTextBlocks = false } = {}) {
   if (!Array.isArray(messages)) return ['']
   const out = []
   const add = (val) => {
@@ -739,16 +801,18 @@ function candidateFirstUserTexts(messages) {
       sawFirstUser = true
       const rawFirst = firstTextFromMessage(msg)
       addCand(rawFirst)
-      if (rawFirst && !isMetaWrapperOnly(rawFirst)) {
+      if (allowAllFirstUserTextBlocks && Array.isArray(content)) {
+        for (const block of content) {
+          const text = textFromContentBlock(block)
+          if (!text) continue
+          addCand(text)
+          if (!isMetaWrapperOnly(text)) sawNonMeta = true
+        }
+      } else if (rawFirst && !isMetaWrapperOnly(rawFirst)) {
         sawNonMeta = true
       } else if (Array.isArray(content)) {
         for (const block of content) {
-          const text =
-            typeof block === 'string'
-              ? block
-              : block?.type === 'text' && typeof block.text === 'string'
-                ? block.text
-                : ''
+          const text = textFromContentBlock(block)
           if (!text || isMetaWrapperOnly(text)) continue
           addCand(text)
           sawNonMeta = true
@@ -759,6 +823,16 @@ function candidateFirstUserTexts(messages) {
       continue
     }
     // Also check first non-isMeta / non-reminder user message when messages[0] was meta-only
+    if (allowAllFirstUserTextBlocks && Array.isArray(content)) {
+      for (const block of content) {
+        const text = textFromContentBlock(block)
+        if (!text || isMetaWrapperOnly(text)) continue
+        addCand(text)
+        sawNonMeta = true
+      }
+      if (sawNonMeta) break
+      continue
+    }
     const first = firstTextFromMessage(msg)
     if (first && !isMetaWrapperOnly(first)) {
       addCand(first)
@@ -767,6 +841,9 @@ function candidateFirstUserTexts(messages) {
     }
   }
 
+  // Append only: the original candidate order is also used by the public fp3 helper.
+  const afterCommand = firstUserTextAfterLocalCommands(messages)
+  if (afterCommand !== null) addCand(afterCommand)
   if (!out.length) out.push('')
   return out
 }
@@ -903,7 +980,9 @@ export function verifyBillingHeader(
 
   // Cryptographic UTF-16 fp3 verification when present and messages supplied
   if (base.version && base.fp3 && messages != null) {
-    const candidates = candidateFirstUserTexts(messages)
+    const candidates = candidateFirstUserTexts(messages, {
+      allowAllFirstUserTextBlocks: base.entrypoint === 'claude-desktop-3p',
+    })
     const matched = candidates.some((txt) => computeFingerprintFromTextUtf16(txt, base.version) === base.fp3)
     if (matched) {
       base.fp3Verified = true
@@ -1208,7 +1287,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
 
     // Tier 2e: Compaction / title / summary / explore child side-calls without claude-code beta.
     // Both explicit auxiliary request classes and 0-tool child/title side-calls MUST carry an
-    // anchored official system prefix (matches Go protofront isDirectAuxiliaryRequest 1:1).
+    // anchored official system prefix.
     const anchorTrimmed = String(anchorBlock || '').trimStart()
     const isChildOrTitleOnly =
       OFFICIAL_CHILD_ONLY_PREFIXES.some((p) => anchorTrimmed.startsWith(p)) ||

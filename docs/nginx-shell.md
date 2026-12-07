@@ -33,7 +33,7 @@ location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/(openai-api/)?
 }
 ```
 
-生产机前面还有 Go 前门 `:8787`，Node 在 `:8788`。前门会丢掉 `Upgrade`。终端和账号浏览器必须直连 Node，不要指 `:8787`：
+网关前门（如 `kin-gateway`）在 `:8787`、托管 Node 在 `:8788` 时，前门不转发控制面内部升级链路，shell 必须直连 Node `:8788`，不要指 `:8787`：
 
 ```nginx
 location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/(openai-api/)?browser|gemini/environments/[^/]+/terminal/ws)$ {

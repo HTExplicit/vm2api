@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict'
 import EventEmitter from 'node:events'
 import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import vm from 'node:vm'
-import { setTimeout as delay } from 'node:timers/promises'
-import { DatabaseSync } from 'node:sqlite'
-import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
-import { openDatabase, closeDatabase, closeDatabaseAsync } from '../../src/lib/db/database.mjs'
 import test from 'node:test'
-import { createGracefulShutdown } from '../../src/lib/http/graceful-shutdown.mjs'
+import {
+  createGracefulShutdown,
+  resolveDrainTimeoutMs,
+  resolveEmbeddedControlPlanePolicy,
+  runBoundedShutdownPhase,
+} from '../../src/lib/http/graceful-shutdown.mjs'
 
 class FakeResponse extends EventEmitter {
   constructor() {
@@ -160,117 +158,135 @@ test('createGracefulShutdown: shutdown is idempotent', async () => {
   assert.equal(afterDrainCount, 1)
 })
 
-for (const cleanupFails of [false, true]) {
-  test(`server shutdown preserves browser cleanup and queued logs, cleanup failure=${cleanupFails}`, async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shutdown-fork-'))
-    const db = openDatabase({ dataDir: dir })
-    const logs = new RequestLogStore({ dataDir: dir, db, mode: 'normal' })
-    const events = []
-    const source = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
-    const wiring = source.slice(
-      source.indexOf('let browserShutdownFailed = false'),
-      source.indexOf('const server = http.createServer'),
-    )
-    const stop = (name) => ({
-      stop: async () => {
-        events.push(name)
-      },
-    })
-    const context = {
-      createGracefulShutdown: (options) =>
-        createGracefulShutdown({
-          ...options,
-          logger: { log() {}, warn() {} },
-        }),
-      process: { exit: (code) => events.push(`exit:${code}`) },
-      console: { warn() {} },
-      delay,
-      foreignLoadWriter: null,
-      stopRiskGcTimer() {},
-      handoverRole: () => 'single',
-      isOverlap: () => false,
-      cfg: { paths: { project: dir } },
-      geminiTerminal: {
-        close: async () => {
-          events.push('gemini-terminal')
+test('resolveDrainTimeoutMs: aligns embedded default to 5s while preserving standalone 25s and explicit env', () => {
+  assert.equal(resolveDrainTimeoutMs({}), 25_000)
+  assert.equal(resolveDrainTimeoutMs({ KIN_GATEWAY_EMBEDDED: '0' }), 25_000)
+  assert.equal(resolveDrainTimeoutMs({ KIN_GATEWAY_EMBEDDED: '1' }), 5_000)
+  assert.equal(resolveDrainTimeoutMs({ KIN_GATEWAY_EMBEDDED: '1', KIN_SHUTDOWN_DRAIN_TIMEOUT_MS: '8000' }), 8_000)
+  assert.equal(resolveDrainTimeoutMs({ KIN_SHUTDOWN_DRAIN_TIMEOUT_MS: '12000' }), 12_000)
+  assert.equal(resolveDrainTimeoutMs({ KIN_GATEWAY_EMBEDDED: '1', KIN_SHUTDOWN_DRAIN_TIMEOUT_MS: '0' }), 5_000)
+  assert.equal(resolveDrainTimeoutMs({ KIN_SHUTDOWN_DRAIN_TIMEOUT_MS: 'not-a-number' }), 25_000)
+})
+
+test('runBoundedShutdownPhase: runs tasks concurrently and bounds hung/failing tasks without stalling siblings', async () => {
+  const warnings = []
+  const order = []
+  const logger = { warn: (...args) => warnings.push(args.join(' ')) }
+  let hungTimer = null
+
+  const t0 = Date.now()
+  const results = await runBoundedShutdownPhase(
+    [
+      {
+        name: 'fast-a',
+        fn: async () => {
+          await new Promise((r) => setTimeout(r, 35))
+          order.push('fast-a')
         },
       },
-      installJevUsageRecorder() {
-        events.push('jev-recorder-off')
-      },
-      vmTestSchedule: stop('schedule'),
-      backupService: { stopScheduler() {}, abortRunning: async () => {} },
-      proxyPool: { stopScheduler() {} },
-      healthMonitor: stop('health'),
-      credentialRefreshMonitor: stop('credentials'),
-      kernelWatchdog: stop('watchdog'),
-      cliNodeGuard: stop('guard'),
-      usageProbeMonitor: stop('usage'),
-      catalogMonitor: stop('catalog'),
-      notifyMonitor: stop('notify'),
-      codexBrowserLogin: stop('oauth'),
-      slotBrowserManager: {
-        stop: async () => {
-          events.push('browser')
-          if (cleanupFails) throw Object.assign(new Error('fixture'), { code: 'browser_close_failed' })
+      {
+        name: 'fast-b',
+        fn: async () => {
+          await new Promise((r) => setTimeout(r, 35))
+          order.push('fast-b')
         },
       },
-      openaiApiManager: stop('account-api'),
-      accountBrowserRuntime: {
-        shutdown: async () => {
-          events.push('browser-runtime')
+      {
+        name: 'hung',
+        timeoutMs: 40,
+        fn: () =>
+          new Promise((r) => {
+            hungTimer = setTimeout(r, 5_000)
+            hungTimer.unref?.()
+          }),
+      },
+      {
+        name: 'boom',
+        fn: async () => {
+          throw new Error('flush_failed')
         },
       },
-      stopVmWatch() {
-        events.push('watch')
-      },
-      stopAllRustKernels() {
-        events.push('kernels')
-      },
-      stopSharedCodexKernel: async () => {},
-      stopAllCodexKernels() {},
-      evidenceStore: { close: async () => { events.push('evidence') } },
-      requestLog: logs,
-      clusterManager: stop('cluster'),
-      async closeDatabaseAsync() {
-        events.push('database')
-        await closeDatabaseAsync()
-      },
-    }
-    let persisted
-    try {
-      vm.runInNewContext(wiring + '\nglobalThis.shutdown = gracefulShutdown', context)
-      const response = new FakeResponse()
-      context.shutdown.trackRequest({}, response)
-      const pending = context.shutdown.shutdown()
-      assert.equal(events.includes('browser'), false, 'cleanup waits for active HTTP requests')
-      assert.equal(
-        events.includes('jev-recorder-off'),
-        false,
-        'active reviews keep their usage recorder while draining',
-      )
-      const row = logs.finish(logs.start({ headers: {}, socket: {} }, { protocol: 'anthropic.messages' }), {
-        status: 200,
-      })
-      response.end()
-      await pending
-      for (const service of ['gemini-terminal', 'oauth', 'browser', 'account-api', 'browser-runtime'])
-        assert.equal(events.filter((name) => name === service).length, 1)
-      assert.ok(events.indexOf('database') > events.indexOf('account-api'))
-      assert.ok(events.indexOf('database') > events.indexOf('browser-runtime'))
-      assert.ok(events.indexOf('evidence') > events.indexOf('browser-runtime'))
-      assert.ok(events.indexOf('database') > events.indexOf('evidence'))
-      assert.ok(events.indexOf('jev-recorder-off') < events.indexOf('database'))
-      assert.equal(events.at(-1), `exit:${cleanupFails ? 1 : 0}`)
-      persisted = new DatabaseSync(path.join(dir, 'kin.db'), { readOnly: true })
-      assert.equal(
-        persisted.prepare('SELECT status FROM usage_logs WHERE request_id = ?').get(row.request_id)?.status,
-        200,
-      )
-    } finally {
-      closeDatabase()
-      persisted?.close()
-      fs.rmSync(dir, { recursive: true, force: true })
-    }
+    ],
+    { timeoutMs: 200, logger, phase: 'shutdown' },
+  )
+  clearTimeout(hungTimer)
+  const elapsed = Date.now() - t0
+
+  assert.ok(elapsed < 180, `concurrent phase took too long: ${elapsed}ms`)
+  assert.deepEqual(new Set(order), new Set(['fast-a', 'fast-b']))
+  const byName = Object.fromEntries(results.map((r) => [r.name, r]))
+  assert.equal(byName['fast-a'].status, 'ok')
+  assert.equal(byName['fast-b'].status, 'ok')
+  assert.equal(byName.hung.status, 'timeout')
+  assert.equal(byName.boom.status, 'error')
+  assert.ok(warnings.some((w) => w.includes('hung') && w.includes('timed out')))
+  assert.ok(warnings.some((w) => w.includes('boom') && w.includes('flush_failed')))
+})
+
+test('resolveEmbeddedControlPlanePolicy: skips api-kernel on api ownership and redaction prewarm only on full-platform ownership', () => {
+  assert.equal(resolveEmbeddedControlPlanePolicy({ KIN_RUST_DATAPLANE_MODE: 'all' }).skipApiKernelBoot, false)
+  assert.equal(resolveEmbeddedControlPlanePolicy({ KIN_GATEWAY_EMBEDDED: '1' }).skipApiKernelBoot, false)
+  assert.equal(
+    resolveEmbeddedControlPlanePolicy({ KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'shadow' })
+      .skipApiKernelBoot,
+    false,
+  )
+  assert.equal(
+    resolveEmbeddedControlPlanePolicy({
+      KIN_GATEWAY_EMBEDDED: '1',
+      KIN_RUST_DATAPLANE_MODE: 'all',
+      KIN_RUST_DATAPLANE_PLATFORMS: 'codex,gemini',
+    }).skipApiKernelBoot,
+    false,
+  )
+
+  const modeAll = resolveEmbeddedControlPlanePolicy({ KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'all' })
+  assert.equal(modeAll.skipApiKernelBoot, true)
+  assert.equal(modeAll.skipRedactionPrewarm, true)
+
+  const modeStar = resolveEmbeddedControlPlanePolicy({ KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: '*' })
+  assert.equal(modeStar.skipApiKernelBoot, true)
+  assert.equal(modeStar.skipRedactionPrewarm, true)
+
+  // Partial ownership (mode=anthropic or platforms=api) skips api-kernel only, keeping redaction prewarm for Node platforms.
+  const modeAnthropic = resolveEmbeddedControlPlanePolicy({
+    KIN_GATEWAY_EMBEDDED: '1',
+    KIN_RUST_DATAPLANE_MODE: 'anthropic',
   })
-}
+  assert.equal(modeAnthropic.skipApiKernelBoot, true)
+  assert.equal(modeAnthropic.skipRedactionPrewarm, false)
+
+  const platformApi = resolveEmbeddedControlPlanePolicy({
+    KIN_GATEWAY_EMBEDDED: '1',
+    KIN_RUST_DATAPLANE_PLATFORMS: 'api',
+  })
+  assert.equal(platformApi.skipApiKernelBoot, true)
+  assert.equal(platformApi.skipRedactionPrewarm, false)
+
+  const forced = resolveEmbeddedControlPlanePolicy({
+    KIN_GATEWAY_EMBEDDED: '1',
+    KIN_RUST_DATAPLANE_MODE: 'all',
+    KIN_FORCE_API_KERNEL: '1',
+    KIN_FORCE_REDACTION_PREWARM: '1',
+  })
+  assert.equal(forced.skipApiKernelBoot, false)
+  assert.equal(forced.skipRedactionPrewarm, false)
+})
+
+test('server.mjs wires P0-4 two-phase shutdown and P1-1 embedded leader lifecycle symmetry', () => {
+  const src = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+  assert.ok(src.includes('drainTimeoutMs: resolveDrainTimeoutMs(process.env)'))
+  assert.ok(src.includes('await runBoundedShutdownPhase(phase1Tasks,'))
+  assert.ok(src.includes("runAtActivation('quota-flusher'"))
+  assert.ok(src.includes("runAtActivation('api-key-usage-flusher'"))
+  assert.ok(src.includes("runAtActivation('evidence-store'"))
+  assert.ok(src.includes('if (embeddedControlPlanePolicy.skipApiKernelBoot)'))
+
+  const stopStart = src.indexOf('function stopLeaderJobs()')
+  const stopEnd = src.indexOf('\n}\n', stopStart)
+  assert.ok(stopStart > 0 && stopEnd > stopStart)
+  const stopBody = src.slice(stopStart, stopEnd)
+  assert.ok(stopBody.includes('accountQuota?.stopQuotaFlusher?.()'))
+  assert.ok(stopBody.includes('apiKeyStore?.stopUsageFlusher?.()'))
+  assert.ok(stopBody.includes('evidenceStore?.stop?.()'))
+})

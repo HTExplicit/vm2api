@@ -588,22 +588,18 @@ export function PoolFormDialog({
                       id='pool-form-prompt-text'
                       rows={4}
                       disabled={pending}
-                      placeholder='输入作用于本池 Anthropic 节点的 System Prompt 正文…'
                       value={draft.system_prompt_text}
                       onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          system_prompt_text: e.target.value,
-                        }))
+                        setDraft((prev) => ({ ...prev, system_prompt_text: e.target.value }))
                       }
                     />
                   </div>
                 ) : null}
-              </div>
-            )}
-          </section>
+                </div>
+              )}
+            </section>
 
-          {/* 粘性、单会话门闩与溢出默认参数（v4 锁定基线） */}
+            {/* 粘性、单会话门闩与溢出默认参数（v4 锁定基线） */}
           <section className='space-y-3 rounded-lg border p-3'>
             <div className='text-sm font-medium'>
               粘性、溢出与成员独占参数（v4 锁定默认值）

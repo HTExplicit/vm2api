@@ -178,6 +178,7 @@ async function runCase(
               body: structuredClone(body),
               repaired: attemptMeta.repaired,
               preset: candidate.vm.persona_preset,
+              promptSpec: attemptMeta.promptSpec || null,
             })
             if (hops.length === 1)
               return {
@@ -234,11 +235,15 @@ async function runCase(
     // non-zero presets relocate third-party caller system to the head of the first user turn.
     const firstUser = hop.body.messages.find((message) => message.role === 'user')
     if (hop.preset === 'zero') {
+      assert.equal(hop.body.system[0].text.includes('prompt=<'), true)
       assert.ok(hop.body.system.some((block) => block.text === rule))
-      assert.ok(!firstUser.content.some((block) => block.text === rule))
+      assert.ok(!firstUser.content.some((block) => block.text?.includes(rule)))
     } else {
-      assert.ok(firstUser.content.some((block) => block.text === rule))
-      assert.ok(!JSON.stringify(hop.body.system).includes(rule))
+      assert.equal(hop.body.system, undefined)
+      assert.equal(hop.promptSpec?.mode, hop.preset)
+      assert.equal(hop.promptSpec?.passthrough, false)
+      assert.deepEqual(hop.promptSpec?.caller_system, { policy: 'replace', strip_official_identity: true })
+      assert.ok(firstUser.content.some((block) => block.text === `<system-reminder>\n${rule}\n</system-reminder>`))
     }
     if (index > 0) fixture.check(hop.body)
     validateCacheBreakpoints(hop.body)

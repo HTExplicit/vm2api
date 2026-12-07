@@ -87,7 +87,7 @@ npm run build:scheduler   # bin/kin-scheduler（Rust 1.86+，等价于 cd schedu
 npm run build:web         # web/dist
 ```
 
-`bin/kin-scheduler`、`bin/kin-api-kernel`、`bin/kin-redact` 与 `bin/kin-proto-front` 为开源自编控制面二进制，不随 `deploy/payload.json` 或 GitHub Release 附件分发：Docker 部署由镜像多阶段构建自动编入并在启动时同步到 `bin/`；本机 Node / systemd 部署必须先按上文自编（也可用 `KIN_SCHEDULER_BIN`、`KIN_API_KERNEL_BIN`、`KIN_REDACT_BIN`、`KIN_PROTO_FRONT_BIN` 指定绝对路径）。缺少可执行 `kin-scheduler` 时，全部推理数据面按 fail-closed 返回 `503`（`/health` 仍返回 `200`）。
+`bin/kin-scheduler`（及可选 `bin/kin-gateway`）、`bin/kin-api-kernel` 与 `bin/kin-redact` 为开源自编控制面二进制，不随 `deploy/payload.json` 或 GitHub Release 附件分发：Docker 部署由镜像多阶段构建自动编入并在启动时同步到 `bin/`；本机 Node / systemd 部署必须先按上文自编（也可用 `KIN_SCHEDULER_BIN`、`KIN_GATEWAY_BIN`、`KIN_API_KERNEL_BIN`、`KIN_REDACT_BIN` 指定绝对路径）。早期 Legacy 实验 `protofront/`（`kin-proto-front`）已从仓库移除；Node 旧调度残余、协议转换/整流链、旧风控前置及本地缓存业务代码亦已归为 Legacy，计划在 `1.5.15`（`v1.5.150` 系列）版本之后全面下线。缺少可执行 `kin-scheduler` 时，全部推理数据面按 fail-closed 返回 `503`（`/health` 仍返回 `200`）。
 
 格式：和 CI 同一套，全文 LF。说明见 [FORMAT.md](FORMAT.md)。
 
@@ -111,7 +111,7 @@ pnpm -C web build
 
 ```bash
 npm run test:ci           # 后端 13 套核心单测
-npm test                  # 后端全量单测 + npm run test:go（worker & protofront）
+npm test                  # 后端全量单测 + npm run test:go（worker）
 pnpm -C web test:ci       # 前端 9 套核心单测
 npm run test:web          # 前端全量单测（要先 pnpm -C web install）
 node --check src/server.mjs
@@ -137,7 +137,7 @@ curl -sS --noproxy '*' http://127.0.0.1:8787/health
 **本机 Node + systemd**
 
 1. `git pull` 或检出目标 tag。
-2. `npm ci`；`pnpm -C web install --frozen-lockfile && npm run build:web`；`npm run build:scheduler && npm run build:proto-front` 并编译 `bin/kin-api-kernel`、`bin/kin-redact`（缺少 `bin/kin-scheduler` 时全部推理数据面按 fail-closed 返回 `503`）。
+2. `npm ci`；`pnpm -C web install --frozen-lockfile && npm run build:web`；`npm run build:scheduler`（按需 `npm run build:gateway`）并编译过渡辅助 `bin/kin-api-kernel`、`bin/kin-redact`（缺少 `bin/kin-scheduler` 时全部推理数据面按 fail-closed 返回 `503`）。
 3. `npm run fetch:payload` 换 `bin/` 和 `share/` ELF，再调用 `POST /api/panel/wrap-cli/sync` 并传 `{"restart":true}`。同步优先 `bin/kin-kernel`。
 4. `node --check src/server.mjs`。
 5. `systemctl restart vm2api` **一次**。确认 `/health`。

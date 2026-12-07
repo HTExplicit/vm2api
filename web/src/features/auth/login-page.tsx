@@ -226,6 +226,7 @@ export function LoginPage() {
                       autoCapitalize='none'
                       spellCheck={false}
                       className='h-10 rounded-lg font-mono tracking-widest'
+                      allowAutofill
                       autoComplete='one-time-code'
                       placeholder='XXXXX-XXXXX'
                       autoFocus
@@ -245,6 +246,7 @@ export function LoginPage() {
                       autoComplete='one-time-code'
                       inputMode='numeric'
                       maxLength={6}
+                      allowAutofill
                       autoFocus
                       value={code}
                       onChange={setCode}
@@ -308,6 +310,7 @@ export function LoginPage() {
                   autoCapitalize='none'
                   spellCheck={false}
                   className='h-10 rounded-lg'
+                  allowAutofill
                   autoComplete='username'
                   placeholder='输入面板用户名'
                   value={username}
@@ -323,6 +326,7 @@ export function LoginPage() {
                     required
                     type={showPassword ? 'text' : 'password'}
                     className='h-10 rounded-lg pe-10'
+                    allowAutofill
                     autoComplete='current-password'
                     placeholder='输入密码'
                     autoFocus

@@ -37,6 +37,8 @@ import {
   cacheWriteSplit,
   siwcCacheWriteDetail,
   clientSessionLabel,
+  displayInputTokens,
+  displayTotalTokens,
   effectiveMultiplier,
   finalProviderName,
   hasFastMode,
@@ -352,7 +354,12 @@ export function SummaryTab({
   const slotEmail = row.sourceEmail || row.vmEmail || row.providerName || null
   const canLinkVm = Boolean(row.vmId && !String(row.vmId).toLowerCase().startsWith('gemini:'))
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
-  const totalTokens = row.totalTokens
+  const effectiveInputTokens = displayInputTokens(row)
+  const billedInputTotal =
+    row.inputTokens +
+    (row.cacheCreationInputTokens ?? 0) +
+    row.cacheReadInputTokens
+  const totalTokens = displayTotalTokens(row)
   const breakdown = row.costBreakdown
   const subscription = row.subscriptionBillingTier != null || row.subscriptionAllowanceMultiplier != null
   const tokenSplit = cacheWriteSplit({
@@ -711,6 +718,14 @@ export function SummaryTab({
                 {formatTokenAmount(row.inputTokens)} tokens
                 <Cost value={breakdown?.input} />
               </BillingRow>
+              {effectiveInputTokens > billedInputTotal ? (
+                <BillingRow
+                  label='实际加载输入（含注入提示词，不计费）'
+                  className='text-xs text-muted-foreground'
+                >
+                  {formatTokenAmount(effectiveInputTokens)} tokens
+                </BillingRow>
+              ) : null}
               <BillingRow label='输出'>
                 {formatTokenAmount(row.outputTokens)} tokens
                 <Cost value={breakdown?.output} />
