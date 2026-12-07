@@ -15,7 +15,7 @@ import { listVmRecordFiles, readJsonCached } from '../vm/vm-file.mjs'
 import { readCodexSiwc, sameSiwcOwner, siwcCatalogSupportsTier, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
 import { codexSpeedTier, isAstraUltrafast } from './gpt-ids.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
-import { siwcFailedResponseEvent, siwcRequestProblem, streamSiwcResponses } from '../transport/siwc-responses.mjs'
+import { siwcRequestProblem, streamSiwcResponses } from '../transport/siwc-responses.mjs'
 import { computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { keyAllowsModel, parseKeyAllowedModels } from '../admin/key-models.mjs'
@@ -27,6 +27,7 @@ import {
   responsesSseToAnthropicEvents,
   createAnthropicSseState,
   createResponsesSseEventNamer,
+  responsesFailedEvent,
   assembleCodexBodyFromSse,
   codexBodyToAnthropicMessage,
   restoreCodexChatCustomTools,
@@ -125,6 +126,8 @@ import {
   formatNodeKey,
   formatSchedulerError,
 } from '../scheduler/scheduler-runtime.mjs'
+
+const CODEX_WS_CONNECTION_LIMIT = 'websocket_connection_limit_reached'
 
 // Official Codex client headers for ChatGPT Responses. Auth is attached by the kernel.
 const CODEX_KERNEL_HEADER_ALLOWLIST = Object.freeze([
@@ -257,6 +260,10 @@ export function codexFailoverBudget(routing = {}) {
 function upstreamSentOf(result) {
   const raw = result?.upstreamSent ?? result?.headers?.['x-kin-upstream-sent']
   return raw == null ? '' : String(raw).trim().toLowerCase()
+}
+
+function codexWebsocketExpired(result) {
+  return result?.body?.error?.code === CODEX_WS_CONNECTION_LIMIT
 }
 
 /** Same-account retries are only useful for transient failures; auth and quota errors switch seats. */
@@ -1203,6 +1210,7 @@ export async function handleCodexProtocol({
   let commitPromise = null
   let last = null
   let siwcFailover = null
+  let websocketRecoveryTried = false
   let hops = 0
   let attempts = retryRoute?.attempts || 0
   let switches = retryRoute?.switches || 0
@@ -1355,6 +1363,7 @@ export async function handleCodexProtocol({
       }
       const vm = getVm(projectRoot, activeVmId)
       const useSiwc = vm && readCodexSiwc(projectRoot, vm.id)?.enabled === true
+      const nativeResponses = !useSiwc && protocol === 'openai.responses'
       const wsSession = req._kinResponsesWs?.siwcSocket
       const useSiwcWs = useSiwc && wsSession && computedUpstreamTransport(routing) === 'prefer_websocket'
       if (wsSession && !useSiwcWs) wsSession.close()
@@ -1536,6 +1545,8 @@ export async function handleCodexProtocol({
       let conversionError = null
       let errorEmitted = false
       let overloadFrame = null
+      let responseId = null
+      let expiredConnectionFrame = null
       let siwcAttemptOwner
       const attemptStartedAt = Date.now()
       const kernelRunId = useSiwc ? null : codexKernelRunId(vm.id)
@@ -1699,10 +1710,10 @@ export async function handleCodexProtocol({
           codex_vm_timing: { attempts: codexTimingAttempts },
         }
       }
-      const runHop = () =>
+      const runHop = (recoverExpiredConnection) =>
         runCodexKernelHop({
           hop: guardedHop,
-          direct: useSiwc,
+          direct: useSiwc || recoverExpiredConnection,
           onAttempt: useSiwc ? undefined : recordTimingAttempt,
           args: {
             exec: hopExec,
@@ -1725,7 +1736,8 @@ export async function handleCodexProtocol({
               options: {
                 ...codexKernelRequestOptions(routing, vm, { codexIdentity: effectiveSlotIdentity }),
                 ...(effectiveSlotIdentity.deviceId ? { installation_id: effectiveSlotIdentity.deviceId } : {}),
-                ...(wsReplay ? { ws_replay: wsReplay } : {}),
+                ...(wsReplay && !recoverExpiredConnection && { ws_replay: wsReplay }),
+                ...(recoverExpiredConnection && { upstream_transport: 'http' }),
               },
             },
           },
@@ -1779,6 +1791,14 @@ export async function handleCodexProtocol({
               overloadFrame = event
               return
             }
+            if (nativeResponses && event) {
+              responseId = event.response?.id || responseId
+              const error = event.type === 'error' ? event.error : event.response?.error
+              if (error?.code === CODEX_WS_CONNECTION_LIMIT) {
+                expiredConnectionFrame = responsesFailedEvent(error, responseId, event.sequence_number, event.response)
+                return
+              }
+            }
             if (event?.type === 'error' || event?.type === 'response.failed' || event?.type === 'response.incomplete' ||
                 (event?.type === 'response.done' && event.response?.status !== 'completed')) errorEmitted = true
             const named = nameSseEvent(line)
@@ -1790,8 +1810,13 @@ export async function handleCodexProtocol({
           },
         })
 
-      const runAttempt = async () => {
-        let result = await runHop()
+      const observeAttempt = (result) => {
+        if (nativeResponses && codexWebsocketExpired(result)) return null
+        if (useSiwc && siwcProviderStatus(result) == null) return null
+        return afterHop?.(result, { blockSessionOn400: false })
+      }
+      const runAttempt = async (recoverExpiredConnection = false) => {
+        let result = await runHop(recoverExpiredConnection)
         if (!useSiwc && !isSharedMode && !triedNativeRefresh && !result?.committed && !hopEmitted && !res.headersSent &&
             !gone.signal.aborted && attempts < failoverBudget.maxAttempts && classifyCodexFailure(result)?.tokenExpired) {
           triedNativeRefresh = true
@@ -1807,12 +1832,10 @@ export async function handleCodexProtocol({
             logBag.codex_access_rotated = true
             attempts += 1
             logBag.attempt_count += 1
-            result = await runHop()
+            result = await runHop(recoverExpiredConnection)
           }
         }
-        let policyRefusal = !useSiwc || siwcProviderStatus(result) != null
-          ? afterHop?.(result, { blockSessionOn400: false })
-          : null
+        let policyRefusal = observeAttempt(result)
         const error = result?.body?.error
         if (
           !useSiwc &&
@@ -1835,8 +1858,8 @@ export async function handleCodexProtocol({
             logBag.attempt_count += 1
             outboundBody = { ...outboundBody, tools: compatibleTools }
             if (captureOutbound) logBag.outbound_body = outboundBody
-            result = await runHop()
-            policyRefusal = afterHop?.(result, { blockSessionOn400: false })
+            result = await runHop(recoverExpiredConnection)
+            policyRefusal = observeAttempt(result)
           }
         }
         return { result, policyRefusal }
@@ -1871,21 +1894,42 @@ export async function handleCodexProtocol({
         !policyRefusal &&
         !(useSiwc && siwcModelOverloaded(result)) &&
         sameAccountRetries < failoverBudget.maxSameAccountRetries &&
-        attempts < failoverBudget.maxAttempts &&
-        isRetryableSameCodexAccount(result, {
-          headersSent: res.headersSent || hopEmitted,
-          conversionError,
-          signal: gone.signal,
-        })
+        attempts < failoverBudget.maxAttempts
       ) {
+        const recoverExpiredConnection = nativeResponses && codexWebsocketExpired(result)
+        if (recoverExpiredConnection) {
+          // Only the WebSocket bridge has expanded connection-local history.
+          if (
+            websocketRecoveryTried ||
+            result.committed ||
+            hopEmitted ||
+            res.headersSent ||
+            gone.signal.aborted ||
+            prewarm ||
+            outboundBody.generate === false ||
+            outboundBody.previous_response_id ||
+            computedUpstreamTransport(routing) !== 'prefer_websocket'
+          )
+            break
+          websocketRecoveryTried = true
+        } else if (
+          !isRetryableSameCodexAccount(result, {
+            headersSent: res.headersSent || hopEmitted,
+            conversionError,
+            signal: gone.signal,
+          })
+        )
+          break
         sameAccountRetries += 1
         attempts += 1
-        hops += 1
         if (!useSiwc) logBag.attempt_count += 1
         logBag.codex_same_account_retried = sameAccountRetries
-        await new Promise((resolve) => setTimeout(resolve, sameRetryDelayMs))
+        if (!recoverExpiredConnection) {
+          hops += 1
+          await new Promise((resolve) => setTimeout(resolve, sameRetryDelayMs))
+        }
         hopEmitted = false
-        const retried = await runAttempt()
+        const retried = await runAttempt(recoverExpiredConnection)
         result = retried.result
         policyRefusal = retried.policyRefusal
       }
@@ -1951,6 +1995,9 @@ export async function handleCodexProtocol({
           kernelRunId,
           responsesHistory: codexToolHistorySummary(outboundBody, req),
         }
+      }
+      if (nativeResponses && websocketRecoveryTried) {
+        logBag.failure_diagnostics = { ...logBag.failure_diagnostics, websocketRecovery: 'http' }
       }
       if (result?.transport_retried) logBag.transport_retried = true
       if (result?.reasoning_history_retried) {
@@ -2094,6 +2141,33 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
+      if (nativeResponses && codexWebsocketExpired(result)) {
+        const error = result.body.error
+        await releaseActiveLeaseNow(
+          gone.signal.aborted
+            ? { outcome: 'aborted' }
+            : {
+                outcome: 'error',
+                http_status: result.status,
+                error_class: 'request_protocol',
+                error_signature: error.code,
+              },
+        )
+        if (gone.signal.aborted) {
+          logBag.final_state = 'cancelled'
+          return res.end()
+        }
+        stats.errors++
+        logBag.error_code = error.code
+        logBag.error_message = error.message
+        logBag.upstream_status = result.status
+        logBag.final_state = result.committed || hopEmitted ? 'incomplete' : 'rejected'
+        if (!stream || !res.headersSent) return json(res, 502, { error })
+        const failed = expiredConnectionFrame || responsesFailedEvent(error, responseId)
+        res.write(`event: response.failed\ndata: ${JSON.stringify(failed)}\n\n`)
+        return res.end()
+      }
+
       const failureReport = buildCodexFailureReport(result)
       if (useSiwc && result.status === 400 && siwcProviderStatus(result) == null && !result.admissionBlocked) {
         await releaseActiveLeaseNow({ outcome: 'aborted' })
@@ -2133,7 +2207,7 @@ export async function handleCodexProtocol({
         if (!conversionError && !errorEmitted && !gone.signal.aborted) {
           const error = result.body?.error || { type: 'api_error', code: logBag.error_code, message: logBag.error_message }
           if (useSiwc && protocol === 'openai.responses') {
-            const failed = overloadFrame || siwcFailedResponseEvent(error, result.responseId, result.nextSequence)
+            const failed = overloadFrame || responsesFailedEvent(error, result.responseId, result.nextSequence)
             res.write(`event: response.failed\ndata: ${JSON.stringify(failed)}\n\n`)
           } else {
             res.write(protocol === 'openai.chat' || protocol === 'openai.completions'
