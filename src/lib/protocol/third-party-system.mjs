@@ -305,7 +305,8 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true 
     }
     const hasTurnControl = msg.output_config != null || msg.clear_at != null || msg.cache_control != null
     const roleChanged = msg.role !== 'system'
-    if (msg.clear_at != null) {
+    // The legacy tool-use marker needs its accompanying text to survive normalization.
+    if (msg.clear_at === 'tool_uses') {
       if (roleChanged) changed = true
       kept.push(roleChanged ? { ...msg, role: 'system' } : msg)
       continue
