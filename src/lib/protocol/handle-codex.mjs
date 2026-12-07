@@ -903,7 +903,7 @@ export async function handleCodexProtocol({
     if (replay !== ctx.body) ctx = { ...ctx, body: replay }
   }
   const alias = resolveGptSpeedAlias(ctx.body?.model, { allowSiwc: true })
-  const converted = toCodexResponses(protocol, ctx.body, codex.convert, { allowSiwc: true })
+  const converted = toCodexResponses(protocol, ctx.body, codex.convert, alias)
   if (!converted.ok) {
     stats.errors++
     logBag.via = 'codex-kernel'
