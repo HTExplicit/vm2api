@@ -643,6 +643,14 @@ export function createResponsesSseEventNamer() {
   }
 }
 
+export function responsesFailedEvent(error, responseId, sequenceNumber, response) {
+  return {
+    type: 'response.failed',
+    ...(sequenceNumber != null && { sequence_number: sequenceNumber }),
+    response: { object: 'response', ...(responseId && { id: responseId }), ...response, status: 'failed', error },
+  }
+}
+
 function outputTextFromCodex(body = {}) {
   const resp = body.response && typeof body.response === 'object' ? body.response : body
   const chunks = []
