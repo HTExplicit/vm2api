@@ -48,6 +48,7 @@ export function ApiKeyBindDialog({
           </DialogDescription>
         </DialogHeader>
         <form
+          autoComplete='off'
           className='space-y-4'
           onSubmit={(event) => {
             event.preventDefault()

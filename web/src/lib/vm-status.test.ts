@@ -1013,14 +1013,16 @@ describe('two-state schedule projection (backend resolveSlotState)', () => {
 
   it('restriction text comes from the backend table while staying available', () => {
     const vm = liveVm({
-      schedule_state: 'restricted',
+      availability_state: 'available',
+      restricted: true,
+      schedule_state: 'on',
       restriction_reason: 'proxy_cooldown',
       restriction_text: '代理异常',
       restriction_scope: 'slot',
     })
     expect(poolStatus(vm).text).toBe('代理异常')
     expect(restrictionCopy(vm)).toBe('代理异常')
-    expect(fleetGroup(vm)).toBe('restricted')
+    expect(fleetGroup(vm)).toBe('available')
   })
 
   it('seats full stays available with restricted flag and reason', () => {

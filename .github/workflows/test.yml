@@ -207,6 +207,7 @@ jobs:
         env:
           FULL: ${{ inputs.full }}
           CHANGED_TESTS: ${{ needs.changes.outputs.unit_tests }}
+          VM2API_TEST_CONCURRENCY: '4'
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
           VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: |
@@ -220,7 +221,7 @@ jobs:
           if [ "$FULL" = true ]; then
             # Four workers for the four vCPUs a standard runner has. The suite is
             # 412 files and over a quarter of an hour one at a time.
-            VM2API_TEST_CONCURRENCY=4 npm run test:unit
+            npm run test:unit
           else
             tests=$(jq -r '.[] | split("/")[-1] | select(. != "oauth-binary.test.mjs")' <<< "$CHANGED_TESTS")
             changed=()
