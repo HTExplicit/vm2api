@@ -26,7 +26,12 @@ import {
   SLOT_LABEL,
 } from '@/lib/vm-health'
 import { slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
-import { credentialStatus, poolStatus, scheduleStateLabel } from '@/lib/vm-status'
+import {
+  credentialStatus,
+  isRestrictedSchedule,
+  poolStatus,
+  scheduleStateLabel,
+} from '@/lib/vm-status'
 import {
   usageAccountForVm,
   vmCacheHitPct,
@@ -296,11 +301,10 @@ function WindowsCard({
   theme?: VmPageTheme
 }) {
   const hasToken = Boolean(vm.has_token)
-  const restricted =
-    vm.schedule_state === 'restricted' || vm.schedule_state === 'unschedulable'
-  const restriction = restricted
-    ? vm.restriction_text || vm.unschedulable_text || poolStatus(vm).text
-    : null
+  const restriction =
+    isRestrictedSchedule(vm) || vm.schedule_state === 'unschedulable'
+      ? vm.restriction_text || vm.unschedulable_text || poolStatus(vm).text
+      : null
   const windows = vmWindows(vm)
   const geminiGroups =
     vm.gemini?.auth_method === 'oauth'
