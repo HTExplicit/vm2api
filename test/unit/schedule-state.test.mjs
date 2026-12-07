@@ -329,7 +329,7 @@ test('resolveSlotState: unschedulable > off > restricted > on', () => {
   const held = { schedulable: true }
   applyHold(held, 'proxy_cooldown', { tag: 'p1' })
   assert.equal(resolveSlotState({ vm: held, availability: { key: 'off' } }).restriction_text, '代理异常')
-  assert.throws(() => applyHold({}, 'maintenance'), /not a hold reason/)
+  assert.throws(() => applyHold({}, 'slot_busy'), /not a hold reason/)
 
   const dead = resolveSlotState({ vm: { schedulable: true }, availability: { key: 'bad', reason: 'oauth_revoked' } })
   assert.equal(dead.schedule_state, 'unschedulable')

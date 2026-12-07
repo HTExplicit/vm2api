@@ -75,7 +75,6 @@ export const MIGRATION_TABLES = [
   'scheduler_node_penalties',
   'vms',
   'slot_browser_profiles',
-  'slot_browser_profiles',
   'codex_slot_runtime',
   'slot_identities',
   'credential_lifecycles',

@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -305,13 +306,12 @@ test('probeAccount, collectOfficialCcAccount, and persistVmSubscription backfill
 test('panel list and detail attach slot_code, slot_seq, credential_lifecycle, history, and lifecycle lifetime_usage', async (t) => {
   const root = project(t)
   persistVmSubscription(root, 'vm-01', { ...maxProfile, email: 'alice@anthropic.test', account_uuid: 'acc-1' })
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker, deriveCredentialKey } = await import(
     '../../src/lib/stats/credential-lifecycle-tracker.mjs'
   )
-  const db = createDatabase({ dbPath: path.join(root, 'test.db') })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase()
+  t.after(close)
   const slotRegistry = createSlotIdentityRegistry({ db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
   slotRegistry.ensureSlot({ rawId: 'vm-01', provider: 'anthropic', email: 'alice@anthropic.test' })
@@ -362,13 +362,12 @@ test('migrateHistoricalVmRecords appends slot_code/slot_seq, resets legacy defau
     JSON.stringify({ id: 'vm-31', name: 'vm-31', platform: 'openai', family: 'codex', codex_kernel: true, codex: {} }),
   )
 
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { VmsRepo } = await import('../../src/lib/db/repos/vms-repo.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { listVms, migrateHistoricalVmRecords } = await import('../../src/lib/vm/vm-registry.mjs')
 
-  const db = createDatabase({ dbPath: path.join(root, 'hist.sqlite') })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase()
+  t.after(close)
   const vmsRepo = new VmsRepo(db)
   const slotRegistry = createSlotIdentityRegistry({ db })
 
@@ -431,9 +430,9 @@ test('migrateHistoricalVmRecords appends slot_code/slot_seq, resets legacy defau
   assert.deepEqual(second, { checked: 3, migrated: 0, namesReset: 0, codesAppended: 0 })
   assert.equal(dbSyncCount, 0)
 
-  // Rebuild SQLite from disk vms/*.json: persisted codes remain 100% deterministic.
-  const db2 = createDatabase({ dbPath: path.join(root, 'rebuild.sqlite') })
-  t.after(() => db2.close())
+  // Rebuild the database from disk vms/*.json: persisted codes remain 100% deterministic.
+  const { db: db2, close: closeRebuilt } = await openTestDatabase()
+  t.after(closeRebuilt)
   const rebuiltRegistry = createSlotIdentityRegistry({ db: db2 })
   rebuiltRegistry.backfillSlots({ vms: listVms(root) })
   assert.equal(rebuiltRegistry.getBySlotId('vm-01').slot_code, 'vm-a-01')

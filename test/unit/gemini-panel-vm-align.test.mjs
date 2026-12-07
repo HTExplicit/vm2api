@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
@@ -36,9 +37,10 @@ function jsonResponder(res, status, payload) {
 
 test('Gemini panel API enriches list with usage/health/inflight and serves health + stats endpoints', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-panel-align-'))
-  const requestLog = new RequestLogStore({ dataDir, mode: 'normal' })
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const requestLog = new RequestLogStore({ dataDir, db: pg.db, mode: 'normal' })
   t.after(() => {
-    requestLog.db.close()
     fs.rmSync(dataDir, { recursive: true, force: true })
   })
 

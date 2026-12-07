@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -841,7 +842,9 @@ for (const previousVm of [null, 'vm-01']) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-queued-session-'))
     const routingFile = path.join(root, 'routing.json')
     fs.writeFileSync(routingFile, JSON.stringify({ compatibility: {} }))
-    const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+    const pg = await openTestDatabase()
+    t.after(() => pg.close())
+    const sticky = new StickyRouter({ db: pg.db, config: { sticky: { enabled: true } } })
     const key = sticky.canonicalSessionKey('queued-caller')
     if (previousVm) {
       sticky.bind(key, { accountId: 'account-1', vmId: previousVm, sessionId: 'previous-outbound' })
@@ -874,7 +877,6 @@ for (const previousVm of [null, 'vm-01']) {
     })
     t.after(() => {
       releaseFirst()
-      sticky.db.close()
       fs.rmSync(root, { recursive: true, force: true })
     })
     const sent = []
@@ -1367,13 +1369,15 @@ function sessionBody(userId, extra = {}) {
   }
 }
 
-function realStickyRouter() {
+async function realStickyRouter(t) {
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-identity-sticky-'))
-  return { dir, router: new StickyRouter({ dataDir: dir, config: { sticky: { enabled: true, ttl_seconds: 600 } } }) }
+  return { dir, router: new StickyRouter({ db: pg.db, config: { sticky: { enabled: true, ttl_seconds: 600 } } }) }
 }
 
-test('inbound session and device keys match across API keys at the protocol entry', async () => {
-  const { dir, router } = realStickyRouter()
+test('inbound session and device keys match across API keys at the protocol entry', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   try {
     const body = sessionBody({ device_id: 'dev-cross', account_uuid: 'acct-a', session_id: 'sess-cross' })
     const a = await captureRunOpts({ body, stickyRouter: router, apiKeyRecord: { id: 'key-a', group_id: 1 } })
@@ -1397,8 +1401,8 @@ test('inbound session and device keys match across API keys at the protocol entr
   }
 })
 
-test('the protocol entry seats each client session, even on the same device', async () => {
-  const { dir, router } = realStickyRouter()
+test('the protocol entry seats each client session, even on the same device', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   try {
     const turn = {
       messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }],
@@ -1422,8 +1426,8 @@ test('the protocol entry seats each client session, even on the same device', as
   }
 })
 
-test('shared API key keeps different devices apart at the protocol entry', async () => {
-  const { dir, router } = realStickyRouter()
+test('shared API key keeps different devices apart at the protocol entry', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   try {
     const apiKeyRecord = { id: 'shared-key', group_id: 1 }
     const a = await captureRunOpts({
@@ -1443,8 +1447,8 @@ test('shared API key keeps different devices apart at the protocol entry', async
   }
 })
 
-test('explicit body device_id is the fallback when metadata has no device', async () => {
-  const { dir, router } = realStickyRouter()
+test('explicit body device_id is the fallback when metadata has no device', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   try {
     const opts = await captureRunOpts({
       body: sessionBody({ session_id: 'sess-fallback' }, { device_id: 'dev-explicit' }),
@@ -1459,8 +1463,8 @@ test('explicit body device_id is the fallback when metadata has no device', asyn
   }
 })
 
-test('trusted session id derives canonical key across API keys without mutating legacy StickyRouter', async () => {
-  const { dir, router } = realStickyRouter()
+test('trusted session id derives canonical key across API keys without mutating legacy StickyRouter', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   try {
     const apiKeyRecord = { id: 'key-old', group_id: 1 }
     const legacyKey = 'p:anthropic:kkey-old:sess-legacy'
@@ -1488,8 +1492,8 @@ test('trusted session id derives canonical key across API keys without mutating 
   }
 })
 
-test('parent and child family key is shared canonically across API keys with Rust owning affinity', async () => {
-  const { dir, router } = realStickyRouter()
+test('parent and child family key is shared canonically across API keys with Rust owning affinity', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   try {
     const parent = await captureRunOpts({
       body: sessionBody({ device_id: 'dev-fam', session_id: 'parent-sess' }),
@@ -1511,8 +1515,8 @@ test('parent and child family key is shared canonically across API keys with Rus
   }
 })
 
-test('Claude Code sub-agent hops run as child sessions of the main session', async () => {
-  const { dir, router } = realStickyRouter()
+test('Claude Code sub-agent hops run as child sessions of the main session', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   try {
     const apiKeyRecord = { id: 'key-cc', group_id: 1 }
     const body = sessionBody({ device_id: 'dev-cc', session_id: 'main-sess' })
@@ -1553,8 +1557,8 @@ test('Claude Code sub-agent hops run as child sessions of the main session', asy
   }
 })
 
-test('request without trusted session id keeps the legacy scoped sticky key', async () => {
-  const { dir, router } = realStickyRouter()
+test('request without trusted session id keeps the legacy scoped sticky key', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   try {
     const body = {
       model: 'claude-sonnet-4-5',
@@ -1570,8 +1574,8 @@ test('request without trusted session id keeps the legacy scoped sticky key', as
   }
 })
 
-test('one-shot test call skips the session seat but keeps its sticky key', async () => {
-  const { dir, router } = realStickyRouter()
+test('one-shot test call skips the session seat but keeps its sticky key', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   try {
     const probe = await captureRunOpts({
       body: sessionBody({ device_id: 'dev-probe', session_id: 'sess-probe' }, { max_tokens: 1024 }),
@@ -1598,8 +1602,8 @@ test('one-shot test call skips the session seat but keeps its sticky key', async
   }
 })
 
-test('session side-call skips the session seat only mid-conversation; first turns keep it', async () => {
-  const { dir, router } = realStickyRouter()
+test('session side-call skips the session seat only mid-conversation; first turns keep it', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   const ccSystem = [
     { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
     { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
@@ -1659,8 +1663,8 @@ test('session side-call skips the session seat only mid-conversation; first turn
   }
 })
 
-test('side-call hops carry no familyKey so a spilled failure cannot evict the family', async () => {
-  const { dir, router } = realStickyRouter()
+test('side-call hops carry no familyKey so a spilled failure cannot evict the family', async (t) => {
+  const { dir, router } = await realStickyRouter(t)
   const ccSystem = [
     { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
     { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },

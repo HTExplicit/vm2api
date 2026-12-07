@@ -28,6 +28,8 @@ import {
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 
 test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table including gemini_environment_owners', () => {
+  assert.equal(new Set(MIGRATION_TABLES).size, MIGRATION_TABLES.length)
+  assert.ok(MIGRATION_TABLES.includes('slot_browser_profiles'))
   assert.ok(MIGRATION_TABLES.includes('gemini_environment_owners'))
   assert.ok(MIGRATION_TABLES.includes('codex_slot_runtime'))
   assert.ok(MIGRATION_TABLES.includes('slot_identities'))

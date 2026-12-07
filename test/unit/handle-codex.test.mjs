@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -1423,7 +1424,7 @@ test('#A04: the fifth GPT slot is reached after four slots fail over', async () 
           return { ok: true, status: 200, terminalState: 'verified' }
         },
       },
-      { logBag, routing: { failover: { max_account_switches: 10, max_accounts_per_request: 3 } } },
+      { logBag, routing: { failover: { max_account_switches: 10 } } },
     ),
   )
   assert.equal(out.status, 200)
@@ -1634,21 +1635,8 @@ test('Codex failover stops at the configured attempt budget', async () => {
   const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
   rt.resetOpenAIAccountRuntime()
   assert.deepEqual(codexFailoverBudget({ failover: { max_total_attempts: 3, max_account_switches: 2 } }), {
-    maxAccounts: 3,
     maxAttempts: 3,
     maxSwitches: 2,
-    maxSameAccountRetries: 3,
-  })
-  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 3 } }), {
-    maxAccounts: 3,
-    maxAttempts: 12,
-    maxSwitches: 2,
-    maxSameAccountRetries: 3,
-  })
-  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 2 } }), {
-    maxAccounts: 2,
-    maxAttempts: 12,
-    maxSwitches: 1,
     maxSameAccountRetries: 3,
   })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-budget-'))
@@ -2149,9 +2137,11 @@ test('a rejected Codex continuation logs pairing evidence without retrying or re
   assert.doesNotMatch(JSON.stringify(logBag.failure_diagnostics), /call_missing_fixture|sensitive fixture output/)
 })
 
-test('codex rebuild outbound session is not the inbound session', async () => {
+test('codex rebuild outbound session is not the inbound session', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-sess-'))
-  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const sticky = new StickyRouter({ db: pg.db, config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   const inbound = '11111111-1111-4111-8111-111111111111'
   const { envelopes } = await hopCodex({
@@ -2175,15 +2165,15 @@ test('codex rebuild outbound session is not the inbound session', async () => {
   assert.equal(envelopes[0].body.prompt_cache_key, session.session_id)
   assert.equal(envelopes[0].body.conversation_id, undefined)
   assert.equal(envelopes[0].body.session_id, undefined)
-  sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
 test('Codex follow-ups keep their VM and outbound session after another VM gains priority', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-stable-'))
-  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const sticky = new StickyRouter({ db: pg.db, config: { sticky: { enabled: true } } })
   t.after(() => {
-    sticky.db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   writeGptVm(root, 'vm-gpt-a')
@@ -2253,11 +2243,13 @@ test('M3 D4: handleCodexProtocol fails closed 503 scheduler_unavailable when run
   }
 })
 
-test('codex rebuild remints session after failover to another slot', async () => {
+test('codex rebuild remints session after failover to another slot', async (t) => {
   const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
   rt.resetOpenAIAccountRuntime()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-fail-'))
-  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const sticky = new StickyRouter({ db: pg.db, config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   writeGptVm(root, 'vm-gpt-b')
   const inbound = 'sess-fail'
@@ -2311,13 +2303,14 @@ test('codex rebuild remints session after failover to another slot', async () =>
   assert.notEqual(envelopes[1].session.session_id, inbound)
   assert.notEqual(envelopes[0].session.session_id, envelopes[1].session.session_id)
   rt.resetOpenAIAccountRuntime()
-  sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('codex passthrough keeps the inbound session and cache key', async () => {
+test('codex passthrough keeps the inbound session and cache key', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-pass-'))
-  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const sticky = new StickyRouter({ db: pg.db, config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   const inbound = 'sess-pass'
   const { envelopes } = await hopCodex({
@@ -2336,13 +2329,14 @@ test('codex passthrough keeps the inbound session and cache key', async () => {
   assert.equal(envelopes[0].session.session_id, inbound)
   assert.equal(envelopes[0].body.prompt_cache_key, 'cache-pass')
   assert.equal(envelopes[0].body.conversation_id, inbound)
-  sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('codex passthrough without an inbound session derives a stable fallback session', async () => {
+test('codex passthrough without an inbound session derives a stable fallback session', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-pass-fallback-'))
-  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const sticky = new StickyRouter({ db: pg.db, config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   const opener = (question) => ({
     model: 'gpt-5.4',
@@ -2366,7 +2360,6 @@ test('codex passthrough without an inbound session derives a stable fallback ses
   assert.match(sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
   assert.equal(again.envelopes[0].session.session_id, sessionId)
   assert.notEqual(other.envelopes[0].session.session_id, sessionId)
-  sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
 })
 

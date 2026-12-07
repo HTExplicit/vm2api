@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -590,7 +591,9 @@ test('health probes never run concurrently across models, slots, platforms, or s
 test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE entry without scheduler.complete bypass', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-hp-loopback-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const requestLog = new RequestLogStore({ dataDir: dir, mode: 'debug' })
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const requestLog = new RequestLogStore({ dataDir: dir, db: pg.db, mode: 'debug' })
   t.after(() => requestLog.close?.())
 
   const seenPaths = []

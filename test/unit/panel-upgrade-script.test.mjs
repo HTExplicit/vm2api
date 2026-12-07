@@ -393,41 +393,15 @@ test('panel upgrade leaves slot maintenance explicit', async () => {
   assert.equal(run.calls.some((args) => args.includes('/opt/vm2api/scripts/vm-maintain.mjs')), false)
 })
 
-test('panel upgrade refreshes claude-code-spec.json while preserving routing.json and runs update-crag.mjs before fleet-services.mjs with fault tolerance', async () => {
-  const srcRun = await runUpgrade({ source: true, arch: 'amd64', env: { HAS_UPDATE_CRAG: '1' } })
-  assert.equal(srcRun.code, 0, srcRun.stderr)
-  assert.equal(srcRun.routing, 'operator config\n')
-  assert.equal(JSON.parse(srcRun.claudeCodeSpec).claude_version, '2.1.337')
-
-  const updateCragIdx = srcRun.calls.findIndex(
-    (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/update-crag.mjs'),
-  )
-  const fleetIdx = srcRun.calls.findIndex(
-    (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/fleet-services.mjs'),
-  )
-  assert.ok(updateCragIdx >= 0, 'expected update-crag.mjs call on amd64 upgrade')
-  assert.ok(fleetIdx > updateCragIdx, 'expected update-crag.mjs to run before fleet-services.mjs')
-  assert.deepEqual(srcRun.calls[updateCragIdx].slice(0, 5), [
-    'exec',
-    'custom-control',
-    'node',
-    '/opt/vm2api/scripts/update-crag.mjs',
-    '/opt/vm2api',
-  ])
-
-  // Fault tolerance: a non-zero update-crag.mjs warning must not abort an already-verified panel upgrade.
-  const warnRun = await runUpgrade({
-    source: false,
-    arch: 'amd64',
-    env: { HAS_UPDATE_CRAG: '1', FAIL_UPDATE_CRAG: '1' },
-  })
-  assert.equal(warnRun.code, 0, warnRun.stderr)
-  assert.match(warnRun.stderr, /WARNING: CRAG\/Claude Code slot sync reported an error/)
-  assert.ok(
-    warnRun.calls.some(
-      (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/fleet-services.mjs'),
-    ),
-  )
+test('panel upgrade refreshes the Claude Code specification and syncs the fleet with the selected CRAG source', async () => {
+  const run = await runUpgrade({ source: true, arch: 'amd64', env: { HAS_UPDATE_CRAG: '1' } })
+  assert.equal(run.code, 0, run.stderr)
+  assert.equal(run.routing, 'operator config\n')
+  assert.equal(JSON.parse(run.claudeCodeSpec).claude_version, '2.1.337')
+  assert.ok(run.calls.some((args) =>
+    args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/fleet-services.mjs'),
+  ))
+  assert.ok(!run.calls.some((args) => args.includes('/opt/vm2api/scripts/update-crag.mjs')))
 })
 
 test('panel upgrade refuses target >= v2.0.0 on unmigrated SQLite (amd64 and arm64) without mutating .env or containers', async () => {

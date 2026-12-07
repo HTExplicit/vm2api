@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -101,14 +102,7 @@ test('manual clearUnschedulable still works before expiry', () => {
 })
 
 test('slot_code and slot_seq persist in gemini_slot_prefs, sync idempotently, and are honored on rebuild', async (t) => {
-  const fs = await import('node:fs')
-  const os = await import('node:os')
-  const path = await import('node:path')
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
-
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-slot-prefs-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
 
   let writes = 0
   const backed = {}
@@ -128,8 +122,8 @@ test('slot_code and slot_seq persist in gemini_slot_prefs, sync idempotently, an
   assert.equal(prefs.resolved('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').slot_seq, 3)
 
   // Rebuild slot_identities from scratch: Pass 1 must preserve g-03 for env B and assign g-04 to env A.
-  const db = createDatabase({ dbPath: path.join(root, 'rebuild.sqlite') })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase()
+  t.after(close)
   const slotRegistry = createSlotIdentityRegistry({ db })
   const hostEnvs = [
     { id: 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa', name: 'Env A', slot: 1 },

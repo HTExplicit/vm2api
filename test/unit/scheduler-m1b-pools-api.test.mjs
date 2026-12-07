@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -21,14 +22,16 @@ function makeRequest(method, urlPath, body = null, { role = 'admin', user = 'adm
   return req
 }
 
-function makeHarness({ vms = [], endpoints = [], geminiEnvs = [] } = {}) {
+async function makeHarness(t, { vms = [], endpoints = [], geminiEnvs = [] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sched-m1b-'))
   const vmsDir = path.join(dir, 'vms')
   fs.mkdirSync(vmsDir, { recursive: true })
   for (const vm of vms) {
     fs.writeFileSync(path.join(vmsDir, `${vm.id}.json`), JSON.stringify(vm, null, 2))
   }
-  const apiKeyStore = new ApiKeyStore({ dataDir: dir })
+  const { db, close } = await openTestDatabase()
+  t.after(close)
+  const apiKeyStore = new ApiKeyStore({ db })
   const repo = new SchedulerPoolsRepo(apiKeyStore.db)
   const apiEndpointStore = {
     listRaw: () => endpoints,
@@ -82,9 +85,6 @@ function makeHarness({ vms = [], endpoints = [], geminiEnvs = [] } = {}) {
   }
 
   const cleanup = () => {
-    try {
-      apiKeyStore.db.close()
-    } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   }
 
@@ -149,8 +149,8 @@ const SAMPLE_GEMINI = [
   },
 ]
 
-test('pools CRUD enforces v4 locked defaults, filters, prompt rules, and fallback chain guards', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
+test('pools CRUD enforces v4 locked defaults, filters, prompt rules, and fallback chain guards', async (t) => {
+  const h = await makeHarness(t, { vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
   try {
     // Create with minimal body verifies v4 locked defaults
     const c1 = await h.callPool('POST', '/api/panel/pools', {
@@ -328,8 +328,8 @@ test('pools CRUD enforces v4 locked defaults, filters, prompt rules, and fallbac
   }
 })
 
-test('PUT /api/panel/pools/:id/members enforces D1 CRAG cross-prompt warning, cli-node reject, exclusive reject, and telemetry', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
+test('PUT /api/panel/pools/:id/members enforces D1 CRAG cross-prompt warning, cli-node reject, exclusive reject, and telemetry', async (t) => {
+  const h = await makeHarness(t, { vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
   try {
     const pOff = (
       await h.callPool('POST', '/api/panel/pools', {
@@ -415,8 +415,8 @@ test('PUT /api/panel/pools/:id/members enforces D1 CRAG cross-prompt warning, cl
   }
 })
 
-test('pool deletion guard (409 / migrate / force), sticky reset & admin routes, and pool key bindings preserve Fail-Closed', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+test('pool deletion guard (409 / migrate / force), sticky reset & admin routes, and pool key bindings preserve Fail-Closed', async (t) => {
+  const h = await makeHarness(t, { vms: SAMPLE_VMS })
   try {
     const p1 = (await h.callPool('POST', '/api/panel/pools', { name: 'Pool 1', provider_scope: 'anthropic' })).body.data
       .pool
@@ -542,8 +542,8 @@ test('pool deletion guard (409 / migrate / force), sticky reset & admin routes, 
   }
 })
 
-test('panel-routes wires /api/panel/pools RBAC, /api/panel/vm-pools thin sync, and /api/panel/api-keys pool bindings', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
+test('panel-routes wires /api/panel/pools RBAC, /api/panel/vm-pools thin sync, and /api/panel/api-keys pool bindings', async (t) => {
+  const h = await makeHarness(t, { vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
   try {
     // Non-admin blocked on /api/panel/pools and /api/panel/scheduler/sticky
     for (const role of ['user', 'super']) {
@@ -639,8 +639,8 @@ test('panel-routes wires /api/panel/pools RBAC, /api/panel/vm-pools thin sync, a
   }
 })
 
-test('resolvePoolAccessForKey and filterModelsForPoolAccess enforce Fail-Closed, X-VM2API-Pool, owner/model intersection, and trusted JEV downgrade', () => {
-  const h = makeHarness()
+test('resolvePoolAccessForKey and filterModelsForPoolAccess enforce Fail-Closed, X-VM2API-Pool, owner/model intersection, and trusted JEV downgrade', async (t) => {
+  const h = await makeHarness(t)
   try {
     const mainPool = h.repo.insert({
       id: 'pool_main_1',
@@ -888,8 +888,8 @@ test('resolvePoolAccessForKey and filterModelsForPoolAccess enforce Fail-Closed,
   }
 })
 
-test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 3P, gemini key bare claude, ep.prefix, m.name, and official preset catalogs', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 3P, gemini key bare claude, ep.prefix, m.name, and official preset catalogs', async (t) => {
+  const h = await makeHarness(t, { vms: SAMPLE_VMS })
   try {
     const agGeminiEnvs = [
       {
@@ -1050,8 +1050,8 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
   }
 })
 
-test('Major #5: POST/DELETE /api/panel/pools/:id/keys clears stale vm_pool_id on custom pool IDs and normalizes strict_pool group_type/allowed_vms', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+test('Major #5: POST/DELETE /api/panel/pools/:id/keys clears stale vm_pool_id on custom pool IDs and normalizes strict_pool group_type/allowed_vms', async (t) => {
+  const h = await makeHarness(t, { vms: SAMPLE_VMS })
   try {
     const hexPool = h.repo.insert({ id: 'pool_a1b2c3d4', name: 'Hex Pool', provider_scope: 'anthropic' })
     const customPool = h.repo.insert({ id: 'pool_custom_openai', name: 'Custom OpenAI', provider_scope: 'openai' })
@@ -1102,8 +1102,8 @@ test('Major #5: POST/DELETE /api/panel/pools/:id/keys clears stale vm_pool_id on
   }
 })
 
-test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabilities end-to-end', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabilities end-to-end', async (t) => {
+  const h = await makeHarness(t, { vms: SAMPLE_VMS })
   try {
     const createRes = await h.callPool('POST', '/api/panel/pools', {
       name: 'KVM Required Pool',
@@ -1142,14 +1142,16 @@ test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabi
   }
 })
 
-test('DELETE /api/panel/scheduler/sticky clears targeted session replay/epoch without Node StickyRouter state I/O or global/disk wipes (M1/M10)', async () => {
+test('DELETE /api/panel/scheduler/sticky clears targeted session replay/epoch without Node StickyRouter state I/O or global/disk wipes (M1/M10)', async (t) => {
   const { createIssuedToolReplay, getSlotSessionEpoch } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sticky-del-sync-'))
   try {
     const vmsDir = path.join(dir, 'vms')
     fs.mkdirSync(vmsDir, { recursive: true })
     fs.writeFileSync(path.join(vmsDir, 'vm-crag-1.json'), JSON.stringify(SAMPLE_VMS[0], null, 2))
-    const apiKeyStore = new ApiKeyStore({ dataDir: dir })
+    const { db, close } = await openTestDatabase()
+    t.after(close)
+    const apiKeyStore = new ApiKeyStore({ db })
     const repo = new SchedulerPoolsRepo(apiKeyStore.db)
     const replay = createIssuedToolReplay()
     const pool = repo.insert({ id: 'pool_sticky_sync', name: 'Sticky Sync Pool', provider_scope: 'anthropic' })
@@ -1222,7 +1224,6 @@ test('DELETE /api/panel/scheduler/sticky clears targeted session replay/epoch wi
     )
     assert.equal(replay.stats().scopes, 1, 'bulk sticky delete must NOT wipe all issuedTools replay scopes')
 
-    apiKeyStore.db.close()
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -1234,8 +1235,9 @@ test('pool member projection exposes slot_code & email and /api/panel/credential
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pool-slot-code-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
-  const apiKeyStore = new ApiKeyStore({ dataDir: dir })
-  t.after(() => apiKeyStore.db.close())
+  const { db, close } = await openTestDatabase()
+  t.after(close)
+  const apiKeyStore = new ApiKeyStore({ db })
   const slotRegistry = createSlotIdentityRegistry({ db: apiKeyStore.db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db: apiKeyStore.db, slotRegistry, flushIntervalMs: 0 })
 
@@ -1327,8 +1329,8 @@ test('pool member projection exposes slot_code & email and /api/panel/credential
   assert.equal(lcResObj.body.data.lifecycles[0].email, 'claude@example.test')
 })
 
-test('2-state pool projection exposes main_pool, available/restricted/unavailable counts, cache_first strategy, and Gemini weight/max_sessions', async () => {
-  const h = makeHarness({
+test('2-state pool projection exposes main_pool, available/restricted/unavailable counts, cache_first strategy, and Gemini weight/max_sessions', async (t) => {
+  const h = await makeHarness(t, {
     vms: SAMPLE_VMS,
     geminiEnvs: [
       { id: 'gem-env-1', name: 'Gem 1', enabled: true, schedulable: true, weight: 30, models: ['gemini-2.5-pro'] },

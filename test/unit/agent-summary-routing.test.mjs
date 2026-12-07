@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -183,7 +184,7 @@ function makeMockSummaryRuntime({ capacity = 2 } = {}) {
   }
 }
 
-function harness({
+async function harness(t, {
   mode = 'rebuild',
   capacity = 2,
   agentId = '',
@@ -195,7 +196,9 @@ function harness({
   const routing = { compatibility, failover: {}, sticky: { enabled: true, outbound_session: mode } }
   const routingFile = path.join(root, 'routing.json')
   fs.writeFileSync(routingFile, JSON.stringify(routing))
-  const sticky = new StickyRouter({ dataDir: root, config: routing })
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const sticky = new StickyRouter({ db: pg.db, config: routing })
   const rt = makeMockSummaryRuntime({ capacity })
   const vm = { id: 'vm-01', fingerprint: {}, claude: { account_uuid: 'account-1', account_tier: 'max' } }
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
@@ -371,15 +374,14 @@ function harness({
         if (previousKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
         else process.env.KIN_KERNEL_BIN = previousKernelBin
       }
-      sticky.db.close()
       thinkingDb.close()
       fs.rmSync(root, { recursive: true, force: true })
     },
   }
 }
 
-test('upstream HTTP and SSE pool errors cannot supply the scheduler subagent reason', () => {
-  const h = harness()
+test('upstream HTTP and SSE pool errors cannot supply the scheduler subagent reason', async (t) => {
+  const h = await harness(t)
   try {
     const body = {
       type: 'error',
@@ -404,8 +406,8 @@ test('upstream HTTP and SSE pool errors cannot supply the scheduler subagent rea
 })
 
 for (const summaryFirst of [false, true]) {
-  test(`CRAG summary cannot consume its parent's tool result (summary first: ${summaryFirst})`, async () => {
-    const h = harness({ crag: true })
+  test(`CRAG summary cannot consume its parent's tool result (summary first: ${summaryFirst})`, async (t) => {
+    const h = await harness(t, { crag: true })
     const summaryBody = agentBody({ summary: true })
     const before = structuredClone(summaryBody)
     let parent
@@ -455,8 +457,8 @@ for (const summaryFirst of [false, true]) {
 }
 
 for (const mode of ['rebuild', 'passthrough']) {
-  test(`agent summary executes beside its blocked parent with isolated seat and outbound identity (${mode})`, async () => {
-    const h = harness({ mode, agentId: 'writer-agent' })
+  test(`agent summary executes beside its blocked parent with isolated seat and outbound identity (${mode})`, async (t) => {
+    const h = await harness(t, { mode, agentId: 'writer-agent' })
     const parent = h.invoke('parent')
     let followup
     try {
@@ -503,8 +505,8 @@ for (const mode of ['rebuild', 'passthrough']) {
   })
 }
 
-test('a subagent handback tool isolates its progress summary under the 3-core-tool rule', async () => {
-  const h = harness({ agentId: 'writer-agent' })
+test('a subagent handback tool isolates its progress summary under the 3-core-tool rule', async (t) => {
+  const h = await harness(t, { agentId: 'writer-agent' })
   const handback = { name: 'SubagentHandback', input_schema: { type: 'object' } }
   const invoke = async (
     id,
@@ -582,8 +584,8 @@ test('a subagent handback tool isolates its progress summary under the 3-core-to
   }
 })
 
-test('strict client gate accepts handback and resumed instructions, with invalid requests rejected before dispatch', async () => {
-  const h = harness({ compatibility: { claude_code_only: true } })
+test('strict client gate accepts handback and resumed instructions, with invalid requests rejected before dispatch', async (t) => {
+  const h = await harness(t, { compatibility: { claude_code_only: true } })
   try {
     const handback = agentBody()
     handback.tools.push({ name: 'SubagentHandback', input_schema: { type: 'object' } })
@@ -622,8 +624,8 @@ test('strict client gate accepts handback and resumed instructions, with invalid
   }
 })
 
-test('summary still waits for actual VM capacity instead of bypassing admission', async () => {
-  const h = harness({ capacity: 1 })
+test('summary still waits for actual VM capacity instead of bypassing admission', async (t) => {
+  const h = await harness(t, { capacity: 1 })
   const parent = h.invoke('parent')
   let summary
   try {
@@ -656,8 +658,8 @@ test('summary still waits for actual VM capacity instead of bypassing admission'
   }
 })
 
-test('cancelling a queued summary removes its ticket without releasing the parent seat', async () => {
-  const h = harness({ capacity: 1 })
+test('cancelling a queued summary removes its ticket without releasing the parent seat', async (t) => {
+  const h = await harness(t, { capacity: 1 })
   const parent = h.invoke('parent')
   let summary
   try {
@@ -691,8 +693,8 @@ test('cancelling a queued summary removes its ticket without releasing the paren
 // another account is dropped, so this case must behave like the off setting.
 for (const setting of [false, true, 'foreign_only']) {
   const drops = setting === true
-  test(`CRAG print ${drops ? 'drops' : 'keeps'} unrecorded thinking when crag_drop_foreign_thinking is ${setting}`, async () => {
-    const h = harness({ crag: true, compatibility: { crag_drop_foreign_thinking: setting } })
+  test(`CRAG print ${drops ? 'drops' : 'keeps'} unrecorded thinking when crag_drop_foreign_thinking is ${setting}`, async (t) => {
+    const h = await harness(t, { crag: true, compatibility: { crag_drop_foreign_thinking: setting } })
     const body = agentBody()
     body.messages = [
       { role: 'user', content: 'First question.' },
@@ -723,8 +725,8 @@ for (const setting of [false, true, 'foreign_only']) {
 // still continues the tool loop, so wiping the loop's foreign thinking must
 // also turn thinking off for the hop (attemptMeta.repaired), or the upstream
 // answers "Expected thinking" for the last assistant turn.
-test('CRAG print turns thinking off when the open loop tool_result turn also carries text', async () => {
-  const h = harness({ crag: true, compatibility: { crag_drop_foreign_thinking: true } })
+test('CRAG print turns thinking off when the open loop tool_result turn also carries text', async (t) => {
+  const h = await harness(t, { crag: true, compatibility: { crag_drop_foreign_thinking: true } })
   const body = agentBody()
   body.thinking = { type: 'adaptive' }
   body.messages = [
@@ -944,7 +946,9 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
     async releaseLease() {},
   }
 
-  const sticky = new StickyRouter({ dataDir: root, config: routing })
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const sticky = new StickyRouter({ db: pg.db, config: routing })
   const pool = new PoolScheduler({ projectRoot: root, stickyRouter: sticky, schedulerRuntime: mockRt })
   pool.resolveCandidateForNode = (node, meta = {}) => {
     const vm = vms[node.node_id]
@@ -1192,6 +1196,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
 
     // Turn 5: crag_strict_passthrough: true disables all body/header/thinking/purify/machine-profile rewrites
     routing.compatibility.crag_strict_passthrough = true
+    routing.compatibility.persona_preset = 'zero'
     fs.writeFileSync(routingFile, JSON.stringify(routing))
     nextAcquirePlan = {
       nodeId: 'vm-b',
@@ -1236,6 +1241,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
     // from (caller session, slot) only — never from the attempt's wall clock or number — so repeated
     // switched turns on one slot reuse one ID.
     routing.compatibility.crag_strict_passthrough = false
+    delete routing.compatibility.persona_preset
     routing.sticky.outbound_session = 'rebuild'
     fs.writeFileSync(routingFile, JSON.stringify(routing))
     const legacyTurn = async (id, plan, body) => {
@@ -1315,7 +1321,6 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
     else process.env.KIN_KERNEL_BIN = previousKernelBin
     clearRustHealthCache()
     thinkingDb.close()
-    sticky.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

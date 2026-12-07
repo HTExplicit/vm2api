@@ -1,13 +1,14 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { sealClaudeCodeCch } from '../../src/lib/identity/cch.mjs'
 import {
   CRS_OFFICIAL_CLI_SYSTEM,
+  DEFAULT_CLI_VERSION,
   applyCrsUnofficialPersona,
   computeClaudeCodeFingerprint,
 } from '../../src/lib/identity/crs-persona.mjs'
@@ -54,21 +55,6 @@ function makeCragHealth(capabilities = HEADLESS_V4_CAPS, extra = {}) {
     capabilities,
     ...extra,
   }
-}
-
-function makePoolsRepo(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-v4-pools-db-'))
-  const store = new ApiKeyStore({ dataDir: dir })
-  t.after(() => {
-    try {
-      store.close?.()
-    } catch {}
-    try {
-      store.db?.close?.()
-    } catch {}
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
-  return new SchedulerPoolsRepo(store.db)
 }
 
 function makeCherryStudio19Tools() {
@@ -654,7 +640,9 @@ test('RC-2: prepareCragPrintBody strips relocated 1-line official CLI identity p
 })
 
 test('RC-4.1: Cross-pool fallback/downgrade from passthrough origin pool to official target pool relocates third-party system on CRAG V4, cli-hop, and http OAuth', async (t) => {
-  const poolsRepo = makePoolsRepo(t)
+  const { db, close } = await openTestDatabase()
+  t.after(close)
+  const poolsRepo = new SchedulerPoolsRepo(db)
   poolsRepo.insert({
     id: 'pool_origin_pass',
     name: 'Origin Passthrough',
@@ -1749,7 +1737,7 @@ test('L1-08: cli-node 0-inject preserves third-party mid-conversation role=syste
   assert.equal(forcedFold.logBag?.hop_meta?.cli_zero_role_system, 'folded')
 })
 
-test('E2E CC system dedup & fixed 2.1.321: multi-version Official CC (2.1.241/2.1.296/2.1.321/2.1.332) ignores passthrough switches across CRAG V4, cli-hop, HTTP OAuth, and relocates appended/auxiliary blocks into <system-reminder>', async (t) => {
+test('Fixed official system prompt ignores passthrough across CRAG V4, cli-hop, and HTTP OAuth', async (t) => {
   const sessionId = '44444444-4444-4444-8444-444444444444'
   const userId = JSON.stringify({
     device_id: 'b'.repeat(64),
@@ -2011,7 +1999,7 @@ test('E2E CC system dedup & fixed 2.1.321: multi-version Official CC (2.1.241/2.
     })
     const httpBody = httpPrepared.body
     assert.ok(Array.isArray(httpBody.system) && httpBody.system.length >= 2)
-    assert.match(httpBody.system[0].text, /^x-anthropic-billing-header:.*cc_version=2\.1\.321/)
+    assert.ok(httpBody.system[0].text.startsWith(`x-anthropic-billing-header: cc_version=${DEFAULT_CLI_VERSION}.`))
     assert.equal(httpBody.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
     assert.equal(JSON.stringify(httpBody.system).includes('HTTP_USER_APPEND'), false)
     assert.equal(JSON.stringify(httpBody.system).includes('2.1.241'), false)
