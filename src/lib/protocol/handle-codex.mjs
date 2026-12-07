@@ -2742,7 +2742,7 @@ export async function handleCodexSearch({
     listVms(projectRoot)
       .filter(isCodexVm)
       .filter((item) => liveCodexAdmissionBlock(projectRoot, item.id, routing, true) ||
-        !vmMatchesOwnerScope(item, preCheck.owner) || !keyAllowsVm(preCheck.scope, item))
+        !vmMatchesOwnerScope(item, preCheck.owner) || (!isSearchManagedPool && !keyAllowsVm(preCheck.scope, item)))
       .map((item) => formatNodeKey('codex_vm', item.id)),
   )
   const gone = clientGoneSignal(req, res)

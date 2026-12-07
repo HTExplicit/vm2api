@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { closeCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
@@ -66,13 +66,11 @@ function req(text, extra = {}) {
 }
 
 async function withDb(fn) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-refusal-session-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, close } = await openTestDatabase()
   try {
     return await fn(db)
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 }
 
@@ -1453,7 +1451,7 @@ test('DELETE /api/panel/refusal-session-blocks unbans both tables + clears cache
   fs.mkdirSync(path.join(dir, 'config'), { recursive: true })
   await closeCacheRuntime()
   await initCacheRuntime({ redisConfig: null })
-  const db = openDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const { db, close } = await openTestDatabase({ global: true })
   try {
     const syncReasons = []
     const panelHandler = createPanelHandler({
@@ -1617,7 +1615,7 @@ test('DELETE /api/panel/refusal-session-blocks unbans both tables + clears cache
       `expected PUT:/api/panel/onboarding sync, got ${JSON.stringify(syncReasons)}`,
     )
   } finally {
-    closeDatabase()
+    await close()
     await closeCacheRuntime()
     fs.rmSync(dir, { recursive: true, force: true })
   }

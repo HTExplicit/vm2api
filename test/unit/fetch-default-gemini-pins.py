@@ -24,7 +24,7 @@ impl = module_from_spec(spec)
 spec.loader.exec_module(impl)
 
 MANIFEST = ROOT / "deploy/payload.json"
-RELEASE_PREFIX = "https://dl.vm2api.org/v1/download/craggemini/linux-amd64/"
+RELEASE_PREFIX = impl.RELEASE_BASE + "/"
 
 
 def legacy_default():
@@ -63,12 +63,11 @@ def test_missing_default_exits_with_local_source_guidance_without_traceback():
     with tempfile.TemporaryDirectory() as directory:
         result = subprocess.run(
             [sys.executable, "-B", str(ROOT / "scripts/fetch-default-gemini.py"),
-             "--manifest", str(MANIFEST), "--dest", str(Path(directory) / "payload"),
-             "--subscription-dir", str(Path(directory) / "no-sub")],
+             "--manifest", str(MANIFEST), "--dest", str(Path(directory) / "payload")],
             capture_output=True, text=True, timeout=10,
         )
-    assert result.returncode == 3, (result.returncode, result.stdout, result.stderr)
-    assert "gemini_purchase_required" in result.stderr, result.stderr
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    assert "--gemini-payload-source DIR" in result.stderr, result.stderr
     assert "Traceback" not in result.stderr, result.stderr
 
 

@@ -17,7 +17,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createSchedulerPoolsHandler } from '../../src/lib/admin/scheduler-pools-routes.mjs'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
 import { GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
@@ -154,8 +154,8 @@ function makeApiKeyStore(db) {
   }
 }
 
-function makeFixtureState(tmp) {
-  const db = createDatabase({ dbPath: path.join(tmp, 'kin.db') })
+async function makeFixtureState() {
+  const { db, pgPool, close } = await openTestDatabase()
   const repo = new SchedulerPoolsRepo(db)
 
   const vms = [
@@ -312,6 +312,8 @@ function makeFixtureState(tmp) {
 
   return {
     db,
+    pgPool,
+    close,
     repo,
     vms,
     geminiEnvs,
@@ -328,7 +330,7 @@ function makeFixtureState(tmp) {
 
 test('M3 runtime: snapshot compilation, virtual legacy pools, tenant isolation, JEV downgrade & hot syncConfigNow', async (t) => {
   const tmp = makeTempDir('vm2api-m3-snap-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   const runtime = createSchedulerRuntime({
     getDb: () => fx.db,
     getVms: () => fx.vms,
@@ -347,7 +349,7 @@ test('M3 runtime: snapshot compilation, virtual legacy pools, tenant isolation, 
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -540,7 +542,7 @@ test('M3 runtime: snapshot compilation, virtual legacy pools, tenant isolation, 
 
 test('M3 runtime: telemetry updates do NOT bump config_version and respect quota/external_in_flight/active_hours', async (t) => {
   const tmp = makeTempDir('vm2api-m3-telem-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   let extLoad = {}
   const runtime = createSchedulerRuntime({
     getDb: () => fx.db,
@@ -561,7 +563,7 @@ test('M3 runtime: telemetry updates do NOT bump config_version and respect quota
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -614,7 +616,7 @@ test('M3 runtime: telemetry updates do NOT bump config_version and respect quota
 
 test('M3 runtime: Leader 1s drain & shutdown flush vs Standby zero-write + promoteToLeader', async (t) => {
   const tmp = makeTempDir('vm2api-m3-drain-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
 
   // 1. Standby mode MUST forbid /persistence/drain and perform zero DB writes
   const standbyRt = createSchedulerRuntime({
@@ -637,7 +639,7 @@ test('M3 runtime: Leader 1s drain & shutdown flush vs Standby zero-write + promo
   })
   t.after(async () => {
     await standbyRt.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -698,7 +700,7 @@ test('M3 runtime: Leader 1s drain & shutdown flush vs Standby zero-write + promo
 
 test('M3 runtime + Panel routes: Explain (non-blocking SessionGate), Unrest, Reset Sticky, Sticky CRUD, SSE events & 409', async (t) => {
   const tmp = makeTempDir('vm2api-m3-panel-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   const runtime = createSchedulerRuntime({
     getDb: () => fx.db,
     getVms: () => fx.vms,
@@ -717,7 +719,7 @@ test('M3 runtime + Panel routes: Explain (non-blocking SessionGate), Unrest, Res
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -959,7 +961,7 @@ test('M3 runtime + Panel routes: Explain (non-blocking SessionGate), Unrest, Res
 
 test('M3 runtime: sidecar SIGKILL recovers <300ms and hard-down returns strict 503 scheduler_unavailable', async (t) => {
   const tmp = makeTempDir('vm2api-m3-crash-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
 
   // 1. Crash recovery <300ms
   const runtime = createSchedulerRuntime({
@@ -981,7 +983,7 @@ test('M3 runtime: sidecar SIGKILL recovers <300ms and hard-down returns strict 5
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -1048,9 +1050,9 @@ test('M3 runtime: sidecar SIGKILL recovers <300ms and hard-down returns strict 5
   assert.equal(downExplainRes.jsonBody().error.code, 'scheduler_unavailable')
 })
 
-test('M3 zombie cleanup: AccountsRepo & AccountRuntimeRepo stop writing account_groups while groups 2-row table stays intact', () => {
+test('M3 zombie cleanup: AccountsRepo & AccountRuntimeRepo stop writing account_groups while groups 2-row table stays intact', async () => {
   const tmp = makeTempDir('vm2api-m3-zombie-')
-  const db = createDatabase({ dbPath: path.join(tmp, 'kin.db') })
+  const { db, close } = await openTestDatabase()
   try {
     const groupsRepo = new GroupsRepo(db)
     const groups = groupsRepo.list()
@@ -1068,7 +1070,7 @@ test('M3 zombie cleanup: AccountsRepo & AccountRuntimeRepo stop writing account_
     assert.equal(runtimeRepo.get('acc-2')?.vm_id, 'vm-2')
     assert.equal(accountsRepo.remove('acc-1'), true)
   } finally {
-    db.close()
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
@@ -1082,9 +1084,9 @@ test('M3 review fixes: dotted protocol inferModelFamily, panel JEV/refusal-guard
 
   // M1: PUT /api/panel/refusal-guards & PUT /api/panel/jev-intercept trigger schedulerRuntime.syncConfigNow
   const tmp = makeTempDir('vm2api-m3-jev-sync-')
-  const db = openDatabase({ dbPath: path.join(tmp, 'kin.db') })
-  t.after(() => {
-    closeDatabase()
+  const { db, close } = await openTestDatabase({ global: true })
+  t.after(async () => {
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -1260,9 +1262,9 @@ test('M3 security: data-plane error mapping strips DecisionExplain from public c
 
   // 3. Admin-authenticated POST /api/panel/scheduler/explain STILL returns full order/excluded/prompt_policy
   const tmp = makeTempDir('vm2api-m3-sec-panel-')
-  const fx = makeFixtureState(tmp)
-  t.after(() => {
-    fx.db.close()
+  const fx = await makeFixtureState()
+  t.after(async () => {
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
   const handlePools = createSchedulerPoolsHandler({
@@ -1306,7 +1308,7 @@ test('M3 security: request_id is isolated by authorization scope and data planes
   // 1. Real Rust kin-scheduler: colliding requestId across tenants / scopes MUST NOT share lease_id or node_key,
   //    while identical caller + scope + requestId still hits Rust 60s idempotency cache.
   const tmp = makeTempDir('vm2api-m3-reqid-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   const runtime = createSchedulerRuntime({
     getDb: () => fx.db,
     getVms: () => fx.vms,
@@ -1325,7 +1327,7 @@ test('M3 security: request_id is isolated by authorization scope and data planes
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
   await runtime.start({ waitMs: 5_000, startLoops: true })
@@ -1527,7 +1529,7 @@ test('resolveGlobalPromptPolicy maps persona_preset, crag_persona_preset, and pe
 
 test('M3 runtime: default Anthropic pool inherits global official policy and snapshot fallback is provider-aware', async (t) => {
   const tmp = makeTempDir('vm2api-m3-inherit-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
 
   // Default-created Anthropic pool (no explicit system_prompt_mode) -> inherit_global
   const defaultAnth = fx.repo.insert({
@@ -1575,7 +1577,7 @@ test('M3 runtime: default Anthropic pool inherits global official policy and sna
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -1602,7 +1604,7 @@ test('M3 runtime: default Anthropic pool inherits global official policy and sna
 
 test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry to 2nd VM, commit vs release, bypasses, and 429 FailoverRunner mapping', async (t) => {
   const tmp = makeTempDir('vm2api-m3-dsg-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   const gateConfig = {
     enabled: true,
     reset_timezone: 'UTC',
@@ -1630,7 +1632,7 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -1825,7 +1827,7 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
 
 test('M3 runtime + DailySessionGate M4: failed hydration returns 503 daily_session_gate_unavailable and auto-recovers once DB returns', async (t) => {
   const tmp = makeTempDir('vm2api-m3-dsg-m4-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   let dbDown = true
   const committedRows = []
   const fakePgPool = {
@@ -1885,7 +1887,7 @@ test('M3 runtime + DailySessionGate M4: failed hydration returns 503 daily_sessi
   t.after(async () => {
     dailySessionGate.close()
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -1941,7 +1943,7 @@ test('M3 runtime + DailySessionGate M4: failed hydration returns 503 daily_sessi
 
 test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit release has zero leak & shared-account sibling telemetry pushes together', async (t) => {
   const tmp = makeTempDir('vm2api-m3-dsg-sib-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   // Share account_uuid between vm-c1 and vm-c2 to verify sibling telemetry push
   fx.vms[0].claude = { ...(fx.vms[0].claude || {}), account_uuid: 'acc-shared-sib', subscription_type: 'pro' }
   fx.vms[1].claude = { ...(fx.vms[1].claude || {}), account_uuid: 'acc-shared-sib', subscription_type: 'pro' }
@@ -1989,8 +1991,8 @@ test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit rel
     telemetryIntervalMs: 0,
     client: fakeClient,
   })
-  t.after(() => {
-    fx.db.close()
+  t.after(async () => {
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -2033,7 +2035,7 @@ test('M3 runtime + DailySessionGate: releasing daily reservation preserves activ
   // Part A (Major 7): active 5h/7d quota guard in `continuing` band must NOT be cleared on daily reservation release
   {
     const tmp = makeTempDir('vm2api-m3-dsg-qguard-')
-    const fx = makeFixtureState(tmp)
+    const fx = await makeFixtureState()
     fx.vms[0].claude = { ...(fx.vms[0].claude || {}), account_uuid: 'acc-qguard-1', subscription_type: 'pro' }
     const gateConfig = { enabled: true, reset_timezone: 'UTC', tier_limits: { default: 1, pro: 1 } }
     const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db })
@@ -2094,8 +2096,8 @@ test('M3 runtime + DailySessionGate: releasing daily reservation preserves activ
       telemetryIntervalMs: 0,
       client: fakeClient,
     })
-    t.after(() => {
-      fx.db.close()
+    t.after(async () => {
+      await fx.close()
       fs.rmSync(tmp, { recursive: true, force: true })
     })
 
@@ -2120,22 +2122,23 @@ test('M3 runtime + DailySessionGate: releasing daily reservation preserves activ
   // Part B (Major 5): cross-day committed session resumes through real kin-scheduler even when today is capped
   {
     const tmp = makeTempDir('vm2api-m3-dsg-xday-')
-    const fx = makeFixtureState(tmp)
+    const fx = await makeFixtureState()
     const gateConfig = {
       enabled: true,
       reset_timezone: 'UTC',
       tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
     }
-    const yesterdayMs = Date.now() - 30 * 3_600_000
+    const yesterdayMs = Date.now() - 24 * 3_600_000
+    const yesterday = new Date(yesterdayMs).toISOString().slice(0, 10)
     const accKey = fx.vms[0].claude?.account_uuid || fx.vms[0].id
     fx.db
       .prepare(
         'INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       )
-      .run('anthropic', accKey, '2026-11-30', '550e8400-e29b-41d4-a716-446655440401', fx.vms[0].id, yesterdayMs)
+      .run('anthropic', accKey, yesterday, '550e8400-e29b-41d4-a716-446655440401', fx.vms[0].id, yesterdayMs)
 
-    const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db })
-    dailySessionGate.hydrate()
+    const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db, pgPool: fx.pgPool })
+    await dailySessionGate.hydrateAsync()
     const runtime = createSchedulerRuntime({
       getDb: () => fx.db,
       getVms: () => [fx.vms[0]],
@@ -2155,7 +2158,7 @@ test('M3 runtime + DailySessionGate: releasing daily reservation preserves activ
     })
     t.after(async () => {
       await runtime.shutdown({ drain: false, stopProcess: true })
-      fx.db.close()
+      await fx.close()
       fs.rmSync(tmp, { recursive: true, force: true })
     })
     await runtime.start({ waitMs: 5_000, startLoops: false })
@@ -2226,7 +2229,7 @@ test('server.mjs production wiring instantiates, hydrates, and injects dailySess
 
 test('M3 runtime: persisted pool required_runtime_capabilities syncs to Rust Stage 0 admission', async (t) => {
   const tmp = makeTempDir('vm2api-m3-reqcaps-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   fx.vms[0].runtime_capabilities = { os_kvm_native_smbios: false }
   fx.vms[1].runtime_capabilities = { os_kvm_native_smbios: true }
 
@@ -2260,7 +2263,7 @@ test('M3 runtime: persisted pool required_runtime_capabilities syncs to Rust Sta
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -2284,7 +2287,7 @@ test('M3 runtime: persisted pool required_runtime_capabilities syncs to Rust Sta
 test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window exhaustion switches to healthy sibling, and throws gemini_quota_exhausted when none remain', async (t) => {
   const binPath = process.env.KIN_SCHEDULER_BIN || path.resolve(process.cwd(), 'bin/kin-scheduler')
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m3-gem-race-'))
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  const { db, close } = await openTestDatabase()
 
   let phase = 'healthy'
   let phaseAfterAcquire = null
@@ -2349,7 +2352,7 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
 
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    db.close()
+    await close()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
@@ -2394,7 +2397,7 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
 
 test('M3 runtime: a Gemini permanent ban survives healthy account checks and a restart until an operator lifts it', async (t) => {
   const tmpDir = makeTempDir('vm2api-m3-gem-ban-')
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  const { db, close } = await openTestDatabase()
   const environment = {
     id: 'gem-ban',
     enabled: true,
@@ -2408,7 +2411,7 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
   const runtimes = []
   t.after(async () => {
     for (const rt of runtimes) await rt.shutdown({ drain: false, stopProcess: true })
-    db.close()
+    await close()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
   const boot = async (name) => {
@@ -2538,7 +2541,7 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
 
 test('M3 runtime: affinity notes say why a conversation left its bound account', async (t) => {
   const tmpDir = makeTempDir('vm2api-m3-move-')
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  const { db, close } = await openTestDatabase()
   const envs = new Map()
   const reset = () => {
     for (const [id, schedule_level] of [
@@ -2579,7 +2582,7 @@ test('M3 runtime: affinity notes say why a conversation left its bound account',
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    db.close()
+    await close()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
   await runtime.start({ waitMs: 5_000, startLoops: false })
@@ -2630,7 +2633,7 @@ test('M3 runtime: affinity notes say why a conversation left its bound account',
 
 test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with active sessions, schedule_rank, and zero seats_grace/conc_waiting', async (t) => {
   const tmp = makeTempDir('vm2api-m3-live-seats-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
 
   const runtime = createSchedulerRuntime({
@@ -2651,7 +2654,7 @@ test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with 
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -2688,7 +2691,7 @@ test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with 
 
 test('M3 runtime: global persona_preset=custom propagates through Rust snapshot and acquireNode without folding to official', async (t) => {
   const tmp = makeTempDir('vm2api-m3-custom-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
 
   const defaultAnth = fx.repo.insert({
     id: 'pool_anth_custom_inh',
@@ -2721,7 +2724,7 @@ test('M3 runtime: global persona_preset=custom propagates through Rust snapshot 
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -2746,7 +2749,7 @@ test('M3 runtime: global persona_preset=custom propagates through Rust snapshot 
 
 test('M3 runtime: __virtual_gemini__ disables machine stickiness and honors routing.gemini.sticky across 3 equal-tier accounts', async (t) => {
   const tmp = makeTempDir('vm2api-m3-gem-virtual-')
-  const fx = makeFixtureState(tmp)
+  const fx = await makeFixtureState()
   new SettingsRepo(fx.db).set('gemini_slot_prefs', {
     'gem-01': { slot_code: 'g-01', slot_seq: 1, schedule_level: 10 },
     'gem-05': { slot_code: 'g-05', slot_seq: 5, schedule_level: 10 },
@@ -2787,7 +2790,7 @@ test('M3 runtime: __virtual_gemini__ disables machine stickiness and honors rout
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    fx.db.close()
+    await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 

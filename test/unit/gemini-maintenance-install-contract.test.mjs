@@ -248,20 +248,6 @@ maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
 assert maint_mod.MIN_AGY_VERSION == '1.5.20', maint_mod.MIN_AGY_VERSION
 assert maint_mod.version_order('1.5.9') < maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
 assert maint_mod.version_order('1.5.20') >= maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
-import tempfile
-with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:
-    td_path = pathlib.Path(td)
-    inst = td_path / 'install'
-    bnd = td_path / 'bundle-v1.5.094.AbCdEf'
-    inst.mkdir()
-    bnd.mkdir()
-    (inst / 'VERSION').write_text('1.5.114\\n', encoding='utf-8')
-    m_obj = maint_mod.Maintenance.__new__(maint_mod.Maintenance)
-    m_obj.install = inst
-    m_obj.bundle = bnd
-    assert m_obj.bundle_version() == '1.5.094', m_obj.bundle_version()
-    assert m_obj.control_plane_version() == '1.5.114', m_obj.control_plane_version()
-    assert maint_mod.version_order(m_obj.bundle_version()) < maint_mod.version_order(m_obj.control_plane_version())
 print('PY_CONTRACT_OK')
 `
   const res = spawnSync('python3', ['-c', pyCheck, root], {

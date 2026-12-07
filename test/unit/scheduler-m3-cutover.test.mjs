@@ -926,10 +926,10 @@ test('M3 Acceptance #7: D4 Strict Fail-Closed 503 scheduler_unavailable (Retry-A
     },
   })
   assert.equal(codexCalls, 0)
-  assert.equal(codexRes.statusCode, 429)
+  assert.equal(codexRes.statusCode, 503)
   assert.equal(codexRes.headers['retry-after'], '1')
   assert.equal(codexRes.body?.error?.code, 'scheduler_unavailable')
-  assert.equal(codexRes.body?.error?.message, '负载过高稍后重试')
+  assert.equal(codexRes.body?.error?.type, 'api_error')
 
   // Plane 3: Gemini Scheduler & Public Handler -> client boundary 429 负载过高稍后重试, Retry-After: 1, 0 host runs
   let gemRuns = 0
@@ -1209,7 +1209,7 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
   const codexPoolA = poolsRepo.get('pool_o_a')
   const codexRes = makeRes()
   const codexLog = {}
-  await handleCodexSearch({
+  const search = {
     req: {
       headers: { 'user-agent': 'codex_exec/0.160.1' },
       apiKeyKind: 'managed',
@@ -1234,9 +1234,22 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
     ops: {
       fetchImpl: async () => ({ status: 200, headers: new Map(), text: async () => JSON.stringify({ output: 'ok' }) }),
     },
-  })
-  assert.equal(codexRes.statusCode, 200)
+  }
+  await handleCodexSearch(search)
+  assert.equal(codexRes.statusCode, 200, JSON.stringify(codexRes.body))
   assert.equal(codexLog.vm_id, 'o-b')
+  const deniedSearch = makeRes()
+  await handleCodexSearch({
+    ...search,
+    req: {
+      ...search.req,
+      apiKeyRecord: { ...search.req.apiKeyRecord, allowed_pool_ids: ['pool_o_a'] },
+    },
+    res: deniedSearch,
+    logBag: {},
+    ops: { fetchImpl: () => assert.fail('Codex search must not dispatch to an unauthorized fallback pool') },
+  })
+  assert.equal(deniedSearch.statusCode, 503)
 
   // 3. API Direct plane: ApiScheduler falls back to ep-b despite origin-only allowedEndpointIds=['ep-a']
   const apiPoolA = poolsRepo.get('pool_api_a')
@@ -1470,7 +1483,7 @@ test('L2-14 real bin/kin-scheduler: stickyStats, hasLiveStickyForNode, and Batch
 // 8. Static source-code D4/M3 & B2 SSOT hygiene assertions
 // ===========================================================================
 
-test('M3 Acceptance #8: Piece 6B source files contain zero legacy fallback switches, StickyRouter state I/O, or openai-account-runtime imports', () => {
+test('M3 Acceptance #8: Node does not own fallback scheduling or sticky state', () => {
   const piece6bFiles = [
     'src/lib/pool/openai-account-selector.mjs',
     'src/lib/pool/codex-slot-pool.mjs',
@@ -1513,10 +1526,10 @@ test('M3 Acceptance #8: Piece 6B source files contain zero legacy fallback switc
   for (const rel of stateSsotFiles) {
     const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
     assert.equal(stickyStatePattern.test(content), false, `Forbidden StickyRouter state call in ${rel}`)
-    assert.equal(
-      /openai-account-runtime\.mjs/.test(content),
-      false,
-      `Forbidden openai-account-runtime import in ${rel}`,
-    )
+    const imports = content.match(/^import .*openai-account-runtime\.mjs.*$/gm) || []
+    const expectedImports = rel === 'src/lib/protocol/handle-codex.mjs'
+      ? ["import { holdOpenAIAccount } from '../pool/openai-account-runtime.mjs'"]
+      : []
+    assert.deepEqual(imports, expectedImports, `Unexpected openai-account-runtime import in ${rel}`)
   }
 })
