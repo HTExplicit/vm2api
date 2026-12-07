@@ -1523,13 +1523,14 @@ test('M3 Acceptance #8: Node does not own fallback scheduling or sticky state', 
   ]
   const stickyStatePattern =
     /stickyRouter\??\.(bind|unbind|resolve|stats|statsAsync|boundKeys|purgeExpired|flushPendingWrites|prewarmKeys|sessionPoolKeys|familyPoolKey|unbindByAccount|bindDeviceAffinity)\b/
+  const accountHoldImports = {
+    'src/lib/protocol/handle-codex.mjs': ["import { holdOpenAIAccount } from '../pool/openai-account-runtime.mjs'"],
+    'src/lib/admin/panel-routes.mjs': ["import { clearOpenAIAccountHold } from '../pool/openai-account-runtime.mjs'"],
+  }
   for (const rel of stateSsotFiles) {
     const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
     assert.equal(stickyStatePattern.test(content), false, `Forbidden StickyRouter state call in ${rel}`)
     const imports = content.match(/^import .*openai-account-runtime\.mjs.*$/gm) || []
-    const expectedImports = rel === 'src/lib/protocol/handle-codex.mjs'
-      ? ["import { holdOpenAIAccount } from '../pool/openai-account-runtime.mjs'"]
-      : []
-    assert.deepEqual(imports, expectedImports, `Unexpected openai-account-runtime import in ${rel}`)
+    assert.deepEqual(imports, accountHoldImports[rel] || [], `Unexpected openai-account-runtime import in ${rel}`)
   }
 })

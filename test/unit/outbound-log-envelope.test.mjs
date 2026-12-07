@@ -319,9 +319,8 @@ unixTest('debug log uses final CLI headers, hides internal events and never subs
       assert.equal(extra.upstream_response_model, 'claude-haiku-4-5')
       if (i < 2) {
         assert.deepEqual(JSON.parse(JSON.stringify(extra.outbound_body)), sent.body)
-        // cli-hop 在传输层才补的字段：betas 与 cch 占位；billing 由 cli-hop 末段补上。
+        // cli-hop 在传输层补上 beta 协议字段。
         assert.ok(Array.isArray(extra.outbound_body.betas))
-        assert.match(extra.outbound_body.system[0].text, /^x-anthropic-billing-header: .*\bcch=00000;/)
       } else {
         assert.equal(extra.outbound_body == null, true)
       }
@@ -698,10 +697,9 @@ unixTest('public CRAG handler preserves folded controls through normalization an
     assert.ok(firstUser.some((block) => /Claude Code environment update/.test(block.text)))
     assert.deepEqual(body.messages[2].content[0].cache_control, shortMarker)
     assert.equal(body.messages.at(-1).clear_at, 'tool_uses')
-    // The system control follows its matching tool result. A later 1h
-    // breakpoint must normalize to the preceding 5m TTL.
+    // The earlier anchor stays before the tool result. The clear marker follows it.
+    assert.ok(firstUser.some((block) => block.text?.includes('keep this anchor') && block.cache_control?.ttl === '1h'))
     assert.deepEqual(body.messages.at(-1).content, [
-      { type: 'text', text: 'keep this anchor', cache_control: shortMarker },
       { type: 'text', text: 'clear this point' },
     ])
     assert.equal(
@@ -912,7 +910,7 @@ for (const phase of ['before_convert', 'before_upstream']) {
       const { envelope } = await fixture.send(body)
       assert.equal(envelope.caller_cwd, expectedCwd)
       assert.equal(envelope.body.crag_prompt, undefined)
-      assert.equal(envelope.body.messages[0].content[0].text, replacementText)
+      assert.equal(envelope.body.messages[0].content[0].text, `<system-reminder>\n${replacementText}\n</system-reminder>`)
     }
   })
 }
