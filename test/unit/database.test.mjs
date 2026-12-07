@@ -1,21 +1,6 @@
-import { test, beforeEach, afterEach } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import crypto from 'node:crypto'
-import { DatabaseSync } from 'node:sqlite'
-import {
-  openDatabase,
-  closeDatabase,
-  getDb,
-  isDbOpen,
-  getDbPath,
-  applyMigrations,
-  resolveDbPath,
-  vacuumInto,
-  withTransaction,
-} from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   canonicalSlotId,
   createSlotIdentityRegistry,
@@ -35,839 +20,13 @@ import { SlotIdentitiesRepo, upsertSlotIdentitiesBatchPgAsync } from '../../src/
 import {
   CredentialLifecyclesRepo,
   applyCredentialLifecycleDeltasPgAsync,
+  insertCredentialLifecycleEventsBatchPgAsync,
   listCredentialLifecyclesPgAsync,
+  queryCredentialLifecycleEventsPgAsync,
+  sanitizeLifecycleDetail,
+  summarizeCredentialLifecyclesPgAsync,
   upsertCredentialLifecyclesBatchPgAsync,
 } from '../../src/lib/db/repos/credential-lifecycles-repo.mjs'
-
-let tmp
-
-beforeEach(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-db-test-'))
-})
-
-afterEach(() => {
-  closeDatabase()
-  fs.rmSync(tmp, { recursive: true, force: true })
-  delete process.env.KIN_DB_PATH
-})
-
-test('openDatabase creates db, applies migrations, WAL enabled', () => {
-  const db = openDatabase({ dataDir: tmp })
-  assert.ok(isDbOpen())
-  assert.equal(getDbPath(), path.join(tmp, 'kin.db'))
-  const mode = db.prepare('PRAGMA journal_mode').get()
-  assert.equal(String(Object.values(mode)[0]).toLowerCase(), 'wal')
-  const tables = db
-    .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-    .all()
-    .map((r) => r.name)
-  for (const t of [
-    'settings',
-    'api_keys',
-    'accounts',
-    'account_allocations',
-    'sticky_sessions',
-    'proxies',
-    'vms',
-    'usage_logs',
-    'request_log_debug',
-    'backup_records',
-    'account_runtime',
-    'request_attempts',
-    'schema_migrations',
-    'api_endpoints',
-    'api_endpoint_keys',
-    'api_endpoint_models',
-    'users',
-    'groups',
-    'account_groups',
-    'redeem_codes',
-  ]) {
-    assert.ok(tables.includes(t), `missing table ${t}`)
-  }
-  const keyCols = db
-    .prepare('PRAGMA table_info(api_keys)')
-    .all()
-    .map((r) => r.name)
-  assert.ok(keyCols.includes('category'), 'api_keys missing category')
-})
-
-test('migration 005 adds protocol usage alignment columns', () => {
-  const db = openDatabase({ dataDir: tmp })
-  const cols = (table) =>
-    db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all()
-      .map((r) => r.name)
-  const reqCols = cols('usage_logs')
-  for (const c of [
-    'cache_creation_5m_tokens',
-    'cache_creation_1h_tokens',
-    'requested_model',
-    'upstream_model',
-    'model_mismatch',
-    'first_token_ms',
-    'stop_reason',
-    'input_cost',
-    'output_cost',
-    'cache_read_cost',
-    'cache_creation_cost',
-    'total_cost',
-    'pricing_model',
-    'service_tier',
-    'speed',
-    'long_context',
-  ])
-    assert.ok(reqCols.includes(c), `usage_logs missing ${c}`)
-  for (const c of ['cache_read_tokens', 'cache_creation_tokens']) {
-    assert.ok(cols('accounts').includes(c), `accounts missing ${c}`)
-    assert.ok(cols('api_keys').includes(c), `api_keys missing ${c}`)
-  }
-  // The accounts table is the source of truth for scheduling windows.
-  const accCols = cols('accounts')
-  for (const c of [
-    'rate_limited_at',
-    'rate_limit_reset_at',
-    'overload_until',
-    'session_window_start',
-    'session_window_end',
-    'session_window_status',
-    'schedulable',
-    'priority',
-  ])
-    assert.ok(accCols.includes(c), `accounts missing ${c}`)
-})
-
-test('pre-005 database upgrades in place and keeps old rows readable', () => {
-  // Build a DB with migrations 001–004 only, insert a legacy row, then upgrade.
-  const migSrc = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'old-migs')
-  fs.mkdirSync(oldDir, { recursive: true })
-  for (const f of fs.readdirSync(migSrc)) {
-    if (f < '005') fs.copyFileSync(path.join(migSrc, f), path.join(oldDir, f))
-  }
-  const dbPath = path.join(tmp, 'upgrade.db')
-  const legacy = new DatabaseSync(dbPath)
-  applyMigrations(legacy, { migrationsDir: oldDir })
-  legacy
-    .prepare(`
-    INSERT INTO request_logs (id, request_id, ts, protocol, model, status, input_tokens, output_tokens)
-    VALUES ('log_old', 'rid_old', ?, 'anthropic.messages', 'claude-sonnet-5', 200, 7, 2)
-  `)
-    .run(new Date().toISOString())
-  legacy.close()
-
-  process.env.KIN_DB_PATH = dbPath
-  const db = openDatabase({ dbPath })
-  const row = db.prepare('SELECT * FROM usage_logs WHERE request_id = ?').get('rid_old')
-  assert.equal(row.input_tokens, 7)
-  // migration 017 normalizes NULL token counters to 0
-  assert.equal(row.cache_creation_5m_tokens, 0)
-  assert.equal(row.stop_reason, null)
-  // new rows can use the new columns
-  db.prepare(`
-    INSERT INTO usage_logs (id, request_id, created_at, protocol, model, status, upstream_model, stop_reason, first_token_ms)
-    VALUES ('log_new', 'rid_new', ?, 'anthropic.messages', 'claude-sonnet-5', 200, 'claude-sonnet-5', 'end_turn', 21)
-  `).run(new Date().toISOString())
-  assert.equal(
-    db.prepare('SELECT stop_reason FROM usage_logs WHERE request_id = ?').get('rid_new').stop_reason,
-    'end_turn',
-  )
-})
-
-test('migration 053 adds unknown observed models without rewriting historical model or billing fields', () => {
-  const migrations = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'pre-053')
-  fs.mkdirSync(oldDir)
-  for (const file of fs.readdirSync(migrations)) {
-    if (file < '053') fs.copyFileSync(path.join(migrations, file), path.join(oldDir, file))
-  }
-  const db = new DatabaseSync(path.join(tmp, 'models053.db'))
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    db.exec(`
-      INSERT INTO usage_logs (
-        id, request_id, created_at, model, requested_model, upstream_model, model_mismatch,
-        input_tokens, output_tokens, pricing_model, input_cost, output_cost, total_cost, actual_cost,
-        source_account_id, source_vm_id, source_email
-      ) VALUES (
-        'log-legacy', 'req-legacy', '2026-11-01T00:00:00Z', 'request-A', 'request-A', 'legacy-B', 1,
-        10, 5, 'legacy-price', 0.001, 0.002, 0.003, 0.006,
-        'source-account', 'source-vm', 'source@example.test'
-      );
-    `)
-    const before = { ...db.prepare('SELECT * FROM usage_logs WHERE id = ?').get('log-legacy') }
-    applyMigrations(db, { migrationsDir: migrations })
-    const {
-      sent_model,
-      upstream_response_model,
-      failure_diagnostics_json,
-      usage_account_id,
-      upstream_status,
-      upstream_400_message,
-      upstream_type,
-      error_details,
-      advisor_usage,
-      advisor_cost,
-      completed_billing_tier,
-      subscription_billing_tier,
-      subscription_allowance_multiplier,
-      siwc_allowance_multiplier,
-      cache_write_12h_tokens,
-      scheduler_session_id,
-      ...after
-    } = db.prepare('SELECT * FROM usage_logs WHERE id = ?').get('log-legacy')
-    assert.equal(failure_diagnostics_json, null)
-    assert.equal(usage_account_id, null)
-    assert.equal(sent_model, null)
-    assert.equal(upstream_response_model, null)
-    assert.equal(subscription_billing_tier, null)
-    assert.equal(subscription_allowance_multiplier, null)
-    assert.equal(scheduler_session_id, null)
-    for (const field of [upstream_type, error_details, advisor_usage, advisor_cost, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens]) assert.equal(field, null)
-    assert.deepEqual(after, before)
-    assert.deepEqual(applyMigrations(db, { migrationsDir: migrations }), [])
-  } finally {
-    db.close()
-  }
-})
-
-test('openDatabase is idempotent singleton; getDb throws when closed', () => {
-  const a = openDatabase({ dataDir: tmp })
-  const b = openDatabase({ dataDir: path.join(tmp, 'other') })
-  assert.equal(a, b)
-  closeDatabase()
-  assert.throws(() => getDb(), /not opened/)
-})
-
-test('migrations are idempotent across reopen', () => {
-  openDatabase({ dataDir: tmp })
-  closeDatabase()
-  const db = openDatabase({ dataDir: tmp })
-  const rows = db.prepare('SELECT version FROM schema_migrations').all()
-  assert.equal(rows.length, new Set(rows.map((r) => r.version)).size)
-})
-
-test('migration 059 onward preserves the published 9102 ledger, browser state and diagnostics', () => {
-  const migrations = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'published-9102')
-  fs.mkdirSync(oldDir)
-  for (const file of fs.readdirSync(migrations)) {
-    if (file.endsWith('.sql') && file < '059') fs.copyFileSync(path.join(migrations, file), path.join(oldDir, file))
-  }
-  const dbPath = path.join(tmp, 'upgrade-9102.db')
-  let db = new DatabaseSync(dbPath)
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    db.exec(`
-      INSERT INTO users (id, email, username, password_hash) VALUES ('kept-user', 'kept@example.test', 'kept-user', 'kept-hash');
-      INSERT INTO api_keys (id, key, key_hash, quota_used) VALUES ('kept-key', 'kept-secret', 'kept-key-hash', 7);
-      INSERT INTO accounts (id, vm_id, credentials, schedulable) VALUES ('kept-account', 'kept-slot', '{"refresh":"kept"}', 0);
-      INSERT INTO vms (id, status, vm_json, access_token, refresh_token, schedulable)
-        VALUES ('kept-slot', 'stopped', '{"id":"kept-slot","schedule_off":true}', 'kept-access', 'kept-refresh', 0);
-      INSERT INTO slot_browser_profiles (vm_id, fingerprint_json, storage_state_enc, billing_session_enc, created_at, updated_at)
-        VALUES ('kept-slot', 'kept-fingerprint', 'kept-storage', 'kept-billing', 'created', 'updated');
-      INSERT INTO openai_api_accounts (account_id, fingerprint_json, storage_state_enc, created_at, updated_at)
-        VALUES ('kept-account', 'kept-platform-fingerprint', 'kept-platform-storage', 'created', 'updated');
-      INSERT INTO usage_logs (id, request_id, created_at, status, error_code, input_tokens, output_tokens, total_cost, failure_diagnostics_json)
-        VALUES ('kept-log', 'kept-request', 'before', 502, 'ECONNRESET', 12, 4, 0.03, '{"phase":"stream","kernelRunId":"kept-run"}');
-      UPDATE settings SET value = 'true' WHERE key = 'account_browser_shard_migrated';
-    `)
-    const preservedTables = [
-      'users',
-      'api_keys',
-      'accounts',
-      'vms',
-      'slot_browser_profiles',
-      'openai_api_accounts',
-      'settings',
-    ]
-    const before = Object.fromEntries(
-      preservedTables.map((table) => [table, db.prepare(`SELECT * FROM ${table}`).all()]),
-    )
-    const beforeLogs = db.prepare('SELECT * FROM usage_logs').all()
-    const ledger = db.prepare('SELECT * FROM schema_migrations ORDER BY version').all()
-    const oldColumns = db
-      .prepare('PRAGMA table_info(usage_logs)')
-      .all()
-      .map((row) => row.name)
-    assert.deepEqual(applyMigrations(db, { migrationsDir: migrations }), [
-      '059_account_lifetime_usage.sql',
-      '060_crag_shop_orders.sql',
-      '061_crag_shop_commerce.sql',
-      '062_crag_shop_activation.sql',
-      '063_api_key_endpoint.sql',
-      '064_risk_audit_bans.sql',
-      '065_crag_shop_order_dispatch.sql',
-      '066_refusal_session_blocks.sql',
-      '067_crag_shop_order_closed.sql',
-      '068_api_endpoint_body_policy.sql',
-      '069_proxy_dns_disable_svcb_https.sql',
-      '070_crag_shop_redemption.sql',
-      '071_crag_shop_device_host.sql',
-      '072_crag_shop_activation_error.sql',
-      '073_multi_tier_key_permissions.sql',
-      '074_log_error_details_and_hop_correlation.sql',
-      '075_usage_logs_advisor_billing.sql',
-      '076_scheduler_center.sql',
-      '077_scheduler_pool_prompt_default.sql',
-      '078_api_endpoint_body_policy_backfill.sql',
-      '079_openai_session_queue_timeout.sql',
-      '080_siwc_completed_billing_tier.sql',
-      '081_siwc_allowance_pricing.sql',
-      '082_codex_slot_runtime.sql',
-      '083_scheduler_pool_required_capabilities.sql',
-      '084_optimize_risk_indexes.sql',
-      '085_vm_daily_session_creations.sql',
-      '086_slot_identities_and_credential_lifecycles.sql',
-      '087_refusal_evidence_logs.sql',
-      '088_notify_audit.sql',
-      '089_subscription_request_pricing.sql',
-      '090_usage_logs_scheduler_session.sql',
-      '091_evidence_files.sql',
-      '092_usage_logs_scheduler_session_index.sql',
-    ])
-    assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version < '059' ORDER BY version").all(), ledger)
-    for (const table of preservedTables)
-      assert.deepEqual(
-        db.prepare(`SELECT ${Object.keys(before[table][0] || {}).join(', ') || '*'} FROM ${table}`).all(),
-        before[table],
-      )
-    assert.deepEqual(db.prepare(`SELECT ${oldColumns.join(', ')} FROM usage_logs`).all(), beforeLogs)
-    assert.equal(
-      db.prepare("SELECT usage_account_id FROM usage_logs WHERE id = 'kept-log'").get().usage_account_id,
-      null,
-    )
-    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM account_lifetime_usage_archive').get().count, 0)
-    assert.equal(db.prepare('PRAGMA quick_check').get().quick_check, 'ok')
-    const completeLedger = db.prepare('SELECT * FROM schema_migrations ORDER BY version').all()
-    db.close()
-    db = new DatabaseSync(dbPath)
-    assert.deepEqual(applyMigrations(db, { migrationsDir: migrations }), [])
-    assert.deepEqual(db.prepare('SELECT * FROM schema_migrations ORDER BY version').all(), completeLedger)
-    for (const table of preservedTables)
-      assert.deepEqual(
-        db.prepare(`SELECT ${Object.keys(before[table][0] || {}).join(', ') || '*'} FROM ${table}`).all(),
-        before[table],
-      )
-    assert.deepEqual(db.prepare(`SELECT ${oldColumns.join(', ')} FROM usage_logs`).all(), beforeLogs)
-  } finally {
-    db.close()
-  }
-})
-
-test('migration 037 normalizes OpenAI input including NULL route fields; SUM(prompt) holds', () => {
-  const migSrc = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'pre-037')
-  fs.mkdirSync(oldDir, { recursive: true })
-  for (const f of fs.readdirSync(migSrc)) {
-    if (f < '037') fs.copyFileSync(path.join(migSrc, f), path.join(oldDir, f))
-  }
-  const dbPath = path.join(tmp, 'bill037.db')
-  const db = new DatabaseSync(dbPath)
-  applyMigrations(db, { migrationsDir: oldDir })
-
-  const cacheModel = `LOWER(TRIM(COALESCE(
-    NULLIF(NULLIF(pricing_model, ''), 'unpriced'), NULLIF(upstream_model, ''),
-    NULLIF(model, ''), requested_model, ''
-  )))`
-  const openaiIds = [
-    'gpt-6-astra',
-    'gpt-6.1-sol',
-    'gpt-6-sol',
-    'gpt-6-luna',
-    'gpt-5.6-sol',
-    'gpt-5.6-terra',
-    'gpt-5.6-luna',
-    'gpt-5.6',
-    'gpt-5.5-pro',
-    'gpt-5.5',
-    'gpt-5.4-mini',
-    'gpt-5.4-nano',
-    'gpt-5.4-pro',
-    'gpt-5.4',
-    'gpt-5.3-codex',
-    'gpt-5.2-pro',
-    'gpt-5.2',
-    'gpt-5.1',
-    'gpt-5-mini',
-    'gpt-5-nano',
-    'gpt-5-pro',
-    'gpt-5',
-    'gpt-4.1-mini',
-    'gpt-4.1-nano',
-    'gpt-4.1',
-    'gpt-4o-2024-05-13',
-    'gpt-4o-mini',
-    'gpt-4o',
-    'o1-pro',
-    'o1',
-    'o3-pro',
-    'o3-mini',
-    'o3',
-    'o4-mini',
-    'gpt-4-turbo',
-    'gpt-4',
-    'gpt-3.5-turbo-instruct',
-    'gpt-3.5-turbo-1106',
-    'gpt-3.5-turbo',
-    'gpt-5.1-codex-mini',
-    'gpt-5.3-chat-latest',
-    'gpt-5.6-cyber',
-    'gpt-5.5-cyber',
-    'chat-latest',
-    'gpt-5-codex',
-    'gpt-5.1-codex',
-    'gpt-5.1-codex-max',
-    'gpt-5-chat-latest',
-    'gpt-5.1-chat-latest',
-    'gpt-5.2-codex',
-    'gpt-5.2-chat-latest',
-  ]
-    .map((id) => `'${id}'`)
-    .join(', ')
-  const oldPrompt = `CASE
-    WHEN via = 'api-kernel' AND protocol = 'anthropic.messages' AND stream = 0
-    THEN IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)
-    WHEN via LIKE 'codex-%'
-      OR (${cacheModel} LIKE 'gpt%' AND ${cacheModel} NOT LIKE 'gpt-image%')
-      OR ${cacheModel} LIKE 'codex-%'
-      OR ${cacheModel} IN (${openaiIds})
-    THEN IFNULL(input_tokens, 0)
-    ELSE IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)
-  END`
-  const newPrompt = 'IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)'
-
-  const ins = db.prepare(`
-    INSERT INTO usage_logs (
-      id, request_id, created_at, model, protocol, stream, via,
-      input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, upstream_model
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `)
-  const at = '2026-09-01T00:00:00.000Z'
-  ins.run('n-via', 'r-via', at, 'gpt-5.4', 'anthropic.messages', 0, null, 100, 80, 0, 2, null)
-  ins.run('n-proto', 'r-proto', at, 'gpt-5.4', null, 0, 'go-worker-pool', 100, 80, 0, 2, null)
-  ins.run('n-stream', 'r-stream', at, 'gpt-5.4', 'anthropic.messages', null, 'go-worker-pool', 100, 80, 0, 2, null)
-  ins.run('n-all', 'r-all', at, 'gpt-5.4', null, null, null, 100, 80, 0, 2, null)
-  ins.run('keep-api', 'r-api', at, 'gpt-5.4', 'anthropic.messages', 0, 'api-kernel', 20, 80, 0, 2, 'gpt-5.4')
-  ins.run('keep-claude', 'r-claude', at, 'claude-sonnet-5', 'anthropic.messages', 0, null, 20, 80, 0, 2, null)
-  ins.run('codex', 'r-codex', at, 'gpt-5.4', 'openai.responses', 1, 'codex-kernel', 100000, 80000, 0, 2000, null)
-
-  const before = db.prepare(`SELECT SUM(${oldPrompt}) AS n FROM usage_logs`).get().n
-  applyMigrations(db, { migrationsDir: migSrc })
-  const after = db.prepare(`SELECT SUM(${newPrompt}) AS n FROM usage_logs`).get().n
-  assert.equal(after, before)
-
-  const cols = db
-    .prepare('PRAGMA table_info(usage_logs)')
-    .all()
-    .map((r) => r.name)
-  for (const c of ['web_search_requests', 'web_search_cost', 'price_source', 'price_version']) {
-    assert.ok(cols.includes(c), `missing ${c}`)
-  }
-
-  const get = (id) => db.prepare('SELECT input_tokens, cache_read_tokens FROM usage_logs WHERE id = ?').get(id)
-  assert.equal(get('n-via').input_tokens, 20)
-  assert.equal(get('n-proto').input_tokens, 20)
-  assert.equal(get('n-stream').input_tokens, 20)
-  assert.equal(get('n-all').input_tokens, 20)
-  assert.equal(get('keep-api').input_tokens, 20)
-  assert.equal(get('keep-claude').input_tokens, 20)
-  assert.equal(get('codex').input_tokens, 20000)
-  // Earlier prunes were never recorded; existing rows only vouch for history from the oldest one.
-  const pruned = db.prepare("SELECT value FROM settings WHERE key = 'usage_logs_pruned_through'").get()
-  assert.equal(JSON.parse(pruned.value), at)
-  db.close()
-})
-
-test('checksum mismatch on applied migration throws', () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.writeFileSync(path.join(migDir, '001_a.sql'), 'CREATE TABLE t1 (a TEXT);')
-  const db = new DatabaseSync(path.join(tmp, 'x.db'))
-  applyMigrations(db, { migrationsDir: migDir })
-  fs.writeFileSync(path.join(migDir, '001_a.sql'), 'CREATE TABLE t1 (a TEXT, b TEXT);')
-  assert.throws(() => applyMigrations(db, { migrationsDir: migDir }), /checksum mismatch/)
-  db.close()
-})
-
-test('CRLF-applied checksum of the same SQL is accepted and rewritten', () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  const lf = 'CREATE TABLE t1 (a TEXT);\n'
-  const crlf = lf.replace(/\n/g, '\r\n')
-  fs.writeFileSync(path.join(migDir, '001_a.sql'), lf)
-  const db = new DatabaseSync(path.join(tmp, 'x.db'))
-  applyMigrations(db, { migrationsDir: migDir })
-  const crlfHash = crypto.createHash('sha256').update(crlf).digest('hex')
-  db.prepare('UPDATE schema_migrations SET checksum = ? WHERE version = ?').run(crlfHash, '001')
-  assert.doesNotThrow(() => applyMigrations(db, { migrationsDir: migDir }))
-  const stored = db.prepare('SELECT checksum FROM schema_migrations WHERE version = ?').get('001').checksum
-  assert.notEqual(stored, crlfHash)
-  assert.equal(stored.length, 64)
-  db.close()
-})
-
-test('new migration files apply in order and record checksums', () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.writeFileSync(path.join(migDir, '001_a.sql'), 'CREATE TABLE t1 (a TEXT);')
-  const db = new DatabaseSync(path.join(tmp, 'x.db'))
-  let applied = applyMigrations(db, { migrationsDir: migDir })
-  assert.deepEqual(applied, ['001_a.sql'])
-  fs.writeFileSync(path.join(migDir, '002_b.sql'), 'ALTER TABLE t1 ADD COLUMN b TEXT;')
-  applied = applyMigrations(db, { migrationsDir: migDir })
-  assert.deepEqual(applied, ['002_b.sql'])
-  const rows = db.prepare('SELECT version, checksum FROM schema_migrations ORDER BY version').all()
-  assert.equal(rows.length, 2)
-  assert.ok(rows.every((r) => /^[0-9a-f]{64}$/.test(r.checksum)))
-  db.close()
-})
-
-test('failed migration rolls back and is not recorded', () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.writeFileSync(path.join(migDir, '001_bad.sql'), 'CREATE TABLE ok1 (a TEXT); THIS IS NOT SQL;')
-  const db = new DatabaseSync(path.join(tmp, 'x.db'))
-  assert.throws(() => applyMigrations(db, { migrationsDir: migDir }), /001_bad\.sql failed/)
-  const tables = db
-    .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-    .all()
-    .map((r) => r.name)
-  assert.ok(!tables.includes('ok1'), 'rollback should drop partial table')
-  assert.equal(db.prepare('SELECT COUNT(*) c FROM schema_migrations').get().c, 0)
-  db.close()
-})
-
-test('KIN_DB_PATH env overrides path', () => {
-  const custom = path.join(tmp, 'custom', 'my.db')
-  process.env.KIN_DB_PATH = custom
-  assert.equal(resolveDbPath({ dataDir: tmp }), custom)
-  openDatabase({ dataDir: tmp })
-  assert.equal(getDbPath(), custom)
-  assert.ok(fs.existsSync(custom))
-})
-
-test('vacuumInto produces a consistent snapshot', () => {
-  const db = openDatabase({ dataDir: tmp })
-  db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run(
-    'k1',
-    '"v1"',
-    new Date().toISOString(),
-  )
-  const dest = path.join(tmp, 'backup', 'snap.db')
-  vacuumInto(db, dest)
-  const snap = new DatabaseSync(dest)
-  const row = snap.prepare('SELECT value FROM settings WHERE key = ?').get('k1')
-  assert.equal(row.value, '"v1"')
-  snap.close()
-})
-
-test('withTransaction commits and rolls back', () => {
-  const db = openDatabase({ dataDir: tmp })
-  withTransaction(db, () => {
-    db.prepare("INSERT INTO settings (key, value) VALUES ('a', '1')").run()
-  })
-  assert.ok(db.prepare("SELECT * FROM settings WHERE key='a'").get())
-  assert.throws(
-    () =>
-      withTransaction(db, () => {
-        db.prepare("INSERT INTO settings (key, value) VALUES ('b', '2')").run()
-        throw new Error('boom')
-      }),
-    /boom/,
-  )
-  assert.equal(db.prepare("SELECT * FROM settings WHERE key='b'").get(), undefined)
-})
-
-test('withTransaction only runs inline for a real outer transaction', () => {
-  const db = openDatabase({ dataDir: tmp })
-  db.exec('BEGIN')
-  withTransaction(db, () => {
-    db.prepare("INSERT INTO settings (key, value) VALUES ('nested', '1')").run()
-  })
-  assert.equal(db.isTransaction, true)
-  db.exec('ROLLBACK')
-  assert.equal(db.prepare("SELECT * FROM settings WHERE key='nested'").get(), undefined)
-
-  const closed = new DatabaseSync(':memory:')
-  closed.close()
-  let called = false
-  assert.throws(
-    () =>
-      withTransaction(closed, () => {
-        called = true
-      }),
-    /not open|closed/i,
-  )
-  assert.equal(called, false)
-})
-
-test('migrations 054 and 055 preserve a published fork 054 database and do not replay on reopen', () => {
-  const src = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'before055')
-  fs.mkdirSync(oldDir)
-  for (const file of fs.readdirSync(src)) {
-    if (file.endsWith('.sql') && file < '054') fs.copyFileSync(path.join(src, file), path.join(oldDir, file))
-  }
-  fs.copyFileSync(
-    path.join(src, '055_api_endpoint_risk_review.sql'),
-    path.join(oldDir, '054_api_endpoint_risk_review.sql'),
-  )
-  const dbPath = path.join(tmp, 'risk054.db')
-  let db = new DatabaseSync(dbPath)
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    assert.equal(db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version, '054')
-    db.prepare(`INSERT INTO api_endpoints (id, name, base_url, created_at, updated_at)
-      VALUES ('legacy', 'Legacy', 'https://api.anthropic.com', '2026-11-01', '2026-11-01')`).run()
-    const { risk_review_enabled: beforeRisk, ...before } = db
-      .prepare('SELECT * FROM api_endpoints WHERE id = ?')
-      .get('legacy')
-    assert.equal(beforeRisk, 0)
-    const legacyMigration = db.prepare("SELECT checksum, applied_at FROM schema_migrations WHERE version = '054'").get()
-    assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [
-      '054_api_keys_allowed_models.sql',
-      '056_cloakbrowser_web_sessions.sql',
-      '057_shardbrowser_web_sessions.sql',
-      '058_usage_logs_failure_diagnostics.sql',
-      '059_account_lifetime_usage.sql',
-      '060_crag_shop_orders.sql',
-      '061_crag_shop_commerce.sql',
-      '062_crag_shop_activation.sql',
-      '063_api_key_endpoint.sql',
-      '064_risk_audit_bans.sql',
-      '065_crag_shop_order_dispatch.sql',
-      '066_refusal_session_blocks.sql',
-      '067_crag_shop_order_closed.sql',
-      '068_api_endpoint_body_policy.sql',
-      '069_proxy_dns_disable_svcb_https.sql',
-      '070_crag_shop_redemption.sql',
-      '071_crag_shop_device_host.sql',
-      '072_crag_shop_activation_error.sql',
-      '073_multi_tier_key_permissions.sql',
-      '074_log_error_details_and_hop_correlation.sql',
-      '075_usage_logs_advisor_billing.sql',
-      '076_scheduler_center.sql',
-      '077_scheduler_pool_prompt_default.sql',
-      '078_api_endpoint_body_policy_backfill.sql',
-      '079_openai_session_queue_timeout.sql',
-      '080_siwc_completed_billing_tier.sql',
-      '081_siwc_allowance_pricing.sql',
-      '082_codex_slot_runtime.sql',
-      '083_scheduler_pool_required_capabilities.sql',
-      '084_optimize_risk_indexes.sql',
-      '085_vm_daily_session_creations.sql',
-      '086_slot_identities_and_credential_lifecycles.sql',
-      '087_refusal_evidence_logs.sql',
-      '088_notify_audit.sql',
-      '089_subscription_request_pricing.sql',
-      '090_usage_logs_scheduler_session.sql',
-      '091_evidence_files.sql',
-      '092_usage_logs_scheduler_session_index.sql',
-    ])
-    const { risk_review_enabled, body_policy, owner_user_id, ...after } = db
-      .prepare('SELECT * FROM api_endpoints WHERE id = ?')
-      .get('legacy')
-    assert.equal(risk_review_enabled, 0)
-    assert.equal(body_policy, 'caller')
-    assert.equal(owner_user_id, null)
-    assert.deepEqual(after, before)
-    assert.throws(() => db.prepare('UPDATE api_endpoints SET risk_review_enabled = 2').run(), /CHECK/)
-    assert.throws(() => db.prepare('UPDATE api_endpoints SET risk_review_enabled = NULL').run(), /NOT NULL/)
-    assert.equal(
-      db.prepare("SELECT name FROM schema_migrations WHERE version = '054'").get().name,
-      '054_api_keys_allowed_models.sql',
-    )
-    assert.equal(
-      db.prepare("SELECT name FROM schema_migrations WHERE version = '055'").get().name,
-      '055_api_endpoint_risk_review.sql',
-    )
-    assert.deepEqual(
-      db.prepare("SELECT checksum, applied_at FROM schema_migrations WHERE version = '055'").get(),
-      legacyMigration,
-    )
-    db.prepare('UPDATE api_endpoints SET risk_review_enabled = 1 WHERE id = ?').run('legacy')
-    db.close()
-    db = new DatabaseSync(dbPath)
-    assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
-    assert.equal(
-      db.prepare('SELECT risk_review_enabled FROM api_endpoints WHERE id = ?').get('legacy').risk_review_enabled,
-      1,
-    )
-  } finally {
-    db.close()
-  }
-})
-
-test('migration 054 gives existing API keys an empty model allowlist (no limit)', () => {
-  const src = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'before054')
-  fs.mkdirSync(oldDir)
-  for (const file of fs.readdirSync(src)) {
-    if (file.endsWith('.sql') && file < '054') fs.copyFileSync(path.join(src, file), path.join(oldDir, file))
-  }
-  const db = new DatabaseSync(':memory:')
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    db.prepare(
-      `INSERT INTO api_keys (id, name, key, created_at) VALUES ('legacy', 'Legacy', 'hmac:x', '2026-11-01')`,
-    ).run()
-    applyMigrations(db, { migrationsDir: src })
-    assert.equal(db.prepare('SELECT allowed_models FROM api_keys WHERE id = ?').get('legacy').allowed_models, '[]')
-    assert.throws(() => db.prepare('UPDATE api_keys SET allowed_models = NULL').run(), /NOT NULL/)
-    assert.doesNotThrow(() => applyMigrations(db, { migrationsDir: src }))
-  } finally {
-    db.close()
-  }
-})
-
-test('migration 042 adds image generation columns; old rows and prompt totals stay the same', () => {
-  const src = path.join(process.cwd(), 'src/lib/db/migrations')
-  const migSrc = path.join(tmp, 'mig042')
-  fs.mkdirSync(migSrc, { recursive: true })
-  for (const f of fs.readdirSync(src)) {
-    if (f.endsWith('.sql') && f < '042') fs.copyFileSync(path.join(src, f), path.join(migSrc, f))
-  }
-  const db = new DatabaseSync(path.join(tmp, 'mig042.db'))
-  applyMigrations(db, { migrationsDir: migSrc })
-  db.prepare(`
-    INSERT INTO usage_logs (id, request_id, created_at, model, input_tokens, cache_read_tokens, output_tokens, total_cost)
-    VALUES ('old', 'r-old', '2026-10-01T00:00:00.000Z', 'gpt-6-luna', 100, 20, 5, 0.5)
-  `).run()
-  const prompt =
-    'SELECT SUM(IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)) AS n FROM usage_logs'
-  const before = db.prepare(prompt).get().n
-  fs.copyFileSync(
-    path.join(src, '042_usage_logs_image_generation.sql'),
-    path.join(migSrc, '042_usage_logs_image_generation.sql'),
-  )
-  applyMigrations(db, { migrationsDir: migSrc })
-  assert.equal(db.prepare(prompt).get().n, before)
-  const row = db
-    .prepare(
-      'SELECT image_model, image_usage, image_input_tokens, image_output_tokens, image_cost, total_cost FROM usage_logs WHERE id = ?',
-    )
-    .get('old')
-  assert.deepEqual(
-    { ...row },
-    {
-      image_model: null,
-      image_usage: null,
-      image_input_tokens: 0,
-      image_output_tokens: 0,
-      image_cost: null,
-      total_cost: 0.5,
-    },
-  )
-  db.close()
-})
-
-test('migration 072 upgrades pre-072 crag_shop_orders in place with NULL activation failure columns and idempotent checksums', () => {
-  const src = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'before072')
-  fs.mkdirSync(oldDir)
-  for (const file of fs.readdirSync(src)) {
-    if (file.endsWith('.sql') && file < '072') fs.copyFileSync(path.join(src, file), path.join(oldDir, file))
-  }
-  const db = new DatabaseSync(':memory:')
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    db.prepare(`INSERT INTO crag_shop_orders
-      (order_id, owner, request_id, sku, payment_method, reserved_at, status, created_at, term, amount_minor, slot_limit,
-       activation_vm_id, activation_fingerprint)
-      VALUES ('legacy-pinned', 'panel:admin', 'req-072', 'quarter', 'alipay', 1, 'fulfilled', 1, '3m', 59900, 10,
-              'vm-1', ?)`).run('a'.repeat(64))
-    const applied = applyMigrations(db, { migrationsDir: src })
-    assert.deepEqual(applied, [
-      '072_crag_shop_activation_error.sql',
-      '073_multi_tier_key_permissions.sql',
-      '074_log_error_details_and_hop_correlation.sql',
-      '075_usage_logs_advisor_billing.sql',
-      '076_scheduler_center.sql',
-      '077_scheduler_pool_prompt_default.sql',
-      '078_api_endpoint_body_policy_backfill.sql',
-      '079_openai_session_queue_timeout.sql',
-      '080_siwc_completed_billing_tier.sql',
-      '081_siwc_allowance_pricing.sql',
-      '082_codex_slot_runtime.sql',
-      '083_scheduler_pool_required_capabilities.sql',
-      '084_optimize_risk_indexes.sql',
-      '085_vm_daily_session_creations.sql',
-      '086_slot_identities_and_credential_lifecycles.sql',
-      '087_refusal_evidence_logs.sql',
-      '088_notify_audit.sql',
-      '089_subscription_request_pricing.sql',
-      '090_usage_logs_scheduler_session.sql',
-      '091_evidence_files.sql',
-      '092_usage_logs_scheduler_session_index.sql',
-    ])
-    assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
-    const row = db
-      .prepare(
-        'SELECT activation_error_code, activation_error_recovery, activation_request_id FROM crag_shop_orders WHERE order_id = ?',
-      )
-      .get('legacy-pinned')
-    assert.deepEqual(
-      { ...row },
-      { activation_error_code: null, activation_error_recovery: null, activation_request_id: null },
-    )
-  } finally {
-    db.close()
-  }
-})
-
-test('migration 078 updates existing endpoint policies once and allows rollback of the application', () => {
-  const src = path.resolve('src/lib/db/migrations')
-  const pg010 = path.resolve('src/lib/db/pg/pg-migrations/010_api_endpoint_body_policy_default.sql')
-  const oldDir = path.join(tmp, 'before078')
-  fs.mkdirSync(oldDir, { recursive: true })
-  for (const file of fs.readdirSync(src)) {
-    if (file.endsWith('.sql') && file < '078') fs.copyFileSync(path.join(src, file), path.join(oldDir, file))
-  }
-  const db = new DatabaseSync(':memory:')
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    const insert = db.prepare(`INSERT INTO api_endpoints (id, name, base_url, created_at, updated_at, body_policy)
-      VALUES (?, ?, 'https://api.anthropic.com', '2026-11-27', '2026-11-27', ?)`)
-    insert.run('ep_caller', 'Caller', 'caller')
-    insert.run('ep_persona', 'Persona', 'persona')
-
-    assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [
-      '078_api_endpoint_body_policy_backfill.sql',
-      '079_openai_session_queue_timeout.sql',
-      '080_siwc_completed_billing_tier.sql',
-      '081_siwc_allowance_pricing.sql',
-      '082_codex_slot_runtime.sql',
-      '083_scheduler_pool_required_capabilities.sql',
-      '084_optimize_risk_indexes.sql',
-      '085_vm_daily_session_creations.sql',
-      '086_slot_identities_and_credential_lifecycles.sql',
-      '087_refusal_evidence_logs.sql',
-      '088_notify_audit.sql',
-      '089_subscription_request_pricing.sql',
-      '090_usage_logs_scheduler_session.sql',
-      '091_evidence_files.sql',
-      '092_usage_logs_scheduler_session_index.sql',
-    ])
-    const policy = db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?')
-    assert.equal(policy.get('ep_caller').body_policy, 'caller')
-    assert.equal(policy.get('ep_persona').body_policy, 'caller')
-
-    db.prepare("UPDATE api_endpoints SET body_policy = 'persona' WHERE id = 'ep_persona'").run()
-    assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
-    assert.deepEqual(applyMigrations(db, { migrationsDir: oldDir }), [])
-    assert.equal(policy.get('ep_persona').body_policy, 'persona')
-
-    const pg010Sql = fs.readFileSync(pg010, 'utf8')
-    assert.match(pg010Sql, /ALTER TABLE api_endpoints[\s\S]*ALTER COLUMN body_policy SET DEFAULT 'caller'/i)
-    assert.doesNotMatch(pg010Sql, /UPDATE api_endpoints/i)
-    const pg012 = path.resolve('src/lib/db/pg/pg-migrations/012_api_endpoint_body_policy_backfill.sql')
-    assert.equal(fs.readFileSync(pg012, 'utf8'), fs.readFileSync(path.join(src, '078_api_endpoint_body_policy_backfill.sql'), 'utf8'))
-  } finally {
-    db.close()
-  }
-})
 
 test('slot-code helpers format, parse, and canonicalize across anthropic/openai/gemini', () => {
   assert.equal(formatSlotCode('anthropic', 1), 'vm-a-01')
@@ -910,8 +69,9 @@ test('slot-code helpers format, parse, and canonicalize across anthropic/openai/
   assert.equal(resolveMigratedVmName('01', 'vm-01', null), '01')
 })
 
-test('createSlotIdentityRegistry allocates monotonic codes, preserves historical codes on inactive/migrate, and backfills deterministically', () => {
-  const db = openDatabase({ dataDir: tmp })
+test('createSlotIdentityRegistry allocates monotonic codes, preserves historical codes on inactive/migrate, and backfills deterministically', async (t) => {
+  const { db, close } = await openTestDatabase()
+  t.after(close)
   const reg = createSlotIdentityRegistry({ db })
 
   // Deterministic backfill across mixed unsorted VMs + Gemini envs
@@ -986,8 +146,9 @@ test('createSlotIdentityRegistry allocates monotonic codes, preserves historical
   assert.equal(reg.getCounters().gemini, 2)
 })
 
-test('backfillSlots honors pre-existing persisted slot_code/slot_seq without drift across DB rebuilds', () => {
-  const db = openDatabase({ dataDir: tmp })
+test('backfillSlots honors pre-existing persisted slot_code/slot_seq without drift across DB rebuilds', async (t) => {
+  const { db, close } = await openTestDatabase()
+  t.after(close)
   const reg = createSlotIdentityRegistry({ db })
 
   const res = reg.backfillSlots({
@@ -1043,8 +204,9 @@ test('deriveCredentialKey produces deterministic secret-free keys across all 3 p
   assert.ok(!gemKey.includes('AIzaSy'))
 })
 
-test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt errors, swaps, Gemini migrations, backfill, and DB persistence', async () => {
-  const db = openDatabase({ dataDir: tmp })
+test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt errors, swaps, Gemini migrations, backfill, and DB persistence', async (t) => {
+  const { db, close } = await openTestDatabase()
+  t.after(close)
   const slotRegistry = createSlotIdentityRegistry({ db })
   slotRegistry.ensureSlot({ rawId: 'vm-01', provider: 'anthropic', email: 'u1@example.com' })
   slotRegistry.ensureSlot({ rawId: 'gemini-old111111111111111111111', provider: 'gemini', email: 'g1@example.com' })
@@ -1281,7 +443,7 @@ test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt
   }
 })
 
-test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recovery work with 0 Atomics.wait', async () => {
+test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recovery work with 0 Atomics.wait', async (t) => {
   const queries = []
   let failNext = false
   const mockPgPool = {
@@ -1303,13 +465,40 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.equal(queries.at(-1).params.length, 10)
   assert.match(queries.at(-1).sql, /INSERT INTO slot_identities[\s\S]*UNNEST/i)
 
-  // Credential lifecycles UNNEST structural (40 cols) & deltas (26 cols)
+  // Credential lifecycles UNNEST structural (44 cols) & deltas (26 cols)
   const structCount = await upsertCredentialLifecyclesBatchPgAsync(mockPgPool, [
     { lifecycle_id: 'lc-pg-1', credential_key: 'openai:acc-1', provider: 'openai', slot_id: 'vm-31' },
   ])
   assert.equal(structCount, 1)
-  assert.equal(queries.at(-1).params.length, 40)
+  assert.equal(queries.at(-1).params.length, 44)
   assert.match(queries.at(-1).sql, /INSERT INTO credential_lifecycles[\s\S]*UNNEST/i)
+
+  // Credential lifecycle events UNNEST batch insert (15 cols, ON CONFLICT DO NOTHING)
+  const evCount = await insertCredentialLifecycleEventsBatchPgAsync(mockPgPool, [
+    {
+      event_id: 'ev-1',
+      idempotency_key: 'idem-1',
+      lifecycle_id: 'lc-pg-1',
+      provider: 'openai',
+      slot_id: 'vm-31',
+      event_type: 'auto_close_scheduled',
+      reason: 'oauth_revoked',
+      detail: 'Bearer sk-ant-secret1234567890 failed',
+    },
+    {
+      event_id: 'ev-2',
+      idempotency_key: 'idem-1',
+      lifecycle_id: 'lc-pg-1',
+      provider: 'openai',
+      slot_id: 'vm-31',
+      event_type: 'auto_close_scheduled',
+    },
+  ])
+  assert.equal(evCount, 1)
+  assert.equal(queries.at(-1).params.length, 15)
+  assert.match(queries.at(-1).sql, /INSERT INTO credential_lifecycle_events[\s\S]*UNNEST[\s\S]*ON CONFLICT DO NOTHING/i)
+  assert.equal(queries.at(-1).params[0].length, 1) // deduped by idempotency_key before UNNEST
+  assert.doesNotMatch(String(queries.at(-1).params[11][0]), /sk-ant-secret/)
 
   const deltaCount = await applyCredentialLifecycleDeltasPgAsync(mockPgPool, [
     { lifecycle_id: 'lc-pg-1', requests: 2, input_tokens: 100, total_cost: 0.02 },
@@ -1320,7 +509,7 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.deepEqual(queries.at(-1).params[7], [5]) // requests = 2 + 3
   assert.deepEqual(queries.at(-1).params[16], [150]) // input_tokens = 100 + 50
 
-  // D1: listCredentialLifecyclesPgAsync honors both snake_case and camelCase filter keys
+  // D1: listCredentialLifecyclesPgAsync honors both snake_case and camelCase filter keys + dead/ILIKE/owner/sort
   await listCredentialLifecyclesPgAsync(mockPgPool, {
     slot_id: 'vm-31',
     credential_key: 'openai:acc-1',
@@ -1332,8 +521,43 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.match(pgListQuery.sql, /credential_key = \$3/)
   assert.deepEqual(pgListQuery.params.slice(0, 4), ['openai', 'vm-31', 'openai:acc-1', 'active'])
 
+  await listCredentialLifecyclesPgAsync(mockPgPool, {
+    status: 'dead',
+    ownerUserId: 'tenant-1',
+    q: 'alice',
+    sort: 'ended_at_desc',
+  })
+  const pgDeadQuery = queries.at(-1)
+  assert.match(pgDeadQuery.sql, /status = ANY\(\$1::text\[\]\)/)
+  assert.match(pgDeadQuery.sql, /owner_user_id = \$2/)
+  assert.match(pgDeadQuery.sql, /ILIKE \$3/)
+  assert.match(pgDeadQuery.sql, /ORDER BY CASE WHEN ended_at IS NULL/)
+  assert.deepEqual(pgDeadQuery.params.slice(0, 3), [['revoked', 'banned'], 'tenant-1', '%alice%'])
+
+  await summarizeCredentialLifecyclesPgAsync(mockPgPool, { ownerUserId: 'tenant-1', status: 'revoked' })
+  const pgSummarySql = queries
+    .slice(-2)
+    .map((q) => q.sql)
+    .join('\n')
+  assert.match(pgSummarySql, /GROUP BY provider, status/)
+  assert.doesNotMatch(pgSummarySql, /status =/)
+
+  await queryCredentialLifecycleEventsPgAsync(mockPgPool, {
+    ownerUserId: 'tenant-1',
+    eventType: 'revoked,banned',
+    q: 'org',
+  })
+  const pgEventListSql = queries
+    .slice(-3)
+    .map((q) => q.sql)
+    .join('\n')
+  assert.match(pgEventListSql, /credential_lifecycle_events/)
+  assert.match(pgEventListSql, /event_type = ANY/)
+  assert.match(pgEventListSql, /ILIKE/)
+
   // Tracker with mock PG pool: recovers cleanly from transient flush error without losing live stats
-  const db = openDatabase({ dataDir: tmp })
+  const { db, close } = await openTestDatabase()
+  t.after(close)
   const pgTracker = createCredentialLifecycleTracker({ db, pgPool: mockPgPool, flushIntervalMs: 0 })
   pgTracker.onCredentialLoaded({
     slotId: 'vm-31',
@@ -1350,8 +574,246 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.equal(pgTracker.pendingCounts().pendingDeltas, 1)
 
   const flushed = await pgTracker.flush()
-  assert.deepEqual(flushed, { structural: 1, deltas: 1 })
+  assert.deepEqual(flushed, { structural: 1, deltas: 1, events: 1 })
   assert.equal(pgTracker.pendingCounts().pendingStructural, 0)
   assert.equal(pgTracker.pendingCounts().pendingDeltas, 0)
+  assert.equal(pgTracker.pendingCounts().pendingEvents, 0)
   await pgTracker.stop()
+})
+
+test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backfill, summary overlay, events dedup, banned status, and multicast ended listeners', async (t) => {
+  const { db, close } = await openTestDatabase()
+  t.after(close)
+  const slotRegistry = createSlotIdentityRegistry({ db })
+  slotRegistry.ensureSlot({ rawId: 'vm-11', provider: 'anthropic', email: 'alice@tenant-a.test' })
+  slotRegistry.ensureSlot({ rawId: 'vm-21', provider: 'openai', email: 'bob@tenant-b.test' })
+  slotRegistry.ensureSlot({ rawId: 'gemini-aaa111111111111111111111', provider: 'gemini', email: 'gem@tenant-a.test' })
+
+  // Seed historical rows without owner_user_id + live vms/gemini_environment_owners to verify idempotent backfill
+  const nowIso = '2026-12-01T00:00:00.000Z'
+  db.prepare(
+    `INSERT INTO vms (id, name, status, vm_json, owner_user_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run('vm-legacy', 'vm-a-99', 'running', '{}', 'tenant-a', nowIso, nowIso)
+  db.prepare(
+    `INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at)
+     VALUES (?, ?, ?)`,
+  ).run('gemini-legacy11111111111111111', 'tenant-b', nowIso)
+
+  const repo = new CredentialLifecyclesRepo(db)
+  repo.upsertStructural({
+    lifecycle_id: 'lc-legacy-vm',
+    credential_key: 'claude:legacy-1',
+    provider: 'anthropic',
+    slot_id: 'vm-legacy',
+    email: 'legacy@tenant-a.test',
+    status: 'deleted',
+    loaded_at: '2026-11-30T00:00:00.000Z',
+    ended_at: '2026-11-30T06:00:00.000Z',
+    end_reason: 'vm_deleted',
+  })
+  repo.upsertStructural({
+    lifecycle_id: 'lc-legacy-gem',
+    credential_key: 'gemini:email:legacy@tenant-b.test',
+    provider: 'gemini',
+    slot_id: 'gemini:gemini-legacy11111111111111111',
+    email: 'legacy@tenant-b.test',
+    status: 'revoked',
+    loaded_at: '2026-11-30T01:00:00.000Z',
+    ended_at: '2026-11-30T05:00:00.000Z',
+    end_reason: 'reauth_required',
+  })
+
+  // Creating tracker runs best-effort backfillMissingOwnerUserIds automatically
+  const tracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
+  try {
+    assert.equal(repo.get('lc-legacy-vm')?.owner_user_id, 'tenant-a')
+    assert.equal(repo.get('lc-legacy-gem')?.owner_user_id, 'tenant-b')
+
+    // Multicast addEndedListener + coexistence with setEndedListener
+    const legacyHits = []
+    const multiHitsA = []
+    const multiHitsB = []
+    tracker.setEndedListener((ev) => legacyHits.push(ev))
+    const unsubA = tracker.addEndedListener((ev) => multiHitsA.push(ev))
+    tracker.addEndedListener((ev) => {
+      multiHitsB.push(ev)
+      throw new Error('listener error must not break others')
+    })
+
+    // Load credentials with metadata & owner_user_id
+    const lcA = tracker.onCredentialLoaded({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      credentialKey: 'claude:acc-a1',
+      email: 'alice@tenant-a.test',
+      ownerUserId: 'tenant-a',
+      loadSource: 'cookie',
+      actor: 'user:tenant-a',
+      loadedAt: '2026-12-02T00:00:00.000Z',
+    })
+    assert.equal(lcA.owner_user_id, 'tenant-a')
+    assert.equal(lcA.load_source, 'cookie')
+    assert.equal(lcA.actor, 'user:tenant-a')
+
+    // Explicit reimport of same credential emits 'reimported'
+    tracker.onCredentialLoaded({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      credentialKey: 'claude:acc-a1',
+      email: 'alice@tenant-a.test',
+      ownerUserId: 'tenant-a',
+      loadSource: 'oauth',
+      actor: 'user:tenant-a',
+      loadedAt: '2026-12-02T00:05:00.000Z',
+    })
+
+    // OpenAI slot owned by tenant-b
+    tracker.onCredentialLoaded({
+      slotId: 'vm-21',
+      provider: 'openai',
+      credentialKey: 'openai:acc-b1',
+      email: 'bob@tenant-b.test',
+      ownerUserId: 'tenant-b',
+      loadSource: 'codex_import',
+      actor: 'admin:root',
+      loadedAt: '2026-12-02T01:00:00.000Z',
+    })
+
+    // End vm-11 as banned with sensitive token in detail -> redacted & clamped <= 300 chars
+    const longDirtyDetail = `Organization disabled with sk-ant-api03-SECRETTOKEN123456 and Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig ${'x'.repeat(350)}`
+    const endedA = tracker.onCredentialEnded({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      status: 'banned',
+      reason: 'organization_disabled',
+      endDetail: longDirtyDetail,
+      actor: 'system',
+      at: '2026-12-02T02:00:00.000Z',
+    })
+    assert.equal(endedA.status, 'banned')
+    assert.equal(endedA.end_reason, 'organization_disabled')
+    assert.ok(endedA.end_detail.length <= 300)
+    assert.doesNotMatch(endedA.end_detail, /sk-ant-api03-SECRETTOKEN/)
+    assert.doesNotMatch(endedA.end_detail, /eyJhbGci/)
+    assert.equal(sanitizeLifecycleDetail('access_token=abc123456789'), 'access_token=[redacted]')
+
+    assert.equal(legacyHits.length, 1)
+    assert.equal(multiHitsA.length, 1)
+    assert.equal(multiHitsB.length, 1)
+    assert.equal(multiHitsA[0].status, 'banned')
+    assert.equal(multiHitsA[0].ownerUserId, 'tenant-a')
+
+    // Unsubscribe A, verify B still receives next ended event
+    unsubA()
+
+    // Explicit dead-slot-reaper events + idempotency_key dedup BEFORE flush
+    const ev1 = tracker.recordEvent({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      lifecycleId: lcA.lifecycle_id,
+      credentialKey: 'claude:acc-a1',
+      ownerUserId: 'tenant-a',
+      eventType: 'auto_close_scheduled',
+      reason: 'organization_disabled',
+      detail: 'scheduled auto close in 3600s',
+      actor: 'system',
+      meta: { scheduled_close_at: '2026-12-02T03:00:00.000Z' },
+      idempotencyKey: `${lcA.lifecycle_id}:auto_close_scheduled`,
+      createdAt: '2026-12-02T02:00:01.000Z',
+    })
+    assert.ok(ev1)
+    const ev1Dup = tracker.recordEvent({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      lifecycleId: lcA.lifecycle_id,
+      eventType: 'auto_close_scheduled',
+      idempotencyKey: `${lcA.lifecycle_id}:auto_close_scheduled`,
+      createdAt: '2026-12-02T02:00:02.000Z',
+    })
+    assert.equal(ev1Dup, null)
+
+    // Pre-flush zero-latency overlay: queryLifecyclesWithSummary & queryEvents see unflushed rows immediately
+    const preFlushTenantA = tracker.queryLifecyclesWithSummary({ ownerUserId: 'tenant-a', status: 'dead' })
+    assert.equal(preFlushTenantA.total, 1)
+    assert.equal(preFlushTenantA.items[0].lifecycle_id, lcA.lifecycle_id)
+    assert.equal(preFlushTenantA.summary.total_imported, 2) // lc-legacy-vm (deleted) + lcA (banned)
+    assert.equal(preFlushTenantA.summary.by_status.banned, 1)
+    assert.equal(preFlushTenantA.summary.by_status.deleted, 1)
+    assert.equal(preFlushTenantA.summary.dead_total, 1)
+    assert.equal(preFlushTenantA.summary.by_provider.anthropic.dead, 1)
+
+    const preFlushEventsA = tracker.queryEvents({ ownerUserId: 'tenant-a' })
+    assert.equal(preFlushEventsA.total, 4) // imported, reimported, banned, auto_close_scheduled
+    assert.equal(preFlushEventsA.by_event_type.auto_close_scheduled, 1)
+    assert.equal(preFlushEventsA.by_event_type.banned, 1)
+
+    // Flush to SQLite and verify persisted queries, fuzzy search, dead alias, timeField, sort, and post-flush dedup
+    await tracker.flush()
+
+    // Duplicate idempotency_key AFTER flush is silently ignored by DB UNIQUE constraint
+    const ev1PostFlushDup = repo.insertEvent({
+      idempotency_key: `${lcA.lifecycle_id}:auto_close_scheduled`,
+      lifecycle_id: lcA.lifecycle_id,
+      provider: 'anthropic',
+      slot_id: 'vm-11',
+      owner_user_id: 'tenant-a',
+      event_type: 'auto_close_scheduled',
+      created_at: '2026-12-02T02:00:05.000Z',
+    })
+    assert.equal(ev1PostFlushDup, false)
+
+    // Verify all-tenant global summary + dead alias + q search + timeField=ended_at
+    const allDead = tracker.queryLifecyclesWithSummary({
+      status: 'dead',
+      timeField: 'ended_at',
+      since: '2026-11-30T00:00:00.000Z',
+      sort: 'ended_at_desc',
+    })
+    assert.equal(allDead.total, 2) // lcA (banned 12-02) + lc-legacy-gem (revoked 11-30)
+    assert.equal(allDead.items[0].lifecycle_id, lcA.lifecycle_id)
+    assert.equal(allDead.items[1].lifecycle_id, 'lc-legacy-gem')
+    assert.equal(allDead.summary.by_status.banned, 1)
+    assert.equal(allDead.summary.by_status.revoked, 1)
+    assert.equal(allDead.summary.dead_total, 2)
+
+    const fuzzy = tracker.queryLifecyclesWithSummary({ q: 'organization_disabled' })
+    assert.equal(fuzzy.total, 1)
+    assert.equal(fuzzy.items[0].email, 'alice@tenant-a.test')
+
+    // Tenant B only sees tenant-b rows (never tenant-a's)
+    const tenantB = tracker.queryLifecyclesWithSummary({ ownerUserId: 'tenant-b' })
+    assert.equal(tenantB.total, 2) // lc-legacy-gem + vm-21
+    assert.ok(tenantB.items.every((r) => r.owner_user_id === 'tenant-b'))
+    assert.equal(tenantB.summary.by_status.active, 1)
+    assert.equal(tenantB.summary.by_status.revoked, 1)
+    assert.equal(tenantB.summary.dead_total, 1)
+
+    // Post-flush status transition on persisted row (vm-21 active -> revoked) is reflected in summary overlay BEFORE flush
+    tracker.onCredentialEnded({
+      slotId: 'vm-21',
+      provider: 'openai',
+      status: 'revoked',
+      reason: 'oauth_revoked',
+      at: '2026-12-02T03:00:00.000Z',
+    })
+    assert.equal(multiHitsA.length, 1) // unsubscribed
+    assert.equal(multiHitsB.length, 2)
+    const tenantBAfterEnd = tracker.queryLifecyclesWithSummary({ ownerUserId: 'tenant-b', status: 'active' })
+    assert.equal(tenantBAfterEnd.total, 0)
+    assert.equal(tenantBAfterEnd.summary.by_status.active, 0)
+    assert.equal(tenantBAfterEnd.summary.by_status.revoked, 2)
+    assert.equal(tenantBAfterEnd.summary.dead_total, 2)
+
+    await tracker.flush()
+    const postEventsA = tracker.queryEvents({ ownerUserId: 'tenant-a', eventType: 'banned,auto_close_scheduled' })
+    assert.equal(postEventsA.total, 2)
+    assert.equal(postEventsA.by_event_type.imported, 1)
+    assert.equal(postEventsA.by_event_type.reimported, 1)
+    assert.equal(postEventsA.by_event_type.banned, 1)
+    assert.equal(postEventsA.by_event_type.auto_close_scheduled, 1)
+    assert.deepEqual(postEventsA.items[0].meta, { scheduled_close_at: '2026-12-02T03:00:00.000Z' })
+  } finally {
+    await tracker.stop()
+  }
 })

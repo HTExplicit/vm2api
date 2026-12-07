@@ -1,22 +1,31 @@
 /**
- * Off-main-thread read pool for panel scans (supports both SQLite and PostgreSQL).
+ * Off-main-thread PostgreSQL read pool for panel scans.
  *
- * - SQLite mode: spawns read-only `sqlite-worker.mjs` threads so heavy scans
- *   never stall SSE or HTTP handling on the main thread.
- * - PostgreSQL mode: `readAll()` executes directly on the native async `pg.Pool`;
- *   `usageRead()` runs in `pg-read-worker.mjs` threads sharing `pg-sync-worker`'s
- *   async connection pool, keeping the event loop completely non-blocking.
+ * `readAll()` executes directly on the native async `pg.Pool`;
+ * `usageRead()` runs in `pg-read-worker.mjs` threads sharing `pg-sync-worker`'s
+ * async connection pool, keeping the event loop completely non-blocking.
  */
 import { availableParallelism } from 'node:os'
 import { Worker } from 'node:worker_threads'
 import { sanitizePgParams, translateSqliteToPg } from './pg/sql-compat.mjs'
 
-const sqliteWorkerUrl = new URL('./sqlite-worker.mjs', import.meta.url)
 const pgReadWorkerUrl = new URL('./pg/pg-read-worker.mjs', import.meta.url)
-const READERS = Math.max(1, Math.min(4, availableParallelism() - 1))
+const MAX_READERS = 4
+const EMBEDDED_DEFAULT_READERS = 1
 
-let mode = null // 'sqlite' | 'postgres' | null
-let file = null
+export function resolveReadPoolWorkers({ env = process.env, parallelism = availableParallelism() } = {}) {
+  const raw = env?.VM2API_PG_READ_WORKERS ?? env?.VM2API_DB_READ_WORKERS
+  if (raw != null && String(raw).trim() !== '') {
+    const n = Number.parseInt(String(raw).trim(), 10)
+    if (Number.isFinite(n)) return Math.max(1, Math.min(MAX_READERS, n))
+  }
+  if (String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1') {
+    return EMBEDDED_DEFAULT_READERS
+  }
+  return Math.max(1, Math.min(MAX_READERS, Math.max(1, Number(parallelism) || 1) - 1))
+}
+
+let mode = null // 'postgres' | null
 let pgPoolRef = null
 let readers = []
 let ready = null
@@ -30,25 +39,14 @@ export function usagePoolEnabled() {
   return readers.length > 0
 }
 
-export function startSqlitePool(dbPath) {
-  if (!dbPath) return Promise.resolve()
-  if (mode === 'sqlite' && file === dbPath && ready) return ready
-  stopSqlitePool()
-  mode = 'sqlite'
-  file = dbPath
-  readers = Array.from({ length: READERS }, () => spawnSqliteWorker(dbPath))
-  ready = Promise.all(readers.map((worker) => worker.opened))
-  ready.catch((err) => console.warn('[sqlite-pool]', err?.message || err))
-  return ready
-}
-
 export function startPgReadPool(pgSyncDb, pgPool) {
   if (!pgSyncDb || typeof pgSyncDb.createChannel !== 'function') return Promise.resolve()
   if (mode === 'postgres' && pgPoolRef === pgPool && ready) return ready
   stopSqlitePool()
   mode = 'postgres'
   pgPoolRef = pgPool || null
-  readers = Array.from({ length: READERS }, () => spawnPgReadWorker(pgSyncDb.createChannel()))
+  const workerCount = resolveReadPoolWorkers()
+  readers = Array.from({ length: workerCount }, () => spawnPgReadWorker(pgSyncDb.createChannel()))
   ready = Promise.all(readers.map((worker) => worker.opened))
   ready.catch((err) => console.warn('[pg-read-pool]', err?.message || err))
   return ready
@@ -58,7 +56,6 @@ export function stopSqlitePool() {
   const dying = readers
   readers = []
   mode = null
-  file = null
   pgPoolRef = null
   ready = null
   rr = 0
@@ -77,7 +74,7 @@ export async function usageRead({ kind, method, args = [], mutedErrorClasses = [
   return call(worker, { kind, method, args, mutedErrorClasses })
 }
 
-/** Read-only SQL. Runs natively async on pg.Pool in PG mode, or on a query_only SQLite worker. */
+/** Read-only SQL. Runs natively async on pg.Pool when available, or on a pg-read-worker thread. */
 export async function readAll(sql, params = []) {
   if (mode === 'postgres' && pgPoolRef) {
     const translated = translateSqliteToPg(sql)
@@ -115,17 +112,6 @@ function attachWorkerHandlers(worker, settle) {
   })
 }
 
-function spawnSqliteWorker(dbPath) {
-  const worker = new Worker(sqliteWorkerUrl, { workerData: { path: dbPath } })
-  worker.unref()
-  let settle
-  const opened = new Promise((resolve, reject) => {
-    settle = { resolve, reject }
-  })
-  attachWorkerHandlers(worker, settle)
-  return { worker, opened }
-}
-
 function spawnPgReadWorker(port) {
   const worker = new Worker(pgReadWorkerUrl, {
     workerData: { port },
@@ -151,11 +137,10 @@ function failWorker(worker, err) {
 async function claim() {
   const opening = ready
   const currentReaders = readers
-  const currentFile = file
-  if (!opening) throw new Error('sqlite pool is not started')
+  if (!opening) throw new Error('PostgreSQL read pool is not started')
   await opening
-  if (ready !== opening || readers !== currentReaders || file !== currentFile)
-    throw new Error('sqlite pool changed while waiting')
+  if (ready !== opening || readers !== currentReaders)
+    throw new Error('PostgreSQL read pool changed while waiting')
   const worker = currentReaders[rr % currentReaders.length]
   rr = (rr + 1) % currentReaders.length
   return worker.worker
@@ -163,7 +148,7 @@ async function claim() {
 
 function call(worker, body) {
   if (!readers.some((reader) => reader.worker === worker))
-    return Promise.reject(new Error('sqlite pool changed before query'))
+    return Promise.reject(new Error('PostgreSQL read pool changed before query'))
   const id = ++seq
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject, worker })

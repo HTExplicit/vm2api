@@ -1529,7 +1529,7 @@ test('a SIWC rate limit after a text delta ends the stream on the original slot'
 })
 
 test('a committed overload directs an HTTP retry to a different SIWC account only when it can take the same model', async (t) => {
-  const f = fixture(t)
+  const f = fixture(t, { policy: { weight: 20 } })
   await f.bind()
   slot(f.root, 'b-ordinary')
   slot(f.root, 'b-clone')

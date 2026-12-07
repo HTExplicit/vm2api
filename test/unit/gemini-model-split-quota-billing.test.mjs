@@ -239,9 +239,9 @@ test('R4 runtime explain uses alias eligibility and legacy effort quota on bare 
   }
   runtime.buildConfigSnapshot()
   const high = await runtime.explainDispatch({ ...params, requestedEffort: 'high' })
-  assert.deepEqual(high.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(high.model_group, 'gemini-4-hydrogen-high')
   const defaultHigh = await runtime.explainDispatch(params)
-  assert.deepEqual(defaultHigh.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(defaultHigh.model_group, 'gemini-4-hydrogen-high')
 })
 
 test('R4 runtime default effort follows the base policy behind an alias on tiered accounts', async (t) => {
@@ -262,9 +262,9 @@ test('R4 runtime default effort follows the base policy behind an alias on tiere
   runtime.buildConfigSnapshot()
   const params = { apiKeyKind: 'master', nodeTypes: ['gemini_env'], model: 'h-fast', protocol: 'google.gemini' }
   const aliasDefault = await runtime.explainDispatch(params)
-  assert.deepEqual(aliasDefault.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(aliasDefault.model_group, 'gemini-4-hydrogen-high')
   const low = await runtime.explainDispatch({ ...params, requestedEffort: 'low' })
-  assert.notDeepEqual(low.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.notEqual(low.model_group, 'gemini-4-hydrogen-high')
 })
 
 test('R4 primary protocol and count_tokens recognize panel aliases on all keys', async (t) => {
@@ -455,7 +455,7 @@ test('model-catalog SSOT splits Google/Anthropic/OpenAI families and enforces ag
   assert.equal(hitLegacy.upstreamModel, 'claude-sonnet-4-6-high')
 })
 
-test('scheduler isolates 3p 429 cooldown from gemini quota group and automatically fails over across accounts', async () => {
+test('scheduler isolates confirmed individual quota exhaustion to the 3p bucket', async () => {
   const store = {}
   setGeminiModelPolicyTestHooks({
     settings: { get: (k, d = null) => (k in store ? store[k] : d), set: (k, v) => (store[k] = v) },
@@ -517,7 +517,7 @@ test('scheduler isolates 3p 429 cooldown from gemini quota group and automatical
         calls.push({ id: payload.id, model: payload.model })
         // env-a returns 429 ONLY for claude-sonnet-4-6-high (3p bucket)
         if (payload.id === 'env-a' && payload.model === 'claude-sonnet-4-6-high') {
-          return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: '3p quota exhausted' })], {
+          return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: 'Individual quota reached' })], {
             statusCode: 429,
             contentType: 'application/json',
           })

@@ -69,13 +69,18 @@ import {
   slotUnboundLabel,
 } from '@/lib/vm-kind'
 import {
+  availabilityStateOf,
   claudeTier,
+  isRestrictedSchedule,
   localProxyOptsFromProxy,
   poolStatus,
   proxyNamedLabel,
+  restrictionBadgeText,
   scheduleStateLabel,
   seatTitle,
   type ScheduleStateLabel,
+  vmCredDead,
+  vmManuallyOff,
   vmRequestingCount,
 } from '@/lib/vm-status'
 import {
@@ -87,7 +92,6 @@ import {
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { meQueryOptions } from '@/features/auth/queries'
 import type { GeminiComputerGeo } from '@/features/import/gemini-environments'
@@ -97,6 +101,7 @@ import {
 } from '@/features/import/gemini-identity-section'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   GeminiCreditsBadge,
   GeminiFamilyMiniStrip,
@@ -113,9 +118,9 @@ import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import { HeatQuotaTile } from '@/features/vm/vm-heatmap-matrix'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   emptyZoneCounts,
-  GEMINI_EVIDENCE_ZONES,
   vmWindows,
   type WindowKey,
   type WindowReadout,
@@ -460,14 +465,12 @@ const STATE_STYLE: Record<
   ScheduleStateLabel,
   { cls: string; icon: typeof CircleCheck }
 > = {
-  开: { cls: 'text-muted-foreground font-medium', icon: CircleCheck },
-  受限: { cls: 'text-[color:var(--status-warn)]', icon: TriangleAlert },
-  关: { cls: TERT, icon: CircleOff },
-  不可调度: { cls: 'text-[color:var(--status-bad)]', icon: Ban },
+  可用: { cls: 'text-muted-foreground font-medium', icon: CircleCheck },
+  不可用: { cls: 'text-[color:var(--status-bad)]', icon: Ban },
 }
 
 const STATE_ICON_FG: Partial<Record<ScheduleStateLabel, string>> = {
-  开: 'text-[color:var(--status-ok)]',
+  可用: 'text-[color:var(--status-ok)]',
 }
 
 function geminiSchedSummary(vm: Vm): {
@@ -533,8 +536,8 @@ function geminiSchedSummary(vm: Vm): {
     environment.quota_status?.reset_at
       ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
       : null,
-    '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
-    '5H/7D 优先显示 Gemini 公共窗口的已用比例，缺少窗口时按模型额度估算',
+    '授权状态、模型列表与真实对话属于不同阶段校验；配额按账号已启用模型汇总，API Key 速率限制另计',
+    '5H / 7D 优先展示 Google 官方共享配额窗口已用比例，缺失时按模型配额推算',
   ]
     .filter(Boolean)
     .join('\n')
@@ -555,21 +558,36 @@ function geminiSchedSummary(vm: Vm): {
 }
 
 function SchedCell({ vm }: { vm: Vm }) {
+  const perms = useVmPerms()
   const level = Number(vm.schedule_level)
   const levelOk = Number.isInteger(level) && level >= 1 && level <= 10
   const manual = vm.schedule_level_mode === 'manual'
   const label = scheduleStateLabel(vm)
+  const restricted = isRestrictedSchedule(vm)
+  const restrictLabel = restrictionBadgeText(vm)
+  const manuallyOff = vmManuallyOff(vm)
   const tone = poolStatus(vm)
-  const breaker = label === '受限' && tone.key === 'circuit'
+  const breaker = restricted && tone.key === 'circuit'
   const style = STATE_STYLE[label]
-  const Icon = breaker ? Zap : style.icon
+  const Icon =
+    label === '不可用' && manuallyOff
+      ? CircleOff
+      : breaker
+        ? Zap
+        : restricted
+          ? TriangleAlert
+          : style.icon
   const geminiSummary = geminiSchedSummary(vm)
   const reason = geminiSummary
-    ? geminiSummary.text
-    : label === '受限' || label === '不可调度'
-      ? vm.restriction_text || vm.unschedulable_text || tone.text
-      : label === '关'
-        ? '手动关闭'
+    ? restricted && restrictLabel
+      ? `受限 · ${restrictLabel}`
+      : geminiSummary.text
+    : restricted
+      ? `受限 · ${restrictLabel || tone.text}`
+      : label === '不可用'
+        ? manuallyOff
+          ? '手动关闭'
+          : vm.unschedulable_text || tone.text
         : null
   const reasonTitle = geminiSummary?.title ?? reason ?? undefined
   return (
@@ -577,12 +595,22 @@ function SchedCell({ vm }: { vm: Vm }) {
       <SchedulableSwitch {...vmSchedulableProps(vm)} />
       <span
         className={cn(
-          'inline-flex w-[72px] shrink-0 items-center gap-1 font-semibold',
-          breaker ? 'text-[color:var(--status-caution)]' : style.cls
+          'inline-flex w-[64px] shrink-0 items-center gap-1 font-semibold',
+          label === '不可用' && manuallyOff
+            ? TERT
+            : breaker
+              ? 'text-[color:var(--status-caution)]'
+              : restricted
+                ? 'text-[color:var(--status-warn)]'
+                : style.cls
         )}
+        title={reasonTitle}
       >
         <Icon
-          className={cn('size-3 shrink-0', STATE_ICON_FG[label])}
+          className={cn(
+            'size-3 shrink-0',
+            !restricted && !manuallyOff && STATE_ICON_FG[label]
+          )}
           aria-hidden
         />
         {label}
@@ -612,20 +640,36 @@ function SchedCell({ vm }: { vm: Vm }) {
       </span>
       {reason ? (
         <span
+          data-secondary-status=''
           className={cn(
             'max-w-[180px] min-w-0 flex-1 truncate',
-            label === '关'
+            SEC,
+            label === '不可用' && manuallyOff
               ? TERT
-              : breaker || geminiSummary?.warn
-                ? 'text-[color:var(--status-caution)]'
-                : label === '开' && geminiSummary
-                  ? 'text-muted-foreground'
-                  : style.cls
+              : restricted
+                ? breaker
+                  ? 'text-[color:var(--status-caution)]'
+                  : 'text-[color:var(--status-warn)]'
+                : geminiSummary?.warn
+                  ? 'text-[color:var(--status-caution)]'
+                  : label === '可用' && geminiSummary
+                    ? 'text-muted-foreground'
+                    : style.cls
           )}
           title={reasonTitle}
         >
           {reason}
         </span>
+      ) : null}
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <AutoStopBadge
+          vmId={vm.id}
+          isGemini={Boolean(vm.gemini)}
+          autoStop={vm.auto_stop}
+          canCancel={Boolean(perms.power || perms.admin)}
+          compact
+        />
       ) : null}
     </>
   )
@@ -1507,6 +1551,7 @@ type Agg = {
   unknownQueue: number
   unknownSeats: number
   queued: number
+  restricted: number
   by: Record<VmZone, number>
   top: RowData | null
 }
@@ -1525,6 +1570,7 @@ function aggregate(rows: RowData[]): Agg {
     unknownQueue: 0,
     unknownSeats: 0,
     queued: 0,
+    restricted: 0,
     by: emptyZoneCounts(),
     top: null,
   }
@@ -1541,6 +1587,7 @@ function aggregate(rows: RowData[]): Agg {
     if (r.seatsUsed == null) a.unknownSeats++
     if (r.queue) a.queued++
     a.by[zoneOf(r.vm)]++
+    if (isRestrictedSchedule(r.vm)) a.restricted++
     if (r.spend && (!a.top || r.spend > a.top.spend)) a.top = r
   }
   return a
@@ -1611,7 +1658,6 @@ function SummaryBar({
   ops?: boolean
 }) {
   const pct = aggPct(a)
-  const geminiZones = GEMINI_EVIDENCE_ZONES.filter((z) => a.by[z.key] > 0)
   return (
     <section
       aria-label='全局汇总'
@@ -1624,24 +1670,24 @@ function SummaryBar({
       )}
     >
       <Kpi
-        k={a.gemini ? '账号总数' : '在池'}
+        k='可用'
         v={
-          a.gemini ? (
-            a.n
-          ) : (
-            <>
-              {a.by.pool}
-              <span className='text-muted-foreground'>/{a.n}</span>
-            </>
-          )
+          <>
+            {a.by.available}
+            <span className='text-muted-foreground'>/{a.n}</span>
+          </>
         }
-        x={
+        x={[
+          a.restricted > 0 ? `含受限 ${a.restricted}` : '',
           a.gemini
             ? a.n === a.gemini
-              ? `Gemini ${a.gemini}`
-              : `Gemini ${a.gemini} · 普通槽 ${a.n - a.gemini}`
-            : `受限 ${a.by.restricted} · 关闭 ${a.by.off} · 未使用 ${a.by.none} · 不可调度 ${a.by.dead}`
-        }
+              ? `Google ${a.gemini}`
+              : `Google ${a.gemini} · 其他 ${a.n - a.gemini}`
+            : '',
+          `不可用 ${a.by.unavailable}`,
+        ]
+          .filter(Boolean)
+          .join(' · ')}
       />
       <Kpi
         k='24h 成功率'
@@ -1691,20 +1737,6 @@ function SummaryBar({
         }
         tone={a.queue ? 'text-[color:var(--status-warn)]' : undefined}
       />
-      {geminiZones.length > 0 ? (
-        <div className='flex w-full flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 pt-2 text-xs'>
-          {geminiZones.map(({ key, label, tone, hint }) => (
-            <span
-              key={key}
-              title={hint}
-              className='inline-flex items-center gap-1.5'
-            >
-              <StatusMark tone={{ key, text: label, cls: tone }} />
-              <b className='font-mono tabular-nums'>{a.by[key]}</b>
-            </span>
-          ))}
-        </div>
-      ) : null}
     </section>
   )
 }
@@ -1895,7 +1927,7 @@ export function VmTable({
   const firstColHeaderRef = useRef<HTMLDivElement | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
   const [collapsed, setCollapsed] = useState<ReadonlySet<VmZone>>(
-    () => new Set<VmZone>(['off', 'none', 'dead'])
+    () => new Set<VmZone>(['unavailable'])
   )
 
   useEffect(() => {
@@ -1925,10 +1957,22 @@ export function VmTable({
               ? geminiModelAvailability(r.vm.gemini).availableCount
               : null
         : SORT_VALUE[sort.key]
-    // 无数据永远排在最后，不随方向翻转。
+    // 维持二态强序：可用在前、受限自动沉底，不可用在后；无数据排在同子组末尾。
     return list
       .map((r, i) => ({ r, i, v: f(r) }))
       .sort((a, b) => {
+        const ua = availabilityStateOf(a.r.vm) === 'unavailable'
+        const ub = availabilityStateOf(b.r.vm) === 'unavailable'
+        if (ua !== ub) return ua ? 1 : -1
+        if (!ua) {
+          const ra = isRestrictedSchedule(a.r.vm)
+          const rb = isRestrictedSchedule(b.r.vm)
+          if (ra !== rb) return ra ? 1 : -1
+        } else {
+          const da = vmCredDead(a.r.vm)
+          const db = vmCredDead(b.r.vm)
+          if (da !== db) return da ? 1 : -1
+        }
         if (a.v == null || b.v == null)
           return a.v == null && b.v == null ? a.i - b.i : a.v == null ? 1 : -1
         return sort.dir * (a.v - b.v) || a.i - b.i
@@ -2543,9 +2587,7 @@ export function VmTable({
                       const label = vm.gemini
                         ? poolStatus(vm).text
                         : scheduleStateLabel(vm)
-                      const dim = vm.gemini
-                        ? vm.gemini.auth_state === 'disabled'
-                        : label === '关'
+                      const dim = vmManuallyOff(vm)
                       const detailId = `vm-row-detail-${vm.id}`
                       const max = claudeTier(vm).key === 'max'
                       return (

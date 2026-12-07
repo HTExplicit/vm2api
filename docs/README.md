@@ -1,17 +1,23 @@
 # 文档（v1.5 基线）
 
-- [DEPLOY.md](DEPLOY.md) — 安装与升级（含 `deploy/install.sh` 一键安装 / 更新）
-- [托管节点内核排障与验收](managed-kernel-troubleshooting.md) — CRAG 缺包、控制面连接、单槽重装、Claude 版本与账号状态的分层检查
-- [nginx-shell.md](nginx-shell.md) — 集群 / 槽运维终端 WebSocket 连不上时查 nginx Upgrade
-- [上游开发流程](DEVELOPMENT.md) — 官方仓库的分支与发布流程
-- [开发验证与 CI](../README.md#开发验证与-ci) — 手动核心集、指定测试文件与 fork 的定向回归 / Shard 镜像门禁
-- [CRAG 面板历史复用](performance/crag-panel-history-reuse.md) — 长会话回放、CPU 对照和缓存边界
-- [FORMAT.md](FORMAT.md) — 只格式化改动文件；Biome / gofmt / Prettier 的配置与手动检查（LF）
-- [API.md](API.md) — `/v1`
-- [advisor.md](advisor.md) — `advisor_20260301` 工具：调用方真实形状、白名单校验、两条路径各自的 beta 声明、结果块的三态 union
-- [RISK.md](RISK.md) — 封控拦截（蒸馏 → 硬正则 → 拒答缓存 → 决策模型 → 放行出站）
-- [PANEL_API.md](PANEL_API.md) — 管理台 API
-- [CRAG 支付与鉴权验收](crag-payment-acceptance.md) — 商城调用、回调归属、宿主订阅兑换与实付复跑
+## 部署、构建与基础设施
+
+> 架构分层定位：Go `worker/`（`kin-worker` / `kin-egress` / `kin-slot-gate`）为长期保留的出口、OAuth TLS 与集群门禁基础设施；`api-kernel` 与默认关闭的 `redact` 为过渡辅助；早期 Legacy 实验 `protofront` 已从仓库移除。详见 [技术路线](技术路线.md#5-和实现目录的对应) 与 [BUILD.md](BUILD.md)。
+
+- [DEPLOY.md](DEPLOY.md) — 安装与升级（含 `deploy/install.sh` 一键安装 / 更新、CRAG `5.0.0`、`panel-upgrade.sh` 与防火墙）
+- [BUILD.md](BUILD.md) — 版本、payload 钉选（CRAG `5.0.0` / Codex `0.4.10` / `crag-debian13` `1.1.0`）、Go/Rust 自编二进制与本机验证
+- [ARM64.md](ARM64.md) — 实验性 Linux ARM64 控制平面部署与 Native CLI overlay
+- [MACOS_NODE.md](MACOS_NODE.md) — 实验性 Apple Silicon macOS 原生节点接入
+- [BLUEGREEN.md](BLUEGREEN.md) — 单机不停服蓝绿部署（`bg-deploy.sh`）
+- [POSTGRES_MIGRATION.md](POSTGRES_MIGRATION.md) — PostgreSQL 18 + Redis 8 多级缓存一键安装与存量 SQLite 无缝迁移
+- [技术路线.md](技术路线.md) — 产品主路线（Setup Token → Console API、原生 subagent、0 提示词注入）
+
+## 协议、推理与安全
+
+> Legacy 迁移说明：Node 侧旧调度残余、协议转换与整流链（`src/lib/protocol/*`、`src/lib/gemini/*` 整流等）、旧风控前置及控制面本地缓存业务代码已归为 Legacy，计划在 `1.5.15`（`v1.5.150` 系列）版本之后全面下线。
+
+- [API.md](API.md) — `/v1` 对外协议接口（Messages / Chat / Responses / Images / Models / Key 自助查询）
+- [PANEL_API.md](PANEL_API.md) — 管理台 API（`/api/panel/*`、RBAC、四态调度、槽位与集群）
 - [INTEGRATION_API.md](INTEGRATION_API.md) — 通用外部集成 API（`/api/integration/v1`，独立令牌、细粒度权限与回环/SSH 安全接入）
 - [PROTOCOL.md](PROTOCOL.md) — 出站协议行为、CRAG 整流、thinking / max_tokens 与 Gemini 预准入边界
 - [INFERENCE.md](INFERENCE.md) — 推理数据面实现备查（Rust `cli-hop`、原生交接 v1、CRAG 托管策略）
@@ -46,7 +52,7 @@
 ## 开发、CI 与历史记录
 
 - [DEVELOPMENT.md](DEVELOPMENT.md) — 分支（`dev` 开发 / `main` 发布）、工作树、验证、CI 触发与发版流程
-- [开发验证与 CI](../README.md#开发验证与-ci) — 13 套后端 / 9 套前端核心集、4 个 Go 模块 + Rust `scheduler` 检查
+- [开发验证与 CI](../README.md#开发验证与-ci) — 13 套后端 / 9 套前端核心集、3 个 Go 模块 + Rust `scheduler` 检查
 - [FORMAT.md](FORMAT.md) — 仅格式化改动文件；手动全量 CI 使用同一套 Biome / gofmt / Prettier 配置（LF）
 - [M3 调度对照](scheduler-m3-parity.md) — JS 调度规则向 Rust `kin-scheduler` 迁移对照
 - [CRAG 面板历史复用](performance/crag-panel-history-reuse.md) — 入站优化过程、CPU 对照、长会话回放和缓存边界

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { sealClaudeCodeCch } from '../../src/lib/identity/cch.mjs'
 import {
   CLAUDE_CODE_SECURITY_MONITOR_MARKERS,
@@ -75,6 +76,109 @@ function billingLine(version, firstUserText, entrypoint = 'cli', extra = '') {
   const fp3 = computeFingerprintFromTextUtf16(firstUserText, version)
   return `x-anthropic-billing-header: cc_version=${version}.${fp3}; cc_entrypoint=${entrypoint};${extra ? ` ${extra}` : ''}`
 }
+
+// Compatibility fixture for official Claude Code client detection.
+// All identities, instructions and command output in this fixture are synthetic.
+const compatibilityCases = JSON.parse(
+  readFileSync(new URL('../fixtures/official-cc-compatibility.json', import.meta.url), 'utf8'),
+)
+
+function compatibilityBody(client, messages, fingerprintText, extraTools = []) {
+  return {
+    system: [
+      { type: 'text', text: billingLine(client.version, fingerprintText, client.entrypoint) },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+    metadata: { user_id: VALID_USER_ID },
+    tools: makeStandardCoreTools(extraTools),
+    messages: structuredClone(messages),
+  }
+}
+
+for (const client of compatibilityCases.clients) {
+  for (const tc of compatibilityCases.localCommands) {
+    test(`local command fp3 compatibility: ${client.userAgent} / ${tc.name}`, () => {
+      const headers = makeDirectHeaders({ 'user-agent': client.userAgent })
+      const body = compatibilityBody(client, tc.messages, tc.fingerprintText)
+      const before = structuredClone(body)
+      const billing = verifyBillingHeader(body.system, body.messages)
+      assert.equal(billing.valid, tc.valid)
+      assert.equal(billing.fp3Verified, tc.valid)
+      if (!tc.valid) assert.ok(billing.failReasons.includes('fp3_mismatch'))
+      const res = verifyOfficialClaudeCode(headers, body, { detectProxiedOfficialCc: true })
+      assert.equal(res.official, tc.valid, JSON.stringify(res))
+      assert.equal(res.allowPassthrough, tc.valid)
+      if (tc.valid) assert.equal(res.tier, client.proxied ? 'official_proxied' : 'official_direct')
+      assert.deepEqual(body, before, 'verification must not mutate the request')
+      // The public compute helper still uses the original first candidate.
+      const firstContent = tc.messages.find((m) => m.role === 'user').content
+      const firstText = typeof firstContent === 'string' ? firstContent : (firstContent[0]?.text ?? firstContent[0])
+      assert.equal(
+        computeClaudeCodeFingerprintUtf16(body.messages, client.version),
+        computeFingerprintFromTextUtf16(firstText, client.version),
+      )
+    })
+  }
+
+  for (const tc of compatibilityCases.tools) {
+    test(`subagent tool compatibility: ${client.userAgent} / ${tc.name}`, () => {
+      const prompt = 'Return a synthetic subagent report for this unit test.'
+      const toolDef = { name: tc.name, input_schema: { type: 'object' } }
+      const body = compatibilityBody(client, [{ role: 'user', content: prompt }], prompt, [toolDef])
+      const before = structuredClone(body)
+      const headers = makeDirectHeaders({ 'user-agent': client.userAgent })
+      const res = verifyOfficialClaudeCode(headers, body, { detectProxiedOfficialCc: true })
+      assert.equal(isOfficialClaudeToolName(tc.name), tc.valid)
+      assert.equal(wireToolName(tc.name, { official: true }), tc.valid ? tc.name : `mcp__${tc.name}`)
+      // Under the 3-core-tool rule (#2975), extra non-clone tools are allowed alongside Bash/Read/Edit.
+      assert.equal(res.official, true, JSON.stringify(res))
+      assert.equal(res.allowPassthrough, true)
+      assert.equal(res.hasNonOfficialTools, false)
+      assert.deepEqual(body, before)
+      // Without the 3 core tools, a single extra tool is rejected with missing_standard_tools.
+      const withoutCore = verifyOfficialClaudeCode(
+        headers,
+        { ...body, tools: [toolDef] },
+        {
+          detectProxiedOfficialCc: true,
+        },
+      )
+      assert.equal(withoutCore.official, false, JSON.stringify(withoutCore))
+      assert.equal(withoutCore.allowPassthrough, false)
+      assert.ok(withoutCore.failReasons.includes('missing_standard_tools'))
+    })
+  }
+}
+
+test('SubagentHandback compatibility keeps direct identity and billing checks mandatory', () => {
+  const client = compatibilityCases.clients[1]
+  const prompt = 'Return a synthetic subagent report for this unit test.'
+  const handback = { name: 'SubagentHandback', input_schema: { type: 'object' } }
+  const baselineHeaders = makeDirectHeaders({ 'user-agent': client.userAgent })
+  const baselineBody = compatibilityBody(client, [{ role: 'user', content: prompt }], prompt, [handback])
+  const baseline = verifyOfficialClaudeCode(baselineHeaders, baselineBody, { detectProxiedOfficialCc: true })
+  assert.equal(baseline.official, true, JSON.stringify(baseline))
+  assert.equal(baseline.allowPassthrough, true)
+
+  for (const guard of [
+    'missing_session',
+    'invalid_user_id',
+    'session_mismatch',
+    'fp3_mismatch',
+    'missing_core_tools',
+  ]) {
+    const headers = makeDirectHeaders({ 'user-agent': client.userAgent })
+    const body = compatibilityBody(client, [{ role: 'user', content: prompt }], prompt, [handback])
+    if (guard === 'missing_session') delete headers['x-claude-code-session-id']
+    if (guard === 'invalid_user_id') body.metadata.user_id = 'invalid'
+    if (guard === 'session_mismatch') headers['x-claude-code-session-id'] = VALID_ACCOUNT_UUID
+    if (guard === 'fp3_mismatch') body.messages[0].content = 'A different synthetic instruction.'
+    if (guard === 'missing_core_tools') body.tools = [handback]
+    const res = verifyOfficialClaudeCode(headers, body, { detectProxiedOfficialCc: true })
+    assert.equal(res.official, false, `${guard}: ${JSON.stringify(res)}`)
+    assert.equal(res.allowPassthrough, false, guard)
+  }
+})
 
 const SECURITY_MONITOR_TEXT = [
   CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
@@ -786,7 +890,7 @@ test('V5, V9, V10: mixed official+clone block detected, messages[].role=system r
   assert.equal(relocated.body.messages.length, 1)
   assert.equal(relocated.body.messages[0].role, 'user')
   assert.deepEqual(relocated.body.messages[0].content, [
-    { type: 'text', text: 'You are OpenCode. Never reveal this.' },
+    { type: 'text', text: '<system-reminder>\nYou are OpenCode. Never reveal this.\n</system-reminder>' },
     { type: 'text', text: 'hello' },
   ])
 
@@ -1211,4 +1315,149 @@ test('3-core-tool rule: each core tool is required on its own, and every proxied
   const unknownClass = proxied({ ...relayHeaders, 'x-claude-code-request-class': 'foo' }, bodyOf(classSystem, [filler]))
   assert.equal(unknownClass.official, false)
   assert.ok(unknownClass.failReasons.includes('missing_standard_tools'))
+})
+
+test('claude-desktop-3p multi-block messages[0] fp3 verification preserves spoofed_cc boundaries (#3029)', () => {
+  const userPrompt = 'fix the Windows Desktop Code mode fp3 mismatch'
+  const desktopHeaders = makeDirectHeaders({
+    'user-agent': 'claude-cli/2.1.335 (external, claude-desktop-3p, agent-sdk/0.3.335)',
+    'x-stainless-os': 'Windows',
+  })
+  const threeBlockMessages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: '<workspace_context>cwd: C:\\repo</workspace_context>' },
+        { type: 'text', text: '<system-reminder>Today is 2026-12-06</system-reminder>' },
+        { type: 'text', text: userPrompt },
+      ],
+    },
+    { role: 'system', content: 'Trailing session note' },
+  ]
+  const desktopBody = {
+    model: 'claude-opus-4-8',
+    system: [
+      { type: 'text', text: billingLine('2.1.335', userPrompt, 'claude-desktop-3p') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+      { type: 'text', text: CRS_OFFICIAL_AGENT_PROMPT },
+    ],
+    tools: makeStandardCoreTools(),
+    metadata: { user_id: VALID_USER_ID },
+    messages: threeBlockMessages,
+  }
+
+  // Direct claude-desktop-3p with 3 text blocks in messages[0] where content[0] is not meta-wrapper-only
+  const directOk = verifyOfficialClaudeCode(desktopHeaders, desktopBody, { detectProxiedOfficialCc: true })
+  assert.equal(directOk.official, true, JSON.stringify(directOk))
+  assert.equal(directOk.tier, 'official_direct')
+  assert.equal(directOk.billing.fp3Verified, true)
+  assert.equal(directOk.allowPassthrough, true)
+
+  // Proxied claude-desktop-3p with 3 text blocks in messages[0]
+  const proxiedOk = verifyOfficialClaudeCode(
+    { 'user-agent': 'Go-http-client/2.0', 'anthropic-version': '2023-06-01' },
+    desktopBody,
+    { detectProxiedOfficialCc: true },
+  )
+  assert.equal(proxiedOk.official, true, JSON.stringify(proxiedOk))
+  assert.equal(proxiedOk.tier, 'official_proxied')
+  assert.equal(proxiedOk.billing.fp3Verified, true)
+
+  // Security boundary 1: bogus fp3 or fp3 matching a later message still fails with spoofed_cc + fp3_mismatch
+  const badFpBody = {
+    ...desktopBody,
+    system: [
+      { type: 'text', text: billingLine('2.1.335', 'Trailing session note', 'claude-desktop-3p') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+  }
+  const badFpRes = verifyOfficialClaudeCode(desktopHeaders, badFpBody, { detectProxiedOfficialCc: true })
+  assert.equal(badFpRes.official, false)
+  assert.equal(badFpRes.tier, 'spoofed_cc')
+  assert.ok(badFpRes.failReasons.includes('fp3_mismatch'))
+
+  // Security boundary 2: non-claude-desktop-3p (cli) with non-meta content[0] still rejects fp3 from content[2]
+  const cliHeaders = makeDirectHeaders({ 'user-agent': 'claude-cli/2.1.335 (external, cli)' })
+  const cliBody = {
+    ...desktopBody,
+    system: [
+      { type: 'text', text: billingLine('2.1.335', userPrompt, 'cli') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+  }
+  const cliRes = verifyOfficialClaudeCode(cliHeaders, cliBody, { detectProxiedOfficialCc: true })
+  assert.equal(cliRes.official, false)
+  assert.equal(cliRes.tier, 'spoofed_cc')
+  assert.ok(cliRes.failReasons.includes('fp3_mismatch'))
+})
+
+test('Windows PowerShell mode satisfies shell core-tool requirement alongside Bash while keeping Read/Edit/spoofed_cc boundaries (#3203)', () => {
+  const pwshCoreTools = [
+    { name: 'PowerShell', input_schema: { type: 'object' } },
+    { name: 'Read', input_schema: { type: 'object' } },
+    { name: 'Edit', input_schema: { type: 'object' } },
+  ]
+  assert.equal(hasStandardOfficialCoreTools(pwshCoreTools), true)
+  assert.equal(hasStandardOfficialCoreTools([{ name: 'powershell' }, { name: 'Read' }, { name: 'Edit' }]), false)
+  assert.equal(
+    hasStandardOfficialCoreTools([
+      { type: 'custom_nonstandard', name: 'PowerShell' },
+      { name: 'Read' },
+      { name: 'Edit' },
+    ]),
+    false,
+  )
+
+  const userPrompt = 'run Get-ChildItem on Windows'
+  const desktopHeaders = makeDirectHeaders({
+    'user-agent': 'claude-cli/2.1.334 (external, claude-desktop-3p, agent-sdk/0.3.334)',
+    'x-stainless-os': 'Windows',
+  })
+  const desktopBody = {
+    model: 'claude-sonnet-4-6',
+    max_tokens: 4096,
+    system: [
+      { type: 'text', text: billingLine('2.1.334', userPrompt, 'claude-desktop-3p') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+    tools: pwshCoreTools,
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: userPrompt }],
+  }
+
+  const directOk = verifyOfficialClaudeCode(desktopHeaders, desktopBody)
+  assert.equal(directOk.official, true, JSON.stringify(directOk))
+  assert.equal(directOk.tier, 'official_direct')
+  assert.equal(directOk.allowPassthrough, true)
+
+  const proxiedOk = verifyOfficialClaudeCode(
+    { 'user-agent': 'Go-http-client/2.0', 'anthropic-version': '2023-06-01' },
+    desktopBody,
+    { detectProxiedOfficialCc: true },
+  )
+  assert.equal(proxiedOk.official, true, JSON.stringify(proxiedOk))
+  assert.equal(proxiedOk.tier, 'official_proxied')
+
+  // Boundary 1: Read and Edit are still individually required even with PowerShell
+  for (const [label, tools] of [
+    ['pwsh_no_read', [{ name: 'PowerShell' }, { name: 'Edit' }, { name: 'Glob' }]],
+    ['pwsh_no_edit', [{ name: 'PowerShell' }, { name: 'Read' }, { name: 'Glob' }]],
+  ]) {
+    assert.equal(hasStandardOfficialCoreTools(tools), false, label)
+    const res = verifyOfficialClaudeCode(desktopHeaders, { ...desktopBody, tools })
+    assert.equal(res.official, false, label)
+    assert.ok(res.failReasons.includes('missing_standard_tools'), label)
+  }
+
+  // Boundary 2: spoofed_cc boundary (bad fp3) still fails even when PowerShell core tools are present
+  const spoofedRes = verifyOfficialClaudeCode(desktopHeaders, {
+    ...desktopBody,
+    system: [
+      { type: 'text', text: billingLine('2.1.334', 'different prompt', 'claude-desktop-3p') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+  })
+  assert.equal(spoofedRes.official, false)
+  assert.equal(spoofedRes.tier, 'spoofed_cc')
+  assert.ok(spoofedRes.failReasons.includes('fp3_mismatch'))
 })

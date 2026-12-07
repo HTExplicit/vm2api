@@ -2,9 +2,8 @@
  * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
-import crypto from 'node:crypto'
+import crypto, { createHash } from 'node:crypto'
 import path from 'node:path'
-import { createHash } from 'node:crypto'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
@@ -116,7 +115,6 @@ import {
 import { clientIp } from '../pool/sticky-router.mjs'
 import { holdOpenAIAccount } from '../pool/openai-account-runtime.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
-import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
 import { queueAllowedByHeaders } from './queue-hint.mjs'
 import {
   SchedulerApiError,
@@ -592,6 +590,59 @@ function deterministicUuidFromSeed(seed) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
 }
 
+function parseRetryAfterSec(headers) {
+  const retryHdr = Number(headers?.['retry-after'] ?? headers?.['Retry-After'])
+  return Number.isFinite(retryHdr) && retryHdr > 0 ? Math.max(1, Math.ceil(retryHdr)) : undefined
+}
+
+function persistCodexSlotFailure(
+  projectRoot,
+  vmId,
+  result,
+  cls,
+  rt = null,
+  { lifecycleTracker = null, deadSlotReapConfig = null } = {},
+) {
+  if (!projectRoot || !vmId || !cls) return
+  const status = Number(result?.status) || 0
+  const desc = result?.body?.error?.message || result?.body?.error?.code || result?.error || null
+  if (cls.grantDead) {
+    try {
+      persistCodexCredentialState(projectRoot, vmId, { error: 'oauth_revoked' })
+      markCodexGrantDead(projectRoot, vmId, { description: desc, status }, { lifecycleTracker, deadSlotReapConfig })
+      rt?.enqueueTelemetry?.([
+        {
+          node_key: formatNodeKey('codex_vm', vmId),
+          schedulable: false,
+          unschedulable_reason: 'oauth_revoked',
+        },
+      ])
+    } catch {}
+    return
+  }
+  if (cls.organizationDisabled) {
+    try {
+      markUnschedulable(
+        projectRoot,
+        vmId,
+        'organization_disabled',
+        {
+          message: desc ? String(desc).slice(0, 300) : null,
+          upstream: status || null,
+        },
+        { lifecycleTracker, deadSlotReapConfig, actor: 'system' },
+      )
+      rt?.enqueueTelemetry?.([
+        {
+          node_key: formatNodeKey('codex_vm', vmId),
+          schedulable: false,
+          unschedulable_reason: 'organization_disabled',
+        },
+      ])
+    } catch {}
+  }
+}
+
 function buildCodexFailureReport(result) {
   const httpStatus = Number(result?.status) || 0
   const code = String(result?.body?.error?.code || result?.error_code || result?.error || '').trim()
@@ -828,10 +879,8 @@ export async function handleCodexProtocol({
   siwc = null,
   siwcOverloadRetries = null,
 }) {
-  const pfMode = protoFrontMode()
   const codex = normalizeCodexRouting(routing.codex)
-  const allowed =
-    pfMode === 'go' && protocol === 'google.gemini' ? { ok: true } : isCodexProtocolAllowed(protocol, { codex })
+  const allowed = isCodexProtocolAllowed(protocol, { codex })
   if (!allowed.ok) {
     stats.errors++
     logBag.via = 'codex-kernel'
@@ -857,89 +906,8 @@ export async function handleCodexProtocol({
     const replay = codexViewOfResponsesHistory(ctx.body)
     if (replay !== ctx.body) ctx = { ...ctx, body: replay }
   }
-  let pfCompile = null
-  if (pfMode === 'go') {
-    try {
-      pfCompile = await compileWithProtoFront({
-        cfg: cfg || { paths: { project: projectRoot } },
-        inboundProtocol: protocol,
-        targetFamily: 'codex_kernel',
-        reqPath: ctx.path,
-        headers: req.headers,
-        body: ctx.body,
-        routing,
-        routeModel: ctx.body?.model || '',
-        routeStream:
-          protocol === 'google.gemini' ? String(ctx?.path || '').includes(':streamGenerateContent') : undefined,
-      })
-      if (pfCompile) {
-        logBag.hop_meta = {
-          ...logBag.hop_meta,
-          proto_front: {
-            mode: pfCompile.mode || null,
-            decision: pfCompile.decision || null,
-            stripped_fields: pfCompile.stripped_fields || [],
-          },
-        }
-      }
-    } catch (err) {
-      logBag.hop_meta = { ...logBag.hop_meta, proto_front_error: err?.code || err?.message || 'error' }
-    }
-  } else if (pfMode === 'shadow') {
-    void compileWithProtoFront({
-      cfg: cfg || { paths: { project: projectRoot } },
-      inboundProtocol: protocol,
-      targetFamily: 'codex_kernel',
-      reqPath: ctx.path,
-      headers: req.headers,
-      body: ctx.body,
-      routing,
-      routeModel: ctx.body?.model || '',
-    })
-      .then((shadowRes) => {
-        logBag.hop_meta = {
-          ...logBag.hop_meta,
-          proto_front_shadow: { ok: shadowRes?.ok === true, mode: shadowRes?.mode, decision: shadowRes?.decision },
-        }
-      })
-      .catch(() => {})
-  }
   const alias = resolveGptSpeedAlias(ctx.body?.model, { allowSiwc: true })
-  let converted
-  if (pfMode === 'go' && pfCompile) {
-    if (alias.kind === 'unavailable') {
-      converted = { ok: false, code: alias.reason === 'base_disabled' ? 'model_disabled' : alias.errorCode }
-    } else if (!pfCompile.ok) {
-      stats.errors++
-      logBag.via = 'codex-kernel'
-      logBag.error_code = pfCompile.code || 'codex_convert_failed'
-      return json(
-        res,
-        pfCompile.status || 400,
-        pfCompile.error_body || {
-          error: {
-            type: 'invalid_request_error',
-            code: logBag.error_code,
-            message: 'request could not be converted to Codex Responses',
-          },
-        },
-      )
-    } else {
-      const goBody = pfCompile.outbound_body
-      if (alias.kind === 'tier') {
-        const parts = String(goBody.model || '')
-          .trim()
-          .split('/')
-          .filter(Boolean)
-        if (parts.length) parts[parts.length - 1] = alias.base
-        goBody.model = parts.join('/')
-        goBody.service_tier = alias.service_tier
-      }
-      converted = { ok: true, converted: pfCompile.mode !== 'passthrough', body: goBody }
-    }
-  } else {
-    converted = toCodexResponses(protocol, ctx.body, codex.convert, alias)
-  }
+  const converted = toCodexResponses(protocol, ctx.body, codex.convert, alias)
   if (!converted.ok) {
     stats.errors++
     logBag.via = 'codex-kernel'
@@ -1057,9 +1025,6 @@ export async function handleCodexProtocol({
     protocol === 'google.gemini'
       ? String(ctx?.path || '').includes(':streamGenerateContent')
       : isClientStream(inbound || ctx.body, req.headers) && ctx.body?.stream !== false
-  const useGoEgress =
-    pfMode === 'go' &&
-    (protocol === 'anthropic.messages' || protocol === 'google.gemini' || (protocol === 'openai.completions' && stream))
   const inboundSession = sessionFrom(req, converted.body)
   const sessionMode = outboundSessionMode(routing)
   const wsChainSessionId = String(req._responsesWsChainSessionId || '').trim()
@@ -1757,7 +1722,7 @@ export async function handleCodexProtocol({
             if (seen) streamedUsage = mergeUsage(streamedUsage, seen)
             const imageGen = imageGenUsageFromSseLine(line)
             if (imageGen) streamedImageUsage = imageGen
-            if (!stream || useGoEgress) {
+            if (!stream) {
               chunks.push(line)
               return
             }
@@ -2055,17 +2020,6 @@ export async function handleCodexProtocol({
         })
 
         if (!stream) {
-          if (useGoEgress) {
-            const tc = await transcodeWithProtoFront({
-              cfg: cfg || { paths: { project: projectRoot } },
-              upstreamProtocol: 'openai.responses',
-              inboundProtocol: protocol,
-              model: converted.body.model,
-              stream: false,
-              payload: chunks.join(''),
-            })
-            if (tc?.ok && tc.body) return json(res, 200, JSON.parse(tc.body))
-          }
           if (protocol === 'openai.responses' && result.body?.status === 'incomplete')
             return json(res, 200, result.body)
           let assembledOut
@@ -2092,19 +2046,6 @@ export async function handleCodexProtocol({
             })
           }
           return json(res, 200, assembledOut)
-        }
-        if (useGoEgress) {
-          const tc = await transcodeWithProtoFront({
-            cfg: cfg || { paths: { project: projectRoot } },
-            upstreamProtocol: 'openai.responses',
-            inboundProtocol: protocol,
-            model: converted.body.model,
-            stream: true,
-            payload: chunks.join(''),
-          })
-          if (!res.headersSent) writeSSEHeaders(res)
-          if (tc?.ok && tc.body) res.write(tc.body)
-          return res.end()
         }
         if (!res.headersSent) writeSSEHeaders(res)
         return res.end()
@@ -2801,7 +2742,7 @@ export async function handleCodexSearch({
     listVms(projectRoot)
       .filter(isCodexVm)
       .filter((item) => liveCodexAdmissionBlock(projectRoot, item.id, routing, true) ||
-        !vmMatchesOwnerScope(item, preCheck.owner) || !keyAllowsVm(preCheck.scope, item))
+        !vmMatchesOwnerScope(item, preCheck.owner) || (!isSearchManagedPool && !keyAllowsVm(preCheck.scope, item)))
       .map((item) => formatNodeKey('codex_vm', item.id)),
   )
   const gone = clientGoneSignal(req, res)

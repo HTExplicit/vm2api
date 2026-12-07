@@ -5,6 +5,7 @@ import { codexQuotaDisplayVm } from '@/lib/codex-quota-display'
 import { fmtNum, fmtUsd, usedPctOf } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
 import { cn } from '@/lib/utils'
+import { isRestrictedSchedule } from '@/lib/vm-status'
 import { vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
 import {
   Tooltip,
@@ -31,7 +32,8 @@ const HEADROOM_BUCKETS: { label: string; color: string }[] = [
 type Pulse = {
   total: number
   counts: Record<VmZone, number>
-  /** 已探测槽位的 7d 余量，按 20% 一档分桶。 */
+  restricted: number
+  /** 有票槽位的 7d 余量，按 20% 一档分桶。 */
   headroom: number[]
   headroomMedian: number | null
   todayCost: number
@@ -47,6 +49,7 @@ type Pulse = {
 
 function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
   const counts = emptyZoneCounts()
+  let restricted = 0
   const headroom = [0, 0, 0, 0, 0]
   const remains: number[] = []
   let todayCost = 0
@@ -60,6 +63,7 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
 
   for (const vm of vms) {
     counts[zoneOf(vm)] += 1
+    if (isRestrictedSchedule(vm)) restricted += 1
     const quota = codexQuotaDisplayVm(vm)
     if (vm.has_token && windowProbed(quota, '7d')) {
       const remain = Math.max(0, 100 - usedPctOf(quota, '7d'))
@@ -93,6 +97,7 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
   return {
     total: vms.length,
     counts,
+    restricted,
     headroom,
     headroomMedian,
     todayCost,
@@ -213,6 +218,9 @@ export function FleetPulse({
                   <span className='tabular-nums'>{pulse.counts[z.key]}</span>
                   <span className='font-medium text-muted-foreground'>
                     {z.label}
+                    {z.key === 'available' && pulse.restricted > 0
+                      ? `（含受限 ${pulse.restricted}）`
+                      : ''}
                   </span>
                 </button>
               </TooltipTrigger>

@@ -8,7 +8,7 @@ import net from 'node:net'
 import { buildRouting, buildVmDetail } from '../../src/lib/admin/panel-api.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 import { mergeCodexRuntimeIntoVm, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
@@ -216,11 +216,10 @@ test('routing persistence rejects invalid bot URLs before applying other changes
 })
 
 test('successful model access clears its denial without promoting a Pro account to Max', async () => {
-  const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
   const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-model-tier-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const { db, close } = await openTestDatabase({ global: true })
   const quota = new AccountQuota({ db })
   quota.ensure({ account_id: 'pro-account' })
   quota.setAccountTier('pro-account', 'pro')
@@ -247,7 +246,7 @@ test('successful model access clears its denial without promoting a Pro account 
   } finally {
     ctx.poolScheduler?.stopMaintenance()
     await ctx.poolScheduler?.maintenanceFlight
-    closeDatabase()
+    await close()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -1074,8 +1073,8 @@ test('daily_session_gate: loadRoutingConfig normalizes, persistRoutingPatch deep
   assert.deepEqual(built.data.quota.daily_session_gate, loaded.quota.daily_session_gate)
 
   // 2. persistRoutingPatch deep-merges partial daily_session_gate patches and reloads dailySessionGate
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase()
+  t.after(close)
   let routingConfig = loaded
   const dailySessionGate = createDailySessionGate({ getRoutingConfig: () => routingConfig, db })
   const runtime = createRoutingRuntime({
@@ -1214,8 +1213,8 @@ test('PATCH /api/panel/vms/:id daily_session_limit override (null/0/N, Codex for
   fs.writeFileSync(path.join(root, 'vms', 'vm-claude-1.json'), JSON.stringify(claudeVm))
   fs.writeFileSync(path.join(root, 'vms', 'vm-codex-1.json'), JSON.stringify(codexVm))
 
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase()
+  t.after(close)
 
   const routingConfig = {
     quota: {
@@ -1267,7 +1266,10 @@ test('PATCH /api/panel/vms/:id daily_session_limit override (null/0/N, Codex for
   assert.equal(d0.daily_sessions.blocked, true)
   assert.equal(d0.daily_sessions.tier_key, 'pro')
   assert.equal(d0.daily_sessions.source, 'tier')
-  assert.equal(d0.schedule_state, 'restricted')
+  assert.equal(d0.availability_state, 'available')
+  assert.equal(d0.restricted, true)
+  assert.equal(d0.schedule_state, 'on')
+  assert.ok(d0.restrict_reasons.includes('new_sessions_blocked'))
   assert.equal(d0.restriction_scope, 'new_session')
   assert.equal(d0.restriction_reason, 'daily_session_limit')
   assert.equal(d0.restriction_text, '今日新会话上限')
@@ -1524,11 +1526,11 @@ test('P4: persistRoutingPatch serializes concurrent patches in FIFO order and av
 })
 
 test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine is postgres', async (t) => {
-  const { openDatabase, closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
+  const { getDb } = await import('../../src/lib/db/database.mjs')
   const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-pg2-init-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const { db, close } = await openTestDatabase({ global: true })
   const quota = new AccountQuota({ db })
   const origEngine = db.engine
   let attemptsCleanupRan = false
@@ -1554,7 +1556,7 @@ test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine
     db.engine = origEngine
     ctx.poolScheduler?.stopMaintenance()
     await ctx.poolScheduler?.maintenanceFlight
-    closeDatabase()
+    await close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -1570,12 +1572,12 @@ test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine
 })
 
 test('issue #2201: PoolScheduler.startMaintenance defers initial tick and initPoolRuntime honors startMaintenance=false', async (t) => {
-  const { openDatabase, closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
+  const { getDb } = await import('../../src/lib/db/database.mjs')
   const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-2201-maint-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const { db, close } = await openTestDatabase({ global: true })
   const quota = new AccountQuota({ db })
   const origEngine = db.engine
   const schedulers = []
@@ -1585,7 +1587,7 @@ test('issue #2201: PoolScheduler.startMaintenance defers initial tick and initPo
       s?.stopMaintenance?.()
       await s?.maintenanceFlight
     }
-    closeDatabase()
+    await close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 

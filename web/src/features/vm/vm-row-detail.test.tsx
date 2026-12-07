@@ -109,14 +109,14 @@ beforeEach(() => {
 })
 
 describe('VM row detail layout', () => {
-  it('opens with the detail link and omits repeated account metadata', () => {
+  it('opens with the account status and detail link without duplicating the metadata section', () => {
     const html = render({
       email: 'sample@example.test',
       node_name: 'Example host',
       seats_max: 2,
     })
     expect(html).not.toContain('aria-label="账号信息"')
-    expect(html).not.toContain('sample@example.test')
+    expect(html.match(/sample@example\.test/g)).toHaveLength(1)
     expect(html).not.toContain('Example host')
     expect(html).not.toContain('席位占用')
     expect(html).not.toContain('当前内核')
@@ -367,14 +367,17 @@ describe('VM row quota integration', () => {
 
   it.each([
     {
-      schedule_state: 'restricted',
+      schedule_state: 'on',
+      availability_state: 'available',
+      restricted: true,
       restriction_text: '人工 5H 上限',
-      label: '调度受限：人工 5H 上限',
+      label: '调度可用：人工 5H 上限',
     },
     {
       schedule_state: 'unschedulable',
+      availability_state: 'unavailable',
       unschedulable_text: '凭证需要恢复',
-      label: '调度不可调度：凭证需要恢复',
+      label: '调度不可用：凭证需要恢复',
     },
   ] as const)(
     'keeps the $schedule_state scheduling explanation beside the quota windows',

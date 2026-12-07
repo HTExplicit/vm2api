@@ -5,6 +5,11 @@ import { resetCountdown } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
 import { cn } from '@/lib/utils'
+import {
+  isRestrictedSchedule,
+  restrictionBadgeText,
+  vmManuallyOff,
+} from '@/lib/vm-status'
 import { vmCostLedger } from '@/lib/vm-usage'
 import { CodexCreditSummary } from '@/features/vm/codex-credit-summary'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -23,7 +28,6 @@ import {
 import {
   bladeState,
   vmWindows,
-  zoneOf,
   type WindowReadout,
 } from '@/features/vm/vm-rack-model'
 
@@ -107,6 +111,8 @@ export const VmUnit = memo(function VmUnit({
     : state === 'dead'
       ? vm.unschedulable_text || NOTE.dead
       : NOTE[state]
+  const restricted = isRestrictedSchedule(vm)
+  const restrictedLabel = restrictionBadgeText(vm)
   const cardInteract = onToggleSelect
     ? {
         onClick: (e: MouseEvent<HTMLElement>) => {
@@ -142,7 +148,7 @@ export const VmUnit = memo(function VmUnit({
         isOps &&
           state === 'dead' &&
           'bg-[color:color-mix(in_oklch,var(--status-bad-bg)_28%,var(--card))]',
-        zoneOf(vm) === 'off' && 'opacity-80',
+        vmManuallyOff(vm) && 'opacity-80',
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
       {...cardInteract}
@@ -183,6 +189,15 @@ export const VmUnit = memo(function VmUnit({
             theme={theme}
             className='flex-wrap'
           />
+        </div>
+      ) : restricted && state !== 'dead' ? (
+        <div className='col-span-2 min-w-0'>
+          <span
+            className='inline-flex max-w-full items-center truncate rounded bg-[color:var(--status-caution-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[color:var(--status-caution)]'
+            title={`受限 · ${restrictedLabel || '受限'}`}
+          >
+            受限 · {restrictedLabel || '受限'}
+          </span>
         </div>
       ) : null}
       {state === 'live' && windows.length > 0 ? (

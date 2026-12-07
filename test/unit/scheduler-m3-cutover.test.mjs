@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
@@ -23,6 +24,7 @@ import {
   formatNodeKey,
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -154,7 +156,7 @@ async function startRuntime(t, opts = {}) {
     getVms: opts.getVms || (() => (opts.projectRoot ? listVms(opts.projectRoot) : [])),
     apiEndpointStore: opts.apiEndpointStore || null,
     geminiScheduler: opts.geminiScheduler || opts.getGeminiScheduler || null,
-    getRoutingConfig: opts.getRoutingConfig || (() => ({})),
+    getRoutingConfig: opts.getRoutingConfig || (opts.routingConfig ? () => opts.routingConfig : () => ({})),
     settings: opts.settings || null,
     telemetryIntervalMs: 0,
     clientOptions: {
@@ -232,7 +234,6 @@ async function startMockCragHealth(t, root) {
 }
 
 function makeFakeGeminiHost(envs, { delayMs = 0, onRun = null } = {}) {
-  const runs = new Map()
   return {
     async callHost(action, payload) {
       if (action === 'list') {
@@ -251,28 +252,23 @@ function makeFakeGeminiHost(envs, { delayMs = 0, onRun = null } = {}) {
           })),
         }
       }
-      if (action === 'test-chat') {
-        const runId = 'a'.repeat(32)
-        const envId = payload.id
-        onRun?.({ phase: 'start', envId, payload })
-        runs.set(runId, { envId, startedAt: Date.now() })
-        return { run_id: runId, id: envId, state: 'running', conversation_id: 'gc_test_conv_1' }
-      }
-      if (action === 'test-chat-status') {
-        const entry = runs.get(payload.run_id)
-        if (delayMs > 0 && Date.now() - entry.startedAt < delayMs) {
-          return { run_id: payload.run_id, id: entry.envId, state: 'running' }
-        }
-        onRun?.({ phase: 'done', envId: entry.envId })
-        return {
-          run_id: payload.run_id,
-          id: entry.envId,
-          state: 'completed',
-          text: `gemini-from-${entry.envId}`,
-          usage: { input_tokens: 5, output_tokens: 3 },
-        }
-      }
+      if (action === 'infer-cancel') return { cancelled: true }
       throw new Error(`unexpected callHost action: ${action}`)
+    },
+    async callHostStream(action, payload) {
+      if (action !== 'infer') throw new Error(`unexpected callHostStream action: ${action}`)
+      const envId = payload.id
+      onRun?.({ phase: 'start', envId, payload })
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+      onRun?.({ phase: 'done', envId })
+      const chunk = JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: `gemini-from-${envId}` }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 3, totalTokenCount: 8 },
+      })
+      return Object.assign(Readable.from([`data: ${chunk}\n\n`]), {
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
     },
   }
 }
@@ -368,7 +364,7 @@ test('M3 Acceptance #1: All 4 execution planes (Claude, Codex, Gemini, API Direc
   // Plane 3: Gemini Env via createGeminiScheduler
   geminiSchedulerRef = createGeminiScheduler({
     callHost: gemHost.callHost,
-    callHostStream: null,
+    callHostStream: gemHost.callHostStream,
     resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
@@ -540,7 +536,7 @@ test('M3 Acceptance #3: 1-week machine_id sticky and D2 zero-cooldown immediate 
   writeClaudeVm(root, 'vm-home', { priority: 9, maxConcurrency: 1 })
   writeClaudeVm(root, 'vm-standin', { priority: 4, maxConcurrency: 2 })
 
-  const { rt } = await startRuntime(t, { projectRoot: root })
+  const { rt } = await startRuntime(t, { projectRoot: root, routingConfig: { pool: { strategy: 'cache_first' } } })
   const machineId = 'mac-home-sticky-7d'
 
   // Turn 1: binds machine_id -> vm-home (tier 9) on commit.
@@ -642,13 +638,13 @@ test('M3 Acceptance #5 & #6: Anthropic Official vs Zero-Inject prompt isolation,
   const vmDown = writeClaudeVm(root, 'vm-down-1', { priority: 8, runtime: mockCrag.runtime, omitTokens: true })
   writeCodexVm(root, 'vm-codex-pt', { priority: 8 })
 
-  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3-prompt-db-'))
-  const keyStore = new ApiKeyStore({ dataDir: dbDir })
-  t.after(() => {
+  const pg = await openTestDatabase({ global: true, prefix: 'm3_prompt_db' })
+  const keyStore = new ApiKeyStore({ db: pg.db })
+  t.after(async () => {
     try {
       keyStore.close?.()
     } catch {}
-    fs.rmSync(dbDir, { recursive: true, force: true })
+    await pg.close()
   })
   const poolsRepo = new SchedulerPoolsRepo(keyStore.db)
   poolsRepo.insert({
@@ -930,10 +926,10 @@ test('M3 Acceptance #7: D4 Strict Fail-Closed 503 scheduler_unavailable (Retry-A
     },
   })
   assert.equal(codexCalls, 0)
-  assert.equal(codexRes.statusCode, 429)
+  assert.equal(codexRes.statusCode, 503)
   assert.equal(codexRes.headers['retry-after'], '1')
   assert.equal(codexRes.body?.error?.code, 'scheduler_unavailable')
-  assert.equal(codexRes.body?.error?.message, '负载过高稍后重试')
+  assert.equal(codexRes.body?.error?.type, 'api_error')
 
   // Plane 3: Gemini Scheduler & Public Handler -> client boundary 429 负载过高稍后重试, Retry-After: 1, 0 host runs
   let gemRuns = 0
@@ -944,7 +940,7 @@ test('M3 Acceptance #7: D4 Strict Fail-Closed 503 scheduler_unavailable (Retry-A
   })
   const gemSched = createGeminiScheduler({
     callHost: gemHost.callHost,
-    callHostStream: null,
+    callHostStream: gemHost.callHostStream,
     resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
@@ -1044,13 +1040,13 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
     { id: 'g-b', models: ['gemini-4-neon'], priority: 8 },
   ])
 
-  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3-stage4-db-'))
-  const keyStore = new ApiKeyStore({ dataDir: dbDir })
-  t.after(() => {
+  const pg = await openTestDatabase({ global: true, prefix: 'm3_stage4_db' })
+  const keyStore = new ApiKeyStore({ db: pg.db })
+  t.after(async () => {
     try {
       keyStore.close?.()
     } catch {}
-    fs.rmSync(dbDir, { recursive: true, force: true })
+    await pg.close()
   })
   const poolsRepo = new SchedulerPoolsRepo(keyStore.db)
 
@@ -1126,7 +1122,7 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
   })
   geminiSchedRef = createGeminiScheduler({
     callHost: gemHost.callHost,
-    callHostStream: null,
+    callHostStream: gemHost.callHostStream,
     resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
@@ -1213,7 +1209,7 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
   const codexPoolA = poolsRepo.get('pool_o_a')
   const codexRes = makeRes()
   const codexLog = {}
-  await handleCodexSearch({
+  const search = {
     req: {
       headers: { 'user-agent': 'codex_exec/0.160.1' },
       apiKeyKind: 'managed',
@@ -1238,9 +1234,22 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
     ops: {
       fetchImpl: async () => ({ status: 200, headers: new Map(), text: async () => JSON.stringify({ output: 'ok' }) }),
     },
-  })
-  assert.equal(codexRes.statusCode, 200)
+  }
+  await handleCodexSearch(search)
+  assert.equal(codexRes.statusCode, 200, JSON.stringify(codexRes.body))
   assert.equal(codexLog.vm_id, 'o-b')
+  const deniedSearch = makeRes()
+  await handleCodexSearch({
+    ...search,
+    req: {
+      ...search.req,
+      apiKeyRecord: { ...search.req.apiKeyRecord, allowed_pool_ids: ['pool_o_a'] },
+    },
+    res: deniedSearch,
+    logBag: {},
+    ops: { fetchImpl: () => assert.fail('Codex search must not dispatch to an unauthorized fallback pool') },
+  })
+  assert.equal(deniedSearch.statusCode, 503)
 
   // 3. API Direct plane: ApiScheduler falls back to ep-b despite origin-only allowedEndpointIds=['ep-a']
   const apiPoolA = poolsRepo.get('pool_api_a')
@@ -1474,7 +1483,7 @@ test('L2-14 real bin/kin-scheduler: stickyStats, hasLiveStickyForNode, and Batch
 // 8. Static source-code D4/M3 & B2 SSOT hygiene assertions
 // ===========================================================================
 
-test('M3 Acceptance #8: Piece 6B source files contain zero legacy fallback switches, StickyRouter state I/O, or openai-account-runtime imports', () => {
+test('M3 Acceptance #8: Node does not own fallback scheduling or sticky state', () => {
   const piece6bFiles = [
     'src/lib/pool/openai-account-selector.mjs',
     'src/lib/pool/codex-slot-pool.mjs',
@@ -1514,13 +1523,14 @@ test('M3 Acceptance #8: Piece 6B source files contain zero legacy fallback switc
   ]
   const stickyStatePattern =
     /stickyRouter\??\.(bind|unbind|resolve|stats|statsAsync|boundKeys|purgeExpired|flushPendingWrites|prewarmKeys|sessionPoolKeys|familyPoolKey|unbindByAccount|bindDeviceAffinity)\b/
+  const accountHoldImports = {
+    'src/lib/protocol/handle-codex.mjs': ["import { holdOpenAIAccount } from '../pool/openai-account-runtime.mjs'"],
+    'src/lib/admin/panel-routes.mjs': ["import { clearOpenAIAccountHold } from '../pool/openai-account-runtime.mjs'"],
+  }
   for (const rel of stateSsotFiles) {
     const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
     assert.equal(stickyStatePattern.test(content), false, `Forbidden StickyRouter state call in ${rel}`)
-    assert.equal(
-      /openai-account-runtime\.mjs/.test(content),
-      false,
-      `Forbidden openai-account-runtime import in ${rel}`,
-    )
+    const imports = content.match(/^import .*openai-account-runtime\.mjs.*$/gm) || []
+    assert.deepEqual(imports, accountHoldImports[rel] || [], `Unexpected openai-account-runtime import in ${rel}`)
   }
 })

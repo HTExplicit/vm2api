@@ -6,7 +6,13 @@
 import fs from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 import path from 'node:path'
-import { atomicWriteJson, invalidateReadCache, listVmRecordFiles, readJsonCached } from './vm-file.mjs'
+import {
+  atomicWriteJson,
+  invalidateReadCache,
+  listVmRecordFiles,
+  readJsonCached,
+  readJsonParsedCached,
+} from './vm-file.mjs'
 import {
   hasAccessPresence,
   hasCredentialPresence,
@@ -71,6 +77,42 @@ import {
   parseSubscriptionExpiresAt,
   resolveEffectiveSubscriptionExpiry,
 } from './subscription-expiry.mjs'
+import {
+  applyAutoStopPending,
+  deathLifecycleStatusOf,
+  isTerminalAccountDeathReason,
+  normalizeDeadSlotReapConfig,
+  normalizeDeathReason,
+  sanitizeAutoStop,
+  summarizeAutoStop,
+} from './dead-slot-reaper.mjs'
+
+let activeVmLifecycleTracker = null
+let activeDeadSlotReapConfigGetter = null
+
+export function setVmRegistryTrackers(opts = {}) {
+  if (!opts || typeof opts !== 'object') return
+  if (Object.hasOwn(opts, 'lifecycleTracker')) activeVmLifecycleTracker = opts.lifecycleTracker || null
+  if (Object.hasOwn(opts, 'getDeadSlotReapConfig')) activeDeadSlotReapConfigGetter = opts.getDeadSlotReapConfig || null
+}
+
+function detailTextOf(detail) {
+  if (detail == null) return null
+  const raw =
+    typeof detail === 'string'
+      ? detail
+      : typeof detail === 'object'
+        ? detail.message || detail.detail || detail.error || detail.description || detail.code || ''
+        : String(detail)
+  const s = String(raw || '').trim()
+  return s ? s.slice(0, 300) : null
+}
+
+function vmEmailForLifecycle(vm) {
+  const email = isCodexVm(vm) ? vm?.codex?.email || vm?.email : vm?.claude?.email || vm?.email
+  const s = String(email || '').trim()
+  return s || null
+}
 
 export { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
 export { parseSubscriptionExpiresAt } from './subscription-expiry.mjs'
@@ -175,7 +217,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     kernel: vm.kernel || null,
     runtime_type: runtimeKind(vm),
     migration_pending: ['running', 'needs_attention'].includes(vm.slot_migration?.status),
-    machine: vm.machine || null,
+    machine: vm.machine && typeof vm.machine === 'object' ? { ...vm.machine } : null,
     inference_engine: vm.inference_engine || null,
     persona_preset: vm.persona_preset || null,
     dataplane: vm.dataplane || null,
@@ -198,7 +240,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
           installed_at: vm.kernel_installation.installed_at,
         }
       : null,
-    seed_policy: vm.seed_policy || null,
+    seed_policy: vm.seed_policy && typeof vm.seed_policy === 'object' ? { ...vm.seed_policy } : null,
     region: vm.region || vm.zone || null,
     node_id: vm.node_id || null,
     note: vm.note || null,
@@ -267,7 +309,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
       Array.isArray(vm.policy?.allowed_models) && vm.policy.allowed_models.length
         ? vm.policy.allowed_models.map((id) => String(id || '').trim()).filter(Boolean)
         : null,
-    weight: vm.policy?.weight ?? 1,
+    weight: vm.policy?.weight ?? 10,
     schedule_level_manual: manualScheduleLevelOf(vm),
     active_hours: activeHoursOf(vm),
     timezone: vm.timezone || null,
@@ -275,8 +317,8 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     locale: vm.locale || null,
     proxy: vm.proxy ? { ...vm.proxy, password: vm.proxy.password ? '***' : (vm.proxy.password ?? null) } : null,
     claude_code_version: vm.claude_code_version || null,
-    stats: vm.stats || {},
-    fingerprint: vm.fingerprint || null,
+    stats: vm.stats && typeof vm.stats === 'object' ? { ...vm.stats } : {},
+    fingerprint: vm.fingerprint && typeof vm.fingerprint === 'object' ? { ...vm.fingerprint } : null,
     ...(kind.kind !== 'codex' && vm.machine_profile
       ? { machine_profile: toPublicSlotMachineProfile(vm.machine_profile) }
       : {}),
@@ -284,8 +326,11 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     schedule_manual: vm.schedule_manual === true,
     schedule_disabled_reason: vm.schedule_disabled_reason || null,
     schedule_off: vm.schedule_off === true,
-    unschedulable: vm.unschedulable || null,
-    schedule_hold: vm.schedule_hold || null,
+    unschedulable:
+      vm.unschedulable && typeof vm.unschedulable === 'object' ? { ...vm.unschedulable } : vm.unschedulable || null,
+    schedule_hold:
+      vm.schedule_hold && typeof vm.schedule_hold === 'object' ? { ...vm.schedule_hold } : vm.schedule_hold || null,
+    auto_stop: summarizeAutoStop(vm.auto_stop),
     temp_unschedulable_until: tempPark.until,
     temp_unschedulable_reason: tempPark.reason,
     owner_user_id: normalizeOwnerId(vm.owner_user_id),
@@ -293,7 +338,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     proxy_id: vm.proxy?.id || null,
     proxy_cli_enabled: !!vm.proxy_cli_enabled,
     created_at: vm.created_at || null,
-    runtime: vm.runtime || null,
+    runtime: vm.runtime && typeof vm.runtime === 'object' ? { ...vm.runtime } : null,
     ip: vm.runtime?.ip || null,
     pid: vm.runtime?.pid || null,
     container: vm.runtime?.container || null,
@@ -325,6 +370,12 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     auth_block: siwc ? null : codex?.auth_block || null,
     ...(codex?.siwc ? { codex_siwc: codex.siwc } : {}),
     claude_reset_credits: kind.kind === 'codex' ? null : vm.claude_reset_credits || null,
+    claude_reset_credits:
+      kind.kind === 'codex'
+        ? null
+        : vm.claude_reset_credits && typeof vm.claude_reset_credits === 'object'
+          ? { ...vm.claude_reset_credits }
+          : vm.claude_reset_credits || null,
   }
 }
 
@@ -778,16 +829,151 @@ function writeSchedule(projectRoot, id, mutate, { migrate = true } = {}) {
 }
 
 /** 调度关 / 调度开 by the operator. Turning on also clears 不可调度. */
-export function setScheduleOff(projectRoot, id, off, { reason = null, preserveStatus = true } = {}) {
-  return writeSchedule(projectRoot, id, (vm) => applyScheduleOff(vm, off, { reason, preserveStatus }))
+export function setScheduleOff(
+  projectRoot,
+  id,
+  off,
+  { reason = null, preserveStatus = true, lifecycleTracker = null, actor = null } = {},
+) {
+  let cancelledStop = null
+  let snapshotVm = null
+  const summary = writeSchedule(projectRoot, id, (vm) => {
+    const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
+    const res = applyScheduleOff(vm, off, { reason, preserveStatus })
+    if (res !== false && !off && prevAutoStop?.state === 'pending' && vm.auto_stop?.state !== 'pending') {
+      cancelledStop = prevAutoStop
+      snapshotVm = vm
+    }
+    return res
+  })
+  if (cancelledStop && snapshotVm) {
+    const tracker = lifecycleTracker || activeVmLifecycleTracker
+    const provider = isCodexVm(snapshotVm) ? 'openai' : 'anthropic'
+    try {
+      tracker?.recordEvent?.({
+        slotId: snapshotVm.id || id,
+        provider,
+        slotCode: snapshotVm.slot_code || null,
+        email: vmEmailForLifecycle(snapshotVm),
+        ownerUserId: normalizeOwnerId(snapshotVm.owner_user_id),
+        eventType: 'auto_close_cancelled',
+        reason: 'schedule_reopened',
+        detail: cancelledStop.reason,
+        actor: actor || 'operator',
+        meta: {
+          death_reason: cancelledStop.reason,
+          detected_at: cancelledStop.detected_at,
+          previous_due_at: cancelledStop.due_at,
+        },
+        idempotencyKey: `auto_close_cancelled:${snapshotVm.id || id}:${cancelledStop.detected_at}:schedule_reopened`,
+      })
+    } catch {}
+  }
+  return summary
 }
 
 /** A deterministic failure: the slot stays out until an operator action clears it. */
-export function markUnschedulable(projectRoot, id, reason, detail = null) {
-  return writeSchedule(projectRoot, id, (vm) => {
-    if (vm.unschedulable?.reason === reason && !detail) return false
-    applyUnschedulable(vm, reason, detail)
+export function markUnschedulable(
+  projectRoot,
+  id,
+  reason,
+  detail = null,
+  { lifecycleTracker = null, deadSlotReapConfig = null, actor = 'system', skipLifecycle = false } = {},
+) {
+  let terminalMeta = null
+  const summary = writeSchedule(projectRoot, id, (vm) => {
+    const provider = isCodexVm(vm) ? 'openai' : 'anthropic'
+    const normalizedReason = normalizeDeathReason(provider, reason)
+    const isTerminal = isTerminalAccountDeathReason(provider, normalizedReason)
+    const alreadySame = vm.unschedulable?.reason === reason && !detail
+
+    let changed = false
+    if (!alreadySame) {
+      applyUnschedulable(vm, reason, detail)
+      changed = true
+    }
+
+    let newlyArmed = false
+    let armedStop = null
+    if (isTerminal) {
+      const reapCfg = normalizeDeadSlotReapConfig(deadSlotReapConfig ?? activeDeadSlotReapConfigGetter?.() ?? {})
+      const isHardDown = HARD_UNAVAILABLE.has(String(vm.status || '').toLowerCase())
+      if (reapCfg.enabled && !isHardDown) {
+        const existingStop = sanitizeAutoStop(vm.auto_stop)
+        const nextStop = applyAutoStopPending(existingStop, {
+          reason: normalizedReason,
+          detail: detailTextOf(detail),
+          delaySec: reapCfg.delay_sec,
+          unschedulableAt: vm.unschedulable?.at || null,
+        })
+        const unchanged =
+          nextStop.state !== 'pending' ||
+          (existingStop?.state === 'pending' &&
+            existingStop.detected_at === nextStop.detected_at &&
+            existingStop.due_at === nextStop.due_at)
+        if (!unchanged) {
+          vm.auto_stop = nextStop
+          newlyArmed = true
+          armedStop = nextStop
+          changed = true
+        }
+      }
+      terminalMeta = {
+        slotId: vm.id || id,
+        provider,
+        normalizedReason,
+        endDetail: detailTextOf(detail),
+        slotCode: vm.slot_code || null,
+        email: vmEmailForLifecycle(vm),
+        ownerUserId: normalizeOwnerId(vm.owner_user_id),
+        newlyArmed,
+        armedStop,
+      }
+    }
+
+    if (!changed) return false
   })
+
+  if (summary && terminalMeta && !skipLifecycle) {
+    const tracker = lifecycleTracker || activeVmLifecycleTracker
+    if (tracker) {
+      const endStatus = deathLifecycleStatusOf(terminalMeta.provider, terminalMeta.normalizedReason)
+      if (endStatus) {
+        try {
+          tracker.onCredentialEnded?.({
+            slotId: terminalMeta.slotId,
+            provider: terminalMeta.provider,
+            status: endStatus,
+            reason: terminalMeta.normalizedReason,
+            endDetail: terminalMeta.endDetail,
+            actor: actor || 'system',
+          })
+        } catch {}
+      }
+      if (terminalMeta.newlyArmed && terminalMeta.armedStop) {
+        try {
+          tracker.recordEvent?.({
+            slotId: terminalMeta.slotId,
+            provider: terminalMeta.provider,
+            slotCode: terminalMeta.slotCode,
+            email: terminalMeta.email,
+            ownerUserId: terminalMeta.ownerUserId,
+            eventType: 'auto_close_scheduled',
+            reason: terminalMeta.normalizedReason,
+            detail: terminalMeta.endDetail,
+            actor: actor || 'system',
+            meta: {
+              detected_at: terminalMeta.armedStop.detected_at,
+              due_at: terminalMeta.armedStop.due_at,
+              delay_sec: terminalMeta.armedStop.delay_sec,
+            },
+            idempotencyKey: `auto_close_scheduled:${terminalMeta.slotId}:${terminalMeta.armedStop.detected_at}:${terminalMeta.normalizedReason}`,
+          })
+        } catch {}
+      }
+    }
+  }
+  return summary
 }
 
 /** Rewrite one record onto the four-state fields (drops a leftover quota-off). */
@@ -796,12 +982,57 @@ export function migrateVmSchedule(projectRoot, id) {
 }
 
 /** `by` must be an operator action (see CLEAR_BY); background paths may not call this. */
-export function clearUnschedulable(projectRoot, id, { by, only = null } = {}) {
-  return writeSchedule(projectRoot, id, (vm) => {
-    if (!vm.unschedulable) return false
+export function clearUnschedulable(projectRoot, id, { by, only = null, lifecycleTracker = null, actor = null } = {}) {
+  let cancelledStop = null
+  let snapshotVm = null
+  const summary = writeSchedule(projectRoot, id, (vm) => {
+    const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
+    if (!vm.unschedulable) {
+      if (by === 'credential_import' && vm.auto_stop) {
+        delete vm.auto_stop
+        if (prevAutoStop?.state === 'pending') {
+          cancelledStop = prevAutoStop
+          snapshotVm = vm
+        }
+        return
+      }
+      return false
+    }
     if (only && !only.includes(vm.unschedulable.reason)) return false
     applyClearUnschedulable(vm, { by })
+    if (by === 'credential_import' && vm.auto_stop) {
+      delete vm.auto_stop
+    }
+    if (prevAutoStop?.state === 'pending' && vm.auto_stop?.state !== 'pending') {
+      cancelledStop = prevAutoStop
+      snapshotVm = vm
+    }
   })
+  if (cancelledStop && snapshotVm) {
+    const tracker = lifecycleTracker || activeVmLifecycleTracker
+    const provider = isCodexVm(snapshotVm) ? 'openai' : 'anthropic'
+    const cancelReason = by || 'recovered'
+    try {
+      tracker?.recordEvent?.({
+        slotId: snapshotVm.id || id,
+        provider,
+        slotCode: snapshotVm.slot_code || null,
+        email: vmEmailForLifecycle(snapshotVm),
+        ownerUserId: normalizeOwnerId(snapshotVm.owner_user_id),
+        eventType: 'auto_close_cancelled',
+        reason: cancelReason,
+        detail: cancelledStop.reason,
+        actor: actor || (by === 'operator' || by === 'credential_import' ? 'operator' : 'system'),
+        meta: {
+          death_reason: cancelledStop.reason,
+          detected_at: cancelledStop.detected_at,
+          previous_due_at: cancelledStop.due_at,
+        },
+        idempotencyKey: `auto_close_cancelled:${snapshotVm.id || id}:${cancelledStop.detected_at}:${cancelReason}`,
+      })
+    } catch {}
+  }
+  return summary
 }
 
 export function setScheduleHold(projectRoot, id, reason, detail = null) {

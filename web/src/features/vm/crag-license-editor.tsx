@@ -315,6 +315,7 @@ export function CragActivationForm({
   const ready = !disabled && !activating && !!code.trim()
   return (
     <form
+      autoComplete='off'
       className='space-y-3'
       onSubmit={(event) => {
         event.preventDefault()

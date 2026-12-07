@@ -1,14 +1,23 @@
-import test from 'node:test'
+import test, { before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { activateFixture, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 import { CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
+let sharedThinkingTestDb = null
+before(async () => {
+  sharedThinkingTestDb = await openTestDatabase({ prefix: 'outbound_env' })
+})
+after(async () => {
+  await sharedThinkingTestDb?.close()
+  sharedThinkingTestDb = null
+})
 
 // Unix socket 在 Windows 上不可用，和 go-worker-client.test.mjs 的 unixTest 保持一致。
 const unixTest = process.platform === 'win32' ? test.skip : test
@@ -179,7 +188,7 @@ function protocolHarness(
     routingConfigPath: path.join(kernel.root, 'routing.json'),
     routingConfig: routing,
     groupsRepo: { rateMultiplier: () => 1 },
-    thinkingOwners: new ThinkingOwnerStore({ db: new DatabaseSync(':memory:') }),
+    thinkingOwners: new ThinkingOwnerStore({ db: sharedThinkingTestDb.db }),
     failoverRunner: {
       async run(opts) {
         preparedCandidates.push(structuredClone(kernel.selected.exec.workerStatus))
@@ -310,9 +319,8 @@ unixTest('debug log uses final CLI headers, hides internal events and never subs
       assert.equal(extra.upstream_response_model, 'claude-haiku-4-5')
       if (i < 2) {
         assert.deepEqual(JSON.parse(JSON.stringify(extra.outbound_body)), sent.body)
-        // cli-hop 在传输层才补的字段：betas 与 cch 占位；billing 由 cli-hop 末段补上。
+        // cli-hop 在传输层补上 beta 协议字段。
         assert.ok(Array.isArray(extra.outbound_body.betas))
-        assert.match(extra.outbound_body.system[0].text, /^x-anthropic-billing-header: .*\bcch=00000;/)
       } else {
         assert.equal(extra.outbound_body == null, true)
       }
@@ -497,8 +505,9 @@ unixTest('native CRAG receives caller tool names without adding an identity-only
     block.cache_control && block.cache_control.ttl === undefined
       ? { ...block, cache_control: { ...block.cache_control, ttl: '1h' } }
       : block
+  const wrapReminder = (block) => ({ ...block, text: `<system-reminder>\n${block.text}\n</system-reminder>` })
   assert.deepEqual(envelope.body.messages, [
-    { ...messages[0], content: [...system, ...messages[0].content].map(fillTtl) },
+    { ...messages[0], content: [...system.map(wrapReminder), ...messages[0].content].map(fillTtl) },
     ...messages.slice(1).map((message) => ({ ...message, content: message.content.map(fillTtl) })),
   ])
   assert.deepEqual(envelope.body.tool_choice, { type: 'auto' })
@@ -688,10 +697,9 @@ unixTest('public CRAG handler preserves folded controls through normalization an
     assert.ok(firstUser.some((block) => /Claude Code environment update/.test(block.text)))
     assert.deepEqual(body.messages[2].content[0].cache_control, shortMarker)
     assert.equal(body.messages.at(-1).clear_at, 'tool_uses')
-    // The system control follows its matching tool result. A later 1h
-    // breakpoint must normalize to the preceding 5m TTL.
+    // The earlier anchor stays before the tool result. The clear marker follows it.
+    assert.ok(firstUser.some((block) => block.text?.includes('keep this anchor') && block.cache_control?.ttl === '1h'))
     assert.deepEqual(body.messages.at(-1).content, [
-      { type: 'text', text: 'keep this anchor', cache_control: shortMarker },
       { type: 'text', text: 'clear this point' },
     ])
     assert.equal(
@@ -723,7 +731,10 @@ for (const stream of [false, true]) {
           assert.deepEqual(envelope.body.messages[0].content[0], { type: 'text', text: 'hi' })
         } else {
           assertIdentityPlaceholderOmitted(envelope)
-          assert.deepEqual(envelope.body.messages[0].content[0], { type: 'text', text: 'caller guidance' })
+          assert.deepEqual(envelope.body.messages[0].content[0], {
+            type: 'text',
+            text: '<system-reminder>\ncaller guidance\n</system-reminder>',
+          })
         }
         assert.equal(envelope.body.crag_model.id, 'claude-haiku-4-5-20251001')
         assert.equal(JSON.stringify(envelope.body).includes(trustedCwd), false)
@@ -759,12 +770,13 @@ for (const stream of [false, true]) {
           assert.deepEqual(extra.outbound_body.crag_prompt.text, `caller guidance\n\n${history}`)
         } else {
           assertIdentityPlaceholderOmitted(envelope)
-          // The declaration leaves with caller_cwd; the lifted history keeps its own copy.
+          // The declaration leaves with caller_cwd; the lifted history keeps its own copy wrapped in <system-reminder>.
+          const wrappedHistory = `<system-reminder>\n${history}\n</system-reminder>`
           assert.deepEqual(
             envelope.body.messages[0].content.slice(0, 2).map((block) => block.text),
-            ['caller guidance', history],
+            ['<system-reminder>\ncaller guidance\n</system-reminder>', wrappedHistory],
           )
-          assert.deepEqual(extra.outbound_body.messages[0].content[1].text, history)
+          assert.deepEqual(extra.outbound_body.messages[0].content[1].text, wrappedHistory)
         }
         assert.equal(JSON.stringify(envelope.body).split(trustedCwd).length - 1, 1)
         assert.equal(Object.hasOwn(envelope.body, 'system'), false)
@@ -898,7 +910,7 @@ for (const phase of ['before_convert', 'before_upstream']) {
       const { envelope } = await fixture.send(body)
       assert.equal(envelope.caller_cwd, expectedCwd)
       assert.equal(envelope.body.crag_prompt, undefined)
-      assert.equal(envelope.body.messages[0].content[0].text, replacementText)
+      assert.equal(envelope.body.messages[0].content[0].text, `<system-reminder>\n${replacementText}\n</system-reminder>`)
     }
   })
 }
@@ -1015,4 +1027,147 @@ unixTest('CRAG forwards the same Bash history in a parent continuation and a fre
     parentHistory.flatMap((m) => m.content).find((b) => b.type === 'tool_use'),
     echo,
   )
+})
+
+test('first upstream 400 preserves recordUpstream400SessionBlock risk fields in logBag.error_details across mapProtocolClientError and stream error', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-400-logbag-'))
+  try {
+    const finished = []
+    let mode = 'nonstream_400'
+    const refusalDevices = {
+      findBan: () => null,
+      blockSession: (_identity, opts) => ({
+        device_id: 'session:test-3144',
+        expires_at: new Date((opts?.now || Date.now()) + (opts?.ttlMs || 600_000)).toISOString(),
+      }),
+    }
+    const { handleProtocol } = createHandleProtocol({
+      cfg: {
+        paths: { data: root, project: root },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+      },
+      stats: { errors: 0, requests: 0, by_route: {} },
+      requestLog: {
+        start: () => ({ request_id: `req-3144-${finished.length}`, mode: 'normal' }),
+        finish: (_ctx, extra) => finished.push(extra),
+      },
+      requireAuth: () => true,
+      readBody: async (r) => r.body,
+      json: (res, status, body) => {
+        res.statusCode = status
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify(body))
+        return status
+      },
+      writeSSEHeaders: (res) => {
+        res.headersSent = true
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+      },
+      getRouting: () => ({ compatibility: {}, failover: {} }),
+      settings: {
+        get: (key, fallback) => {
+          if (key === 'refusal_guard_enabled') return true
+          if (key === 'refusal_session_block_enabled') return true
+          if (key === 'refusal_device_block_enabled') return false
+          return fallback
+        },
+      },
+      refusalDevices,
+      stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+      accountQuota: { ingestHeaders() {} },
+      apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+      thinkingOwners: new ThinkingOwnerStore({ db: sharedThinkingTestDb.db }),
+      failoverRunner: {
+        async run({ onUpstreamRisk }) {
+          const result400 = {
+            ok: false,
+            status: 400,
+            upstreamStatus: 400,
+            attemptCount: 1,
+            finalState: 'upstream_error',
+            body: {
+              type: 'error',
+              error: {
+                type: 'invalid_request_error',
+                message: 'prompt is too long: 210000 tokens > 200000 maximum',
+              },
+            },
+          }
+          if (mode === 'stream_after_headers_400') {
+            onUpstreamRisk?.(result400)
+          }
+          return result400
+        },
+      },
+    })
+
+    // 1. Non-stream: afterHop -> recordUpstream400SessionBlock -> mapProtocolClientError
+    const res1 = fakeResponse()
+    await handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {
+          authorization: 'Bearer sk-vm-x',
+          'x-claude-code-session-id': '33333333-3333-4333-8333-333333333333',
+        },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-3144' },
+        body: { model: 'claude-sonnet-4-6', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+        once() {},
+        off() {},
+      },
+      res1,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(res1.statusCode, 400)
+    res1.finish()
+    assert.equal(finished.length, 1)
+    assert.equal(finished[0].upstream_type, 'invalid_request_error')
+    assert.equal(finished[0].error_details?.upstream_type, 'invalid_request_error')
+    assert.equal(finished[0].error_details?.upstream_400_category, 'context_too_long')
+    assert.equal(finished[0].error_details?.upstream_400_action, 'session_10m')
+    assert.equal(finished[0].error_details?.punishment, 'session_10m_400')
+
+    // 2. Stream after headersSent: onUpstreamRisk -> streamErr merge must preserve risk fields too
+    mode = 'stream_after_headers_400'
+    const res2 = fakeResponse()
+    await handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {
+          authorization: 'Bearer sk-vm-x',
+          'x-claude-code-session-id': '44444444-4444-4444-8444-444444444444',
+        },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-3144' },
+        body: {
+          model: 'claude-sonnet-4-6',
+          max_tokens: 64,
+          stream: true,
+          messages: [{ role: 'user', content: 'hi' }],
+        },
+        once() {},
+        off() {},
+      },
+      res2,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    res2.finish()
+    assert.equal(finished.length, 2)
+    assert.equal(finished[1].upstream_type, 'invalid_request_error')
+    assert.equal(finished[1].error_details?.upstream_type, 'invalid_request_error')
+    assert.equal(finished[1].error_details?.upstream_400_category, 'context_too_long')
+    assert.equal(finished[1].error_details?.upstream_400_action, 'session_10m')
+    assert.equal(finished[1].error_details?.punishment, 'session_10m_400')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

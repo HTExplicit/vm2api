@@ -4,6 +4,7 @@ import type { StatusTone } from '@/types/status'
 import { Check, ChevronsUpDown, Search, Users } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import {
+  isRestrictedSchedule,
   restrictionCopy,
   scheduleStateLabel,
   type ScheduleStateLabel,
@@ -19,10 +20,8 @@ import {
 import { StatusMark } from '@/components/status-mark'
 
 const scheduleTones: Record<ScheduleStateLabel, StatusTone> = {
-  开: { key: 'on', text: '调度开', cls: 'ok' },
-  关: { key: 'off', text: '调度关', cls: 'off' },
-  受限: { key: 'restricted', text: '暂时受限', cls: 'warn' },
-  不可调度: { key: 'unschedulable', text: '不可调度', cls: 'bad' },
+  可用: { key: 'on', text: '可用', cls: 'ok' },
+  不可用: { key: 'off', text: '不可用', cls: 'off' },
 }
 
 export function PelicanAccountPicker({
@@ -125,11 +124,11 @@ export function PelicanAccountPicker({
             const checked = selected.has(vm.id)
             const state = scheduleStateLabel(vm)
             const reason =
-              state === '不可调度' &&
+              state === '不可用' &&
               vm.unschedulable_reason === 'no_credential' &&
               !vm.has_token
                 ? vm.unschedulable_text || '未导入凭据'
-                : state === '受限' || state === '不可调度'
+                : isRestrictedSchedule(vm) || state === '不可用'
                   ? restrictionCopy(vm)
                   : null
             return (

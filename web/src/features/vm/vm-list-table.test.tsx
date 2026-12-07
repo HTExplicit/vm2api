@@ -546,7 +546,9 @@ describe('VM account column kernel label', () => {
       models: [],
       account: null,
     })
-    expect(filterVms([gemini], 'px-011f', 'dead', 'gemini')).toEqual([gemini])
+    expect(filterVms([gemini], 'px-011f', 'unavailable', 'gemini')).toEqual([
+      gemini,
+    ])
     expect(filterVms([gemini], '', 'all', 'gpt')).toEqual([])
     expect(filterVms([gemini], '', 'all', 'claude')).toEqual([])
 
@@ -635,9 +637,17 @@ describe('VM account column kernel label', () => {
         </QueryClientProvider>
       ).match(/<div[^>]*bg-ok-1[^>]*>.*?<\/div>/)?.[0]
     const geminiChip = chip(gemini)
-    expect(geminiChip).toContain('1.2.3.4:1080')
-    expect(geminiChip).toContain('88')
+    expect(geminiChip).toContain('>1.2.3.4:1080</span>')
+    expect(geminiChip).toContain('>88</span>')
     expect(geminiChip).toBe(chip(normal))
+
+    const namedChip = chip({
+      ...normal,
+      proxy: { ...pool[0], label: '  出口 A  ' },
+    })
+    expect(namedChip).toContain('>出口 A</span>')
+    expect(namedChip).toContain('>88</span>')
+    expect(namedChip).toContain('title="出口 A · 1.2.3.4:1080 · 88ms"')
   })
 
   it('keeps Gemini rows and cards compact and hides stale eligibility after a newer verified run', () => {
@@ -689,13 +699,13 @@ describe('VM account column kernel label', () => {
       html(<VmRack vms={[verified]} size='l' filter='all' />),
       html(<VmRack vms={[verified]} size='s' filter='all' />),
     ]) {
-      expect(view).toContain('上次宿主推理成功')
+      expect(view).toContain('最近连通测试通过')
       expect(view).not.toContain('VALIDATION_REQUIRED')
       expect(view).not.toContain('text-[color:var(--status-caution)]')
     }
   })
 
-  it('keeps pending, cancelled, failed and verified turns out of generic 在池 counts', () => {
+  it('projects completed Gemini accounts into 可用/在池 while keeping pending, cancelled and failed out of 在池', () => {
     const candidate: NonNullable<Vm['gemini']> = {
       id: 'pending-gemini',
       name: 'Pending Gemini',
@@ -728,20 +738,12 @@ describe('VM account column kernel label', () => {
       })
     )
     const vms = [pending, cancelled, failed, verified]
-    expect(zoneCounts(vms)).toMatchObject({
-      pool: 0,
-      pending: 2,
-      host_failed: 1,
-      host_verified: 1,
-      dead: 0,
+    expect(zoneCounts(vms)).toEqual({
+      available: 4,
+      unavailable: 0,
     })
-    expect(filterVms(vms, '', 'pool', 'gemini')).toEqual([])
-    expect(filterVms(vms, '', 'pending', 'gemini')).toEqual([
-      pending,
-      cancelled,
-    ])
-    expect(filterVms(vms, '', 'host_failed', 'gemini')).toEqual([failed])
-    expect(filterVms(vms, '', 'host_verified', 'gemini')).toEqual([verified])
+    expect(filterVms(vms, '', 'available', 'gemini')).toEqual(vms)
+    expect(filterVms(vms, '', 'unavailable', 'gemini')).toEqual([])
 
     for (const view of [
       <VmTable vms={vms} />,
@@ -757,23 +759,22 @@ describe('VM account column kernel label', () => {
       expect(html).toContain('已发现 1 个模型')
       expect(html).toContain('候选条件已满足')
       expect(html).toContain('待验证')
-      expect(html).toContain('尚无宿主推理记录')
-      expect(html).toContain('上次宿主推理已取消')
-      expect(html).toContain('上次宿主推理成功')
-      expect(html).toContain('上次宿主推理失败')
-      expect(html).toContain('Google 403：地区或账号受限')
+      expect(html).toContain('尚无测试或推理记录')
+      expect(html).toContain('最近连通测试已取消')
+      expect(html).toContain('最近连通测试通过')
+      expect(html).toContain('最近连通测试失败')
+      expect(html).toContain('Google 403：地区不受支持或账号受限')
       expect(html).toContain('gemini-2.5-pro')
       expect(html).not.toContain('无效凭证')
+      expect(html).not.toContain('近期推理完成')
       expect(html).toContain('role="switch"')
     }
 
     const pulse = renderToStaticMarkup(
-      <FleetPulse vms={vms} filter='pending' onFilter={() => undefined} />
+      <FleetPulse vms={vms} filter='available' onFilter={() => undefined} />
     )
-    expect(pulse).toContain('待验证')
-    expect(pulse).toContain('宿主推理失败')
-    expect(pulse).toContain('近期推理完成')
-    expect(pulse).not.toContain('在池')
+    expect(pulse).toContain('可用')
+    expect(pulse).not.toContain('受限')
   })
 
   it.each(['wrap', 'cc'] as const)(
@@ -898,7 +899,7 @@ describe('VM list summary and toggles', () => {
     )
     const html = render({ health_24h: buckets, seats_used: 1, seats_max: 4 })
     expect(html).toContain('aria-label="全局汇总"')
-    expect(html).toContain('>在池</div>')
+    expect(html).toContain('>可用</div>')
     expect(html).toContain('>今日请求数</button>')
     expect(html).toContain('>近 24h 请求</div>')
     expect(html).not.toContain('>24h 请求')
@@ -913,6 +914,44 @@ describe('VM list summary and toggles', () => {
     expect(html).toMatch(/aria-pressed="false"[^>]*>.*按状态分组/)
     expect(html).toMatch(/aria-pressed="false"[^>]*>.*次要信息常显/)
     expect(html).toContain('data-pin="false"')
+
+    // Regression guard for vm-rack-blade.tsx:660: restricted slot lives in available zone
+    // and must still render its inline restricted reason badge in VmRack, plus weight draft/patch.
+    const restrictedSlot: Vm = {
+      id: 'vm-res-1',
+      name: 'Restricted 1',
+      has_token: true,
+      has_refresh: true,
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['rate_limited_429'],
+      schedule_state: 'on',
+      utilization_5h: 0.2,
+      utilization_7d: 0.3,
+    }
+    const rackHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRack vms={[restrictedSlot]} filter='all' size='l' />
+      </QueryClientProvider>
+    )
+    expect(rackHtml).toContain('受限 · 429 限流')
+
+    const baseDraft = draftOf({ id: 'vm-w', weight: 10 })
+    expect(baseDraft.weight).toEqual({ own: false, value: 10 })
+    expect(
+      patchOf(
+        { id: 'vm-w', weight: 10 },
+        { ...baseDraft, weight: { own: true, value: 30 } }
+      )
+    ).toEqual({ weight: 30 })
+    const customDraft = draftOf({ id: 'vm-w', weight: 30 })
+    expect(customDraft.weight).toEqual({ own: true, value: 30 })
+    expect(
+      patchOf(
+        { id: 'vm-w', weight: 30 },
+        { ...customDraft, weight: { own: false, value: 30 } }
+      )
+    ).toEqual({ weight: null })
   })
 })
 
@@ -1067,7 +1106,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(rackL).toContain('$28.90')
     expect(rackL).toContain('刷新数据')
     expect(rackL).toContain('拉取模型')
-    expect(rackL).toContain('执行位')
+    expect(rackL).toContain('在途')
 
     const rackS = renderNode(<VmRack vms={[gemini]} filter='all' size='s' />)
     expect(rackS).toContain('--tier-gemini-solid')
@@ -1296,7 +1335,7 @@ describe('Gemini VM page full UI alignment', () => {
       id: 'gem-off',
       schedulable: false,
     })
-    expect(zoneCounts([paused]).off).toBe(1)
+    expect(zoneCounts([paused]).unavailable).toBe(1)
     const tableOff = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <VmTable vms={[paused]} />
@@ -1313,7 +1352,8 @@ describe('Gemini VM page full UI alignment', () => {
         until: Date.now() + 120_000,
       },
     })
-    expect(zoneCounts([cooled]).restricted).toBe(1)
+    expect(zoneCounts([cooled]).available).toBe(1)
+    expect(cooled.restricted).toBe(true)
     expect(restrictionTitle(cooled)).toContain('账号冷却中')
 
     const tripped = geminiSlot({
@@ -1332,7 +1372,8 @@ describe('Gemini VM page full UI alignment', () => {
         open_ms: 60_000,
       },
     })
-    expect(zoneCounts([tripped]).restricted).toBe(1)
+    expect(zoneCounts([tripped]).available).toBe(1)
+    expect(tripped.restricted).toBe(true)
     expect(restrictionTitle(tripped)).toContain('熔断中')
   })
 })
@@ -2722,6 +2763,33 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     ])
     expect(families[1].resetAt).toBe('2030-01-01T04:00:00Z')
 
+    // Reset time must track the tightest bottleneck model, not a fuller model with an earlier reset.
+    const misalignedResetEnv: NonNullable<Vm['gemini']> = {
+      ...env,
+      account: {
+        ...env.account!,
+        quotas: [
+          {
+            model: 'gemini-2.5-pro',
+            remaining_fraction: 0.59,
+            reset_at: '2030-01-06T06:00:00Z',
+          },
+          {
+            model: 'gemini-2.5-flash',
+            remaining_fraction: 1,
+            reset_at: '2030-01-01T02:00:00Z',
+          },
+        ],
+      },
+    }
+    const alignedFamilies = summarizeGeminiQuotaFamilies(
+      misalignedResetEnv,
+      now
+    )
+    const geminiFamily = alignedFamilies.find((f) => f.key === 'gemini')
+    expect(geminiFamily?.remainingPct).toBeCloseTo(59)
+    expect(geminiFamily?.resetAt).toBe('2030-01-06T06:00:00Z')
+
     // Snapshot marked unknown never fabricates remaining %
     const unknownEnv: NonNullable<Vm['gemini']> = {
       ...env,
@@ -2835,5 +2903,159 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     const apiKeyHeat = renderNode(<VmHeatmapMatrix vms={[apiKeyVm]} />)
     expect(apiKeyHeat).toContain('API Key · 按量计费')
     expect(apiKeyHeat).not.toContain('data-gemini-heat-family')
+  })
+
+  it('places detailed account status in secondary hover info and row detail for all slot types', () => {
+    const now = Date.parse('2030-01-01T00:00:00Z')
+    const renderNode = (node: ReactNode) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          {node}
+        </QueryClientProvider>
+      )
+
+    const restrictedClaude: Vm = {
+      id: 'vm-claude-sec',
+      slot_code: 'c-01',
+      email: 'claude@example.com',
+      schedulable: true,
+      schedule_state: 'restricted',
+      restriction_reason: 'rate_limit',
+      restriction_text: '上游限流冷却中',
+    }
+    const proxyFailedGemini = geminiSlot({
+      id: 'gem-sec-01',
+      slot_code: 'g-09',
+      name: 'G-09',
+      email: 'g09@example.com',
+      proxy_id: 'px-1',
+      proxy_ready: true,
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      schedulable: true,
+      runtime_ready: true,
+      billing_ready: false,
+      kernel_version: '0.1.0',
+      created_at: '2029-12-30T00:00:00Z',
+      updated_at: '2029-12-31T23:59:00Z',
+      models_discovered: true,
+      models: ['gemini-2.5-pro'],
+      last_inference: {
+        state: 'failed',
+        model: 'gemini-2.5-pro',
+        started_at: '2029-12-31T23:55:00Z',
+        finished_at: '2029-12-31T23:56:00Z',
+        error_code: 'gemini_proxy_error',
+      },
+      quota_status: {
+        state: 'available',
+        snapshot_state: 'fresh',
+        model_count: 1,
+        exhausted_models: [],
+        unknown_count: 0,
+        reset_at: null,
+        checked_at: '2029-12-31T23:59:00Z',
+      },
+      account: {
+        state: 'ok',
+        email: 'g09@example.com',
+        project_id: null,
+        region: null,
+        plan: 'Ultra',
+        expires_at: null,
+        checked_at: '2029-12-31T23:59:00Z',
+        quotas: [],
+        credits: [],
+      },
+    })
+
+    const tableHtml = renderNode(
+      <VmTable vms={[restrictedClaude, proxyFailedGemini]} />
+    )
+    // Primary status stays visible; detailed status text uses secondary SEC classes (opacity-0 until hover/pin).
+    expect(tableHtml).toMatch(
+      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>(?:受限 · )?上游限流冷却中<\/span>/
+    )
+    expect(tableHtml).toMatch(
+      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>代理连接错误<\/span>/
+    )
+
+    // Row detail shows unified account status strip for both regular and Gemini slots.
+    const claudeDetail = renderNode(
+      <VmRowDetail
+        id='row-claude-sec'
+        vm={restrictedClaude}
+        now={now}
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(claudeDetail).toContain('data-row-detail-account-status=""')
+    expect(claudeDetail).toContain('claude@example.com')
+    expect(claudeDetail).toContain('上游限流冷却中')
+
+    const geminiDetail = renderNode(
+      <VmRowDetail
+        id='row-gem-sec'
+        vm={proxyFailedGemini}
+        now={now}
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(geminiDetail).toContain('data-row-detail-account-status=""')
+    expect(geminiDetail).toContain('可用')
+    expect(geminiDetail).toContain('最近推理：代理连接错误')
+  })
+
+  it('renders pending auto-stop countdown and completed badge in VM table and row detail', () => {
+    const dueAt = new Date(Date.now() + 58 * 60_000).toISOString()
+    const pendingHtml = render({
+      schedule_state: 'unschedulable',
+      unschedulable_reason: 'organization_disabled',
+      unschedulable_text: '组织已停用',
+      auto_stop: {
+        state: 'pending',
+        reason: 'organization_disabled',
+        detected_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+        due_at: dueAt,
+        remaining_sec: 58 * 60,
+        stopped_at: null,
+        cancelled_at: null,
+        attempts: 0,
+        last_error: null,
+      },
+    })
+    expect(pendingHtml).toContain('data-auto-stop-state="pending"')
+    expect(pendingHtml).toContain('58 分钟后自动关机')
+
+    const completedHtml = render({
+      auto_stop: {
+        state: 'completed',
+        reason: 'oauth_revoked',
+        detected_at: '2026-12-01T10:00:00Z',
+        due_at: '2026-12-01T11:00:00Z',
+        remaining_sec: null,
+        stopped_at: '2026-12-01T11:00:05Z',
+        cancelled_at: null,
+        attempts: 1,
+        last_error: null,
+      },
+    })
+    expect(completedHtml).toContain('data-auto-stop-state="completed"')
+    expect(completedHtml).toContain('已自动关机')
+
+    const cancelledHtml = render({
+      auto_stop: {
+        state: 'cancelled',
+        reason: 'oauth_revoked',
+        detected_at: '2026-12-01T10:00:00Z',
+        due_at: '2026-12-01T11:00:00Z',
+        remaining_sec: null,
+        stopped_at: null,
+        cancelled_at: '2026-12-01T10:20:00Z',
+        attempts: 0,
+        last_error: null,
+      },
+    })
+    expect(cancelledHtml).not.toContain('data-auto-stop-state')
   })
 })

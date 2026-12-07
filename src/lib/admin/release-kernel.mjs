@@ -57,9 +57,11 @@ function coded(code, message) {
 }
 
 export function kernelReleaseHttpStatus(code) {
-  if (code === 'github_http_404') return 404
+  if (code === 'github_http_404' || code === 'crag_r2_release_not_found') return 404
+  if (code === 'crag_purchase_required' || code === 'artifact_forbidden') return 403
   if (
     code === 'kernel_tag_invalid' ||
+    code === 'kernel_source_invalid' ||
     code === 'kernel_asset_missing' ||
     code === 'cli_node_asset_missing' ||
     code === 'cc_node_asset_missing' ||
@@ -327,7 +329,12 @@ function hasValidGeminiReleaseAssets(row, tag) {
   })
 }
 
-export async function listKernelReleaseVersions({ includeLegacy = false, fetchImpl = globalThis.fetch } = {}) {
+export async function listKernelReleaseVersions({
+  includeLegacy = false,
+  fetchImpl = globalThis.fetch,
+  cragReleases = null,
+  craggeminiReleases = null,
+} = {}) {
   const versions = { 'cli-node': new Set(), crag: new Set(), craggemini: new Set() }
   for (const kernel of ['cli-node', 'crag']) {
     const repo = kernel === 'crag' ? CRAG_RELEASE_REPO : GITHUB_REPO

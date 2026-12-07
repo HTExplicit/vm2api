@@ -39,6 +39,7 @@ import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../
 import {
   credentialModeFromOauth,
   canOfficialCc,
+  canOfficialUsage,
   isOfficialSetupTokenMode,
   isSetupTokenMode,
 } from './credential-mode.mjs'
@@ -53,7 +54,7 @@ import {
 } from '../identity/slot-computer.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { scheduleOfficialCcBootstrap } from './official-cc-bootstrap.mjs'
-import { normalizeTiers } from '../pool/quota-tiers.mjs'
+import { syncTierConcurrencyIfInherited } from '../pool/quota-tiers.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotHome } from '../vm/slot-identity.mjs'
 import { writeSlotSeedFiles } from '../vm/slot-seed.mjs'
@@ -180,6 +181,7 @@ export function createImportCommit(ctx) {
                 authMethod: active.auth_method,
                 externalAccountId: targetAccId || null,
                 email: discoveredEmail,
+                ownerUserId: updatedVm?.owner_user_id || null,
               })
             }
           } catch (err) {
@@ -218,17 +220,14 @@ export function createImportCommit(ctx) {
           warn(`persistAccountTier(${vmId})`, err)
         }
         try {
-          const vm = getVm(ctx.cfg.paths.project, vmId)
-          if (vm && !vm.policy?.concurrencyOverride) {
-            const routingConfig = routing()
-            const next = Number(
-              normalizeTiers(routingConfig.tiers, routingConfig.quota, routingConfig.concurrency)[stats.account_tier]
-                ?.max_concurrency ?? 2,
-            )
-            if (Number(vm.policy?.maxConcurrency) !== next) {
-              ctx.applyVmConcurrency(vmId, next, { override: false })
-            }
-          }
+          syncTierConcurrencyIfInherited({
+            vm: getVm(ctx.cfg.paths.project, vmId),
+            vmId,
+            tier: stats.account_tier,
+            routingConfig: routing(),
+            accountQuota: ctx.accountQuota,
+            applyVmConcurrency: ctx.applyVmConcurrency,
+          })
         } catch (err) {
           warn(`applyVmConcurrency(${vmId})`, err)
         }
@@ -245,6 +244,8 @@ export function createImportCommit(ctx) {
     name,
     skipOfficialCc = false,
     fromNativeLogin = false,
+    actor = null,
+    loadSource = null,
   }) {
     const prevUuid = existing.claude?.account_uuid || existing.account_uuid || null
     const prevEmail =
@@ -404,7 +405,12 @@ export function createImportCommit(ctx) {
           type: importedCredential.type || importedCredential.mode,
           oauth_registration: setupRegistration ? 'console' : 'oauth',
         },
-        { acceptLiveGrant: true, operatorImport: true },
+        {
+          acceptLiveGrant: true,
+          operatorImport: true,
+          lifecycleTracker: ctx.lifecycleTracker || null,
+          actor: actor || 'operator',
+        },
       )
       try {
         const accountId = importedCredential.account_uuid || existing.claude?.account_uuid || vmId
@@ -478,6 +484,9 @@ export function createImportCommit(ctx) {
           authMethod: mode,
           externalAccountId: existing.claude?.account_uuid || importedCredential.account_uuid || null,
           email,
+          ownerUserId: existing.owner_user_id || null,
+          loadSource: loadSource || source || oauth?.source || (fromNativeLogin ? 'native_login' : 'oauth_import'),
+          actor: actor || 'operator',
           state: 'ok',
           isHealthy: existing.schedulable !== false,
           slotCode: ensuredSlot?.slot_code || null,
@@ -648,6 +657,9 @@ export function createImportCommit(ctx) {
               email: importedCredential.email,
             },
           })
+      if (skipCc && canOfficialUsage(mode) && typeof ctx.probeUsageOne === 'function') {
+        Promise.resolve(ctx.probeUsageOne(vmId)).catch(() => {})
+      }
       return { ok: true, existing, client_sync: clientSync, official_cc_bootstrap: officialCc }
     }
     if (warmupStarted) {

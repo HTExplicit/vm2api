@@ -20,7 +20,7 @@ import {
   RUNTIME_HOST,
   RUNTIME_KVM,
 } from './runtime-kind.mjs'
-import { isValidVmId, resolvePackagedBin } from './vm-file.mjs'
+import { isValidVmId, readJsonParsedCached, resolvePackagedBin } from './vm-file.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { kernelBinPath, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
@@ -912,7 +912,8 @@ export function proxyEndpointFromVm(vm) {
 export function readWorkerProxyEndpoint(projectRoot, vmId) {
   try {
     const file = workerPaths(projectRoot, vmId).config
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const doc = readJsonParsedCached(file)
+    if (!doc || typeof doc !== 'object') return undefined
     return proxyEndpointFromUrl(doc.proxy_url) || null
   } catch {
     return undefined
@@ -922,7 +923,8 @@ export function readWorkerProxyEndpoint(projectRoot, vmId) {
 export function readWorkerEgressMode(projectRoot, vmId) {
   try {
     const file = workerPaths(projectRoot, vmId).config
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const doc = readJsonParsedCached(file)
+    if (!doc || typeof doc !== 'object') return ''
     return String(doc.egress_mode || '').trim()
   } catch {
     return ''
