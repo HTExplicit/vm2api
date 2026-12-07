@@ -137,11 +137,10 @@ function failWorker(worker, err) {
 async function claim() {
   const opening = ready
   const currentReaders = readers
-  const currentFile = file
-  if (!opening) throw new Error('sqlite pool is not started')
+  if (!opening) throw new Error('PostgreSQL read pool is not started')
   await opening
-  if (ready !== opening || readers !== currentReaders || file !== currentFile)
-    throw new Error('sqlite pool changed while waiting')
+  if (ready !== opening || readers !== currentReaders)
+    throw new Error('PostgreSQL read pool changed while waiting')
   const worker = currentReaders[rr % currentReaders.length]
   rr = (rr + 1) % currentReaders.length
   return worker.worker
@@ -149,7 +148,7 @@ async function claim() {
 
 function call(worker, body) {
   if (!readers.some((reader) => reader.worker === worker))
-    return Promise.reject(new Error('sqlite pool changed before query'))
+    return Promise.reject(new Error('PostgreSQL read pool changed before query'))
   const id = ++seq
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject, worker })

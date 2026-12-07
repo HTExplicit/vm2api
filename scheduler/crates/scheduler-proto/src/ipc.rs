@@ -123,7 +123,7 @@ pub struct NodeTelemetryUpdate {
     pub quota_util_7d_pct: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_quota_limited: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_fable_util_7d_pct: Option<f32>,
     #[serde(
         default,

@@ -6,7 +6,7 @@
  *   VM2API_DATABASE_URL / DATABASE_URL / DATABASE_HOST / PGHOST — PG connection
  */
 
-import { startPgReadPool, stopSqlitePool } from './sqlite-pool.mjs'
+import { startPgReadPool, stopSqlitePool, usagePoolEnabled } from './sqlite-pool.mjs'
 import { armWriteBehind, flushWrites } from './write-behind.mjs'
 import { resolveDbDriver, resolvePgConfig } from './pg/config.mjs'
 import { createPgPool } from './pg/pg-pool.mjs'

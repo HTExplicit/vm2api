@@ -1,5 +1,6 @@
 import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -1082,6 +1083,206 @@ function codexArgs(root, ops, extras = {}) {
     stickyRouter: extras.stickyRouter || null,
     ops: { writeCodexKernelConfig() {}, ...ops },
   }
+}
+
+const expiredWebsocketError = {
+  type: 'invalid_request_error',
+  code: 'websocket_connection_limit_reached',
+  message: 'Create a new websocket connection to continue.',
+}
+
+function expiredWebsocketResult(committed = false) {
+  return {
+    ok: false,
+    status: committed ? 200 : 400,
+    committed,
+    terminalState: committed ? 'incomplete' : 'rejected',
+    body: { error: expiredWebsocketError },
+  }
+}
+
+test('native Codex replays the expanded turn on the same slot over HTTP after WebSocket expiry', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-ws-expiry-'))
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  writeGptVm(root, 'vm-gpt-a')
+  writeGptVm(root, 'vm-gpt-b')
+  const attempts = []
+  const input = [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Read the result' }] },
+    { type: 'function_call', name: 'lookup', call_id: 'call_fixture', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'call_fixture', output: 'fixture result' },
+  ]
+  const args = codexArgs(
+    root,
+    {
+      ensureCodexKernel: async () => ({ ok: true }),
+      streamCodexKernel: async ({ exec, envelope }) => {
+        attempts.push({ slot: exec.vmId, envelope })
+        if (attempts.length === 1) return expiredWebsocketResult()
+        return {
+          ok: true,
+          status: 200,
+          terminalState: 'verified',
+          body: { id: 'resp_ok', status: 'completed', output: [] },
+          usage: { input_tokens: 14, output_tokens: 2 },
+        }
+      },
+    },
+    {
+      body: {
+        model: 'gpt-6.2-sol',
+        service_tier: 'ultrafast',
+        prompt_cache_key: 'fixture-session',
+        input,
+        stream: false,
+      },
+      headers: { 'x-session-id': 'fixture-session' },
+      routing: { sticky: { outbound_session: 'passthrough' } },
+    },
+  )
+  args.req._kinResponsesWs = { replayExpanded: true }
+  args.req._responsesWsReplay = { previous_response_id: 'resp_on_expired_socket' }
+  args.afterHop = (result) => {
+    assert.ok(result.ok, 'expiry reached the upstream request-risk handler')
+  }
+
+  const out = await handleCodexProtocol(args)
+  assert.equal(out.status, 200)
+  assert.equal(attempts.length, 2)
+  const [first, second] = attempts
+  assert.equal(first.envelope.options.upstream_transport, 'prefer_websocket')
+  assert.equal(first.envelope.options.ws_replay.previous_response_id, 'resp_on_expired_socket')
+  assert.equal(second.envelope.options.upstream_transport, 'http')
+  assert.equal(second.envelope.options.ws_replay, undefined)
+  assert.equal(second.slot, first.slot)
+  assert.equal(second.envelope.session.session_id, 'fixture-session')
+  assert.deepEqual(second.envelope.session, first.envelope.session)
+  assert.deepEqual(second.envelope.headers, first.envelope.headers)
+  assert.deepEqual(second.envelope.body, first.envelope.body)
+  assert.deepEqual(second.envelope.body.input, input)
+  assert.equal(second.envelope.body.previous_response_id, undefined)
+  assert.equal(second.envelope.body.model, 'gpt-6.2-sol')
+  assert.equal(second.envelope.body.service_tier, 'ultrafast')
+  assert.equal(args.logBag.attempt_count, 2)
+  assert.equal(args.logBag.codex_failed_over, undefined)
+  assert.equal(args.logBag.failure_diagnostics.websocketRecovery, 'http')
+  assert.equal(args.logBag.final_state, 'verified')
+  assert.equal(args.logBag.input_tokens, 14)
+  assert.equal(args.logBag.subscription_billing_tier, 'ultrafast')
+})
+
+test('native Codex sends one response.failed after committed WebSocket expiry and releases the lease first', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-ws-committed-'))
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  writeGptVm(root, 'vm-gpt-a')
+  const runtime = mockCodexRuntimeFor(root)
+  const releaseLease = runtime.releaseLease.bind(runtime)
+  const released = []
+  runtime.releaseLease = async (lease, payload) => {
+    await releaseLease(lease, payload)
+    released.push(payload)
+  }
+  const writes = []
+  const args = codexArgs(
+    root,
+    {
+      ensureCodexKernel: async () => ({ ok: true }),
+      streamCodexKernel: async ({ onEvent }) => {
+        for (const event of [
+          { type: 'response.created', response: { id: 'resp_partial', status: 'in_progress' } },
+          { type: 'response.output_text.delta', delta: 'Partial' },
+          { type: 'error', status: 400, sequence_number: 2, error: expiredWebsocketError },
+        ]) {
+          await onEvent('event: response')
+          await onEvent('data: ' + JSON.stringify(event))
+          await onEvent('')
+        }
+        return expiredWebsocketResult(true)
+      },
+    },
+    { body: { model: 'gpt-5.5', input: 'hi', stream: true } },
+  )
+  args.inbound = { stream: true }
+  args.writeSSEHeaders = (res) => {
+    res.headersSent = true
+  }
+  args.res.write = (data) => {
+    if (data.startsWith('event: response.failed')) assert.equal(released.length, 1)
+    writes.push(data)
+  }
+
+  await handleCodexProtocol(args)
+  const events = writes
+    .join('')
+    .split('\n')
+    .filter((line) => line.startsWith('data: '))
+    .map((line) => JSON.parse(line.slice(6)))
+  assert.deepEqual(
+    events.map((event) => event.type),
+    ['response.created', 'response.output_text.delta', 'response.failed'],
+  )
+  assert.deepEqual(events.at(-1), {
+    type: 'response.failed',
+    sequence_number: 2,
+    response: { id: 'resp_partial', object: 'response', status: 'failed', error: expiredWebsocketError },
+  })
+  assert.equal(args.logBag.attempt_count, 1)
+  assert.equal(args.logBag.final_state, 'incomplete')
+  assert.equal(args.logBag.upstream_status, 200)
+  assert.deepEqual(released, [
+    {
+      outcome: 'error',
+      http_status: 200,
+      error_class: 'request_protocol',
+      error_signature: expiredWebsocketError.code,
+    },
+  ])
+})
+
+for (const scenario of [
+  { name: 'same-slot retries disabled', failover: { max_same_account_retries: 0 } },
+  { name: 'total attempt budget exhausted', failover: { max_total_attempts: 1 } },
+  { name: 'unexpanded response reference', extraBody: { previous_response_id: 'resp_expired' } },
+  { name: 'prewarm', extraBody: { generate: false } },
+  { name: 'recovery also rejected', attempts: 2 },
+  { name: 'downstream cancelled', cancel: true },
+]) {
+  test(`native Codex WebSocket expiry with ${scenario.name}`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-ws-rejected-'))
+    t.after(() => fs.rmSync(root, { recursive: true }))
+    writeGptVm(root, 'vm-gpt-a')
+    const transports = []
+    const args = codexArgs(
+      root,
+      {
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ envelope }) => {
+          transports.push(envelope.options.upstream_transport)
+          if (scenario.cancel) args.req.emit('aborted')
+          return expiredWebsocketResult()
+        },
+      },
+      {
+        body: { model: 'gpt-5.5', input: 'hi', stream: false, ...scenario.extraBody },
+        routing: { failover: scenario.failover },
+      },
+    )
+    args.req = Object.assign(new EventEmitter(), args.req)
+    args.recordFinal400 = () => assert.fail('expiry reached the session 400 guard')
+
+    const out = await handleCodexProtocol(args)
+    const expected = scenario.attempts === 2 ? ['prefer_websocket', 'http'] : ['prefer_websocket']
+    assert.deepEqual(transports, expected)
+    assert.equal(args.logBag.attempt_count, expected.length)
+    if (scenario.cancel) {
+      assert.equal(out, undefined)
+      assert.equal(args.logBag.final_state, 'cancelled')
+    } else {
+      assert.deepEqual(out, { status: 502, body: { error: expiredWebsocketError } })
+      assert.equal(args.logBag.final_state, 'rejected')
+      assert.equal(args.logBag.upstream_status, 400)
+    }
+  })
 }
 
 for (const stream of [false, true]) {

@@ -29,7 +29,7 @@ FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
 WORKDIR /src/scheduler
 COPY scheduler/ ./
 COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
-RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
+RUN cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && mkdir -p /out \
   && cp target/release/kin-scheduler /out/kin-scheduler \
   && cp target/release/kin-gateway /out/kin-gateway

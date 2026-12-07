@@ -1,4 +1,4 @@
-import { mergeCompletedResponseItems } from '../protocol/codex-convert.mjs'
+import { mergeCompletedResponseItems, responsesFailedEvent } from '../protocol/codex-convert.mjs'
 import { sameSiwcOwner, siwcCatalogSupportsTier, siwcModelAvailable, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
 import { codexSpeedTier } from '../protocol/gpt-ids.mjs'
 import { isOpenAIResponsesCommitEvent, readApiSseLines } from '../pool/api-protocol.mjs'
@@ -174,14 +174,6 @@ function eventFailure(event) {
   return event.response?.error || event.error || event
 }
 
-export function siwcFailedResponseEvent(error, responseId, sequenceNumber, response) {
-  return {
-    type: 'response.failed',
-    ...(sequenceNumber != null && { sequence_number: sequenceNumber }),
-    response: { object: 'response', ...(responseId && { id: responseId }), ...response, status: 'failed', error },
-  }
-}
-
 function failureStatus(error, event) {
   for (const value of [error.status_code, error.status, event.status_code, event.status]) {
     const status = Number(value)
@@ -254,7 +246,7 @@ function createEventReader({ collaboration, timing, armIdle, headers, rejectAcce
           const wireError = addHint
             ? { ...detail, headers: { ...detail.headers, 'retry-after': String(hint) } }
             : detail
-          const failed = siwcFailedResponseEvent(
+          const failed = responsesFailedEvent(
             wireError,
             turn.responseId,
             event.sequence_number ?? turn.nextSequence,
