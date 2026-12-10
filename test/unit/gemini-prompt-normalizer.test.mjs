@@ -3,10 +3,10 @@ import { performance } from 'node:perf_hooks'
 import test from 'node:test'
 import { isAgyCliRequest } from '../../src/lib/gemini/inbound-system-policy.mjs'
 import {
-  canonicalizeInboundForAntigravity,
+  canonicalizeInboundForAntigravity as canonicalizeInbound,
   detectCliFamily,
   mapOutsideFencedCode,
-  normalizeGeminiOutboundPrompt,
+  normalizeGeminiOutboundPrompt as normalizeOutboundPrompt,
   normalizePromptNormalizationMode,
   normalizeSystemText,
   previewGeminiWafSanitizer,
@@ -71,6 +71,21 @@ function sseStream(frames) {
     },
     destroy() {},
   }
+}
+
+// These fixtures inspect the top-level system prompt form of the wire contract.
+function canonicalizeInboundForAntigravity(protocol, body, options = {}) {
+  return canonicalizeInbound(protocol, body, {
+    ...options,
+    policy: { systemPlacement: 'system_prompt_append', ...options.policy },
+  })
+}
+
+function normalizeGeminiOutboundPrompt(body, options = {}) {
+  return normalizeOutboundPrompt(body, {
+    ...options,
+    policy: { systemPlacement: 'system_prompt_append', ...options.policy },
+  })
 }
 
 test('normalizePromptNormalizationMode normalizes aliases and defaults to auto', () => {
@@ -412,7 +427,7 @@ test('detectCliFamily classifies major CLIs from headers or prompt signatures', 
   assert.equal(detectCliFamily({ systemText: 'Plain helpful assistant.' }), 'generic')
 })
 
-test('end-to-end 4-protocol Codex/Claude/OpenCode requests normalize cleanly through routes.mjs even without getRoutingConfig', async () => {
+test('end-to-end 4-protocol Codex/Claude/OpenCode requests normalize cleanly through routes.mjs with explicit legacy system placement', async () => {
   const captured = []
   const logEvents = []
 
@@ -451,6 +466,7 @@ test('end-to-end 4-protocol Codex/Claude/OpenCode requests normalize cleanly thr
   })
 
   const handler = createGeminiPublicHandler({
+    getRoutingConfig: () => ({ compatibility: { craggemini_system_placement: 'system_prompt_append' } }),
     json: (res, status, data) => {
       res.statusCode = status
       res.body = data

@@ -36,21 +36,17 @@ after(async () => {
 
 test('account API logs display their account endpoint while keeping OAuth VM identity empty', () => {
   const db = freshDb()
-  try {
-    db.exec(`
-      INSERT INTO api_endpoints (id, name, base_url, kind, created_at, updated_at)
-      VALUES ('ep-account', 'OpenAI API · api@example.test', 'https://api.openai.com', 'openai', '2026-01-01', '2026-01-01');
-      INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, source_vm_id, source_account_id, created_at)
-      VALUES ('ek-account', 'ep-account', 'sk-test-fixture', 'vm-a', 'chatgpt-account', '2026-01-01');
-    `)
-    seed(db, [{ account_id: 'ek-account', final_account_id: 'ek-account', vm_id: null, via: 'api-kernel' }])
-    const row = new UsageLogsView(db).listBatch({}).logs[0]
-    assert.equal(row.providerName, 'OpenAI API · api@example.test')
-    assert.equal(row.accountId, 'ek-account')
-    assert.equal(row.vmId, null)
-  } finally {
-    db.close()
-  }
+  db.exec(`
+    INSERT INTO api_endpoints (id, name, base_url, kind, created_at, updated_at)
+    VALUES ('ep-account', 'OpenAI API · api@example.test', 'https://api.openai.com', 'openai', '2026-01-01', '2026-01-01');
+    INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, source_vm_id, source_account_id, created_at)
+    VALUES ('ek-account', 'ep-account', 'sk-test-fixture', 'vm-a', 'chatgpt-account', '2026-01-01');
+  `)
+  seed(db, [{ account_id: 'ek-account', final_account_id: 'ek-account', vm_id: null, via: 'api-kernel' }])
+  const row = new UsageLogsView(db).listBatch({}).logs[0]
+  assert.equal(row.providerName, 'OpenAI API · api@example.test')
+  assert.equal(row.accountId, 'ek-account')
+  assert.equal(row.vmId, null)
 })
 
 function freshDb() {
@@ -64,6 +60,8 @@ function freshDb() {
       request_attempts,
       request_log_debug,
       refusal_evidence_logs,
+      api_endpoint_keys,
+      api_endpoints,
       slot_identities,
       gemini_environment_owners,
       accounts,
@@ -125,48 +123,44 @@ function pageAll(view, filters) {
 
 test('SIWC failure investigation includes muted upstream rejections and stream failures, excluding prewarms', () => {
   const db = freshDb()
-  try {
-    const [rejected, stream, prewarm, codex] = seed(db, [
-      {
-        via: 'codex-siwc',
-        status: 400,
-        upstream_status: 400,
-        error_code: 'siwc_upstream_error',
-        final_state: 'rejected',
-      },
-      { via: 'codex-siwc', status: 200, error_code: 'siwc_upstream_stream_incomplete', final_state: 'incomplete' },
-      { via: 'siwc-prewarm', status: 200, final_state: 'siwc-prewarm', input_tokens: 0, output_tokens: 0 },
-      { via: 'codex-kernel', status: 200, final_state: 'verified' },
-    ])
-    const view = new UsageLogsView(db, { mutedErrorClasses: ['request'] })
-    const filters = { via: 'codex-siwc', failed_only: true }
-    assert.deepEqual(
-      view.listBatch(filters).logs.map((row) => row.id),
-      [stream.id],
-    )
-    assert.deepEqual(
-      view.listBatch({ ...filters, include_muted: true }).logs.map((row) => row.id),
-      [stream.id, rejected.id],
-    )
-    assert.deepEqual(
-      view.listBatch({ failed_only: true, include_muted: true }).logs.map((row) => row.id),
-      [stream.id, rejected.id],
-    )
-    assert.equal(view.listBatch({ via: 'siwc-prewarm' }).logs[0].id, prewarm.id)
-    const repo = new UsageLogsRepo(db)
-    const timeline = repo.healthBuckets({ vmId: 'vm-a', now: Date.parse(codex.created_at) }).get('vm-a')
-    assert.deepEqual(
-      timeline.reduce(([success, failed], [ok, err]) => [success + ok, failed + err], [0, 0]),
-      [1, 2],
-    )
-    const ops = repo.windowStats({ since: rejected.created_at, until: codex.created_at })
-    assert.equal(ops.requests, 3)
-    assert.equal(ops.sla, 1 / 3)
-    assert.equal(view.summary({ include_muted: true }).successRequests, 1)
-    assert.equal(view.summary({}).successRequests, 1)
-  } finally {
-    db.close()
-  }
+  const [rejected, stream, prewarm, codex] = seed(db, [
+    {
+      via: 'codex-siwc',
+      status: 400,
+      upstream_status: 400,
+      error_code: 'siwc_upstream_error',
+      final_state: 'rejected',
+    },
+    { via: 'codex-siwc', status: 200, error_code: 'siwc_upstream_stream_incomplete', final_state: 'incomplete' },
+    { via: 'siwc-prewarm', status: 200, final_state: 'siwc-prewarm', input_tokens: 0, output_tokens: 0 },
+    { via: 'codex-kernel', status: 200, final_state: 'verified' },
+  ])
+  const view = new UsageLogsView(db, { mutedErrorClasses: ['request'] })
+  const filters = { via: 'codex-siwc', failed_only: true }
+  assert.deepEqual(
+    view.listBatch(filters).logs.map((row) => row.id),
+    [stream.id],
+  )
+  assert.deepEqual(
+    view.listBatch({ ...filters, include_muted: true }).logs.map((row) => row.id),
+    [stream.id, rejected.id],
+  )
+  assert.deepEqual(
+    view.listBatch({ failed_only: true, include_muted: true }).logs.map((row) => row.id),
+    [stream.id, rejected.id],
+  )
+  assert.equal(view.listBatch({ via: 'siwc-prewarm' }).logs[0].id, prewarm.id)
+  const repo = new UsageLogsRepo(db)
+  const timeline = repo.healthBuckets({ vmId: 'vm-a', now: Date.parse(codex.created_at) }).get('vm-a')
+  assert.deepEqual(
+    timeline.reduce(([success, failed], [ok, err]) => [success + ok, failed + err], [0, 0]),
+    [1, 2],
+  )
+  const ops = repo.windowStats({ since: rejected.created_at, until: codex.created_at })
+  assert.equal(ops.requests, 3)
+  assert.equal(ops.sla, 1 / 3)
+  assert.equal(view.summary({ include_muted: true }).successRequests, 1)
+  assert.equal(view.summary({}).successRequests, 1)
 })
 
 test('keyset paging returns every row once, newest first', () => {
@@ -356,48 +350,44 @@ test('filters: model/requested_model, status, attempts, session, debug, time, q'
 
 test('sent and upstream-returned models have independent DTO fields and mismatch filters', () => {
   const db = freshDb()
-  try {
-    const [different, same, sentOnly, legacy, empty] = seed(db, [
-      {
-        model: 'request-A',
-        requested_model: 'request-A',
-        upstream_model: 'legacy-price-model',
-        sent_model: 'sent-B',
-        upstream_response_model: 'returned-C',
-      },
-      { requested_model: 'alias-A', sent_model: 'sent-B', upstream_response_model: 'sent-B', model_mismatch: 1 },
-      { sent_model: 'sent-B' },
-      { upstream_model: 'legacy-returned-model', model_mismatch: 1 },
-      { sent_model: 'sent-B', upstream_response_model: '' },
-    ])
-    const view = new UsageLogsView(db)
-    const logs = view.listBatch({}).logs
-    const row = (id) => logs.find((r) => r.id === id)
-    assert.equal(row(different.id).originalModel, 'request-A')
-    assert.equal(row(different.id).sentModel, 'sent-B')
-    assert.equal(row(different.id).actualResponseModel, 'returned-C')
-    assert.equal(row(same.id).actualResponseModel, 'sent-B')
-    assert.equal(row(sentOnly.id).actualResponseModel, null)
-    assert.equal(row(legacy.id).sentModel, null)
-    assert.equal(row(legacy.id).actualResponseModel, null)
-    assert.equal(row(empty.id).actualResponseModel, '')
-    const responseFilter = { response_model_mismatch: true }
-    assert.deepEqual(
-      view.listBatch(responseFilter).logs.map((r) => r.id),
-      [different.id],
-    )
-    assert.deepEqual(
-      view.exportRows(responseFilter).items.map((r) => r.id),
-      [different.id],
-    )
-    assert.equal(view.summary(responseFilter).totalRequests, 1)
-    assert.deepEqual(
-      view.listBatch({ model_mismatch: true }).logs.map((r) => r.id),
-      [legacy.id, same.id],
-    )
-  } finally {
-    db.close()
-  }
+  const [different, same, sentOnly, legacy, empty] = seed(db, [
+    {
+      model: 'request-A',
+      requested_model: 'request-A',
+      upstream_model: 'legacy-price-model',
+      sent_model: 'sent-B',
+      upstream_response_model: 'returned-C',
+    },
+    { requested_model: 'alias-A', sent_model: 'sent-B', upstream_response_model: 'sent-B', model_mismatch: 1 },
+    { sent_model: 'sent-B' },
+    { upstream_model: 'legacy-returned-model', model_mismatch: 1 },
+    { sent_model: 'sent-B', upstream_response_model: '' },
+  ])
+  const view = new UsageLogsView(db)
+  const logs = view.listBatch({}).logs
+  const row = (id) => logs.find((r) => r.id === id)
+  assert.equal(row(different.id).originalModel, 'request-A')
+  assert.equal(row(different.id).sentModel, 'sent-B')
+  assert.equal(row(different.id).actualResponseModel, 'returned-C')
+  assert.equal(row(same.id).actualResponseModel, 'sent-B')
+  assert.equal(row(sentOnly.id).actualResponseModel, null)
+  assert.equal(row(legacy.id).sentModel, null)
+  assert.equal(row(legacy.id).actualResponseModel, null)
+  assert.equal(row(empty.id).actualResponseModel, '')
+  const responseFilter = { response_model_mismatch: true }
+  assert.deepEqual(
+    view.listBatch(responseFilter).logs.map((r) => r.id),
+    [different.id],
+  )
+  assert.deepEqual(
+    view.exportRows(responseFilter).items.map((r) => r.id),
+    [different.id],
+  )
+  assert.equal(view.summary(responseFilter).totalRequests, 1)
+  assert.deepEqual(
+    view.listBatch({ model_mismatch: true }).logs.map((r) => r.id),
+    [legacy.id, same.id],
+  )
 })
 
 test('row badges: via only when non-default, context1m from long_context, fast/priority', () => {
@@ -656,80 +646,72 @@ test('tenant error collection hides other users and anonymous ingress failures',
 
 test('terminal failures and cancellation agree across classification, SQL, summary and export', () => {
   const db = freshDb()
-  try {
-    seed(db, [
-      { status: 200, final_state: 'verified' },
-      ...[23315, 21554, 4696].map((duration_ms) => ({
-        status: 200,
-        duration_ms,
-        input_tokens: 0,
-        output_tokens: 0,
-        error_code: 'ECONNRESET',
-        error_message: 'aborted',
-        final_state: 'incomplete',
-      })),
-      { status: 200, final_state: 'incomplete' },
-      { status: 200, error_code: 'worker_timeout', final_state: 'incomplete' },
-      { status: 499, final_state: 'cancelled' },
-    ])
-    const view = new UsageLogsView(db)
-    const summary = view.summary({})
-    assert.equal(summary.errorRequests, 5)
-    assert.equal(view.listBatch({ errors_only: true }).logs.length, 5)
-    assert.equal(view.exportRows({ errors_only: true }).items.length, 5)
-    assert.equal(view.summary({ error_class: 'transport' }).errorRequests, 3)
-    const reset = view.listBatch({ error_class: 'transport' }).logs
-    assert.deepEqual(
-      reset.map((r) => r.durationMs).sort((a, b) => a - b),
-      [4696, 21554, 23315],
-    )
-    assert.ok(
-      reset.every((r) => r.statusCode === 200 && r.errorOwner === null && r.inputTokens === 0 && r.outputTokens === 0),
-    )
-    assert.equal(view.listBatch({ error_class: 'timeout' }).logs.length, 1)
-    assert.equal(view.listBatch({ error_class: 'incomplete' }).logs.length, 1)
-    assert.equal(view.listBatch().logs.find((r) => r.statusCode === 499).finalState, 'cancelled')
-  } finally {
-    db.close()
-  }
+  seed(db, [
+    { status: 200, final_state: 'verified' },
+    ...[23315, 21554, 4696].map((duration_ms) => ({
+      status: 200,
+      duration_ms,
+      input_tokens: 0,
+      output_tokens: 0,
+      error_code: 'ECONNRESET',
+      error_message: 'aborted',
+      final_state: 'incomplete',
+    })),
+    { status: 200, final_state: 'incomplete' },
+    { status: 200, error_code: 'worker_timeout', final_state: 'incomplete' },
+    { status: 499, final_state: 'cancelled' },
+  ])
+  const view = new UsageLogsView(db)
+  const summary = view.summary({})
+  assert.equal(summary.errorRequests, 5)
+  assert.equal(view.listBatch({ errors_only: true }).logs.length, 5)
+  assert.equal(view.exportRows({ errors_only: true }).items.length, 5)
+  assert.equal(view.summary({ error_class: 'transport' }).errorRequests, 3)
+  const reset = view.listBatch({ error_class: 'transport' }).logs
+  assert.deepEqual(
+    reset.map((r) => r.durationMs).sort((a, b) => a - b),
+    [4696, 21554, 23315],
+  )
+  assert.ok(
+    reset.every((r) => r.statusCode === 200 && r.errorOwner === null && r.inputTokens === 0 && r.outputTokens === 0),
+  )
+  assert.equal(view.listBatch({ error_class: 'timeout' }).logs.length, 1)
+  assert.equal(view.listBatch({ error_class: 'incomplete' }).logs.length, 1)
+  assert.equal(view.listBatch().logs.find((r) => r.statusCode === 499).finalState, 'cancelled')
 })
 
 test('error-only and transport filters find committed stream failures counted in account outcomes', () => {
   const db = freshDb()
-  try {
-    const rows = seed(db, [
-      ...Array.from({ length: 78 }, () => ({ account_id: 'acc-a' })),
-      { account_id: 'acc-a', error_code: 'ECONNRESET', error_message: '', final_state: 'incomplete' },
-      { account_id: 'acc-a', error_code: 'ECONNRESET', error_message: '', final_state: 'incomplete' },
-    ])
-    const view = new UsageLogsView(db)
-    const [account] = new UsageLogsRepo(db).costByAccount()
-    assert.deepEqual([account.requests, account.success, account.errors], [80, 78, 2])
-    const failedIds = [rows[79].id, rows[78].id]
-    for (const filters of [
-      { errors_only: true },
-      { errors_only: true, status_code: 200 },
-      { error_class: 'transport' },
-    ]) {
-      const page = view.listBatch(filters)
-      assert.deepEqual(
-        page.logs.map((r) => r.id),
-        failedIds,
-      )
-      assert.ok(page.logs.every((r) => r.statusCode === 200 && r.errorClass === 'transport'))
-      const summary = view.summary(filters)
-      assert.deepEqual([summary.totalRequests, summary.successRequests, summary.errorRequests], [2, 0, 2])
-    }
-    // An explicit HTTP status filter keeps its original meaning.
-    assert.deepEqual(view.listBatch({ exclude_status_200: true }).logs, [])
-    seed(db, [{ account_id: 'acc-a', error_code: 'client_cancelled' }])
+  const rows = seed(db, [
+    ...Array.from({ length: 78 }, () => ({ account_id: 'acc-a' })),
+    { account_id: 'acc-a', error_code: 'ECONNRESET', error_message: '', final_state: 'incomplete' },
+    { account_id: 'acc-a', error_code: 'ECONNRESET', error_message: '', final_state: 'incomplete' },
+  ])
+  const view = new UsageLogsView(db)
+  const [account] = new UsageLogsRepo(db).costByAccount()
+  assert.deepEqual([account.requests, account.success, account.errors], [80, 78, 2])
+  const failedIds = [rows[79].id, rows[78].id]
+  for (const filters of [
+    { errors_only: true },
+    { errors_only: true, status_code: 200 },
+    { error_class: 'transport' },
+  ]) {
+    const page = view.listBatch(filters)
     assert.deepEqual(
-      view.listBatch({ errors_only: true }).logs.map((r) => r.id),
+      page.logs.map((r) => r.id),
       failedIds,
     )
-  } finally {
-    db.close()
+    assert.ok(page.logs.every((r) => r.statusCode === 200 && r.errorClass === 'transport'))
+    const summary = view.summary(filters)
+    assert.deepEqual([summary.totalRequests, summary.successRequests, summary.errorRequests], [2, 0, 2])
   }
+  // An explicit HTTP status filter keeps its original meaning.
+  assert.deepEqual(view.listBatch({ exclude_status_200: true }).logs, [])
+  seed(db, [{ account_id: 'acc-a', error_code: 'client_cancelled' }])
+  assert.deepEqual(
+    view.listBatch({ errors_only: true }).logs.map((r) => r.id),
+    failedIds,
+  )
 })
 
 test('active sessions flag one-off (single request, no tools) apart without merging, newest first', () => {
@@ -1481,6 +1463,18 @@ test('UsageLogsView native async pgPool path executes 0 sync db.prepare calls, o
           ],
         }
       }
+      if (text.includes('WITH recent AS MATERIALIZED')) {
+        return {
+          rows: [
+            ...dynamicModels.map((m) => ({ kind: 'model', v: m })),
+            { kind: 'protocol', v: 'anthropic.messages' },
+            { kind: 'path', v: '/v1/messages' },
+            { kind: 'status', v: '200' },
+            { kind: 'vm_id', v: 'gemini:g1' },
+            ...(params.length ? [{ kind: 'final_account_id', v: 'acc-a' }] : []),
+          ],
+        }
+      }
       if (text.includes('FROM request_attempts')) {
         if (!Array.isArray(params[0]) || !params[0].includes('req-gem-1')) return { rows: [] }
         return {
@@ -1521,18 +1515,7 @@ test('UsageLogsView native async pgPool path executes 0 sync db.prepare calls, o
           ],
         }
       }
-      if (text.includes('WITH recent AS MATERIALIZED')) {
-        return {
-          rows: [
-            ...dynamicModels.map((m) => ({ kind: 'model', v: m })),
-            { kind: 'protocol', v: 'anthropic.messages' },
-            { kind: 'path', v: '/v1/messages' },
-            { kind: 'status', v: '200' },
-            { kind: 'vm_id', v: 'gemini:g1' },
-            ...(params.length ? [{ kind: 'final_account_id', v: 'acc-a' }] : []),
-          ],
-        }
-      }
+
       if (text.includes('FROM users')) return { rows: [{ id: 'u1', username: 'alice', email: 'a@x' }] }
       if (trimmed.startsWith('SELECT id, name, user_id FROM api_keys')) {
         return { rows: [{ id: 'k1', name: 'alice-key', user_id: 'u1' }] }
@@ -2089,6 +2072,12 @@ test('PostgreSQL 18 live parity: UsageLogsView async pgPool matches sync and /ap
     ],
   )
 
+  await pool.query(`
+    UPDATE usage_logs SET source_account_id = 'source-a', source_email = 'a@example.test' WHERE id = 'l1';
+    UPDATE usage_logs SET source_account_id = 'source-other' WHERE id = 'l5';
+    UPDATE request_attempts SET source_account_id = 'source-retry'
+    WHERE request_id = 'r3' AND attempt_no = 1;
+  `)
   const cacheRt = getCacheRuntime()
   await cacheRt.dashboard.invalidateAll()
   const view = new UsageLogsView(db)
@@ -2102,6 +2091,8 @@ test('PostgreSQL 18 live parity: UsageLogsView async pgPool matches sync and /ap
     { limit: 10 },
     { owner_user_id: 'u1', limit: 2 },
     { account_id: 'acc-a', limit: 10 },
+    { source_account_id: 'source-a', owner_user_id: 'u1' },
+    { source_account_id: 'source-retry', owner_user_id: 'u1' },
     { model: 'opus-alias', limit: 10 },
     { session_id: 'out-pre, out-live-1', owner_user_id: 'u1', limit: 10 },
     { error_class: 'timeout', owner_user_id: 'u1', limit: 10 },
@@ -2141,10 +2132,12 @@ test('PostgreSQL 18 live parity: UsageLogsView async pgPool matches sync and /ap
 
   // filterOptions parity (admin + tenant)
   assert.deepEqual(await view.filterOptionsAsync({ bypass: true }), view.filterOptions({}))
-  assert.deepEqual(
-    await view.filterOptionsAsync({ owner_user_id: 'u1', bypass: true }),
-    view.filterOptions({ owner_user_id: 'u1' }),
-  )
+  const tenantOptions = await view.filterOptionsAsync({ owner_user_id: 'u1', bypass: true })
+  assert.deepEqual(tenantOptions, view.filterOptions({ owner_user_id: 'u1' }))
+  assert.deepEqual(tenantOptions.sourceAccounts, [
+    { id: 'source-retry', name: 'source-retry' },
+    { id: 'source-a', name: 'a@example.test' },
+  ])
 
   // sessionSuggestions parity (prefix + empty, admin + tenant)
   assert.deepEqual(await view.sessionSuggestionsAsync({ q: 'out-' }), view.sessionSuggestions({ q: 'out-' }))

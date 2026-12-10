@@ -54,6 +54,26 @@ const CLIENT_SESSION_SQL = `NULLIF(NULLIF(session_id, ''), '${THIRD_PARTY_CLIENT
  */
 const CONVERSATION_KEY_SQL = `COALESCE(${CLIENT_SESSION_SQL}, CASE WHEN scheduler_session_id NOT LIKE '%${BATCH_MEMBER_MARK}%' THEN scheduler_session_id END, outbound_session_id)`
 const OPTION_LIMIT = 200
+const SOURCE_ACCOUNT_OPTIONS_CTE = `sources AS (
+  SELECT source_account_id, source_email, created_at FROM recent
+  UNION ALL
+  SELECT a.source_account_id, a.source_email, a.started_at AS created_at
+  FROM request_attempts a JOIN recent l ON l.request_id = a.request_id
+  WHERE ${sourceAttemptWindow('a', 'l')}
+)`
+const SOURCE_ACCOUNT_OPTIONS_SQL = `
+  SELECT source_account_id AS id, COALESCE(MAX(NULLIF(source_email, '')), source_account_id) AS name,
+    MAX(created_at) AS max_at
+  FROM sources WHERE source_account_id IS NOT NULL AND source_account_id <> ''
+  GROUP BY source_account_id ORDER BY max_at DESC LIMIT ${OPTION_LIMIT}
+`
+
+function sourceAttemptWindow(attempt, log) {
+  const elapsedMs = `(EXTRACT(EPOCH FROM CAST(${log}.created_at AS timestamptz) -
+    CAST(${attempt}.started_at AS timestamptz)) * 1000)`
+  return `${elapsedMs} >= -1000 AND (${log}.duration_ms IS NULL OR ${elapsedMs} <= ${log}.duration_ms + 1000)`
+}
+
 const EXPORT_LIMIT_DEFAULT = 2000
 const EXPORT_LIMIT_MAX = 5000
 /** Newest rows an export reads when classes must be filtered in JS. */
@@ -912,14 +932,13 @@ function buildFilter(filters, defaultMuted, { splitOr = false, pg = false } = {}
     }
   }
   if (filters.source_account_id) {
-    where.push(`(source_account_id = ? OR EXISTS (
+    const p = pg ? bind(String(filters.source_account_id)) : '?'
+    where.push(`(source_account_id = ${p} OR EXISTS (
       SELECT 1 FROM request_attempts source_attempt
-      WHERE source_attempt.request_id = usage_logs.request_id AND source_attempt.source_account_id = ?
-        AND julianday(source_attempt.started_at) <= julianday(usage_logs.created_at) + 1000 / 86400000.0
-        AND (usage_logs.duration_ms IS NULL OR
-          julianday(source_attempt.started_at) >= julianday(usage_logs.created_at) - (usage_logs.duration_ms + 1000) / 86400000.0)
+      WHERE source_attempt.request_id = usage_logs.request_id AND source_attempt.source_account_id = ${p}
+        AND ${sourceAttemptWindow('source_attempt', 'usage_logs')}
     ))`)
-    params.push(filters.source_account_id, filters.source_account_id)
+    if (!pg) params.push(filters.source_account_id, filters.source_account_id)
   }
   if (filters.model) {
     if (splitOr && !orSplit) {
@@ -1438,7 +1457,7 @@ function aggregateScannedSummaryRows(rawRows, keep) {
   let ttftN = 0
   for (const r of rows) {
     if (r.error_class) acc.errors++
-    else if (r.status != null && r.status < 400) acc.success++
+    else if (r.status != null && r.status < 400 && r.final_state !== 'siwc-prewarm') acc.success++
     acc.cost += num(r.total_cost)
     acc.actual_cost += num(r.actual_cost)
     for (const k of [
@@ -2169,20 +2188,8 @@ export class UsageLogsView {
         .map((r) => r.id)
     }
     const sourceAccounts = this.db
-      .prepare(`
-      WITH recent AS ${recent}, sources AS (
-        SELECT source_account_id, source_email, created_at FROM recent
-        UNION ALL
-        SELECT a.source_account_id, a.source_email, a.started_at AS created_at
-        FROM request_attempts a JOIN recent l ON l.request_id = a.request_id
-        WHERE julianday(a.started_at) <= julianday(l.created_at) + 1000 / 86400000.0
-          AND (l.duration_ms IS NULL OR
-            julianday(a.started_at) >= julianday(l.created_at) - (l.duration_ms + 1000) / 86400000.0)
-      )
-      SELECT source_account_id AS id, COALESCE(MAX(NULLIF(source_email, '')), source_account_id) AS name
-      FROM sources WHERE source_account_id IS NOT NULL AND source_account_id <> ''
-      GROUP BY source_account_id ORDER BY MAX(created_at) DESC LIMIT ${OPTION_LIMIT}
-    `)
+      .prepare(`WITH recent AS ${recent}, ${SOURCE_ACCOUNT_OPTIONS_CTE}
+        SELECT id, name FROM (${SOURCE_ACCOUNT_OPTIONS_SQL}) AS options ORDER BY max_at DESC`)
       .all(...own.params)
     const base = {
       users: users.map((u) => ({ id: String(u.id), name: u.username || u.email || String(u.id) })),
@@ -2211,7 +2218,7 @@ export class UsageLogsView {
     const own = ownerPredPg(ownerId, 1)
     const recentWhere = own.sql ? `WHERE ${own.sql}` : ''
     const branch = (col, { numeric = false } = {}) =>
-      `(SELECT '${col}'::text AS kind, ${col}::text AS v, MAX(created_at) AS max_at FROM recent WHERE ${col} IS NOT NULL${numeric ? '' : ` AND ${col} <> ''`} GROUP BY ${col} ORDER BY MAX(created_at) DESC LIMIT ${OPTION_LIMIT})`
+      `(SELECT '${col}'::text AS kind, ${col}::text AS v, NULL::text AS name, MAX(created_at) AS max_at FROM recent WHERE ${col} IS NOT NULL${numeric ? '' : ` AND ${col} <> ''`} GROUP BY ${col} ORDER BY MAX(created_at) DESC LIMIT ${OPTION_LIMIT})`
     const branches = [
       branch('model'),
       branch('requested_model'),
@@ -2219,18 +2226,20 @@ export class UsageLogsView {
       branch('path'),
       branch('status', { numeric: true }),
       branch('vm_id'),
+      `(SELECT 'source_account_id' AS kind, id AS v, name, max_at FROM (${SOURCE_ACCOUNT_OPTIONS_SQL}) AS source_options)`,
     ]
     if (ownerId) {
       branches.push(branch('final_account_id'), branch('account_id'))
     }
     const recentSql = `
       WITH recent AS MATERIALIZED (
-        SELECT created_at, model, requested_model, protocol, path, status, vm_id, account_id, final_account_id
+        SELECT created_at, model, requested_model, protocol, path, status, vm_id, account_id, final_account_id,
+          request_id, duration_ms, source_account_id, source_email
         FROM usage_logs ${recentWhere}
         ORDER BY created_at DESC
         LIMIT ${RECENT_SCAN}
-      )
-      SELECT kind, v FROM (
+      ), ${SOURCE_ACCOUNT_OPTIONS_CTE}
+      SELECT kind, v, name FROM (
         ${branches.join('\n        UNION ALL\n        ')}
       ) AS opts
       ORDER BY kind, max_at DESC
@@ -2246,10 +2255,15 @@ export class UsageLogsView {
       final_account_id: [],
       account_id: [],
     }
+    const sourceAccounts = []
     const collectRecent = (res) => {
       for (const r of res?.rows || []) {
-        const list = buckets[r.kind]
-        if (list && r.v != null) list.push(r.v)
+        if (r.kind === 'source_account_id') {
+          sourceAccounts.push({ id: r.v, name: r.name })
+        } else {
+          const list = buckets[r.kind]
+          if (list && r.v != null) list.push(r.v)
+        }
       }
     }
 
@@ -2309,6 +2323,7 @@ export class UsageLogsView {
       _rawRows: true,
       users: users.map((u) => ({ id: String(u.id), name: u.username || u.email || String(u.id) })),
       keys: keys.map((k) => ({ id: String(k.id), name: k.name || String(k.id), userId: k.user_id ?? null })),
+      sourceAccounts,
       models: uniq([...buckets.model, ...buckets.requested_model]).sort(),
       protocols: buckets.protocol.slice().sort(),
       endpoints: buckets.path.slice().sort(),
@@ -2380,8 +2395,8 @@ export class UsageLogsView {
     const n = clampInt(limit, 1, 50, 20)
     const prefix = String(q || '').trim()
     if (prefix) {
-      const where = ['outbound_session_id >= $1', 'outbound_session_id < $2']
-      const params = [prefix, `${prefix}\uffff`]
+      const where = ['starts_with(outbound_session_id, $1)']
+      const params = [prefix]
       const own = ownerPredPg(owner_user_id, params.length + 1)
       if (own.sql) {
         where.push(own.sql)
@@ -2417,14 +2432,14 @@ export class UsageLogsView {
     return this.sessionSuggestions(opts)
   }
 
-  /** Outbound session ids starting with `q`, most recently used first (index range scan). */
+  /** Outbound session ids starting with `q`, most recently used first. */
   sessionSuggestions({ q = '', limit = 20, owner_user_id = null } = {}) {
     const n = clampInt(limit, 1, 50, 20)
     const own = ownerPred(owner_user_id)
     const prefix = String(q || '').trim()
     if (prefix) {
-      const where = ['outbound_session_id >= ?', 'outbound_session_id < ?']
-      const params = [prefix, `${prefix}\uffff`]
+      const where = ['starts_with(outbound_session_id, ?)']
+      const params = [prefix]
       if (own.sql) {
         where.push(own.sql)
         params.push(...own.params)

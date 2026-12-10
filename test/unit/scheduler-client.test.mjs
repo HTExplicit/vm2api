@@ -372,8 +372,8 @@ test('Dockerfiles, entrypoint, and CI workflow wire native kin-scheduler build a
   const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
   assert.match(ciYml, /dtolnay\/rust-toolchain@1\.86\.0/)
   assert.match(ciYml, /RUSTUP_TOOLCHAIN:\s*'1\.86\.0'/)
-  assert.match(ciYml, /cargo test --manifest-path scheduler\/Cargo\.toml --workspace --locked/)
-  assert.match(ciYml, /npm run build:scheduler/)
+  assert.match(ciYml, /working-directory: scheduler[\s\S]+cargo test --workspace --locked/)
+  assert.match(ciYml, /cargo build --release --locked --bin kin-scheduler --bin kin-gateway/)
 })
 
 test('mock UDS contract: all 14 endpoints, batch heartbeat, throttled telemetry, drain ACK, SSE & standby guard', async (t) => {
@@ -753,7 +753,7 @@ test('Codex lease counts reach the account list and scoped live stream through f
   }
   const codexRequest = (overrides) =>
     makeAcquireRequest({ model: 'gpt-5.4', model_family: 'openai', protocol: 'openai.responses', ...overrides })
-  assert.deepEqual(frames[0].codex_inflight, {})
+  assert.deepEqual(await nextFrame(), {})
 
   for (const [index, id] of ['stream-1', 'stream-2'].entries()) {
     const frame = nextFrame()

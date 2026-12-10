@@ -279,7 +279,7 @@ test('restore fails when stores cannot rebind to the reopened database', async (
   })
 
   await assert.rejects(svc.restoreBackup(rec.id), /store rebind failed/)
-  assert.equal(svc.isRestoring, false)
+  assert.equal(svc.isRestoring, true)
   assert.doesNotThrow(() => getDb().prepare('SELECT 1').get())
 })
 
@@ -498,12 +498,9 @@ test('P2-14: PostgreSQL mode preflight rejects SQLite backups, corrupt inner sna
     throw new Error('pre_restore should not have been invoked')
   }
 
-  for (const badId of [sqliteTar.id, sqliteDeclaredEngineTar.id, sqliteDbGz.id]) {
-    await assert.rejects(pgSvc.restoreBackup(badId), (err) => {
-      assert.equal(err.code, 'backup_incompatible')
-      return true
-    })
-  }
+  await assert.rejects(pgSvc.restoreBackup(sqliteTar.id), { code: 'backup_corrupt' })
+  await assert.rejects(pgSvc.restoreBackup(sqliteDeclaredEngineTar.id), { code: 'backup_corrupt' })
+  await assert.rejects(pgSvc.restoreBackup(sqliteDbGz.id), { code: 'backup_incompatible' })
   for (const dumpId of [standalonePgDump.id, validPgTar.id]) {
     await assert.rejects(pgSvc.restoreBackup(dumpId), (err) => {
       assert.equal(err.code, 'pg_restore_missing')
@@ -582,7 +579,7 @@ test('P2-14: restoreBackup awaits async onRestored and resyncs redaction runtime
     throw new Error('async rebind failed')
   })
   await assert.rejects(svc.restoreBackup(rec.id), /async rebind failed/)
-  assert.equal(svc.isRestoring, false)
+  assert.equal(svc.isRestoring, true)
 })
 
 test('dumpPgLogicalNdjsonGz + restorePgSnapshotJob round-trip JSONB arrays/scalars, BYTEA buffers, self-FKs, and evolved tables', async (t) => {

@@ -1201,6 +1201,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     },
     readBody: async (req) => req.body,
     scheduler,
+    getRoutingConfig: () => ({ compatibility: { craggemini_system_placement: 'system_prompt_append' } }),
     requestLog: {
       start: () => ({ request_id: `req_p_${Date.now()}`, t0: Date.now(), mode: 'summary' }),
       finish: (_ctx, entry) => logEntries.push(entry),
@@ -1407,7 +1408,12 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   forceAccountB = false
   realDirectClient.invalidate('env-p-a')
   realDirectClient.invalidate('env-p-b')
-  const rTurn1 = await send('/v1/responses', { model: 'gemini-4-neon', stream: false, input: 'turn 1 stateful' })
+  const rTurn1 = await send('/v1/responses', {
+    model: 'gemini-4-neon',
+    stream: false,
+    input: 'turn 1 stateful',
+    prompt_cache_key: 'parity-stateful',
+  })
   assert.equal(rTurn1.status, 200)
   const resp1Id = rTurn1.json().id
   const turn1Uds = udsRequests[udsRequests.length - 1]

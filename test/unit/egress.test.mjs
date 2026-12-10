@@ -1191,7 +1191,7 @@ test('panel 13-key config translation, double-probe guard, and shared route rust
   assert.deepEqual(goCfg.routes, rawRoutes)
 })
 
-test('Dockerfiles, entrypoint, and release workflow package static musl kin-proxy as default while keeping kin-egress rollback', () => {
+test('Dockerfiles, entrypoint, and release workflow package static musl kin-proxy alongside the fork-built kin-egress', () => {
   const repoRoot = path.resolve(import.meta.dirname, '../..')
   const amd64 = fs.readFileSync(path.join(repoRoot, 'Dockerfile'), 'utf8')
   const arm64 = fs.readFileSync(path.join(repoRoot, 'deploy/Dockerfile.arm64-control'), 'utf8')
@@ -1202,8 +1202,8 @@ test('Dockerfiles, entrypoint, and release workflow package static musl kin-prox
   assert.match(amd64, /CC_x86_64_unknown_linux_musl=musl-gcc/)
   assert.doesNotMatch(amd64, /CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc/)
   assert.match(amd64, /COPY --from=scheduler \/out\/kin-proxy \/opt\/vm2api\/image-bin\/kin-proxy/)
-  assert.doesNotMatch(amd64, /KIN_EGRESS_BIN=\/opt\/vm2api\/bin\/kin-egress/)
-  assert.doesNotMatch(compose, /KIN_EGRESS_BIN:\s*\/opt\/vm2api\/bin\/kin-egress/)
+  assert.match(amd64, /go build .*kin-egress/)
+  assert.match(compose, /KIN_EGRESS_BIN:/)
   assert.match(arm64, /aarch64-unknown-linux-musl/)
   assert.match(arm64, /CC_aarch64_unknown_linux_musl=musl-gcc/)
   assert.match(arm64, /COPY --from=scheduler \/out\/kin-proxy \/opt\/vm2api\/image-bin\/kin-proxy/)
@@ -1212,8 +1212,8 @@ test('Dockerfiles, entrypoint, and release workflow package static musl kin-prox
   assert.doesNotMatch(arm64, /KIN_CLUSTER_EGRESS_BIN=\/opt\/vm2api\/cluster-bin-amd64\/kin-egress/)
   assert.match(entry, /ensure_bin kin-proxy/)
   assert.match(entry, /ensure_bin kin-egress/)
-  assert.match(release, /kin-proxy-linux-amd64/)
-  assert.match(release, /kin-proxy-linux-arm64/)
+  assert.match(release, /platforms: linux\/amd64/)
+  assert.match(release, /scripts\/release-assets\.mjs/)
 })
 
 test('enrichSharedRoutesForEngine isolates shared host:port sticky-session proxies and strips conflicting proxy_id', () => {

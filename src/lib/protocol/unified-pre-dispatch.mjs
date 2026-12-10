@@ -187,6 +187,20 @@ export function isTrustedGateDecision(decision) {
   return Boolean(decision && typeof decision === 'object' && decision[TRUSTED_DECISION_TAG] === true)
 }
 
+export function applyGateDecisionToLogBag(decision, logBag, { mandatoryOnly = false } = {}) {
+  if (!decision) return
+  if (!mandatoryOnly && decision.intercept) logBag.intercept = decision.intercept
+  if (decision.action === 'downgrade' && decision.route) logBag.risk_route = decision.route
+  if (decision.action === 'downgrade' && decision.jev_downgrade_pool_id) {
+    logBag.jev_downgrade_pool_id = decision.jev_downgrade_pool_id
+  }
+  if (decision.jev_passed) {
+    logBag._jevPassed = true
+    if (decision.jev_state) logBag._jevPassState = decision.jev_state
+    if (decision.scores) logBag._jevPassScores = decision.scores
+  }
+}
+
 /**
  * Extract strictly client-safe error fields from a blocking `GateDecision`.
  * Never exposes internal log fields (`decision.error_code`, `decision.message`,

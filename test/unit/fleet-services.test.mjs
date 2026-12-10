@@ -69,8 +69,8 @@ const slots = {
   ok: true,
   data: {
     items: [
-      { id: 'local-a', node_id: null },
-      { id: 'node-b', node_id: 'node-1' },
+      { id: 'local-a', node_id: null, family: 'claude' },
+      { id: 'node-b', node_id: 'node-1', family: 'claude' },
     ],
   },
 }
@@ -135,8 +135,8 @@ test('fleet refresh runs through the server after node links come up', async () 
         ],
       )
       for (const request of requests.slice(1)) assert.equal(request.authorization, 'Bearer test-key')
-      assert.deepEqual(JSON.parse(requests[4].body), { restart: true })
-      assert.deepEqual(JSON.parse(requests[5].body), { action: 'telemetry', concurrency: 4 })
+      assert.deepEqual(JSON.parse(requests[4].body), { restart: true, ids: ['local-a', 'node-b'] })
+      assert.deepEqual(JSON.parse(requests[5].body), { action: 'telemetry', concurrency: 4, ids: ['local-a', 'node-b'] })
       const report = JSON.parse(result.stdout)
       assert.equal(report.ok_count, 2)
       assert.equal(report.kernel_sync.ok, true)
@@ -191,7 +191,7 @@ test('fleet refresh with only local slots skips the node link wait', async () =>
   await withServer(
     {
       '/health': () => ({ status: 'ok' }),
-      '/api/panel/vms': () => ({ ok: true, data: [{ id: 'local-a', node_id: null }] }),
+      '/api/panel/vms': () => ({ ok: true, data: [{ id: 'local-a', node_id: null, family: 'claude' }] }),
       '/api/panel/wrap-cli/sync': () => kernelSync([{ id: 'local-a', ok: true }]),
       '/api/panel/vms/fleet-update': () => telemetry([{ id: 'local-a', ok: true }]),
     },
@@ -203,28 +203,25 @@ test('fleet refresh with only local slots skips the node link wait', async () =>
   )
 })
 
-test('fleet refresh treats telemetry_unsupported on non-CRAG slots as skipped rather than failure', async () => {
+test('fleet refresh omits Codex slots when publishing Claude telemetry', async () => {
   await withServer(
     {
       '/health': () => ({ status: 'ok' }),
       '/api/panel/vms': () => ({
         ok: true,
         data: [
-          { id: 'vm-31', node_id: null },
-          { id: 'vm-codex-01', node_id: null },
+          { id: 'vm-31', node_id: null, family: 'claude' },
+          { id: 'vm-codex-01', node_id: null, family: 'codex' },
         ],
       }),
       '/api/panel/wrap-cli/sync': () => kernelSync([{ id: 'vm-31', ok: true }]),
-      '/api/panel/vms/fleet-update': () =>
-        telemetry([
-          { id: 'vm-31', ok: true },
-          { id: 'vm-codex-01', ok: false, code: 'telemetry_unsupported', error: '此槽不支持 VM 原生遥测' },
-        ]),
+      '/api/panel/vms/fleet-update': () => telemetry([{ id: 'vm-31', ok: true }]),
     },
-    async (base) => {
+    async (base, requests) => {
       const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' })
       assert.equal(result.code, 0, result.stderr)
-      assert.match(result.stderr, /telemetry unsupported skipped: vm-codex-01/)
+      const request = requests.find((item) => item.url === '/api/panel/vms/fleet-update')
+      assert.deepEqual(JSON.parse(request.body).ids, ['vm-31'])
     },
   )
 })

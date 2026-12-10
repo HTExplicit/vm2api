@@ -2638,10 +2638,10 @@ async function handoverLeadership() {
   }
   if (handoverRole() !== 'leader' || !standbyActive) return false
   stopLeaderJobs()
-  await openaiApiManager.stop()
   // Logged before anything that can wait: from here on this controller runs no leader jobs, so if the
   // release below comes late, bg-deploy.sh must restart it as leader, not just remove the standby.
   console.log(JSON.stringify({ event: 'handover-jobs-stopped' }))
+  await openaiApiManager.stop()
   // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock. Not bounded:
   // demoting with a drain still running would drop the rest of its batches. A flush slower than the
   // script's wait costs a restart of this controller instead.

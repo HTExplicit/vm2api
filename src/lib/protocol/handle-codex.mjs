@@ -75,6 +75,7 @@ import {
 } from '../oauth/openai-auth-state.mjs'
 import {
   clientBlockErrorOf,
+  applyGateDecisionToLogBag,
   isTrustedGateDecision,
   projectCandidateAccounts,
   resolveRiskRepos,
@@ -973,6 +974,7 @@ export async function handleCodexProtocol({
       backend: 'oauth',
       openaiPlatform: true,
     })
+    applyGateDecisionToLogBag(decision, logBag)
     if (decision.action === 'block') {
       stats.errors++
       logBag.via = decision.via
@@ -2092,10 +2094,14 @@ export async function handleCodexProtocol({
         stats.errors++
         const error = upstreamRiskClientError(policyRefusal, res._kinRequestId)
         logBag.error_code = error.body.error.code
+        logBag.error_message = error.body.error.message
+        logBag.final_state = 'refusal_guard'
         if (!useSiwc) logBag.upstream_status = result?.status ?? null
         if (!res.headersSent && !hopEmitted) return json(res, error.status, error.body)
         if (protocol === 'anthropic.messages') res.write(buildAnthropicSseError(error.body.error))
-        else if (protocol !== 'openai.responses') res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+        else if (protocol === 'openai.responses') {
+          res.write(`event: error\ndata: ${JSON.stringify({ ...error.body.error, type: 'error' })}\n\n`)
+        } else res.write(`data: ${JSON.stringify(error.body)}\n\n`)
         return res.end()
       }
 

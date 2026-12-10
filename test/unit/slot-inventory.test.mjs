@@ -503,7 +503,7 @@ test('slot kind, credential and runtime come from the shared helpers', () => {
     {
       vms: [
         // Codex on the host: no container expected, credential in vm.codex.
-        { id: 'cx', status: 'running', created_at: ago(100), codex_kernel: 'codex', codex: { has_access: true } },
+        { id: 'cx', status: 'running', created_at: ago(100), runtime_type: 'host', codex_kernel: 'codex', codex: { has_access: true } },
         // Claude with only a refresh token still counts as credentialed.
         vm('rt', { claude: { has_refresh: true } }),
       ],

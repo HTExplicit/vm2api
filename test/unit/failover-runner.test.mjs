@@ -4054,7 +4054,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   const db = testDb.db
   const runtimeRepo = new AccountRuntimeRepo(db)
 
-  const writeSlot = (id, accId, priority) => {
+  const writeSlot = (id, accId, priority, proxyPort) => {
     fs.mkdirSync(path.join(root, 'vms', id), { recursive: true })
     fs.writeFileSync(
       path.join(root, 'vms', `${id}.json`),
@@ -4066,7 +4066,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
         status: 'running',
         schedulable: true,
         proxy_cli_enabled: true,
-        proxy: { id: `proxy-${id}`, url: 'socks5h://127.0.0.1:10001' },
+        proxy: { id: `proxy-${id}`, url: `socks5h://127.0.0.1:${proxyPort}` },
         runtime: { worker_socket: path.join(root, 'vms', id, 'run', 'worker.sock') },
         policy: { maxConcurrency: 4, concurrencyOverride: true, weight: 10, priority },
         claude: {
@@ -4079,8 +4079,8 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
       }),
     )
   }
-  writeSlot('vm-a', 'acc-a', 9)
-  writeSlot('vm-b', 'acc-b', 6)
+  writeSlot('vm-a', 'acc-a', 9, 10001)
+  writeSlot('vm-b', 'acc-b', 6, 10002)
 
   const rt = createSchedulerRuntime({
     cfg: { paths: { project: root, data: schedDir } },

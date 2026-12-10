@@ -377,12 +377,12 @@ resolve_stop_grace_seconds() {
   fi
   raw="${raw%s}"
   case "$raw" in
-    ''|*[!0-9]*) printf '45\n' ;;
+    ''|*[!0-9]*) printf '60\n' ;;
     *)
       if [ "$raw" -gt 0 ]; then
         printf '%s\n' "$raw"
       else
-        printf '45\n'
+        printf '60\n'
       fi
       ;;
   esac
@@ -401,7 +401,6 @@ fi
 attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
-    [ -e .git ] || printf '%s\n' "${TAG#v}" > VERSION
     # Sync pinned crag-debian13 OS assets into host-mounted share/os/crag-debian13 (#2784).
     if [ "$ARCH" = amd64 ] && docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
       if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then

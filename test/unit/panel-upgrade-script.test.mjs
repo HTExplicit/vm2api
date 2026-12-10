@@ -667,7 +667,7 @@ test('docker-compose.yml and panel-upgrade.sh align stop grace period with stand
   const defaultStopGraceSec = Number(match[1])
   // Standalone drain (25s) + 3*3s afterDrain phases (9s) + 5s busy-backup exit wait = 39s worst case.
   const standaloneWorstCaseSec = Math.ceil(resolveDrainTimeoutMs({}) / 1000) + 14
-  assert.equal(defaultStopGraceSec, 45)
+  assert.equal(defaultStopGraceSec, 60)
   assert.ok(
     defaultStopGraceSec >= standaloneWorstCaseSec,
     `stop_grace_period (${defaultStopGraceSec}s) must cover standalone shutdown budget (${standaloneWorstCaseSec}s)`,
@@ -697,7 +697,7 @@ test('docker-compose.yml and panel-upgrade.sh align stop grace period with stand
     })
     assert.equal(fallback.code, 0, fallback.stderr)
     const upFallback = fallback.calls.find((args) => args.includes('up'))
-    assert.equal(upFallback[upFallback.indexOf('-t') + 1], '45', `invalid grace ${invalid} must fall back to 45s`)
+    assert.equal(upFallback[upFallback.indexOf('-t') + 1], String(defaultStopGraceSec))
   }
 })
 
