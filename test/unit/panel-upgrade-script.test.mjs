@@ -298,7 +298,7 @@ test('source upgrade builds the backend, preserves overrides, recreates it, and 
     timeoutIdx !== -1,
     'panel upgrade must pass an explicit stop timeout so pre-existing containers are not SIGKILLed at 10s',
   )
-  assert.equal(up[timeoutIdx + 1], '45')
+  assert.equal(up[timeoutIdx + 1], '60')
   assert.ok(up.includes('vm2api'))
   assert.ok(result.calls.some((args) => args[0] === 'exec'))
   assert.match(result.stdout, /restarted and verified at v1\.2\.7/)
