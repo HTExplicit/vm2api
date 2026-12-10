@@ -4129,7 +4129,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   })
   assert.equal(primeRes.ok, true)
 
-  // Step B: Send toxic request that triggers 403 permission_denied cooldown on Hop 1 and PoisonAbort on Hop 2.
+  // Step B: Return the same upstream 500 on both healthy slots to exercise PoisonAbort.
   const visited = []
   const toxicRes = await runner.run({
     requestId: 'l2-15a-toxic',
@@ -4139,15 +4139,15 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
       visited.push(candidate.vmId)
       return {
         ok: false,
-        status: 403,
+        status: 500,
         committed: false,
         terminalState: 'rejected',
         body: {
           type: 'error',
           error: {
-            type: 'permission_error',
-            code: 'toxic_forbidden_payload',
-            message: 'toxic request rejected identically across healthy slots',
+            type: 'api_error',
+            code: 'fixture_upstream_crash',
+            message: 'same upstream failure across healthy slots',
           },
         },
       }
