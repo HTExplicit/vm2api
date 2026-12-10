@@ -166,12 +166,12 @@ export function VmDetailBody({
   })
   const detail = useQuery({
     ...vmQueryOptions(id),
-    refetchInterval: (query) => {
-      if (wantedTab === 'seed') return SEED_TAB_POLL_MS
-      return wantedTab === 'account' && isCodexVm(query.state.data?.vm)
-        ? 30_000
-        : false
-    },
+    refetchInterval:
+      wantedTab === 'seed'
+        ? SEED_TAB_POLL_MS
+        : wantedTab === 'account'
+          ? (query) => (isCodexVm(query.state.data?.vm) ? 30_000 : false)
+          : false,
   })
   const seed = useQuery({
     ...vmSeedQueryOptions(id),

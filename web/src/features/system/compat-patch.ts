@@ -75,6 +75,9 @@ export function compatibilityPatch(
   if (Object.prototype.hasOwnProperty.call(out, 'craggemini_inbound_system_mode')) {
     out.craggemini_inbound_system_mode = cragGeminiInboundModeFromCompat(draft)
   }
+  if (Object.prototype.hasOwnProperty.call(out, 'craggemini_system_placement')) {
+    out.craggemini_system_placement = cragGeminiSystemPlacementFromCompat(draft)
+  }
   if (Object.prototype.hasOwnProperty.call(out, 'craggemini_system_prompt_rules')) {
     out.craggemini_system_prompt_rules = cragGeminiSystemPromptRulesFromCompat(draft)
   }

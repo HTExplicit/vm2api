@@ -479,11 +479,8 @@ export function preflightVmRename(projectRoot, fromId, toId, { proxyPool, trustL
   const db = proxyPool?.db || (isDbOpen() ? getDb() : null)
   if (db) {
     const tables = tableNames(db)
-    const occupied = ['vms', 'slot_browser_profiles', 'vm_pool_members'].some((table) => {
-      if (!tables.has(table)) return false
-      const idColumn = table === 'vms' ? 'id' : 'vm_id'
-      return !!db.prepare(`SELECT 1 FROM ${table} WHERE ${idColumn} = ? LIMIT 1`).get(nextId)
-    })
+    const occupied = tables.has('slot_browser_profiles') &&
+      db.prepare('SELECT 1 FROM slot_browser_profiles WHERE vm_id = ? LIMIT 1').get(nextId)
     if (occupied) return { ok: false, status: 409, code: 'vm_id_taken', message: '这个编号已经有槽' }
   }
   return { ok: true, id: nextId, vm }

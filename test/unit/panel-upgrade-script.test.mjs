@@ -50,6 +50,21 @@ if (args[0] === 'compose') {
     if (cmd.some((part) => String(part).includes('fleet-services.mjs'))) {
       process.exit(args[interactive ? 3 : 2] === 'node' && process.env.FAIL_FLEET === '1' ? 1 : 0)
     }
+  if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('fetch-payload.mjs')) {
+    process.exit(process.env.HAS_FETCH_PAYLOAD === '1' ? 0 : 1)
+  }
+  if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
+    process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
+  }
+  if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('update-crag.mjs')) {
+    process.exit(process.env.FAIL_UPDATE_CRAG === '1' ? 1 : 0)
+  }
+  if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('fetch-payload.mjs')) {
+    if (fullCmd.includes('--check')) {
+      process.exit(process.env.CRAG_OS_UP_TO_DATE === '1' ? 0 : 1)
+    }
+    process.exit(process.env.FAIL_FETCH_PAYLOAD === '1' ? 1 : 0)
+  }
   const result = spawnSync(process.execPath, cmd, { stdio: 'inherit' })
   process.exit(result.status ?? 1)
 } else { process.exit(2) }

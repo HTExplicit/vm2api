@@ -338,8 +338,9 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   let limitedUntil = null
   const quotaExceeded = codexQuotaFailure(result) === 'quota_exhausted'
   if (quotaExceeded) {
-    const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + CODEX_DEFAULT_PARK_MS }
-    limitedUntil = park.until || now + CODEX_DEFAULT_PARK_MS
+    const fallbackParkMs = codexFailureParkFallbackMs({ usageLimitReached: true })
+    const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + fallbackParkMs }
+    limitedUntil = park.until || now + fallbackParkMs
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
   return persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy, auth })

@@ -81,7 +81,7 @@ export function releaseKernelInstallSafetyHold(projectRoot, id, watchdog) {
   const file = path.join(projectRoot, 'vms', `${id}.json`)
   const safety = safetyHolds.get(file)
   if (safety && safety.watchdog !== watchdog) return false
-  if (getVm(projectRoot, id)?.kernel_operation) patchVmRecord(projectRoot, id, clearInstallHold)
+  if (getVm(projectRoot, id)?.kernel_operation) patchVmRecord(projectRoot, id, clearKernelOperation)
   if (!watchdog || safety?.watchdog !== watchdog) return false
   safetyHolds.delete(file)
   watchdog.release?.(id, safety.owner)

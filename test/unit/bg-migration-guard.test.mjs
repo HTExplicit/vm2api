@@ -244,8 +244,8 @@ test('every shipped PostgreSQL migration classifies without throwing', () => {
   }
 })
 
-test('027_dashboard_cost_breakdown_and_account_rollup.sql is strictly blue-green additive at 5M rows', () => {
-  const migName = '027_dashboard_cost_breakdown_and_account_rollup.sql'
+test('033_dashboard_cost_breakdown_and_account_rollup.sql is strictly blue-green additive at 5M rows', () => {
+  const migName = '033_dashboard_cost_breakdown_and_account_rollup.sql'
   const sql = fs.readFileSync(path.join(PG_MIG_DIR, migName), 'utf8')
   const stmts = splitStatements(sql)
   assert.equal(stmts.length, 10, '8 single-action ADD COLUMN + 1 CREATE TABLE + 1 CREATE INDEX')
@@ -386,8 +386,8 @@ test('CLI inspects live PostgreSQL 18 pg-migrations and enforces additive, row-l
       assert.equal(newTblRes.status, 0, newTblRes.stdout + newTblRes.stderr)
       assert.equal(JSON.parse(newTblRes.stdout).additive, true)
 
-      // Shipped 027 migration must exit 0 via live CLI even with existing large hourly/daily tables and maxRows=0
-      const mig026Name = '027_dashboard_cost_breakdown_and_account_rollup.sql'
+      // Shipped 033 migration must exit 0 via live CLI even with existing large hourly/daily tables and maxRows=0
+      const mig026Name = '033_dashboard_cost_breakdown_and_account_rollup.sql'
       const mig026Client = new pg.Client({ connectionString: schemaUrl })
       await mig026Client.connect()
       try {
@@ -601,8 +601,8 @@ test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not 
   }
 })
 
-test('030_cluster_node_creator.sql adds three nullable creator columns and is blue-green additive (no CHECK)', () => {
-  const name = '030_cluster_node_creator.sql'
+test('036_cluster_node_creator.sql adds three nullable creator columns and is blue-green additive (no CHECK)', () => {
+  const name = '036_cluster_node_creator.sql'
   const sql = fs.readFileSync(path.join(PG_MIG_DIR, name), 'utf8')
   const stmts = splitStatements(sql)
   assert.equal(stmts.length, 3, 'expected one ADD COLUMN per creator column')
@@ -623,8 +623,8 @@ test('030_cluster_node_creator.sql adds three nullable creator columns and is bl
   assert.deepEqual(verdict.reasons, [])
 })
 
-test('028_panel_sessions.sql is strictly blue-green additive at 5M rows with no DML', () => {
-  const name = '028_panel_sessions.sql'
+test('034_panel_sessions.sql is strictly blue-green additive at 5M rows with no DML', () => {
+  const name = '034_panel_sessions.sql'
   const sql = fs.readFileSync(path.join(PG_MIG_DIR, name), 'utf8')
   const stmts = splitStatements(sql)
   assert.equal(stmts.length, 3, 'expected CREATE TABLE + 2 CREATE INDEX statements')
@@ -652,23 +652,23 @@ test('028_panel_sessions.sql is strictly blue-green additive at 5M rows with no 
   assert.deepEqual(verdict.reasons, [])
 })
 
-test('live PG18 accepts 028_panel_sessions.sql via migration-guard CLI and applies 025 -> 028 cleanly', {
+test('live PG18 accepts 034_panel_sessions.sql via migration-guard CLI and applies 031 -> 034 cleanly', {
   skip: !PG_URL,
 }, async (t) => {
   const { applyPgMigrations } = await import('../../src/lib/db/pg/migrations-runner.mjs')
   await withPgTestSchema(
     async (schemaUrl) => {
-      const cli = runCli(ROOT, ['028_panel_sessions.sql'], {
+      const cli = runCli(ROOT, ['034_panel_sessions.sql'], {
         DATABASE_URL: schemaUrl,
         BG_MIGRATION_INDEX_MAX_ROWS: '0',
       })
       assert.equal(cli.status, 0, `stdout=${cli.stdout}\nstderr=${cli.stderr}`)
 
-      // Copy shipped migrations excluding 027_* to prove gap tolerance, then apply cleanly.
+      // Copy shipped migrations excluding 033_* to prove gap tolerance, then apply cleanly.
       const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mig-gap-'))
       t.after(() => fs.rmSync(migDir, { recursive: true, force: true }))
       for (const f of fs.readdirSync(PG_MIG_DIR)) {
-        if (/^\d+.*\.sql$/.test(f) && !f.startsWith('027_')) {
+        if (/^\d+.*\.sql$/.test(f) && !f.startsWith('033_')) {
           fs.copyFileSync(path.join(PG_MIG_DIR, f), path.join(migDir, f))
         }
       }
@@ -681,10 +681,10 @@ test('live PG18 accepts 028_panel_sessions.sql via migration-guard CLI and appli
 
         const versions = (
           await pool.query(
-            "SELECT version FROM schema_migrations WHERE version IN ('025', '026', '027', '028') ORDER BY version",
+            "SELECT version FROM schema_migrations WHERE version IN ('031', '032', '033', '034') ORDER BY version",
           )
         ).rows.map((r) => r.version)
-        assert.deepEqual(versions, ['025', '026', '028'])
+        assert.deepEqual(versions, ['031', '032', '034'])
 
         const cols = (
           await pool.query(

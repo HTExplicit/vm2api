@@ -278,8 +278,12 @@ test('container inspection failure leaves slot files, credentials and proxy bind
 
 test('a reference transaction failure rolls back persisted bindings before changing the in-memory pool', async (t) => {
   const { db, proxyPool, single } = await bindingFixture(t)
-  db.exec(`CREATE TRIGGER reject_rename BEFORE UPDATE OF bound_vm_id ON proxies
-    BEGIN SELECT RAISE(ABORT, 'fixture rejects retarget'); END`)
+  db.exec(`
+    CREATE FUNCTION reject_slot_rename() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'fixture rejects retarget'; END; $$;
+    CREATE TRIGGER reject_rename BEFORE UPDATE OF bound_vm_id ON proxies
+      FOR EACH ROW EXECUTE FUNCTION reject_slot_rename()
+  `)
   assert.throws(() => retargetVmId('slot-a', 'slot-b', { proxyPool }), /fixture rejects retarget/)
   assert.equal(db.prepare('SELECT vm_id FROM slot_browser_profiles').get().vm_id, 'slot-a')
   assert.equal(db.prepare('SELECT bound_vm_id FROM proxies WHERE id = ?').get(single.id).bound_vm_id, 'slot-a')
