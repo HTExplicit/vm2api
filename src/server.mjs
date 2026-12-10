@@ -64,6 +64,10 @@ import {
   timingSafeEqualStr,
   createRateLimiter,
   verifyPanelSession,
+  verifyPanelSessionAsync,
+  resolveActivePanelSessionSubject,
+  configurePanelSessionStore,
+  flushPanelSessionsAsync,
   extractPanelToken,
   attachPanelAuth,
   getPanelAdmin,
@@ -95,7 +99,7 @@ import { createDeadSlotReaper, normalizeDeadSlotReapConfig } from './lib/vm/dead
 import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
 import {
   getCodexKernelMode,
-  reconcileSharedCodexAccounts,
+  reconcileSharedCodexAccountsVerified,
   recycleStaleCodexKernels,
   stopAllCodexKernels,
   stopSharedCodexKernel,
@@ -116,9 +120,9 @@ import {
   createSchedulerPoolSnapshot,
   dispatchNotify,
 } from './lib/admin/notify.mjs'
-import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
+import { collectOperationalSnapshot, createCragLicenseScan } from './lib/admin/notify/snapshot.mjs'
 import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
-import { localDisk } from './lib/cluster/local-status.mjs'
+import { localDisk, localDisks } from './lib/cluster/local-status.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
 import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
@@ -179,6 +183,7 @@ import {
   syncCodexQuotaSchedule,
   waitForSlotDrain,
 } from './lib/vm/vm-registry.mjs'
+import { getCragLicense } from './lib/vm/crag-license.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { createCragRuntimeInventory } from './lib/vm/crag-runtime-inventory.mjs'
 import { configureCragRuntimeAdmission } from './lib/vm/slot-runtime-admission.mjs'
@@ -193,7 +198,7 @@ import { makeClientOverload429Error, makeError, ErrorType, ErrorCode } from './l
 import * as panel from './lib/admin/panel-api.mjs'
 import { HOLD_PROXY } from './lib/pool/schedule-state.mjs'
 import { ProxyPool } from './lib/vm/proxy-pool.mjs'
-import { ensureProxyEgress, proxyEgressReady } from './lib/vm/egress.mjs'
+import { ensureProxyEgress, proxyEgressReadyAsync } from './lib/vm/egress.mjs'
 import { recoverProxyScheduleHold } from './lib/vm/proxy-schedule-recovery.mjs'
 import { syncIpv6ProxyEgress } from './lib/vm/proxy-policy-runtime.mjs'
 import { GATEWAY_CAPABILITIES } from './lib/vm/execution-context.mjs'
@@ -211,7 +216,7 @@ import { installJevUsageRecorder } from './lib/protocol/jev-usage.mjs'
 import { jevHealthSnapshot, readJevConfig } from './lib/protocol/jev-intercept.mjs'
 import { initVmDbSync, stopVmWatch } from './lib/vm/vm-db-sync.mjs'
 import { BackupService } from './lib/admin/backup-service.mjs'
-import { ensureRedaction } from './lib/redaction/runtime.mjs'
+import { ensureRedaction, stopRedaction } from './lib/redaction/runtime.mjs'
 import { ClusterNodesRepo } from './lib/db/repos/cluster-nodes-repo.mjs'
 import { ClusterManager } from './lib/cluster/cluster-manager.mjs'
 import { createHostMemoryPressure, installHostMemoryPressure } from './lib/cluster/host-memory-pressure.mjs'
@@ -256,7 +261,7 @@ import {
   repairLocalCredentialLink,
 } from './lib/transport/go-worker-client.mjs'
 import { requestKernelReloadWhenIdle, stopAllRustKernels } from './lib/transport/rust-kernel-supervisor.mjs'
-import { createRespond, parseRequestUrl } from './lib/http/respond.mjs'
+import { applyHttpServerTimeouts, createRespond, handleHttpClientError, parseRequestUrl } from './lib/http/respond.mjs'
 import { corsHeadersForRequest } from './lib/http/cors.mjs'
 import { isConsoleEntry, shouldSkipWebDistPath, tryServeWebDist } from './lib/http/web-dist.mjs'
 import {
@@ -408,7 +413,36 @@ async function activateStandby(reason = 'signal') {
     try {
       await schedulerRuntime.promoteToLeader({ rebootstrap: true, startDrain: true })
     } catch (e) {
-      console.warn('[standby] scheduler-runtime promote failed', e?.message || e)
+      console.warn('[standby] scheduler-runtime promote failed; scheduling backoff retry', e?.message || e)
+      const retryDelaysMs = [1_000, 2_000, 4_000, 8_000, 15_000]
+      let retryIdx = 0
+      let cancelled = false
+      let retryTimer = null
+      onLeaderStop(() => {
+        cancelled = true
+        if (retryTimer) {
+          clearTimeout(retryTimer)
+          retryTimer = null
+        }
+      })
+      const schedulePromoteRetry = () => {
+        if (cancelled || retryIdx >= retryDelaysMs.length) return
+        const delayMs = retryDelaysMs[retryIdx]
+        retryIdx += 1
+        retryTimer = setTimeout(async () => {
+          retryTimer = null
+          if (cancelled) return
+          try {
+            await schedulerRuntime.promoteToLeader({ rebootstrap: true, startDrain: true })
+            console.log(`[standby] scheduler-runtime promote recovered on retry #${retryIdx}`)
+          } catch (retryErr) {
+            console.warn(`[standby] scheduler-runtime promote retry #${retryIdx} failed`, retryErr?.message || retryErr)
+            schedulePromoteRetry()
+          }
+        }, delayMs)
+        retryTimer.unref?.()
+      }
+      schedulePromoteRetry()
     }
   }
   console.log(JSON.stringify({ event: 'standby-activated' }))
@@ -921,6 +955,10 @@ attachPanelAuth({
   authenticate: (username, password) => panelUsers.authenticate(username, password),
   lookupRole: (username) => panelUsers.getByUsername(username)?.role || null,
 })
+configurePanelSessionStore({
+  getCacheRuntime,
+  getPgPool,
+})
 requestLog = new RequestLogStore({
   dataDir: cfg.paths.data,
   mode: process.env.KIN_REQUEST_LOG_MODE || routingConfig?.logging?.mode || 'normal',
@@ -997,7 +1035,7 @@ proxyPool = new ProxyPool({
     const vm = getVm(cfg.paths.project, vmId)
     return vm?.proxy?.id === proxyId && !vm.node_id && !isCodexVm(vm) && ['running', 'paused'].includes(vm.status)
   },
-  egressCheck: (proxy) => proxyEgressReady(proxy, cfg.paths.project),
+  egressCheck: (proxy) => proxyEgressReadyAsync(proxy, cfg.paths.project),
   repairEgress: (proxy, shouldStart) => ensureProxyEgress(cfg.paths.project, proxy, { shouldStart }),
 })
 const codexSiwc = new CodexSiwcService({
@@ -1283,7 +1321,8 @@ usageProbeMonitor = createUsageProbeMonitor({
       poolScheduler.syncQuotaSchedule(vm, account)
     } catch {}
   },
-  probeOne: (vm) => panel.buildProbeOne({ cfg, accountQuota, id: vm.id, routingConfig, applyVmConcurrency }),
+  probeOne: (vm) =>
+    panel.buildProbeOne({ cfg, accountQuota, id: vm.id, routingConfig, applyVmConcurrency, applyVmRpm }),
 })
 catalogMonitor = createCatalogMonitor({
   projectRoot: cfg.paths.project,
@@ -1302,6 +1341,13 @@ catalogMonitor = createCatalogMonitor({
   log: (event) => console.log(JSON.stringify(event)),
 })
 const notifyAuditRepo = new NotifyAuditRepo()
+const cragLicenseScan = createCragLicenseScan({
+  projectRoot: cfg.paths.project,
+  listVms,
+  getVm,
+  getCragLicense,
+  isCodexVm,
+})
 notifyMonitor = createNotifyMonitor({
   vmSnapshot: () => snapshotVmConnectivity(listVms(cfg.paths.project)),
   poolSnapshot: createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo()),
@@ -1313,9 +1359,13 @@ notifyMonitor = createNotifyMonitor({
     collectOperationalSnapshot({
       baseSnapshot,
       geminiScheduler: typeof geminiScheduler !== 'undefined' ? geminiScheduler : null,
+      geminiSlotPrefs: typeof geminiSlotPrefs !== 'undefined' ? geminiSlotPrefs : null,
+      apiKeyStore,
+      cragLicensesFn: cragLicenseScan,
       concurrency: getCacheRuntime()?.concurrency || null,
       hostStatsFn: panel.hostStats,
       localDiskFn: () => localDisk(dataDir),
+      localDisksFn: () => localDisks(),
       clusterManager: typeof clusterManager !== 'undefined' ? clusterManager : null,
       auditRepo: notifyAuditRepo,
       cfg: notifyCfg,
@@ -1573,11 +1623,26 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = 
       )
     }
     const rec = panelUsers.getByUsername(session.user)
-    req.panelUser = session.user
-    req.panelRole = session.role || rec?.role || 'user'
-    req.panelUserId = rec?.id || null
-    req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
-    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
+    const configuredAdmin = getPanelAdmin()
+    const subject = resolveActivePanelSessionSubject(session, rec, configuredAdmin)
+    if (!subject) {
+      if (buyer && optionalBuyer) return false
+      return rejectAuth(
+        req,
+        res,
+        makeError({
+          type: ErrorType.AUTH,
+          code: ErrorCode.INVALID_API_KEY,
+          message: 'Invalid credentials',
+          status: 401,
+        }),
+      )
+    }
+    req.panelUser = subject.user
+    req.panelRole = subject.role
+    req.panelUserId = subject.userId
+    req.panelVmCreateQuota = subject.vmCreateQuota
+    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true
       req._authVerifiedWithGate = Boolean(req._authVerifiedWithGate || keyGate)
@@ -1679,7 +1744,7 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
       }),
     )
   }
-  const session = verifyPanelSession(token)
+  const session = await verifyPanelSessionAsync(token)
   if (session) {
     if (!allowRate('panel:' + session.user)) {
       return rejectAuth(
@@ -1697,11 +1762,26 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
       typeof panelUsers.getByUsernameAsync === 'function'
         ? await panelUsers.getByUsernameAsync(session.user)
         : panelUsers.getByUsername(session.user)
-    req.panelUser = session.user
-    req.panelRole = session.role || rec?.role || 'user'
-    req.panelUserId = rec?.id || null
-    req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
-    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
+    const configuredAdmin = getPanelAdmin()
+    const subject = resolveActivePanelSessionSubject(session, rec, configuredAdmin)
+    if (!subject) {
+      if (buyer && optionalBuyer) return false
+      return rejectAuth(
+        req,
+        res,
+        makeError({
+          type: ErrorType.AUTH,
+          code: ErrorCode.INVALID_API_KEY,
+          message: 'Invalid credentials',
+          status: 401,
+        }),
+      )
+    }
+    req.panelUser = subject.user
+    req.panelRole = subject.role
+    req.panelUserId = subject.userId
+    req.panelVmCreateQuota = subject.vmCreateQuota
+    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true
       req._authVerifiedWithGate = Boolean(req._authVerifiedWithGate || keyGate)
@@ -1804,6 +1884,7 @@ const importCommit = createImportCommit({
   slotRegistry,
   lifecycleTracker,
   applyVmConcurrency,
+  applyVmRpm,
   probeUsageOne: (vmId) => usageProbeMonitor?.probeNow?.(vmId, 'post_import'),
 })
 
@@ -1812,6 +1893,7 @@ const { commitImportedOauth, requireSlotProxy, officialCcStatsHandler } = import
 const handleKeySelf = createKeySelfHandler({
   json,
   requireAuth,
+  requireAuthAsync,
   apiKeyStore,
   getUsageLogs: () => requestLog.repo,
 })
@@ -1901,6 +1983,7 @@ const { handleAgentSessions } = createHandleAgentSessions({
 const responsesWs = createResponsesWsHandler({
   handleProtocol,
   requireAuth,
+  requireAuthAsync,
   json,
   getRouting: () => routingConfig,
   maxBodyBytes: cfg.limits.max_body_bytes,
@@ -1911,6 +1994,7 @@ const responsesWs = createResponsesWsHandler({
   get schedulerRuntime() {
     return schedulerRuntime
   },
+  getHealthMonitor: () => healthMonitor,
 })
 
 /**
@@ -2373,6 +2457,7 @@ const handlePanel = createPanelHandler({
   readBody,
   readRawBody,
   requireAuth,
+  requireAuthAsync,
   cfg,
   routingConfigPath,
   get routingConfig() {
@@ -2553,10 +2638,10 @@ async function handoverLeadership() {
   }
   if (handoverRole() !== 'leader' || !standbyActive) return false
   stopLeaderJobs()
-  await openaiApiManager.stop()
   // Logged before anything that can wait: from here on this controller runs no leader jobs, so if the
   // release below comes late, bg-deploy.sh must restart it as leader, not just remove the standby.
   console.log(JSON.stringify({ event: 'handover-jobs-stopped' }))
+  await openaiApiManager.stop()
   // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock. Not bounded:
   // demoting with a drain still running would drop the rest of its batches. A flush slower than the
   // script's wait costs a restart of this controller instead.
@@ -2684,6 +2769,8 @@ const gracefulShutdown = createGracefulShutdown({
       { name: 'pg-log-writer', fn: () => stopPgLogWriter() },
       { name: 'write-behind', fn: () => flushWrites() },
       { name: 'issued-tool-replay', fn: () => issuedToolReplayStore?.flush?.() },
+      { name: 'panel-sessions', fn: () => flushPanelSessionsAsync() },
+      { name: 'redaction', fn: () => stopRedaction() },
       {
         name: 'request-log',
         fn: async () => {
@@ -2809,7 +2896,8 @@ const server = http.createServer(async (req, res) => {
       if (handled !== false) return
     }
 
-    if (req.method === 'GET' && !shouldSkipWebDistPath(p) && tryServeWebDist(res, cfg.paths.project, p, req)) return
+    if (req.method === 'GET' && !shouldSkipWebDistPath(p) && (await tryServeWebDist(res, cfg.paths.project, p, req)))
+      return
     if (req.method === 'GET' && isConsoleEntry(p)) {
       return json(res, 404, { error: { message: 'console not found; run pnpm -C web build' } })
     }
@@ -3088,6 +3176,7 @@ const server = http.createServer(async (req, res) => {
       return await handleUserUsage(req, res, {
         json,
         requireAuth,
+        requireAuthAsync,
         apiKeyStore,
         stickyRouter,
         accountQuota,
@@ -3110,6 +3199,7 @@ const server = http.createServer(async (req, res) => {
         json,
         readBody,
         requireAuth,
+        requireAuthAsync,
         apiKeyStore,
         cfg,
         projectRoot: cfg.paths.project,
@@ -3245,26 +3335,7 @@ server.on('upgrade', (req, socket, head) => {
 })
 gracefulShutdown.setServer(server)
 
-server.on('clientError', (err, socket) => {
-  try {
-    console.error(
-      JSON.stringify({
-        event: 'http_client_error',
-        code: err?.code || null,
-        message: String(err?.message || err).slice(0, 200),
-      }),
-    )
-  } catch {}
-  if (!socket || !socket.writable) {
-    try {
-      socket?.destroy()
-    } catch {}
-    return
-  }
-  socket.end(
-    'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":{"type":"invalid_request_error","message":"malformed request"}}\n',
-  )
-})
+server.on('clientError', (err, socket) => handleHttpClientError(err, socket))
 
 const publicEndpoint = (suffix) => (cfg.base_url ? `${cfg.base_url}${suffix}` : null)
 
@@ -3289,7 +3360,9 @@ const pub = {
   },
 }
 // Never persist the raw API key. Public snapshot only.
-fs.writeFileSync(path.join(cfg.paths.root, 'config', 'gateway-v2.public.json'), JSON.stringify(pub, null, 2))
+runAtActivation('gateway-public-config', () => {
+  atomicWriteJson(path.join(cfg.paths.root, 'config', 'gateway-v2.public.json'), pub)
+})
 
 process.on('uncaughtException', (e) => console.error('[uncaught]', e))
 process.on('unhandledRejection', (e) => console.error('[unhandled]', e))
@@ -3447,9 +3520,7 @@ if (GATEWAY_EMBEDDED || process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedu
     console.error('[scheduler-runtime] startup failed (Fail-Closed 503 until recovered):', e?.message || e)
   }
 }
-server.keepAliveTimeout = 120_000
-server.headersTimeout = 125_000
-server.timeout = 0
+applyHttpServerTimeouts(server)
 
 server.listen(cfg.port, cfg.host, () => {
   runAtActivation('background', () => {
@@ -3574,8 +3645,23 @@ server.listen(cfg.port, cfg.host, () => {
     // Keep authorized CRAGGemini native kernels & resident agy slots warm across restarts.
     if (process.env.KIN_CRS_MOCK !== '1') {
       let warmingGemini = false
+      let geminiLeaderStopped = false
+      let startupWarmRetryTimer = null
+      const syncGeminiEnvsToScheduler = async (view, reason, { forceConfigSync = false } = {}) => {
+        if (!Array.isArray(view?.environments)) return 0
+        const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
+        slotRegistry.backfillSlots({ geminiEnvs: enriched })
+        syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
+        lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
+        schedulerRuntime?.invalidateGeminiEnvsCache?.()
+        if (forceConfigSync) {
+          await schedulerRuntime?.syncConfigNow?.(reason).catch(() => {})
+          await schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
+        }
+        return enriched.length
+      }
       const warmGemini = async () => {
-        if (warmingGemini) return
+        if (warmingGemini || geminiLeaderStopped) return
         warmingGemini = true
         try {
           await warmGeminiEnvironments({
@@ -3583,6 +3669,22 @@ server.listen(cfg.port, cfg.host, () => {
             proxyPool: () => proxyPool,
             geminiOwnersRepo: geminiOwnersProxy,
           })
+          // Keep geminiScheduler.lastEnvironments and Rust ConfigSnapshot reconciled
+          // across vm2api-gemini restarts and standby activations.
+          const prevCount = Array.isArray(geminiScheduler?.listEnvironments?.())
+            ? geminiScheduler.listEnvironments().length
+            : 0
+          const view =
+            typeof geminiScheduler?.warmEnvironments === 'function'
+              ? await geminiScheduler.warmEnvironments()
+              : await callGeminiHost('list', {})
+          const count = await syncGeminiEnvsToScheduler(view, 'gemini_periodic_warm_recovered', {
+            forceConfigSync: prevCount === 0 && Array.isArray(view?.environments) && view.environments.length > 0,
+          })
+          if (count > 0 && startupWarmRetryTimer) {
+            clearTimeout(startupWarmRetryTimer)
+            startupWarmRetryTimer = null
+          }
         } catch {
           // Host daemon may be absent on non-Gemini installs; stay silent.
         } finally {
@@ -3590,25 +3692,40 @@ server.listen(cfg.port, cfg.host, () => {
         }
       }
       void warmGemini()
-      void (
-        typeof geminiScheduler?.warmEnvironments === 'function'
-          ? geminiScheduler.warmEnvironments()
-          : callGeminiHost('list', {})
-      )
-        .then(async (view) => {
-          if (!Array.isArray(view?.environments)) return
-          const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
-          slotRegistry.backfillSlots({ geminiEnvs: enriched })
-          syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
-          lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
-          schedulerRuntime?.invalidateGeminiEnvsCache?.()
-          await schedulerRuntime?.syncConfigNow?.('gemini_startup_warm').catch(() => {})
-          await schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
-        })
-        .catch(() => {})
+      const startupRetryDelaysMs = [5_000, 10_000, 20_000]
+      let startupRetryIdx = 0
+      const runStartupGeminiWarm = async () => {
+        if (geminiLeaderStopped) return
+        try {
+          const view =
+            typeof geminiScheduler?.warmEnvironments === 'function'
+              ? await geminiScheduler.warmEnvironments()
+              : await callGeminiHost('list', {})
+          const count = await syncGeminiEnvsToScheduler(view, 'gemini_startup_warm', { forceConfigSync: true })
+          if (count > 0) return
+        } catch {
+          // Host daemon may still be booting; schedule quick bounded retries below.
+        }
+        if (geminiLeaderStopped || startupRetryIdx >= startupRetryDelaysMs.length) return
+        const delayMs = startupRetryDelaysMs[startupRetryIdx]
+        startupRetryIdx += 1
+        startupWarmRetryTimer = setTimeout(() => {
+          startupWarmRetryTimer = null
+          void runStartupGeminiWarm()
+        }, delayMs)
+        startupWarmRetryTimer.unref?.()
+      }
+      void runStartupGeminiWarm()
       const timer = setInterval(warmGemini, 30_000)
       timer.unref()
-      onLeaderStop(() => clearInterval(timer))
+      onLeaderStop(() => {
+        geminiLeaderStopped = true
+        clearInterval(timer)
+        if (startupWarmRetryTimer) {
+          clearTimeout(startupWarmRetryTimer)
+          startupWarmRetryTimer = null
+        }
+      })
 
       // Periodic Gemini account status, auth, eligibility, and quota replenishment checker.
       let checkingGeminiAccounts = false
@@ -3690,14 +3807,21 @@ server.listen(cfg.port, cfg.host, () => {
         (v) => isCodexVm(v) && !HARD_DOWN_CODEX.has(String(v.status || '').toLowerCase()),
       )
       if (codexVms.length > 0) {
-        reconcileSharedCodexAccounts(codexVms, {
+        reconcileSharedCodexAccountsVerified(codexVms, {
           projectRoot: cfg.paths.project,
           routing: routingConfig,
         })
           .then((res) => {
-            if (res?.ok) {
+            if (res?.ok && res.verified) {
               console.log(
-                `[codex-shared] startup reconcile ok: accounts=${res.accounts ?? codexVms.length} state=${res.registryState || 'ready'}`,
+                `[codex-shared] startup reconcile ok: accounts=${res.accounts}/${codexVms.length} state=${res.registryState || 'ready'} (verified)`,
+              )
+            } else if (res?.ok) {
+              // The registry dropped refs the ack claimed: without this warning
+              // the boot log overstates the pool and every dropped slot 404s
+              // with account_unknown until an operator re-reconciles.
+              console.warn(
+                `[codex-shared] startup reconcile incomplete after ${res.attempt} attempt(s): kernel kept ${res.accounts}/${codexVms.length} accounts; missing: ${(res.missing || []).join(',')} — these slots fail with account_unknown until re-reconciled`,
               )
             } else if (res && res.reason !== 'binary_missing' && res.reason !== 'abi2_unsupported') {
               console.warn('[codex-shared] startup reconcile skipped:', res.reason || res.code || 'unknown')

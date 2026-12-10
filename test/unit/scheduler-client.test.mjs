@@ -372,8 +372,8 @@ test('Dockerfiles, entrypoint, and CI workflow wire native kin-scheduler build a
   const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
   assert.match(ciYml, /dtolnay\/rust-toolchain@1\.86\.0/)
   assert.match(ciYml, /RUSTUP_TOOLCHAIN:\s*'1\.86\.0'/)
-  assert.match(ciYml, /cargo test --manifest-path scheduler\/Cargo\.toml --workspace --locked/)
-  assert.match(ciYml, /npm run build:scheduler/)
+  assert.match(ciYml, /working-directory: scheduler[\s\S]+cargo test --workspace --locked/)
+  assert.match(ciYml, /cargo build --release --locked --bin kin-scheduler --bin kin-gateway/)
 })
 
 test('mock UDS contract: all 14 endpoints, batch heartbeat, throttled telemetry, drain ACK, SSE & standby guard', async (t) => {
@@ -753,7 +753,7 @@ test('Codex lease counts reach the account list and scoped live stream through f
   }
   const codexRequest = (overrides) =>
     makeAcquireRequest({ model: 'gpt-5.4', model_family: 'openai', protocol: 'openai.responses', ...overrides })
-  assert.deepEqual(frames[0].codex_inflight, {})
+  assert.deepEqual(await nextFrame(), {})
 
   for (const [index, id] of ['stream-1', 'stream-2'].entries()) {
     const frame = nextFrame()
@@ -1745,6 +1745,7 @@ test('onBootstrap payload.onCommitted fires once with the sidecar reply, and not
   const socketPath = path.join(tmpDir, 'run', 'scheduler.sock')
   const token = 'oncommit-token'
   let bootstrapStatus = 200
+  const seenBootstraps = []
   const mock = await startMockServer({
     socketPath,
     handler: async (req, res) => {
@@ -1757,7 +1758,7 @@ test('onBootstrap payload.onCommitted fires once with the sidecar reply, and not
         return json(200, { ok: true, bootstrapped: false, role: 'leader' })
       }
       if (req.method === 'POST' && url.pathname === '/internal/v1/bootstrap') {
-        await readJsonBody(req)
+        seenBootstraps.push(await readJsonBody(req))
         if (bootstrapStatus !== 200)
           return json(bootstrapStatus, { error: { code: 'bootstrap_rejected', message: 'rejected' } })
         return json(200, { ok: true, bootstrapped: true, config_version: 7 })
@@ -1781,6 +1782,9 @@ test('onBootstrap payload.onCommitted fires once with the sidecar reply, and not
         role,
         config_version: 7,
         config_snapshot: makeSampleSnapshot(7),
+        sticky_reset_watermarks: [
+          { scope_key: 'session:pool-1:claude:sess-abc', reset_generation: 3, updated_at_ms: 1700000000000 },
+        ],
         onCommitted: (res) => committed.push(res),
       }),
     })
@@ -1791,6 +1795,9 @@ test('onBootstrap payload.onCommitted fires once with the sidecar reply, and not
   await okClient.shutdown({ drain: false, stopProcess: false })
   assert.equal(accepted.length, 1, 'onCommitted must run exactly once after an accepted bootstrap')
   assert.equal(accepted[0].config_version, 7, 'onCommitted must receive the sidecar reply, not the request')
+  assert.deepEqual(seenBootstraps[0]?.sticky_reset_watermarks, [
+    { scope_key: 'session:pool-1:claude:sess-abc', reset_generation: 3, updated_at_ms: 1700000000000 },
+  ])
 
   bootstrapStatus = 500
   const rejected = []

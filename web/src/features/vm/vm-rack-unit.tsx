@@ -242,7 +242,7 @@ export const VmUnit = memo(function VmUnit({
         </span>
       ) : null}
       <CodexCreditSummary vm={vm} compact className='col-span-2' />
-      <div className='hairline-t col-span-2 mt-0.5 flex items-center gap-1 pt-1 text-[10.5px] text-muted-foreground'>
+      <div className='hairline-t col-span-2 mt-0.5 flex min-w-0 items-center gap-1 pt-1 text-[10.5px] text-muted-foreground'>
         <VmSeats vm={vm} compact />
         <BladeControls vm={vm} />
       </div>

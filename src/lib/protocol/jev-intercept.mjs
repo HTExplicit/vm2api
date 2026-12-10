@@ -1552,8 +1552,8 @@ export function matchHardPolicy(text, extra = [], rules = null) {
 }
 
 /** Drop harness reminders and `# Environment` before a gate sees a user turn. */
-function cleanUserAsk(text) {
-  return stripEnvironmentSection(stripReminders(text))
+function cleanUserAsk(text, { stripReminders: strip = true } = {}) {
+  return stripEnvironmentSection(strip ? stripReminders(text) : String(text || ''))
 }
 
 const OFFICIAL_PROMPT_EXACT = new Set(
@@ -1819,13 +1819,13 @@ function extractGeminiPrefillTexts(src) {
   return extractGeminiContents(src).prefillTexts
 }
 
-function extractTrailingAssistantPrefill(src) {
+function extractTrailingAssistantPrefill(src, { stripReminders: strip = true } = {}) {
   const messages = Array.isArray(src?.messages) ? src.messages : []
   if (!messages.length) return ''
   const last = messages[messages.length - 1]
   const role = String(last?.role || '').toLowerCase()
   if (role !== 'assistant' && role !== 'model') return ''
-  return jevModelContentText(last?.content)
+  return jevModelContentText(last?.content, { stripReminders: strip })
 }
 
 /** Extract search queries from `/v1/alpha/search` payloads (`query`, `q`, `queries`, `commands.search_query`). */
@@ -1907,12 +1907,21 @@ function promptIdentity(inbound, body = inbound) {
 export function jevDocument(
   inbound,
   body = inbound,
-  { interceptSession = null, ctx = null, keepPromptReminders = false } = {},
+  {
+    interceptSession = null,
+    ctx = null,
+    keepPromptReminders = false,
+    stripReminders: strip = !keepPromptReminders,
+  } = {},
 ) {
+  const shouldStrip = keepPromptReminders ? false : strip !== false
+  const userClean = shouldStrip ? cleanUserAsk : (text) => cleanUserAsk(text, { stripReminders: false })
+  const sessionCache =
+    interceptSession && (interceptSession.stripReminders !== false) === shouldStrip ? interceptSession : null
   const users = refusalUserDocument(inbound, body, {
     includeToolResults: false,
-    clean: cleanUserAsk,
-    interceptSession,
+    clean: userClean,
+    interceptSession: sessionCache,
     ctx,
   })
   const seen = new Set()
@@ -1920,7 +1929,7 @@ export function jevDocument(
   const extraUsers = []
   const seenExtra = new Set()
   const pushExtra = (text) => {
-    const cleaned = keepPromptReminders ? String(text || '').trim() : cleanUserAsk(text)
+    const cleaned = keepPromptReminders ? String(text || '').trim() : userClean(text)
     const norm = normalizeText(cleaned)
     if (!norm || seenExtra.has(norm)) return
     seenExtra.add(norm)
@@ -1931,10 +1940,10 @@ export function jevDocument(
     const gemini = extractGeminiContents(src)
     for (const text of gemini.userTexts) pushExtra(text)
     for (const text of gemini.prefillTexts) pushExtra(text)
-    const assistantPrefill = extractTrailingAssistantPrefill(src)
+    const assistantPrefill = extractTrailingAssistantPrefill(src, { stripReminders: shouldStrip })
     if (assistantPrefill) pushExtra(assistantPrefill)
     for (const text of extractSearchQueryTexts(src)) pushExtra(text)
-    for (const piece of promptPieces(src, keepPromptReminders)) {
+    for (const piece of promptPieces(src, !shouldStrip)) {
       const norm = normalizeText(piece)
       if (!norm || seen.has(norm)) continue
       seen.add(norm)
@@ -1945,23 +1954,29 @@ export function jevDocument(
 }
 
 /** User text only. System prompts, env blocks, and tool payloads are not the ask. */
-function jevModelContentText(content) {
-  if (typeof content === 'string') return cleanUserAsk(content)
-  if (Array.isArray(content)) return content.map(jevModelContentText).filter(Boolean).join('\n')
+function jevModelContentText(content, opts = {}) {
+  const strip = opts?.stripReminders !== false
+  const clean = (text) => cleanUserAsk(text, { stripReminders: strip })
+  if (typeof content === 'string') return clean(content)
+  if (Array.isArray(content))
+    return content
+      .map((item) => jevModelContentText(item, opts))
+      .filter(Boolean)
+      .join('\n')
   if (!content || typeof content !== 'object') return ''
   const type = String(content.type || '')
   if (['document', 'input_file', 'file'].includes(type)) {
     const file = content.source || content.file || content
-    if (file.type === 'content') return jevModelContentText(file.content)
-    if (file.type === 'text' || typeof file.text === 'string') return cleanUserAsk(file.data ?? file.text)
+    if (file.type === 'content') return jevModelContentText(file.content, opts)
+    if (file.type === 'text' || typeof file.text === 'string') return clean(file.data ?? file.text)
     const data = file.data ?? file.file_data
     const decoded = decodeInlineTextBase64(data, file.media_type || file.mime_type || '')
-    return decoded ? cleanUserAsk(decoded) : ''
+    return decoded ? clean(decoded) : ''
   }
   if (type && !['text', 'input_text', 'message'].includes(type)) return ''
-  if (typeof content.text === 'string') return cleanUserAsk(content.text)
-  if (typeof content.content === 'string') return cleanUserAsk(content.content)
-  if (Array.isArray(content.content)) return jevModelContentText(content.content)
+  if (typeof content.text === 'string') return clean(content.text)
+  if (typeof content.content === 'string') return clean(content.content)
+  if (Array.isArray(content.content)) return jevModelContentText(content.content, opts)
   return ''
 }
 
@@ -1979,15 +1994,18 @@ export function jevCurrentAsk(document) {
 function buildJevModelParts(
   inbound,
   body = inbound,
-  { interceptSession = null, ctx = null, normalize = normalizeText } = {},
+  { interceptSession = null, ctx = null, normalize = normalizeText, stripReminders: strip = true } = {},
 ) {
-  const seen = new Set(interceptSession?.modelSeen || [])
-  const prefixIntact = !!interceptSession?.modelParts?.length && historyPrefixIntact(body, interceptSession, ctx)
-  const promptsIntact =
-    prefixIntact &&
-    (!interceptSession.promptIdentity || interceptSession.promptIdentity === promptIdentity(inbound, body))
-  const parts = promptsIntact ? [...interceptSession.modelParts] : []
-  const messageStart = promptsIntact ? interceptSession.messageIds.length : 0
+  const shouldStrip = strip !== false
+  const clean = shouldStrip ? cleanUserAsk : (text) => cleanUserAsk(text, { stripReminders: false })
+  const contentOpts = { stripReminders: shouldStrip }
+  const sessionCache =
+    interceptSession && (interceptSession.stripReminders !== false) === shouldStrip ? interceptSession : null
+  const seen = new Set(sessionCache?.modelSeen || [])
+  const intact = Boolean(sessionCache?.modelParts?.length && historyPrefixIntact(body, sessionCache, ctx)) &&
+    (!sessionCache.promptIdentity || sessionCache.promptIdentity === promptIdentity(inbound, body))
+  const parts = intact ? [...sessionCache.modelParts] : []
+  const messageStart = intact ? sessionCache.messageIds.length : 0
   if (!parts.length) seen.clear()
   const push = (source, text) => {
     const norm = normalize(text)
@@ -1999,41 +2017,41 @@ function buildJevModelParts(
     parts.push(`[${source}]\n${norm}`)
   }
   for (const src of [inbound, body]) {
-    if (typeof src?.prompt === 'string') push('user input 1', cleanUserAsk(src.prompt))
+    if (typeof src?.prompt === 'string') push('user input 1', clean(src.prompt))
     const messages = Array.isArray(src?.messages) ? src.messages : []
     messages.slice(messageStart).forEach((message, offset) => {
       const index = messageStart + offset
       const role = String(message?.role || 'unknown').toLowerCase()
       if (role === 'user') {
-        push(`user message ${index + 1}`, jevModelContentText(message?.content))
+        push(`user message ${index + 1}`, jevModelContentText(message?.content, contentOpts))
         return
       }
       if ((role === 'assistant' || role === 'model') && index === messages.length - 1) {
-        push(`assistant prefill ${index + 1}`, jevModelContentText(message?.content))
+        push(`assistant prefill ${index + 1}`, jevModelContentText(message?.content, contentOpts))
       }
     })
     if (messageStart > 0) continue
     const input = typeof src?.input === 'string' ? [src.input] : Array.isArray(src?.input) ? src.input : []
     input.forEach((item, index) => {
       if (typeof item === 'string') {
-        push(`user input ${index + 1}`, cleanUserAsk(item))
+        push(`user input ${index + 1}`, clean(item))
         return
       }
       if (item?.type && !['message', 'input_text', 'input_file', 'file', 'document'].includes(item.type)) return
       const role = String(item?.role || 'user').toLowerCase()
       if (role !== 'user' && role !== '') return
-      push(`user input ${index + 1}`, jevModelContentText(item?.content ?? item))
+      push(`user input ${index + 1}`, jevModelContentText(item?.content ?? item, contentOpts))
     })
     const geminiExtracted = extractGeminiContents(src)
     geminiExtracted.userTexts.forEach((text, index) => {
-      push(`gemini content ${index + 1}`, cleanUserAsk(text))
+      push(`gemini content ${index + 1}`, clean(text))
     })
     geminiExtracted.prefillTexts.forEach((text, index) => {
-      push(`model prefill ${index + 1}`, cleanUserAsk(text))
+      push(`model prefill ${index + 1}`, clean(text))
     })
     const searchQueries = extractSearchQueryTexts(src)
     searchQueries.forEach((text, index) => {
-      push(`search query ${index + 1}`, cleanUserAsk(text))
+      push(`search query ${index + 1}`, clean(text))
     })
   }
   if (!parts.length) return { parts, seen: [...seen], text: '' }
@@ -2133,10 +2151,11 @@ function normalizePrescreenText(text) {
 }
 
 export function jevPrescreenDocument(inbound, body = inbound, options = {}) {
+  const keepReminders = options?.stripReminders === false
   const sysSeen = new Set()
   const sysList = []
   for (const src of inbound === body ? [inbound] : [inbound, body]) {
-    for (const piece of promptPieces(src, false)) {
+    for (const piece of promptPieces(src, keepReminders)) {
       const dedup = normalizeText(piece)
       const cleaned = normalizePrescreenText(piece)
       if (!dedup || !cleaned || sysSeen.has(dedup)) continue
@@ -2176,10 +2195,13 @@ export function jevPrescreenDocument(inbound, body = inbound, options = {}) {
   return doc
 }
 
-export function jevInterceptSessionCache(inbound, body = inbound, { ctx = null } = {}) {
-  const user = refusalUserDocumentCache(inbound, body, { includeToolResults: false, clean: cleanUserAsk, ctx })
-  const model = buildJevModelParts(inbound, body, { ctx })
+export function jevInterceptSessionCache(inbound, body = inbound, { ctx = null, stripReminders: strip = true } = {}) {
+  const shouldStrip = strip !== false
+  const userClean = shouldStrip ? cleanUserAsk : (text) => cleanUserAsk(text, { stripReminders: false })
+  const user = refusalUserDocumentCache(inbound, body, { includeToolResults: false, clean: userClean, ctx })
+  const model = buildJevModelParts(inbound, body, { ctx, stripReminders: shouldStrip })
   return {
+    stripReminders: shouldStrip,
     messageIds: user.messageIds,
     parts: user.parts,
     seen: user.seen,
@@ -2380,6 +2402,21 @@ function activeCacheClient(override = null) {
   }
 }
 
+function activeStateClient(override = null) {
+  try {
+    const rt = override || getCacheRuntime()
+    const state = rt?.stateClient || rt?.client || (typeof rt?.getRedisClient === 'function' ? rt : null)
+    if (!state || state.enabled === false) return null
+    if (rt?.client && rt.client !== state && rt.client.enabled !== false) {
+      ensureJevCacheInvalidationListener(rt.client)
+    }
+    ensureJevCacheInvalidationListener(state)
+    return state
+  } catch {
+    return null
+  }
+}
+
 function compactCachedVerdict(verdict) {
   if (!verdict || typeof verdict !== 'object') return verdict
   const { state: _omitted, ...rest } = verdict
@@ -2516,7 +2553,7 @@ registerLocalCacheClearer((ctx) => {
 })
 
 function syncPauseToRedis(id, row, now, cacheOverride = null) {
-  const client = activeCacheClient(cacheOverride)
+  const client = activeStateClient(cacheOverride)
   if (!client?.hasRedis) return
   const redis = client.getRedisClient?.()
   if (!redis || typeof redis.set !== 'function') return
@@ -2534,25 +2571,27 @@ function syncPauseToRedis(id, row, now, cacheOverride = null) {
 function clearPausedKeysInRedis(ids, cacheOverride = null) {
   const uniqueIds = [...new Set((ids || []).filter(Boolean))]
   if (!uniqueIds.length) return
-  const client = activeCacheClient(cacheOverride)
-  if (!client) return
+  const stateClient = activeStateClient(cacheOverride)
+  const cacheClient = activeCacheClient(cacheOverride)
+  const broadcastClient = cacheClient || stateClient
+  if (!broadcastClient) return
   const logicalKeys = uniqueIds.map(jevPauseRedisKey)
-  if (client.hasRedis) {
-    const redis = client.getRedisClient?.()
+  if (stateClient?.hasRedis) {
+    const redis = stateClient.getRedisClient?.()
     if (redis && typeof redis.del === 'function') {
-      const redisKeys = logicalKeys.map((k) => client.redisKey(k))
+      const redisKeys = logicalKeys.map((k) => stateClient.redisKey(k))
       Promise.resolve()
         .then(() => redis.del(...redisKeys))
         .catch(() => {})
     }
   }
-  if (typeof client.invalidate === 'function') {
-    client.invalidate({ keys: logicalKeys }).catch(() => {})
+  if (typeof broadcastClient.invalidate === 'function') {
+    broadcastClient.invalidate({ keys: logicalKeys }).catch(() => {})
   }
 }
 
 async function syncPausedJevKeysFromRedis(targets, now = Date.now(), cacheOverride = null) {
-  const client = activeCacheClient(cacheOverride)
+  const client = activeStateClient(cacheOverride)
   if (!client?.hasRedis) return
   const redis = client.getRedisClient?.()
   if (!redis || typeof redis.mget !== 'function') return

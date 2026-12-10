@@ -94,6 +94,11 @@ GPT 订阅主动刷新仅管理员，普通 user 不可调用；其他普通租�
 | GET | `/vms` | 列表（`has_token`、`cred_status`、`proxy_configured`、`can_import_credential`、`account_tier`、`schedule_level`、`schedule_level_mode`、`worker_credential`、Fable 轨；Codex 槽另带脱敏 `computer_profile` 与 `codex_kernel` 状态；Claude 行 `seats_used` / `seats_max` / `seats_grace` / `seat_sessions` / `queue_depth` / `conc_waiting` / `inflight`）。`seats_used` 是正在占槽的 client session 数，只含在飞请求和已排在这台 VM 上的后续请求；对话结束即释放，粘性 TTL 不占槽。`seats_grace` 只在重启交接的短窗口里计数；`seat_sessions` 是 `{ index, session_id, state, inflight, held_until }[]`，`state` 为 `active` 或 `held`。响应另带 `pool_queue: { global_queue_depth, queue_max }`。`availability.key` 取值 `ok` / `drain` / `quota` / `cool` / `rest` / `off` / `bad` / `none`，`drain` = 临近闸线（仍接单），`rest` = 工作时段外休息中 |
 | GET | `/vms/create-options` | 创建默认规格、本机 KVM 探测和 `crag_supported`（本机 Linux amd64 能力，不表示可信包已下载）。 |
 | POST | `/vms/create` | `runtime_type` 支持 `"docker"` / `"kvm"` / `"host"`。OpenAI/Codex 槽默认 `runtime_type: "host"`（宿主机 Rust 内核，不创建容器、跳过 `kernel`/`machine`/节点放置校验，经 `kin-computer` 生成 Linux `x86_64` 物理档案 `data/computers/<id>/computer-profile.json` 并在响应返回脱敏 `computer_profile`），不接受 `dataplane`。Anthropic/Claude 槽仍限 `"docker"` / `"kvm"`，`kernel` 为客体系统，可选 `dataplane: "wrap"`（默认）或 `"crag"`（v2）；受支持的目标预装两套内核，包括 `start: false`，缺包返回 `409` 而不创建记录，选 CRAG 但无有效授权时仅创建停机槽并返回 `start_error` 提示先授权，不支持的目标显式选 CRAG 返回 `409 crag_v2_unsupported_placement`。 |
+| GET | `/vms/:id/package` | 仅 admin/master（响应头 `Cache-Control: no-store`）。导出无状态 v2 `vm2api-vm-package` JSON（不含 `vm.id` / `slot_code` / `proxy.id` / `account_key`），含邮箱、订阅元数据、SOCKS5/HTTP 代理及完整环境指纹（Docker/KVM `fingerprint` / `machine_profile` / `machine` / `guest_machine_id` / `computer_files` / `claude_profile`；宿主机 Codex `computer_profile` / `system_files` / `identity_json`）。 |
+| PUT | `/vms/:id/package` | 覆写现有本机槽位（最大 2 MiB，支持裸包或 `{ package, proxy_id? }`，兼容 v1/v2），保留/恢复环境指纹、代理与凭证；跨平台或 Gemini 包返回 `409 credential_kind_mismatch`。 |
+| POST | `/vms/package` | 导入完整 JSON 包并创建新槽位（最大 2 MiB，支持裸包或 `{ package, proxy_id?, auto_allocate_proxy?, stateless?, start?, owner_user_id?, supplier*? }`）。无状态 v2 包与外部集成调用按顺序分配新 `vm-XX`；若包为 Gemini 平台则自动路由至 `POST /gemini/package`（仅 admin）。 |
+| GET | `/gemini/environments/:id/package` | 仅 admin/master（`Cache-Control: no-store`）。导出 Gemini 无状态 v2 完整包（OAuth / API Key / 未验证均支持，含 `computer_profile`、`system_files`、`identity_json`、代理与凭据，不含 `env.id` / `slot` / `slot_code` / `proxy_id` / `env_id` / `seed_id`）。 |
+| POST | `/gemini/package` | 仅 admin/master（最大 2 MiB）。导入 Gemini 无状态 v2 完整包，恢复原环境指纹与 `installation_id`，支持 `proxy_id` 覆盖 / 内联 SOCKS5 或 HTTP 代理（拒 `local`/IPv6/回环）/ `auto_allocate_proxy`，顺序分配 `g-XX` 槽位并返回 `201 { platform: "gemini", environment, fingerprint_preserved, proxy_created }`。 |
 | GET | `/pool/stream` | SSE。`event: seats`：`{ seats: { [vmId]: { seats_used, seats_max, seats_grace, queue_depth, conc_waiting, inflight, sessions } }, global_queue_depth, queue_max, ts }`，`sessions` 与列表的 `seat_sessions` 同形；缺席的 VM 表示空闲；每次请求开始/结束都会推。`event: proxy`：`{ proxies: { [vmId]: { id, status, enabled, blocked_reason, latency_ms, last_error, last_probe_at } }, ts }`，每次探测或代理状态变化推送。两类帧都按 250ms 节流，租户只收到自己 VM 的条目 |
 | GET | `/vms/:id` | 详情 + 调度等级 + 代理健康 + `billing.today/window_5h/window_7d/prev_window_5h/prev_window_7d/window_5h_projection/by_model/usage_stats`（`usage_stats` = 近 30 个上海自然日的按日用量 + 模型 / 入站路径排名，日界同 `billing.today`；`prev_window_*` 与 `window_5h_projection` 见下） + `account.runtime_window`；Codex 槽另附脱敏 `computer_profile` 与 `codex_kernel`（`mode: "shared" \| "per-slot"`、`abi`、`registry_state`、`accounts`、`account_health`） |
 | PATCH | `/vms/:id` | 热改并发/RPM、OpenAI 会话上限、Claude 席位/配额、模型白名单、槽策略、Claude `schedule_level`、`weight`（Codex 选槽权重 1–100，`null` 回默认 1）、`active_hours`、`timezone`、`name` 或 `id`。`name` 是 1–80 字符的面板显示名，不改编号。单独提交不同的 `id` 才改编号：槽必须已关机、在本机、且没有在飞请求；会移动 `vms/<id>` 与记录，并改写活跃指针、池成员、密钥允许列表和账号归属。运行中、远程节点、编号冲突或容器仍在跑时拒绝。历史请求日志保留旧编号。已有 CRAG 设备身份或 `CRAGL1` / `CRAGS1` 槽绑定时，预检返回 409 `vm_rename_crag_bound`，不关闭浏览器或改动授权；仅安装级 `CRAGU1` 不限制改号。`timezone` 为任意有效 IANA 名称，会钉住该槽（后续绑定不覆盖）；`timezone_follow_proxy: true` 重新跟随已绑代理的出口时区 |
@@ -332,7 +337,7 @@ OpenAI 图像模型不进入 GPT 对话矩阵，单独由 `image_tools` 管理�
 
 创建或恢复接口可能返回付款表单。收到配对的 `url` 和 `data` 时，使用 `url` 作为表单 POST 的目标，不能换成买家提供的地址。接口不返回订单私有凭据；仅普通订单的领取接口返回兑换码。有效的历史订单可能没有可用的支付表单，不能把这种情况当作支付成功。
 
-收据主密钥保存在数据目录的 `crag-shop-private/receipt.key`，仅控制进程可读；迁移安装或恢复订单库时，须单独安全备份并恢复同一份密钥。标准数据库备份不含该密钥，已有订单而密钥丢失时服务拒绝重建密钥。
+收据主密钥默认保存在数据目录的 `crag-shop-private/receipt.key`，仅控制进程可读。`VM2API_CRAG_SHOP_RECEIPT_DIR` 可指定独立存储根目录，见[命名卷配置示例](crag-payment-acceptance.md#本地隔离准备)。迁移安装或恢复订单库时，须单独安全备份并恢复同一份密钥。标准数据库备份不含该密钥，已有订单而密钥丢失时服务拒绝重建密钥。
 
 宿主订阅状态 `GET /crag-subscription` 仅管理员可查。面板统一使用 `state` 和 `available_seats` 展示状态与剩余可绑定槽位；`null` 表示待核对，`"unlimited"` 表示不限。Docker、KVM 与集群槽共享同一订阅，不按 CRAG 发行版本分池。`used_slots` / `available_slots` 保留供兼容，`ready` 表示有兼容的绑定目标。绑定额度与 `runtime.host_running_vms` 的实际运行数量不同，停止、删除或改用标准内核后，只有回收确认才会增加可绑定额度。
 
@@ -704,6 +709,8 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 
 `PUT /proxies/config` 的 `follow_proxy_timezone`（默认 true）：绑定一条代理后，该槽采用出口节点的 IANA 时区（persona `# Environment`、指纹、容器 `TZ`）。操作者在创建时或 `PATCH /vms/:id` 手动指定过时区的槽不受影响。
 
+`PUT /proxies/config` 的 `bind_limit_gemini`（默认 1，与 `bind_limit` 同为 1–32 的整数，非法值返回 `invalid_bind_limit_gemini`）：每条代理最多给几个 Gemini 环境用，`GET /proxies` 与 `GET /proxies/config` 的 `config` 里回显。占用不写在代理行上（`bound_vm_ids`、`bind_limit` 只管槽位），而是按 Gemini 宿主自己的环境列表（各环境的 `proxy_id`）加上正在进行的创建现算。Gemini 环境手动选代理创建、`PATCH` 改代理、`POST .../import` 换代理重导、`PUT .../proxy` 换代理时，若别的环境已占满这条代理的席位，返回 `409 gemini_proxy_seat_taken`；已经在这条代理上的环境本身不受影响。手动创建在完成前一直占着席位，两个并发创建不会同时拿到同一个；自动分配（`auto_allocate_proxy`）仍按原有的独占出口分配，也会避开正被手动创建占着的代理。
+
 `PUT /proxies/config` 的 `dns_primary` 保持字符串（默认 `auto`）：远程 SOCKS5 透明出口优先使用的 DNS 上游，可选 `auto`、`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，或自定义 HTTPS DoH URL（如 `https://cloudflare-dns.com/dns-query`、`https://[2606:4700:4700::1111]/dns-query`）。URL 可包含路径、查询参数和 1–65535 的显式端口，主机须为有效域名或 IP literal；不允许 userinfo、fragment、空白、反斜杠或原始逗号（上游链用逗号分隔，参数中的逗号须编码为 `%2C`）。非法值返回 `invalid_dns_primary`，不改动原设置。所选上游排第一，其余内置上游按默认顺序排在其后作为自动 fallback；自定义 URL 后依次为 `https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，`auto` 直接用 kin-egress 内置顺序。DoH 经 SOCKS5 出口访问，域名由 SOCKS5 代理解析；`IP:53` 为经 SOCKS 转发的 DNS-over-TCP，出口到 DNS 服务器之间明文。变更后重载本机已绑定的 `kin-egress`（先 SIGTERM 等待旧进程退出并释放监听端口，超时后 SIGKILL，再启动新进程；启动失败时 `egress` 数组报告错误），不重建槽位；集群节点出口在下次槽位启动 / 重载时读取新设置。本地直连出口不使用此设置。
 
 SVCB（64）/ HTTPS（65）覆写**按单条代理生效**。开启后向该代理的 SOCKS5 透明出口下发 `dns_empty_types: [64, 65]`：SVCB 与 HTTPS 查询返回 `NOERROR` 空答案，不访问上游；A、AAAA 等其它查询正常转发。关闭后移除覆写参数，恢复正常查询。本地直连出口没有独立的 kin-egress helper，不支持此设置。
@@ -822,10 +829,10 @@ API 主日志计费身份仍为上游 key ID，`vm_id` 为空；主日志及 `re
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/cluster/nodes` | 节点 + `link`（`idle/connecting/ready/backoff/error`）+ `health`（SSH 往返延迟、Docker 可用性）+ `bridge` |
+| GET | `/cluster/nodes` | 节点 + `link`（`idle/connecting/ready/backoff/error`）+ `health`（SSH 往返延迟、Docker 可用性）+ `bridge`。管理员可用 `?include_created_by=1` 读取 `created_by`（`source`、`user_id`、`username`），无历史记录时为 `null` |
 | GET | `/cluster/local` | 控制面自身链路：`control`（进程 / 容器 + `network_mode`、监听地址）、`nat`（直连就绪节点看到的 `$SSH_CLIENT` 作公网出口，与本机网卡比对得 `behind_nat`；同一节点回连面板端口得 `inbound`：`open/closed/loopback`）、`docker`（本机 daemon、槽容器数）。服务端缓存 30s，`?refresh=1` 强制重测。super 可读 |
 | POST | `/cluster/nodes/probe` | `{ host, port, username, auth_type: key\|password, private_key?, passphrase?, password?, jump_node_id? }` → `{ host_key, docker, uname, existing_id }`，拨一次即断 |
-| POST | `/cluster/nodes` | probe 同体 + `host_key_sha256`（必须，TOFU 固定）+ `host_key_alg`、`label` |
+| POST | `/cluster/nodes` | probe 同体 + `host_key_sha256`（必须，TOFU 固定）+ `host_key_alg`、`label`。服务端根据当前登录会话或主密钥身份保存并返回 `created_by` |
 | GET / DELETE | `/cluster/nodes/:id` | 删除前不能有节点经它跳转；远端容器不动 |
 | PATCH | `/cluster/nodes/:id` | 编辑名称或 SSH 配置，必须带 `expected_updated_at`（取列表中的 `updated_at`）；返回更新后的公开节点信息 |
 | POST | `/cluster/nodes/:id/probe` | 与 PATCH 同体；使用已保存的未更换凭证及原主机指纹测试候选配置，不保存、不切断原连接；返回 `{ host_key, docker, vm_count, dependent_count }` |

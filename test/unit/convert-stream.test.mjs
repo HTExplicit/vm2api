@@ -1201,6 +1201,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     },
     readBody: async (req) => req.body,
     scheduler,
+    getRoutingConfig: () => ({ compatibility: { craggemini_system_placement: 'system_prompt_append' } }),
     requestLog: {
       start: () => ({ request_id: `req_p_${Date.now()}`, t0: Date.now(), mode: 'summary' }),
       finish: (_ctx, entry) => logEntries.push(entry),
@@ -1407,7 +1408,12 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   forceAccountB = false
   realDirectClient.invalidate('env-p-a')
   realDirectClient.invalidate('env-p-b')
-  const rTurn1 = await send('/v1/responses', { model: 'gemini-4-neon', stream: false, input: 'turn 1 stateful' })
+  const rTurn1 = await send('/v1/responses', {
+    model: 'gemini-4-neon',
+    stream: false,
+    input: 'turn 1 stateful',
+    prompt_cache_key: 'parity-stateful',
+  })
   assert.equal(rTurn1.status, 200)
   const resp1Id = rTurn1.json().id
   const turn1Uds = udsRequests[udsRequests.length - 1]
@@ -1697,4 +1703,37 @@ test('evaluateRawSseFastPathParity enforces all 10 raw-SSE blockers and capabili
     eligible: false,
     blockers: ['non_streaming_request'],
   })
+})
+
+test('SSE assembler accumulates citations_delta and preserves context_management and container', () => {
+  const state = createClaudeMessageAssembler()
+  const lines = [
+    'event: message_start',
+    'data: {"type":"message_start","message":{"id":"msg_cite","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"container":null,"usage":{"input_tokens":100,"output_tokens":1}}}',
+    '',
+    'event: content_block_start',
+    'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"","citations":[]}}',
+    '',
+    'event: content_block_delta',
+    'data: {"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"page_location","cited_text":"Token-XYZ-991","document_title":"test.pdf"}}}',
+    '',
+    'event: content_block_delta',
+    'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Cited answer."}}',
+    '',
+    'event: content_block_stop',
+    'data: {"type":"content_block_stop","index":0}',
+    '',
+    'event: message_delta',
+    'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"container":null},"usage":{"output_tokens":12},"context_management":{"applied_edits":[]}}',
+    '',
+    'event: message_stop',
+    'data: {"type":"message_stop"}',
+    '',
+  ]
+  for (const line of lines) applyClaudeSSELineToMessage(line, state)
+  assert.equal(state.message.content[0].text, 'Cited answer.')
+  assert.equal(state.message.content[0].citations.length, 1)
+  assert.equal(state.message.content[0].citations[0].cited_text, 'Token-XYZ-991')
+  assert.deepEqual(state.message.context_management, { applied_edits: [] })
+  assert.equal(state.message.container, null)
 })

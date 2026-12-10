@@ -38,7 +38,7 @@ import {
   extraFromCodexHeaders,
   codexCreditsFromHeaders,
   codexQuotaPark,
-  CODEX_DEFAULT_PARK_MS,
+  codexFailureParkFallbackMs,
 } from './codex-usage.mjs'
 import { completedBillingTier, normalizeOpenaiServiceTier, subscriptionAllowanceMultiplier } from '../admin/pricing.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
@@ -75,6 +75,7 @@ import {
 } from '../oauth/openai-auth-state.mjs'
 import {
   clientBlockErrorOf,
+  applyGateDecisionToLogBag,
   isTrustedGateDecision,
   projectCandidateAccounts,
   resolveRiskRepos,
@@ -338,8 +339,9 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   let limitedUntil = null
   const quotaExceeded = codexQuotaFailure(result) === 'quota_exhausted'
   if (quotaExceeded) {
-    const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + CODEX_DEFAULT_PARK_MS }
-    limitedUntil = park.until || now + CODEX_DEFAULT_PARK_MS
+    const fallbackParkMs = codexFailureParkFallbackMs({ usageLimitReached: true })
+    const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + fallbackParkMs }
+    limitedUntil = park.until || now + fallbackParkMs
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
   return persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy, auth })
@@ -972,6 +974,7 @@ export async function handleCodexProtocol({
       backend: 'oauth',
       openaiPlatform: true,
     })
+    applyGateDecisionToLogBag(decision, logBag)
     if (decision.action === 'block') {
       stats.errors++
       logBag.via = decision.via
@@ -1028,6 +1031,7 @@ export async function handleCodexProtocol({
   const inboundSession = sessionFrom(req, converted.body)
   const sessionMode = outboundSessionMode(routing)
   const wsChainSessionId = String(req._responsesWsChainSessionId || '').trim()
+  const isResponsesWs = Boolean(req._kinResponsesWs || req._responsesWsReplay)
   const callerSession = extractCallerSession({
     inbound: inbound || body || ctx.body,
     body: body || ctx.body,
@@ -1055,6 +1059,8 @@ export async function handleCodexProtocol({
       poolId: originPoolId || effectivePoolAccess?.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
       wsChainSessionId,
+      isResponsesWs,
+      requestedModel: converted.body?.model || body?.model || '',
     })
   const siwcCacheKey = siwcPromptCacheKey(
     converted.body,
@@ -1080,6 +1086,20 @@ export async function handleCodexProtocol({
     !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
       ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
       : undefined
+  const resolvedAcquireSessionId =
+    (effectiveIdentity?.generated ? callerSession || effectiveIdentity.sessionId : effectiveIdentity?.sessionId) ||
+    callerSession ||
+    crypto.randomUUID()
+  const resolvedSessionIdSource =
+    effectiveIdentity?.generated && callerSession ? 'explicit' : effectiveIdentity?.sessionSource || null
+  const isDerivedCodexSession =
+    resolvedSessionIdSource === 'derived_first_turn' ||
+    resolvedSessionIdSource === 'derived_multi_turn' ||
+    resolvedSessionIdSource === 'derived_digest'
+  const hasPreviousResponseId = Boolean(
+    body?.previous_response_id || inboundSession.previous_response_id || req?._responsesWsReplay?.previous_response_id,
+  )
+  const gateDerivedCodexSessions = codex?.gate_derived_sessions === true
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
@@ -1099,16 +1119,15 @@ export async function handleCodexProtocol({
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
-    sessionId: (effectiveIdentity?.generated ? callerSession : effectiveIdentity?.sessionId) ||
-      effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
-    sessionIdSource: effectiveIdentity?.generated && callerSession ? 'explicit' : effectiveIdentity?.sessionSource || null,
+    sessionId: resolvedAcquireSessionId,
+    legacySessionId: !callerSession && effectiveIdentity?.legacySessionId ? effectiveIdentity.legacySessionId : null,
+    sessionIdSource: resolvedSessionIdSource,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
-    isEphemeralProbe: !req._kinResponsesWs && Boolean(effectiveIdentity?.isEphemeralProbe),
-    ...(codex.skip_session_gate &&
-    !body?.previous_response_id &&
-    !inbound?.previous_response_id &&
-    !inboundSession.previous_response_id &&
-    !req?._responsesWsReplay?.previous_response_id
+    isEphemeralProbe: isResponsesWs ? false : Boolean(effectiveIdentity?.isEphemeralProbe),
+    // Previous-response continuations must retain FIFO ordering on every attempt.
+    // Derived stateless sessions skip FIFO queuing by default (preserving L1 stickiness)
+    // unless `routing.codex.gate_derived_sessions` is explicitly enabled.
+    ...((codex.skip_session_gate || (isDerivedCodexSession && !gateDerivedCodexSessions)) && !hasPreviousResponseId
       ? { skipSessionGate: true }
       : {}),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),
@@ -2075,10 +2094,14 @@ export async function handleCodexProtocol({
         stats.errors++
         const error = upstreamRiskClientError(policyRefusal, res._kinRequestId)
         logBag.error_code = error.body.error.code
+        logBag.error_message = error.body.error.message
+        logBag.final_state = 'refusal_guard'
         if (!useSiwc) logBag.upstream_status = result?.status ?? null
         if (!res.headersSent && !hopEmitted) return json(res, error.status, error.body)
         if (protocol === 'anthropic.messages') res.write(buildAnthropicSseError(error.body.error))
-        else if (protocol !== 'openai.responses') res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+        else if (protocol === 'openai.responses') {
+          res.write(`event: error\ndata: ${JSON.stringify({ ...error.body.error, type: 'error' })}\n\n`)
+        } else res.write(`data: ${JSON.stringify(error.body)}\n\n`)
         return res.end()
       }
 

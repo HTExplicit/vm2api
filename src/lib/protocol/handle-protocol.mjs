@@ -40,6 +40,7 @@ import {
 } from './intercept-gate.mjs'
 import {
   clientBlockErrorOf,
+  applyGateDecisionToLogBag,
   isTrustedGateDecision,
   projectCandidateAccounts,
   projectGeminiCandidateAccounts,
@@ -73,6 +74,7 @@ import { validateOfficialModel } from './models.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
 import { isAstraUltrafast } from './gpt-ids.mjs'
 import { siwcSpeedError } from '../vm/codex-siwc-store.mjs'
+import { DEFAULT_GEMINI_IMAGE_MODEL, handleGeminiImages } from '../gemini/handle-images.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
@@ -270,6 +272,7 @@ import {
   pinConversationCacheTtl,
   repairCacheBreakpoints,
   resolveCacheTtl,
+  validateCacheBreakpoints,
 } from './cache-ttl.mjs'
 import { needsCragProviderCompatibility } from './kernel-request.mjs'
 import {
@@ -998,20 +1001,6 @@ export function createHandleProtocol(deps) {
 
   function acceptAssistantHop(result) {
     return finalizeAssembledAssistantHop(result)
-  }
-
-  function applyGateDecisionToLogBag(decision, logBag, { mandatoryOnly = false } = {}) {
-    if (!decision) return
-    if (!mandatoryOnly && decision.intercept) logBag.intercept = decision.intercept
-    if (decision.action === 'downgrade' && decision.route) logBag.risk_route = decision.route
-    if (decision.action === 'downgrade' && decision.jev_downgrade_pool_id) {
-      logBag.jev_downgrade_pool_id = decision.jev_downgrade_pool_id
-    }
-    if (decision.jev_passed) {
-      logBag._jevPassed = true
-      if (decision.jev_state) logBag._jevPassState = decision.jev_state
-      if (decision.scores) logBag._jevPassScores = decision.scores
-    }
   }
 
   function writeGateBlockResponse(decision, { res, logBag }) {
@@ -1867,6 +1856,120 @@ export function createHandleProtocol(deps) {
       riskState,
       officialTraffic,
     }
+    const routingNow = getRouting()
+    const pinVmId = pinnedVmIdFromRequest(req)
+    const panelDiagnostics = req.apiKeyKind === 'master' && !!pinVmId
+    const tryServeHealthDecision = (healthDecision) => {
+      if (!healthDecision) return false
+      if (healthDecision.action === 'fail') {
+        stats.requests++
+        stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
+        logBag.via = healthDecision.via
+        logBag.attempt_count = 0
+        logBag.vm_id = healthDecision.snapshot?.vm_id || null
+        logBag.usage = { input_tokens: 0, output_tokens: 0 }
+        logBag.stop_reason = null
+        logBag.final_state = healthDecision.via
+        stats.errors++
+        const errBody = healthUnavailableError(healthDecision.snapshot, logCtx.request_id)
+        logBag.error_code = ErrorCode.HEALTH_UNAVAILABLE
+        logBag.error_message = errBody.error?.message || 'health probe unavailable'
+        sendClientOrDiagnostic503(res, 503, { error: errBody.error }, { panelDiagnostics })
+        return true
+      }
+      if (healthDecision.action === 'cache') {
+        const currentHpCfg = getHealthMonitor().getConfig()
+        const cached = synthesizeProtocolResponse(protocol, inbound, healthDecision.snapshot || {}, currentHpCfg)
+        if (!cached) return false
+        stats.requests++
+        stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
+        logBag.via = healthDecision.via
+        logBag.attempt_count = 0
+        logBag.vm_id = healthDecision.snapshot?.vm_id || null
+        logBag.upstream_model = healthDecision.snapshot?.model || inbound?.model || null
+        logBag.usage = healthDecision.snapshot?.body?.usage || { input_tokens: 0, output_tokens: 0 }
+        logBag.stop_reason = healthDecision.snapshot?.body?.stop_reason || 'end_turn'
+        logBag.final_state = healthDecision.via
+        const wantHealthStream =
+          protocol === 'google.gemini' ? routeMeta?.routeStream === true : isClientStream(inbound, req.headers)
+        if (wantHealthStream) {
+          writeSSEHeaders(res)
+          res.write(formatHealthSse(protocol, inbound, healthDecision.snapshot || {}, currentHpCfg))
+          res.end()
+          return true
+        }
+        json(res, 200, cached)
+        return true
+      }
+      return false
+    }
+    const rawInboundBackend = resolveInferenceBackend(req)
+    const inboundKeyPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
+    const inboundKeyScope = keyScopeFromRequest(req)
+    const inboundGroupType = inboundKeyScope.group_type
+    const hasExplicitPoolOnKeyOrHeader =
+      Boolean(inboundKeyScope.vm_pool_id) ||
+      Boolean(req.apiKeyRecord?.default_pool_id) ||
+      (Array.isArray(req.apiKeyRecord?.allowed_pool_ids) && req.apiKeyRecord.allowed_pool_ids.length > 0) ||
+      hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
+    const earlyHpCfg = getHealthMonitor()?.getConfig?.()
+    if (
+      claudeCodeOnlyFromRouting(routingNow) &&
+      !panelDiagnostics &&
+      protocol === 'anthropic.messages' &&
+      isClaudeDesktopConnectionProbe(req.headers, inbound)
+    ) {
+      // Claude Desktop's gateway sign-in check: acknowledge the authenticated connection
+      // locally. No account is picked and no model runs, so the fixed body spends nothing.
+      stats.requests++
+      stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
+      logBag.via = 'desktop-connection-probe'
+      logBag.attempt_count = 0
+      logBag.usage = { input_tokens: 0, output_tokens: 0 }
+      logBag.stop_reason = 'end_turn'
+      logBag.final_state = 'desktop-connection-probe'
+      return json(res, 200, {
+        id: `msg_probe_${logCtx.request_id}`,
+        type: 'message',
+        role: 'assistant',
+        model: inbound.model,
+        content: [{ type: 'text', text: 'OK' }],
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        usage: logBag.usage,
+      })
+    }
+    let keyModelChecked = false
+    if (earlyHpCfg?.cache_default?.enabled === true && !panelDiagnostics) {
+      keyModelChecked = true
+      if (rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
+      if (req.apiKeyKind !== 'master' && !hasExplicitPoolOnKeyOrHeader && inboundGroupType !== 'all') {
+        const prePlatform = detectInboundPlatform(inbound?.model)
+        const isGeminiRouted =
+          protocol === 'google.gemini' ||
+          isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+        const groupMismatch =
+          (prePlatform.ok &&
+            inboundGroupType !== prePlatform.platform &&
+            !(protocol === 'anthropic.messages' && inboundGroupType === 'gemini')) ||
+          (isGeminiRouted && inboundGroupType !== 'gemini' && rawInboundBackend !== 'api')
+        if (groupMismatch) {
+          stats.errors++
+          const errorResult = makeError({
+            type: ErrorType.PERMISSION,
+            code: ErrorCode.KEY_GROUP_MISMATCH,
+            message: `此密钥仅可调用 ${inboundGroupType}`,
+            status: 403,
+          })
+          logBag.error_code = ErrorCode.KEY_GROUP_MISMATCH
+          logBag.error_message = errorResult.body?.error?.message || null
+          return json(res, 403, errorResult.body)
+        }
+      }
+      if (tryServeHealthDecision(getHealthMonitor()?.decide?.(req.headers, inbound, protocol, { officialTraffic }))) {
+        return
+      }
+    }
 
     // Bypass #3 closed: `/v1/messages` with a Gemini-scoped key must pass pool
     // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
@@ -1923,9 +2026,6 @@ export function createHandleProtocol(deps) {
       })
     }
 
-    const rawInboundBackend = resolveInferenceBackend(req)
-    const inboundKeyPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
-    const inboundGroupType = keyScopeFromRequest(req).group_type
     const hasExplicitGeminiPoolIntent =
       req.apiKeyKind === 'managed' &&
       hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
@@ -2054,42 +2154,8 @@ export function createHandleProtocol(deps) {
       }
     }
 
-    // Before the health probe: its synthesized or fail-closed replies would otherwise answer
-    // probe-shaped third-party traffic, and with the switch on no probe is answered at all.
-    // Official Claude Code only ever speaks Messages, so other inbound protocols on a Claude
-    // model are third-party by construction. Master-key pinned calls are the panel's own
-    // test chat and health monitor, not inbound clients.
-    const routingNow = getRouting()
-    const pinVmId = pinnedVmIdFromRequest(req)
-    const panelDiagnostics = req.apiKeyKind === 'master' && !!pinVmId
-    if (
-      claudeCodeOnlyFromRouting(routingNow) &&
-      !panelDiagnostics &&
-      protocol === 'anthropic.messages' &&
-      isClaudeDesktopConnectionProbe(req.headers, inbound)
-    ) {
-      // Claude Desktop's gateway sign-in check: acknowledge the authenticated connection
-      // locally. No account is picked and no model runs, so the fixed body spends nothing.
-      stats.requests++
-      stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
-      logBag.via = 'desktop-connection-probe'
-      logBag.attempt_count = 0
-      logBag.usage = { input_tokens: 0, output_tokens: 0 }
-      logBag.stop_reason = 'end_turn'
-      logBag.final_state = 'desktop-connection-probe'
-      return json(res, 200, {
-        id: `msg_probe_${logCtx.request_id}`,
-        type: 'message',
-        role: 'assistant',
-        model: inbound.model,
-        content: [{ type: 'text', text: 'OK' }],
-        stop_reason: 'end_turn',
-        stop_sequence: null,
-        usage: logBag.usage,
-      })
-    }
     // After the Desktop sign-in probe, which runs no model.
-    if (rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
+    if (!keyModelChecked && rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
     const earlyGateChannel =
       protocol === 'google.gemini' ||
       req.apiKeyRecord?.group_type === 'gemini' ||
@@ -2141,44 +2207,8 @@ export function createHandleProtocol(deps) {
       res.statusCode = errorResult.status
       return json(res, errorResult.status, errorResult.body)
     }
-    const healthDecision = getHealthMonitor()?.decide?.(req.headers, inbound, protocol, { officialTraffic })
-    if (healthDecision?.action === 'fail') {
-      stats.requests++
-      stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
-      logBag.via = healthDecision.via
-      logBag.attempt_count = 0
-      logBag.vm_id = healthDecision.snapshot?.vm_id || null
-      logBag.usage = { input_tokens: 0, output_tokens: 0 }
-      logBag.stop_reason = null
-      logBag.final_state = healthDecision.via
-      stats.errors++
-      const errBody = healthUnavailableError(healthDecision.snapshot, logCtx.request_id)
-      logBag.error_code = ErrorCode.HEALTH_UNAVAILABLE
-      logBag.error_message = errBody.error?.message || 'health probe unavailable'
-      return sendClientOrDiagnostic503(res, 503, { error: errBody.error }, { panelDiagnostics })
-    }
-    if (healthDecision?.action === 'cache') {
-      const hpCfg = getHealthMonitor().getConfig()
-      const cached = synthesizeProtocolResponse(protocol, inbound, healthDecision.snapshot || {}, hpCfg)
-      if (cached) {
-        stats.requests++
-        stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
-        logBag.via = healthDecision.via
-        logBag.attempt_count = 0
-        logBag.vm_id = healthDecision.snapshot?.vm_id || null
-        logBag.upstream_model = healthDecision.snapshot?.model || inbound?.model || null
-        logBag.usage = healthDecision.snapshot?.body?.usage || { input_tokens: 0, output_tokens: 0 }
-        logBag.stop_reason = healthDecision.snapshot?.body?.stop_reason || 'end_turn'
-        logBag.final_state = healthDecision.via
-        const wantHealthStream =
-          protocol === 'google.gemini' ? routeMeta?.routeStream === true : isClientStream(inbound, req.headers)
-        if (wantHealthStream) {
-          writeSSEHeaders(res)
-          res.write(formatHealthSse(protocol, inbound, healthDecision.snapshot || {}, hpCfg))
-          return res.end()
-        }
-        return json(res, 200, cached)
-      }
+    if (tryServeHealthDecision(getHealthMonitor()?.decide?.(req.headers, inbound, protocol, { officialTraffic }))) {
+      return
     }
     const workspace = resolveWorkspaceMode(req, inbound, fp.client_class)
     if (workspace !== 'client') {
@@ -2652,7 +2682,7 @@ export function createHandleProtocol(deps) {
           accountId: result?.account_id || result?.endpoint_id || null,
           apiKeyId: req.apiKeyRecord?.id || '',
         })
-        if (gemini429?.matched) {
+        if (gemini429?.matched && gemini429.clientError) {
           logBag.risk_upstream_reason = gemini429.reason
           logBag.risk_request_id = logCtx.request_id
           logBag._riskPolicy = riskState.policy
@@ -3117,6 +3147,9 @@ export function createHandleProtocol(deps) {
         inboundToolReverse = standard.reverse
       }
       if (!apiGemini && !strictPassthroughAtIngress) {
+        if (protocol === 'anthropic.messages') {
+          validateCacheBreakpoints(inbound, { allowThinkingStrip: true })
+        }
         validateBetweenToolsThinking(ctx.body)
         validateToolChoice(ctx.body)
       }
@@ -4897,20 +4930,27 @@ export function createHandleProtocol(deps) {
             const outboundProfile = profileForPreset(effectiveCliPersona)
             // Render once from caller input with the selected slot's identity, not the pre-selection environment.
             if (!requestContext && !effectiveOfficialPassthrough) {
+              // Re-apply this account's thinking ownership before persona assembly so empty
+              // foreign thinking-only assistant turns collapse before `# Environment` anchors (#3231).
+              const filteredPersonaIn = filterThinkingForAccount(
+                attemptPersonaIn,
+                selected.accountId,
+                thinkingOwnerStore,
+              ).body
               if (cliPoolPassthrough) {
-                hopBody = shallowCopyBody(attemptPersonaIn)
+                hopBody = shallowCopyBody(filteredPersonaIn)
               } else if (cliDirectSpecOfficial) {
                 // Fixed official mode (`official` / `official_full`, no custom template):
                 // vm2api already stripped billing + official boilerplate and relocated
                 // foreign/auxiliary/third-party system into `<system-reminder>` on
                 // messages[firstUser]. Delete `system` and let `cli-node` render fixed
                 // 2.1.321 via `envelope.prompt_spec` with `caller_system.policy: "replace"`.
-                hopBody = prepareCliPersonaInput(shallowCopyBody(attemptPersonaIn), effectiveCliPersona)
+                hopBody = prepareCliPersonaInput(shallowCopyBody(filteredPersonaIn), effectiveCliPersona)
                 delete hopBody.system
               } else if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'override') {
                 const callerInput = !officialTraffic
-                  ? foldThirdPartyRoleSystemMessages(shallowCopyBody(attemptPersonaIn))
-                  : shallowCopyBody(attemptPersonaIn)
+                  ? foldThirdPartyRoleSystemMessages(shallowCopyBody(filteredPersonaIn))
+                  : shallowCopyBody(filteredPersonaIn)
                 const overridden = applyPoolPromptToAnthropicBody(callerInput, attemptPoolPrompt)
                 hopBody = applyCrsUnofficialPersona(prepareCliPersonaInput(overridden, 'zero'), {
                   forceConfigured: true,
@@ -4932,9 +4972,9 @@ export function createHandleProtocol(deps) {
                 const preserveZeroRoleSystem = cliZeroInject && shouldPreserveCliNodeZeroRoleSystem(routingNow, cliCaps)
                 let callerInput
                 if (officialTraffic) {
-                  callerInput = shallowCopyBody(attemptPersonaIn)
+                  callerInput = shallowCopyBody(filteredPersonaIn)
                 } else if (preserveZeroRoleSystem) {
-                  callerInput = shallowCopyBody(attemptPersonaIn)
+                  callerInput = shallowCopyBody(filteredPersonaIn)
                   const hasRoleSystem =
                     Array.isArray(callerInput.messages) &&
                     callerInput.messages.some((m) => m?.role === 'system' || m?.role === 'developer')
@@ -4942,7 +4982,7 @@ export function createHandleProtocol(deps) {
                     logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'preserved' }
                   }
                 } else {
-                  const rawCopy = shallowCopyBody(attemptPersonaIn)
+                  const rawCopy = shallowCopyBody(filteredPersonaIn)
                   callerInput = foldThirdPartyRoleSystemMessages(rawCopy)
                   if (cliZeroInject && callerInput !== rawCopy) {
                     logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'folded' }
@@ -4963,8 +5003,6 @@ export function createHandleProtocol(deps) {
                   hopBody = applyPoolPromptToAnthropicBody(hopBody, attemptPoolPrompt)
                 }
               }
-              // The re-render starts from the raw caller body; re-apply this account's thinking ownership to it.
-              hopBody = filterThinkingForAccount(hopBody, selected.accountId, thinkingOwnerStore).body
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
             }
             hopBody = prepareCliHopBody(hopBody, {
@@ -5162,9 +5200,18 @@ export function createHandleProtocol(deps) {
             : attemptPersonaIn
           personaHideTokens = 0
           personaResponseMask = null
-          const httpPersonaInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : attemptPersonaIn
-          const httpDefaultInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : httpAttemptInput
+          const rawHttpPersonaInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : attemptPersonaIn
+          const rawHttpDefaultInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : httpAttemptInput
           if (!requestContext && !effectiveHttpOfficialPassthrough) {
+            const httpPersonaInput = filterThinkingForAccount(
+              rawHttpPersonaInput,
+              selected.accountId,
+              thinkingOwnerStore,
+            ).body
+            const httpDefaultInput =
+              rawHttpDefaultInput === rawHttpPersonaInput
+                ? httpPersonaInput
+                : filterThinkingForAccount(rawHttpDefaultInput, selected.accountId, thinkingOwnerStore).body
             if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'passthrough') {
               hopBody = officialMessagesBody(shallowCopyBody(httpPersonaInput))
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
@@ -6306,11 +6353,14 @@ export function createHandleProtocol(deps) {
       return
     }
     let body
+    let parsedFromMultipart = false
     try {
       let raw = await readRawBody(req, inboundBodyLimit(getRouting(), cfg.limits.max_body_bytes))
       const contentType = req.headers?.['content-type']
       if (kind === 'edits' && isMultipartFormData(contentType)) {
-        const converted = await normalizeImageEditBody(raw, contentType)
+        // Parse with GIF enabled so Gemini 4-MIME edits succeed regardless of multipart field ordering;
+        // non-Gemini (Codex) routes still reject GIF below to preserve codex-proxy-rs parity.
+        const converted = await normalizeImageEditBody(raw, contentType, { allowGif: true })
         raw = null
         if (!converted.ok) {
           stats.errors++
@@ -6328,6 +6378,7 @@ export function createHandleProtocol(deps) {
           )
         }
         body = converted.body
+        parsedFromMultipart = true
       } else {
         const text = raw.toString('utf8')
         raw = null
@@ -6349,11 +6400,164 @@ export function createHandleProtocol(deps) {
         }).body,
       )
     }
-    logBag.model = typeof body?.model === 'string' ? body.model : null
+    const rawImageModel = typeof body?.model === 'string' ? body.model.trim() : ''
+    logBag.model = rawImageModel || null
     logBag.inbound_summary = summarizeImagesBody(body)
     // No model means the upstream default, which a limited key cannot name.
     if (rejectKeyModel(req, res, protocol, body?.model, logBag)) return
+    const imagesGroupType = keyScopeFromRequest(req).group_type
+    const isGeminiImageKey = req.apiKeyKind === 'managed' && imagesGroupType === 'gemini'
+    const isGeminiImageModel = Boolean(
+      rawImageModel && isAntigravityRoutedModel(rawImageModel, { aliasMap: getGeminiPolicyAliasMap() }),
+    )
+    if (isGeminiImageKey && rawImageModel && !isGeminiImageModel) {
+      stats.errors++
+      logBag.via = 'gemini-images'
+      logBag.error_code = 'model_not_allowed'
+      logBag.error_message = `Gemini API key cannot access non-Gemini image model '${rawImageModel}'.`
+      return json(
+        res,
+        403,
+        makeError({
+          type: ErrorType.PERMISSION,
+          code: 'model_not_allowed',
+          message: logBag.error_message,
+          status: 403,
+        }).body,
+      )
+    }
+    const wantsGeminiImages = isGeminiImageKey || isGeminiImageModel
     const imagesOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+    if (wantsGeminiImages) {
+      logBag.via = 'gemini-images'
+      const hasExplicitGeminiPool =
+        req.apiKeyKind === 'managed' &&
+        hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
+      const canUseGeminiImages =
+        isGeminiImageKey ||
+        req.apiKeyKind === 'master' ||
+        (req.apiKeyKind === 'managed' && (imagesGroupType === 'all' || hasExplicitGeminiPool))
+      if (!canUseGeminiImages) {
+        stats.errors++
+        logBag.error_code = 'gemini_key_required'
+        logBag.error_message = `API key group '${imagesGroupType || 'unknown'}' cannot access Gemini image model '${rawImageModel}'.`
+        return json(
+          res,
+          403,
+          makeError({
+            type: ErrorType.PERMISSION,
+            code: 'gemini_key_required',
+            message: logBag.error_message,
+            status: 403,
+          }).body,
+        )
+      }
+      // Check static ownership inventory (`includeUnschedulable: true`) so temporarily paused
+      // Gemini accounts never trigger a false HTTP 403 pool rejection.
+      let authGeminiEnvs = Array.isArray(deps.geminiEnvs) ? deps.geminiEnvs : null
+      if (!authGeminiEnvs && typeof deps.geminiScheduler?.catalog === 'function') {
+        try {
+          const authCat = await deps.geminiScheduler.catalog({
+            ownerScope: imagesOwnerScope,
+            includeUnschedulable: true,
+          })
+          if (Array.isArray(authCat?.accounts)) authGeminiEnvs = authCat.accounts
+        } catch {}
+      }
+      const effectiveGeminiImageModel = rawImageModel || DEFAULT_GEMINI_IMAGE_MODEL
+      const geminiPoolAccess = resolveRequestPoolAccess(req, {
+        model: effectiveGeminiImageModel,
+        ownerScope: imagesOwnerScope,
+        geminiEnvs: authGeminiEnvs,
+      })
+      if (!geminiPoolAccess.ok) {
+        return rejectPoolAccess(res, geminiPoolAccess, logBag, protocol)
+      }
+      req._poolAccess = geminiPoolAccess
+      if (geminiPoolAccess.effectivePool?.id) logBag.resolved_pool_id = geminiPoolAccess.effectivePool.id
+      if (geminiPoolAccess.effectivePool?.jev_profile) req.poolJevProfile = geminiPoolAccess.effectivePool.jev_profile
+      const imagesIdentity = refusalAuditIdentity({
+        inbound: body,
+        body,
+        headers: req.headers,
+        principal: riskPrincipal(req),
+      })
+      const imagesRiskState = await resolveHandleRiskState()
+      if (
+        await applyProtocolIntercept({
+          req,
+          inbound: body,
+          body,
+          fp: fingerprintRequest(req, body),
+          logBag,
+          requestId: logCtx.request_id,
+          res,
+          identity: imagesIdentity,
+          riskState: imagesRiskState,
+          candidateAccounts: resolveBypassGeminiCandidates(authGeminiEnvs, geminiPoolAccess, imagesOwnerScope),
+          poolJevProfile: geminiPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
+          zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
+          channel: 'gemini',
+          enforceHardAndJev: true,
+          skipDistill: true,
+          backend: 'oauth',
+          apiPlatform: false,
+        })
+      ) {
+        return
+      }
+      const keyPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
+      const allowedGeminiEnvIds =
+        keyPolicy?.permission_tier === 'resource'
+          ? keyPolicy.allowed_gemini_envs
+          : keyPolicy?.allowed_gemini_envs?.length
+            ? keyPolicy.allowed_gemini_envs
+            : null
+      const dispatchGeminiImages =
+        typeof deps.handleGeminiImages === 'function' ? deps.handleGeminiImages : handleGeminiImages
+      return dispatchGeminiImages({
+        req,
+        res,
+        kind,
+        body,
+        logBag,
+        stats,
+        json,
+        routing: getRouting() || {},
+        geminiScheduler: deps.geminiScheduler || null,
+        ownerScope: imagesOwnerScope,
+        allowedEnvIds: allowedGeminiEnvIds,
+        poolAccess: geminiPoolAccess,
+        originPoolId: geminiPoolAccess.originPool?.id || geminiPoolAccess.effectivePool?.id || null,
+        schedulerRuntime: getSchedulerRuntime(req),
+        inboundIdentity: imagesIdentity,
+        slotRegistry: deps.slotRegistry || null,
+        lifecycleTracker: deps.lifecycleTracker || null,
+      })
+    }
+    if (parsedFromMultipart) {
+      const hasGif =
+        (Array.isArray(body?.images) &&
+          body.images.some(
+            (img) => typeof img?.image_url === 'string' && img.image_url.startsWith('data:image/gif;'),
+          )) ||
+        (typeof body?.mask?.image_url === 'string' && body.mask.image_url.startsWith('data:image/gif;'))
+      if (hasGif) {
+        stats.errors++
+        logBag.error_code = 'invalid_image_edit'
+        logBag.error_message = 'Image edit uploads must be PNG, JPEG or WebP'
+        return json(
+          res,
+          400,
+          makeError({
+            type: ErrorType.INVALID_REQUEST,
+            code: 'invalid_image_edit',
+            message: logBag.error_message,
+            status: 400,
+          }).body,
+        )
+      }
+    }
     const imagesPoolAccess = resolveRequestPoolAccess(req, {
       model: body?.model || null,
       ownerScope: imagesOwnerScope,

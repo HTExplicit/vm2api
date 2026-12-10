@@ -108,158 +108,177 @@ export function VmActionMenu({
     const canModels =
       env.auth_state === 'authorized' && env.proxy_ready !== false
     return (
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            type='button'
-            size='icon'
-            variant='ghost'
-            className={cn('size-7 text-muted-foreground', className)}
-            aria-label={`更多操作 ${vm.name || vm.id}`}
+      <>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type='button'
+              size='icon'
+              variant='ghost'
+              className={cn(
+                'relative size-7 text-muted-foreground pointer-coarse:size-9',
+                className
+              )}
+              aria-label={`更多操作 ${vm.name || vm.id}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <MoreHorizontal className='size-4' />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            align='end'
+            className='w-44'
             onClick={(e) => e.stopPropagation()}
           >
-            <MoreHorizontal className='size-4' />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align='end'
-          className='w-44'
-          onClick={(e) => e.stopPropagation()}
-        >
-          <DropdownMenuItem onSelect={() => actions.openTest(vm)}>
-            <Play className='text-[color:var(--status-ok)]' />
-            测试链接
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => actions.openStats(vm)}>
-            <BarChart3 className='text-[color:var(--tier-pro-solid)]' />
-            查看统计
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => actions.openDetail(vm)}>
-            <SlidersHorizontal />
-            管理详情
-          </DropdownMenuItem>
-          {actions.openProxy ? (
-            <DropdownMenuItem onSelect={() => actions.openProxy?.(vm)}>
-              <Globe />
-              代理配置
-            </DropdownMenuItem>
-          ) : null}
-          <DropdownMenuSeparator />
-          {env.auth_method !== 'api_key' ? (
-            <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
-              <Link2 />
-              重新授权
-            </DropdownMenuItem>
-          ) : null}
-          {admin &&
-          env.auth_method !== 'api_key' &&
-          actions.downloadGeminiJson ? (
-            <DropdownMenuItem
-              disabled={actions.downloadingJsonId === vm.id}
-              onSelect={() => actions.downloadGeminiJson?.(vm)}
-            >
-              <Download />
-              下载原始 JSON
-            </DropdownMenuItem>
-          ) : null}
-          <DropdownMenuItem
-            disabled={!canUsage || usageProbe.isPending}
-            onSelect={() => usageProbe.mutate(vm)}
-          >
-            <Gauge />
-            探测额度 (agy /usage)
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            disabled={!canRefresh || actions.refreshingId === vm.id}
-            onSelect={() => actions.refreshToken(vm)}
-          >
-            <RefreshCw />
-            刷新数据
-          </DropdownMenuItem>
-          {actions.pullModels ? (
-            <DropdownMenuItem
-              disabled={!canModels || actions.pullingModelsId === vm.id}
-              onSelect={() => actions.pullModels?.(vm)}
-            >
-              <Download />
-              拉取模型
-            </DropdownMenuItem>
-          ) : null}
-          {admin && actions.openAssignOwner ? (
-            <DropdownMenuItem
-              disabled={actions.ownerBusyId === vm.id}
-              onSelect={() => actions.openAssignOwner?.(vm)}
-            >
-              <UserRoundPlus />
-              分配给租户
-            </DropdownMenuItem>
-          ) : null}
-          {admin && actions.openSupplierTag ? (
-            <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
-              <Tag />
-              标记供应商
-            </DropdownMenuItem>
-          ) : null}
-          {admin && actions.openSubscriptionExpiry ? (
-            <DropdownMenuItem
-              onSelect={() => actions.openSubscriptionExpiry?.(vm)}
-            >
-              <CalendarClock />
-              设置订阅到期
-            </DropdownMenuItem>
-          ) : null}
-          {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
-            <DropdownMenuItem
-              disabled={actions.ownerBusyId === vm.id}
-              onSelect={() => actions.reclaimOwner?.(vm)}
-            >
-              <Undo2 />
-              收回
-            </DropdownMenuItem>
-          ) : null}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem
-            disabled={!restricted || actions.recoveringId === vm.id}
-            title={restrictedHint}
-            onSelect={() => actions.recover(vm)}
-          >
-            <RotateCcw />
-            恢复状态
-          </DropdownMenuItem>
-          {actions.disableGemini || actions.enableGemini || actions.remove ? (
-            <DropdownMenuSeparator />
-          ) : null}
-          {actions.enableGemini && env.auth_state === 'disabled' ? (
-            <DropdownMenuItem
-              disabled={actions.enablingId === vm.id}
-              onSelect={() => actions.enableGemini?.(vm)}
-            >
+            <DropdownMenuItem onSelect={() => actions.openTest(vm)}>
               <Play className='text-[color:var(--status-ok)]' />
-              启用
+              连通性测试
             </DropdownMenuItem>
-          ) : null}
-          {actions.disableGemini ? (
+            <DropdownMenuItem onSelect={() => actions.openStats(vm)}>
+              <BarChart3 className='text-[color:var(--tier-pro-solid)]' />
+              查看统计
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => actions.openDetail(vm)}>
+              <SlidersHorizontal />
+              管理详情
+            </DropdownMenuItem>
+            {actions.openProxy ? (
+              <DropdownMenuItem onSelect={() => actions.openProxy?.(vm)}>
+                <Globe />
+                代理配置
+              </DropdownMenuItem>
+            ) : null}
+            <DropdownMenuSeparator />
+            {env.auth_method !== 'api_key' ? (
+              <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
+                <Link2 />
+                重新授权
+              </DropdownMenuItem>
+            ) : null}
+            {admin &&
+            env.auth_method !== 'api_key' &&
+            actions.downloadGeminiJson ? (
+              <DropdownMenuItem
+                disabled={actions.downloadingJsonId === vm.id}
+                onSelect={() => actions.downloadGeminiJson?.(vm)}
+              >
+                <Download />
+                下载原始 JSON
+              </DropdownMenuItem>
+            ) : null}
+            {admin ? (
+              <DropdownMenuItem onSelect={() => setPackOpen(true)}>
+                <Download />
+                打包 JSON
+              </DropdownMenuItem>
+            ) : null}
             <DropdownMenuItem
-              disabled={
-                env.auth_state === 'disabled' || actions.disablingId === vm.id
-              }
-              onSelect={() => actions.disableGemini?.(vm)}
+              disabled={!canUsage || usageProbe.isPending}
+              onSelect={() => usageProbe.mutate(vm)}
             >
-              <Ban />
-              停用
+              <Gauge />
+              探测额度 (agy /usage)
             </DropdownMenuItem>
-          ) : null}
-          {actions.remove ? (
             <DropdownMenuItem
-              variant='destructive'
-              onSelect={() => actions.remove?.(vm)}
+              disabled={!canRefresh || actions.refreshingId === vm.id}
+              onSelect={() => actions.refreshToken(vm)}
             >
-              <Trash2 />
-              删除
+              <RefreshCw />
+              刷新数据
             </DropdownMenuItem>
-          ) : null}
-        </DropdownMenuContent>
-      </DropdownMenu>
+            {actions.pullModels ? (
+              <DropdownMenuItem
+                disabled={!canModels || actions.pullingModelsId === vm.id}
+                onSelect={() => actions.pullModels?.(vm)}
+              >
+                <Download />
+                拉取模型
+              </DropdownMenuItem>
+            ) : null}
+            {admin && actions.openAssignOwner ? (
+              <DropdownMenuItem
+                disabled={actions.ownerBusyId === vm.id}
+                onSelect={() => actions.openAssignOwner?.(vm)}
+              >
+                <UserRoundPlus />
+                分配给租户
+              </DropdownMenuItem>
+            ) : null}
+            {admin && actions.openSupplierTag ? (
+              <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
+                <Tag />
+                标记供应商
+              </DropdownMenuItem>
+            ) : null}
+            {admin && actions.openSubscriptionExpiry ? (
+              <DropdownMenuItem
+                onSelect={() => actions.openSubscriptionExpiry?.(vm)}
+              >
+                <CalendarClock />
+                设置订阅到期
+              </DropdownMenuItem>
+            ) : null}
+            {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
+              <DropdownMenuItem
+                disabled={actions.ownerBusyId === vm.id}
+                onSelect={() => actions.reclaimOwner?.(vm)}
+              >
+                <Undo2 />
+                收回
+              </DropdownMenuItem>
+            ) : null}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              disabled={!restricted || actions.recoveringId === vm.id}
+              title={restrictedHint}
+              onSelect={() => actions.recover(vm)}
+            >
+              <RotateCcw />
+              恢复状态
+            </DropdownMenuItem>
+            {actions.disableGemini || actions.enableGemini || actions.remove ? (
+              <DropdownMenuSeparator />
+            ) : null}
+            {actions.enableGemini && env.auth_state === 'disabled' ? (
+              <DropdownMenuItem
+                disabled={actions.enablingId === vm.id}
+                onSelect={() => actions.enableGemini?.(vm)}
+              >
+                <Play className='text-[color:var(--status-ok)]' />
+                启用
+              </DropdownMenuItem>
+            ) : null}
+            {actions.disableGemini ? (
+              <DropdownMenuItem
+                disabled={
+                  env.auth_state === 'disabled' || actions.disablingId === vm.id
+                }
+                onSelect={() => actions.disableGemini?.(vm)}
+              >
+                <Ban />
+                停用
+              </DropdownMenuItem>
+            ) : null}
+            {actions.remove ? (
+              <DropdownMenuItem
+                variant='destructive'
+                onSelect={() => actions.remove?.(vm)}
+              >
+                <Trash2 />
+                删除
+              </DropdownMenuItem>
+            ) : null}
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {admin ? (
+          <VmPackageDialog
+            kind='gemini'
+            vmId={env.id}
+            open={packOpen}
+            onOpenChange={setPackOpen}
+          />
+        ) : null}
+      </>
     )
   }
   return (
@@ -269,7 +288,10 @@ export function VmActionMenu({
           <Button
             size='icon'
             variant='ghost'
-            className={cn('size-7 text-muted-foreground', className)}
+            className={cn(
+              'relative size-7 text-muted-foreground pointer-coarse:size-9',
+              className
+            )}
             aria-label={`更多操作 ${vm.id}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -284,7 +306,7 @@ export function VmActionMenu({
           {perms.test ? (
             <DropdownMenuItem onSelect={() => actions.openTest(vm)}>
               <Play className='text-[color:var(--status-ok)]' />
-              测试链接
+              连通性测试
             </DropdownMenuItem>
           ) : null}
           <DropdownMenuItem onSelect={() => actions.openStats(vm)}>
@@ -361,8 +383,8 @@ export function VmActionMenu({
               }
               title={
                 isActiveVmPointer(vm)
-                  ? '清空面板默认槽位，不影响调度'
-                  : '写入 vms/active.json，面板默认接口指向此槽'
+                  ? '清空面板默认实例，不影响调度'
+                  : '写入 vms/active.json，面板默认接口指向当前实例'
               }
               onSelect={() =>
                 isActiveVmPointer(vm)
@@ -393,7 +415,7 @@ export function VmActionMenu({
           {actions.reset ? (
             <DropdownMenuItem onSelect={() => actions.reset?.(vm)}>
               <RotateCcw />
-              重置槽位
+              重置实例
             </DropdownMenuItem>
           ) : null}
           {actions.remove ? (

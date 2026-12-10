@@ -7,7 +7,7 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { WebSocket } from 'ws'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
@@ -21,6 +21,12 @@ import { jevDocument, jevModelDocument, normalizeJevConfig } from '../../src/lib
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
 import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
 import { EntityCache } from '../../src/lib/cache/entity-cache.mjs'
+import {
+  SCHED_REV_KEY,
+  SCHED_SNAPSHOT_KEY,
+  SchedulerCache,
+  SchedulerSnapshotCache,
+} from '../../src/lib/cache/scheduler-cache.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import {
   clientBlockErrorOf,
@@ -1471,8 +1477,8 @@ test('Codex standalone pre-dispatch preserves downgrade pool/route, JEV pass dia
 })
 
 test('Gemini observeGeminiError observes 403/422/content_filter policy refusals and blocks the session without over-blocking ordinary 403s', async (t) => {
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase({ prefix: 'm1a_gem_obs' })
+  t.after(async () => await close())
   const guards = new RefusalGuardsRepo(db)
   const devices = new RefusalDeviceBlocksRepo(db)
   const sessions = new RefusalSessionBlocksRepo(db)
@@ -1598,7 +1604,7 @@ for (const { scope = {}, blocked, downgrade, denied } of [
     let auditUrl = ''
     let poolId = ''
     if (downgrade) {
-      const db = openDatabase({ dataDir: root })
+      const { db, close } = await openTestDatabase({ prefix: 'm1a_downgrade', global: true })
       const pools = new VmPoolsRepo(db)
       poolId = pools.insert({ name: 'limited' }).id
       pools.setMembers(poolId, [vm.id])
@@ -1608,7 +1614,7 @@ for (const { scope = {}, blocked, downgrade, denied } of [
       await new Promise((resolve) => audit.listen(0, '127.0.0.1', resolve))
       auditUrl = `http://127.0.0.1:${audit.address().port}`
       t.after(async () => {
-        closeDatabase()
+        await close()
         await new Promise((resolve) => audit.close(resolve))
       })
     }
@@ -1719,15 +1725,11 @@ for (const { scope = {}, blocked, downgrade, denied } of [
 }
 
 test('unified-pre-dispatch reuses WeakMap risk repos per DB and reads settings via EntityCache with fallback', async (t) => {
-  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-risk-1-'))
-  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-risk-2-'))
-  const db1 = createDatabase({ dbPath: path.join(dir1, 'kin.db') })
-  const db2 = createDatabase({ dbPath: path.join(dir2, 'kin.db') })
-  t.after(() => {
-    db1.close()
-    db2.close()
-    fs.rmSync(dir1, { recursive: true, force: true })
-    fs.rmSync(dir2, { recursive: true, force: true })
+  const { db: db1, close: close1 } = await openTestDatabase({ prefix: 'm1a_risk_1' })
+  const { db: db2, close: close2 } = await openTestDatabase({ prefix: 'm1a_risk_2' })
+  t.after(async () => {
+    await close1()
+    await close2()
   })
 
   const settingsRepo = new SettingsRepo(db1)
@@ -1774,4 +1776,70 @@ test('unified-pre-dispatch reuses WeakMap risk repos per DB and reads settings v
   settingsRepo.set('refusal_similarity', 80)
   const degradedVal = await readCachedSettingAsync('refusal_similarity', 90, { db: db1, cache: disabledCache })
   assert.equal(degradedVal, 80)
+})
+
+test('SchedulerSnapshotCache aborts stale L2 write-back when local or Redis revision advances mid-flight', async () => {
+  const redisKv = new Map()
+  const mockCache = {
+    enabled: true,
+    hasRedis: true,
+    async getRaw(k) {
+      return redisKv.has(k) ? redisKv.get(k) : null
+    },
+    async setRaw(k, v) {
+      redisKv.set(k, String(v))
+      return true
+    },
+    async delRaw(k) {
+      return redisKv.delete(k) ? 1 : 0
+    },
+    async execPipeline(fn) {
+      const ops = []
+      const pipe = {
+        get: (k) => ops.push(['get', k]),
+        incr: (k) => ops.push(['incr', k]),
+        del: (k) => ops.push(['del', k]),
+      }
+      fn(pipe, (k) => k)
+      return ops.map(([op, k]) => {
+        if (op === 'get') return [null, redisKv.get(k) ?? null]
+        if (op === 'incr') {
+          const next = (Number(redisKv.get(k)) || 0) + 1
+          redisKv.set(k, String(next))
+          return [null, next]
+        }
+        if (op === 'del') {
+          const ok = redisKv.delete(k) ? 1 : 0
+          return [null, ok]
+        }
+        return [null, null]
+      })
+    },
+    async invalidate() {},
+  }
+
+  redisKv.set(SCHED_REV_KEY, '5')
+  const snapCache = new SchedulerSnapshotCache(mockCache)
+
+  let loaderStarted = false
+  const loaded = await snapCache.getSchedulingSnapshotAsync(async () => {
+    loaderStarted = true
+    redisKv.set(SCHED_REV_KEY, '6')
+    redisKv.set(SCHED_SNAPSHOT_KEY, JSON.stringify({ v: 1, remoteRev: 6, freshFromPeer: true }))
+    return { accounts: { a1: { account: { id: 'a1' }, state: {} } } }
+  })
+  assert.equal(loaderStarted, true)
+  assert.ok(loaded)
+  assert.equal(JSON.parse(redisKv.get(SCHED_SNAPSHOT_KEY)).remoteRev, 6)
+  assert.equal(JSON.parse(redisKv.get(SCHED_SNAPSHOT_KEY)).freshFromPeer, true)
+
+  snapCache.getSchedulingSnapshotSync(() => ({ accounts: { a2: { account: { id: 'a2' }, state: {} } } }))
+  snapCache.invalidateSchedulingSnapshot({ broadcast: false })
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(JSON.parse(redisKv.get(SCHED_SNAPSHOT_KEY)).freshFromPeer, true)
+
+  const sched = new SchedulerCache(mockCache)
+  sched.bumpRevision()
+  sched.invalidateAll({ broadcast: false })
+  assert.equal(sched._selfInvalidations, 0)
 })

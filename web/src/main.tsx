@@ -16,6 +16,7 @@ import { ApiError } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { onPanelSessionExpired } from '@/lib/session'
 import { bindSessionQueryCache } from '@/lib/session-cache'
+import { meQueryOptions } from '@/features/auth/queries'
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
 import { ThemeProvider } from './context/theme-provider'
@@ -24,6 +25,7 @@ import './styles/index.css'
 
 onPanelSessionExpired(() => {
   useAuthStore.setState({ token: '', user: '', me: null })
+  queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
   toast.error('登录已过期')
   if (!window.location.hash.startsWith('#/login')) {
     window.location.hash = '/login'

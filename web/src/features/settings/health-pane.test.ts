@@ -279,7 +279,7 @@ describe('Three-platform multi-model health probe settings', () => {
     expect(html).toContain('可用 1/2')
     expect(html).toContain('gpt-custom-preview')
     expect(html).toContain('移除模型 gpt-custom-preview')
-    expect(html).toContain('暂无在线槽位')
+    expect(html).toContain('暂无在线实例')
     expect(
       html.match(/<input[^>]*aria-label="OpenAI 探测间隔"[^>]*>/)?.[0]
     ).toContain('value="900"')
@@ -321,5 +321,35 @@ describe('Three-platform multi-model health probe settings', () => {
     } finally {
       client.clear()
     }
+  })
+
+  it('renders orthogonal cache_default and realtime_probe switches with factory defaults off and pong keyword', () => {
+    const offHtml = renderHealthPane({ healthProbe: {} })
+    expect(offHtml).toContain('全局默认值：已关闭')
+    expect(offHtml).toContain('实时探测：已开启')
+    expect(offHtml).toContain('pong')
+    expect(
+      offHtml.match(
+        /<button[^>]*aria-label="全局启用健康与探针缓存默认值"[^>]*>/
+      )?.[0]
+    ).toContain('aria-checked="false"')
+
+    // Orthogonal activation keeps per-platform live probing OFF while global default cache is ON.
+    const onHtml = renderHealthPane({
+      healthProbe: {
+        enabled: true,
+        realtime_probe: false,
+        cache_default: { enabled: true, text: 'ok', pong_text: 'pong' },
+      },
+    })
+    expect(onHtml).toContain('全局默认值：已启用')
+    expect(onHtml).toContain('实时探测：已关闭')
+    expect(onHtml).toContain('已处于纯默认模式（关实时探测）')
+    expect(onHtml).toContain('已启用 0/3 平台')
+    expect(
+      onHtml.match(
+        /<button[^>]*aria-label="启用 Anthropic 健康缓存"[^>]*>/
+      )?.[0]
+    ).toContain('aria-checked="false"')
   })
 })

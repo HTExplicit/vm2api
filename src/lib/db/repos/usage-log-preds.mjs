@@ -9,6 +9,8 @@ import { FAILED_REQUEST_STATES, ignoredErrorSqlList, slaOkErrorSqlList } from '.
 const IGNORED_CODES_SQL = ignoredErrorSqlList()
 const SLA_OK_CODES_SQL = slaOkErrorSqlList()
 
+export const UNPRICED_MODEL = 'unpriced'
+
 const CANCEL_PRED = `((status IS NULL OR status < 400 OR status = 499) AND (final_state = 'cancelled' OR error_code IN (${IGNORED_CODES_SQL})))`
 const FAILED_STATE_PRED = `final_state IN (${FAILED_REQUEST_STATES.map((state) => `'${state}'`).join(', ')})`
 export const ERROR_PRED = `(NOT COALESCE(${CANCEL_PRED}, FALSE) AND (status >= 400 OR (error_code IS NOT NULL AND error_code != '') OR ${FAILED_STATE_PRED}))`
@@ -39,7 +41,7 @@ export function ownerPred(ownerUserId) {
   const id = String(ownerUserId || '').trim()
   if (!id) return { sql: '', params: [] }
   return {
-    sql: `(user_id = ? OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ? AND deleted_at IS NULL) OR vm_owner_user_id = ?)`,
+    sql: `(user_id = ? OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = ? AND deleted_at IS NULL) OR vm_owner_user_id = ?)`,
     params: [id, id, id],
   }
 }
@@ -50,7 +52,7 @@ export function ownerPredPg(ownerUserId, startIndex = 1) {
   if (!id) return { sql: '', params: [] }
   const p = `$${startIndex}`
   return {
-    sql: `(user_id = ${p} OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p})`,
+    sql: `(user_id = ${p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p})`,
     params: [id],
   }
 }

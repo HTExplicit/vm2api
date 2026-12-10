@@ -1263,6 +1263,36 @@ pub fn is_valid_anthropic_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn has_valid_three_segment_mcp_name(name: &str) -> bool {
+    is_valid_anthropic_tool_name(name)
+        && name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+            .is_some_and(|(srv, tool)| !srv.is_empty() && !tool.is_empty())
+}
+
+/// Sanitize a non-official caller tool name into a valid 3-segment `mcp__ext__<sanitized_name>`
+/// Anthropic identifier (`^[A-Za-z0-9_-]{1,64}$`). Never emits 2-segment `mcp__<Tool>`.
+pub fn sanitize_mcp_ext_tool_name(raw: &str) -> String {
+    const PREFIX: &str = "mcp__ext__";
+    const MAX_SUFFIX: usize = 64 - PREFIX.len();
+    let mut suffix = String::with_capacity(raw.len().min(MAX_SUFFIX));
+    for ch in raw.chars() {
+        if suffix.len() >= MAX_SUFFIX {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            suffix.push(ch);
+        } else {
+            suffix.push('_');
+        }
+    }
+    if suffix.is_empty() {
+        suffix.push_str("tool");
+    }
+    format!("{PREFIX}{suffix}")
+}
+
 pub fn wire_tool_name(
     name: &str,
     official: bool,
@@ -1283,11 +1313,13 @@ pub fn wire_tool_name(
 }
 
 /// Compute the wire tool name using `spec`:
+/// - Preserves already-valid 3-segment `mcp__<server>__<tool>` identifiers.
 /// - When `verified_official_direct` is true (`OfficialDirect` or `OfficialAuxiliary`) AND
 ///   `spec.tools.official_tool_rewrite_policy == "passthrough_verified_direct"` AND `name`
-///   matches `^[A-Za-z0-9_-]{1,64}$`, skips `mcp__` prefix rewriting completely!
-/// - Otherwise preserves official builtin / server tools on official traffic and prefixes
-///   non-builtin tools with `mcp__` when `rewrite_tools == true`.
+///   matches `^[A-Za-z0-9_-]{1,64}$`, skips `mcp__ext__` rewriting.
+/// - Preserves official PascalCase CC builtins / provider server tools on official traffic.
+/// - Otherwise maps every non-official caller tool bi-directionally to valid 3-segment
+///   `mcp__ext__<sanitized_name>` when `rewrite_tools == true`.
 pub fn wire_tool_name_with_spec(
     name: &str,
     official: bool,
@@ -1297,7 +1329,7 @@ pub fn wire_tool_name_with_spec(
     allow_classifier_tool: bool,
     spec: &ClaudeCodeSpec,
 ) -> String {
-    if name.is_empty() || name.starts_with("mcp__") {
+    if name.is_empty() || has_valid_three_segment_mcp_name(name) {
         return name.to_owned();
     }
     if verified_official_direct
@@ -1306,18 +1338,16 @@ pub fn wire_tool_name_with_spec(
     {
         return name.to_owned();
     }
-    if let Some(rest) = name.strip_prefix("mcp_") {
-        return format!("mcp__{rest}");
-    }
     if !rewrite_tools {
         return name.to_owned();
     }
     if official
         && is_official_claude_tool_name_with_spec(spec, name, tool, allow_classifier_tool, false)
+        && is_valid_anthropic_tool_name(name)
     {
         return name.to_owned();
     }
-    format!("mcp__{name}")
+    sanitize_mcp_ext_tool_name(name)
 }
 
 /// Rewrite non-official tool names to `mcp__*` in-place using the live process spec,
@@ -1356,12 +1386,16 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
     }
     let mut tool_by_name: HashMap<String, Value> = HashMap::new();
     let mut declared: HashSet<String> = HashSet::new();
+    let mut custom_declared: HashSet<String> = HashSet::new();
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {
         for t in tools {
             if let Some(name) = t.get("name").and_then(Value::as_str) {
                 if !name.is_empty() {
                     tool_by_name.insert(name.to_owned(), t.clone());
                     declared.insert(name.to_owned());
+                    if !is_anthropic_server_tool_with_spec(t, spec) {
+                        custom_declared.insert(name.to_owned());
+                    }
                 }
             }
         }
@@ -1394,6 +1428,9 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                     .entry(name.to_owned())
                                     .or_insert_with(|| def_val.clone());
                                 declared.insert(name.to_owned());
+                                if !is_anthropic_server_tool_with_spec(def_val, spec) {
+                                    custom_declared.insert(name.to_owned());
+                                }
                             }
                         }
                     }
@@ -1404,6 +1441,8 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
 
     let mut used: HashSet<String> = HashSet::new();
     let mut assigned: HashMap<String, String> = HashMap::new();
+    let is_undeclared_provider_name =
+        |n: &str| -> bool { !custom_declared.contains(n) && spec.is_provider_tool_name(n) };
 
     let mut rename = |orig: &str, tool_obj: Option<&Value>| -> String {
         if let Some(existing) = assigned.get(orig) {
@@ -1480,7 +1519,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                 } else if btype == "tool_reference" {
                     for key in ["tool_name", "name"] {
                         if let Some(tn) = obj.get(key).and_then(Value::as_str).map(str::to_owned) {
-                            if !spec.is_provider_tool_name(&tn) {
+                            if !is_undeclared_provider_name(&tn) {
                                 let wire = rename(&tn, None);
                                 if wire != tn {
                                     obj.insert(key.to_owned(), Value::String(wire));
@@ -1520,7 +1559,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                     if let Some(name) =
                                         tobj.get(key).and_then(Value::as_str).map(str::to_owned)
                                     {
-                                        if !spec.is_provider_tool_name(&name) {
+                                        if !is_undeclared_provider_name(&name) {
                                             let wire = rename(&name, None);
                                             if wire != name {
                                                 tobj.insert(key.to_owned(), Value::String(wire));
@@ -1535,7 +1574,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                 if let Some(name) =
                                     tobj.get("name").and_then(Value::as_str).map(str::to_owned)
                                 {
-                                    if !spec.is_provider_tool_name(&name) {
+                                    if !is_undeclared_provider_name(&name) {
                                         let wire = rename(&name, Some(&tool_snapshot));
                                         if wire != name {
                                             tobj.insert("name".to_owned(), Value::String(wire));
@@ -1549,7 +1588,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                             if let Some(name) =
                                 obj.get(key).and_then(Value::as_str).map(str::to_owned)
                             {
-                                if !spec.is_provider_tool_name(&name) {
+                                if !is_undeclared_provider_name(&name) {
                                     let wire = rename(&name, None);
                                     if wire != name {
                                         obj.insert(key.to_owned(), Value::String(wire));
@@ -1570,7 +1609,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                         .and_then(Value::as_str)
                                         .map(str::to_owned)
                                     {
-                                        if !spec.is_provider_tool_name(&tn) {
+                                        if !is_undeclared_provider_name(&tn) {
                                             let wire = rename(&tn, None);
                                             if wire != tn {
                                                 iobj.insert(
@@ -1594,7 +1633,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                     .and_then(Value::as_str)
                                     .map(str::to_owned)
                                 {
-                                    if !spec.is_provider_tool_name(&tn) {
+                                    if !is_undeclared_provider_name(&tn) {
                                         let wire = rename(&tn, None);
                                         if wire != tn {
                                             robj.insert("tool_name".to_owned(), Value::String(wire));
@@ -2255,6 +2294,153 @@ fn merge_consecutive_messages(messages: Vec<Value>) -> Vec<Value> {
     out
 }
 
+fn is_directive_only_system_wire_msg(msg: &Value) -> bool {
+    msg.get("role").and_then(Value::as_str) == Some("system")
+        && msg.get("clear_at").is_none_or(Value::is_null)
+        && msg
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && msg
+            .get("output_config")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+}
+
+fn is_assistant_ending_in_server_tool_result(msg: &Value) -> bool {
+    msg.get("role").and_then(Value::as_str) == Some("assistant")
+        && msg
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|b| b.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|ty| ty != "tool_result" && ty.ends_with("_tool_result"))
+}
+
+fn push_or_merge_non_directive_system_msg(target: &mut Vec<Value>, sys_msg: Value) {
+    let mut trailing_directives = Vec::new();
+    while target.last().is_some_and(is_directive_only_system_wire_msg) {
+        trailing_directives.push(target.pop().unwrap());
+    }
+    if let Some(prev) = target.last_mut() {
+        if prev.get("role").and_then(Value::as_str) == Some("system")
+            && !is_directive_only_system_wire_msg(prev)
+        {
+            let mut merged_blocks = normalize_content_to_vec(prev.get("content"));
+            merged_blocks.extend(normalize_content_to_vec(sys_msg.get("content")));
+            if let Some(pobj) = prev.as_object_mut() {
+                pobj.insert("content".to_owned(), Value::Array(merged_blocks));
+                if let Some(right_cfg) = sys_msg.get("output_config").and_then(Value::as_object) {
+                    let mut combined = pobj
+                        .get("output_config")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (k, v) in right_cfg {
+                        combined.insert(k.clone(), v.clone());
+                    }
+                    if !combined.is_empty() {
+                        pobj.insert("output_config".to_owned(), Value::Object(combined));
+                    }
+                }
+                if let Some(right_clear) = sys_msg.get("clear_at").filter(|v| !v.is_null()) {
+                    let next_clear = match (
+                        pobj.get("clear_at").and_then(Value::as_i64),
+                        right_clear.as_i64(),
+                    ) {
+                        (Some(l), Some(r)) => Value::from(l.max(r)),
+                        _ => right_clear.clone(),
+                    };
+                    pobj.insert("clear_at".to_owned(), next_clear);
+                }
+            }
+            for d in trailing_directives.into_iter().rev() {
+                target.push(d);
+            }
+            return;
+        }
+    }
+    target.push(sys_msg);
+    for d in trailing_directives.into_iter().rev() {
+        target.push(d);
+    }
+}
+
+fn reanchor_stranded_system_turns(messages: Vec<Value>) -> Vec<Value> {
+    if !messages
+        .iter()
+        .any(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+    {
+        return merge_consecutive_messages(messages);
+    }
+    fn next_conv_role(slice: &[Value]) -> Option<&str> {
+        for m in slice {
+            if let Some(r @ ("user" | "assistant")) = m.get("role").and_then(Value::as_str) {
+                return Some(r);
+            }
+        }
+        None
+    }
+    fn has_later_user(slice: &[Value]) -> bool {
+        slice
+            .iter()
+            .any(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    }
+
+    let mut reanchored: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut deferred: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+
+    let len = messages.len();
+    for i in 0..len {
+        let rest = &messages[i + 1..];
+        let is_dir_only = is_directive_only_system_wire_msg(&messages[i]);
+        let role = messages[i].get("role").and_then(Value::as_str);
+        if is_dir_only {
+            reanchored.push(messages[i].clone());
+            continue;
+        }
+        if role == Some("system") {
+            let anchor = reanchored
+                .iter()
+                .rev()
+                .find(|m| !is_directive_only_system_wire_msg(m));
+            let valid_prev = anchor.is_some_and(|a| {
+                matches!(
+                    a.get("role").and_then(Value::as_str),
+                    Some("user" | "system")
+                ) || is_assistant_ending_in_server_tool_result(a)
+            });
+            let next_role = next_conv_role(rest);
+            let valid_next = matches!(next_role, None | Some("assistant"));
+            if (!valid_prev || !valid_next) && has_later_user(rest) {
+                deferred.push_back(messages[i].clone());
+            } else {
+                while let Some(d) = deferred.pop_front() {
+                    push_or_merge_non_directive_system_msg(&mut reanchored, d);
+                }
+                push_or_merge_non_directive_system_msg(&mut reanchored, messages[i].clone());
+            }
+            continue;
+        }
+        if role == Some("user") {
+            reanchored.push(messages[i].clone());
+            let next_role = next_conv_role(rest);
+            if !deferred.is_empty() && matches!(next_role, None | Some("assistant")) {
+                while let Some(d) = deferred.pop_front() {
+                    push_or_merge_non_directive_system_msg(&mut reanchored, d);
+                }
+            }
+            continue;
+        }
+        reanchored.push(messages[i].clone());
+    }
+    while let Some(d) = deferred.pop_front() {
+        push_or_merge_non_directive_system_msg(&mut reanchored, d);
+    }
+    merge_consecutive_messages(reanchored)
+}
+
 fn normalize_content_to_vec(content: Option<&Value>) -> Vec<Value> {
     match content {
         Some(Value::Array(arr)) => arr.clone(),
@@ -2382,7 +2568,7 @@ pub fn filter_foreign_thinking_in_place(
     }
 
     let final_messages = if stats.dropped_turns > 0 {
-        merge_consecutive_messages(next_messages)
+        reanchor_stranded_system_turns(next_messages)
     } else {
         next_messages
     };
@@ -2573,28 +2759,64 @@ pub fn is_official_cc_boilerplate_system_block(raw_text: &str) -> bool {
     }
     if t.starts_with("You are an agent working with the user toward their goals")
         || t.starts_with("You are an interactive agent that helps users")
-        || t.starts_with(
-            "You are an interactive CLI tool that helps users with software engineering tasks",
-        )
+        || t.starts_with("You are an interactive CLI tool that helps users")
         || t.starts_with("Help the user complete the current request.")
         || (t.contains("# Doing tasks") && t.contains("# Tone and style"))
         || (t.contains("# System") && t.contains("# Doing tasks"))
         || (t.contains("# Harness")
-            && t.contains("Tools run behind a user-selected permission mode"))
+            && (t.contains("Tools run behind a user-selected permission mode")
+                || t.contains("mid-conversation system turns")
+                || t.contains("Text you output outside of tool use is displayed to the user")
+                || t.contains("Github-flavored markdown in a terminal")
+                || t.contains("dedicated file/search tools over shell commands")))
+        || t.contains("Text inside <pasted_content> tags was pasted into the message by the user")
+        || t.starts_with(
+            "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges",
+        )
     {
         return true;
     }
     if t.starts_with("When you use a pronoun for someone")
         || t.starts_with("# Reporting outcomes")
         || t.contains("Write code that reads like the surrounding code")
+        || t.contains(
+            "You must treat information you learn about the user and their project as private",
+        )
+        || t.contains(
+            "For actions that are hard to reverse or outward-facing, confirm first unless durably authorized",
+        )
+        || t.contains("This iteration of Claude is Claude Fable 5.2")
+        || t.contains("Claude Fable 5.2 and Claude Mythos 5.2 share the same underlying model")
+        || (t.starts_with("This iteration of Claude is Claude ")
+            && t.contains("Anthropic's Claude "))
+        || (t.contains("# Finishing work")
+            && t.contains("Ending your turn means your work stops there until asked to continue"))
+        || (t.contains("# Memory, notes and feedback")
+            && t.contains("This adds to the Memory section and takes precedence over it"))
+        || (t.contains("The reasoning effort setting changes how much you think before you act.")
+            && t.contains("Ending your turn stops all work until the user replies"))
         || (t.contains("# Session-specific guidance")
             && (t.contains("# Memory")
                 || t.contains("# Context management")
                 || t.contains("When you use a pronoun for someone")
-                || t.contains("# Communicating with the user")))
-        || (t.contains("You have a persistent file-based memory at ")
-            && t.contains("# Context management"))
-        || (t.starts_with("# Context management") && t.contains("When the conversation grows long"))
+                || t.contains("# Communicating with the user")
+                || t.contains("invoke it via Skill")
+                || t.contains("user-invocable skills")))
+        || ((t.starts_with("# Memory")
+            || t.contains("You have a persistent file-based memory at ")
+            || t.contains("You have a persistent, file-based memory"))
+            && (t.contains("# Context management")
+                || t.contains("MEMORY.md")
+                || t.contains("write to it directly with the Write tool")
+                || t.contains("persistent, file-based memory system at ")
+                || t.contains("persistent file-based memory at ")))
+        || (t.contains("# Context management") && t.contains("When the conversation grows long"))
+        || t.contains(
+            "When you have enough information to act, act. Do not re-derive facts already established",
+        )
+        || (t.starts_with("# Environment")
+            && (t.contains("The most recent Claude models are the Claude ")
+                || t.contains("Claude Code is available as a CLI in the terminal")))
     {
         return true;
     }

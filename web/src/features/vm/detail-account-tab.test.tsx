@@ -8,7 +8,7 @@ import { VmAccountTab } from './detail-account-tab'
 
 const codexExpiry = Date.parse('2026-11-27T09:00:00Z')
 const siwcExpiry = Date.parse('2026-11-27T10:00:00Z')
-const subscriptionExpiry = '2026-12-31T00:00:00Z'
+const subscriptionExpiry = '2026-12-31'
 const grant: CodexSiwcState = {
   bound: true,
   enabled: false,
@@ -96,7 +96,7 @@ describe('GPT slot credential expiry', () => {
     expect(fieldValue(html, 'Codex 令牌到期')).toBe(fmtExpiresAt(codexExpiry))
     expect(fieldValue(html, 'SIWC 令牌到期')).toBe(fmtExpiresAt(siwcExpiry))
     expect(html).toContain('订阅到期')
-    expect(html).toContain(fmtExpiresAt(subscriptionExpiry))
+    expect(html).toContain(subscriptionExpiry)
   })
 
   it('distinguishes an unbound grant from one with an unknown expiry', () => {

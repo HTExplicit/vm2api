@@ -339,6 +339,52 @@ test('Gemini inventory hides evidence after same-ID endpoint or credential edits
   assert.deepEqual((await read()).last_inference, evidence)
 })
 
+test('cached Gemini inventory keeps disabled proxies visible and hides evidence after credential rotation', async () => {
+  const proxy = { ...bound }
+  let current = proxyUrl
+  let listed = 0
+  const evidence = {
+    state: 'completed',
+    model,
+    started_at: '2030-01-01T00:00:00+00:00',
+    finished_at: '2030-01-01T00:00:01+00:00',
+    error_code: null,
+  }
+  const run = setup(
+    () => {
+      listed++
+      return {
+        environments: [
+          {
+            ...record,
+            auth_state: 'authorized',
+            last_inference: evidence,
+            last_inference_proxy_sha256: createHash('sha256').update(proxyUrl).digest('hex'),
+          },
+        ],
+      }
+    },
+    proxy,
+    () => current,
+    { inventorySwrMs: 10_000, now: () => 1_000 },
+  )
+  const check = async (ready, expectedEvidence) => {
+    const { body } = await run('GET', root)
+    assert.equal(body.data.available, true)
+    assert.equal(body.data.environments[0].proxy_ready, ready)
+    assert.deepEqual(body.data.environments[0].last_inference, expectedEvidence)
+    assert.doesNotMatch(JSON.stringify(body), /fixture:private|fixture:rotated|last_inference_proxy_sha256/)
+    assert.equal(listed, 1, 'reads within one cache window must never fetch the host again')
+  }
+  await check(true, evidence)
+  proxy.enabled = false
+  await check(false, null)
+  proxy.enabled = true
+  await check(true, evidence)
+  current = proxyUrl.replace('private', 'rotated')
+  await check(true, null)
+})
+
 test('Gemini host inference evidence follows admitted runs and their bindings', { timeout: 15_000 }, () => {
   execFileSync('python3', ['-B', fileURLToPath(new URL('./gemini-host-evidence.py', import.meta.url))], {
     stdio: 'pipe',
@@ -472,6 +518,8 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
   assert.deepEqual(result.body.data, {
     ...record,
     main_pool: 'google',
+    status: 'unverified',
+    google_account_status: 'unavailable',
     auth_method: 'oauth',
     schedulable: true,
     availability_state: 'unavailable',
@@ -1606,9 +1654,13 @@ test('Gemini-compatible routes convert requests and results across supported pro
 })
 
 test('Gemini keys allow supported protocol adapters and deny other inference surfaces', () => {
-  for (const route of ['/v1/completions', '/v1/images/edits', '/admin/models/refresh']) {
+  for (const route of ['/v1/completions', '/v1/images/variations', '/admin/models/refresh']) {
     assert.equal(geminiKeyAllowsPath(route, 'POST'), false)
     assert.equal(geminiKeyAllowsPath(route, 'GET'), false)
+  }
+  for (const imgRoute of ['/v1/images/generations', '/v1/images/edits', '/images/generations', '/images/edits']) {
+    assert.equal(geminiKeyAllowsPath(imgRoute, 'POST'), true)
+    assert.equal(geminiKeyAllowsPath(imgRoute, 'GET'), false)
   }
   assert.equal(geminiKeyAllowsPath('/v1/responses/compact', 'POST'), true)
   assert.equal(geminiKeyAllowsPath('/responses/compact', 'POST'), true)
@@ -2848,6 +2900,7 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
     json: jsonResp,
     readBody: readJsonBody,
     scheduler: geminiScheduler,
+    getRoutingConfig: () => ({ compatibility: { craggemini_system_placement: 'system_prompt_append' } }),
     schedulerRuntime,
     requestLog,
     preDispatch: async () => ({ action: 'allow' }),

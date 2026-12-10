@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type {
   JevProfile,
   PoolRole,
@@ -96,6 +96,7 @@ export function PoolFormDialog({
   open,
   onOpenChange,
   initial,
+  defaultOverrides,
   pending,
   onSubmit,
 }: {
@@ -103,11 +104,14 @@ export function PoolFormDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
   initial?: SchedulerPool | null
+  defaultOverrides?: Partial<SchedulerPoolDraft>
   pending: boolean
   onSubmit: (payload: Record<string, unknown>) => void
 }) {
+  const defaultOverridesRef = useRef(defaultOverrides)
+  defaultOverridesRef.current = defaultOverrides
   const [draft, setDraft] = useState<SchedulerPoolDraft>(() =>
-    createDefaultPoolDraft()
+    createDefaultPoolDraft(defaultOverrides)
   )
   const [slugTouched, setSlugTouched] = useState(false)
   const [customTag, setCustomTag] = useState('')
@@ -123,7 +127,7 @@ export function PoolFormDialog({
       setDraft(poolToDraft(initial))
       setSlugTouched(true)
     } else {
-      setDraft(createDefaultPoolDraft())
+      setDraft(createDefaultPoolDraft(defaultOverridesRef.current))
       setSlugTouched(false)
     }
   }, [open, mode, initial])
@@ -600,206 +604,207 @@ export function PoolFormDialog({
             </section>
 
             {/* 粘性、单会话门闩与溢出默认参数（v4 锁定基线） */}
-          <section className='space-y-3 rounded-lg border p-3'>
-            <div className='text-sm font-medium'>
-              粘性、溢出与成员独占参数（v4 锁定默认值）
-            </div>
-            <div className='grid gap-3 sm:grid-cols-2'>
-              <div className='space-y-1.5 sm:col-span-2'>
-                <Label>设备粘性 TTL（默认 7 天）</Label>
-                <TtlDurationInput
-                  seconds={draft.machine_ttl_seconds}
-                  minSeconds={MACHINE_TTL_MIN_SECONDS}
-                  maxSeconds={MACHINE_TTL_MAX_SECONDS}
-                  preferredUnit='days'
-                  presets={[86400, 259200, 604800, 1209600, 2592000]}
-                  disabled={pending}
-                  onChange={(machine_ttl_seconds) =>
-                    setDraft((prev) => ({ ...prev, machine_ttl_seconds }))
-                  }
-                />
+            <section className='space-y-3 rounded-lg border p-3'>
+              <div className='text-sm font-medium'>
+                粘性、溢出与成员独占参数（v4 锁定默认值）
               </div>
-              <div className='space-y-1.5 sm:col-span-2'>
-                <Label>会话粘性 TTL（默认 24 小时）</Label>
-                <TtlDurationInput
-                  seconds={draft.session_ttl_seconds}
-                  minSeconds={SESSION_TTL_MIN_SECONDS}
-                  maxSeconds={SESSION_TTL_MAX_SECONDS}
-                  preferredUnit='hours'
-                  presets={[3600, 21600, 86400, 259200, 604800]}
-                  disabled={pending}
-                  onChange={(session_ttl_seconds) =>
-                    setDraft((prev) => ({ ...prev, session_ttl_seconds }))
-                  }
-                />
+              <div className='grid gap-3 sm:grid-cols-2'>
+                <div className='space-y-1.5 sm:col-span-2'>
+                  <Label>设备粘性 TTL（默认 7 天）</Label>
+                  <TtlDurationInput
+                    seconds={draft.machine_ttl_seconds}
+                    minSeconds={MACHINE_TTL_MIN_SECONDS}
+                    maxSeconds={MACHINE_TTL_MAX_SECONDS}
+                    preferredUnit='days'
+                    presets={[86400, 259200, 604800, 1209600, 2592000]}
+                    disabled={pending}
+                    onChange={(machine_ttl_seconds) =>
+                      setDraft((prev) => ({ ...prev, machine_ttl_seconds }))
+                    }
+                  />
+                </div>
+                <div className='space-y-1.5 sm:col-span-2'>
+                  <Label>会话粘性 TTL（默认 24 小时）</Label>
+                  <TtlDurationInput
+                    seconds={draft.session_ttl_seconds}
+                    minSeconds={SESSION_TTL_MIN_SECONDS}
+                    maxSeconds={SESSION_TTL_MAX_SECONDS}
+                    preferredUnit='hours'
+                    presets={[3600, 21600, 86400, 259200, 604800]}
+                    disabled={pending}
+                    onChange={(session_ttl_seconds) =>
+                      setDraft((prev) => ({ ...prev, session_ttl_seconds }))
+                    }
+                  />
+                </div>
+                <div className='space-y-1.5'>
+                  <Label htmlFor='pool-form-overflow'>
+                    场景 C 单机占满溢出策略
+                  </Label>
+                  <Select
+                    value={draft.session_overflow_policy}
+                    disabled={pending}
+                    onValueChange={(v) => {
+                      const policy = v as SessionOverflowPolicy
+                      setDraft((prev) => ({
+                        ...prev,
+                        session_overflow_policy: policy,
+                        session_busy_wait_ms:
+                          policy === 'spill_immediately'
+                            ? 0
+                            : prev.session_busy_wait_ms || 3000,
+                      }))
+                    }}
+                  >
+                    <SelectTrigger id='pool-form-overflow'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(
+                        [
+                          'spill_immediately',
+                          'wait_then_spill',
+                          'strict',
+                        ] as const
+                      ).map((policy) => (
+                        <SelectItem key={policy} value={policy}>
+                          {SESSION_OVERFLOW_POLICY_LABELS[policy]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className='space-y-1.5'>
+                  <Label htmlFor='pool-form-busy-wait'>
+                    单机占满等待上限 (ms)
+                  </Label>
+                  <Input
+                    id='pool-form-busy-wait'
+                    type='number'
+                    min={0}
+                    max={30000}
+                    step={500}
+                    disabled={
+                      pending ||
+                      draft.session_overflow_policy === 'spill_immediately'
+                    }
+                    value={
+                      draft.session_overflow_policy === 'spill_immediately'
+                        ? 0
+                        : draft.session_busy_wait_ms
+                    }
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        session_busy_wait_ms: Number(e.target.value) || 0,
+                      }))
+                    }
+                  />
+                </div>
+                <div className='space-y-1.5'>
+                  <Label htmlFor='pool-form-gate-max'>
+                    SessionGate 队列深度（默认{' '}
+                    {POOL_LOCKED_DEFAULTS.session_queue_max}）
+                  </Label>
+                  <Input
+                    id='pool-form-gate-max'
+                    type='number'
+                    min={1}
+                    max={128}
+                    disabled={pending}
+                    value={draft.session_queue_max}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        session_queue_max: Number(e.target.value) || 16,
+                      }))
+                    }
+                  />
+                </div>
+                <div className='space-y-1.5'>
+                  <Label htmlFor='pool-form-gate-timeout'>
+                    SessionGate 等待超时 ms（默认{' '}
+                    {POOL_LOCKED_DEFAULTS.session_queue_timeout_ms}）
+                  </Label>
+                  <Input
+                    id='pool-form-gate-timeout'
+                    type='number'
+                    min={1000}
+                    max={300000}
+                    step={1000}
+                    disabled={pending}
+                    value={draft.session_queue_timeout_ms}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        session_queue_timeout_ms:
+                          Number(e.target.value) || 60000,
+                      }))
+                    }
+                  />
+                </div>
               </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='pool-form-overflow'>
-                  场景 C 单机占满溢出策略
-                </Label>
-                <Select
-                  value={draft.session_overflow_policy}
-                  disabled={pending}
-                  onValueChange={(v) => {
-                    const policy = v as SessionOverflowPolicy
-                    setDraft((prev) => ({
-                      ...prev,
-                      session_overflow_policy: policy,
-                      session_busy_wait_ms:
-                        policy === 'spill_immediately'
-                          ? 0
-                          : prev.session_busy_wait_ms || 3000,
-                    }))
-                  }}
-                >
-                  <SelectTrigger id='pool-form-overflow'>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {(
-                      [
-                        'spill_immediately',
-                        'wait_then_spill',
-                        'strict',
-                      ] as const
-                    ).map((policy) => (
-                      <SelectItem key={policy} value={policy}>
-                        {SESSION_OVERFLOW_POLICY_LABELS[policy]}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='pool-form-busy-wait'>
-                  单机占满等待上限 (ms)
-                </Label>
-                <Input
-                  id='pool-form-busy-wait'
-                  type='number'
-                  min={0}
-                  max={30000}
-                  step={500}
-                  disabled={
-                    pending ||
-                    draft.session_overflow_policy === 'spill_immediately'
-                  }
-                  value={
-                    draft.session_overflow_policy === 'spill_immediately'
-                      ? 0
-                      : draft.session_busy_wait_ms
-                  }
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      session_busy_wait_ms: Number(e.target.value) || 0,
-                    }))
-                  }
-                />
-              </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='pool-form-gate-max'>
-                  SessionGate 队列深度（默认{' '}
-                  {POOL_LOCKED_DEFAULTS.session_queue_max}）
-                </Label>
-                <Input
-                  id='pool-form-gate-max'
-                  type='number'
-                  min={1}
-                  max={128}
-                  disabled={pending}
-                  value={draft.session_queue_max}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      session_queue_max: Number(e.target.value) || 16,
-                    }))
-                  }
-                />
-              </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='pool-form-gate-timeout'>
-                  SessionGate 等待超时 ms（默认{' '}
-                  {defaultSessionQueueTimeoutMs(draft.provider_scope)}）
-                </Label>
-                <Input
-                  id='pool-form-gate-timeout'
-                  type='number'
-                  min={1000}
-                  max={300000}
-                  step={1000}
-                  disabled={pending}
-                  value={draft.session_queue_timeout_ms}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      session_queue_timeout_ms: Number(e.target.value) || defaultSessionQueueTimeoutMs(prev.provider_scope),
-                    }))
-                  }
-                />
-              </div>
-            </div>
 
-            <div className='flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2.5'>
-              <div>
-                <Label htmlFor='pool-form-exclusive'>
-                  成员独占（exclusive_members）
-                </Label>
-                <p className='text-xs text-muted-foreground'>
-                  默认关闭（false），允许 Anthropic CRAG VM 跨不同 Prompt
-                  池复用并在添加时给出风控警告（D1）；开启后本池成员不可再加入其他池。
-                </p>
+              <div className='flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2.5'>
+                <div>
+                  <Label htmlFor='pool-form-exclusive'>
+                    成员独占（exclusive_members）
+                  </Label>
+                  <p className='text-xs text-muted-foreground'>
+                    默认关闭（false），允许 Anthropic CRAG VM 跨不同 Prompt
+                    池复用并在添加时给出风控警告（D1）；开启后本池成员不可再加入其他池。
+                  </p>
+                </div>
+                <Switch
+                  id='pool-form-exclusive'
+                  checked={draft.exclusive_members}
+                  disabled={pending}
+                  onCheckedChange={(exclusive_members) =>
+                    setDraft((prev) => ({ ...prev, exclusive_members }))
+                  }
+                />
               </div>
-              <Switch
-                id='pool-form-exclusive'
-                checked={draft.exclusive_members}
-                disabled={pending}
-                onCheckedChange={(exclusive_members) =>
-                  setDraft((prev) => ({ ...prev, exclusive_members }))
-                }
-              />
-            </div>
 
-            <div className='flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2.5'>
-              <div>
-                <Label htmlFor='pool-form-enabled'>启用该分组池</Label>
-                <p className='text-xs text-muted-foreground'>
-                  停用后绑定该池的严格密钥将 Fail-Closed 返回
-                  403，不会放宽到全局。
-                </p>
+              <div className='flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2.5'>
+                <div>
+                  <Label htmlFor='pool-form-enabled'>启用该分组池</Label>
+                  <p className='text-xs text-muted-foreground'>
+                    停用后绑定该池的严格密钥将 Fail-Closed 返回
+                    403，不会放宽到全局。
+                  </p>
+                </div>
+                <Switch
+                  id='pool-form-enabled'
+                  checked={draft.enabled}
+                  disabled={pending}
+                  onCheckedChange={(enabled) =>
+                    setDraft((prev) => ({ ...prev, enabled }))
+                  }
+                />
               </div>
-              <Switch
-                id='pool-form-enabled'
-                checked={draft.enabled}
-                disabled={pending}
-                onCheckedChange={(enabled) =>
-                  setDraft((prev) => ({ ...prev, enabled }))
-                }
-              />
-            </div>
-          </section>
-        </div>
+            </section>
+          </div>
 
-        <DialogFooter>
-          <Button
-            type='button'
-            variant='outline'
-            disabled={pending}
-            onClick={() => onOpenChange(false)}
-          >
-            取消
-          </Button>
-          <Button
-            type='button'
-            disabled={pending || !draft.name.trim() || !promptValidation.ok}
-            loading={pending}
-            onClick={handleSave}
-          >
-            {mode === 'create' ? '创建分组池' : '保存修改'}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+          <DialogFooter>
+            <Button
+              type='button'
+              variant='outline'
+              disabled={pending}
+              onClick={() => onOpenChange(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type='button'
+              disabled={pending || !draft.name.trim() || !promptValidation.ok}
+              loading={pending}
+              onClick={handleSave}
+            >
+              {mode === 'create' ? '创建分组池' : '保存修改'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <ZeroInjectConfirmDialog
         open={zeroConfirmOpen}
         onOpenChange={setZeroConfirmOpen}

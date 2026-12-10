@@ -61,6 +61,7 @@ import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-pan
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
+import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
@@ -78,9 +79,14 @@ import {
   GEMINI_ROOT as ROOT,
   enableGeminiEnvironment,
   fetchGeminiCredentialJson,
+  geminiBatchProxyIds,
+  geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
   type GeminiProxy,
+  geminiSeats,
+  geminiSeatsFullText,
+  type GeminiSeats,
   type GeminiTelemetryOverride,
   geminiError,
   isGeminiProxy,
@@ -159,6 +165,7 @@ export type GeminiEnvironmentUsage = {
   window_7d_success: number
   window_7d_errors: number
   window_7d_tokens: number
+  requests?: number
   total_cost: number
   total_tokens: number
   health_24h: Array<[number, number]> | null
@@ -176,6 +183,10 @@ export type GeminiEnvironmentUnschedulable = {
   at?: string
   upstream_status?: number
   error_code?: string
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
+  permanent?: boolean
 }
 
 export type GeminiComputerGeo = {
@@ -249,6 +260,14 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   subscription_expires_source?: 'manual' | 'oauth' | null
   mock?: boolean
   experimental?: boolean
+  status?: string | null
+  google_account_status?:
+    'online' | 'verification_required' | 'banned' | 'unavailable' | null
+  validation_url?: string | null
+  appeal_url?: string | null
+  disabled_reason?: string | null
+  schedule_disabled_reason?: string | null
+  last_error?: string | null
   schedulable?: boolean
   availability_state?: 'available' | 'unavailable'
   restricted?: boolean
@@ -1366,10 +1385,12 @@ export function geminiInventoryOptions() {
 function GeminiDetails({
   environment,
   initialTab = 'account',
+  seats,
   children,
 }: {
   environment: GeminiEnvironment
   initialTab?: 'account' | 'proxy' | 'test'
+  seats?: GeminiSeats | null
   children: React.ReactNode
 }) {
   const [tab, setTab] = useState<'account' | 'proxy' | 'test'>(initialTab)
@@ -1397,7 +1418,11 @@ function GeminiDetails({
         value='proxy'
         className='pt-2 data-[state=inactive]:hidden'
       >
-        <GeminiProxyPanel environment={environment} active={tab === 'proxy'} />
+        <GeminiProxyPanel
+          environment={environment}
+          active={tab === 'proxy'}
+          seats={seats}
+        />
       </TabsContent>
       <TabsContent
         forceMount
@@ -1830,6 +1855,8 @@ export function GeminiEnvironments({
 }) {
   const isImport = !environmentId
   const client = useQueryClient()
+  const perms = useVmPerms()
+  const [exportPackId, setExportPackId] = useState<string | null>(null)
   const inventory = useQuery(geminiInventoryOptions())
   const proxies = useQuery({
     ...geminiProxyOptions,
@@ -1843,6 +1870,13 @@ export function GeminiEnvironments({
   const globalTelemetryEnabled = geminiConfig.data?.telemetry_enabled ?? true
   const proxyPool = proxies.data?.proxies ?? []
   const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
+  // Gemini seats per row (`bind_limit_gemini`), counted from this inventory.
+  // A new environment is only offered rows with a free seat.
+  const seats = geminiSeats(
+    proxies.data?.config?.bind_limit_gemini,
+    inventory.data?.environments
+  )
+  const openExits = exits.filter((proxy) => geminiProxyHasSeat(proxy.id, seats))
   const busy = useGeminiBusy()
   const now = useNow(60_000)
   const [name, setName] = useState('')
@@ -1859,6 +1893,16 @@ export function GeminiEnvironments({
     useState<ParsedGeminiImportResult | null>(null)
   const [accountImportIndex, setAccountImportIndex] = useState(0)
   const [batchImport, setBatchImport] = useState(false)
+  // Accounts a batch import would skip for want of a free Gemini seat.
+  const batchSeatsShort =
+    batchImport && proxyId && accountImport && accountImport.accounts.length > 1
+      ? geminiBatchProxyIds(
+          proxyId,
+          openExits,
+          accountImport.accounts.length,
+          seats
+        ).filter((id) => !id).length
+      : 0
   const [batchImportSummary, setBatchImportSummary] = useState<string | null>(
     null
   )
@@ -1994,18 +2038,30 @@ export function GeminiEnvironments({
           const prefix = name.trim()
           const created: GeminiEnvironment[] = []
           const failures: string[] = []
+          // Each account takes its own Gemini seat, starting with the chosen row.
+          const itemProxyIds = geminiBatchProxyIds(
+            proxyId,
+            openExits,
+            parsedResult.accounts.length,
+            seats
+          )
           for (let idx = 0; idx < parsedResult.accounts.length; idx += 1) {
             const item = parsedResult.accounts[idx]
             const itemName = (
               item.suggestedName ||
               (prefix ? `${prefix}-${idx + 1}` : `gemini-${idx + 1}`)
             ).slice(0, 80)
+            const itemProxyId = itemProxyIds[idx]
+            if (!itemProxyId) {
+              failures.push(`${itemName}: 没有空的 Gemini 代理席位`)
+              continue
+            }
             try {
               const environment = await api<GeminiEnvironment>(resource, {
                 method: 'POST',
                 body: JSON.stringify({
                   name: itemName,
-                  proxy_id: proxyId,
+                  proxy_id: itemProxyId,
                   auth_method: item.kind === 'api_key' ? 'api_key' : 'oauth',
                   telemetry_enabled: telemetryEnabled,
                   ...(item.kind === 'oauth'
@@ -2265,6 +2321,28 @@ export function GeminiEnvironments({
             <Download className='size-4' aria-hidden='true' />
             下载原始 JSON
           </Button>
+        ) : null}
+        {perms.admin ? (
+          <>
+            <Button
+              type='button'
+              variant='outline'
+              disabled={busy}
+              title='导出包含环境指纹、代理与凭据的无状态 v2 完整包（OAuth / API Key 均支持）'
+              onClick={() => setExportPackId(environment.id)}
+            >
+              <Download className='size-4' aria-hidden='true' />
+              导出完整包
+            </Button>
+            <VmPackageDialog
+              kind='gemini'
+              vmId={environment.id}
+              open={exportPackId === environment.id}
+              onOpenChange={(open) => {
+                if (!open) setExportPackId(null)
+              }}
+            />
+          </>
         ) : null}
         {environment.auth_method === 'oauth' &&
         environment.auth_state === 'authorized' ? (
@@ -2671,8 +2749,19 @@ export function GeminiEnvironments({
                           }
                         />
                         批量导入全部 {accountImport.accounts.length}{' '}
-                        个账号（共用所选代理）
+                        {seats
+                          ? '个账号（每个账号各占一条代理的 Gemini 席位，从所选代理开始往下排）'
+                          : '个账号（共用所选代理）'}
                       </label>
+                      {batchImport && batchSeatsShort > 0 ? (
+                        <p
+                          role='status'
+                          className='text-xs text-muted-foreground'
+                        >
+                          有空位的代理不够，最后 {batchSeatsShort}{' '}
+                          个账号会跳过。
+                        </p>
+                      ) : null}
                       {!batchImport ? (
                         <div className='space-y-1.5'>
                           <Label htmlFor='gemini-import-account'>
@@ -2779,12 +2868,17 @@ export function GeminiEnvironments({
               onChange={(event) => setProxyId(event.target.value)}
             >
               <option value=''>选择 SOCKS5 / HTTP 代理</option>
-              {exits.map((proxy) => (
+              {openExits.map((proxy) => (
                 <option key={proxy.id} value={proxy.id}>
                   {geminiProxyOptionLabel(proxy)}
                 </option>
               ))}
             </select>
+            {seats && exits.length && !openExits.length ? (
+              <p role='status' className='text-xs text-muted-foreground'>
+                {geminiSeatsFullText(seats.limit)}
+              </p>
+            ) : null}
           </div>
           <div className='space-y-1.5'>
             <span className='block text-sm font-medium'>Clearcut 遥测</span>
@@ -2817,7 +2911,7 @@ export function GeminiEnvironments({
                 ((!accountFile && !accountText.trim()) ||
                   Boolean(accountImportError) ||
                   !selectedImportAccount)) ||
-              !exits.some((proxy) => proxy.id === proxyId)
+              !openExits.some((proxy) => proxy.id === proxyId)
             }
           >
             {authMethod === 'oauth_file'
@@ -2836,7 +2930,11 @@ export function GeminiEnvironments({
         <GeminiOperationError error={operation.error} />
       ) : null}
       {environment && !isImport ? (
-        <GeminiDetails environment={environment} initialTab={initialTab}>
+        <GeminiDetails
+          environment={environment}
+          initialTab={initialTab}
+          seats={seats}
+        >
           {account}
         </GeminiDetails>
       ) : (

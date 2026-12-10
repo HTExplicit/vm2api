@@ -180,7 +180,7 @@ async function runMigration(args, job) {
     job.public = { ...job.public, ...plan.summary, phase: 'stopping' }
     patchVmRecord(projectRoot, id, () => ({ slot_migration: { ...job.public, rollback: original } }))
     held = true
-    await watchdog?.hold?.(id)
+    await watchdog?.hold?.(id, `migration:${job.public.id}`)
     // A persistent marker also excludes the slot from watchdog/revive after a process restart.
     patchVmRecord(projectRoot, id, { status: 'stopped' })
     touched = true
@@ -262,6 +262,6 @@ async function runMigration(args, job) {
       }
     } else update({ status: 'failed', phase: 'failed', error: redactSecrets(err.message) })
   } finally {
-    if (held) watchdog?.release?.(id)
+    if (held) watchdog?.release?.(id, `migration:${job.public.id}`)
   }
 }

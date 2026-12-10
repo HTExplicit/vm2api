@@ -5,7 +5,8 @@ import path from 'node:path'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { withTransaction } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   armWriteBehind,
   configureWriteBehind,
@@ -17,9 +18,9 @@ import {
   writeBehindStats,
 } from '../../src/lib/db/write-behind.mjs'
 
-test('finish returns before the usage row is written, and flush commits it', () => {
+test('finish returns before the usage row is written, and flush commits it', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, close } = await openTestDatabase({ prefix: 'wb_finish' })
   const store = new RequestLogStore({ dataDir: dir, db, mode: 'normal' })
   resetWriteBehindStats()
   armWriteBehind(db)
@@ -46,39 +47,13 @@ test('finish returns before the usage row is written, and flush commits it', () 
   } finally {
     armWriteBehind(null)
     flushWrites()
-    db.close()
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('closeDatabase persists queued request logs before closing the connection', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-close-'))
-  const db = openDatabase({ dataDir: dir })
-  const store = new RequestLogStore({ dataDir: dir, db, mode: 'normal' })
-  armWriteBehind(db)
-  let persisted
-  try {
-    const ctx = store.start({ headers: {}, socket: {} }, { protocol: 'anthropic.messages', pathName: '/v1/messages' })
-    const summary = store.finish(ctx, { status: 200, model: 'claude-haiku-4-5', input_tokens: 3, output_tokens: 1 })
-    assert.equal(store.repo.getByRequestId(summary.request_id), null)
-    closeDatabase()
-    assert.equal(pendingWrites(), 0)
-    assert.equal(writeBehindArmed(), false)
-    persisted = new DatabaseSync(path.join(dir, 'kin.db'), { readOnly: true })
-    assert.equal(
-      persisted.prepare('SELECT status FROM usage_logs WHERE request_id = ?').get(summary.request_id)?.status,
-      200,
-    )
-  } finally {
-    closeDatabase()
-    persisted?.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('write-behind enforces bounded maxQueueSize by draining a batch synchronously on overflow without data loss', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-cap-'))
-  const db = createDatabase({ dataDir: dir })
+test('write-behind enforces bounded maxQueueSize by draining a batch synchronously on overflow without data loss', async () => {
+  const { db, close } = await openTestDatabase({ prefix: 'wb_cap' })
   resetWriteBehindStats()
   armWriteBehind(db, { maxQueueSize: 5, batchSize: 3 })
   try {
@@ -110,14 +85,12 @@ test('write-behind enforces bounded maxQueueSize by draining a batch synchronous
     configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
     armWriteBehind(null)
     flushWrites()
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
 test('write-behind isolates per-callback errors, avoids idle spin, and bounds unarmed queues', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-err-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, close } = await openTestDatabase({ prefix: 'wb_err' })
   resetWriteBehindStats()
   armWriteBehind(db, { maxQueueSize: 4, batchSize: 4 })
   try {
@@ -158,7 +131,109 @@ test('write-behind isolates per-callback errors, avoids idle spin, and bounds un
     configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
     armWriteBehind(null)
     flushWrites()
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
+  }
+})
+
+test('write-behind uses savepoint inside active outer transaction without issuing COMMIT/ROLLBACK', async () => {
+  const sqlLog = []
+  const mockDb = {
+    engine: 'postgres',
+    isTransaction: true,
+    exec(sql) {
+      sqlLog.push(sql)
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+        throw new Error(`unexpected top-level transaction statement while isTransaction=true: ${sql}`)
+      }
+    },
+  }
+
+  resetWriteBehindStats()
+  armWriteBehind(mockDb, { maxQueueSize: 2, batchSize: 2 })
+  try {
+    const executed = []
+    enqueueWrite(() => executed.push('w1'))
+    enqueueWrite(() => {
+      throw new Error('item-boom')
+    })
+    enqueueWrite(() => executed.push('w3'))
+    flushWrites()
+
+    assert.equal(pendingWrites(), 0)
+    assert.deepEqual(executed, ['w1', 'w3'])
+    assert.equal(mockDb.isTransaction, true)
+    assert.ok(sqlLog.includes('SAVEPOINT wb_outer_batch'))
+    assert.ok(sqlLog.includes('RELEASE SAVEPOINT wb_outer_batch'))
+    assert.ok(sqlLog.includes('ROLLBACK TO SAVEPOINT wb_1'))
+    assert.ok(!sqlLog.includes('COMMIT'))
+    assert.ok(!sqlLog.includes('ROLLBACK'))
+
+    const stats = writeBehindStats()
+    assert.equal(stats.flushed, 2)
+    assert.equal(stats.dropped, 1)
+    assert.equal(stats.errors, 1)
+  } finally {
+    configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
+    armWriteBehind(null)
+    flushWrites()
+  }
+})
+
+test('write-behind inside real PG18 withTransaction does not prematurely commit outer transaction on rollback', async () => {
+  const { db, close } = await openTestDatabase({ prefix: 'wb_outer_tx' })
+  resetWriteBehindStats()
+  armWriteBehind(db, { maxQueueSize: 4, batchSize: 2 })
+  try {
+    const ts = new Date().toISOString()
+    const stmt = db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+    assert.throws(() => {
+      withTransaction(db, () => {
+        stmt.run('outer_uncommitted_key', JSON.stringify('secret'), ts)
+        enqueueWrite(() => stmt.run('wb_nested_key', JSON.stringify('nested'), ts))
+        flushWrites()
+        throw new Error('abort_outer_tx')
+      })
+    }, /abort_outer_tx/)
+
+    const outerRow = db.prepare("SELECT value FROM settings WHERE key = 'outer_uncommitted_key'").get()
+    const nestedRow = db.prepare("SELECT value FROM settings WHERE key = 'wb_nested_key'").get()
+    assert.equal(outerRow, undefined, 'outer uncommitted write must roll back when outer tx aborts')
+    assert.equal(nestedRow, undefined, 'nested write-behind savepoint must roll back with outer tx')
+  } finally {
+    configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
+    armWriteBehind(null)
+    flushWrites()
+    await close()
+  }
+})
+
+test('flushWrites reschedules background drain when drainBatch temporarily fails to begin', async () => {
+  let failBegin = true
+  const mockDb = {
+    engine: 'postgres',
+    inTransaction: false,
+    exec(sql) {
+      if (sql === 'BEGIN' && failBegin) {
+        throw new Error('temporary_tx_busy')
+      }
+    },
+  }
+
+  resetWriteBehindStats()
+  armWriteBehind(mockDb, { maxQueueSize: 16, batchSize: 4 })
+  try {
+    const ran = []
+    enqueueWrite(() => ran.push('deferred-1'))
+    flushWrites()
+    assert.equal(pendingWrites(), 1)
+
+    failBegin = false
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(pendingWrites(), 0)
+    assert.deepEqual(ran, ['deferred-1'])
+  } finally {
+    configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
+    armWriteBehind(null)
+    flushWrites()
   }
 })

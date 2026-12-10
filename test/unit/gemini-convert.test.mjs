@@ -1,4 +1,5 @@
 import { buildDirectEnvelope } from '../../src/lib/gemini/direct-client.mjs'
+import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import {
   MAX_INLINE_TEXT_DECODE_BYTES,
   canonicalizeInboundForAntigravity,
@@ -7,6 +8,7 @@ import {
 import { resolveUpstreamModel } from '../../src/lib/gemini/model-catalog.mjs'
 import { DEFAULT_GEMINI_EFFORT } from '../../src/lib/protocol/gemini-model-policy.mjs'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import {
   MAX_ANTIGRAVITY_TURN_TEXT_BYTES,
@@ -4363,4 +4365,294 @@ test('parseInboundToGemini normalizes ultra reasoning effort to xhigh across inb
   })
   assert.equal(parenIr.model, 'gemini-4-neon')
   assert.equal(parenIr.thinking?.effort, 'xhigh')
+})
+
+test('IMG-3 & IMG-5: MIME aliasing, uppercase DATA URLs, URL-safe/unpadded base64, assistant turn admission, and single-object Anthropic tool_result media', async () => {
+  const { normalizeAcpMime } = await import('../../src/lib/gemini/agy-acp-spec.mjs')
+  const { ANTIGRAVITY_INLINE_IMAGE_MIMES, canonicalizeInlineBase64, normalizeGeminiMediaMime } = await import(
+    '../../src/lib/protocol/gemini-model-policy.mjs'
+  )
+
+  assert.deepEqual([...ANTIGRAVITY_INLINE_IMAGE_MIMES], ['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+  assert.equal(normalizeAcpMime(' IMAGE/JPG ; charset=binary '), 'image/jpeg')
+  assert.equal(normalizeGeminiMediaMime(' Image/Jpg; name=a.jpg '), 'image/jpeg')
+
+  // Bytes 0xfb 0xff 0xfe -> std '+//+' ; url-safe '-__-' ; unpadded 2 bytes 0xfb 0xff -> '+/8=' vs '-_8'
+  assert.equal(canonicalizeInlineBase64('-_8'), '+/8=')
+  assert.equal(canonicalizeInlineBase64(' -__-\n'), '+//+')
+  assert.equal(canonicalizeInlineBase64('+-/_'), null) // mixed alphabet rejected
+  assert.equal(canonicalizeInlineBase64('abcde'), null) // len % 4 === 1 rejected
+
+  const dataUrl = '  DATA:IMAGE/JPG; charset=binary; BASE64, -_8  '
+  const anthIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: dataUrl } }] }],
+  })
+  assert.equal(anthIr.messages[0].parts[0].mediaType, 'image/jpeg')
+  assert.equal(anthIr.messages[0].parts[0].data, '+/8=')
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('anthropic', null, { ir: anthIr }))
+
+  const built = buildGeminiRequest(anthIr, { target: 'antigravity', model: 'gemini-4-neon' })
+  assert.deepEqual(built.contents[0].parts[0], { inlineData: { mimeType: 'image/jpeg', data: '+/8=' } })
+
+  // Historical assistant turn external URL / unsupported media MUST be rejected by admission
+  assert.throws(
+    () =>
+      validateAntigravityTargetAdmission('openai-chat', {
+        model: 'gemini-4-neon',
+        messages: [
+          { role: 'user', content: 'hi' },
+          { role: 'assistant', content: [{ type: 'image_url', image_url: { url: 'https://example.com/x.png' } }] },
+          { role: 'user', content: 'next' },
+        ],
+      }),
+    (err) => err.status === 400 && err.details?.reason === 'unsupported_media_type',
+  )
+
+  // Anthropic tool_result single-object image & flat MCP image preserved in IR images[]
+  const trIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    messages: [
+      { role: 'user', content: 'snap' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_1', name: 'snap', input: {} },
+          { type: 'tool_use', id: 'tu_2', name: 'snap', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_1',
+            content: { type: 'image', source: { type: 'url', url: dataUrl } },
+          },
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_2',
+            content: [{ type: 'image', mimeType: 'image/jpg; q=1', data: '-_8' }],
+          },
+        ],
+      },
+    ],
+  })
+  const trParts = trIr.messages[2].parts
+  assert.equal(trParts[0].images.length, 1)
+  assert.equal(trParts[0].images[0].mediaType, 'image/jpeg')
+  assert.equal(trParts[0].images[0].data, '+/8=')
+  assert.equal(trParts[1].images.length, 1)
+  assert.equal(trParts[1].images[0].mediaType, 'image/jpeg')
+  assert.equal(trParts[1].images[0].data, '+/8=')
+})
+
+test('Responses replay only carries Gemini-compatible reasoning encrypted_content into thoughtSignature', () => {
+  const nativeSig = Buffer.from('synthetic gemini thought signature').toString('base64')
+  // OpenAI reasoning ciphertext is a Fernet token: 0x80 version byte plus a big-endian timestamp, so `gAAAAA...`.
+  const fernetToken = `gAAAAABo${Buffer.from('synthetic fernet-style reasoning token fixture').toString('base64url')}`
+  const thinkingEnvelope = `anthropic-thinking-v1:${Buffer.from(
+    JSON.stringify({ type: 'thinking', thinking: 'Earlier thought.', signature: 'fixture' }),
+  )
+    .toString('base64')
+    .replace(/=+$/, '')}`
+  const replay = (encryptedContent, tail) =>
+    parseInboundToGemini('openai-responses', {
+      model: 'gemini-4-carbon',
+      include: ['reasoning.encrypted_content'],
+      input: [
+        { role: 'user', content: 'List the files.' },
+        { type: 'reasoning', encrypted_content: encryptedContent, summary: [] },
+        ...tail,
+        { role: 'user', content: 'Continue.' },
+      ],
+    })
+  const toolTail = [
+    { type: 'function_call', call_id: 'call_list_1', name: 'shell', arguments: '{"cmd":"ls"}' },
+    { type: 'function_call_output', call_id: 'call_list_1', output: 'README.md' },
+  ]
+  const compactionTail = [{ type: 'compaction', content: 'Earlier work was summarized.' }]
+  const build = (ir) => [
+    buildGeminiRequest(ir, { target: 'gemini' }),
+    buildGeminiRequest(ir, { target: 'antigravity' }),
+  ]
+  const partWhere = (body, pick) => body.contents.flatMap((c) => c.parts).find(pick)
+  const isCall = (p) => p.functionCall
+  const isSummary = (p) => p.text === 'Earlier work was summarized.'
+
+  for (const foreign of [fernetToken, thinkingEnvelope]) {
+    const toolIr = replay(foreign, toolTail)
+    assert.equal(toolIr.messages.flatMap((m) => m.parts).find((p) => p.kind === 'tool_call')?.signature, '')
+    const [direct, agy] = build(toolIr)
+    assert.equal(partWhere(direct, isCall).thoughtSignature, SKIP_THOUGHT_SIGNATURE)
+    assert.equal(Object.hasOwn(partWhere(agy, isCall), 'thoughtSignature'), false)
+    for (const body of [...build(toolIr), ...build(replay(foreign, compactionTail))]) {
+      assert.equal(JSON.stringify(body).includes(foreign), false)
+    }
+    for (const body of build(replay(foreign, compactionTail))) {
+      assert.equal(Object.hasOwn(partWhere(body, isSummary), 'thoughtSignature'), false)
+    }
+  }
+  // A foreign reasoning item after a Gemini one clears the earlier signature: the call that follows is foreign.
+  const foreignAfterNative = [{ type: 'reasoning', encrypted_content: fernetToken, summary: [] }, ...toolTail]
+  const [mixedDirect, mixedAgy] = build(replay(nativeSig, foreignAfterNative))
+  assert.equal(partWhere(mixedDirect, isCall).thoughtSignature, SKIP_THOUGHT_SIGNATURE)
+  assert.equal(Object.hasOwn(partWhere(mixedAgy, isCall), 'thoughtSignature'), false)
+
+  // Empty or absent ciphertext does not replace a pending native signature.
+  for (const encrypted of ['', undefined]) {
+    for (const tail of [toolTail, compactionTail]) {
+      const emptyAfterNative = [{ type: 'reasoning', encrypted_content: encrypted, summary: [] }, ...tail]
+      for (const body of build(replay(nativeSig, emptyAfterNative))) {
+        assert.equal(partWhere(body, tail === toolTail ? isCall : isSummary).thoughtSignature, nativeSig)
+      }
+    }
+  }
+
+  for (const sig of [nativeSig, 'sig_enc_123']) {
+    for (const body of build(replay(sig, toolTail))) assert.equal(partWhere(body, isCall).thoughtSignature, sig)
+    for (const body of build(replay(sig, compactionTail)))
+      assert.equal(partWhere(body, isSummary).thoughtSignature, sig)
+  }
+})
+
+test('Responses replay skips encrypted_content message parts instead of rejecting the request', () => {
+  const fernetToken = `gAAAAABo${Buffer.from('synthetic fernet-style message part fixture').toString('base64url')}`
+  const ir = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-carbon',
+    input: [
+      { role: 'user', content: 'Summarize the plan.' },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [
+          { type: 'encrypted_content', encrypted_content: fernetToken },
+          { type: 'output_text', text: 'Here is the plan.' },
+        ],
+      },
+      // A message that carries nothing but ciphertext is dropped rather than sent with no parts.
+      { type: 'message', role: 'assistant', content: [{ type: 'encrypted_content', encrypted_content: fernetToken }] },
+      { role: 'user', content: 'Continue.' },
+    ],
+  })
+  const assistant = ir.messages.filter((m) => m.role === 'assistant')
+  assert.equal(assistant.length, 1)
+  assert.deepEqual(
+    assistant[0].parts.map((p) => [p.kind, p.text]),
+    [['text', 'Here is the plan.']],
+  )
+  for (const target of ['gemini', 'antigravity']) {
+    const body = buildGeminiRequest(ir, { target })
+    assert.equal(JSON.stringify(body).includes(fernetToken), false)
+    assert.equal(
+      body.contents.every((c) => c.parts.length > 0),
+      true,
+    )
+  }
+})
+
+test('Gemini routes preserve overloaded_error type when internal 503s rewrite to 429 across non-Gemini wire protocols', async () => {
+  assert.equal(
+    formatGeminiProtocolError('anthropic', 429, 'gemini_host_unavailable', '负载过高稍后重试', null, 'overloaded_error')
+      .error.type,
+    'overloaded_error',
+  )
+  assert.equal(
+    formatGeminiProtocolError('openai-chat', 429, 'scheduler_unavailable', '负载过高稍后重试', null, 'overloaded_error')
+      .error.type,
+    'overloaded_error',
+  )
+  assert.equal(
+    formatGeminiProtocolError('gemini', 429, 'gemini_host_unavailable', '负载过高稍后重试', null, 'overloaded_error')
+      .error.status,
+    'RESOURCE_EXHAUSTED',
+  )
+  assert.match(
+    formatGeminiProtocolStreamError(
+      'anthropic',
+      429,
+      'scheduler_unavailable',
+      '负载过高稍后重试',
+      null,
+      'overloaded_error',
+    ),
+    /"type":"overloaded_error"/,
+  )
+
+  let nextErr = Object.assign(new Error('ENOENT /run/private-gemini.sock'), {
+    code: 'gemini_host_socket_missing',
+    status: 503,
+  })
+  const handler = createGeminiPublicHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return res
+    },
+    readBody: async (r) => r.body || {},
+    scheduler: {
+      catalog: async () => ({ models: ['gemini-4-neon'], environments: [] }),
+      complete: async () => {
+        throw nextErr
+      },
+      stream: async () => {
+        throw nextErr
+      },
+    },
+  })
+  const call = async (url, body) => {
+    const headers = {}
+    const res = new EventEmitter()
+    res.statusCode = 200
+    res.body = null
+    res.headers = headers
+    res.setHeader = (k, v) => {
+      headers[k.toLowerCase()] = v
+    }
+    res.getHeader = (k) => headers[k.toLowerCase()]
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = url
+    req.headers = { 'content-type': 'application/json' }
+    req.body = body
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { group_type: 'gemini' }
+    await handler(req, res)
+    return res
+  }
+
+  const rChat = await call('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(rChat.statusCode, 429)
+  assert.equal(rChat.body.error.type, 'overloaded_error')
+  assert.equal(rChat.body.error.code, 'gemini_host_unavailable')
+
+  const rAnt = await call('/v1/messages', {
+    model: 'gemini-4-neon',
+    max_tokens: 32,
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(rAnt.statusCode, 429)
+  assert.equal(rAnt.body.type, 'error')
+  assert.equal(rAnt.body.error.type, 'overloaded_error')
+  assert.equal(rAnt.body.error.code, 'gemini_host_unavailable')
+
+  const rResp = await call('/v1/responses', { model: 'gemini-4-neon', input: 'hi' })
+  assert.equal(rResp.statusCode, 429)
+  assert.equal(rResp.body.error.type, 'overloaded_error')
+
+  // Genuine 429 rate-limit error stays `rate_limit_error`.
+  nextErr = Object.assign(new Error('API key rate limit exceeded'), {
+    code: 'api_key_rate_limit',
+    status: 429,
+  })
+  const rRate = await call('/v1/messages', {
+    model: 'gemini-4-neon',
+    max_tokens: 32,
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(rRate.statusCode, 429)
+  assert.equal(rRate.body.error.type, 'rate_limit_error')
 })
