@@ -18,9 +18,9 @@ export const DEFAULT_DRAIN_INTERVAL_MS = 1_000
 
 export const DEFAULT_TIMEOUTS = Object.freeze({
   health: 300,
-  bootstrap: 3_000,
-  syncConfig: 1_000,
-  pushTelemetry: 200,
+  bootstrap: 15_000,
+  syncConfig: 5_000,
+  pushTelemetry: 1_000,
   heartbeat: 200,
   commit: 200,
   release: 300,
@@ -943,6 +943,7 @@ export class SchedulerClient {
         config_snapshot: payload.config_snapshot,
         ...(payload.active_sticky_bindings ? { active_sticky_bindings: payload.active_sticky_bindings } : {}),
         ...(payload.active_penalties ? { active_penalties: payload.active_penalties } : {}),
+        ...(payload.sticky_reset_watermarks ? { sticky_reset_watermarks: payload.sticky_reset_watermarks } : {}),
         ...(payload.initial_telemetry ? { initial_telemetry: payload.initial_telemetry } : {}),
       }
       const res = await this.#rawRequest('POST', '/internal/v1/bootstrap', body, {

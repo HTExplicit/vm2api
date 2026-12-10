@@ -529,19 +529,19 @@ export function VmListPage() {
     deletePlan.kind === 'switch' ? deletePlan.replacement.id : undefined
 
   const headerExtra = (
-    <div className='flex flex-wrap items-center gap-2.5'>
-            {poolQueue ? (
-              <span
-                className={cn(
-                  'text-xs text-muted-foreground tabular-nums',
-                  poolQueue.global_queue_depth > 0 &&
-                    'text-[color:var(--status-warn)]'
-                )}
-                title='还没落到任何 VM、在等空闲执行位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队，见状态列）'
-              >
-                全局排队 {poolQueue.global_queue_depth}/{poolQueue.queue_max}
-              </span>
-            ) : null}
+    <div className='flex flex-wrap items-center gap-1.5 sm:gap-2.5'>
+      {poolQueue ? (
+        <span
+          className={cn(
+            'text-xs text-muted-foreground tabular-nums',
+            poolQueue.global_queue_depth > 0 &&
+              'text-[color:var(--status-warn)]'
+          )}
+          title='还没落到任何 VM、在等空闲执行位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队，见状态列）'
+        >
+          全局排队 {poolQueue.global_queue_depth}/{poolQueue.queue_max}
+        </span>
+      ) : null}
       <VmThemeSwitch theme={vmTheme} onChange={setVmTheme} />
             {isAdmin ? (
         <Button asChild size={isOpsTheme ? 'sm' : 'default'} variant='outline'>
@@ -612,9 +612,12 @@ export function VmListPage() {
             onChange={setKind}
             showGemini={isAdmin}
           />
-          <Separator orientation='vertical' className='mx-1 h-5' />
+          <Separator
+            orientation='vertical'
+            className='mx-1 hidden h-5 sm:block'
+          />
           <Input
-            className='h-8 w-64'
+            className='h-8 w-full basis-full sm:w-64 sm:basis-auto'
             type='search'
             name='vm-filter'
             autoComplete='off'
@@ -631,7 +634,7 @@ export function VmListPage() {
             onChange={setSupplierFilter}
             forceShow={isAfoMode}
           />
-          <div className='ms-auto flex flex-wrap items-center gap-2'>
+          <div className='flex flex-wrap items-center gap-1.5 sm:ms-auto sm:gap-2'>
             {canBatch ? (
               <>
                 <Button
@@ -648,7 +651,10 @@ export function VmListPage() {
                   <CheckSquare className='size-3.5' />
                   批量操作
                 </Button>
-                <Separator orientation='vertical' className='mx-0.5 h-5' />
+                <Separator
+                  orientation='vertical'
+                  className='mx-0.5 hidden h-5 sm:block'
+                />
               </>
             ) : null}
             <Button
@@ -669,12 +675,15 @@ export function VmListPage() {
             </Button>
             {!(isOpsTheme && view === 'grid') ? (
               <>
-                <Separator orientation='vertical' className='mx-0.5 h-5' />
-            <span className='text-xs text-muted-foreground'>排序</span>
-            <Select
-              value={sort}
-              onValueChange={(next) => {
-                setSort(next as VmSortKey)
+                <Separator
+                  orientation='vertical'
+                  className='mx-0.5 hidden h-5 sm:block'
+                />
+                <span className='text-xs text-muted-foreground'>排序</span>
+                <Select
+                  value={sort}
+                  onValueChange={(next) => {
+                    setSort(next as VmSortKey)
                     setDir(
                       next === 'slot' ||
                         next === 'name' ||
@@ -717,7 +726,10 @@ export function VmListPage() {
             </Button>
               </>
             ) : null}
-            <Separator orientation='vertical' className='mx-1 h-5' />
+            <Separator
+              orientation='vertical'
+              className='mx-1 hidden h-5 sm:block'
+            />
             {view === 'grid' && !isOpsTheme ? (
               <div
                 role='group'
@@ -743,7 +755,7 @@ export function VmListPage() {
               </div>
             ) : null}
             {view === 'list' ? (
-              <div className='flex items-center gap-2'>
+              <div className='hidden items-center gap-2 md:flex'>
                 <span className='text-xs text-muted-foreground'>放大</span>
                 <Slider
                   className='w-28'

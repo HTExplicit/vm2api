@@ -4,14 +4,16 @@ import {
   advisorCostFromUsage,
   advisorUsageFromIterations,
   calculateCost,
-  shanghaiDay,
-  shanghaiDayStartIso,
+  channelBillingMultiplier,
   costColumnsFromUsage,
   imageCostFromUsage,
   normalizeUsage,
   subscriptionAllowanceMultiplier,
+  shanghaiDay,
+  shanghaiDayStartIso,
 } from '../../src/lib/admin/pricing.mjs'
 import { resolvePrice } from '../../src/lib/admin/price-catalog.mjs'
+import { costColumnsForLog } from '../../src/lib/admin/request-log.mjs'
 
 test('GPT-6.2 SIWC rates scale the Standard context band once, with disjoint read and write lifetimes', () => {
   const duringPromo = Date.parse('2027-02-28T12:00:00Z')
@@ -1008,4 +1010,28 @@ test('#6 advisor detail accepts both cache field namings, 5m/1h split, and a mis
   // were really spent, and losing them would understate the detail.
   const unknown = detail.find((row) => row.model === null)
   assert.equal(unknown.input_tokens, 11)
+})
+
+test('gemini-images via recognizes Gemini OAuth multiplier and token-prices openai.images rows without image_usage', () => {
+  assert.equal(channelBillingMultiplier('gemini-4-carbon', { via: 'gemini-images' }), 3)
+  assert.equal(channelBillingMultiplier('gemini-4-carbon', { via: 'craggemini' }), 3)
+  assert.equal(channelBillingMultiplier('gemini-4-carbon', { via: 'gemini_api_key' }), 1)
+
+  const geminiImgCols = costColumnsForLog({ input_tokens: 1_000_000, output_tokens: 1_000_000 }, 'gemini-3-flash', {
+    protocol: 'openai.images',
+    via: 'gemini-images',
+    model: 'gemini-3-flash',
+    image_model: 'gemini-3-flash',
+  })
+  assert.equal(geminiImgCols.pricing_model, 'gemini-3-flash')
+  assert.equal(geminiImgCols.total_cost, 3.5)
+
+  const codexImgMissingUsage = costColumnsForLog({ input_tokens: 1000, output_tokens: 1000 }, 'gpt-image-2.6-flare', {
+    protocol: 'openai.images',
+    via: 'codex-images',
+    model: 'gpt-image-2.6-flare',
+    image_model: 'gpt-image-2.6-flare',
+  })
+  assert.equal(codexImgMissingUsage.pricing_model, 'unpriced')
+  assert.equal(codexImgMissingUsage.total_cost, null)
 })

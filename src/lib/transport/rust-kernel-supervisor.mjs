@@ -73,7 +73,7 @@ import {
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotClaudeDir, slotHome } from '../vm/slot-identity.mjs'
 import { repairClaudeConfigFromBackup } from '../vm/claude-config-repair.mjs'
-import { buildNativeTelemetry } from '../vm/native-telemetry.mjs'
+import { buildNativeTelemetry, telemetryAuditRetentionDays } from '../vm/native-telemetry.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { RETIRE_LEGACY_TELEMETRY, retireScriptVerdict } from '../vm/slot-process-status.mjs'
 import { checkCragLicense } from '../vm/crag-license.mjs'
@@ -82,6 +82,7 @@ import { kernelCpuCommand, kernelCpuCommandMatches, usesKernelCpuLimit } from '.
 import { kvmCragAppArmorCommand } from '../vm/kvm-crag-apparmor.mjs'
 import { clearKvmCragSubscription } from '../vm/kvm-crag-subscription.mjs'
 import { createKvmSlotAgentClient, readSlotAgentToken, syncCustomKvmSlotFiles } from '../vm/kvm-slot-agent-client.mjs'
+import { createRemoteKvmSlotAgentClient } from '../vm/remote-kvm-agent.mjs'
 import { workerPaths } from './go-worker-client.mjs'
 import { effectiveSlotCount, resolveNativeMultisessionCapacity } from '../vm/slot-capacity.mjs'
 
@@ -951,6 +952,14 @@ async function waitForCragRestartTransition(client, oldPid, { deadline, control,
   return { ok: false, reason: 'start_cancelled' }
 }
 
+/**
+ * Custom-erofs guests (crag-debian13) have no systemd, local or on a node: their kernel
+ * is started through the guest agent. Node slots reach that agent through the slot container.
+ */
+export function usesAgentGuestKernel(vm) {
+  return isCustomKvmMode({ vm, kernel: vm?.kernel })
+}
+
 async function startCustomKvmGuestKernel(
   exec,
   {
@@ -971,6 +980,8 @@ async function startCustomKvmGuestKernel(
   const projectRoot = projectRootFromExec(exec)
   const deadline = Date.now() + budget
   let client = agentClient
+  // A node slot's agent socket lives on the node; reach it through the slot container.
+  if (!client && exec.vm?.node_id) client = createRemoteKvmSlotAgentClient(exec.vm)
   if (!client) {
     const kvmDir = path.join(projectRoot, 'vms', exec.vm.id, 'kvm')
     const token = readSlotAgentToken(kvmDir)
@@ -1083,7 +1094,7 @@ async function startKvmGuestKernel(
     waitForHealthFn = null,
   },
 ) {
-  if (!exec.vm?.node_id && isCustomKvmMode({ vm: exec.vm, kernel: exec.vm?.kernel })) {
+  if (usesAgentGuestKernel(exec.vm)) {
     return startCustomKvmGuestKernel(exec, {
       timeoutMs,
       control,
@@ -1637,6 +1648,7 @@ export function writeKernelConfig(
     ...(!host.native && !isCodexVm(target) ? { telemetry: buildNativeTelemetry(target, projectRoot, routing) } : {}),
   }
   if (dataplane === 'crag' && resolveCragKernelVersion(target, kernelRouting) === 'v2' && !host.native) {
+    config.telemetry.audit_retention_days = telemetryAuditRetentionDays(routing, projectRoot)
     config.session_slots = Math.min(requestedCragSessionSlots(target, routing, kernelRouting), config.slots_per_worker)
     config.prewarm_enabled = kernelRouting.inference?.prewarm_enabled === true
     config.crag_kernel_version = 'v2'

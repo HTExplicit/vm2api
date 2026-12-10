@@ -29,6 +29,7 @@ import {
 } from '../core/config.mjs'
 
 import { accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
+import { resolveSlotTier } from '../pool/slot-model-gate.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { mergeDailySessionGate, normalizeDailySessionGate } from '../pool/daily-session-gate.mjs'
@@ -55,6 +56,7 @@ import {
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
+import { normalizeCragGeminiSystemPlacement, validateCragGeminiInboundSystemConfig } from '../gemini/system-prompt.mjs'
 import {
   mergeAnthropicRouting,
   normalizeAnthropicRouting,
@@ -79,6 +81,7 @@ import { normalizeCragZombieGuardConfig } from '../vm/crag-zombie-guard.mjs'
 import { normalizeDeadSlotReapConfig } from '../vm/dead-slot-reaper.mjs'
 import { applyNativeTelemetry } from '../vm/fleet-update.mjs'
 import {
+  telemetryAuditRetentionDays,
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
@@ -205,13 +208,13 @@ export function createRoutingRuntime(ctx) {
     return v
   }
 
+  // Inherited concurrency/RPM follow the tier the scheduler gates on (`resolveSlotTier`), so they cannot drift
+  // from dispatch: an unconfirmed `pro/default` slot keeps Pro limits until a probe confirms Max.
   function vmTierKey(vm) {
-    const stored = String(vm.account_tier || vm.claude?.account_tier || '').toLowerCase()
-    if (stored === 'pro' || stored === 'max') return stored
     const acc = ctx.accountQuota.repo.get(vm.claude?.account_uuid || vm.account_uuid || vm.id)
-    const accountTier = accountTierKey(acc)
-    if (accountTier !== 'default') return accountTier
-    return vm.claude?.has_access || vm.has_token ? 'pro' : accountTier
+    const stored = String(vm.account_tier || vm.claude?.account_tier || '').toLowerCase()
+    if (!vm.claude?.has_access && !vm.has_token && stored !== 'pro' && stored !== 'max') return accountTierKey(acc)
+    return resolveSlotTier(vm, acc)
   }
 
   function applyRoutingTierConcurrency(tiers, { preserveExisting = false } = {}) {
@@ -404,6 +407,8 @@ export function createRoutingRuntime(ctx) {
     const hasNextGoogle = next.google && typeof next.google === 'object'
     const hasNextReal = next.real && typeof next.real === 'object'
     const hasNextGemini = next.gemini && typeof next.gemini === 'object'
+    const hasNextCacheDefault = next.cache_default && typeof next.cache_default === 'object'
+    const hasRealtimeProbeKey = Object.prototype.hasOwnProperty.call(next, 'realtime_probe')
 
     const nextAnthropic = { ...prev.anthropic, ...(hasNextAnthropic ? next.anthropic : {}) }
     const nextOpenai = { ...prev.openai, ...(hasNextOpenai ? next.openai : {}) }
@@ -424,7 +429,13 @@ export function createRoutingRuntime(ctx) {
           if (Object.prototype.hasOwnProperty.call(next.real, k)) nextAnthropic[k] = next.real[k]
         }
       }
-      if (!hasNextOpenai && !hasNextGoogle && Object.prototype.hasOwnProperty.call(next, 'enabled')) {
+      if (
+        !hasNextOpenai &&
+        !hasNextGoogle &&
+        !hasNextCacheDefault &&
+        !hasRealtimeProbeKey &&
+        Object.prototype.hasOwnProperty.call(next, 'enabled')
+      ) {
         nextAnthropic.enabled = next.enabled
       }
     }
@@ -452,9 +463,29 @@ export function createRoutingRuntime(ctx) {
       }
     }
 
+    const nextCacheDefault = hasNextCacheDefault
+      ? {
+          ...(prev.cache_default || {}),
+          ...next.cache_default,
+          usage: {
+            ...(prev.cache_default?.usage || {}),
+            ...(next.cache_default.usage && typeof next.cache_default.usage === 'object'
+              ? next.cache_default.usage
+              : {}),
+          },
+          model_fallback: {
+            ...(prev.cache_default?.model_fallback || {}),
+            ...(next.cache_default.model_fallback && typeof next.cache_default.model_fallback === 'object'
+              ? next.cache_default.model_fallback
+              : {}),
+          },
+        }
+      : prev.cache_default
+
     routingConfig.health_probe = normalizeHealthProbeConfig({
       ...prev,
       ...next,
+      cache_default: nextCacheDefault,
       anthropic: nextAnthropic,
       openai: nextOpenai,
       google: nextGoogle,
@@ -562,7 +593,13 @@ export function createRoutingRuntime(ctx) {
   // Native slots hot-read kernel.json; publication must be acknowledged per VM.
   async function syncTelemetryUploadInterval(
     routingConfig,
-    { defaultEnabled = false, prevDefaultEnabled = false, disableNonessentialChanged = false } = {},
+    {
+      defaultEnabled = false,
+      prevDefaultEnabled = false,
+      disableNonessentialChanged = false,
+      auditRetentionChanged = false,
+      intervalChanged = false,
+    } = {},
   ) {
     const project = ctx.cfg.paths.project
     const applied = { updated: 0, queued: 0, skipped: 0, failed: [] }
@@ -571,6 +608,11 @@ export function createRoutingRuntime(ctx) {
     for (const { id } of listVms(project)) {
       const vm = getVm(project, id)
       if (!vm || isCodexVm(vm)) continue
+      const isCrag = resolveKernelDataplane(vm, routingConfig) === 'crag'
+      if (!isCrag && auditRetentionChanged && !intervalChanged && !optIn && !disableNonessentialChanged) {
+        applied.skipped += 1
+        continue
+      }
       if (optIn && vm.seed_policy?.telemetry_disabled !== false) {
         const vmPath = path.join(project, 'vms', `${id}.json`)
         const fresh = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
@@ -579,7 +621,7 @@ export function createRoutingRuntime(ctx) {
         atomicWriteJson(vmPath, fresh, { mode: 0o600 })
         optedIn += 1
       }
-      if (resolveKernelDataplane(vm, routingConfig) === 'crag' && !optIn && !disableNonessentialChanged) {
+      if (isCrag && !optIn && !disableNonessentialChanged && !auditRetentionChanged) {
         applied.skipped += 1
         continue
       }
@@ -597,6 +639,17 @@ export function createRoutingRuntime(ctx) {
         }
         if (!result.ok || !result.published) {
           applied.failed.push(vm.id)
+          continue
+        }
+        if (
+          auditRetentionChanged &&
+          isCrag &&
+          !optIn &&
+          !disableNonessentialChanged &&
+          result.applied &&
+          result.audit_retention_days === undefined
+        ) {
+          applied.skipped += 1
           continue
         }
         applied.updated += 1
@@ -655,6 +708,15 @@ export function createRoutingRuntime(ctx) {
     validateAnthropicRoutingPatch(body)
     validateQuotaRoutingPatch(body, currentRouting.quota)
     validateLoggingRoutingPatch(body, currentRouting.logging)
+    if (body.compatibility) {
+      const compatProblems = validateCragGeminiInboundSystemConfig(body.compatibility)
+      if (compatProblems.length > 0) {
+        throw Object.assign(new TypeError(compatProblems.join('; ')), {
+          code: 'invalid_persona_template',
+          status: 400,
+        })
+      }
+    }
     const nextRedaction = body.redaction !== undefined ? normalizeRedaction(body.redaction, { strict: true }) : null
 
     // Pre-normalize all fields on an isolated clone so failed validation, redaction
@@ -672,10 +734,24 @@ export function createRoutingRuntime(ctx) {
     const prevIdleMs = streamIdleTimeoutMs(currentRouting)
     const prevRequestBytes = maxRequestBytes(currentRouting)
     const prevUploadInterval = telemetryUploadInterval(currentRouting)
+    const prevAuditRetention = telemetryAuditRetentionDays(currentRouting)
     const prevDefaultEnabled = telemetryDefaultEnabled(currentRouting)
     const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
 
-    if (body.sticky) draft.sticky = { ...(draft.sticky || {}), ...body.sticky }
+    if (body.sticky) {
+      const patchSticky = body.sticky && typeof body.sticky === 'object' ? body.sticky : {}
+      const nextSticky = { ...(draft.sticky || {}), ...patchSticky }
+      if (Object.hasOwn(patchSticky, 'session_ttl_seconds') && !Object.hasOwn(patchSticky, 'ttl_seconds')) {
+        nextSticky.ttl_seconds = patchSticky.session_ttl_seconds
+      } else if (
+        Object.hasOwn(patchSticky, 'ttl_seconds') &&
+        !Object.hasOwn(patchSticky, 'session_ttl_seconds') &&
+        Object.hasOwn(nextSticky, 'session_ttl_seconds')
+      ) {
+        nextSticky.session_ttl_seconds = patchSticky.ttl_seconds
+      }
+      draft.sticky = nextSticky
+    }
     if (body.quota) {
       const nextDailyGate = Object.prototype.hasOwnProperty.call(body.quota, 'daily_session_gate')
         ? mergeDailySessionGate(prevDailySessionGate, body.quota.daily_session_gate)
@@ -743,9 +819,24 @@ export function createRoutingRuntime(ctx) {
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'preserve_pruned_tool_results')) {
         draft.compatibility.preserve_pruned_tool_results = draft.compatibility.preserve_pruned_tool_results === true
       }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'materialize_remote_images') ||
+        draft.compatibility.materialize_remote_images == null
+      ) {
+        draft.compatibility.materialize_remote_images = draft.compatibility.materialize_remote_images !== false
+      }
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'tool_result_prune_cache_mib')) {
         draft.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
           draft.compatibility.tool_result_prune_cache_mib,
+        )
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_system_placement') ||
+        draft.compatibility.craggemini_system_placement == null ||
+        String(draft.compatibility.craggemini_system_placement).trim() === ''
+      ) {
+        draft.compatibility.craggemini_system_placement = normalizeCragGeminiSystemPlacement(
+          draft.compatibility.craggemini_system_placement,
         )
       }
     }
@@ -790,6 +881,9 @@ export function createRoutingRuntime(ctx) {
     }
     if (body.telemetry && typeof body.telemetry === 'object' && !Array.isArray(body.telemetry)) {
       const nextTelemetry = { ...(draft.telemetry || {}) }
+      if (Object.hasOwn(body.telemetry, 'audit_retention_days')) {
+        nextTelemetry.audit_retention_days = telemetryAuditRetentionDays({ telemetry: body.telemetry })
+      }
       if (Object.hasOwn(body.telemetry, 'upload_interval_seconds')) {
         nextTelemetry.upload_interval_seconds = telemetryUploadInterval({ telemetry: body.telemetry })
       }
@@ -852,12 +946,15 @@ export function createRoutingRuntime(ctx) {
         : { updated: 0, skipped: 0 }
     const idleChanged = streamIdleTimeoutMs(routingConfig) !== prevIdleMs
     const requestBytesChanged = maxRequestBytes(routingConfig) !== prevRequestBytes
+    const auditRetentionChanged = telemetryAuditRetentionDays(routingConfig) !== prevAuditRetention
+    const intervalChanged = telemetryUploadInterval(routingConfig) !== prevUploadInterval
     // Body limit is applied once, when axum builds DefaultBodyLimit.
     const kernelPersona =
       compatibilityTouchesKernel(body.compatibility) ||
       inferenceTouchesKernel(body.inference) ||
       idleChanged ||
-      requestBytesChanged
+      requestBytesChanged ||
+      auditRetentionChanged
         ? syncKernelPanelConfig(routingConfig)
         : null
     const reloadNeeded =
@@ -868,13 +965,13 @@ export function createRoutingRuntime(ctx) {
     const disableNonessential = telemetryDisableNonessentialTraffic(routingConfig)
     const disableNonessentialChanged = disableNonessential !== prevDisableNonessential
     const telemetrySync =
-      telemetryUploadInterval(routingConfig) !== prevUploadInterval ||
-      defaultEnabled !== prevDefaultEnabled ||
-      disableNonessentialChanged
+      intervalChanged || defaultEnabled !== prevDefaultEnabled || auditRetentionChanged || disableNonessentialChanged
         ? await syncTelemetryUploadInterval(routingConfig, {
             defaultEnabled,
             prevDefaultEnabled,
             disableNonessentialChanged,
+            auditRetentionChanged,
+            intervalChanged,
           })
         : null
     // Pool and failover settings hot-reload into the live scheduler and runner.
@@ -967,6 +1064,19 @@ export function createRoutingRuntime(ctx) {
       if (!hasOpenAIQuota) migrateLegacyOpenAIPolicies(doc)
       if (doc.batch_group != null) doc.batch_group = mergeBatchGroupConfig(doc.batch_group)
       if (doc.redaction != null) doc.redaction = normalizeRedaction(doc.redaction)
+      if (
+        doc.compatibility &&
+        typeof doc.compatibility === 'object' &&
+        !Array.isArray(doc.compatibility) &&
+        Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement')
+      ) {
+        doc.compatibility = {
+          ...doc.compatibility,
+          craggemini_system_placement: normalizeCragGeminiSystemPlacement(
+            doc.compatibility.craggemini_system_placement,
+          ),
+        }
+      }
       return doc
     } catch (error) {
       throw new Error(`Routing config '${ctx.routingConfigPath}' has invalid JSON: ${error?.message || error}`, {

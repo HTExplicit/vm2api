@@ -44,7 +44,7 @@ function claudeVm(id, tier, priority) {
 
 async function setup(t, { vms, routing, accounts = {} }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m3-home-'))
-  const { db, close } = await openTestDatabase()
+  const { db, close } = await openTestDatabase({ prefix: 'm3_home' })
   const state = { vms, routing }
   const accountQuota = {
     repo: { get: (id) => accounts[id] || null, list: () => Object.values(accounts) },

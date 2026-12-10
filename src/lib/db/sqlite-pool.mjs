@@ -26,27 +26,33 @@ export function resolveReadPoolWorkers({ env = process.env, parallelism = availa
 }
 
 let mode = null // 'postgres' | null
+let pgSyncDbRef = null
 let pgPoolRef = null
+let targetWorkers = 0
 let readers = []
 let ready = null
 let rr = 0
 let seq = 0
 let stopping = Promise.resolve()
-/** @type {Map<number, { resolve: Function, reject: Function, worker: Worker }>} */
+/** @type {Map<number, { resolve: Function, reject: Function, reader: { worker: Worker, opened: Promise<void>, inflight: number, dead: boolean } }>} */
 const pending = new Map()
 
 export function usagePoolEnabled() {
-  return readers.length > 0
+  return mode === 'postgres' && pgSyncDbRef !== null && targetWorkers > 0
 }
 
 export function startPgReadPool(pgSyncDb, pgPool) {
   if (!pgSyncDb || typeof pgSyncDb.createChannel !== 'function') return Promise.resolve()
-  if (mode === 'postgres' && pgPoolRef === pgPool && ready) return ready
+  const normalizedPool = pgPool || null
+  if (mode === 'postgres' && pgSyncDbRef === pgSyncDb && pgPoolRef === normalizedPool && ready && readers.length > 0) {
+    return ready
+  }
   stopSqlitePool()
   mode = 'postgres'
-  pgPoolRef = pgPool || null
-  const workerCount = resolveReadPoolWorkers()
-  readers = Array.from({ length: workerCount }, () => spawnPgReadWorker(pgSyncDb.createChannel()))
+  pgSyncDbRef = pgSyncDb
+  pgPoolRef = normalizedPool
+  targetWorkers = resolveReadPoolWorkers()
+  readers = Array.from({ length: targetWorkers }, () => spawnPgReadWorker(pgSyncDb))
   ready = Promise.all(readers.map((worker) => worker.opened))
   ready.catch((err) => console.warn('[pg-read-pool]', err?.message || err))
   return ready
@@ -56,9 +62,12 @@ export function stopSqlitePool() {
   const dying = readers
   readers = []
   mode = null
+  pgSyncDbRef = null
   pgPoolRef = null
+  targetWorkers = 0
   ready = null
   rr = 0
+  for (const reader of dying) reader.dead = true
   // Closing the main connection does not close these worker connections.
   // Restore must await their exit before replacing the DB and WAL files.
   stopping = Promise.all([stopping, ...dying.map((worker) => worker.worker.terminate())]).then(() => undefined)
@@ -70,8 +79,8 @@ export function stopSqlitePool() {
 }
 
 export async function usageRead({ kind, method, args = [], mutedErrorClasses = [] }) {
-  const worker = await claim()
-  return call(worker, { kind, method, args, mutedErrorClasses })
+  const reader = await claim()
+  return call(reader, { kind, method, args, mutedErrorClasses })
 }
 
 /** Read-only SQL. Runs natively async on pg.Pool when available, or on a pg-read-worker thread. */
@@ -83,75 +92,142 @@ export async function readAll(sql, params = []) {
     const res = await pgPoolRef.query(translated.sql, sanitizePgParams(params))
     return res.rows
   }
-  const worker = await claim()
-  return call(worker, { op: 'all', sql, params })
+  const reader = await claim()
+  return call(reader, { op: 'all', sql, params })
 }
 
-function attachWorkerHandlers(worker, settle) {
+function evictReader(entry, err) {
+  if (entry.dead) return
+  entry.dead = true
+  const idx = readers.indexOf(entry)
+  if (idx !== -1) readers.splice(idx, 1)
+  const reason = err instanceof Error ? err : new Error(String(err || 'db reader worker exited'))
+  entry.settle.reject(reason)
+  failWorker(entry.worker, reason)
+}
+
+function attachWorkerHandlers(entry) {
+  const { worker } = entry
   worker.on('message', (msg) => {
     if (msg && msg.ready === true) {
-      settle.resolve()
+      if (!entry.dead) entry.settle.resolve()
       return
     }
     if (msg && msg.ready === false) {
-      settle.reject(new Error(msg.error || 'db reader worker failed'))
+      evictReader(entry, new Error(msg.error || 'db reader worker failed'))
+      try {
+        worker.terminate()
+      } catch {}
       return
     }
     const waiter = pending.get(msg?.id)
     if (!waiter) return
     pending.delete(msg.id)
+    if (waiter.reader.inflight > 0) waiter.reader.inflight -= 1
     if (msg.ok) waiter.resolve(msg.result)
     else waiter.reject(new Error(msg.error || 'db reader worker failed'))
   })
   worker.on('error', (err) => {
-    settle.reject(err)
-    failWorker(worker, err)
+    evictReader(entry, err)
   })
   worker.on('exit', (code) => {
-    if (code !== 0) failWorker(worker, new Error(`db reader worker exited ${code}`))
+    evictReader(entry, new Error(`db reader worker exited ${code}`))
   })
 }
 
-function spawnPgReadWorker(port) {
+function spawnPgReadWorker(pgSyncDb) {
+  const port = pgSyncDb.createChannel()
   const worker = new Worker(pgReadWorkerUrl, {
     workerData: { port },
-    transferList: [port],
+    transferList: port ? [port] : [],
   })
   worker.unref()
   let settle
   const opened = new Promise((resolve, reject) => {
     settle = { resolve, reject }
   })
-  attachWorkerHandlers(worker, settle)
-  return { worker, opened }
+  // Attach no-op catch so eviction before first `claim()` never triggers unhandledRejection.
+  opened.catch(() => {})
+  const entry = { worker, opened, settle, inflight: 0, dead: false }
+  attachWorkerHandlers(entry)
+  return entry
 }
 
 function failWorker(worker, err) {
   for (const [id, waiter] of pending) {
-    if (waiter.worker !== worker) continue
+    if (waiter.reader.worker !== worker) continue
     pending.delete(id)
+    if (waiter.reader.inflight > 0) waiter.reader.inflight -= 1
     waiter.reject(err instanceof Error ? err : new Error(String(err)))
   }
 }
 
-async function claim() {
-  const opening = ready
-  const currentReaders = readers
-  if (!opening) throw new Error('PostgreSQL read pool is not started')
-  await opening
-  if (ready !== opening || readers !== currentReaders)
-    throw new Error('PostgreSQL read pool changed while waiting')
-  const worker = currentReaders[rr % currentReaders.length]
-  rr = (rr + 1) % currentReaders.length
-  return worker.worker
+/** Pick reader with lowest inflight count, breaking ties round-robin to prevent HOL blocking. */
+export function selectLeastInflightReader(pool, startCursor = 0) {
+  const len = pool.length
+  if (!len) return { reader: null, nextCursor: 0 }
+  const start = ((startCursor % len) + len) % len
+  let bestIdx = start
+  let bestInflight = pool[start].inflight
+  for (let offset = 1; offset < len; offset += 1) {
+    const idx = (start + offset) % len
+    const cur = pool[idx].inflight
+    if (cur < bestInflight) {
+      bestInflight = cur
+      bestIdx = idx
+      if (cur === 0) break
+    }
+  }
+  return { reader: pool[bestIdx], nextCursor: (bestIdx + 1) % len }
 }
 
-function call(worker, body) {
-  if (!readers.some((reader) => reader.worker === worker))
-    return Promise.reject(new Error('PostgreSQL read pool changed before query'))
+async function claim() {
+  if (mode !== 'postgres' || !pgSyncDbRef || targetWorkers <= 0) {
+    throw new Error('db read pool is not started')
+  }
+  if (readers.length > 0) {
+    await Promise.allSettled(readers.map((r) => r.opened))
+  }
+  if (mode !== 'postgres' || !pgSyncDbRef || targetWorkers <= 0) {
+    throw new Error('db read pool is not started')
+  }
+  let lastSpawnErr = null
+  while (readers.length < targetWorkers) {
+    let replacement
+    try {
+      replacement = spawnPgReadWorker(pgSyncDbRef)
+    } catch (err) {
+      lastSpawnErr = err
+      break
+    }
+    readers.push(replacement)
+    try {
+      await replacement.opened
+    } catch (err) {
+      lastSpawnErr = err
+      evictReader(replacement, err)
+      break
+    }
+  }
+  if (!readers.length) {
+    throw lastSpawnErr || new Error('db read pool is not started')
+  }
+  const { reader, nextCursor } = selectLeastInflightReader(readers, rr)
+  rr = nextCursor
+  return reader
+}
+
+function call(reader, body) {
   const id = ++seq
+  reader.inflight += 1
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject, worker })
-    worker.postMessage({ id, ...body })
+    pending.set(id, { resolve, reject, reader })
+    try {
+      reader.worker.postMessage({ id, ...body })
+    } catch (err) {
+      pending.delete(id)
+      if (reader.inflight > 0) reader.inflight -= 1
+      reject(err)
+    }
   })
 }

@@ -73,12 +73,12 @@ func TestResolveDNSValidatesRepliesBeforeChoosingUpstream(t *testing.T) {
 		{name: "case-insensitive-name", change: func(m *dnsmessage.Message) {
 			m.Questions[0].Name = dnsmessage.MustNewName("EXAMPLE.COM.")
 		}},
-		{name: "servfail", change: func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeServerFailure }},
+		{name: "servfail", change: func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeServerFailure }, fallback: true},
 		{name: "nxdomain", change: func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError }},
 		{name: "servfail-without-question", change: func(m *dnsmessage.Message) {
 			m.RCode = dnsmessage.RCodeServerFailure
 			m.Questions = nil
-		}},
+		}, fallback: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var msg dnsmessage.Message

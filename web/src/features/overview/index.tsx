@@ -11,7 +11,6 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { fmtNum, pct } from '@/lib/format'
-import { opsSince } from '@/lib/ops-window'
 import {
   MAIN_POOL_LABELS,
   accountUsable,
@@ -24,7 +23,8 @@ import { cacheHitPct } from '@/lib/vm-usage'
 import { Card, CardContent } from '@/components/ui/card'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
-import { logStatsQueryOptions } from '@/features/logs/queries'
+import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { ErrorCollectionSummary } from '@/features/overview/error-collection-summary'
 import {
   HealthBar,
@@ -37,6 +37,7 @@ import { OverviewSkeleton } from '@/features/overview/overview-skeleton'
 import { PoolQuota } from '@/features/overview/pool-quota'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { TrafficOps } from '@/features/overview/traffic-ops'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
 
@@ -68,8 +69,9 @@ function AlertChip({
 
 export function OverviewPage() {
   const dash = useQuery(dashboardQueryOptions())
-  const since = opsSince('1h')
-  const stats = useQuery(logStatsQueryOptions(since))
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin' || me.data?.role === 'super'
+  const gemini = useQuery({ ...geminiInventoryOptions(), enabled: isAdmin })
   const d = dash.data || {}
   const vms: Vm[] = d.vms || []
   const summary = (d.summary || {}) as Record<string, unknown>
@@ -84,7 +86,13 @@ export function OverviewPage() {
   const peak5 = pct(summary.peak_5h)
   const errs = Number(gstat.errors || 0)
   const buckets = vmBuckets(vms)
-  const poolCounts = mainPoolCounts(vms)
+  const geminiSlots: Vm[] =
+    isAdmin && gemini.data?.available
+      ? gemini.data.environments.map((environment) =>
+          geminiSlot(environment, gemini.data)
+        )
+      : []
+  const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
   const score = healthScore(vms)
   const cacheHitRate = summary.cache_hit_rate as number | null | undefined
   const cachePct =
@@ -96,14 +104,9 @@ export function OverviewPage() {
           summary.cache_creation_tokens as number | undefined
         )
 
-  // `currentOps()` 等价逻辑：优先 request-logs/stats 的 window，回落 dashboard.ops。
-  const statsWindow = stats.data?.window
-  const ops: OpsWindow | undefined =
-    statsWindow && (statsWindow.error || statsWindow.requests != null)
-      ? statsWindow
-      : d.ops
-
-  const serverMuted = stats.data?.muted_error_classes
+  // `/api/panel/dashboard` 已返回近 1 小时 `ops` 与 `muted_error_classes`，避免重复拉取 `/request-logs/stats`。
+  const ops: OpsWindow | undefined = d.ops
+  const serverMuted = d.muted_error_classes
 
   const fableCool = vms.filter(
     (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > Date.now()

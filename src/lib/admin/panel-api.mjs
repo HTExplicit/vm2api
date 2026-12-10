@@ -8,6 +8,7 @@
 
 import { isBlockableClientId } from '../identity/blocked-clients.mjs'
 import { hostMemoryPressureOf, LOCAL_HOST_KEY } from '../cluster/host-memory-pressure.mjs'
+import { localDisks, readLocalHostStats } from '../cluster/local-status.mjs'
 import { THINKING_DISPLAY_MODES } from '../protocol/thinking.mjs'
 import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
@@ -17,6 +18,7 @@ import { getAnthropicBrandCatalog, normalizeAnthropicRouting } from '../protocol
 import {
   CRAGGEMINI_PERSONA_PRESETS,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  normalizeCragGeminiSystemPlacement,
   validateCragGeminiInboundSystemConfig,
 } from '../gemini/system-prompt.mjs'
 import { readSlotProcessStatus } from '../vm/slot-process-status.mjs'
@@ -39,7 +41,11 @@ import {
   migrateVmSchedule,
   markUnschedulable,
 } from '../vm/vm-registry.mjs'
-import { clearRecoverableVmCooldown, markVmRefreshError } from '../oauth/oauth-credentials.mjs'
+import {
+  clearRecoverableVmCooldown,
+  markVmRefreshError,
+  readWorkerCredentialFile,
+} from '../oauth/oauth-credentials.mjs'
 import {
   resolveInferenceEngine,
   resolveCragKernelVersion,
@@ -59,7 +65,7 @@ import { queryClaudeResetCredits, redeemClaudeResetCredit } from '../oauth/claud
 import { canOfficialUsage, credentialModeOfVm, isSetupTokenMode } from '../oauth/credential-mode.mjs'
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
-import { filterVmsForPanel } from './resource-owner.mjs'
+import { filterVmsForPanel, normalizeOwnerId } from './resource-owner.mjs'
 import { attachSupplierFields } from '../afo/supplier-tags.mjs'
 import { nodePlatform } from '../cluster/placement.mjs'
 import { computeWeeklySplit, publicWeeklySplit, weeklySplitConfig } from '../pool/weekly-split.mjs'
@@ -154,6 +160,7 @@ import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
 import { readComputerProfile, sanitizeComputerProfileForApi } from '../identity/unified-identity.mjs'
 import {
+  telemetryAuditRetentionDays,
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
@@ -443,7 +450,8 @@ export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, sched
     poolScheduler?.syncQuotaSchedule?.(live, acc)
   } catch {}
   try {
-    poolScheduler?.unrestVmNode?.(vm.id)
+    if (isCodexVm(vm)) poolScheduler?.unrestCodexNode?.(vm.id)
+    else poolScheduler?.unrestVmNode?.(vm.id)
   } catch {}
   try {
     poolScheduler?.notifyCapacity?.(acc?.account_id || vm.claude?.account_uuid || vm.id)
@@ -511,13 +519,16 @@ export function resetVmCircuit({ cfg, poolScheduler = null, schedulerRuntime = n
     )
   }
   const accountId = accountIdOf(vm, cfg.paths.project)
+  const codex = isCodexVm(vm)
   let unrested = false
-  if (typeof poolScheduler?.unrestVmNode === 'function') {
+  if (codex && typeof poolScheduler?.unrestCodexNode === 'function') {
+    unrested = Boolean(poolScheduler.unrestCodexNode(vm.id))
+  } else if (!codex && typeof poolScheduler?.unrestVmNode === 'function') {
     unrested = Boolean(poolScheduler.unrestVmNode(vm.id))
   } else {
     const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
     if (rt && typeof rt.unrestNode === 'function') {
-      void rt.unrestNode(formatNodeKey('claude_vm', vm.id)).catch(() => {})
+      void rt.unrestNode(formatNodeKey(codex ? 'codex_vm' : 'claude_vm', vm.id)).catch(() => {})
       unrested = true
     }
   }
@@ -984,7 +995,7 @@ export async function buildDashboard({
     includeSessions: false,
   })
   const [liveById, snap, codexObs, liveSnap] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed),
+    collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false }),
     typeof accountQuota?.snapshotAsync === 'function'
       ? accountQuota.snapshotAsync({ fresh: bypass })
       : accountQuota.snapshot(),
@@ -1106,6 +1117,11 @@ export async function buildDashboard({
     db_totals: dbTotals,
     billing,
     ops: opsWindow,
+    ...(Array.isArray(requestLog?.mutedErrorClasses ?? requestLog?.snapshot?.()?.muted_error_classes)
+      ? {
+          muted_error_classes: (requestLog?.mutedErrorClasses ?? requestLog?.snapshot?.()?.muted_error_classes).slice(),
+        }
+      : {}),
   })
 }
 
@@ -1136,10 +1152,16 @@ export async function buildVmList({
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = filterVmsForPanel(listVms(cfg.paths.project, routingConfig), { role, userId: ownerUserId })
-  const [liveById, snap, codexObs] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed),
+  const [liveById, snap, codexObs, slotIdentityById, lifecycleById] = await Promise.all([
+    collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
+    typeof slotRegistry?.prefetchSlotIdentitiesAsync === 'function'
+      ? Promise.resolve(slotRegistry.prefetchSlotIdentitiesAsync(listed, { force: Boolean(bypass) })).catch(() => null)
+      : null,
+    typeof lifecycleTracker?.prefetchSlotLifecycleSummariesAsync === 'function'
+      ? Promise.resolve(lifecycleTracker.prefetchSlotLifecycleSummariesAsync(listed)).catch(() => null)
+      : null,
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const supplierById = supplierTagStore?.mapFor?.('vm') || null
@@ -1167,8 +1189,14 @@ export async function buildVmList({
       codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
       dailySessionGate,
-      slotIdentity: slotRegistry?.resolveSlotIdentity?.(v.id) || null,
-      credentialLifecycle: lifecycleTracker ? (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null) : undefined,
+      slotIdentity: slotIdentityById
+        ? (slotIdentityById.get(v.id) ?? null)
+        : slotRegistry?.resolveSlotIdentity?.(v.id) || null,
+      credentialLifecycle: lifecycleTracker
+        ? lifecycleById
+          ? (lifecycleById.get(v.id) ?? null)
+          : (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null)
+        : undefined,
     }),
   )
   const accounts = snap?.accounts || []
@@ -1180,9 +1208,14 @@ export async function buildVmList({
     proxy_pool: summarizeProxyPool(proxyPool),
     pool_queue: {
       global_queue_depth: Number(pool.pool_queue?.global_queue_depth) || 0,
+      ...(pool.pool_queue?.claude_queue_depth != null
+        ? { claude_queue_depth: Number(pool.pool_queue.claude_queue_depth) || 0 }
+        : {}),
       queue_max: pool.pool_queue?.queue_max ?? normalizePoolRouting(routingConfig?.pool).queue_max,
     },
-    ...(liveSnap?.main_pools || pool.main_pools ? { main_pools: liveSnap?.main_pools || pool.main_pools } : {}),
+    ...((role === 'admin' || role === 'super') && (liveSnap?.main_pools || pool.main_pools)
+      ? { main_pools: liveSnap?.main_pools || pool.main_pools }
+      : {}),
   })
 }
 
@@ -1204,6 +1237,7 @@ export async function buildVmDetail({
   lifecycleTracker = null,
   role = 'admin',
   openaiApiManager = null,
+  ownerUserId = null,
   bypass = false,
 }) {
   const vm = getVm(cfg.paths.project, id)
@@ -1226,12 +1260,17 @@ export async function buildVmDetail({
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
-  const [liveById, snap, codexObs, lcDetail] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0 }),
+  const [liveById, snap, codexObs, lcDetailRaw] = await Promise.all([
+    collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0, mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
     lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
   ])
+  const lcDetail = scopeLifecycleDetailForRole(lcDetailRaw, {
+    role,
+    ownerUserId,
+    vmOwnerUserId: vm.owner_user_id,
+  })
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const liveNodesByKey = new Map()
   if (Array.isArray(liveSnap?.nodes)) {
@@ -1262,7 +1301,31 @@ export async function buildVmDetail({
     credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })
   const acc = findAccount(accountQuota, summary, snap)
-  const billing = await panelBillingStats(requestLog, accountQuota, [summary], snap, { bypass })
+  const billingVms = (() => {
+    try {
+      const fleet = listVms(cfg.paths.project, routingConfig)
+      if (!Array.isArray(fleet) || fleet.length === 0) return [summary]
+      let replaced = false
+      const mapped = fleet.map((item) => {
+        if (item.id === summary.id) {
+          replaced = true
+          return summary
+        }
+        return item
+      })
+      if (!replaced) mapped.push(summary)
+      return mapped
+    } catch {
+      return [summary]
+    }
+  })()
+  const billing = await (async () => {
+    try {
+      return await panelBillingStats(requestLog, accountQuota, billingVms, snap, { bypass })
+    } catch {
+      return null
+    }
+  })()
   const cost = lookupBilling(indexBillingAccounts(billing), acc || summary)
   const gpt = isCodexVm(vm)
   applyCostFields(summary, cost, { coveredSince: billing?.log_coverage_start })
@@ -1547,6 +1610,58 @@ function fatalUsageCredentialFailure(result = {}) {
   )
 }
 
+function snapshotProbeCredential(exec, vm, lifecycleTracker, id) {
+  const cred = exec?.homeDir ? readWorkerCredentialFile(exec.homeDir) : null
+  let lifecycleRefreshedAt = null
+  try {
+    lifecycleRefreshedAt = lifecycleTracker?.getSlotLifecycleSummary?.(id)?.last_refreshed_at || null
+  } catch {}
+  return {
+    accessToken: cred?.access_token || '',
+    refreshToken: cred?.refresh_token || '',
+    credVersion: cred?._token_version ?? null,
+    credExpiresAt: cred?.expires_at || null,
+    vmRefreshedAt: vm?.claude?.refreshed_at || null,
+    vmTokenVersion: vm?.claude?._token_version ?? null,
+    vmExpiresAt: vm?.claude?.expires_at || null,
+    lifecycleRefreshedAt,
+  }
+}
+
+function didProbeCredentialRotate(before, { exec, projectRoot, id, lifecycleTracker }) {
+  if (!before) return false
+  const afterCred = exec?.homeDir ? readWorkerCredentialFile(exec.homeDir) : null
+  if (afterCred) {
+    if (before.accessToken && afterCred.access_token && afterCred.access_token !== before.accessToken) return true
+    if (before.refreshToken && afterCred.refresh_token && afterCred.refresh_token !== before.refreshToken) return true
+    if (
+      before.credVersion != null &&
+      afterCred._token_version != null &&
+      afterCred._token_version !== before.credVersion
+    ) {
+      return true
+    }
+    if (before.credExpiresAt && afterCred.expires_at && afterCred.expires_at !== before.credExpiresAt) return true
+  }
+  const afterVm = getVm(projectRoot, id)
+  if (afterVm?.claude) {
+    if (afterVm.claude.refreshed_at && afterVm.claude.refreshed_at !== before.vmRefreshedAt) return true
+    if (
+      before.vmTokenVersion != null &&
+      afterVm.claude._token_version != null &&
+      afterVm.claude._token_version !== before.vmTokenVersion
+    ) {
+      return true
+    }
+    if (before.vmExpiresAt && afterVm.claude.expires_at && afterVm.claude.expires_at !== before.vmExpiresAt) return true
+  }
+  try {
+    const afterLifecycleRefreshedAt = lifecycleTracker?.getSlotLifecycleSummary?.(id)?.last_refreshed_at || null
+    if (afterLifecycleRefreshedAt && afterLifecycleRefreshedAt !== before.lifecycleRefreshedAt) return true
+  } catch {}
+  return false
+}
+
 export async function buildProbeOne({
   cfg,
   accountQuota,
@@ -1560,6 +1675,7 @@ export async function buildProbeOne({
   slotRegistry = null,
   lifecycleTracker = null,
   applyVmConcurrency = null,
+  applyVmRpm = null,
 } = {}) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1663,7 +1779,19 @@ export async function buildProbeOne({
   if (force) cache.clear(accountId)
   const skipHop = !shouldHopOfficialUsage(acc?.unified, { hop, force })
   const headerProbe = skipHop ? probeFromPassiveHeaders(acc?.unified || {}) : null
-  const result = skipHop
+  const runUsageProbe = (targetExec, targetVm, forceLoad) =>
+    cache.load(
+      accountId,
+      async () => {
+        const startedAt = Date.now()
+        const resetGenerations = accountQuota.resetGenerations?.(accountId) || null
+        const probed = await probeAccount({ exec: targetExec, vm: targetVm, includeFable })
+        return attachUsageFetchMeta(probed, { startedAt, resetGenerations })
+      },
+      { force: !!forceLoad },
+    )
+  const preProbeCred = !skipHop ? snapshotProbeCredential(exec, vm, lifecycleTracker, id) : null
+  let result = skipHop
     ? {
         ok: false,
         error: '暂无请求响应头用量，请先完成一次请求后再检查',
@@ -1672,16 +1800,17 @@ export async function buildProbeOne({
         probed_at: new Date().toISOString(),
         ...(headerProbe ? { ...headerProbe, error: null } : {}),
       }
-    : await cache.load(
-        accountId,
-        async () => {
-          const startedAt = Date.now()
-          const resetGenerations = accountQuota.resetGenerations?.(accountId) || null
-          const probed = await probeAccount({ exec, vm, includeFable })
-          return attachUsageFetchMeta(probed, { startedAt, resetGenerations })
-        },
-        { force: !!force },
-      )
+    : await runUsageProbe(exec, vm, force)
+  if (
+    !skipHop &&
+    fatalUsageCredentialFailure(result) &&
+    didProbeCredentialRotate(preProbeCred, { exec, projectRoot: cfg.paths.project, id, lifecycleTracker })
+  ) {
+    cache.clear(accountId)
+    const freshVm = getVm(cfg.paths.project, id) || vm
+    const freshExec = { ...exec, oauth: freshVm.claude, vm: freshVm }
+    result = await runUsageProbe(freshExec, freshVm, true)
+  }
   // The probe heard the same org refusal the runtime 400/401/403 classifier
   // parks on: park now, without waiting for real traffic to trip it again.
   // Operator-only re-enable, identical to the runtime path (four-state model).
@@ -1845,6 +1974,7 @@ export async function buildProbeOne({
         routingConfig,
         accountQuota,
         applyVmConcurrency,
+        applyVmRpm,
       })
     } catch {}
   }
@@ -1873,7 +2003,14 @@ export async function buildProbeOne({
         ),
         vmQuotaOverrideOf(vm),
       ),
-      ...gatePolicyFields(applyVmQuotaConfig(accountQuota?.config || {}, vmQuotaOverrideOf(vm))),
+      ...(() => {
+        const vmQ = applyVmQuotaConfig(accountQuota?.config || {}, vmQuotaOverrideOf(vm))
+        return {
+          ...gatePolicyFields(vmQ),
+          block_on_5h: vmQ.block_on_5h !== false,
+          block_on_7d: vmQ.block_on_7d !== false,
+        }
+      })(),
     },
   })
   const data = {
@@ -1961,11 +2098,21 @@ export async function buildProbeAll({
   force = true,
   routingConfig = {},
   applyVmConcurrency = null,
+  applyVmRpm = null,
 } = {}) {
   const vms = listVms(cfg.paths.project, routingConfig)
   const items = []
   for (const s of vms) {
-    const one = await buildProbeOne({ cfg, accountQuota, id: s.id, hop, force, routingConfig, applyVmConcurrency })
+    const one = await buildProbeOne({
+      cfg,
+      accountQuota,
+      id: s.id,
+      hop,
+      force,
+      routingConfig,
+      applyVmConcurrency,
+      applyVmRpm,
+    })
     if (one.ok === false || one.status) {
       const err = one.body?.error || one
       items.push({ vm_id: s.id, ok: false, error: err?.message || err?.code || String(err || 'probe_failed') })
@@ -2099,6 +2246,7 @@ function presentCompatibility(compat) {
     Number.isInteger(windowTokens) && windowTokens >= 100_000 && windowTokens <= 1_000_000 ? windowTokens : null
   out.preserve_pruned_tool_results = out.preserve_pruned_tool_results === true
   out.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(out.tool_result_prune_cache_mib)
+  out.craggemini_system_placement = normalizeCragGeminiSystemPlacement(out.craggemini_system_placement)
   return out
 }
 
@@ -2148,6 +2296,7 @@ export async function buildRouting({ routingConfig, schedulerRuntime = null, poo
     notify: publicNotifyConfig(routingConfig?.notify),
     vm: normalizeVmConfig(routingConfig?.vm),
     telemetry: {
+      audit_retention_days: telemetryAuditRetentionDays(routingConfig),
       upload_interval_seconds: telemetryUploadInterval(routingConfig),
       default_enabled: telemetryDefaultEnabled(routingConfig),
       disable_nonessential_traffic: telemetryDisableNonessentialTraffic(routingConfig),
@@ -2177,7 +2326,7 @@ export async function snapshotAccountPool({
   const [liveById, snap, codexObs, liveSnap] = await Promise.all([
     (async () => {
       try {
-        return await collectLivePanelCredentials(cfg.paths.project, listed)
+        return await collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false })
       } catch {
         return null
       }
@@ -2223,23 +2372,12 @@ export async function snapshotAccountPool({
 }
 
 export function hostStats() {
-  const cpus = os.cpus() || []
-  const n = cpus.length || 1
-  const [load1, load5, load15] = os.loadavg()
-  const total = os.totalmem()
-  const free = os.freemem()
-  const used = Math.max(0, total - free)
+  const host = readLocalHostStats()
   const mem = process.memoryUsage()
+  const disks = localDisks()
   return {
-    cpu_count: n,
-    load1,
-    load5,
-    load15,
-    cpu_pct: Math.round(Math.min(1000, (load1 / n) * 1000)) / 10,
-    mem_total: total,
-    mem_free: free,
-    mem_used: used,
-    mem_pct: total ? Math.round((used / total) * 1000) / 10 : 0,
+    ...host,
+    ...(disks.length ? { disks } : {}),
     rss: mem.rss,
     heap_used: mem.heapUsed,
     heap_total: mem.heapTotal,
@@ -2515,7 +2653,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
       : null
   const resetPriority = extras.routingConfig?.pool?.reset_priority !== false
   const scheduleLevel = isCodex
-    ? codexScheduleLevel(v, { resetPriority })
+    ? codexScheduleLevel(v, Date.now(), undefined, { resetPriority })
     : resolveCredentialScheduleLevel({
         manualLevel: v.schedule_level_manual,
         unified: acc?.unified || {},
@@ -2568,7 +2706,12 @@ function enrichVm(v, accountQuota, active, extras = {}) {
       )
   const policy = isCodex
     ? openAIGlobalPolicy
-    : { ...applyVmQuotaPolicy(inheritedPolicy, quotaOverride), ...gatePolicyFields(vmQuotaConfig) }
+    : {
+        ...applyVmQuotaPolicy(inheritedPolicy, quotaOverride),
+        ...gatePolicyFields(vmQuotaConfig),
+        block_on_5h: vmQuotaConfig.block_on_5h !== false,
+        block_on_7d: vmQuotaConfig.block_on_7d !== false,
+      }
   const safety = Number(policy.limit_5h ?? policy.safety_ratio ?? 0.85)
   const weeklySafety = Number(policy.limit_7d ?? policy.weekly_safety_ratio ?? 0.8)
   const quotaGate = quotaGateOf(policy)
@@ -2886,7 +3029,22 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     codex_credits: isCodex ? v.codex_credits || v.codex?.credits || null : null,
     codex_credits_checked_at: isCodex ? v.codex_credits_checked_at || v.codex?.credits_checked_at || null : null,
     claude_reset_credits: isCodex ? null : v.claude_reset_credits || null,
-    plan_type: isCodex ? v.plan_type || null : null,
+    plan_type: isCodex
+      ? v.plan_type ||
+        v.chatgpt_plan_type ||
+        v.codex?.plan_type ||
+        v.codex?.chatgpt_plan_type ||
+        v.codex_usage?.plan_type ||
+        null
+      : null,
+    chatgpt_plan_type: isCodex
+      ? v.chatgpt_plan_type ||
+        v.plan_type ||
+        v.codex?.chatgpt_plan_type ||
+        v.codex?.plan_type ||
+        v.codex_usage?.plan_type ||
+        null
+      : null,
     chatgpt_subscription_active_until: isCodex ? v.chatgpt_subscription_active_until || null : null,
     chatgpt_plan_type: isCodex ? v.chatgpt_plan_type || null : null,
     subscription: isCodex ? v.subscription || null : null,
@@ -2967,6 +3125,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     // Claude unit circuit (Codex has its own failover set and never trips it).
     circuit,
     refresh_error: v.refresh_error || v.claude?.refresh_error || runtime?.refresh_error || null,
+    refresh_error_at:
+      v.refresh_error_at || v.claude?.refresh_error_at || runtime?.refresh_error_at || workerCred?.observed_at || null,
+    revoked_at: v.revoked_at || v.invalid_at || null,
     ...(isCodex
       ? {
           sessions: codexSessions,
@@ -3016,6 +3177,36 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     schedule_off: v.schedule_off === true,
     schedule_hold: v.schedule_hold || null,
     created_at: v.created_at || null,
+    auto_stop: autoStopForRole(v.auto_stop, extras.role),
+  }
+}
+
+// auto_stop 里的 last_error 是宿主停机报错原文，只给管理侧看；租户只拿状态、原因与时间。
+function autoStopForRole(autoStop, role) {
+  if (!autoStop || typeof autoStop !== 'object') return autoStop ?? null
+  if (role !== 'user') return autoStop
+  const { last_error: _omit, ...rest } = autoStop
+  return rest
+}
+
+export function scopeLifecycleDetailForRole(detail, { role = 'admin', ownerUserId = null, vmOwnerUserId = null } = {}) {
+  if (!detail || role !== 'user') return detail
+  const owner = normalizeOwnerId(ownerUserId)
+  const slotIsMine = owner !== null && normalizeOwnerId(vmOwnerUserId) === owner
+  // 当前记录：owner_user_id 缺失的历史行，以槽位自身属主为准（调用者拥有该槽位才算本人）。
+  const ownCurrent = (row) => {
+    if (!row || owner === null) return false
+    const rowOwner = normalizeOwnerId(row.owner_user_id)
+    return rowOwner === null ? slotIsMine : rowOwner === owner
+  }
+  // 历史记录：只留 owner_user_id 明确等于本人的行，owner 为空的历史行不外泄。
+  const ownHistory = (row) => Boolean(row) && owner !== null && normalizeOwnerId(row.owner_user_id) === owner
+  const strip = (row) => (row ? { ...row, actor: null } : row)
+  return {
+    ...detail,
+    credential_lifecycle: ownCurrent(detail.credential_lifecycle) ? strip(detail.credential_lifecycle) : null,
+    credential_aggregate: null,
+    credential_history: (detail.credential_history || []).filter(ownHistory).map(strip),
   }
 }
 

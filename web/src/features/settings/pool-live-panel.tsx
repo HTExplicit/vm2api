@@ -34,7 +34,7 @@ type SeatRow = {
   used: number
   max: number
   queued: number
-  /** Rust 调度器实时排序名次；null = 未入池或已排除。 */
+  /** Rust 调度器实时 0-based 排序名次（0 = 下一位）；null = 未入池或已排除。 */
   rank: number | null
   why: string | null
 }
@@ -46,7 +46,7 @@ const RANK_REASON_LABELS: Record<string, string> = {
   node_cooldown: '冷却中',
   cooldown: '冷却中',
   concurrency_full: '并发已满',
-  sessions_full: '席位已满',
+  sessions_full: '并发位已满',
   busy: '已满',
   proxy_not_ready: '代理未就绪',
   off_hours: '休眠时段',
@@ -84,12 +84,12 @@ function rankReasonText(
     return RANK_REASON_LABELS[raw] || raw
   }
   if (rank != null) return null
-  if (max > 0 && used >= max) return '受限 · 席位已满'
+  if (max > 0 && used >= max) return '受限 · 并发位已满'
   return null
 }
 
 /** 按 Rust `/internal/v1/live` 返回的真实排序构建二态实时视图行（可用含受限沉底，不可用在末尾）。 */
-function liveSeatRows(vms: Vm[]): SeatRow[] {
+export function liveSeatRows(vms: Vm[]): SeatRow[] {
   const rows: SeatRow[] = vms
     .filter((vm) => vm.seats_max != null)
     .map((vm) => {
@@ -124,6 +124,35 @@ function liveSeatRows(vms: Vm[]): SeatRow[] {
     if (b.rank != null) return 1
     return a.vm.id.localeCompare(b.vm.id)
   })
+}
+
+export function formatScheduleRankBadge(rank: number | null): string {
+  return rank != null ? String(rank + 1) : '—'
+}
+
+export function isNextScheduledSeat(rank: number | null): boolean {
+  return rank === 0
+}
+
+export function resolvePoolLiveQueueDepth({
+  rows,
+  mainPools,
+  poolQueue,
+}: {
+  rows: Pick<SeatRow, 'queued'>[]
+  mainPools?: Partial<Record<MainPoolKind, Partial<MainPoolLiveSummary>>>
+  poolQueue?: {
+    global_queue_depth?: number
+    claude_queue_depth?: number
+  }
+}) {
+  const defaultPoolDepth = mainPools?.anthropic?.queue_depth ?? 0
+  const maxRowQueued = rows.reduce((max, row) => Math.max(max, row.queued), 0)
+  const queuedAll =
+    poolQueue?.claude_queue_depth ??
+    Math.max(defaultPoolDepth, poolQueue?.global_queue_depth ?? 0, maxRowQueued)
+  const namedPoolDepth = Math.max(0, queuedAll - defaultPoolDepth)
+  return { defaultPoolDepth, namedPoolDepth, queuedAll }
 }
 
 function Kpi({
@@ -161,7 +190,7 @@ function Kpi({
   )
 }
 
-/** 实时态势：席位、排队与 Rust 调度器排序落点。数据来自 VM 列表 + 席位 SSE。 */
+/** 实时态势：并发位、排队与 Rust 调度器排序落点。数据来自实例列表 + 并发位 SSE。 */
 export function PoolLivePanel({
   strategy,
   queueMax,
@@ -183,9 +212,8 @@ export function PoolLivePanel({
     (acc, row) => ({
       used: acc.used + row.used,
       max: acc.max + row.max,
-      queued: acc.queued + row.queued,
     }),
-    { used: 0, max: 0, queued: 0 }
+    { used: 0, max: 0 }
   )
   const availableRows = rows.filter(
     (row) => availabilityStateOf(row.vm) === 'available'
@@ -197,11 +225,14 @@ export function PoolLivePanel({
   const strategyLabel = effectiveStrategy
     ? STRATEGY_LABELS[effectiveStrategy] || effectiveStrategy
     : null
-  const globalDepth =
-    mainPools?.anthropic?.queue_depth ?? poolQueue?.global_queue_depth ?? 0
+  const { defaultPoolDepth, namedPoolDepth, queuedAll } =
+    resolvePoolLiveQueueDepth({
+      rows,
+      mainPools,
+      poolQueue,
+    })
   const runningMax =
     mainPools?.anthropic?.queue_max ?? poolQueue?.queue_max ?? 0
-  const queuedAll = totals.queued + globalDepth
   const queueFill = runningMax
     ? Math.min(100, (queuedAll / runningMax) * 100)
     : 0
@@ -229,7 +260,7 @@ export function PoolLivePanel({
     <PaneSection
       icon={Activity}
       title='实时态势'
-      desc='Claude 预调度：一个 client session 在请求进行中占一个席位，对话结束即释放；粘性 TTL 只记住用过的 VM，不占席位。同 session 的并发请求共用席位。席位满了按到达顺序排队。'
+      desc='Anthropic / Claude 实时调度：每个活跃会话在请求处理期间占用 1 个并发位，请求结束后立即释放；同一会话的并发请求复用该并发位，粘性只记录偏好账号而不占并发位，并发位占满后按到达顺序排队。'
       aside={
         <span className='inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] text-muted-foreground'>
           <Radio
@@ -243,12 +274,10 @@ export function PoolLivePanel({
       <div className='flex flex-wrap items-center justify-between gap-3'>
         <div className='flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs'>
           <span className='font-medium'>
-            席位 {totals.used}/{totals.max}
+            并发位 {totals.used}/{totals.max}
           </span>
           <span
-            className={cn(
-              totals.queued > 0 && 'text-[color:var(--status-warn)]'
-            )}
+            className={cn(queuedAll > 0 && 'text-[color:var(--status-warn)]')}
           >
             排队 {queuedAll}/{runningMax || '—'}
           </span>
@@ -273,7 +302,7 @@ export function PoolLivePanel({
           </DialogTrigger>
           <DialogContent className='flex max-h-[90dvh] max-w-5xl flex-col overflow-hidden'>
             <DialogHeader>
-              <DialogTitle>实时席位与排队</DialogTitle>
+              <DialogTitle>实时并发位与排队</DialogTitle>
               <DialogDescription>
                 这是当前运行态势；页面中的设置草稿只会在全局保存后生效。
               </DialogDescription>
@@ -281,7 +310,7 @@ export function PoolLivePanel({
             <div className='min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'>
               <div className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
                 <Kpi
-                  label='席位占用'
+                  label='并发位占用'
                   value={
                     <>
                       {totals.used}
@@ -300,16 +329,16 @@ export function PoolLivePanel({
                   </div>
                 </Kpi>
                 <Kpi
-                  label='VM 上排队'
-                  value={totals.queued}
-                  tone={totals.queued ? 'warn' : undefined}
-                  hint='在池内等待席位或并发'
+                  label='分组池排队'
+                  value={namedPoolDepth}
+                  tone={namedPoolDepth ? 'warn' : undefined}
+                  hint='绑定了分组池的 Key 在各自池里等待并发位'
                 />
                 <Kpi
-                  label='全局排队'
-                  value={globalDepth}
-                  tone={globalDepth ? 'warn' : undefined}
-                  hint='还没落到任何 VM、在等新席位的设备'
+                  label='默认池排队'
+                  value={defaultPoolDepth}
+                  tone={defaultPoolDepth ? 'warn' : undefined}
+                  hint='未绑定分组池的请求在默认 Claude 池里等待并发位'
                 />
                 <Kpi
                   label='排队总量 / 上限'
@@ -333,7 +362,7 @@ export function PoolLivePanel({
                       ? '运行上限读取中'
                       : runningMax !== queueMax
                         ? `运行上限 ${runningMax} · 保存后改为 ${queueMax}`
-                        : '满了新请求直接 529'
+                        : '队列满时新请求将返回 529 过载保护'
                   }
                 >
                   <div className='mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted'>
@@ -351,7 +380,7 @@ export function PoolLivePanel({
               </div>
               <div className='space-y-2'>
                 <div className='flex flex-wrap items-center justify-between gap-2'>
-                  <div className='text-xs font-medium'>各 VM 席位</div>
+                  <div className='text-xs font-medium'>各实例并发位</div>
                   <SeatLegend />
                 </div>
                 {list.isError ? (
@@ -373,7 +402,7 @@ export function PoolLivePanel({
                           )}
                         >
                           <span className='grid size-6 shrink-0 place-items-center rounded-full bg-muted text-[11px] font-semibold tabular-nums'>
-                            {row.rank ?? '—'}
+                            {formatScheduleRankBadge(row.rank)}
                           </span>
                           <div className='min-w-0 flex-1 space-y-1'>
                             <div className='flex items-baseline justify-between gap-2'>
@@ -383,13 +412,15 @@ export function PoolLivePanel({
                               <span className='shrink-0 text-[11px] text-muted-foreground tabular-nums'>
                                 {row.why ? `${row.why} · ` : ''}
                                 {row.used}/{row.max}
-                                {row.queued ? ` · 排队 ${row.queued}` : ''}
+                                {row.queued
+                                  ? ` · 所在池排队 ${row.queued}`
+                                  : ''}
                               </span>
                             </div>
                             <SeatCells
                               used={row.used}
                               max={row.max}
-                              next={row.rank === 1}
+                              next={isNextScheduledSeat(row.rank)}
                               size='sm'
                             />
                           </div>

@@ -219,7 +219,8 @@ test('successful model access clears its denial without promoting a Pro account 
   const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-model-tier-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const { db, close } = await openTestDatabase({ global: true })
+  const testDb = await openTestDatabase({ prefix: 'routing_model_tier', global: true })
+  const db = testDb.db
   const quota = new AccountQuota({ db })
   quota.ensure({ account_id: 'pro-account' })
   quota.setAccountTier('pro-account', 'pro')
@@ -246,7 +247,7 @@ test('successful model access clears its denial without promoting a Pro account 
   } finally {
     ctx.poolScheduler?.stopMaintenance()
     await ctx.poolScheduler?.maintenanceFlight
-    await close()
+    await testDb.close()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -751,6 +752,60 @@ test('persistRoutingPatch stores captcha solver secrets privately and preserves 
   }
 })
 
+test('persistRoutingPatch keeps sticky.ttl_seconds and sticky.session_ttl_seconds in sync in both directions (#2793)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-sticky-sync-'))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = {
+    concurrency: {},
+    tiers: {},
+    sticky: { enabled: true, ttl_seconds: 86_400, machine_ttl_seconds: 172_800 },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    const saved = () => JSON.parse(fs.readFileSync(routingFile, 'utf8')).sticky
+
+    // 只写 session_ttl_seconds：旧键 ttl_seconds 跟随。
+    await runtime.persistRoutingPatch({ sticky: { session_ttl_seconds: 1_800 } })
+    assert.equal(saved().session_ttl_seconds, 1_800)
+    assert.equal(saved().ttl_seconds, 1_800)
+    assert.equal(saved().machine_ttl_seconds, 172_800)
+
+    // 只写 ttl_seconds，且存量里已有 session_ttl_seconds：新键跟随。
+    await runtime.persistRoutingPatch({ sticky: { ttl_seconds: 3_600 } })
+    assert.equal(saved().ttl_seconds, 3_600)
+    assert.equal(saved().session_ttl_seconds, 3_600)
+
+    // 两个键同时写：各取各的，不互相覆盖（UI 保存两键相等，API 调用方可以让它们分叉）。
+    await runtime.persistRoutingPatch({ sticky: { ttl_seconds: 7_200, session_ttl_seconds: 900 } })
+    assert.equal(saved().ttl_seconds, 7_200)
+    assert.equal(saved().session_ttl_seconds, 900)
+
+    // 与 TTL 无关的补丁不碰这两个键。
+    await runtime.persistRoutingPatch({ sticky: { enabled: false } })
+    assert.equal(saved().ttl_seconds, 7_200)
+    assert.equal(saved().session_ttl_seconds, 900)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('persistRoutingPatch only mirrors ttl_seconds into session_ttl_seconds when the new key already exists', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-sticky-legacy-'))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { concurrency: {}, tiers: {}, sticky: { enabled: true } }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    await runtime.persistRoutingPatch({ sticky: { ttl_seconds: 3_600 } })
+    const sticky = JSON.parse(fs.readFileSync(routingFile, 'utf8')).sticky
+    assert.equal(sticky.ttl_seconds, 3_600)
+    assert.equal(Object.hasOwn(sticky, 'session_ttl_seconds'), false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('loadRoutingConfig normalizes a missing or invalid vm section', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-vm-load-'))
   const file = path.join(root, 'routing.json')
@@ -909,6 +964,29 @@ test('PUT /api/panel/routing rejects an invalid vm patch before persist', async 
   assert.equal(response.status, 400)
   assert.equal(response.body?.error?.code, 'invalid_vm_config')
   assert.match(response.body?.error?.message, /memory/)
+})
+
+test('CRAG audit retention persists in routing and in the next kernel launch configuration', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-audit-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const vmId = 'vm-crag'
+  const slotDir = path.join(root, 'vms', vmId)
+  fs.mkdirSync(path.join(slotDir, 'run'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', `${vmId}.json`),
+    JSON.stringify({ id: vmId, dataplane: 'crag', status: 'stopped' }),
+  )
+  const routingConfig = { concurrency: {}, tiers: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const runtime = persistHarness(root, routingFile, routingConfig)
+  await runtime.persistRoutingPatch({ telemetry: { audit_retention_days: 30 } })
+  const saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+  const kernel = JSON.parse(fs.readFileSync(path.join(slotDir, 'run', 'kernel.json'), 'utf8'))
+  assert.equal(saved.telemetry.audit_retention_days, 30)
+  assert.equal(kernel.telemetry.audit_retention_days, 30)
+  const publicRouting = await buildRouting({ routingConfig: saved, stickyRouter: { stats: () => ({}) } })
+  assert.equal(publicRouting.data.telemetry.audit_retention_days, 30)
 })
 
 test('PUT /api/panel/routing returns telemetry publication failures to the panel', async () => {
@@ -1073,8 +1151,9 @@ test('daily_session_gate: loadRoutingConfig normalizes, persistRoutingPatch deep
   assert.deepEqual(built.data.quota.daily_session_gate, loaded.quota.daily_session_gate)
 
   // 2. persistRoutingPatch deep-merges partial daily_session_gate patches and reloads dailySessionGate
-  const { db, close } = await openTestDatabase()
-  t.after(close)
+  const testDb = await openTestDatabase({ prefix: 'routing_daily_gate' })
+  t.after(() => testDb.close())
+  const db = testDb.db
   let routingConfig = loaded
   const dailySessionGate = createDailySessionGate({ getRoutingConfig: () => routingConfig, db })
   const runtime = createRoutingRuntime({
@@ -1213,8 +1292,9 @@ test('PATCH /api/panel/vms/:id daily_session_limit override (null/0/N, Codex for
   fs.writeFileSync(path.join(root, 'vms', 'vm-claude-1.json'), JSON.stringify(claudeVm))
   fs.writeFileSync(path.join(root, 'vms', 'vm-codex-1.json'), JSON.stringify(codexVm))
 
-  const { db, close } = await openTestDatabase()
-  t.after(close)
+  const testDb = await openTestDatabase({ prefix: 'routing_daily_gate_detail' })
+  t.after(() => testDb.close())
+  const db = testDb.db
 
   const routingConfig = {
     quota: {
@@ -1530,7 +1610,8 @@ test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine
   const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-pg2-init-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const { db, close } = await openTestDatabase({ global: true })
+  const testDb = await openTestDatabase({ prefix: 'routing_pg2_init', global: true })
+  const db = testDb.db
   const quota = new AccountQuota({ db })
   const origEngine = db.engine
   let attemptsCleanupRan = false
@@ -1556,7 +1637,7 @@ test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine
     db.engine = origEngine
     ctx.poolScheduler?.stopMaintenance()
     await ctx.poolScheduler?.maintenanceFlight
-    await close()
+    await testDb.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -1577,7 +1658,8 @@ test('issue #2201: PoolScheduler.startMaintenance defers initial tick and initPo
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-2201-maint-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const { db, close } = await openTestDatabase({ global: true })
+  const testDb = await openTestDatabase({ prefix: 'routing_2201_maint', global: true })
+  const db = testDb.db
   const quota = new AccountQuota({ db })
   const origEngine = db.engine
   const schedulers = []
@@ -1587,7 +1669,7 @@ test('issue #2201: PoolScheduler.startMaintenance defers initial tick and initPo
       s?.stopMaintenance?.()
       await s?.maintenanceFlight
     }
-    await close()
+    await testDb.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 

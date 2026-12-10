@@ -49,14 +49,36 @@ function normalizeProviderAttemptId(value) {
   return null
 }
 
+function normalizeAttemptInt(value, { nonNegative = false } = {}) {
+  if (value == null || value === '') return null
+  if (typeof value === 'bigint') {
+    const n = Number(value)
+    if (!Number.isFinite(n)) return null
+    return nonNegative && n < 0 ? 0 : n
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null
+    const n = Math.round(value)
+    return nonNegative && n < 0 ? 0 : n
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed || !/^-?\d+(\.\d+)?$/.test(trimmed)) return null
+    const n = Math.round(Number(trimmed))
+    if (!Number.isFinite(n)) return null
+    return nonNegative && n < 0 ? 0 : n
+  }
+  return null
+}
+
 /** Tenants can read these rows: selection_notes_json names other accounts, so it stays in the database. */
 export function rowToAttempt(row) {
   if (!row) return null
   const errorDetails = parse(row.error_details_json)
   return {
-    id: row.id,
+    id: normalizeAttemptInt(row.id),
     request_id: row.request_id,
-    attempt_no: row.attempt_no,
+    attempt_no: normalizeAttemptInt(row.attempt_no),
     vm_id: row.vm_id,
     account_id: row.account_id,
     source_account_id: row.source_account_id,
@@ -66,15 +88,15 @@ export function rowToAttempt(row) {
     selection_reason: row.selection_reason,
     started_at: row.started_at,
     completed_at: row.completed_at,
-    upstream_status: row.upstream_status,
+    upstream_status: normalizeAttemptInt(row.upstream_status),
     error_scope: row.error_scope,
     error_code: row.error_code ?? null,
     error_message: row.error_message,
     upstream_type: row.upstream_type ?? errorDetails?.upstream_type ?? null,
     error_details: errorDetails,
     action: row.action,
-    cooldown_until: row.cooldown_until,
-    downstream_committed: !!row.downstream_committed,
+    cooldown_until: normalizeCooldownUntilMs(row.cooldown_until),
+    downstream_committed: row.downstream_committed === true || Number(row.downstream_committed) === 1,
     terminal_state: row.terminal_state,
     usage: parse(row.usage_json),
     hop_request_id: row.hop_request_id ?? null,
@@ -82,11 +104,11 @@ export function rowToAttempt(row) {
     provider_turn_id: row.provider_turn_id ?? null,
     provider_attempt_id: normalizeProviderAttemptId(row.provider_attempt_id),
     provider_request_id: row.provider_request_id ?? null,
-    wait_ms: row.wait_ms,
-    queue_wait_ms: row.queue_wait_ms,
-    scheduling_ms: row.scheduling_ms,
-    ttft_ms: row.ttft_ms,
-    latency_ms: row.latency_ms,
+    wait_ms: normalizeAttemptInt(row.wait_ms, { nonNegative: true }),
+    queue_wait_ms: normalizeAttemptInt(row.queue_wait_ms, { nonNegative: true }),
+    scheduling_ms: normalizeAttemptInt(row.scheduling_ms, { nonNegative: true }),
+    ttft_ms: normalizeAttemptInt(row.ttft_ms, { nonNegative: true }),
+    latency_ms: normalizeAttemptInt(row.latency_ms, { nonNegative: true }),
   }
 }
 
@@ -106,6 +128,42 @@ export class RequestAttemptsRepo {
         hop_request_id, provider_run_id, provider_turn_id, provider_attempt_id, provider_request_id,
         source_account_id, source_vm_id, source_email, selection_notes_json
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (request_id, attempt_no) DO UPDATE SET
+        vm_id = COALESCE(excluded.vm_id, request_attempts.vm_id),
+        account_id = COALESCE(excluded.account_id, request_attempts.account_id),
+        model = COALESCE(excluded.model, request_attempts.model),
+        selection_reason = COALESCE(excluded.selection_reason, request_attempts.selection_reason),
+        source_account_id = COALESCE(excluded.source_account_id, request_attempts.source_account_id),
+        source_vm_id = COALESCE(excluded.source_vm_id, request_attempts.source_vm_id),
+        source_email = COALESCE(excluded.source_email, request_attempts.source_email),
+        selection_notes_json = COALESCE(excluded.selection_notes_json, request_attempts.selection_notes_json),
+        completed_at = COALESCE(excluded.completed_at, request_attempts.completed_at),
+        upstream_status = COALESCE(excluded.upstream_status, request_attempts.upstream_status),
+        error_scope = COALESCE(excluded.error_scope, request_attempts.error_scope),
+        action = COALESCE(excluded.action, request_attempts.action),
+        cooldown_until = COALESCE(excluded.cooldown_until, request_attempts.cooldown_until),
+        downstream_committed = CASE
+          WHEN excluded.downstream_committed > request_attempts.downstream_committed THEN excluded.downstream_committed
+          ELSE request_attempts.downstream_committed
+        END,
+        terminal_state = CASE
+          WHEN excluded.terminal_state IS NOT NULL AND excluded.terminal_state <> 'started' THEN excluded.terminal_state
+          ELSE COALESCE(request_attempts.terminal_state, excluded.terminal_state)
+        END,
+        usage_json = COALESCE(excluded.usage_json, request_attempts.usage_json),
+        wait_ms = COALESCE(excluded.wait_ms, request_attempts.wait_ms),
+        ttft_ms = COALESCE(excluded.ttft_ms, request_attempts.ttft_ms),
+        latency_ms = COALESCE(excluded.latency_ms, request_attempts.latency_ms),
+        queue_wait_ms = COALESCE(excluded.queue_wait_ms, request_attempts.queue_wait_ms),
+        scheduling_ms = COALESCE(excluded.scheduling_ms, request_attempts.scheduling_ms),
+        error_code = COALESCE(excluded.error_code, request_attempts.error_code),
+        upstream_type = COALESCE(excluded.upstream_type, request_attempts.upstream_type),
+        error_details_json = COALESCE(excluded.error_details_json, request_attempts.error_details_json),
+        hop_request_id = COALESCE(excluded.hop_request_id, request_attempts.hop_request_id),
+        provider_run_id = COALESCE(excluded.provider_run_id, request_attempts.provider_run_id),
+        provider_turn_id = COALESCE(excluded.provider_turn_id, request_attempts.provider_turn_id),
+        provider_attempt_id = COALESCE(excluded.provider_attempt_id, request_attempts.provider_attempt_id),
+        provider_request_id = COALESCE(excluded.provider_request_id, request_attempts.provider_request_id)
     `)
     this._complete = db.prepare(`
       UPDATE request_attempts SET
@@ -154,6 +212,11 @@ export class RequestAttemptsRepo {
     schedulingMs = null,
     hopRequestId = null,
   }) {
+    const safeAttemptNo = normalizeAttemptInt(attemptNo)
+    if (!requestId || safeAttemptNo == null) return null
+    const safeWaitMs = normalizeAttemptInt(waitMs, { nonNegative: true }) ?? 0
+    const safeQueueWaitMs = normalizeAttemptInt(queueWaitMs, { nonNegative: true })
+    const safeSchedulingMs = normalizeAttemptInt(schedulingMs, { nonNegative: true })
     const startedAt = new Date().toISOString()
     const safeHopRequestId = correlationIdForLog(hopRequestId)
     const notesJson = Array.isArray(selectionNotes) && selectionNotes.length > 0 ? JSON.stringify(selectionNotes) : null
@@ -161,7 +224,7 @@ export class RequestAttemptsRepo {
     if (pgWriter) {
       pgWriter.enqueueAttempt({
         request_id: requestId,
-        attempt_no: attemptNo,
+        attempt_no: safeAttemptNo,
         vm_id: vmId ?? null,
         account_id: accountId ?? null,
         source_account_id: sourceAccountId,
@@ -179,11 +242,11 @@ export class RequestAttemptsRepo {
         downstream_committed: 0,
         terminal_state: 'started',
         usage_json: null,
-        wait_ms: waitMs ?? 0,
+        wait_ms: safeWaitMs,
         ttft_ms: null,
         latency_ms: null,
-        queue_wait_ms: queueWaitMs,
-        scheduling_ms: schedulingMs,
+        queue_wait_ms: safeQueueWaitMs,
+        scheduling_ms: safeSchedulingMs,
         error_code: null,
         upstream_type: null,
         error_details_json: null,
@@ -198,7 +261,7 @@ export class RequestAttemptsRepo {
     const write = () => {
       this._insert.run(
         requestId,
-        attemptNo,
+        safeAttemptNo,
         vmId ?? null,
         accountId ?? null,
         model ?? null,
@@ -212,11 +275,11 @@ export class RequestAttemptsRepo {
         0,
         'started',
         null,
-        waitMs ?? 0,
+        safeWaitMs,
         null,
         null,
-        queueWaitMs,
-        schedulingMs,
+        safeQueueWaitMs,
+        safeSchedulingMs,
         null,
         null,
         null,
@@ -236,15 +299,20 @@ export class RequestAttemptsRepo {
       return null
     }
     write()
-    return this.list(requestId).find((item) => item.attempt_no === attemptNo) || null
+    return this.list(requestId).find((item) => item.attempt_no === safeAttemptNo) || null
   }
 
   complete(requestId, attemptNo, result = {}) {
+    const safeAttemptNo = normalizeAttemptInt(attemptNo)
+    if (!requestId || safeAttemptNo == null) return null
+    const safeUpstreamStatus = normalizeAttemptInt(result.upstreamStatus)
+    const safeTtftMs = normalizeAttemptInt(result.ttftMs, { nonNegative: true })
+    const safeLatencyMs = normalizeAttemptInt(result.latencyMs, { nonNegative: true })
     const completedAt = new Date().toISOString()
     const errorCode = sanitizeErrorToken(result.errorCode, 128)
     const upstreamType = sanitizeErrorToken(result.upstreamType ?? result.errorDetails?.upstream_type, 128)
     const errorDetails = sanitizeErrorDetailsForLog(result.errorDetails, {
-      status: result.upstreamStatus ?? null,
+      status: safeUpstreamStatus,
       upstreamType,
     })
     const hopRequestId = correlationIdForLog(result.hopRequestId)
@@ -265,17 +333,17 @@ export class RequestAttemptsRepo {
     if (pgWriter) {
       pgWriter.enqueueAttempt({
         request_id: requestId,
-        attempt_no: attemptNo,
+        attempt_no: safeAttemptNo,
         completed_at: completedAt,
-        upstream_status: result.upstreamStatus ?? null,
+        upstream_status: safeUpstreamStatus,
         error_scope: result.errorScope ?? null,
         action: result.action ?? null,
         cooldown_until: cooldownUntil,
         downstream_committed: result.downstreamCommitted ? 1 : 0,
         terminal_state: result.terminalState ?? null,
         usage_json: usageJson,
-        ttft_ms: result.ttftMs ?? null,
-        latency_ms: result.latencyMs ?? null,
+        ttft_ms: safeTtftMs,
+        latency_ms: safeLatencyMs,
         error_code: errorCode,
         upstream_type: upstreamType,
         error_details_json: errorDetailsJson,
@@ -290,15 +358,15 @@ export class RequestAttemptsRepo {
     const write = () => {
       this._complete.run(
         completedAt,
-        result.upstreamStatus ?? null,
+        safeUpstreamStatus,
         result.errorScope ?? null,
         result.action ?? null,
         cooldownUntil,
         result.downstreamCommitted ? 1 : 0,
         result.terminalState ?? null,
         usageJson,
-        result.ttftMs ?? null,
-        result.latencyMs ?? null,
+        safeTtftMs,
+        safeLatencyMs,
         errorCode,
         result.errorMessage ? String(result.errorMessage).slice(0, 300) : null,
         upstreamType,
@@ -309,7 +377,7 @@ export class RequestAttemptsRepo {
         providerAttemptId,
         providerRequestId,
         requestId,
-        attemptNo,
+        safeAttemptNo,
       )
     }
     if (writeBehindArmed()) {
@@ -317,16 +385,31 @@ export class RequestAttemptsRepo {
       return null
     }
     write()
-    return this.list(requestId).find((item) => item.attempt_no === attemptNo) || null
+    return this.list(requestId).find((item) => item.attempt_no === safeAttemptNo) || null
   }
 
   /** Single-shot attempt upsert (accepts snake_case or camelCase fields). */
   record(attempt = {}) {
     if (!attempt || typeof attempt !== 'object') return null
     const requestId = attempt.request_id ?? attempt.requestId
-    const attemptNo = attempt.attempt_no ?? attempt.attemptNo
+    const attemptNo = normalizeAttemptInt(attempt.attempt_no ?? attempt.attemptNo)
     if (!requestId || attemptNo == null) return null
-
+    const safeUpstreamStatus = normalizeAttemptInt(attempt.upstream_status ?? attempt.upstreamStatus)
+    const safeWaitMs = normalizeAttemptInt(attempt.wait_ms ?? attempt.waitMs, { nonNegative: true })
+    const safeTtftMs = normalizeAttemptInt(attempt.ttft_ms ?? attempt.ttftMs, { nonNegative: true })
+    const safeLatencyMs = normalizeAttemptInt(attempt.latency_ms ?? attempt.latencyMs, { nonNegative: true })
+    const safeQueueWaitMs = normalizeAttemptInt(attempt.queue_wait_ms ?? attempt.queueWaitMs, { nonNegative: true })
+    const safeSchedulingMs = normalizeAttemptInt(attempt.scheduling_ms ?? attempt.schedulingMs, { nonNegative: true })
+    const rawSelectionNotes =
+      attempt.selection_notes_json !== undefined
+        ? attempt.selection_notes_json
+        : (attempt.selection_notes ?? attempt.selectionNotes)
+    const selectionNotesJson =
+      typeof rawSelectionNotes === 'string'
+        ? rawSelectionNotes || null
+        : Array.isArray(rawSelectionNotes) && rawSelectionNotes.length > 0
+          ? JSON.stringify(rawSelectionNotes)
+          : null
     const startedAt = attempt.started_at ?? attempt.startedAt ?? new Date().toISOString()
     const completedAt = attempt.completed_at ?? attempt.completedAt ?? null
     const errorCode = sanitizeErrorToken(attempt.error_code ?? attempt.errorCode, 128)
@@ -336,7 +419,7 @@ export class RequestAttemptsRepo {
       128,
     )
     const errorDetails = sanitizeErrorDetailsForLog(rawErrDetails, {
-      status: attempt.upstream_status ?? attempt.upstreamStatus ?? null,
+      status: safeUpstreamStatus,
       upstreamType,
     })
     const hopRequestId = correlationIdForLog(attempt.hop_request_id ?? attempt.hopRequestId)
@@ -362,7 +445,6 @@ export class RequestAttemptsRepo {
     const sourceAccountId = attempt.source_account_id ?? attempt.sourceAccountId ?? null
     const sourceVmId = attempt.source_vm_id ?? attempt.sourceVmId ?? null
     const sourceEmail = attempt.source_email ?? attempt.sourceEmail ?? null
-    const notesJson = attempt.selection_notes_json ?? null
     const pgWriter = this._activePgLogWriter()
     if (pgWriter) {
       pgWriter.enqueueAttempt({
@@ -371,25 +453,25 @@ export class RequestAttemptsRepo {
         source_account_id: sourceAccountId,
         source_vm_id: sourceVmId,
         source_email: sourceEmail,
-        selection_notes_json: notesJson,
         vm_id: attempt.vm_id ?? attempt.vmId ?? null,
         account_id: attempt.account_id ?? attempt.accountId ?? null,
         model: attempt.model ?? null,
         selection_reason: attempt.selection_reason ?? attempt.selectionReason ?? null,
+        selection_notes_json: selectionNotesJson,
         started_at: startedAt,
         completed_at: completedAt,
-        upstream_status: attempt.upstream_status ?? attempt.upstreamStatus ?? null,
+        upstream_status: safeUpstreamStatus,
         error_scope: attempt.error_scope ?? attempt.errorScope ?? null,
         action: attempt.action ?? null,
         cooldown_until: cooldownUntil,
         downstream_committed: (attempt.downstream_committed ?? attempt.downstreamCommitted) ? 1 : 0,
         terminal_state: attempt.terminal_state ?? attempt.terminalState ?? 'started',
         usage_json: usageJson,
-        wait_ms: attempt.wait_ms ?? attempt.waitMs ?? 0,
-        ttft_ms: attempt.ttft_ms ?? attempt.ttftMs ?? null,
-        latency_ms: attempt.latency_ms ?? attempt.latencyMs ?? null,
-        queue_wait_ms: attempt.queue_wait_ms ?? attempt.queueWaitMs ?? null,
-        scheduling_ms: attempt.scheduling_ms ?? attempt.schedulingMs ?? null,
+        wait_ms: safeWaitMs,
+        ttft_ms: safeTtftMs,
+        latency_ms: safeLatencyMs,
+        queue_wait_ms: safeQueueWaitMs,
+        scheduling_ms: safeSchedulingMs,
         error_code: errorCode,
         upstream_type: upstreamType,
         error_details_json: errorDetailsJson,
@@ -412,18 +494,18 @@ export class RequestAttemptsRepo {
         attempt.selection_reason ?? attempt.selectionReason ?? null,
         startedAt,
         completedAt,
-        attempt.upstream_status ?? attempt.upstreamStatus ?? null,
+        safeUpstreamStatus,
         attempt.error_scope ?? attempt.errorScope ?? null,
         attempt.action ?? null,
         cooldownUntil,
         (attempt.downstream_committed ?? attempt.downstreamCommitted) ? 1 : 0,
         attempt.terminal_state ?? attempt.terminalState ?? 'started',
         usageJson,
-        attempt.wait_ms ?? attempt.waitMs ?? 0,
-        attempt.ttft_ms ?? attempt.ttftMs ?? null,
-        attempt.latency_ms ?? attempt.latencyMs ?? null,
-        attempt.queue_wait_ms ?? attempt.queueWaitMs ?? null,
-        attempt.scheduling_ms ?? attempt.schedulingMs ?? null,
+        safeWaitMs,
+        safeTtftMs,
+        safeLatencyMs,
+        safeQueueWaitMs,
+        safeSchedulingMs,
         errorCode,
         upstreamType,
         errorDetailsJson,
@@ -435,7 +517,7 @@ export class RequestAttemptsRepo {
         sourceAccountId,
         sourceVmId,
         sourceEmail,
-        notesJson,
+        selectionNotesJson,
       )
     }
     if (writeBehindArmed()) {
@@ -443,7 +525,7 @@ export class RequestAttemptsRepo {
       return null
     }
     write()
-    return this.list(requestId).find((item) => item.attempt_no === Number(attemptNo)) || null
+    return this.list(requestId).find((item) => item.attempt_no === attemptNo) || null
   }
 
   list(requestId) {
