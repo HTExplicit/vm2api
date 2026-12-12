@@ -15,7 +15,7 @@ import nodeFetch, { Response } from 'node-fetch'
 import { CodexSiwcService, SIWC_REDIRECT_URI, SIWC_RESOURCE } from '../../src/lib/oauth/codex-siwc.mjs'
 import { createNodeEgressSocks, startNodeEgressSocks, stopNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
-import { CODEX_SEARCH_URL } from '../../src/lib/protocol/codex-models.mjs'
+import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL, CODEX_SEARCH_URL } from '../../src/lib/protocol/codex-models.mjs'
 import {
   resetGptModelPolicy,
   saveGptModelPolicy,
@@ -24,6 +24,7 @@ import {
 import { openAIAccountHold, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { summarizeVm, getVm, listVms, persistCodexUsage } from '../../src/lib/vm/vm-registry.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 import { codexCredentialPath, readCodexAccounts, writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 import { writeCodexSiwc } from '../../src/lib/vm/codex-siwc-store.mjs'
 import { resolveTestModels, runVmTestChat } from '../../src/lib/admin/vm-test-chat.mjs'
@@ -754,25 +755,108 @@ test('the node local-exit forwarder is used for bind, catalog and inference', as
   assert.ok(f.hits.every(({ exit }) => exit.proxyUrl === forwarder.url('node-a')))
 })
 
-test('unsupported tools and standalone images never use either credential on a pinned SIWC slot', async (t) => {
+test('embedded image_generation stays on SIWC and never falls back to OAuth', async (t) => {
   const f = fixture(t)
   await f.bind()
   const result = await infer(f, 'openai.responses', { input: 'hello', tools: [{ type: 'image_generation' }] })
   assert.equal(result.status, 400)
   assert.equal(result.payload.error.code, 'siwc_unsupported_capability')
-  const answer = await handleCodexImages({
-    req: { headers: { 'x-kin-vm': f.vm.id }, apiKeyKind: 'master' },
+  assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 0)
+})
+
+async function imagesOnSlot(f, { pin, kind = 'generations', schedulerRuntime, fetchImpl } = {}) {
+  const logBag = {}
+  const response = await handleCodexImages({
+    schedulerRuntime: schedulerRuntime || createMockSchedulerRuntime({ projectRoot: f.root }),
+    req: { headers: pin ? { 'x-kin-vm': pin } : {}, apiKeyKind: 'master' },
     res: {},
     json: (_res, status, payload) => ({ status, payload }),
-    body: { model },
-    kind: 'generations',
+    body: { model: 'gpt-image-2', prompt: 'a cat' },
+    kind,
     projectRoot: f.root,
-    stats: { errors: 0 },
-    logBag: {},
-    ops: { postCodexJson: () => assert.fail('ordinary image hop') },
+    stats: { requests: 0, errors: 0, by_route: {} },
+    logBag,
+    ops: { fetchImpl: fetchImpl || (() => assert.fail('unexpected image hop')) },
   })
-  assert.equal(answer.payload.error.code, 'siwc_unsupported_capability')
-  assert.equal(f.hits.filter(({ url }) => url.endsWith('/responses')).length, 0)
+  return { ...response, logBag }
+}
+
+test('standalone Images use the selected slot OAuth for automatic generations and pinned edits with SIWC enabled', async (t) => {
+  const f = fixture(t, { codex: { plan_type: 'pro' } })
+  await f.bind()
+  const before = f.siwc.read(f.vm.id)
+  const calls = []
+  const fetchImpl = async (url, { headers }) => {
+    calls.push([url, headers.authorization, headers['chatgpt-account-id']])
+    return jsonResponse({ data: [] })
+  }
+  for (const options of [{}, { pin: f.vm.id, kind: 'edits' }]) {
+    const result = await imagesOnSlot(f, { ...options, fetchImpl })
+    assert.equal(result.status, 200, JSON.stringify(result.payload))
+    assert.equal(result.logBag.vm_id, f.vm.id)
+    assert.equal(result.logBag.via, 'codex-images')
+  }
+  assert.deepEqual(calls, [CODEX_IMAGE_GENERATIONS_URL, CODEX_IMAGE_EDITS_URL].map((url) =>
+    [url, 'Bearer ordinary-access-' + f.vm.id, 'workspace-' + f.vm.id]))
+  assert.deepEqual(f.siwc.read(f.vm.id), before)
+})
+
+test('standalone Images enforce the slot allowlist, Free exclusion and OAuth availability with SIWC enabled', async (t) => {
+  const blocked = fixture(t, { policy: { allowed_models: [model] } })
+  await blocked.bind()
+  const free = fixture(t, { codex: { plan_type: 'free' } })
+  await free.bind()
+  assert.equal((await imagesOnSlot(blocked)).payload.error.code, 'model_not_allowed')
+  assert.equal((await imagesOnSlot(blocked, { pin: blocked.vm.id })).payload.error.code, 'model_not_allowed')
+  assert.equal((await imagesOnSlot(free)).payload.error.code, 'image_generation_unavailable')
+  slot(free.root, 'other-paid', { codex: { plan_type: 'pro' } })
+  assert.equal((await imagesOnSlot(free, { pin: free.vm.id })).payload.error.code, 'image_generation_unavailable')
+  const f = fixture(t)
+  await f.bind()
+  const [account] = readCodexAccounts(f.root, f.vm.id)
+  writeCodexAccounts(f.root, f.vm.id, [{ ...account, access_token: '', refresh_token: '' }])
+  assert.equal((await imagesOnSlot(f, { pin: f.vm.id })).payload.error.code, 'credential_blocked')
+  slot(f.root, 'other-free', { codex: { plan_type: 'free' } })
+  assert.equal((await imagesOnSlot(f)).status, 503)
+})
+
+test('Rust can select a paid SIWC slot for standalone Images without an image model in the SIWC catalog', {
+  skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
+}, async (t) => {
+  const f = fixture(t, { codex: { plan_type: 'pro' } })
+  await f.bind()
+  const rt = rustScheduler(f)
+  try {
+    await rt.start({ waitMs: 5000, startLoops: false })
+    const result = await imagesOnSlot(f, { schedulerRuntime: rt, fetchImpl: async () => jsonResponse({ data: [] }) })
+    assert.equal(result.status, 200, JSON.stringify(result.payload))
+    assert.equal(result.logBag.vm_id, f.vm.id)
+  } finally {
+    await rt.shutdown({ drain: false, stopProcess: true })
+  }
+})
+
+test('pool exhaustion records reason counts without exposing scheduler details', async (t) => {
+  const f = fixture(t)
+  const result = await infer(f, 'openai.responses', { input: 'hello' }, {
+    pin: null,
+    schedulerRuntime: {
+      async acquireNode() {
+        throw new SchedulerApiError({
+          status: 503, code: 'pool_exhausted',
+          explain: { excluded: [
+            { node: 'private-node', reason: 'quota_exhausted', detail: 'internal detail' },
+            { node: 'another', reason: 'quota_exhausted' },
+            { node: 'busy', reason: 'capacity_full' },
+          ] },
+        })
+      },
+    },
+  })
+  assert.equal(result.status, 503)
+  assert.deepEqual(result.logBag.failure_diagnostics.schedulerExcluded, { quota_exhausted: 2, capacity_full: 1 })
+  assert.doesNotMatch(JSON.stringify([result.payload, result.logBag.failure_diagnostics]), /private-node|internal detail/)
+  assert.equal(result.payload.error.code, 'pool_exhausted')
 })
 
 async function searchOnSlot(f, { pin, key, model = 'gpt-6.1-sol', fetchImpl = () => assert.fail('unexpected search hop'), refresh } = {}) {
@@ -2569,7 +2653,43 @@ test('SIWC wire never resends an accepted create after the peer disappears befor
     assert.equal(upstream.requests.length, 1)
     assert.equal(backup.length, 0)
     assert.equal(logs.at(-1).attempt_count, 1)
+    assert.equal(logs.at(-1).failure_diagnostics.transport.closeCode, 1006)
     assert.equal((await wsTurn(client, { model, input: 'new turn' })).at(-1).response.id, 'resp_next')
+  } finally {
+    client.terminate()
+  }
+})
+
+test('SIWC wire close after output records the close code and last event without replaying the turn', {
+  timeout: 8000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i, socket) => {
+    if (i !== 2) return [completion('resp_' + i)]
+    setImmediate(() => socket.close(1011, 'private close detail'))
+    return [
+      { type: 'response.created', response: { id: 'resp_2' } },
+      { type: 'response.output_text.delta', sequence_number: 2, delta: 'partial text' },
+    ]
+  })
+  const logs = []
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', logs }))
+  try {
+    await wsTurn(client, { model, input: 'first' })
+    const frames = await wsTurn(client, { model, previous_response_id: 'resp_1', input: 'next' })
+    assert.deepEqual(frames.map((e) => e.type), ['response.created', 'response.output_text.delta', 'response.failed'])
+    assert.equal(frames.at(-1).response.error.code, 'siwc_upstream_stream_incomplete')
+    assert.equal(upstream.requests.length, 2)
+    const diag = logs.at(-1).failure_diagnostics
+    assert.equal(diag.responseCommitted, true)
+    assert.equal(diag.transport.connectionReused, true)
+    assert.equal(diag.transport.closeCode, 1011)
+    assert.equal(diag.lastEventType, 'response.output_text.delta')
+    assert.ok(diag.lastEventAgoMs >= 0)
+    assert.doesNotMatch(JSON.stringify(diag), /private close detail|partial text/)
+    assert.equal((await wsTurn(client, { model, input: 'restart' })).at(-1).response.id, 'resp_3')
+    assert.equal(upstream.upgrades.length, 2)
   } finally {
     client.terminate()
   }

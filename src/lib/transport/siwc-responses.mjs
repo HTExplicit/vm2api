@@ -216,6 +216,8 @@ function createEventReader({ collaboration, timing, armIdle, headers, rejectAcce
   turn.line = async (line, receivedAt, event = parseSseDataLine(line)) => {
     armIdle()
     if (!event) return
+    turn.lastEventType = event.type
+    turn.lastEventAt = receivedAt
     if (collaboration && restoreSiwcCollaboration(event, collaboration)) line = 'data: ' + JSON.stringify(event)
     const requestId = event.headers?.['x-request-id'] ?? event.headers?.['X-Request-Id']
     if (requestId && !headers['x-request-id']) headers['x-request-id'] = requestId
@@ -438,7 +440,7 @@ export async function streamSiwcResponses({
           const restorer = startTurn()
           const doneItems = new Map()
           let output
-          await wsSession.readTurn(
+          const closeCode = await wsSession.readTurn(
             socket,
             frame.wire,
             combined,
@@ -458,6 +460,7 @@ export async function streamSiwcResponses({
               return turn.line(await restorer.line(line), at)
             },
           )
+          if (!turn.terminal && closeCode != null) transport.closeCode = closeCode
           if (!turn.terminal && restorer) {
             for (const line of restorer.finish()) await turn.line(line, Date.now())
           }
@@ -537,6 +540,8 @@ export async function streamSiwcResponses({
       turn.terminal ||
         failure(502, 'siwc_upstream_stream_incomplete', 'SIWC 响应在终止事件前断开。', {
           committed: turn.committed,
+          lastEventType: turn.lastEventType,
+          lastEventAgoMs: turn.lastEventAt == null ? null : Math.max(0, Date.now() - turn.lastEventAt),
           responseId: turn.responseId,
           nextSequence: turn.nextSequence,
           upstreamSent,

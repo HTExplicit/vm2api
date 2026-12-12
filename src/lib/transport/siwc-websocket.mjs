@@ -32,15 +32,17 @@ export class SiwcResponsesSocket {
       headers: { ...headers, 'OpenAI-Beta': 'responses_websockets=2026-02-06' },
     })
     this.socket = socket
-    this.binding = {
+    const binding = {
       exit,
       revision: credential.revision,
       token: credential.access_token,
       sessionId: headers.session_id,
     }
+    this.binding = binding
     // An idle peer can reset the connection between turns.
     socket.on('error', () => {})
-    socket.once('close', () => {
+    socket.once('close', (code) => {
+      binding.closeCode = code
       if (this.socket === socket) this.close()
     })
     const { promise, resolve, reject } = Promise.withResolvers()
@@ -117,6 +119,7 @@ export class SiwcResponsesSocket {
   async readTurn(socket, wire, signal, onSend, onMessage) {
     signal.throwIfAborted()
     if (socket.readyState !== WebSocket.OPEN) throw new Error('SIWC WebSocket closed before send')
+    const binding = this.binding
     const messages = on(socket, 'message', { signal, close: ['close'], highWaterMark: 32, lowWaterMark: 8 })
     try {
       const payload = JSON.stringify(wire)
@@ -128,6 +131,7 @@ export class SiwcResponsesSocket {
         if (binary) throw new Error('SIWC returned a binary Responses frame')
         if ((await onMessage(data.toString(), Date.now())) === false) break
       }
+      return binding.closeCode
     } finally {
       await messages.return()
     }

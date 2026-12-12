@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { handleCodexImages } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { openAIAccountHold, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
@@ -130,15 +130,15 @@ async function images({ kind = 'generations', body, headers = {}, ops = {} } = {
   return { res, logBag, stats }
 }
 
-beforeEach(() => {
-  openDatabase({ dbPath: ':memory:' })
+beforeEach(async (t) => {
+  const pg = await openTestDatabase({ global: true })
+  t.after(() => pg.close())
+  resetOpenAIAccountRuntime()
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-images-'))
 })
 
 afterEach(() => {
-  closeDatabase()
-  loadGptModelPolicy({ force: true })
   fs.rmSync(root, { recursive: true, force: true })
 })
 
