@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type {
   JevProfile,
   PoolRole,
+  PromptMaskMode,
   ProviderScope,
   SchedulerPool,
   SchedulerPoolDraft,
+  SchedulerPoolMemberInput,
   SessionOverflowPolicy,
   SystemPromptMode,
   SystemPromptPreset,
 } from '@/types/panel-pools'
-import { Lock, Plus, X } from 'lucide-react'
+import { Lock, Plus, Search, Server, X } from 'lucide-react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -32,12 +36,18 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import {
   ZeroInjectConfirmDialog,
   ZeroInjectNotice,
 } from '@/features/system/zero-inject-warning'
+import { vmsListQueryOptions } from '@/features/vm/queries'
+import { buildCandidates } from './members-tab'
+import { PoolModelSelector } from './pool-model-selector'
 import {
   buildPoolPayload,
+  candidateMatchesProviderScope,
   CLIENT_SYSTEM_POLICY_LABELS,
   createDefaultPoolDraft,
   defaultSessionQueueTimeoutMs,
@@ -45,8 +55,10 @@ import {
   JEV_PROFILE_LABELS,
   MACHINE_TTL_MAX_SECONDS,
   MACHINE_TTL_MIN_SECONDS,
+  NODE_TYPE_LABELS,
   POOL_LOCKED_DEFAULTS,
   POOL_ROLE_LABELS,
+  PROMPT_MASK_MODE_LABELS,
   poolToDraft,
   PRESET_PLAN_TAGS,
   PROVIDER_SCOPE_LABELS,
@@ -117,17 +129,59 @@ export function PoolFormDialog({
   const [customTag, setCustomTag] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
+  const [selectedNodeKeys, setSelectedNodeKeys] = useState<string[]>([])
+  const [membersTouched, setMembersTouched] = useState(false)
+  const [memberSearch, setMemberSearch] = useState('')
+
+  const vmsQ = useQuery({ ...vmsListQueryOptions(), enabled: open })
+  const geminiQ = useQuery({ ...geminiInventoryOptions(), enabled: open })
+  const endpointsQ = useQuery({
+    ...apiEndpointsQueryOptions(),
+    enabled: open,
+  })
+
+  const candidates = useMemo(
+    () =>
+      buildCandidates(
+        vmsQ.data?.items || [],
+        geminiQ.data?.environments || [],
+        endpointsQ.data?.items || []
+      ),
+    [vmsQ.data?.items, geminiQ.data?.environments, endpointsQ.data?.items]
+  )
+
+  const platformCandidates = useMemo(
+    () =>
+      candidates.filter((c) =>
+        candidateMatchesProviderScope(c, draft.provider_scope)
+      ),
+    [candidates, draft.provider_scope]
+  )
+
+  const filteredCandidates = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase()
+    if (!q) return platformCandidates
+    return platformCandidates.filter((c) =>
+      `${c.name} ${c.node_id} ${c.email || ''}`.toLowerCase().includes(q)
+    )
+  }, [platformCandidates, memberSearch])
 
   useEffect(() => {
     if (!open) return
     setError(null)
     setCustomTag('')
     setZeroConfirmOpen(false)
+    setMemberSearch('')
+    setMembersTouched(false)
     if (mode === 'edit' && initial) {
       setDraft(poolToDraft(initial))
+      setSelectedNodeKeys(
+        (initial.members || []).map((m) => `${m.node_type}:${m.node_id}`)
+      )
       setSlugTouched(true)
     } else {
       setDraft(createDefaultPoolDraft(defaultOverridesRef.current))
+      setSelectedNodeKeys([])
       setSlugTouched(false)
     }
   }, [open, mode, initial])
@@ -153,12 +207,48 @@ export function PoolFormDialog({
         ? {
             system_prompt_mode: 'passthrough',
             system_prompt_text: '',
+            prompt_mask_mode: 'off',
             allow_cross_prompt_fallback: false,
           }
         : prev.system_prompt_mode === 'passthrough' && mode === 'create'
-          ? { system_prompt_mode: 'inherit_global' }
+          ? {
+              system_prompt_mode: 'inherit_global',
+              prompt_mask_mode: 'inherit',
+            }
           : {}),
     }))
+    if (candidates.length > 0 && selectedNodeKeys.length > 0) {
+      const validKeys = new Set(
+        candidates
+          .filter((c) => candidateMatchesProviderScope(c, next))
+          .map((c) => c.node_key)
+      )
+      const pruned = selectedNodeKeys.filter((k) => validKeys.has(k))
+      if (pruned.length !== selectedNodeKeys.length) {
+        setSelectedNodeKeys(pruned)
+        setMembersTouched(true)
+      }
+    }
+  }
+
+  const toggleMemberKey = (nodeKey: string) => {
+    setMembersTouched(true)
+    setSelectedNodeKeys((prev) =>
+      prev.includes(nodeKey)
+        ? prev.filter((k) => k !== nodeKey)
+        : [...prev, nodeKey]
+    )
+  }
+
+  const selectAllPlatformMembers = () => {
+    const allKeys = platformCandidates.map((c) => c.node_key)
+    setMembersTouched(true)
+    setSelectedNodeKeys((prev) => [...new Set([...prev, ...allKeys])])
+  }
+
+  const clearSelectedMembers = () => {
+    setMembersTouched(true)
+    setSelectedNodeKeys([])
   }
 
   const toggleTag = (tag: string) => {
@@ -184,6 +274,46 @@ export function PoolFormDialog({
   const submitPayload = () => {
     try {
       const payload = buildPoolPayload(draft)
+      if (mode === 'create' ? selectedNodeKeys.length > 0 : membersTouched) {
+        const existingMap = new Map(
+          (initial?.members || []).map((m) => [
+            `${m.node_type}:${m.node_id}`,
+            m,
+          ])
+        )
+        const candByKey = new Map(candidates.map((c) => [c.node_key, c]))
+        const members: SchedulerPoolMemberInput[] = selectedNodeKeys.map(
+          (key, idx) => {
+            const existing = existingMap.get(key)
+            if (existing) {
+              return {
+                node_type: existing.node_type,
+                node_id: existing.node_id,
+                enabled: existing.enabled !== false,
+                member_role: existing.member_role,
+                weight_tier_override: existing.weight_tier_override ?? null,
+                sub_weight_override: existing.sub_weight_override ?? null,
+                prompt_mask_override: existing.prompt_mask_override ?? null,
+                member_order: idx,
+              }
+            }
+            const cand = candByKey.get(key)
+            const [fallbackType, ...rest] = key.split(':')
+            return {
+              node_type: (cand?.node_type ||
+                fallbackType) as SchedulerPoolMemberInput['node_type'],
+              node_id: cand?.node_id || rest.join(':'),
+              enabled: true,
+              member_role: 'active',
+              weight_tier_override: null,
+              sub_weight_override: null,
+              prompt_mask_override: null,
+              member_order: idx,
+            }
+          }
+        )
+        payload.members = members
+      }
       setError(null)
       onSubmit(payload)
     } catch (e) {
@@ -205,400 +335,552 @@ export function PoolFormDialog({
 
   return (
     <>
-    <Dialog open={open} onOpenChange={(v) => !pending && onOpenChange(v)}>
-      <DialogContent className='flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-2xl'>
-        <DialogHeader>
-          <DialogTitle>
-            {mode === 'create'
-              ? '新建分组池'
-              : `编辑分组池 · ${initial?.name || initial?.id || ''}`}
-          </DialogTitle>
-          <DialogDescription>
-            全 Provider
-            分组池配置。默认启用「满了就换」（spill_immediately，零干等）与 1
-            周设备粘性 + 24 小时会话粘性。
-          </DialogDescription>
-        </DialogHeader>
+      <Dialog open={open} onOpenChange={(v) => !pending && onOpenChange(v)}>
+        <DialogContent className='flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-2xl'>
+          <DialogHeader>
+            <DialogTitle>
+              {mode === 'create'
+                ? '新建分组池'
+                : `编辑分组池 · ${initial?.name || initial?.id || ''}`}
+            </DialogTitle>
+            <DialogDescription>
+              全 Provider
+              分组池配置。默认启用「满了就换」（spill_immediately，零干等）与 1
+              周设备粘性 + 24 小时会话粘性。
+            </DialogDescription>
+          </DialogHeader>
 
-        <div className='min-h-0 flex-1 space-y-5 overflow-y-auto pr-1'>
-          {error ? (
-            <Alert variant='destructive'>
-              <AlertTitle>校验未通过</AlertTitle>
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
-          ) : null}
+          <div className='min-h-0 flex-1 space-y-5 overflow-y-auto pr-1'>
+            {error ? (
+              <Alert variant='destructive'>
+                <AlertTitle>校验未通过</AlertTitle>
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            ) : null}
 
-          <section className='grid gap-3 sm:grid-cols-2'>
-            <div className='space-y-1.5'>
-              <Label htmlFor='pool-form-name'>名称 *</Label>
-              <Input
-                id='pool-form-name'
-                placeholder='例如：Anthropic 官方提示词首选池'
-                value={draft.name}
-                disabled={pending}
-                onChange={(e) => {
-                  const name = e.target.value
-                  setDraft((prev) => ({
-                    ...prev,
-                    name,
-                    ...(slugTouched ? {} : { slug: slugifyPoolName(name) }),
-                  }))
-                }}
-              />
-            </div>
+            <section className='grid gap-3 sm:grid-cols-2'>
+              <div className='space-y-1.5'>
+                <Label htmlFor='pool-form-name'>名称 *</Label>
+                <Input
+                  id='pool-form-name'
+                  placeholder='例如：Anthropic 官方提示词首选池'
+                  value={draft.name}
+                  disabled={pending}
+                  onChange={(e) => {
+                    const name = e.target.value
+                    setDraft((prev) => ({
+                      ...prev,
+                      name,
+                      ...(slugTouched ? {} : { slug: slugifyPoolName(name) }),
+                    }))
+                  }}
+                />
+              </div>
 
-            <div className='space-y-1.5'>
-              <Label htmlFor='pool-form-slug'>Slug 标识</Label>
-              <Input
-                id='pool-form-slug'
-                placeholder='anthropic-official-primary'
-                className='font-mono text-xs'
-                value={draft.slug}
-                disabled={pending}
-                onChange={(e) => {
-                  setSlugTouched(true)
-                  setDraft((prev) => ({ ...prev, slug: e.target.value }))
-                }}
-              />
-            </div>
+              <div className='space-y-1.5'>
+                <Label htmlFor='pool-form-slug'>Slug 标识</Label>
+                <Input
+                  id='pool-form-slug'
+                  placeholder='anthropic-official-primary'
+                  className='font-mono text-xs'
+                  value={draft.slug}
+                  disabled={pending}
+                  onChange={(e) => {
+                    setSlugTouched(true)
+                    setDraft((prev) => ({ ...prev, slug: e.target.value }))
+                  }}
+                />
+              </div>
 
-            <div className='space-y-1.5'>
-              <Label htmlFor='pool-form-provider'>Provider 范围 *</Label>
-              <Select
-                value={draft.provider_scope}
-                disabled={pending}
+              <div className='space-y-1.5'>
+                <Label htmlFor='pool-form-provider'>Provider 范围 *</Label>
+                <Select
+                  value={draft.provider_scope}
+                  disabled={pending}
                   onValueChange={(v) =>
                     handleProviderChange(v as ProviderScope)
                   }
-              >
-                <SelectTrigger id='pool-form-provider'>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {PROVIDERS.map((scope) => (
-                    <SelectItem key={scope} value={scope}>
-                      {PROVIDER_SCOPE_LABELS[scope]}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+                >
+                  <SelectTrigger id='pool-form-provider'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {PROVIDERS.map((scope) => (
+                      <SelectItem key={scope} value={scope}>
+                        {PROVIDER_SCOPE_LABELS[scope]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-            <div className='space-y-1.5'>
-              <Label htmlFor='pool-form-role'>池角色</Label>
-              <Select
-                value={draft.pool_role}
-                disabled={pending}
-                onValueChange={(v) =>
-                  setDraft((prev) => ({ ...prev, pool_role: v as PoolRole }))
-                }
-              >
-                <SelectTrigger id='pool-form-role'>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {ROLES.map((role) => (
-                    <SelectItem key={role} value={role}>
-                      {POOL_ROLE_LABELS[role]}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+              <div className='space-y-1.5'>
+                <Label htmlFor='pool-form-role'>池角色</Label>
+                <Select
+                  value={draft.pool_role}
+                  disabled={pending}
+                  onValueChange={(v) =>
+                    setDraft((prev) => ({ ...prev, pool_role: v as PoolRole }))
+                  }
+                >
+                  <SelectTrigger id='pool-form-role'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {ROLES.map((role) => (
+                      <SelectItem key={role} value={role}>
+                        {POOL_ROLE_LABELS[role]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-            <div className='space-y-1.5'>
-              <Label htmlFor='pool-form-jev'>JEV 前置拦截策略</Label>
-              <Select
-                value={draft.jev_profile}
-                disabled={pending}
-                onValueChange={(v) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    jev_profile: v as JevProfile,
-                  }))
-                }
-              >
-                <SelectTrigger id='pool-form-jev'>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {JEV_PROFILES.map((profile) => (
-                    <SelectItem key={profile} value={profile}>
-                      {JEV_PROFILE_LABELS[profile]}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+              <div className='space-y-1.5'>
+                <Label htmlFor='pool-form-jev'>JEV 前置拦截策略</Label>
+                <Select
+                  value={draft.jev_profile}
+                  disabled={pending}
+                  onValueChange={(v) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      jev_profile: v as JevProfile,
+                    }))
+                  }
+                >
+                  <SelectTrigger id='pool-form-jev'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {JEV_PROFILES.map((profile) => (
+                      <SelectItem key={profile} value={profile}>
+                        {JEV_PROFILE_LABELS[profile]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-            <div className='space-y-1.5'>
-              <Label htmlFor='pool-form-sort'>展示排序号</Label>
-              <Input
-                id='pool-form-sort'
-                type='number'
-                value={draft.sort_order}
-                disabled={pending}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    sort_order: Number(e.target.value) || 0,
-                  }))
-                }
-              />
-            </div>
+              <div className='space-y-1.5'>
+                <Label htmlFor='pool-form-sort'>展示排序号</Label>
+                <Input
+                  id='pool-form-sort'
+                  type='number'
+                  value={draft.sort_order}
+                  disabled={pending}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      sort_order: Number(e.target.value) || 0,
+                    }))
+                  }
+                />
+              </div>
 
-            <div className='space-y-1.5 sm:col-span-2'>
-              <Label htmlFor='pool-form-desc'>说明</Label>
-              <Input
-                id='pool-form-desc'
-                placeholder='描述该分组池的业务用途、套餐归属或客户群体'
-                value={draft.description}
-                disabled={pending}
-                onChange={(e) =>
+              <div className='space-y-1.5 sm:col-span-2'>
+                <Label htmlFor='pool-form-desc'>说明</Label>
+                <Input
+                  id='pool-form-desc'
+                  placeholder='描述该分组池的业务用途、套餐归属或客户群体'
+                  value={draft.description}
+                  disabled={pending}
+                  onChange={(e) =>
                     setDraft((prev) => ({
                       ...prev,
                       description: e.target.value,
                     }))
-                }
-              />
-            </div>
-          </section>
+                  }
+                />
+              </div>
+            </section>
 
-          {/* 套餐标签 */}
-          <section className='space-y-2 rounded-lg border p-3'>
-            <Label>套餐标签（plan_tags）</Label>
-            <div className='flex flex-wrap gap-1.5'>
-              {PRESET_PLAN_TAGS.map((tag) => {
-                const active = draft.plan_tags.includes(tag)
-                return (
-                  <button
-                    key={tag}
-                    type='button'
-                    disabled={pending}
-                    onClick={() => toggleTag(tag)}
-                    className={`cursor-pointer rounded-md border px-2 py-0.5 font-mono text-xs transition-colors ${
-                      active
-                        ? 'border-primary bg-primary text-primary-foreground'
-                        : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'
-                    }`}
+            {/* 平台入池账号与可用模型范围 */}
+            <section className='space-y-2.5 rounded-lg border p-3'>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <div className='flex items-center gap-1.5'>
+                  <Server className='size-3.5 text-muted-foreground' />
+                  <Label className='text-xs font-medium'>
+                    入池账号 / 槽位选择（
+                    {PROVIDER_SCOPE_LABELS[draft.provider_scope]}）
+                  </Label>
+                  <Badge
+                    variant='secondary'
+                    className='font-mono text-[10px] tabular-nums'
                   >
-                    {tag}
-                  </button>
-                )
-              })}
-            </div>
-            {draft.plan_tags.filter(
-              (t) => !(PRESET_PLAN_TAGS as readonly string[]).includes(t)
-            ).length > 0 ? (
-              <div className='flex flex-wrap gap-1.5 pt-1'>
-                {draft.plan_tags
-                  .filter(
+                    已选 {selectedNodeKeys.length} / {platformCandidates.length}
+                  </Badge>
+                </div>
+                <div className='flex items-center gap-1.5'>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    className='h-6 px-2 text-[11px]'
+                    disabled={pending || platformCandidates.length === 0}
+                    onClick={selectAllPlatformMembers}
+                  >
+                    全选当前平台
+                  </Button>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    className='h-6 px-2 text-[11px]'
+                    disabled={pending || selectedNodeKeys.length === 0}
+                    onClick={clearSelectedMembers}
+                  >
+                    清空
+                  </Button>
+                </div>
+              </div>
+
+              <div className='relative'>
+                <Search className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground' />
+                <Input
+                  value={memberSearch}
+                  placeholder='搜索账号名称、邮箱或槽位 ID…'
+                  className='h-7 pl-8 text-xs'
+                  disabled={pending}
+                  onChange={(e) => setMemberSearch(e.target.value)}
+                />
+              </div>
+
+              <div className='max-h-40 space-y-1 overflow-y-auto rounded-md border bg-muted/20 p-1.5'>
+                {filteredCandidates.length === 0 ? (
+                  <p className='py-2 text-center text-xs text-muted-foreground'>
+                    {vmsQ.isPending || geminiQ.isPending || endpointsQ.isPending
+                      ? '加载当前平台可用账号中…'
+                      : '当前平台下暂无可入池账号（可先创建池后再于详情页加入）。'}
+                  </p>
+                ) : (
+                  filteredCandidates.map((c) => {
+                    const checked = selectedNodeKeys.includes(c.node_key)
+                    return (
+                      <label
+                        key={c.node_key}
+                        className='flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-xs hover:bg-background/80'
+                      >
+                        <span className='flex min-w-0 items-center gap-2'>
+                          <Checkbox
+                            checked={checked}
+                            disabled={pending}
+                            onCheckedChange={() => toggleMemberKey(c.node_key)}
+                          />
+                          <span className='truncate font-medium'>{c.name}</span>
+                          {c.email ? (
+                            <span className='hidden truncate text-[11px] text-muted-foreground sm:inline'>
+                              {c.email}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className='flex shrink-0 items-center gap-1.5'>
+                          <Badge
+                            variant='outline'
+                            className='px-1.5 py-0 text-[10px]'
+                          >
+                            {NODE_TYPE_LABELS[c.node_type]}
+                          </Badge>
+                          <span
+                            className={`text-[10px] ${
+                              c.healthy
+                                ? 'text-[color:var(--status-ok)]'
+                                : 'text-muted-foreground'
+                            }`}
+                          >
+                            {c.healthy ? '可用' : '受限'}
+                          </span>
+                        </span>
+                      </label>
+                    )
+                  })
+                )}
+              </div>
+              <p className='text-[11px] text-muted-foreground'>
+                同一账号可按需复用到不同提示词 /
+                模型策略分组池；更细的权重覆写与主备编排可在创建后于详情页调整。
+              </p>
+            </section>
+
+            <PoolModelSelector
+              value={draft.allowed_models}
+              onChange={(allowed_models) =>
+                setDraft((prev) => ({ ...prev, allowed_models }))
+              }
+              providerScope={draft.provider_scope}
+              disabled={pending}
+            />
+
+            {/* 套餐标签 */}
+            <section className='space-y-2 rounded-lg border p-3'>
+              <Label>套餐标签（plan_tags）</Label>
+              <div className='flex flex-wrap gap-1.5'>
+                {PRESET_PLAN_TAGS.map((tag) => {
+                  const active = draft.plan_tags.includes(tag)
+                  return (
+                    <button
+                      key={tag}
+                      type='button'
+                      disabled={pending}
+                      onClick={() => toggleTag(tag)}
+                      className={`cursor-pointer rounded-md border px-2 py-0.5 font-mono text-xs transition-colors ${
+                        active
+                          ? 'border-primary bg-primary text-primary-foreground'
+                          : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'
+                      }`}
+                    >
+                      {tag}
+                    </button>
+                  )
+                })}
+              </div>
+              {draft.plan_tags.filter(
+                (t) => !(PRESET_PLAN_TAGS as readonly string[]).includes(t)
+              ).length > 0 ? (
+                <div className='flex flex-wrap gap-1.5 pt-1'>
+                  {draft.plan_tags
+                    .filter(
                       (t) =>
                         !(PRESET_PLAN_TAGS as readonly string[]).includes(t)
-                  )
-                  .map((tag) => (
-                    <Badge key={tag} variant='secondary' className='gap-1'>
-                      {tag}
-                      <button
-                        type='button'
-                        aria-label={`移除标签 ${tag}`}
-                        onClick={() => toggleTag(tag)}
-                      >
-                        <X className='size-3' />
-                      </button>
-                    </Badge>
-                  ))}
-              </div>
-            ) : null}
-            <div className='flex items-center gap-2 pt-1'>
-              <Input
-                value={customTag}
-                placeholder='添加自定义套餐标签，如 vip_tier1'
-                className='h-8 max-w-xs text-xs'
-                disabled={pending}
-                onChange={(e) => setCustomTag(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault()
-                    addCustomTag()
-                  }
-                }}
-              />
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                disabled={pending || !customTag.trim()}
-                onClick={addCustomTag}
-              >
-                <Plus className='size-3.5' />
-                添加
-              </Button>
-            </div>
-          </section>
-
-          {/* System Prompt 策略（OpenAI / Google 强锁 passthrough） */}
-          <section className='space-y-3 rounded-lg border p-3'>
-            <div className='flex items-center justify-between gap-2'>
-              <Label>System Prompt 策略</Label>
-              {promptLocked ? (
-                <Badge
-                  variant='outline'
-                  className='gap-1 text-muted-foreground'
-                >
-                  <Lock className='size-3' />
-                  已锁定透传
-                </Badge>
+                    )
+                    .map((tag) => (
+                      <Badge key={tag} variant='secondary' className='gap-1'>
+                        {tag}
+                        <button
+                          type='button'
+                          aria-label={`移除标签 ${tag}`}
+                          onClick={() => toggleTag(tag)}
+                        >
+                          <X className='size-3' />
+                        </button>
+                      </Badge>
+                    ))}
+                </div>
               ) : null}
-            </div>
-            {promptLocked ? (
-              <Alert>
-                <Lock className='size-4' />
-                <AlertTitle>
-                  OpenAI / Google 分组池不使用 System Prompt 注入（恒透传）
-                </AlertTitle>
-                <AlertDescription>
-                  当前选择为 {PROVIDER_SCOPE_LABELS[draft.provider_scope]}
-                  ，后端强制锁定{' '}
-                  <code className='font-mono'>
-                    system_prompt_mode = &apos;passthrough&apos;
-                  </code>
-                  ，不做池级 system 改写。
-                </AlertDescription>
-              </Alert>
-            ) : (
-              <div className='space-y-3'>
-                {draft.provider_scope === 'mixed' ||
-                draft.provider_scope === 'api' ? (
-                  <p className='text-xs text-muted-foreground'>
+              <div className='flex items-center gap-2 pt-1'>
+                <Input
+                  value={customTag}
+                  placeholder='添加自定义套餐标签，如 vip_tier1'
+                  className='h-8 max-w-xs text-xs'
+                  disabled={pending}
+                  onChange={(e) => setCustomTag(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      addCustomTag()
+                    }
+                  }}
+                />
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  disabled={pending || !customTag.trim()}
+                  onClick={addCustomTag}
+                >
+                  <Plus className='size-3.5' />
+                  添加
+                </Button>
+              </div>
+            </section>
+
+            {/* System Prompt 策略（OpenAI / Google 强锁 passthrough） */}
+            <section className='space-y-3 rounded-lg border p-3'>
+              <div className='flex items-center justify-between gap-2'>
+                <Label>System Prompt 策略</Label>
+                {promptLocked ? (
+                  <Badge
+                    variant='outline'
+                    className='gap-1 text-muted-foreground'
+                  >
+                    <Lock className='size-3' />
+                    已锁定透传
+                  </Badge>
+                ) : null}
+              </div>
+              {promptLocked ? (
+                <Alert>
+                  <Lock className='size-4' />
+                  <AlertTitle>
+                    OpenAI / Google 分组池不使用 System Prompt 注入（恒透传）
+                  </AlertTitle>
+                  <AlertDescription>
+                    当前选择为 {PROVIDER_SCOPE_LABELS[draft.provider_scope]}
+                    ，后端强制锁定{' '}
+                    <code className='font-mono'>
+                      system_prompt_mode = &apos;passthrough&apos;
+                    </code>
+                    ，不做池级 system 改写。
+                  </AlertDescription>
+                </Alert>
+              ) : (
+                <div className='space-y-3'>
+                  {draft.provider_scope === 'mixed' ||
+                  draft.provider_scope === 'api' ? (
+                    <p className='text-xs text-muted-foreground'>
                       提示：混合 / API 池的 System Prompt 策略仅对路由至
                       Anthropic 节点的请求生效，OpenAI / Google
                       节点恒定原样透传。
-                  </p>
-                ) : null}
-                <div className='grid gap-3 sm:grid-cols-2'>
-                  <div className='space-y-1.5'>
-                    <Label htmlFor='pool-form-prompt-mode'>策略模式</Label>
-                    <Select
-                      value={draft.system_prompt_mode}
-                      disabled={pending}
-                      onValueChange={(v) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          system_prompt_mode: v as SystemPromptMode,
-                        }))
-                      }
-                    >
-                      <SelectTrigger id='pool-form-prompt-mode'>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {PROMPT_MODES.map((m) => (
-                          <SelectItem key={m} value={m}>
-                            {SYSTEM_PROMPT_MODE_LABELS[m]}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  {draft.system_prompt_mode === 'official' ? (
+                    </p>
+                  ) : null}
+                  <div className='grid gap-3 sm:grid-cols-2'>
                     <div className='space-y-1.5'>
+                      <Label htmlFor='pool-form-prompt-mode'>策略模式</Label>
+                      <Select
+                        value={draft.system_prompt_mode}
+                        disabled={pending}
+                        onValueChange={(v) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            system_prompt_mode: v as SystemPromptMode,
+                          }))
+                        }
+                      >
+                        <SelectTrigger id='pool-form-prompt-mode'>
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {PROMPT_MODES.map((m) => (
+                            <SelectItem key={m} value={m}>
+                              {SYSTEM_PROMPT_MODE_LABELS[m]}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      {draft.system_prompt_mode === 'inherit_global' ? (
+                        <p className='text-[11px] text-muted-foreground'>
+                          使用虚拟机/系统管理中的全局提示词版本；仅选显式池策略时才按本池配置覆写。
+                        </p>
+                      ) : null}
+                    </div>
+                    {draft.system_prompt_mode === 'official' ? (
+                      <div className='space-y-1.5'>
                         <Label htmlFor='pool-form-prompt-preset'>
                           官方预设
                         </Label>
-                      <Select
-                        value={draft.system_prompt_preset}
-                        disabled={pending}
-                        onValueChange={(v) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            system_prompt_preset: v as SystemPromptPreset,
-                          }))
-                        }
-                      >
-                        <SelectTrigger id='pool-form-prompt-preset'>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {(['official_full', 'official'] as const).map(
-                            (preset) => (
-                              <SelectItem key={preset} value={preset}>
-                                {SYSTEM_PROMPT_PRESET_LABELS[preset]}
+                        <Select
+                          value={draft.system_prompt_preset}
+                          disabled={pending}
+                          onValueChange={(v) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              system_prompt_preset: v as SystemPromptPreset,
+                            }))
+                          }
+                        >
+                          <SelectTrigger id='pool-form-prompt-preset'>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {(['official_full', 'official'] as const).map(
+                              (preset) => (
+                                <SelectItem key={preset} value={preset}>
+                                  {SYSTEM_PROMPT_PRESET_LABELS[preset]}
+                                </SelectItem>
+                              )
+                            )}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    ) : null}
+                    {draft.system_prompt_mode === 'override' ? (
+                      <div className='space-y-1.5'>
+                        <Label htmlFor='pool-form-client-policy'>
+                          客户端 system 合并方式
+                        </Label>
+                        <Select
+                          value={draft.client_system_policy}
+                          disabled={pending}
+                          onValueChange={(v) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              client_system_policy:
+                                v as SchedulerPoolDraft['client_system_policy'],
+                            }))
+                          }
+                        >
+                          <SelectTrigger id='pool-form-client-policy'>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {(
+                              [
+                                'prepend_pool',
+                                'append_pool',
+                                'replace_client',
+                              ] as const
+                            ).map((pol) => (
+                              <SelectItem key={pol} value={pol}>
+                                {CLIENT_SYSTEM_POLICY_LABELS[pol]}
                               </SelectItem>
-                            )
-                          )}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  ) : null}
-                  {draft.system_prompt_mode === 'override' ? (
-                    <div className='space-y-1.5'>
-                      <Label htmlFor='pool-form-client-policy'>
-                        客户端 system 合并方式
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    ) : null}
+                    <div className='space-y-1.5 sm:col-span-2'>
+                      <Label htmlFor='pool-form-prompt-mask'>
+                        回包提示词遮蔽与计费扣除（池成员 &gt; 池级 &gt; 槽位
+                        &gt; /system 全局）
                       </Label>
                       <Select
-                        value={draft.client_system_policy}
+                        value={draft.prompt_mask_mode}
                         disabled={pending}
                         onValueChange={(v) =>
                           setDraft((prev) => ({
                             ...prev,
-                            client_system_policy:
-                              v as SchedulerPoolDraft['client_system_policy'],
+                            prompt_mask_mode: v as PromptMaskMode,
                           }))
                         }
                       >
-                        <SelectTrigger id='pool-form-client-policy'>
+                        <SelectTrigger id='pool-form-prompt-mask'>
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {(
-                            [
-                              'prepend_pool',
-                              'append_pool',
-                              'replace_client',
-                            ] as const
-                          ).map((pol) => (
-                            <SelectItem key={pol} value={pol}>
-                              {CLIENT_SYSTEM_POLICY_LABELS[pol]}
+                          {(['inherit', 'on', 'off'] as const).map((m) => (
+                            <SelectItem key={m} value={m}>
+                              {PROMPT_MASK_MODE_LABELS[m]}
                             </SelectItem>
                           ))}
                         </SelectContent>
                       </Select>
                     </div>
-                  ) : null}
-                </div>
+                  </div>
                   {draft.system_prompt_mode === 'zero_inject' ? (
                     <ZeroInjectNotice />
                   ) : null}
-                {draft.system_prompt_mode === 'override' ||
-                draft.system_prompt_mode === 'append' ? (
-                  <div className='space-y-1.5'>
-                    <div className='flex items-center justify-between text-xs'>
+                  {draft.system_prompt_mode === 'override' ||
+                  draft.system_prompt_mode === 'append' ? (
+                    <div className='space-y-1.5'>
+                      <div className='flex items-center justify-between text-xs'>
                         <Label htmlFor='pool-form-prompt-text'>
                           提示词正文
                         </Label>
-                      <span
-                        className={`font-mono tabular-nums ${
-                          promptBytes > SYSTEM_PROMPT_MAX_BYTES
-                            ? 'font-semibold text-destructive'
-                            : 'text-muted-foreground'
-                        }`}
-                      >
-                        {promptBytes.toLocaleString()} /{' '}
-                        {SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} B (64 KiB)
-                      </span>
+                        <span
+                          className={`font-mono tabular-nums ${
+                            promptBytes > SYSTEM_PROMPT_MAX_BYTES
+                              ? 'font-semibold text-destructive'
+                              : 'text-muted-foreground'
+                          }`}
+                        >
+                          {promptBytes.toLocaleString()} /{' '}
+                          {SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} B (64 KiB)
+                        </span>
+                      </div>
+                      <Textarea
+                        id='pool-form-prompt-text'
+                        rows={4}
+                        disabled={pending}
+                        placeholder='输入作用于本池 Anthropic 节点的 System Prompt 正文…'
+                        value={draft.system_prompt_text}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            system_prompt_text: e.target.value,
+                          }))
+                        }
+                      />
                     </div>
-                    <Textarea
-                      id='pool-form-prompt-text'
-                      rows={4}
-                      disabled={pending}
-                      value={draft.system_prompt_text}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, system_prompt_text: e.target.value }))
-                      }
-                    />
-                  </div>
-                ) : null}
+                  ) : null}
                 </div>
               )}
             </section>

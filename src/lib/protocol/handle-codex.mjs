@@ -15,7 +15,7 @@ import { readCodexSiwc, sameSiwcOwner, siwcCatalogSupportsTier, siwcSpeedError }
 import { codexSpeedTier, isAstraUltrafast } from './gpt-ids.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
 import { siwcRequestProblem, streamSiwcResponses } from '../transport/siwc-responses.mjs'
-import { computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
+import { codexIdentityFromUserAgent, codexUserAgentOverride, computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { keyAllowsModel, parseKeyAllowedModels } from '../admin/key-models.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
@@ -102,7 +102,7 @@ import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { appendOpenAiSystemPrompt } from './openai-system-prompt.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
 import { isGptModelEnabled, isImageToolModelEnabled, resolveGptSpeedAlias } from './gpt-model-policy.mjs'
-import { sessionIdForLog } from './log-fields.mjs'
+import { reasoningEffortOf, sessionIdForLog } from './log-fields.mjs'
 import { redactHeaders } from '../admin/request-log.mjs'
 import {
   extractCallerSession,
@@ -1563,6 +1563,12 @@ export async function handleCodexProtocol({
         outboundSessionId,
         sessionMode,
       )
+      const outboundEffort = reasoningEffortOf(outboundBody)
+      if (outboundEffort) {
+        logBag.actual_reasoning_effort = outboundEffort
+      } else if (logBag.reasoning_effort === 'none') {
+        logBag.actual_reasoning_effort = 'none'
+      }
       if (useSiwc && speedTier) outboundBody.service_tier = speedTier
       const outboundHeaders = useSiwc ? {} : codexKernelHeaders(req.headers, outboundBody, session)
       if (captureOutbound) logBag.outbound_body = useSiwc ? null : outboundBody
@@ -1809,6 +1815,7 @@ export async function handleCodexProtocol({
             fetchImpl: ops.fetchImpl,
             refresh: ops.refreshCodexAccessToken || refreshCodexAccessToken,
             auth: hopAuth,
+            userAgent: codexUserAgentOverride(routing) || undefined,
           })
           if (recovered?.grantDead) {
             result = { ...result, grantDead: true }
@@ -2405,7 +2412,7 @@ function hasCodexSearchCredential(slot, now) {
   return slot.has_token && (slot.has_refresh || !slot.expires_at || slot.expires_at > now)
 }
 
-function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl, refresh, auth }) {
+function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl, refresh, auth, userAgent }) {
   if (!isOpenaiCredentialCurrent(auth)) return null
   const now = searchCredentials(projectRoot, vm)
   if (now.access && now.access !== usedAccess) return { access: now.access, auth }
@@ -2414,7 +2421,7 @@ function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl,
   if (!pending) {
     pending = withCredentialRefreshLock('codex:' + vm.id, async () => {
       if (!isOpenaiCredentialCurrent(auth)) return null
-      const tok = await refresh({ refreshToken: now.refresh, proxyUrl, fetchImpl })
+      const tok = await refresh({ refreshToken: now.refresh, proxyUrl, fetchImpl, userAgent })
       if (!tok?.ok || !tok.access_token) {
         recordOpenaiAuthResult(auth, {
           status: tok?.status,
@@ -2454,6 +2461,7 @@ async function postCodexJson({
   fetchImpl,
   refresh = refreshCodexAccessToken,
   routing = {},
+  userAgent,
 }) {
   const forSearch = url === CODEX_SEARCH_URL
   const blocked = liveCodexAdmissionBlock(projectRoot, vm.id, routing, forSearch)
@@ -2465,6 +2473,9 @@ async function postCodexJson({
   if (!fetchImpl && !proxyUrl && !isLocalEgressProxy(vm.proxy)) return { status: 0, error: 'proxy_required' }
   const doFetch = fetchImpl || makeProxyFetch(proxyUrl, timeoutMs, { maxMs: timeoutMs })
   const creds = searchCredentials(projectRoot, vm)
+  // The upstream checks that originator matches the User-Agent prefix, so a panel override
+  // brings its own originator/version; a User-Agent without a product token keeps the defaults.
+  const custom = userAgent ? codexIdentityFromUserAgent(userAgent) : null
   let auth = captureOpenaiAuth(projectRoot, vm.id, creds.first)
   const source = forSearch ? 'search' : 'images'
   const send = async (access, recovering = false) => {
@@ -2478,9 +2489,9 @@ async function postCodexJson({
       authorization: `Bearer ${access}`,
       'content-type': 'application/json',
       accept: 'application/json',
-      originator: CODEX_CATALOG_ORIGINATOR,
-      'user-agent': CODEX_USER_AGENT,
-      version: CODEX_APP_VERSION,
+      originator: custom?.originator || CODEX_CATALOG_ORIGINATOR,
+      'user-agent': userAgent || CODEX_USER_AGENT,
+      version: custom?.version || CODEX_APP_VERSION,
     }
     if (creds.accountId) headers['chatgpt-account-id'] = creds.accountId
     if (turnMetadata) headers['x-codex-turn-metadata'] = turnMetadata
@@ -2510,8 +2521,8 @@ async function postCodexJson({
   if (!creds.access && !creds.refresh) return { status: 0, error: 'no_oauth_token' }
   let out = creds.access ? await send(creds.access) : { status: 401 }
   const failure = classifyCodexFailure({ status: out.status, body: parseJson(out.text), error: out.error })
-  if ((out.status === 401 || out.status === 403) && !failure?.grantDead && !failure?.organizationDisabled && !failure?.proxyEdgeForbidden) {
-    const recovered = await refreshSearchAccess(projectRoot, vm, creds.access, { proxyUrl, fetchImpl, refresh, auth })
+  if ((out.status === 401 || out.status === 403) && !failure?.grantDead && !failure?.organizationDisabled && !failure?.refusal && !failure?.proxyEdgeForbidden) {
+    const recovered = await refreshSearchAccess(projectRoot, vm, creds.access, { proxyUrl, fetchImpl, refresh, auth, userAgent })
     if (recovered?.grantDead) return { ...out, grantDead: true }
     if (recovered?.access && isOpenaiAuthCurrent(recovered.auth)) {
       auth = { ...recovered.auth }
@@ -2865,6 +2876,7 @@ export async function handleCodexSearch({
             turnMetadata,
             fetchImpl: ops.fetchImpl,
             refresh: ops.refresh,
+            userAgent: codexUserAgentOverride(routing) || undefined,
           }))
       } finally {
         releaseObservation()
@@ -3262,6 +3274,7 @@ export async function handleCodexImages({
             extraHeaders,
             fetchImpl: ops.fetchImpl,
             refresh: ops.refresh,
+            userAgent: codexUserAgentOverride(routing) || undefined,
           }))
       } finally {
         releaseObservation()

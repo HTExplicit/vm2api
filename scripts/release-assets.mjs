@@ -128,7 +128,7 @@ export function writeProvenance({ manifest, dir, image, sourceCommit, upstreamBu
         repository: 'HTExplicit/vm2api',
         source_commit: sourceCommit,
         path: 'worker/cmd/kin-egress',
-        toolchain_image: 'golang:1.25-bookworm',
+        toolchain_image: 'golang:1.26-bookworm',
         build_flags: ['-buildvcs=false', '-trimpath', '-ldflags=-s -w'],
       },
     },

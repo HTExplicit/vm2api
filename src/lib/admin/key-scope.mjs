@@ -13,6 +13,7 @@ import { getGeminiPolicyAliasMap } from '../protocol/gemini-model-policy.mjs'
 import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
+import { poolAllowsModel } from '../protocol/pool-model-policy.mjs'
 import { keyAllowsCatalogModel, keyAllowsModel, parseKeyAllowedModels } from './key-models.mjs'
 import {
   PLATFORM_SCOPE,
@@ -246,7 +247,10 @@ export function keyAllowsVm(scope, vm) {
  * A named pool replaces the copied allowlist. An explicit platform list
  * clears a previously bound pool. Does not check that the VM or pool exists.
  */
-export function normalizeKeyScope(input = {}, { partial = false, current = null, isApi = false } = {}) {
+export function normalizeKeyScope(
+  input = {},
+  { partial = false, current = null, isApi = false, hasPoolBinding = false } = {},
+) {
   const hasType = input.group_type != null && input.group_type !== ''
   const hasVms = input.allowed_vms != null
   const hasPool = Object.prototype.hasOwnProperty.call(input, 'vm_pool_id')
@@ -300,7 +304,7 @@ export function normalizeKeyScope(input = {}, { partial = false, current = null,
     effectiveTier === 'tenant' && Boolean(normalizeOwnerId(input.owner_id ?? current?.owner_id))
   if (
     allowed_vms.length === 0 &&
-    (group_type === 'openai_apikey' || (group_type !== 'all' && !allowTenantEmptyVms && !mixedMode))
+    (group_type === 'openai_apikey' || (group_type !== 'all' && !allowTenantEmptyVms && !mixedMode && !hasPoolBinding))
   ) {
     throw Object.assign(new Error('选择账号分组时至少勾选一台 VM'), { code: 'key_vms_required' })
   }
@@ -628,7 +632,8 @@ function inferModelFamilyForMemberCheck(model) {
     .toLowerCase()
     .replace(/^models\//, '')
   if (!m) return 'unknown'
-  if (m.startsWith('ag-')) return 'gemini'
+  if (m.startsWith('ag-claude-') || m.startsWith('antigravity-claude-')) return 'unknown'
+  if (m.startsWith('anti-claude-') || m.startsWith('ag-')) return 'gemini'
   if (m.startsWith('claude')) return 'claude'
   if (m.startsWith('gemini') || m.startsWith('imagen') || m.startsWith('veo') || m.startsWith('gemma')) {
     return 'gemini'
@@ -700,6 +705,8 @@ function geminiEnvServesModel(env, model, { allowUnprefixedGemini3p = false } = 
   const wantLower = cleaned.toLowerCase()
   const wantStripped = stripAntigravityPrefix(cleaned).toLowerCase()
   const hadAgPrefix = wantLower.startsWith('ag-')
+  if (wantLower.startsWith('ag-claude-') || wantLower.startsWith('antigravity-claude-')) return false
+  if (/^claude-/i.test(cleaned)) return false
   return rawModels.some((entry) => {
     const eLower = String(entry || '')
       .trim()
@@ -709,7 +716,7 @@ function geminiEnvServesModel(env, model, { allowUnprefixedGemini3p = false } = 
     if (eLower === wantLower) return true
     const eStripped = stripAntigravityPrefix(eLower)
     if (hadAgPrefix && eStripped === wantStripped) return true
-    if (allowUnprefixedGemini3p && eStripped === wantStripped) return true
+    if (allowUnprefixedGemini3p && eStripped === wantStripped && !/^claude-/i.test(wantStripped)) return true
     return false
   })
 }
@@ -733,7 +740,7 @@ function memberServesModel(member, model, { vmById, geminiById, epById, allowUnp
     return true
   }
   if (member.node_type === 'gemini_env') {
-    if (!allowUnprefixedGemini3p && (family === 'claude' || family === 'openai')) return false
+    if (family === 'claude' || (!allowUnprefixedGemini3p && family === 'openai')) return false
     const env = geminiById?.get(member.node_id)
     return geminiEnvServesModel(env, model, { allowUnprefixedGemini3p })
   }
@@ -976,6 +983,18 @@ export function resolvePoolAccessForKey({
       effectivePool: null,
     }
   }
+  const poolAllowedModels = Array.isArray(effectivePool.allowed_models) ? effectivePool.allowed_models : []
+  if (reqModel && poolAllowedModels.length > 0 && !poolAllowsModel(poolAllowedModels, reqModel)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'pool_unavailable',
+      reason: 'pool_model_not_allowed',
+      message: `分组池 ${effectivePool.name || effectivePool.id} 不允许使用模型 ${reqModel}`,
+      originPool,
+      effectivePool: null,
+    }
+  }
 
   const effOwnerScope = ownerScope || (isMaster ? PLATFORM_SCOPE : ownerScopeFromApiKey(key, { apiKeyKind }))
   const allowUnprefixedGemini3p = !isMaster && normalizeGroupType(key?.group_type) === 'gemini'
@@ -1057,6 +1076,7 @@ export function resolvePoolAccessForKey({
     allowedGeminiEnvIds,
     allowedEndpointIds,
     allowedModels: keyAllowedModels,
+    poolAllowedModels,
     allowUnprefixedGemini3p,
   }
 }
@@ -1137,9 +1157,22 @@ export function filterModelsForPoolAccess(
   }
 
   const allowedModels = Array.isArray(poolAccess.allowedModels) ? poolAccess.allowedModels : []
+  const poolAllowedModels = Array.isArray(poolAccess.poolAllowedModels)
+    ? poolAccess.poolAllowedModels
+    : Array.isArray(poolAccess.effectivePool?.allowed_models)
+      ? poolAccess.effectivePool.allowed_models
+      : []
   if (poolAccess.legacy) {
-    if (!allowedModels.length) return catalog
-    return wrap(source.filter((item) => keyAllowsCatalogModel(allowedModels, modelIdOf(item))))
+    if (!allowedModels.length && !poolAllowedModels.length) return catalog
+    return wrap(
+      source.filter((item) => {
+        const id = modelIdOf(item)
+        if (!id) return false
+        if (allowedModels.length > 0 && !keyAllowsCatalogModel(allowedModels, id)) return false
+        if (poolAllowedModels.length > 0 && !poolAllowsModel(poolAllowedModels, id)) return false
+        return true
+      }),
+    )
   }
 
   const members = Array.isArray(poolAccess.allowedMembers) ? poolAccess.allowedMembers : []
@@ -1155,6 +1188,7 @@ export function filterModelsForPoolAccess(
       const id = modelIdOf(item)
       if (!id) return false
       if (allowedModels.length > 0 && !keyAllowsCatalogModel(allowedModels, id)) return false
+      if (poolAllowedModels.length > 0 && !poolAllowsModel(poolAllowedModels, id)) return false
       return members.some((m) => memberServesModel(m, id, { vmById, geminiById, epById, allowUnprefixedGemini3p }))
     }),
   )

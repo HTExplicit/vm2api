@@ -262,7 +262,7 @@ export function makeProxyFetch(proxyUrl, timeoutMs = 15000, { maxMs = 30000 } = 
 
 /**
  * User-initiated Codex OAuth refresh. Not used by background model probes.
- * @param {{ refreshToken?: string, proxyUrl?: string, fetchImpl?: Function, timeoutMs?: number }} opts
+ * @param {{ refreshToken?: string, proxyUrl?: string, fetchImpl?: Function, timeoutMs?: number, userAgent?: string }} opts
  */
 export async function refreshCodexAccessToken(opts = {}) {
   const refreshToken = String(opts.refreshToken || '').trim()
@@ -281,7 +281,7 @@ export async function refreshCodexAccessToken(opts = {}) {
       headers: {
         accept: 'application/json',
         'content-type': 'application/x-www-form-urlencoded',
-        'user-agent': CODEX_USER_AGENT,
+        'user-agent': opts.userAgent || CODEX_USER_AGENT,
       },
       body: String(body),
     })
@@ -321,7 +321,7 @@ export async function refreshCodexAccessToken(opts = {}) {
 
 /**
  * Official Codex Desktop authorization-code + PKCE exchange.
- * @param {{ code?: string, codeVerifier?: string, proxyUrl?: string, fetchImpl?: Function, timeoutMs?: number }} opts
+ * @param {{ code?: string, codeVerifier?: string, proxyUrl?: string, fetchImpl?: Function, timeoutMs?: number, userAgent?: string }} opts
  */
 export async function exchangeCodexAuthorizationCode(opts = {}) {
   const code = String(opts.code || '').trim()
@@ -341,7 +341,7 @@ export async function exchangeCodexAuthorizationCode(opts = {}) {
       headers: {
         accept: 'application/json',
         'content-type': 'application/x-www-form-urlencoded',
-        'user-agent': CODEX_USER_AGENT,
+        'user-agent': opts.userAgent || CODEX_USER_AGENT,
       },
       body: String(body),
     })
