@@ -1403,8 +1403,10 @@ export class RequestLogStore {
       session_id: sessionIdForLog(extra.session_id),
       outbound_session_id: sessionIdForLog(extra.outbound_session_id),
       scheduler_session_id: sessionIdForLog(extra.scheduler_session_id),
-      reasoning_effort: REASONING_EFFORTS.has(extra.reasoning_effort) ? extra.reasoning_effort : null,
-      actual_reasoning_effort: REASONING_EFFORTS.has(extra.actual_reasoning_effort)
+      reasoning_effort: extra.reasoning_effort === 'persistent' || REASONING_EFFORTS.has(extra.reasoning_effort)
+        ? extra.reasoning_effort : null,
+      actual_reasoning_effort: (extra.reasoning_effort === 'persistent' && extra.actual_reasoning_effort === 'disabled') ||
+        REASONING_EFFORTS.has(extra.actual_reasoning_effort)
         ? extra.actual_reasoning_effort
         : null,
       inbound_device_id: sessionIdForLog(extra.inbound_device_id),

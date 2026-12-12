@@ -75,6 +75,8 @@ import {
 import { loadModelPolicy } from './lib/protocol/model-policy.mjs'
 import { loadGeminiModelPolicy } from './lib/protocol/gemini-model-policy.mjs'
 import { gatewayModelCatalog } from './lib/protocol/models.mjs'
+import { supportsPersistentClient } from './lib/protocol/codex-persistent.mjs'
+import { withPersistentCatalogs } from './lib/protocol/codex-persistent-catalog.mjs'
 import { codexCatalogSlots, codexClientCatalog, filterCodexTierAliases } from './lib/protocol/codex-client-catalog.mjs'
 import { codexUnifiedForUsageProbe } from './lib/protocol/codex-usage.mjs'
 import {
@@ -3028,6 +3030,9 @@ const server = http.createServer(async (req, res) => {
           modelVms = listVms(cfg.paths.project)
           slots = codexCatalogSlots(modelVms, catalogScope)
         }
+      }
+      if (supportsPersistentClient(clientVersion) && (groupType === 'openai' || groupType === 'all')) {
+        slots = await withPersistentCatalogs(slots, cfg.paths.project, codexSiwc, routingConfig.codex?.catalog_client_version)
       }
       const modelList = (catalog, apiModels = []) => {
         if (p === '/v1beta/models') return formatGoogleModelList(catalog.data || [])

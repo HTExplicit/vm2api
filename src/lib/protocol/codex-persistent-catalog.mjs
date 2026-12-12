@@ -1,0 +1,89 @@
+import { createHash } from 'node:crypto'
+import path from 'node:path'
+import { readCodexAccounts } from '../vm/codex-slot.mjs'
+import { atomicWriteJson, readJsonCached } from '../vm/vm-file.mjs'
+import { getVm } from '../vm/vm-registry.mjs'
+import { isLocalEgressProxy } from '../vm/egress.mjs'
+import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
+import { fetchChatgptModelCatalog } from './codex-models.mjs'
+import { persistentCatalogEntry } from './codex-persistent.mjs'
+
+const pending = new Map()
+const TTL = 10 * 60_000
+const file = (root, id) => path.join(root, 'vms', id, 'codex-persistent.json')
+
+// Bind the cache to the exact primary credential. Never persist a token or use the
+// merged global policy as evidence for another account.
+function fingerprint(token) {
+  return token ? createHash('sha256').update(token).digest('hex') : null
+}
+
+export function saveNativePersistentCatalog(root, id, token, rows) {
+  const binding = fingerprint(token)
+  if (!binding || binding !== fingerprint(readCodexAccounts(root, id)[0]?.access_token)) return null
+  const models = rows.filter((row) => row.catalog?.supported_reasoning_levels?.includes('persistent'))
+    .map(({ id, catalog }) => ({ id, visible: catalog.visibility === 'list', catalog }))
+  const snapshot = { binding, models, fetched_at: Date.now() }
+  atomicWriteJson(file(root, id), snapshot, { mode: 0o600 })
+  return models
+}
+
+export function nativePersistentModels(root, id, fresh = false) {
+  try {
+    const cache = readJsonCached(file(root, id))
+    if (!cache?.binding || !Array.isArray(cache.models) || (fresh && !(cache.fetched_at + TTL > Date.now()))) return null
+    return cache.binding === fingerprint(readCodexAccounts(root, id)[0]?.access_token) ? cache.models : null
+  } catch {
+    return null
+  }
+}
+
+async function loadNative(root, id, configuredCatalogVersion) {
+  const cached = nativePersistentModels(root, id, true)
+  if (cached) return cached
+  const key = file(root, id)
+  if (!pending.has(key)) {
+    const refresh = async () => {
+      const vm = getVm(root, id)
+      const account = readCodexAccounts(root, id)[0]
+      if (!vm || !account?.access_token) return
+      const result = await fetchChatgptModelCatalog({
+        accessToken: account.access_token, accountId: account.chatgpt_account_id,
+        proxyUrl: hostProxyUrlForVm(vm), direct: isLocalEgressProxy(vm.proxy),
+        configuredCatalogVersion, catalogVersionCachePath: path.join(root, 'data', 'codex-catalog-client.json'),
+      })
+      if (result.ok) saveNativePersistentCatalog(root, id, account.access_token, result.models)
+    }
+    pending.set(key, refresh().finally(() => pending.delete(key)))
+  }
+  await pending.get(key).catch(() => {})
+  return nativePersistentModels(root, id)
+}
+
+// Upgrade pre-Persistent SIWC snapshots once. The normal ten-minute refresh owns
+// subsequent changes. Keep these overlays scoped to the current catalog/request.
+export async function withPersistentCatalogs(slots, root, siwc, configuredVersion) {
+  return Promise.all(slots.map(async (slot) => {
+    const binding = slot.codex_siwc
+    if (!binding?.enabled) {
+      const models = await loadNative(root, slot.id, configuredVersion)
+      return { ...slot, nativePersistentModels: models }
+    }
+    const legacy = !binding.models || binding.models.some((row) =>
+      row.catalog?.supported_reasoning_levels?.includes('persistent') &&
+      !row.catalog.model_messages && !row.persistent_checked)
+    if (!legacy) return slot
+    try {
+      await siwc.refreshModels(slot.id)
+      const live = siwc.view(slot.id)
+      if (live?.enabled && live.bound !== false && live.models) return { ...slot, codex_siwc: live }
+    } catch { /* A missing capability must not fail the whole model list. */ }
+    return { ...slot, persistentUnknown: true }
+  }))
+}
+
+export function slotPersistentCatalog(slot, model) {
+  const binding = slot.codex_siwc
+  if (slot.persistentUnknown || (binding?.enabled && binding.bound === false)) return null
+  return persistentCatalogEntry(binding?.enabled ? binding.models : slot.nativePersistentModels, model)
+}

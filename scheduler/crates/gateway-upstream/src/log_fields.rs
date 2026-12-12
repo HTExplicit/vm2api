@@ -280,9 +280,42 @@ fn last_message_output_config_effort(messages: &[Value]) -> Option<&'static str>
     None
 }
 
+pub(crate) fn responses_effort(body: &Value) -> Option<&str> {
+    fn effort(item: &Value) -> Option<&str> {
+        item.pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let body = body
+        .get("response")
+        .filter(|_| body["type"] == "response.create")
+        .unwrap_or(body);
+    body["input"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .rev()
+                .filter(|i| i["type"] == "configuration_update")
+                .find_map(effort)
+        })
+        .or_else(|| effort(body))
+}
+
 /// Extract explicit requested reasoning effort from an inbound JSON body across all dialects
 /// (`reasoningEffortOf` parity in `src/lib/protocol/log-fields.mjs:81-102`).
 pub fn reasoning_effort_of_inbound(inbound: &Value) -> Option<&'static str> {
+    if inbound.get("input").is_some() {
+        if let Some(raw) = responses_effort(inbound) {
+            if raw.eq_ignore_ascii_case("disabled") {
+                return Some("persistent");
+            }
+            if let Some(level) = normalize_reasoning_effort(Some(raw)) {
+                return Some(level);
+            }
+        }
+    }
     let obj = inbound.as_object()?;
     if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
         if let Some(msg_effort) = last_message_output_config_effort(msgs) {
@@ -894,6 +927,18 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn persistent_logs_follow_the_last_nonempty_update() {
+        let body = json!({"input": [
+            {"type":"configuration_update","reasoning":{"effort":"disabled"}},
+            {"type":"configuration_update","reasoning":{"effort":" "}}
+        ], "reasoning":{"effort":"high"}});
+        assert_eq!(reasoning_effort_of_inbound(&body), Some("persistent"));
+        let back = json!({"input":[{"type":"configuration_update","reasoning":{"effort":"high"}}],
+            "reasoning":{"effort":"disabled"}});
+        assert_eq!(reasoning_effort_of_inbound(&back), Some("high"));
     }
 
     #[test]

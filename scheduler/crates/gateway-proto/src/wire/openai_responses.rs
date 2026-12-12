@@ -950,11 +950,7 @@ fn parse_responses_full(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if eff.eq_ignore_ascii_case("none")
-                || eff.eq_ignore_ascii_case("off")
-                || eff.eq_ignore_ascii_case("disabled")
-                || eff == "0"
-            {
+            if eff.eq_ignore_ascii_case("none") || eff.eq_ignore_ascii_case("off") || eff == "0" {
                 req.params.thinking = ThinkingMode::Disabled;
             } else {
                 req.params.effort = Some(CompactString::from(eff));
@@ -3316,6 +3312,24 @@ mod tests {
     use super::*;
     use gateway_ir::{DirectiveOrigin, FlatResultCollector};
     use http::HeaderValue;
+
+    #[test]
+    fn persistent_wire_effort_survives_responses_parsing() {
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "reasoning": {"effort":"disabled","context":"all_turns"},
+            "input": [{"type":"message","role":"user","content":"test"}]
+        });
+        let req = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+            .unwrap();
+        assert_eq!(req.params.effort.as_deref(), Some("disabled"));
+        assert_ne!(req.params.thinking, ThinkingMode::Disabled);
+        assert_eq!(
+            req.passthrough.extra_fields["reasoning"]["context"],
+            "all_turns"
+        );
+    }
 
     #[test]
     fn openai_responses_parses_ws_envelope_generate_false_encrypted_reasoning_and_namespaced_tools()

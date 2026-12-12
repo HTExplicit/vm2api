@@ -8,6 +8,7 @@ import { extractOpenaiUsage, openaiAnthropicUsageFromExtract, openaiChatUsageFro
 import { resolveGptSpeedAlias } from './gpt-model-policy.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { claudeStopReasonToOpenAIFinish } from './convert.mjs'
+import { codexEffortUpdate } from './codex-persistent.mjs'
 import { firstNonEmptyEffort } from './log-fields.mjs'
 
 const IDENTITY_KEYS = [
@@ -328,7 +329,7 @@ export function normalizeCodexReasoningEffort(raw) {
   return DEFAULT_CODEX_REASONING_EFFORT
 }
 
-function stripUnsupportedCodexFields(body = {}) {
+function stripUnsupportedCodexFields(body = {}, nativeResponses = false) {
   const next = { ...body }
   // Official Codex wire uses `priority`. Public API alias `fast` is rejected upstream.
   if (typeof next.service_tier === 'string' && next.service_tier.trim().toLowerCase() === 'fast') {
@@ -339,14 +340,15 @@ function stripUnsupportedCodexFields(body = {}) {
   delete next.max_tokens
   delete next.temperature
   delete next.prompt_cache_retention
-  const effort = normalizeCodexReasoningEffort(firstNonEmptyEffort(next.reasoning?.effort, next.reasoning_effort))
+  const nativePersistent = nativeResponses && String(next.reasoning?.effort || '').trim().toLowerCase() === 'disabled'
+  const effort = nativePersistent ? 'disabled' : normalizeCodexReasoningEffort(firstNonEmptyEffort(next.reasoning?.effort, next.reasoning_effort))
   delete next.reasoning_effort
   if (effort) {
     next.reasoning = {
       ...(next.reasoning && typeof next.reasoning === 'object' ? next.reasoning : {}),
       effort,
     }
-  } else {
+  } else if (!nativeResponses || codexEffortUpdate(next.input) !== 'disabled') {
     delete next.reasoning
   }
   if (next.tool_choice != null) {
@@ -371,7 +373,7 @@ export function normalizeCodexResponsesInput(body = {}) {
   else if (!Array.isArray(next.input) && Array.isArray(next.messages)) {
     return stripUnsupportedCodexFields(chatToCodexResponses(next))
   }
-  return stripUnsupportedCodexFields(next)
+  return stripUnsupportedCodexFields(next, true)
 }
 
 function anthropicMessageToChat(message) {

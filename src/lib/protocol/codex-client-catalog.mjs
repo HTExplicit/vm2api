@@ -1,3 +1,5 @@
+import { supportsPersistentClient } from './codex-persistent.mjs'
+import { slotPersistentCatalog } from './codex-persistent-catalog.mjs'
 import { keyAllowsVm } from '../admin/key-scope.mjs'
 import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
@@ -99,12 +101,18 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
       }
     })
     if (!routes.length || apiRoute) routes.push(row.catalog || {})
-    const meta = routes[0]
-    const efforts = (meta.supported_reasoning_levels || []).filter(
+    // Never spread one account's instructions into another route or an older client.
+    const { model_messages: _messages, ...meta } = routes[0]
+    const persistent = supportsPersistentClient(clientVersion)
+      ? candidates.map((vm) => slotPersistentCatalog(vm, id)).find(Boolean)
+      : null
+    const efforts = (meta.supported_reasoning_levels || persistent?.supported_reasoning_levels || []).filter(
       (level) =>
         allowedEfforts.includes(level) &&
         routes.every((r) => !r.supported_reasoning_levels || r.supported_reasoning_levels.includes(level)),
     )
+    if (persistent) efforts.push('persistent')
+    const normal = efforts.filter((level) => level !== 'ultra' && level !== 'persistent')
     const defaultInputs = codex ? ['text', 'image'] : ['text']
     const input = ['text', 'image', 'audio'].filter(
       (m) => (m !== 'audio' || !hasSiwc) && routes.every((r) => (r.input_modalities || defaultInputs).includes(m)),
@@ -116,6 +124,9 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
     )
     // Restricted speeds are scheduled only on entitled accounts. A different account's
     // shorter catalog cannot hide a speed available through an eligible route.
+    if (efforts.includes('persistent') && persistent.experimental_supported_tools?.includes('clock') && !tools.includes('clock')) {
+      tools.push('clock')
+    }
     const tiers = new Map()
     for (const route of routes) {
       for (const tier of route.service_tiers || []) {
@@ -142,9 +153,10 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
       priority: meta.priority ?? models.length,
       supported_in_api: meta.supported_in_api ?? true,
       supported_reasoning_levels: efforts.map((effort) => ({ effort, description: effort })),
-      default_reasoning_level: efforts.includes(meta.default_reasoning_level)
+      ...(efforts.includes('persistent') && { model_messages: persistent.model_messages }),
+      default_reasoning_level: normal.includes(meta.default_reasoning_level)
         ? meta.default_reasoning_level
-        : (efforts[0] ?? null),
+        : (normal[0] ?? null),
       support_verbosity: routes.every((r) => r.support_verbosity === true),
       apply_patch_tool_type: codex && routes.every((r) => r.apply_patch_tool_type !== null) ? 'freeform' : null,
       truncation_policy: meta.truncation_policy || { mode: 'tokens', limit: 10000 },

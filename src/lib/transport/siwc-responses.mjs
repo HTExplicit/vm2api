@@ -1,5 +1,6 @@
 import { mergeCompletedResponseItems, responsesFailedEvent } from '../protocol/codex-convert.mjs'
 import { sameSiwcOwner, siwcCatalogSupportsTier, siwcModelAvailable, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
+import { codexEffortUpdate, effectiveCodexEffort, persistentCatalogEntry, persistentError } from '../protocol/codex-persistent.mjs'
 import { codexSpeedTier } from '../protocol/gpt-ids.mjs'
 import { isOpenAIResponsesCommitEvent, readApiSseLines } from '../pool/api-protocol.mjs'
 import { parseSseDataLine } from '../protocol/stream-keepalive.mjs'
@@ -128,10 +129,8 @@ function prepareSiwcBody(body, outboundSessionId) {
   for (const field of OMIT_FIELDS) delete next[field]
   if (Array.isArray(next.input)) {
     // SIWC accepts reasoning effort at the request level.
-    const update = next.input.findLast((item) =>
-      item?.type === 'configuration_update' && typeof item.reasoning?.effort === 'string' && item.reasoning.effort.trim(),
-    )
-    if (update) next.reasoning = { ...next.reasoning, effort: update.reasoning.effort.trim().toLowerCase() }
+    const update = codexEffortUpdate(next.input)
+    if (update) next.reasoning = { ...next.reasoning, effort: update }
     next.input = next.input
       .filter((item) => item?.type !== 'configuration_update')
       .map((item) => {
@@ -368,9 +367,14 @@ export async function streamSiwcResponses({
       : null
     const prepared = prepareSiwcBody(envelope?.body || body, envelope?.session?.session_id)
     const outgoing = redaction ? await maskJson(prepared.outgoing, redaction) : prepared.outgoing
+    const persistent = effectiveCodexEffort(outgoing) === 'disabled'
     const checkBinding = () => {
       combined.throwIfAborted()
       siwc.assertInUse(vmId, used)
+      if (persistent && !persistentCatalogEntry(siwc.read(vmId)?.models, sourceBody.model)) {
+        const denial = persistentError()
+        throw Object.assign(new Error(denial.message), { denial })
+      }
       if (tier && !siwcCatalogSupportsTier(siwc.read(vmId), sourceBody.model, tier)) {
         const denial = siwcSpeedError(sourceBody.model, tier)
         throw Object.assign(new Error(denial.message), { denial })

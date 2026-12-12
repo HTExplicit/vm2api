@@ -156,9 +156,11 @@ test('release CRAG archive verifies its signature and exactly matches the image 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-release-crag-test-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const source = path.join(dir, 'crag-v2-licensed-amd64')
-  fs.renameSync(seedEncryptedPackage(path.join(dir, 'source')), source)
+  const claudeDir = path.basename(path.dirname(pinned.files.find((file) => file.path.endsWith('/claude')).path))
+  const claudeVersion = claudeDir.replace(/^claude-code-/, '')
+  fs.renameSync(seedEncryptedPackage(path.join(dir, 'source'), { claudeVersion }), source)
   const signed = JSON.parse(fs.readFileSync(path.join(source, 'manifest.json'), 'utf8'))
-  for (const name of ['LICENSES.txt', 'claude-code-2.1.321/LICENSE.md', 'kernel.json.example', 'unpack-note.md']) {
+  for (const name of ['LICENSES.txt', claudeDir + '/LICENSE.md', 'kernel.json.example', 'unpack-note.md']) {
     fs.writeFileSync(path.join(source, name), name)
     signed.sha256[name] = sha256(Buffer.from(name))
   }
