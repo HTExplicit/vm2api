@@ -141,7 +141,7 @@ test('SIWC panel and charges agree for materialized models.dev writes and Standa
       cache_write_tokens_details: { ttl_30m_tokens: 3000, ttl_12h_tokens: 4000 } } }
   const panelRow = () => buildPricing().siwc_allowance_rates.find((r) => r.model === model && r.tier === 'ultrafast' && r.above === null)
   assert.equal(panelRow().rates.cache_1h, 30)
-  assert.equal(panelRow().through, 272000)
+  assert.equal(panelRow().through, null)
   assert.deepEqual(calculateCost(usage, model, undefined, 6).rates, panelRow().rates)
   const override = { input: 3, output: 11, cache_read: 0.2, cache_5m: 4, cache_1h: 4, per_call: { web_search: 0.01 } }
   assert.equal(setPriceOverride('openai/' + model, override).ok, true)

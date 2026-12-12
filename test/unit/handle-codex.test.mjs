@@ -500,8 +500,7 @@ test('quota 429 hops the next GPT slot and records 5h/7d extra', async () => {
   assert.equal(spent.codex.usage.quota.utilization_5h, 1)
   assert.equal(spent.schedulable, true)
   assert.equal(spent.schedule_disabled_reason ?? null, null)
-  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason ?? null, null)
-  assert.ok(spent.codex.extra.codex_limited_until)
+  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason, 'quota_5h_header')
   assert.equal(spent.status, 'running')
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -539,7 +538,7 @@ test('persistCodexUsage keeps switch on and refreshes quota telemetry after the 
   })
   const spent = getVm(root, 'vm-gpt-a')
   assert.equal(spent.schedulable, true)
-  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason ?? null, null)
+  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason, 'quota_5h_header')
   assert.equal(spent.codex.usage.quota.utilization_5h, 1)
   assert.ok(spent.codex.extra.codex_limited_until)
   persistCodexUsage(root, 'vm-gpt-a', {

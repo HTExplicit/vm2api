@@ -630,12 +630,12 @@ function hostRequest(socketPath, operation, payload = {}, { signal = null, conne
   return withHostConnectRetry(
     () =>
       new Promise((resolve, reject) => {
-    const request = http.request(
-      {
-        socketPath,
-        method: 'POST',
-        path: `/${operation}`,
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+        const request = http.request(
+          {
+            socketPath,
+            method: 'POST',
+            path: `/${operation}`,
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
             signal: reqSignal,
           },
           async (response) => {
@@ -689,7 +689,7 @@ function hostRequest(socketPath, operation, payload = {}, { signal = null, conne
             ),
           ),
         )
-    request.end(body)
+        request.end(body)
       }),
     { signal, deadline, retryDelaysMs: connectRetryDelaysMs },
   )
@@ -857,22 +857,22 @@ function accountView(account) {
     ),
     quota_groups: (() => {
       const grouped = items(account.quota_groups, 12, (group) => {
-      const name = text(group?.name)
-      const windows = items(group?.windows, 4, (window) => {
-        if (
-          !modelName(window?.id) ||
-          !['5h', 'weekly'].includes(window.period) ||
-          !(window.remaining_fraction === null || isFraction(window.remaining_fraction))
-        )
-          return null
-        return {
-          id: window.id,
-          period: window.period,
-          remaining_fraction: window.remaining_fraction,
-          reset_at: text(window.reset_at),
-        }
-      })
-      return name && windows.length ? { name, windows } : null
+        const name = text(group?.name)
+        const windows = items(group?.windows, 4, (window) => {
+          if (
+            !modelName(window?.id) ||
+            !['5h', 'weekly'].includes(window.period) ||
+            !(window.remaining_fraction === null || isFraction(window.remaining_fraction))
+          )
+            return null
+          return {
+            id: window.id,
+            period: window.period,
+            remaining_fraction: window.remaining_fraction,
+            reset_at: normalizeResetAt(window.reset_at),
+          }
+        })
+        return name && windows.length ? { name, windows } : null
       })
       if (grouped.length > 0 || !Array.isArray(account.quota_groups)) return grouped
       // Fallback: fold flat agy `/usage` buckets `{ id, group, window, remaining_fraction, reset_at }`.
@@ -1927,25 +1927,25 @@ function hostStreamRequest(
     () =>
       new Promise((resolve, reject) => {
         let settled = false
-    const request = http.request(
-      {
-        socketPath,
-        method: 'POST',
-        path: `/${operation}`,
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-        signal: reqSignal,
-      },
+        const request = http.request(
+          {
+            socketPath,
+            method: 'POST',
+            path: `/${operation}`,
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+            signal: reqSignal,
+          },
           (res) => {
             if (settled) return
             settled = true
             resolve(res)
           },
-    )
+        )
         request.on('error', (error) => {
           if (settled) return
           settled = true
-      if (signal?.aborted) return reject(error)
-      if (deadline.aborted) return reject(hostError('gemini_inference_timeout', 504))
+          if (signal?.aborted) return reject(error)
+          if (deadline.aborted) return reject(hostError('gemini_inference_timeout', 504))
           reject(
             hostError(
               SOCKET_ERRORS.get(error.code) || FAILURE,
@@ -1953,8 +1953,8 @@ function hostStreamRequest(
               TRANSIENT_HOST_CONNECT_CODES.has(error?.code) ? { rawSocketCode: error.code } : null,
             ),
           )
-    })
-    request.end(body)
+        })
+        request.end(body)
       }),
     { signal: signal ?? null, deadline, retryDelaysMs: connectRetryDelaysMs },
   )
@@ -3761,7 +3761,7 @@ export function createGeminiPanelHandler({
       return geminiScheduler.environmentRestriction(envId)
     }
     return { restriction: null, circuit: null }
-    }
+  }
   const syncDiscoveredAgySlotModels = (env) => {
     if (!env || env.auth_method !== 'oauth' || !Array.isArray(env.models) || !env.models.length) return
     try {
@@ -7312,12 +7312,12 @@ function publicError(error, { panelDiagnostics = true, diagnosticDetail = false,
     const rawDetail = diagnosticDetail ? sanitizeUpstreamDetail(error?.message) : null
     const message =
       PUBLIC_FIXED_MESSAGE_CODES.has(code) && !diagnosticDetail
-      ? def[1]
+        ? def[1]
         : diagnosticDetail && rawDetail && rawDetail !== code
           ? rawDetail
-      : typeof error?.message === 'string' && error.message.trim()
-        ? error.message.trim()
-        : def[1] || 'Gemini request failed.'
+          : typeof error?.message === 'string' && error.message.trim()
+            ? error.message.trim()
+            : def[1] || 'Gemini request failed.'
     const nonRetryable = PUBLIC_CLIENT_NON_RETRYABLE_CODES.has(code) || code.startsWith('license_')
     const baseDetails =
       error?.details && typeof error.details === 'object'
@@ -8111,20 +8111,20 @@ export function createGeminiPublicHandler({
       ? bindResponseLogPersistence(
           res,
           (statusCode) => {
-      try {
-        const groupId = req.apiKeyRecord?.group_id ?? 1
-        requestLog.finish(ownLogCtx, {
-          status: statusCode ?? ownLogStatusOverride ?? (res.statusCode || 0),
-          api_key_kind: req.apiKeyKind || null,
-          api_key_id: req.apiKeyRecord?.id || null,
-          user_id: req.apiKeyRecord?.user_id ?? null,
-          group_id: groupId,
-          rate_multiplier: groupsRepo?.rateMultiplier?.(groupId) ?? 1,
-          ...logBag,
-        })
+            try {
+              const groupId = req.apiKeyRecord?.group_id ?? 1
+              requestLog.finish(ownLogCtx, {
+                status: statusCode ?? ownLogStatusOverride ?? (res.statusCode || 0),
+                api_key_kind: req.apiKeyKind || null,
+                api_key_id: req.apiKeyRecord?.id || null,
+                user_id: req.apiKeyRecord?.user_id ?? null,
+                group_id: groupId,
+                rate_multiplier: groupsRepo?.rateMultiplier?.(groupId) ?? 1,
+                ...logBag,
+              })
             } catch {
               requestLog?.abort?.(ownLogCtx)
-    }
+            }
           },
           { requestLog, logCtx: ownLogCtx },
         )
@@ -8778,16 +8778,16 @@ export function createGeminiPublicHandler({
           .toLowerCase() === 'acp_builtin_tool_denied' || errCode.trim().toLowerCase() === 'acp_builtin_tool_denied'
       if ((!committed || isAcpBuiltinToolDenied) && !isContentRejected) {
         const unsupported = recordGeminiUpstreamUnsupportedSessionBlock({
-        ...geminiRiskState,
-        inbound: body,
-        body,
-        headers: req.headers,
-        identity: geminiIdentity,
+          ...geminiRiskState,
+          inbound: body,
+          body,
+          headers: req.headers,
+          identity: explicitGeminiIdentity,
           result: observedResult,
-        logBag,
-        requestId: activeLogCtx?.request_id || '',
+          logBag,
+          requestId: activeLogCtx?.request_id || '',
           classifier: logBag.classifier,
-      })
+        })
         if (unsupported?.blocked) {
           return unsupported
         }

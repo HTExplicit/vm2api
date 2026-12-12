@@ -3163,7 +3163,6 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
     json: jsonResp,
     readBody: readJsonBody,
     scheduler: geminiScheduler,
-    getRoutingConfig: () => ({ compatibility: { craggemini_system_placement: 'system_prompt_append' } }),
     schedulerRuntime,
     requestLog,
     preDispatch: async () => ({ action: 'allow' }),

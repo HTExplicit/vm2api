@@ -20,6 +20,7 @@ import {
   prepareCragPrintBody,
 } from '../../src/lib/protocol/crag-print-prompt.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import {
   applyPoolPromptToAnthropicBody,
   applyPoolSystemToBlocks,
@@ -1270,7 +1271,7 @@ test('PR-3 Review Blocker #1: /v1/alpha/search and /v1/images/* enforce strict_p
   const schedulerRuntime = await startTestSchedulerRuntime(t, {
     root,
     poolsRepo,
-    getVms: () => codexVms,
+    getVms: () => listVms(root),
     getRoutingConfig: () => routing,
   })
 

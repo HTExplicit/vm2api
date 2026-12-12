@@ -7,7 +7,7 @@ import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
-import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
+import { stopCodexKernelAndWait, stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { migrateCodexSlotToHost } from '../../src/lib/vm/codex-slot.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
@@ -660,6 +660,7 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
 
 test('Codex host create defaults to runtime.type=host, creates unified computer profile, exposes detail & health, and supports fingerprint/reset + migrate-host + Strategy 2A proxy rebind', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-host-panel-'))
+  let vmId
   const testDb = await openTestDatabase({ global: true, prefix: 'codex_host' })
   const db = testDb.db
   const proxyPool = new ProxyPool({
@@ -669,6 +670,7 @@ test('Codex host create defaults to runtime.type=host, creates unified computer 
   })
   t.after(async () => {
     proxyPool.stopScheduler()
+    if (vmId) await stopCodexKernelAndWait(vmId)
     await testDb.close()
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
@@ -788,7 +790,7 @@ test('Codex host create defaults to runtime.type=host, creates unified computer 
   const created = await invoke('POST', '/api/panel/vms/create', currentBody)
   assert.equal(created.status, 200, JSON.stringify(created.body))
   assert.equal(kvmProbes, 0)
-  const vmId = created.body.data.vm.id
+  vmId = created.body.data.vm.id
   assert.equal(created.body.data.vm.runtime_type, 'host')
   assert.equal(created.body.data.vm.kernel, null)
   assert.equal(created.body.data.vm.machine, null)
