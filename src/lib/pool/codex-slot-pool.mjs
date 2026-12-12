@@ -228,8 +228,8 @@ export function siwcAllowsServiceTier(vm, model, serviceTier) {
 export function codexSlotAllowsModel(vm, model, serviceTier, protocol) {
   if (!model) return true
   if (!modelMatchesAllowlist(model, vm?.allowed_models ?? vm?.policy?.allowed_models)) return false
-  // Search sends the conversation model as context and uses the slot's native OAuth grant.
-  if (protocol === 'openai.search') return true
+  // Standalone search and Images use the slot's OAuth grant, outside the SIWC model catalog.
+  if (protocol === 'openai.search' || protocol === 'openai.images') return true
   return (
     siwcAllowsServiceTier(vm, model, serviceTier) &&
     (!vm?.codex_siwc?.enabled || siwcModelAvailable(vm.codex_siwc.models, model))

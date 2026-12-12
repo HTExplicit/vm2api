@@ -479,14 +479,14 @@ function blockedCodexResult(block = { error: 'credential_blocked' }) {
   }
 }
 
-function liveCodexAdmissionBlock(projectRoot, vmId, routing, forSearch = false, model = null, tier = null) {
+function liveCodexAdmissionBlock(projectRoot, vmId, routing, nativeOAuth = false, model = null, tier = null) {
   const vm = getVm(projectRoot, vmId)
   if (!vm) return { error: 'no_codex_vm' }
   const now = Date.now()
-  const slot = forSearch ? summarizeCodexSearchSlot(vm, projectRoot, routing) : summarizeVm(vm, projectRoot, routing)
+  const slot = nativeOAuth ? summarizeCodexOAuthSlot(vm, projectRoot, routing) : summarizeVm(vm, projectRoot, routing)
   if (tier && !siwcAllowsServiceTier(slot, model, tier)) return siwcSpeedError(model, tier)
-  if (forSearch && (!hasCodexSearchCredential(slot, now) || openaiAuthBlock(slot))) return { error: 'credential_blocked' }
-  if (forSearch && slot.schedulable === false && !isLeftoverQuotaScheduleOff(slot)) return { error: 'no_codex_vm' }
+  if (nativeOAuth && (!hasCodexOAuthCredential(slot, now) || openaiAuthBlock(slot))) return { error: 'credential_blocked' }
+  if (nativeOAuth && slot.schedulable === false && !isLeftoverQuotaScheduleOff(slot)) return { error: 'no_codex_vm' }
   return codexAdmissionBlock(slot, now, normalizeCodexRouting(routing.codex).quota)
 }
 
@@ -695,6 +695,13 @@ function respondCodexSchedulerError({ res, json, stats, logBag, err }) {
   logBag.error_code = formatted.code
   logBag.error_message = formatted.body?.error?.message || null
   if (formatted.explain) logBag.scheduler_explain = formatted.explain
+  if (formatted.code === 'pool_exhausted' && formatted.explain?.excluded?.length) {
+    const schedulerExcluded = {}
+    for (const { reason } of formatted.explain.excluded) {
+      schedulerExcluded[reason] = (schedulerExcluded[reason] || 0) + 1
+    }
+    logBag.failure_diagnostics = { ...logBag.failure_diagnostics, schedulerExcluded }
+  }
   logBag.final_state = formatted.status === 422 ? 'poison_abort' : 'failed'
   if (formatted.retryAfterSec != null && !res.headersSent) {
     res.setHeader?.('retry-after', String(formatted.retryAfterSec))
@@ -1962,6 +1969,10 @@ export async function handleCodexProtocol({
           ...(Number.isFinite(result?.firstOutputTextAt) && { firstOutputTextMs: Math.max(0, result.firstOutputTextAt - requestStartedAt) }),
           ...(result?.responseErrorStatus && { responseErrorStatus: result.responseErrorStatus }),
           ...(result?.upstreamErrorEventType && { upstreamErrorEventType: result.upstreamErrorEventType }),
+          ...(result?.lastEventType && {
+            lastEventType: sanitizeErrorToken(result.lastEventType),
+            lastEventAgoMs: result.lastEventAgoMs,
+          }),
           responseCommitted: result?.committed === true,
           ...(result?.upstreamSent === 'unknown' && { upstreamSent: 'unknown' }),
           reason: result?.failureReason || result?.body?.error?.code || null,
@@ -2393,7 +2404,7 @@ function searchCredentials(projectRoot, vm) {
   }
 }
 
-function summarizeCodexSearchSlot(vm, projectRoot, routing) {
+function summarizeCodexOAuthSlot(vm, projectRoot, routing) {
   const summary = summarizeVm(vm, projectRoot, routing)
   if (!isCodexVm(vm)) return summary
   const { first, access, refresh } = searchCredentials(projectRoot, vm)
@@ -2403,12 +2414,12 @@ function summarizeCodexSearchSlot(vm, projectRoot, routing) {
     has_refresh: !!refresh,
     expires_at: summary.codex_access_expires_at,
     auth_block: openaiAuthBlock(vm, first),
-    // The existing stop gate still applies to SIWC slots. Search uses the ordinary grant and slot model policy.
+    // Keep the SIWC slot stop gate without applying its separate credential status.
     codex_siwc: summary.codex_siwc?.enabled ? { enabled: true } : null,
   }
 }
 
-function hasCodexSearchCredential(slot, now) {
+function hasCodexOAuthCredential(slot, now) {
   return slot.has_token && (slot.has_refresh || !slot.expires_at || slot.expires_at > now)
 }
 
@@ -2463,8 +2474,7 @@ async function postCodexJson({
   routing = {},
   userAgent,
 }) {
-  const forSearch = url === CODEX_SEARCH_URL
-  const blocked = liveCodexAdmissionBlock(projectRoot, vm.id, routing, forSearch)
+  const blocked = liveCodexAdmissionBlock(projectRoot, vm.id, routing, true)
   if (blocked) {
     const result = blockedCodexResult(blocked)
     return { ...result, text: JSON.stringify(result.body), headers: {} }
@@ -2477,9 +2487,9 @@ async function postCodexJson({
   // brings its own originator/version; a User-Agent without a product token keeps the defaults.
   const custom = userAgent ? codexIdentityFromUserAgent(userAgent) : null
   let auth = captureOpenaiAuth(projectRoot, vm.id, creds.first)
-  const source = forSearch ? 'search' : 'images'
+  const source = url === CODEX_SEARCH_URL ? 'search' : 'images'
   const send = async (access, recovering = false) => {
-    const blocked = liveCodexAdmissionBlock(projectRoot, vm.id, routing, forSearch)
+    const blocked = liveCodexAdmissionBlock(projectRoot, vm.id, routing, true)
     if (blocked && !(recovering && blocked.error === 'credential_blocked')) {
       const result = blockedCodexResult(blocked)
       return { ...result, text: JSON.stringify(result.body), headers: {}, auth: auth && { ...auth } }
@@ -3075,6 +3085,7 @@ export async function handleCodexImages({
     keyScope,
     ownerScope,
     pinVmId: undefined,
+    protocol: 'openai.images',
     model,
     res,
     json,
@@ -3083,32 +3094,30 @@ export async function handleCodexImages({
   })
   if (!preCheck.ok) return preCheck.response
 
-  if (preCheck.pin && readCodexSiwc(projectRoot, preCheck.pin)?.enabled) {
-    return reject(400, 'invalid_request_error', 'siwc_unsupported_capability', 'SIWC does not serve the Images API')
-  }
   const effectivePoolAccess = poolAccess || req?._poolAccess || null
   const isImageManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
   const hasFallbackPool = Boolean(isImageManagedPool && effectivePoolAccess?.effectivePool?.fallback_pool_id)
   const excludedNodeKeys = new Set()
-  let usable = 0
-  let freeExcluded = 0
+  let hasPaidSlot = false
+  let hasFreeSlot = false
   for (const item of listVms(projectRoot)) {
     if (!isCodexVm(item)) continue
-    if (item.codex_siwc?.enabled) {
-      excludedNodeKeys.add(formatNodeKey('codex_vm', item.id))
-      continue
-    }
+    if (preCheck.pin && item.id !== preCheck.pin) continue
     if (preCheck.owner && !vmMatchesOwnerScope(item, preCheck.owner)) continue
     const inOriginScope = keyAllowsVm(preCheck.scope, item)
     if (isFreePlanSlot(projectRoot, getVm(projectRoot, item.id) || item)) {
       // Exclude Free-plan slots globally across origin and any Stage 4 fallback pools.
       excludedNodeKeys.add(formatNodeKey('codex_vm', item.id))
-      if (inOriginScope) freeExcluded += 1
-    } else if (inOriginScope) {
-      usable += 1
+      if (inOriginScope) hasFreeSlot = true
+      continue
     }
+    if (inOriginScope) hasPaidSlot = true
+    const block = liveCodexAdmissionBlock(projectRoot, item.id, routing, true)
+    if (!block) continue
+    if (preCheck.pin) return rejectCodexAdmission({ res, json, stats, logBag, picked: block, model })
+    excludedNodeKeys.add(formatNodeKey('codex_vm', item.id))
   }
-  if (!usable && freeExcluded > 0 && !hasFallbackPool) {
+  if (!hasPaidSlot && hasFreeSlot && (preCheck.pin || !hasFallbackPool)) {
     return reject(
       403,
       'permission_error',
@@ -3267,6 +3276,7 @@ export async function handleCodexImages({
           (await post({
             url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
             timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
+            routing,
             projectRoot,
             vm,
             body: outboundBody,

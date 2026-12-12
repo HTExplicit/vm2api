@@ -238,6 +238,8 @@ curl -sS http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $KEY"
 
 Codex 目录按密钥、号池和模型权限声明能力。模型可走 SIWC 时，`supports_search_tool` 为 `false`。普通函数、自定义工具和受模型支持的图片输入可正常使用。独立 `/v1/alpha/search` 使用选中槽位的普通 OAuth 凭据。搜索请求携带的模型 ID 标识发起搜索的会话。自动和固定槽位搜索均检查槽位的模型白名单，包括 Astra Ultrafast 会话发起的搜索。
 
+独立图像生成和编辑使用选中槽位的普通 OAuth 凭据，即使该槽位已开启 SIWC。自动和固定槽位请求都遵守模型白名单，排除 Free 套餐。直接指定图像模型的 Chat 和 Responses 请求共用这一通道。SIWC 文本请求中的 `image_generation` 工具仍不受支持。
+
 SIWC 优先使用客户端的 `prompt_cache_key`，缺省时使用稳定的会话身份选择缓存键。同一请求在 SIWC 槽位之间重试时复用该键。
 
 SIWC 推理在首次有效输出前收到上游 429 时，只重试到可立即接单的 SIWC 槽位。没有合格槽位时返回上游 429 和已有的 `Retry-After`。Codex 虚拟池和纯 OpenAI 管理池的同会话 FIFO 默认等待 300 秒，队列超时返回 `429 session_queue_timeout`。
