@@ -633,6 +633,8 @@ export class CodexSiwcService {
         name: row.display_name || row.slug,
         visible: row.visibility === 'list',
         catalog: sanitizeCodexCatalogMetadata(row, { siwc: true }),
+        ...(Array.isArray(row.supported_reasoning_levels) &&
+          row.supported_reasoning_levels.some((level) => level?.effort === 'persistent') && { persistent_checked: true }),
       }))
     if (!catalog.length) {
       throw issue('siwc_catalog_unavailable', '该账号的 SIWC 模型目录没有可用条目。', 503)

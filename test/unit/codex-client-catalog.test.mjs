@@ -185,3 +185,41 @@ test('catalog route capabilities respect owner, pin, managed pool and authorized
     [siwc],
   )
 })
+
+test('Persistent is a version-gated mode with account-scoped instructions and a real turn budget', async () => {
+  const { sanitizeCodexCatalogMetadata } = await import('../../src/lib/protocol/codex-models.mjs')
+  const messages = {
+    persistent_instructions: 'Keep working.',
+    persistent_turn_budget: { instructions: 'Time limit', deadline_template: '{{ deadline }}', budget_seconds: 2300, refresh_interval_seconds: 0 },
+  }
+  const raw = {
+    supported_reasoning_levels: [{ effort: 'ultra' }, { effort: 'persistent' }, { effort: 'high' }],
+    default_reasoning_level: 'persistent', supported_in_api: true, visibility: 'list',
+    model_messages: { ...messages, unrelated: 'not public' }, experimental_supported_tools: ['clock'],
+  }
+  const make = (row) => ({ ...siwc, codex_siwc: { enabled: true, models: [entry(base, [ultra], sanitizeCodexCatalogMetadata(row))] } })
+  const format = (slots, clientVersion = '0.177.0') =>
+    codexClientCatalog({ data: [{ id: base, family: 'codex' }] }, { slots, clientVersion }).models[0]
+  const capable = make(raw)
+  const other = make({ ...raw, supported_reasoning_levels: [{ effort: 'high' }], experimental_supported_tools: [] })
+  for (const slots of [[capable], [other, capable], [capable, other]]) {
+    const row = format(slots)
+    assert.ok(row.supported_reasoning_levels.some((r) => r.effort === 'persistent'))
+    assert.equal(row.default_reasoning_level, 'high')
+    assert.deepEqual(row.model_messages, messages)
+    assert.ok(row.experimental_supported_tools.includes('clock'))
+  }
+  for (const version of ['0.143.0', '0.169.0-alpha.11.1', '0.176.9', 'invalid']) {
+    const row = format([capable], version)
+    assert.ok(!row.supported_reasoning_levels.some((r) => r.effort === 'persistent'))
+    assert.equal(row.model_messages, undefined)
+  }
+  for (const bad of [{}, { ...messages, persistent_instructions: '  ' },
+    { ...messages, persistent_turn_budget: { ...messages.persistent_turn_budget, budget_seconds: 0 } },
+    { ...messages, persistent_turn_budget: { budget_seconds: 86400 } }]) {
+    const row = format([make({ ...raw, model_messages: bad })])
+    assert.equal(row.model_messages, undefined)
+    assert.ok(!row.supported_reasoning_levels.some((r) => r.effort === 'persistent'))
+  }
+  assert.equal(format([other]).model_messages, undefined)
+})

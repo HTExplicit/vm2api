@@ -49,6 +49,15 @@ x-api-key: sk-vm-…
 | `GET` | `/health` · `/` · `/v1/meta` | 无鉴权 | 能力 / 限制 / 计数 |
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
+
+### Codex 持续推理
+
+Codex 0.177.0 起可通过带 `client_version` 的模型目录发现 `persistent`。只有调用者可访问的账号明确声明该模式并提供有效的 `model_messages.persistent_instructions` 和 `persistent_turn_budget` 时才显示。普通档位仍为默认值。客户端生成持续指令、时间预算和工具上下文，网关保留原生 Responses 的 `reasoning.effort=disabled`。旧客户端使用本地目录时，已构造好的原生请求同样按账号能力校验。
+
+HTTP 和 WebSocket 使用最后一条非空 `configuration_update.reasoning.effort` 确定本轮模式。SIWC 将更新折叠到顶层，OAuth 保留原始更新顺序。持续模式只选支持该模型和所请求速度的账号，重试沿用同一限制。已知不支持时返回 400 `model_persistent_unavailable`，目录暂时无法确认时返回 503 `persistent_catalog_unavailable`。日志中请求模式为 `persistent`，实际出站值为 `disabled`。此兼容仅适用于 Codex 原生 Responses，不将公开 API 的实验性参数自动转换成客户端指令。
+
+### Codex 速度档位
+
 原生 Codex OAuth 的速度别名由模型页配置。SIWC 的 `<model>-fast` 和 `<model>-ultrafast` 按调用者可访问的账号目录自动公开。账号目录中可见、支持 API 的基础模型列出 `priority` 时可接 Fast，列出 `ultrafast` 时可接 Ultrafast。别名请求和显式 `service_tier` 共用同一选槽规则，Fast 发往上游时统一为 `priority`。GPT-6.2 Astra Ultrafast 仅使用 SIWC。所有可访问账号都缺少所请求的档位时，返回 HTTP 400 `model_fast_unavailable` 或 `model_ultrafast_unavailable`。首次查询账号目录失败且没有已确认可接单的账号时，返回 HTTP 503 `siwc_catalog_unavailable`。
 
 SIWC 在绑定、重新启用和运行中每十分钟刷新账号目录，查询失败时使用同一绑定上次成功的结果。

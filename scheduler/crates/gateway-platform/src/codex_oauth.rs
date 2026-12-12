@@ -605,7 +605,15 @@ fn build_codex_reasoning(
         })
         .or_else(|| extra.get("reasoning_effort").and_then(Value::as_str));
 
-    let effort = normalize_codex_reasoning_effort(raw_effort)?;
+    // Persistent is a native Responses wire value, never a ranked Chat effort.
+    let effort = if draft.shared_base().facts.inbound_proto
+        == gateway_ir::WireProtocol::OpenAiResponses
+        && raw_effort.is_some_and(|v| v.trim().eq_ignore_ascii_case("disabled"))
+    {
+        "disabled"
+    } else {
+        normalize_codex_reasoning_effort(raw_effort)?
+    };
 
     let mut obj = extra
         .get("reasoning")
@@ -2233,6 +2241,34 @@ mod tests {
         FlatItem, FlatResultCollector, NormalizedFlatRequest, ReminderWrapper, RoutingFacts,
         TargetChannel, WireProtocol,
     };
+
+    #[test]
+    fn codex_preserves_persistent_wire_fields_and_clock() {
+        use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+        let raw = json!({
+            "model": "gpt-6.3-astra",
+            "reasoning": {"effort":"disabled", "summary":"auto", "context":"all_turns"},
+            "tools": [{"type":"clock"}],
+            "input": [
+                {"type":"configuration_update","reasoning":{"effort":"disabled"}},
+                {"type":"message","role":"user","content":"test"}
+            ]
+        });
+        let req = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        assert_eq!(
+            build_codex_reasoning(&draft, None, "test", "gpt-6.3-astra"),
+            Some(raw["reasoning"].clone())
+        );
+        assert_eq!(
+            build_codex_function_tools(&draft, None, "test", false),
+            vec![json!({"type":"clock"})]
+        );
+        let (_, input) = build_responses_instructions_and_input(&draft, true);
+        assert!(input.contains(&raw["input"][0]));
+    }
 
     #[test]
     fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer_and_envelope()

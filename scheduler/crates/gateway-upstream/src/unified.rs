@@ -6083,6 +6083,52 @@ impl FailoverRunner {
                 facts.requested_model.as_str()
             };
 
+        // SIWC lives in Node. In native Rust OAuth mode restrict every attempt to
+        // the credential-bound catalog, keeping API-direct requests independent.
+        let persistent = inbound_proto == WireProtocol::OpenAiResponses
+            && model_family == ModelFamily::Openai
+            && !prefer_virtual_api_pool
+            && key_cat != "api"
+            && crate::log_fields::responses_effort(&inbound_body_json)
+                .is_some_and(|s| s.eq_ignore_ascii_case("disabled"));
+        let mut persistent_keys = Vec::new();
+        if persistent {
+            let (base, _) = gateway_platform::codex_oauth::resolve_codex_fast_alias(sched_model);
+            let mut unknown = false;
+            for vm in self.fleet_store().list_vms() {
+                if !vm.node_key.starts_with("codex_vm:")
+                    || pinned_node_key.as_ref().is_some_and(|k| k != vm.node_key)
+                {
+                    continue;
+                }
+                match self
+                    .codex_client()
+                    .persistent_support(&vm.vm_id, &base)
+                    .await
+                {
+                    Some(true) => persistent_keys.push(vm.node_key.clone()),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+            if persistent_keys.is_empty() {
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new(if unknown {
+                        "persistent_catalog_unavailable"
+                    } else {
+                        "model_persistent_unavailable"
+                    }),
+                    message: "No verified Persistent route for this model".to_owned(),
+                    status: if unknown { 503 } else { 400 },
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
+        }
         let build_acq_req = |attempt_no: u32,
                              mut excluded: Vec<NodeKey>,
                              runtime_model_gated: &[NodeKey]|
@@ -6118,6 +6164,19 @@ impl FailoverRunner {
             }
             let lower_model = facts.requested_model.to_ascii_lowercase();
             let now_ms = self.engine().now_ms();
+            let allowed_node_keys = if persistent {
+                let mut eligible: Vec<_> = persistent_keys
+                    .iter()
+                    .filter(|key| allowed_node_keys.is_empty() || allowed_node_keys.contains(key))
+                    .cloned()
+                    .collect();
+                if eligible.is_empty() {
+                    eligible.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+                }
+                eligible
+            } else {
+                allowed_node_keys
+            };
             let mut model_gated_node_keys = collect_model_gated_nodes_for_request(
                 self.fleet_store().as_ref(),
                 facts.requested_model.as_str(),
@@ -10733,8 +10792,34 @@ impl FailoverRunner {
                         .as_deref()
                         .or(envelope.body.prompt_cache_key.as_deref()),
                 );
+                let active_effort = inbound_val
+                    .as_ref()
+                    .and_then(crate::log_fields::responses_effort);
                 let reasoning_effort =
-                    resolve_codex_logged_reasoning_effort(envelope.body.reasoning.as_ref(), None);
+                    if active_effort.is_some_and(|v| v.eq_ignore_ascii_case("disabled")) {
+                        if self
+                            .codex_client()
+                            .persistent_support(&slot_ctx.slot_id, &upstream_model)
+                            .await
+                            != Some(true)
+                        {
+                            return Err(GatewayError::Proto(
+                                gateway_proto::ProtoError::InvalidRequest(
+                                    "model_persistent_unavailable".to_owned(),
+                                ),
+                            ));
+                        }
+                        Some("disabled".to_owned())
+                    } else {
+                        normalize_reasoning_effort(active_effort)
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                resolve_codex_logged_reasoning_effort(
+                                    envelope.body.reasoning.as_ref(),
+                                    None,
+                                )
+                            })
+                    };
                 let has_tools = !draft.tools().is_empty() || !envelope.body.tools.is_empty();
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),

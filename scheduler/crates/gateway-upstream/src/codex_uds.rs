@@ -199,6 +199,66 @@ pub struct CodexUdsClient {
 }
 
 impl CodexUdsClient {
+    // Node owns discovery, including refresh through each slot's configured exit.
+    // The opt-in Rust OAuth transport may only consume the primary account's snapshot.
+    pub(crate) async fn persistent_support(&self, vm_id: &str, model: &str) -> Option<bool> {
+        use serde_json::Value;
+        use sha2::{Digest, Sha256};
+        if vm_id.is_empty()
+            || vm_id == "."
+            || vm_id == ".."
+            || !vm_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return None;
+        }
+        let dir = self.project_root.join("vms").join(vm_id);
+        match tokio::fs::read(dir.join("codex-siwc.json")).await {
+            Ok(data) => {
+                if serde_json::from_slice::<Value>(&data).ok()?["enabled"] == true {
+                    return Some(false);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let cache: Value = serde_json::from_slice(
+            &tokio::fs::read(dir.join("codex-persistent.json"))
+                .await
+                .ok()?,
+        )
+        .ok()?;
+        let accounts: Value = serde_json::from_slice(
+            &tokio::fs::read(dir.join("codex-credentials.json"))
+                .await
+                .ok()?,
+        )
+        .ok()?;
+        let token = accounts["accounts"][0]["access_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())?;
+        if cache["binding"].as_str()? != hex::encode(Sha256::digest(token.as_bytes())) {
+            return None;
+        }
+        Some(cache["models"].as_array()?.iter().any(|row| {
+            let catalog = &row["catalog"];
+            let messages = &catalog["model_messages"];
+            row["id"] == model
+                && row["visible"] == true
+                && catalog["supported_in_api"] == true
+                && catalog["supported_reasoning_levels"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|e| e == "persistent"))
+                && messages["persistent_instructions"]
+                    .as_str()
+                    .is_some_and(|v| !v.trim().is_empty())
+                && messages["persistent_turn_budget"]["budget_seconds"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+        }))
+    }
+
     pub fn new(
         project_root: PathBuf,
         fleet_store: Arc<dyn FleetSnapshotStore>,

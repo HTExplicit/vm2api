@@ -51,6 +51,7 @@ import {
   CODEX_USER_AGENT,
 } from '../protocol/codex-models.mjs'
 import { codexUserAgentOverride } from '../protocol/codex-route.mjs'
+import { saveNativePersistentCatalog } from '../protocol/codex-persistent-catalog.mjs'
 import { isGptSeriesId } from '../protocol/gpt-ids.mjs'
 import {
   resolveInferenceEngine,
@@ -383,6 +384,7 @@ export async function syncCodexCatalog({
       }
       usedVm = target.id
       const rowsLive = live.models?.length ? live.models : live.ids.map((id) => ({ id }))
+      if (primary) saveNativePersistentCatalog(projectRoot, target.id, access, rowsLive)
       for (const row of rowsLive) {
         const id = String(row?.id || row || '').trim()
         if (!id) continue

@@ -5,6 +5,7 @@
  * via refresh_token (auth.openai.com), then persist the new access token.
  */
 import fetch from 'node-fetch'
+import { persistentMessages } from './codex-persistent.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createProxyAgent } from '../vm/proxy-agent.mjs'
@@ -158,6 +159,10 @@ export function sanitizeCodexCatalogMetadata(row = {}, { siwc = false } = {}) {
       if (effort && !efforts.includes(effort)) efforts.push(effort)
     }
     out.supported_reasoning_levels = efforts
+    if (efforts.includes('persistent')) {
+      const messages = persistentMessages(row.model_messages)
+      if (messages) out.model_messages = messages
+    }
   }
   if (Array.isArray(row.service_tiers)) {
     const tiers = []

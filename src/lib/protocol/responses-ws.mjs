@@ -201,7 +201,7 @@ const UPGRADE_SCOPED_SESSION_HEADERS = Object.freeze([
   'x-codex-parent-thread-id',
 ])
 
-const INHERITED_RESPONSE_CONFIG_KEYS = Object.freeze(['instructions', 'tools', 'tool_choice', 'parallel_tool_calls'])
+const INHERITED_RESPONSE_CONFIG_KEYS = Object.freeze(['instructions', 'tools', 'tool_choice', 'parallel_tool_calls', 'reasoning'])
 
 function frameBodySessionFields(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null

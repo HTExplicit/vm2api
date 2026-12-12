@@ -35,6 +35,8 @@ import { calculateCost } from '../../src/lib/admin/pricing.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
 
+import { nativePersistentModels, saveNativePersistentCatalog } from '../../src/lib/protocol/codex-persistent-catalog.mjs'
+import { sanitizeCodexCatalogMetadata } from '../../src/lib/protocol/codex-models.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { listenSiwcWireProvider } from '../helpers/siwc-wire-provider.mjs'
 
@@ -112,6 +114,18 @@ function completion(id = 'resp_mock') {
 
 function listedModel(slug, tiers = ['priority', 'ultrafast']) {
   return { slug, display_name: 'Mock GPT', visibility: 'list', supported_in_api: true, service_tiers: tiers.map((id) => ({ id })) }
+}
+
+function persistentModel(slug = model) {
+  return {
+    ...listedModel(slug),
+    supported_reasoning_levels: [{ effort: 'high' }, { effort: 'persistent' }],
+    experimental_supported_tools: ['clock'],
+    model_messages: {
+      persistent_instructions: 'Keep working.',
+      persistent_turn_budget: { budget_seconds: 900, instructions: 'Watch the time.', deadline_template: '{{ deadline }}' },
+    },
+  }
 }
 
 function fixture(t, extra, { catalogModel = model } = {}) {
@@ -3482,4 +3496,126 @@ test('existing WebSocket continuation and panel test chat both reach SIWC', { ti
   assert.equal(tested.ok, true, JSON.stringify(tested.error))
   assert.equal(tested.text, '你好')
   assert.equal(inputs.length, 3)
+})
+
+test('Persistent stays disabled over SIWC HTTP and updates take precedence in both directions', async (t) => {
+  const f = fixture(t)
+  f.setCatalog(() => jsonResponse({ models: [persistentModel()] }))
+  await f.bind()
+  const input = [{ type: 'message', role: 'developer', content: '<persistent_mode>test</persistent_mode>' },
+    { type: 'message', role: 'user', content: 'test' }]
+  for (const [effort, updates, expected, stream] of [
+    ['disabled', [], 'disabled', false],
+    ['high', ['low', ' disabled ', '  ', 1], 'disabled', true],
+    ['disabled', ['high'], 'high', false],
+  ]) {
+    const result = await infer(f, 'openai.responses', {
+      reasoning: { effort, context: 'all_turns', summary: 'auto' }, tools: [{ type: 'clock' }], stream,
+      input: [...updates.map((value) => ({ type: 'configuration_update', reasoning: { effort: value } })), ...input],
+    })
+    const sent = JSON.parse(f.hits.filter((row) => row.url.endsWith('/responses')).at(-1).init.body)
+    assert.deepEqual(sent.reasoning, { effort: expected, context: 'all_turns', summary: 'auto' })
+    assert.deepEqual(sent.input, input)
+    assert.deepEqual(sent.tools, [{ type: 'clock' }])
+    assert.equal(result.logBag.reasoning_effort, expected === 'disabled' ? 'persistent' : expected)
+    assert.equal(result.logBag.actual_reasoning_effort, expected)
+    if (stream) assert.match(result.text, /response.completed/)
+    else assert.equal(result.status, 200)
+  }
+})
+
+test('Persistent selects only verified accounts, rejects an incompatible pin and refreshes old metadata', async (t) => {
+  const f = fixture(t)
+  const supported = slot(f.root, 'b-supported')
+  f.setCatalog((id) => jsonResponse({ models: [id === supported.id ? persistentModel() : listedModel(model)] }))
+  await f.bind()
+  await f.bind(supported.id)
+  const legacy = f.siwc.read(supported.id)
+  delete legacy.models[0].catalog.model_messages
+  delete legacy.models[0].persistent_checked
+  writeCodexSiwc(f.root, supported.id, legacy)
+  const body = { input: 'test', stream: false, reasoning: { effort: 'disabled' } }
+  const bad = await infer(f, 'openai.responses', body)
+  assert.equal(bad.status, 400)
+  assert.equal(bad.payload.error.code, 'model_persistent_unavailable')
+  f.setCatalog(() => jsonResponse({}, 503))
+  const unknown = await infer(f, 'openai.responses', body, { pin: supported.id })
+  assert.equal(unknown.status, 503)
+  assert.equal(unknown.payload.error.code, 'persistent_catalog_unavailable')
+  f.setCatalog(() => jsonResponse({ models: [persistentModel()] }))
+  const ok = await infer(f, 'openai.responses', body, { pin: null })
+  assert.equal(ok.status, 200, JSON.stringify(ok.payload))
+  assert.deepEqual(f.hits.filter((r) => r.url.endsWith('/responses')).map((r) => r.exit.vmId), [supported.id])
+})
+
+test('native OAuth keeps the Persistent envelope and invalidates capability after credential replacement', async (t) => {
+  const f = fixture(t)
+  const id = f.vm.id
+  const account = readCodexAccounts(f.root, id)[0]
+  saveNativePersistentCatalog(f.root, id, account.access_token,
+    [{ id: model, catalog: sanitizeCodexCatalogMetadata(persistentModel()) }])
+  const input = [{ type: 'configuration_update', reasoning: { effort: 'disabled' } },
+    { type: 'message', role: 'user', content: 'hello' }]
+  const reasoning = { effort: 'disabled', context: 'all_turns' }
+  let seen
+  const out = await infer(f, 'openai.responses', { input, reasoning, stream: false }, {
+    native: async ({ envelope }) => {
+      seen = envelope.body
+      return { ok: true, status: 200, body: completion().response }
+    },
+  })
+  assert.equal(out.status, 200, JSON.stringify(out.payload))
+  assert.deepEqual(seen.reasoning, reasoning)
+  assert.deepEqual(seen.input, input)
+  assert.equal(out.logBag.actual_reasoning_effort, 'disabled')
+  writeCodexAccounts(f.root, id, [{ ...account, access_token: 'different-account' }])
+  assert.equal(nativePersistentModels(f.root, id), null)
+})
+
+test('Persistent SIWC WebSocket keeps the prewarm defaults, replays history and switches back to high', { timeout: 8000 }, async (t) => {
+  const f = fixture(t)
+  f.setCatalog(() => jsonResponse({ models: [persistentModel()] }))
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [completion('resp_persistent_' + i)])
+  const host = await listenGateway(t, f, { upstreamTransport: 'prefer_websocket' })
+  const client = await wireClient(host)
+  try {
+    const reasoning = { effort: 'disabled', context: 'all_turns' }
+    const warm = (await wsTurn(client, { model, input: 'warm', reasoning, generate: false })).at(-1)
+    assert.equal(warm.type, 'response.completed', JSON.stringify(warm))
+    const first = (await wsTurn(client, { model, previous_response_id: warm.response.id, input: 'start' })).at(-1)
+    assert.equal(first.type, 'response.completed', JSON.stringify(first))
+    const last = (await wsTurn(client, { model, previous_response_id: first.response.id, input: [
+      { type: 'configuration_update', reasoning: { effort: 'high' } },
+      { type: 'message', role: 'user', content: 'finish' },
+    ] })).at(-1)
+    assert.equal(last.type, 'response.completed', JSON.stringify(last))
+    assert.deepEqual(upstream.requests.map(({ wire }) => wire.reasoning), [reasoning, { ...reasoning, effort: 'high' }])
+    assert.ok(upstream.requests.every((row) => row.websocket))
+  } finally {
+    client.terminate()
+  }
+})
+
+test('Persistent overload retry skips the account without this mode and honors key scope', async (t) => {
+  const f = fixture(t)
+  f.setCatalog((id) => jsonResponse({ models: [id === 'b-ordinary' ? listedModel(model) : persistentModel()] }))
+  await f.bind()
+  for (const id of ['b-ordinary', 'c-persistent']) {
+    slot(f.root, id)
+    await f.bind(id)
+  }
+  const error = { code: 'server_is_overloaded', message: 'at capacity' }
+  const body = { model, reasoning: { effort: 'disabled' }, input: 'test', stream: false }
+  f.setInference((wire, id) => {
+    assert.equal(wire.reasoning.effort, 'disabled')
+    return id === f.vm.id ? jsonResponse({ error }, 503) : sse([completion('recovered')])
+  })
+  const first = await infer(f, 'openai.responses', body, { pin: null })
+  assert.equal(first.payload.id, 'recovered')
+  const confined = await infer(f, 'openai.responses', body, { pin: null,
+    key: { group_type: 'openai', allowed_vms: [f.vm.id, 'b-ordinary'] } })
+  assert.equal(confined.status, 503)
+  assert.deepEqual(f.hits.filter((row) => row.url.endsWith('/responses')).map((r) => r.exit.vmId),
+    [f.vm.id, 'c-persistent', f.vm.id])
 })
