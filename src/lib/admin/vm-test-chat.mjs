@@ -50,6 +50,7 @@ import {
   resolveCodexCatalogVersion,
   CODEX_USER_AGENT,
 } from '../protocol/codex-models.mjs'
+import { codexUserAgentOverride } from '../protocol/codex-route.mjs'
 import { isGptSeriesId } from '../protocol/gpt-ids.mjs'
 import {
   resolveInferenceEngine,
@@ -209,6 +210,7 @@ export async function syncCodexCatalog({
   rotate = true,
   catalogClientVersion = 'auto',
   codexKernelOps = null,
+  userAgent = undefined,
 } = {}) {
   if (!projectRoot) {
     return { ok: false, error: 'invalid_request', message: 'projectRoot required', ids: [], synced: 0 }
@@ -332,7 +334,7 @@ export async function syncCodexCatalog({
           access = nextAccess
           live = await fetchOnce()
         } else if (refreshToken) {
-          const tok = await refreshCodexAccessToken({ refreshToken, proxyUrl, fetchImpl })
+          const tok = await refreshCodexAccessToken({ refreshToken, proxyUrl, fetchImpl, userAgent })
           if (!tok.ok) {
             recordOpenaiAuthResult(auth, {
               status: tok.status, error: tok.error, source: 'oauth_refresh', message: 'GPT OAuth 刷新失败，请重新登录',
@@ -1452,6 +1454,7 @@ export async function runVmTestChat(opts = {}) {
           proxyUrl: hostProxyUrlForVm(vm),
           fetchImpl: opts.fetchImpl,
           signal: opts.signal,
+          userAgent: codexUserAgentOverride(routing) || undefined,
         })
         opts.signal?.throwIfAborted()
         if (tok.ok && isOpenaiCredentialCurrent(auth)) {

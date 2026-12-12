@@ -402,6 +402,7 @@ const SUMMARY_COLUMNS = [
   'outbound_session_id',
   'scheduler_session_id',
   'reasoning_effort',
+  'actual_reasoning_effort',
   'inbound_device_id',
   'upstream_status',
   'upstream_400_message',

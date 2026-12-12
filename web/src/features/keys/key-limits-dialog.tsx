@@ -1,6 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import type { ApiEndpoint } from '@/types/panel-api-endpoints'
-import type { ApiKeyItem, VmPool } from '@/types/panel-keys'
+import type { ApiKeyItem } from '@/types/panel-keys'
+import type { SchedulerPool } from '@/types/panel-pools'
+import {
+  isPromptLockedProvider,
+  poolModelsSummaryLabel,
+  PROVIDER_SCOPE_LABELS,
+  SYSTEM_PROMPT_MODE_LABELS,
+} from '@/features/pools/pool-rules'
 import type { Vm } from '@/types/panel-vm'
 import { formatBalanceAmount } from '@/lib/decimal-display'
 import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
@@ -55,6 +62,19 @@ function optLabel(kind: 'conc' | 'quota' | 'rpm' | 'days', n: number): string {
   return String(n)
 }
 
+function poolOptionMeta(pool: SchedulerPool): string {
+  const provider =
+    PROVIDER_SCOPE_LABELS[pool.provider_scope] || pool.provider_scope
+  const prompt = isPromptLockedProvider(pool.provider_scope)
+    ? '透传'
+    : SYSTEM_PROMPT_MODE_LABELS[pool.system_prompt_mode] ||
+      pool.system_prompt_mode
+  const models = poolModelsSummaryLabel(pool.allowed_models, { compact: true })
+  const modelPart =
+    pool.allowed_models && pool.allowed_models.length > 0 ? ` · ${models}` : ''
+  return `${provider} · ${prompt}${modelPart}${pool.enabled ? '' : ' · 已停用'}`
+}
+
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className='space-y-1'>
@@ -103,6 +123,8 @@ export function KeyLimitsDialog({
   vmsReady = false,
   vmsError = false,
   pools,
+  poolsLoading = false,
+  poolsError = false,
   channels,
   channelsLoading,
   channelsError,
@@ -116,7 +138,9 @@ export function KeyLimitsDialog({
   vms?: Vm[]
   vmsReady?: boolean
   vmsError?: boolean
-  pools?: Pick<VmPool, 'id' | 'name' | 'enabled'>[]
+  pools?: SchedulerPool[]
+  poolsLoading?: boolean
+  poolsError?: boolean
   channels?: ApiEndpoint[]
   channelsLoading?: boolean
   channelsError?: boolean
@@ -446,23 +470,27 @@ export function KeyLimitsDialog({
             (draft.group_type === 'pool' ? (
               <Field label='账号池'>
                 <Select
+                  disabled={poolsLoading && !pools?.length}
                   value={draft.vm_pool_id || ''}
                   onValueChange={(id) =>
                     setDraft((d) => ({ ...d, vm_pool_id: id }))
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue placeholder='选择账号池' />
+                    <SelectValue placeholder={poolsLoading ? '正在加载账号池…' : '选择账号池'} />
                   </SelectTrigger>
                   <SelectContent>
                     {(pools || []).map((pool) => (
                       <SelectItem key={pool.id} value={pool.id}>
                         {pool.name}
-                        {pool.enabled ? '' : ' · 停用'}
+                        {' · '}{poolOptionMeta(pool)}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
+                {poolsError && !pools?.length ? (
+                  <p role='alert' className='text-xs text-destructive'>账号池加载失败，请重试。</p>
+                ) : null}
               </Field>
             ) : draft.group_type === 'gemini' ? (
               <p className='text-xs text-muted-foreground sm:col-span-2'>

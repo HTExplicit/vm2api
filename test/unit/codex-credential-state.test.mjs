@@ -3,10 +3,22 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { persistCodexQuotaSnapshot, upsertCodexAccount, writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
+import {
+  persistCodexCredentialState,
+  persistCodexQuotaSnapshot,
+  upsertCodexAccount,
+  writeCodexAccounts,
+} from '../../src/lib/vm/codex-slot.mjs'
+import {
+  buildOpenaiQuotaHeaders,
+  queryOpenaiQuota,
+  resetOpenaiQuota,
+  CHATGPT_USAGE_URL,
+  CHATGPT_RESET_CREDITS_URL,
+  CHATGPT_RESET_CONSUME_URL,
+} from '../../src/lib/oauth/openai-quota.mjs'
+import { CODEX_OAUTH_TOKEN_URL, CODEX_USER_AGENT } from '../../src/lib/protocol/codex-models.mjs'
 import { captureOpenaiAuth, recordOpenaiAuthResult } from '../../src/lib/oauth/openai-auth-state.mjs'
-import { queryOpenaiQuota, CHATGPT_USAGE_URL, CHATGPT_RESET_CREDITS_URL } from '../../src/lib/oauth/openai-quota.mjs'
-import { CODEX_OAUTH_TOKEN_URL } from '../../src/lib/protocol/codex-models.mjs'
 import {
   CodexRuntimeRepo,
   listAllCodexRuntimeAsync,
@@ -190,6 +202,103 @@ test('a delayed refresh failure cannot mark replacement credentials', async (t) 
   assert.equal(res.error, 'refresh_rejected')
   assert.equal(slot.read().refresh_error, undefined)
   assert.equal(slot.read().codex.auth_block, undefined)
+})
+
+test('quota headers carry the panel User-Agent only when one is given', () => {
+  assert.equal(buildOpenaiQuotaHeaders({ accessToken: 'tok' })['user-agent'], undefined)
+  assert.equal(buildOpenaiQuotaHeaders({ accessToken: 'tok', userAgent: '' })['user-agent'], undefined)
+  assert.equal(
+    buildOpenaiQuotaHeaders({ accessToken: 'tok', userAgent: 'panel-ua/9.9.9' })['user-agent'],
+    'panel-ua/9.9.9',
+  )
+})
+
+test('queryOpenaiQuota sends the panel User-Agent on the probes and on the 401 token refresh, and none by default', async (t) => {
+  const run = async (userAgent) => {
+    const { root, vmId } = makeProject(t)
+    const seen = []
+    let usageCalls = 0
+    const fetchImpl = async (url, init = {}) => {
+      seen.push({ url: String(url), ua: init.headers?.['user-agent'] })
+      if (url === CODEX_OAUTH_TOKEN_URL) {
+        return jsonResponse(200, { access_token: 'at-new', refresh_token: 'rt-new', expires_in: 3600 })
+      }
+      if (String(url).startsWith(CHATGPT_USAGE_URL)) {
+        usageCalls += 1
+        return usageCalls === 1 ? jsonResponse(401, {}) : jsonResponse(200, { rate_limit: { primary_window: { used_percent: 10 } } })
+      }
+      if (String(url).startsWith(CHATGPT_RESET_CREDITS_URL)) return jsonResponse(200, {})
+      throw new Error(`unexpected url ${url}`)
+    }
+    const res = await queryOpenaiQuota({
+      projectRoot: root,
+      vmId,
+      fetchImpl,
+      ...(userAgent === undefined ? {} : { userAgent }),
+    })
+    assert.equal(res.ok, true)
+    return seen
+  }
+  const custom = await run('panel-ua/9.9.9')
+  const token = custom.filter((c) => c.url === CODEX_OAUTH_TOKEN_URL)
+  const probes = custom.filter((c) => c.url.startsWith(CHATGPT_USAGE_URL))
+  assert.equal(token.length, 1)
+  assert.equal(probes.length, 2)
+  assert.deepEqual(
+    [...token, ...probes].map((c) => c.ua),
+    Array(3).fill('panel-ua/9.9.9'),
+  )
+  const dflt = await run(undefined)
+  assert.deepEqual(
+    dflt.filter((c) => c.url.startsWith(CHATGPT_USAGE_URL)).map((c) => c.ua),
+    [undefined, undefined],
+  )
+  assert.equal(dflt.find((c) => c.url === CODEX_OAUTH_TOKEN_URL).ua, CODEX_USER_AGENT)
+})
+
+test('resetOpenaiQuota sends the panel User-Agent on consume, on its 401 token refresh and on the re-query, and none by default', async (t) => {
+  const run = async (userAgent) => {
+    const { root, vmId } = makeProject(t)
+    const seen = []
+    let consumeCalls = 0
+    const fetchImpl = async (url, init = {}) => {
+      const target = String(url)
+      seen.push({ url: target, ua: init.headers?.['user-agent'] })
+      if (target === CODEX_OAUTH_TOKEN_URL) {
+        return jsonResponse(200, { access_token: 'at-new', refresh_token: 'rt-new', expires_in: 3600 })
+      }
+      // The consume URL is a sub-path of the credits URL: match it first.
+      if (target === CHATGPT_RESET_CONSUME_URL) {
+        consumeCalls += 1
+        return consumeCalls === 1 ? jsonResponse(401, {}) : jsonResponse(200, { code: 'ok', windows_reset: 1 })
+      }
+      if (target.startsWith(CHATGPT_USAGE_URL)) return jsonResponse(200, { rate_limit: { primary_window: { used_percent: 10 } } })
+      if (target.startsWith(CHATGPT_RESET_CREDITS_URL)) return jsonResponse(200, {})
+      throw new Error(`unexpected url ${url}`)
+    }
+    const res = await resetOpenaiQuota({
+      projectRoot: root,
+      vmId,
+      fetchImpl,
+      ...(userAgent === undefined ? {} : { userAgent }),
+    })
+    assert.equal(res.ok, true)
+    return seen
+  }
+  const custom = await run('panel-ua/9.9.9')
+  assert.equal(custom.filter((c) => c.url === CHATGPT_RESET_CONSUME_URL).length, 2)
+  assert.equal(custom.filter((c) => c.url === CODEX_OAUTH_TOKEN_URL).length, 1)
+  assert.ok(
+    custom.some((c) => c.url.startsWith(CHATGPT_USAGE_URL)),
+    're-query after the reset must run',
+  )
+  assert.deepEqual([...new Set(custom.map((c) => c.ua))], ['panel-ua/9.9.9'])
+  const dflt = await run(undefined)
+  assert.deepEqual(
+    dflt.filter((c) => c.url !== CODEX_OAUTH_TOKEN_URL).map((c) => c.ua),
+    Array(dflt.length - 1).fill(undefined),
+  )
+  assert.equal(dflt.find((c) => c.url === CODEX_OAUTH_TOKEN_URL).ua, CODEX_USER_AGENT)
 })
 
 // buildProbeOne 的 codex 分支必须把探测结果写回账号行 unified.last_probe

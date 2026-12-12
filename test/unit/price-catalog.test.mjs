@@ -141,7 +141,7 @@ test('SIWC panel and charges agree for materialized models.dev writes and Standa
       cache_write_tokens_details: { ttl_30m_tokens: 3000, ttl_12h_tokens: 4000 } } }
   const panelRow = () => buildPricing().siwc_allowance_rates.find((r) => r.model === model && r.tier === 'ultrafast' && r.above === null)
   assert.equal(panelRow().rates.cache_1h, 30)
-  assert.equal(panelRow().through, 272000)
+  assert.equal(panelRow().through, null)
   assert.deepEqual(calculateCost(usage, model, undefined, 6).rates, panelRow().rates)
   const override = { input: 3, output: 11, cache_read: 0.2, cache_5m: 4, cache_1h: 4, per_call: { web_search: 0.01 } }
   assert.equal(setPriceOverride('openai/' + model, override).ok, true)
@@ -344,12 +344,29 @@ test('validatePrice fills optional cache writes', () => {
   assert.equal(gExplicit.price.cache_1h, 0.5)
 })
 
+test('Gemini 4 builtin list rates are flat and match the models.dev numbers', () => {
+  const expected = {
+    'gemini-4-neon': [3, 15, 0.15],
+    'gemini-4-argon': [4, 20, 0.2],
+    'gemini-4-hydrogen': [1.5, 7.5, 0.075],
+    'gemini-4-carbon': [4, 20, 0.2],
+  }
+  for (const [id, [input, output, cacheRead]] of Object.entries(expected)) {
+    const { source, price } = resolvePrice(id)
+    assert.equal(source, 'builtin', id)
+    assert.deepEqual([price.input, price.output, price.cache_read], [input, output, cacheRead], id)
+    assert.equal(price.tiers, undefined, id)
+  }
+})
+
 test('Gemini cache writes bill at 1× input in the builtin and models.dev layers', async () => {
   const builtin = resolvePrice('gemini-4-hydrogen')
   assert.equal(builtin.source, 'builtin')
-  assert.equal(builtin.price.cache_5m, 0.5)
-  assert.equal(builtin.price.cache_1h, 0.5)
-  const longTier = resolvePrice('gemini-4-neon').price.tiers[0]
+  assert.equal(builtin.price.cache_5m, 1.5)
+  assert.equal(builtin.price.cache_1h, 1.5)
+  assert.equal(resolvePrice('gemini-4-neon').price.tiers, undefined)
+  assert.equal(resolvePrice('gemini-4-argon').price.tiers, undefined)
+  const longTier = resolvePrice('gemini-3.1-pro').price.tiers[0]
   assert.equal(longTier.cache_5m, 4)
   assert.equal(longTier.cache_1h, 4)
 
@@ -429,4 +446,34 @@ test('image band override wins; a text-only override keeps the builtin image ban
   const sun = resolvePrice('gpt-image-2.5-sunburst').price
   assert.equal(sun.input, 6)
   assert.deepEqual(sun.image, { input: 8, output: 30, cache_read: 2 })
+})
+
+test('models.dev flat price does not inherit stale builtin tiers', async () => {
+  assert.ok(resolvePrice('gemini-2.5-pro').price.tiers?.length)
+  await syncModelsDev({
+    fetchImpl: async () =>
+      jsonResponse({
+        google: {
+          models: {
+            'gemini-2.5-pro': {
+              name: 'Gemini 2.5 Pro',
+              limit: { context: 1048576 },
+              cost: { input: 0.75, output: 3.75, cache_read: 0.075 },
+            },
+          },
+        },
+      }),
+  })
+  const md = resolvePrice('gemini-2.5-pro')
+  assert.equal(md.source, 'models.dev')
+  assert.equal(md.price.input, 0.75)
+  assert.equal(md.price.tiers, undefined)
+})
+
+test('admin flat price override clears builtin tiers', () => {
+  assert.ok(resolvePrice('gemini-3-pro').price.tiers?.length)
+  assert.equal(setPriceOverride('google/gemini-3-pro', { input: 2, output: 12, cache_read: 0.2 }).ok, true)
+  const ov = resolvePrice('gemini-3-pro')
+  assert.equal(ov.source, 'override')
+  assert.equal(ov.price.tiers, undefined)
 })
