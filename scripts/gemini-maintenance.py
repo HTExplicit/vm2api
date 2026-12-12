@@ -967,13 +967,6 @@ class Maintenance:
         with self.guard:
             egress_ok = self.egress_ok
             job = self.job.copy() if self.job else None
-        if agy_patch is None:
-            agy_patch = (
-                ("warning", "gemini_payload_not_installed")
-                if not exists(self.current)
-                else ("warning", "gemini_maintenance_agy_patch_unverified")
-            )
-        check("agy_patch", agy_patch[0], agy_patch[1])
         min_agy = _load_min_agy_version(self.bundle)
         cli_ver = payload.get("cli_version")
         if not exists(self.current):

@@ -12,6 +12,7 @@ export const GEMINI_INSTALL_COMMAND =
 
 export const geminiCheckLabels: Record<string, string> = {
   platform: '宿主机架构',
+  agy_version: 'Antigravity CLI 版本',
   systemd: 'systemd 服务管理',
   runtime_service: 'Gemini 运行服务',
   maintenance: '维护状态完整性',
@@ -55,6 +56,10 @@ export const geminiPhaseLabels: Record<string, string> = {
 }
 
 const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
+  gemini_maintenance_agy_missing: '缺少 Antigravity CLI，请执行「修复安装」',
+  gemini_maintenance_agy_unsupported: '当前 Antigravity CLI 版本不受支持，请在宿主机运行 prepare-gemini',
+  gemini_maintenance_agy_version_unknown: '无法读取 Antigravity CLI 版本',
+  gemini_maintenance_agy_below_min: 'Antigravity CLI 版本过低，请在宿主机运行 prepare-gemini',
   gemini_maintenance_busy:
     '宿主仍有进行中的 Gemini 授权、终端、推理或维护任务，请空闲后重试',
   gemini_maintenance_unavailable:

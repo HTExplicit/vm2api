@@ -3511,6 +3511,7 @@ async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        credential_health_states: vec![],
     });
 
     let request = |id| {
@@ -3544,6 +3545,7 @@ async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        ..Default::default()
     });
 
     for (id, why) in [
@@ -3567,6 +3569,7 @@ async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
         permanent_only: false,
         node_key: CompactString::const_new("codex_vm:home"),
         model_scope: None,
+        ..Default::default()
     });
     assert_eq!(recovered.cleared_cooldowns, 1);
     let next = eng.acquire(request("after-cooldown")).await.unwrap();
