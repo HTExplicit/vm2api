@@ -19,7 +19,7 @@ import {
   slotsStillOnEgress,
 } from '../../src/lib/vm/proxy-egress-guard.mjs'
 import { HOLD_PROXY } from '../../src/lib/pool/schedule-state.mjs'
-import { getVm, setScheduleHold } from '../../src/lib/vm/vm-registry.mjs'
+import { getVm, setScheduleHold, setScheduleOff } from '../../src/lib/vm/vm-registry.mjs'
 import { containerName } from '../../src/lib/vm/vm-runtime.mjs'
 
 const F = '\u0001'
@@ -617,6 +617,18 @@ const heldTag = (root, id) => getVm(root, id, { mergeRuntime: false }).schedule_
 
 test('the stale-egress hold tag is the one the rebind routes write', () => {
   assert.equal(REBIND_EGRESS_STALE_TAG, 'proxy_rebind_egress_stale')
+})
+
+test('a schedule edit preserves an unverified rebind and a verified exit respects manual off', async (t) => {
+  const root = stalePool(t)
+  setScheduleOff(root, 'vm-01', true)
+  assert.equal(heldTag(root, 'vm-01'), REBIND_EGRESS_STALE_TAG)
+  const lifted = await reconcileRebindEgressStaleHolds(root, { check: () => ({ ok: true, checked: true }) })
+  assert.deepEqual(lifted, ['vm-01'])
+  const vm = getVm(root, 'vm-01', { mergeRuntime: false })
+  assert.equal(vm.schedule_hold, undefined)
+  assert.equal(vm.schedule_off, true)
+  assert.equal(vm.schedulable, false)
 })
 
 test('reconcileRebindEgressStaleHolds lifts the hold once the running container is back on the bound network', async (t) => {

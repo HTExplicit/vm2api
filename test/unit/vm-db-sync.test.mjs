@@ -605,8 +605,12 @@ test('startVmWatch seeds an mtime baseline so an unmodified record is not re-syn
   const file = path.join(project, 'vms', 'vm-seed-1.json')
 
   initVmDbSync(project, { watch: false })
+  await flushVmDbSyncAsync()
   // `initVmDbSync` itself repairs proxy/SMBIOS fields on disk, so snapshot the record only after it
   // settles; from here on nothing may rewrite the file.
+  // Use an integral second so the Date round-trip in utimes cannot round the mtime up.
+  const baseline = Math.floor(Date.now() / 1000) - 1
+  fs.utimesSync(file, baseline, baseline)
   const contentBefore = fs.readFileSync(file, 'utf8')
   // Drop every baseline to reproduce "loaded with no mtime recorded" without touching the files.
   resetVmDbSyncState()

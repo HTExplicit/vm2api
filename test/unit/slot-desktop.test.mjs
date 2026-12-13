@@ -108,7 +108,9 @@ test('desktop is refused for slots without a docker netns', () => {
   assert.equal(isKvmRuntime(kvm), true)
   const docker = { ...codex, runtime: { type: 'docker' } }
   const required = { env: { KIN_CODEX_REQUIRE_VM: '1' } }
-  assert.equal(desktopUnsupported(docker, { env: {} }).code, 'no_container')
+  // The fork retains Docker for legacy slots unless host execution is explicitly selected.
+  assert.equal(desktopUnsupported(docker, { env: {} }), null)
+  assert.equal(desktopUnsupported(docker, { env: { KIN_CODEX_REQUIRE_VM: '0' } }).code, 'no_container')
   assert.equal(desktopUnsupported(docker, required), null)
   assert.equal(desktopUnsupported({ ...codex, runtime: { type: 'host' } }, required).code, 'no_container')
   assert.equal(desktopUnsupported({ ...codex, runtime: { type: 'kvm' } }, required).code, 'kvm_unsupported')

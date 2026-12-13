@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { mapPool } from '../core/map-pool.mjs'
-import { HOLD_MAINTENANCE } from '../pool/schedule-state.mjs'
+import { HOLD_MAINTENANCE, REBIND_EGRESS_STALE_TAG } from '../pool/schedule-state.mjs'
 import { egressEnabled, networkName as egressNetworkName, slotNetworkForVm } from './egress.mjs'
 import { isHostCodexSlot } from './runtime-kind.mjs'
 import { isSharedNetwork } from './shared-egress.mjs'
@@ -9,7 +9,7 @@ import { clearScheduleHold, getVm, listVms } from './vm-registry.mjs'
 import { inspectContainerOutcome, containerName as slotContainerName } from './vm-runtime.mjs'
 
 /** Maintenance tag the proxy rebind routes write while a slot's container is still on its old egress network. */
-export const REBIND_EGRESS_STALE_TAG = 'proxy_rebind_egress_stale'
+export { REBIND_EGRESS_STALE_TAG }
 
 function dockerExecCaptureAsync(args, timeoutMs = 10_000, killSignal = 'SIGTERM') {
   return new Promise((resolve) => {

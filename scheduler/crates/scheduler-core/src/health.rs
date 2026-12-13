@@ -1309,6 +1309,13 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
     if f.error_class != ErrorClass::Unknown {
         return f.error_class;
     }
+    // The SIWC adapter synthesizes 502 on EOF without a terminal event. Treat this
+    // as a transport cooldown so a committed session can return to its home slot.
+    if f.http_status == 502
+        && f.error_signature.as_deref() == Some("siwc_upstream_stream_incomplete")
+    {
+        return ErrorClass::Transport;
+    }
     if f.http_status == 503
         && [f.error_signature.as_deref(), f.error_message.as_deref()]
             .into_iter()
@@ -1720,6 +1727,21 @@ mod tests {
                 "kernel busy entered the poison window"
             );
         }
+    }
+
+    #[test]
+    fn only_synthetic_siwc_eof_uses_transport_cooldown() {
+        let mut failure = FailureReport {
+            http_status: 502,
+            error_signature: Some("siwc_upstream_stream_incomplete".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(infer_error_class(&failure), ErrorClass::Transport);
+        failure.error_class = ErrorClass::Server5xx;
+        assert_eq!(infer_error_class(&failure), ErrorClass::Server5xx);
+        failure.error_class = ErrorClass::Unknown;
+        failure.error_signature = None;
+        assert_eq!(infer_error_class(&failure), ErrorClass::Server5xx);
     }
 
     #[test]

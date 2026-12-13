@@ -529,12 +529,12 @@ test('github kernel release without retired cc-node and kin-kernel-crag skips bo
               {
                 name: 'kin-kernel',
                 size: elf.length,
-                url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/9',
+                url: `https://api.github.com/repos/${GITHUB_REPO}/releases/assets/9`,
               },
               {
                 name: 'cli-node',
                 size: cli.length,
-                url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/8',
+                url: `https://api.github.com/repos/${GITHUB_REPO}/releases/assets/8`,
               },
             ],
           }),

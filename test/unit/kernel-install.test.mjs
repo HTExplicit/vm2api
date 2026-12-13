@@ -14,6 +14,7 @@ import {
   listActiveKernelInstalls,
 } from '../../src/lib/vm/kernel-install.mjs'
 import { kvmKernelSelector, selectChangedPayloadFiles } from '../../src/lib/cluster/remote-slot-files.mjs'
+import { GITHUB_REPO } from '../../src/lib/admin/release.mjs'
 import { describeKernelCatalog, pullKernelRelease } from '../../src/lib/admin/kernel-catalog.mjs'
 import { getVm, patchVmRecord, summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 import { withVmLock } from '../../src/lib/vm/vm-file.mjs'
@@ -217,7 +218,7 @@ test('versioned reinstall refuses stale caches before stopping and prevents comp
               tag_name: 'v1.2.4',
               assets: ['kin-kernel', 'cli-node'].map((name, index) => ({
                 name,
-                url: `https://api.github.com/repos/HTExplicit/vm2api/releases/assets/${index + 1}`,
+                url: `https://api.github.com/repos/${GITHUB_REPO}/releases/assets/${index + 1}`,
               })),
             }),
         },
@@ -581,7 +582,7 @@ test('independent installs share kernel cache and exclude pulls until the last i
                 tag_name: 'v1.2.4',
                 assets: ['kin-kernel', 'cli-node'].map((name, index) => ({
                   name,
-                  url: `https://api.github.com/repos/dofastted/vm2api/releases/assets/${index + 1}`,
+                  url: `https://api.github.com/repos/${GITHUB_REPO}/releases/assets/${index + 1}`,
                 })),
               }),
       },
