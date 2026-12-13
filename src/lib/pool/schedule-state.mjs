@@ -40,6 +40,7 @@ const UNSCHEDULABLE_REASONS = Object.freeze({
 
 /** System holds: written and cleared by the system itself (受限 · slot). */
 export const HOLD_MAINTENANCE = 'maintenance'
+export const REBIND_EGRESS_STALE_TAG = 'proxy_rebind_egress_stale'
 export const HOLD_PROXY = 'proxy_cooldown'
 const HOLD_REASONS = Object.freeze({
   [HOLD_MAINTENANCE]: '维护中',
@@ -264,7 +265,9 @@ const LEGACY_START_FAILED = /runtime start failed|start|boot|container|docker|ke
  */
 export function migrateScheduleRecord(vm) {
   if (!vm || typeof vm !== 'object') return false
-  if (vm.schedule_hold?.reason === 'maintenance') {
+  if (vm.schedule_hold?.reason === HOLD_MAINTENANCE) {
+    // A rebind is still pending until the running slot's network has been checked.
+    if (vm.schedule_hold.detail?.tag === REBIND_EGRESS_STALE_TAG) return false
     delete vm.schedule_hold
     deriveScheduleFields(vm)
     return true

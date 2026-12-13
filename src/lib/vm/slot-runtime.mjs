@@ -42,7 +42,12 @@ import { vmNodeId } from '../cluster/placement.mjs'
 import { hostProxyUrlForVm, slotHost } from './slot-host.mjs'
 import { checkCragLicense } from './crag-license.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
-import { destroySlotDesktop, followSlotDesktop, stopSlotDesktop } from './slot-desktop.mjs'
+import {
+  destroySlotDesktop,
+  followSlotDesktop,
+  removeMigratedDesktopProfile,
+  stopSlotDesktop,
+} from './slot-desktop.mjs'
 
 export { runtimeKind, isHostRuntime, isHostCodexSlot, usesHostCodexRuntime }
 
@@ -116,7 +121,7 @@ export async function stopSlot(vm, opts = {}) {
     }
   }
   if (vm?.desktop?.enabled === true) await quietDesktop(vm, stopSlotDesktop)
-  return slotHost(vm).stop(vm)
+  return slotHost(vm).stop(vm, opts)
 }
 
 /** Explicit reset/delete must stop the host kernel before its files disappear. */
@@ -131,6 +136,9 @@ export async function destroySlot(vm, projectRoot, opts = {}) {
     }
   }
   if (isHostRuntime(vm)) {
+    if (isCodexVm(vm) && vm.runtime?.migrated_from === 'docker' && vm.runtime.desktop_profile) {
+      await quietDesktop(vm, opts.ops?.removeMigratedDesktopProfile || removeMigratedDesktopProfile)
+    }
     const runtime = { ...vm.runtime, type: RUNTIME_HOST, pid: null, ip: null, stopped: true, removed: true }
     vm.runtime = runtime
     return { ok: true, action: 'absent', host: true, teardownConfirmed: true, runtime }

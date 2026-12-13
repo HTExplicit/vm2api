@@ -1211,6 +1211,8 @@ export type PoolSeatSnapshot = PoolQueueSummary & {
   seats: Record<string, PoolSeatLive>
   /** Codex VM 正在处理的请求数。旧帧可能没有，空对象表示全部空闲。 */
   codex_inflight?: Record<string, number>
+  codex_seats?: Record<string, PoolSeatLive>
+  gemini_seats?: Record<string, PoolSeatLive>
   main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
   ts: number
 }
@@ -1309,6 +1311,7 @@ export type VmWindowProjection = {
 }
 
 export type VmDetailPayload = {
+  desktop_supported?: boolean
   vm?: Vm
   kernel?: VmKernelSnapshot | null
   proxy?: VmProxySnap | null
