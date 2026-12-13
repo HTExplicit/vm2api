@@ -3,7 +3,10 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
+import { SiwcResponsesSocket } from '../../src/lib/transport/siwc-websocket.mjs'
+import { streamSiwcResponses } from '../../src/lib/transport/siwc-responses.mjs'
+import { createSocksProxyAgent } from '../../src/lib/vm/proxy-agent.mjs'
 import { spawn } from 'node:child_process'
 import { ensureRedaction } from '../../src/lib/redaction/runtime.mjs'
 import { WebSocket } from 'ws'
@@ -3618,4 +3621,321 @@ test('Persistent overload retry skips the account without this mode and honors k
   assert.equal(confined.status, 503)
   assert.deepEqual(f.hits.filter((row) => row.url.endsWith('/responses')).map((r) => r.exit.vmId),
     [f.vm.id, 'c-persistent', f.vm.id])
+})
+
+const recoveryBudget = { max_same_account_retries: 3, max_account_switches: 1, same_account_retry_delay_ms: 0 }
+
+for (const code of [1006, 1012, 1011]) {
+  test('SIWC socket ' + code + ' preserves only verified parents before and after delivery', { timeout: 10000 }, async (t) => {
+    const f = fixture(t)
+    f.setCatalog(() => jsonResponse({ models: [persistentModel()] }))
+    await f.bind()
+    const drop = (socket) => code === 1006 ? socket.terminate() : socket.close(code, 'private close reason')
+    const tool = { type: 'function_call', name: 'lookup', call_id: 'only_once', arguments: '{}' }
+    const upstream = await listenSiwcWireProvider(t, f, (_wire, i, socket) => {
+      if (i === 2) {
+        drop(socket)
+        return []
+      }
+      if (i === 4) {
+        setImmediate(() => drop(socket))
+        return [
+          { type: 'response.created', response: { id: 'partial' } },
+          { type: 'response.output_item.done', output_index: 0, item: tool },
+        ]
+      }
+      const end = completion('done_' + i)
+      if (i === 1) end.response.output = [{ type: 'reasoning', encrypted_content: 'prior_reasoning', summary: [] }, tool]
+      if (i === 5) setImmediate(() => drop(socket))
+      return [end]
+    })
+    const logs = []
+    const debits = []
+    const client = await wireClient(await listenGateway(t, f, {
+      upstreamTransport: 'prefer_websocket', logs, failover: recoveryBudget,
+      managedKey: { id: 'key', group_id: 1, group_type: 'openai', allowed_vms: [f.vm.id] },
+      apiKeyStore: {
+        acquire: () => ({ ok: true }), release() {},
+        recordUsage(_key, usage) { debits.push(usage) },
+      },
+    }))
+    try {
+      const first = await wsTurn(client, {
+        model, input: 'begin', reasoning: { effort: 'xhigh', context: 'all_turns' },
+        prompt_cache_key: 'stable-session', instructions: 'retain these instructions', tools: [{ type: 'clock' }],
+      })
+      assert.equal(first.at(-1).response?.id, 'done_1', JSON.stringify(first))
+      const input = [
+        { type: 'function_call_output', call_id: tool.call_id, output: 'tool result' },
+        { type: 'configuration_update', reasoning: { effort: 'disabled' } },
+        { type: 'configuration_update', reasoning: { effort: ' ' } },
+        { type: 'message', role: 'developer', content: '<persistent_mode>budget 900 deadline 12:34</persistent_mode>' },
+      ]
+      const start = { model, input, previous_response_id: 'done_1' }
+      const lost = (await wsTurn(client, start)).at(-1)
+      assert.equal(lost.error?.code, 'siwc_upstream_stream_incomplete', JSON.stringify(lost))
+      assert.equal(upstream.requests.length, 2)
+      const diag = logs.at(-1).failure_diagnostics
+      assert.equal(diag.transport.closeCode, code)
+      assert.equal(diag.transport.inputMode, 'incremental')
+      assert.equal(diag.delivery, 'unknown')
+      assert.equal(diag.clientOutputStarted, false)
+      assert.equal(debits.length, 1)
+      // Only a new client turn may retry this uncertain creation.
+      assert.equal((await wsTurn(client, start)).at(-1).response.id, 'done_3')
+      const reset = upstream.requests[2].wire
+      assert.equal(reset.previous_response_id, undefined)
+      assert.equal(reset.reasoning.effort, 'disabled')
+      assert.equal(reset.instructions, 'retain these instructions')
+      assert.deepEqual(reset.tools, [{ type: 'clock' }])
+      assert.ok(reset.input.some((item) => item.encrypted_content === 'prior_reasoning'))
+      assert.deepEqual(reset.input.filter((item) => item.call_id).map((item) => item.call_id), ['only_once', 'only_once'])
+      const partial = await wsTurn(client, { model, previous_response_id: 'done_3', input: 'continue' })
+      assert.deepEqual(partial.map((e) => e.type), ['response.created', 'response.output_item.done', 'response.failed'])
+      assert.equal(partial.at(-1).response.error.code, 'siwc_upstream_stream_incomplete')
+      assert.equal(logs.at(-1).failure_diagnostics.clientOutputStarted, true)
+      assert.equal(logs.at(-1).failure_diagnostics.phase, 'stream')
+      assert.equal(logs.at(-1).failure_diagnostics.transport.closeCode, code)
+      assert.doesNotMatch(JSON.stringify(logs.at(-1).failure_diagnostics), /private close reason|prior_reasoning|tool result/)
+      const missing = await wsTurn(client, { model, previous_response_id: 'partial', input: 'bad parent' })
+      assert.equal(missing.at(-1).error.code, 'previous_response_not_found')
+      assert.equal(upstream.requests.length, 4)
+      const branch = await wsTurn(client, { model, previous_response_id: 'done_3', input: [
+        { type: 'configuration_update', reasoning: { effort: 'high' } },
+        { type: 'message', role: 'user', content: 'exit' },
+      ] })
+      assert.equal(branch.at(-1).response.id, 'done_5')
+      assert.equal(logs.at(-1).final_state, 'verified')
+      assert.equal(logs.at(-1).output_tokens, 2)
+      assert.equal(debits.length, 3)
+      const replay = upstream.requests[4].wire
+      assert.equal(replay.reasoning.effort, 'high')
+      assert.ok(replay.input.some((item) => item.content === input.at(-1).content))
+      assert.doesNotMatch(JSON.stringify(replay.input), /continue|bad parent/)
+      assert.equal((await wsTurn(client, { model, previous_response_id: 'done_3', input: 'other branch' })).at(-1).response.id, 'done_6')
+      assert.equal(upstream.requests[5].wire.reasoning.effort, 'disabled')
+      assert.equal(upstream.requests[5].wire.previous_response_id, undefined)
+      assert.ok(upstream.requests.every(({ wire }) => wire.prompt_cache_key === reset.prompt_cache_key))
+      assert.equal(debits.length, 4)
+      assert.equal(upstream.requests.length, 6)
+    } finally {
+      client.terminate()
+    }
+  })
+}
+
+test('SIWC retries a pre-send race once on the current binding and never uploads to a retired socket', {
+  timeout: 10000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  let peer
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i, socket) => {
+    peer = socket
+    return [completion('verified_' + i)]
+  })
+  const logs = []
+  let race
+  const codexOps = {
+    streamSiwcResponses(args) {
+      const session = args.wsSession
+      if (!Object.hasOwn(session, 'connect')) {
+        const connect = session.connect.bind(session)
+        session.connect = async (...params) => {
+          const connection = await connect(...params)
+          if (race) {
+            const run = race
+            race = null
+            await run(connection)
+          }
+          return connection
+        }
+      }
+      return streamSiwcResponses(args)
+    },
+  }
+  const client = await wireClient(await listenGateway(t, f, {
+    upstreamTransport: 'prefer_websocket', logs, codexOps, failover: recoveryBudget,
+  }))
+  try {
+    await wsTurn(client, { model, input: 'first' })
+    for (const reason of [1006, 1012, 1011, 'credential_rotated', 'exit_changed']) {
+      const n = upstream.requests.length
+      race = async ({ socket, reused }) => {
+        assert.equal(reused, true)
+        if (reason === 'credential_rotated') {
+          writeCodexSiwc(f.root, f.vm.id, { ...f.siwc.read(f.vm.id), access_token: 'fresh' })
+        } else if (reason === 'exit_changed') {
+          await upstream.bindProxy()
+        } else {
+          const closed = once(socket, 'close')
+          if (reason === 1006) peer.terminate()
+          else peer.close(reason)
+          await closed
+        }
+      }
+      const result = await wsTurn(client, { model, input: 'next', previous_response_id: 'verified_' + n })
+      assert.equal(result.at(-1).type, 'response.completed', JSON.stringify(result))
+      assert.equal(upstream.requests.length, n + 1)
+      assert.equal(upstream.upgrades.length, n + 1)
+      assert.equal(upstream.requests[n].wire.previous_response_id, undefined)
+      assert.equal(upstream.requests[n].wire.input.length, 2 * n + 1)
+      assert.equal(logs.at(-1).attempt_count, 1)
+      const diag = logs.at(-1).failure_diagnostics
+      assert.equal(diag.reconnect, typeof reason === 'number' ? 'stale_socket' : reason)
+      if (typeof reason === 'number') assert.equal(diag.reconnectCloseCode, reason)
+      assert.equal(diag.reconnectSucceeded, true)
+      assert.equal(diag.delivery, 'terminal')
+    }
+    assert.equal(upstream.upgrades.at(-1).authorization, 'Bearer fresh')
+  } finally {
+    client.terminate()
+  }
+})
+
+test('SIWC recovery respects both the one-reconnect bound and the total attempt budget', { timeout: 10000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => i === 1 ? [completion('good')] :
+    [{ type: 'error', status: 400, error: { code: 'previous_response_not_found' } }])
+  for (const max of [1, 4]) {
+    const logs = []
+    let dials = 0
+    const client = await wireClient(await listenGateway(t, f, {
+      upstreamTransport: 'prefer_websocket', logs, failover: { ...recoveryBudget, max_total_attempts: max },
+      codexOps: {
+        streamSiwcResponses(args) {
+          args.wsSession.connect = async () => {
+            dials++
+            throw new Error('simulated handshake failure')
+          }
+          return streamSiwcResponses(args)
+        },
+      },
+    }))
+    try {
+      assert.equal((await wsTurn(client, { model, input: 'test' })).at(-1).type, 'error')
+      assert.equal(dials, Math.min(2, max))
+      assert.equal(logs.at(-1).failure_diagnostics.delivery, 'not_sent')
+      assert.equal(logs.at(-1).failure_diagnostics.reconnectBlocked, 'handshake_failed')
+      assert.equal(upstream.requests.length, 0)
+    } finally {
+      client.terminate()
+    }
+  }
+  const client = await wireClient(await listenGateway(t, f, {
+    upstreamTransport: 'prefer_websocket', failover: { ...recoveryBudget, max_total_attempts: 1 },
+  }))
+  try {
+    await wsTurn(client, { model, input: 'first' })
+    const miss = await wsTurn(client, { model, input: 'second', previous_response_id: 'good' })
+    assert.equal(miss.at(-1).error.code, 'previous_response_not_found')
+    assert.equal(upstream.requests.length, 2)
+  } finally {
+    client.terminate()
+  }
+})
+
+test('SIWC abort interrupts only its own stalled SOCKS handshake', { timeout: 5000 }, async (t) => {
+  const pending = []
+  const proxy = net.createServer((socket) => {
+    socket.on('error', () => {})
+    pending.push(socket)
+    socket.once('data', () => proxy.emit('greeting', socket))
+  })
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  const agent = createSocksProxyAgent('socks5h://127.0.0.1:' + proxy.address().port, { keepAlive: true })
+  t.after(() => {
+    for (const socket of pending) socket.destroy()
+    agent.destroy()
+    proxy.close()
+  })
+  const start = async () => {
+    const abort = new AbortController()
+    const greeted = once(proxy, 'greeting')
+    const session = new SiwcResponsesSocket()
+    const rejected = assert.rejects(session.connect('https://localhost/', { agent }, {}, {}, abort.signal), { name: 'AbortError' })
+    const [socket] = await greeted
+    return { abort, socket, closed: Promise.all([once(socket, 'close'), rejected]) }
+  }
+  const first = await start()
+  const second = await start()
+  first.abort.abort()
+  await first.closed
+  assert.equal(second.socket.destroyed, false)
+  second.abort.abort()
+  await second.closed
+  assert.equal(agent.totalSocketCount, 0)
+})
+
+test('SIWC abort during upload releases listeners and a late send error cannot terminate a replacement', async () => {
+  const session = new SiwcResponsesSocket()
+  const abort = new AbortController()
+  const socket = new EventEmitter()
+  let callback
+  socket.readyState = WebSocket.OPEN
+  socket.send = (_, cb) => { callback = cb }
+  socket.terminate = () => { socket.readyState = WebSocket.CLOSED }
+  session.socket = socket
+  session.binding = {}
+  const active = session.readTurn(socket, {}, abort.signal, () => {}, () => {})
+  abort.abort()
+  await assert.rejects(active, { name: 'AbortError' })
+  assert.equal(socket.readyState, WebSocket.CLOSED)
+  assert.equal(socket.listenerCount('message'), 0)
+  session.socket = { terminate: () => assert.fail('replacement closed') }
+  callback(new Error('late failure'))
+})
+
+test('SIWC cancellation during text or a tool call releases the active lease without failover', { timeout: 8000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const events = [
+    { type: 'response.output_text.delta', delta: 'partial' },
+    { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', name: 'test', call_id: 'c', arguments: '{}' } },
+  ]
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [events[i - 1]])
+  for (const [i, event] of events.entries()) {
+    const released = Promise.withResolvers()
+    const schedulerRuntime = createMockSchedulerRuntime({
+      projectRoot: f.root, onRelease: ({ payload }) => released.resolve(payload),
+    })
+    const client = await wireClient(await listenGateway(t, f, {
+      upstreamTransport: 'prefer_websocket', schedulerRuntime, failover: recoveryBudget,
+    }))
+    try {
+      client.send(JSON.stringify({ type: 'response.create', model, input: 'cancel now' }))
+      const [data] = await once(client, 'message')
+      assert.equal(JSON.parse(data).type, event.type)
+    } finally {
+      client.terminate()
+    }
+    assert.equal((await released.promise).outcome, 'aborted')
+    assert.equal(upstream.requests.length, i + 1)
+  }
+})
+
+test('SIWC does not register interrupted or malformed completions as replay parents', { timeout: 8000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [{
+    type: i === 1 ? 'response.incomplete' : 'response.completed',
+    response: { id: 'invalid_' + i, status: 'incomplete', incomplete_details: { reason: 'interrupted' }, output: [] },
+  }])
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket' }))
+  try {
+    client.send(JSON.stringify({ type: 'response.create', model, input: 'interrupt' }))
+    const [frame] = await once(client, 'message')
+    assert.equal(JSON.parse(frame).type, 'response.incomplete')
+    const invalid = await wsTurn(client, { model, input: 'invalid completion' })
+    assert.equal(invalid.at(-1).error.code, 'siwc_upstream_stream_incomplete')
+    for (const id of ['invalid_1', 'invalid_2']) {
+      const miss = await wsTurn(client, { model, input: 'resume', previous_response_id: id })
+      assert.equal(miss.at(-1).error.code, 'previous_response_not_found')
+    }
+    assert.equal(upstream.requests.length, 2)
+  } finally {
+    client.terminate()
+  }
 })

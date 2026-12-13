@@ -121,6 +121,45 @@ function pageAll(view, filters) {
   throw new Error('paging did not terminate')
 }
 
+test('SIWC completion agrees across raw filters, SQL and scanned summaries without changing SLA', async () => {
+  const db = freshDb()
+  const repo = new UsageLogsRepo(db)
+  const view = new UsageLogsView(db)
+  const scanned = new UsageLogsView(db, { mutedErrorClasses: ['quota'] })
+  const siwc = { via: 'codex-siwc' }
+  const [cancel] = seed(db, [
+    ...['cancelled', 'incomplete', 'refusal_guard', 'rejected', 'error', 'exhausted', 'started'].map(
+      (final_state) => ({ ...siwc, final_state }),
+    ),
+    { ...siwc, final_state: 'verified', error_code: 'server_error' },
+    { ...siwc, status: 302, final_state: 'verified' },
+    { via: 'siwc-prewarm', final_state: 'siwc-prewarm' },
+  ])
+  assert.equal(repo.hasSuccessfulRequest(), false)
+  assert.equal(await repo.hasSuccessfulRequestAsync(), false)
+  assert.equal(repo.query({ status: 'ok' }).total, 0)
+  assert.equal(view.summary({}).successRequests, 0)
+  assert.equal(scanned.summary({}).successRequests, 0)
+  assert.equal(repo.windowStats({ since: cancel.created_at, until: cancel.created_at }).sla, 1)
+  const good = seed(db, [
+    { ...siwc, final_state: 'verified' },
+    { ...siwc, final_state: null },
+    { ...siwc, final_state: '' },
+    { via: 'codex-kernel', final_state: 'cancelled' },
+  ])
+  assert.equal(repo.hasSuccessfulRequest(), true)
+  assert.equal(await repo.hasSuccessfulRequestAsync(), true)
+  const expected = good.map((r) => r.id).reverse()
+  assert.deepEqual(repo.query({ status: 'ok' }).items.map((r) => r.id), expected)
+  assert.equal(repo.query({ status: 200 }).total, 13)
+  for (const reader of [view, scanned]) {
+    assert.equal(reader.summary({}).successRequests, 4)
+    assert.equal((await reader.summaryAsync({ status: 'ok' })).totalRequests, 4)
+    assert.deepEqual(reader.listBatch({ status: 'ok' }).logs.map((r) => r.id), expected)
+    assert.equal(reader.listBatch({ status_code: 200, status: 'ok' }).logs.length, 13)
+  }
+})
+
 test('SIWC failure investigation includes muted upstream rejections and stream failures, excluding prewarms', () => {
   const db = freshDb()
   const [rejected, stream, prewarm, codex] = seed(db, [

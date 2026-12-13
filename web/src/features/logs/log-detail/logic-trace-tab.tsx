@@ -442,7 +442,7 @@ export function LogicTraceTab({
           </div>
           {row.errorMessage &&
           (!isSuccessStatus(row.statusCode) ||
-            isCommittedFailure(row.statusCode, row.finalState)) ? (
+            isCommittedFailure(row.statusCode, row.finalState, row.via)) ? (
             <div className='space-y-1'>
               <div className='flex items-center gap-2 text-xs font-medium'>
                 <AlertCircle className='h-4 w-4 text-rose-600' />

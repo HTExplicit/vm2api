@@ -4,6 +4,7 @@ import { codexEffortUpdate, effectiveCodexEffort, persistentCatalogEntry, persis
 import { codexSpeedTier } from '../protocol/gpt-ids.mjs'
 import { isOpenAIResponsesCommitEvent, readApiSseLines } from '../pool/api-protocol.mjs'
 import { parseSseDataLine } from '../protocol/stream-keepalive.mjs'
+import { cancellableDialAgent } from './siwc-websocket.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
 import { prepareSiwcCollaboration, restoreSiwcCollaboration } from './siwc-collaboration.mjs'
 import { createSseRestorer, ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
@@ -258,7 +259,15 @@ function createEventReader({ collaboration, timing, armIdle, headers, rejectAcce
       }
       return false
     }
-    const completes = event.type === 'response.completed' && event.response?.status === 'completed'
+    const completes = event.type === 'response.completed'
+    if (completes && event.response?.status !== 'completed') {
+      // Never forward an invalid completion to the downstream replay cache.
+      turn.terminal = failure(502, 'siwc_upstream_stream_incomplete', 'SIWC 响应缺少有效的完成状态。', {
+        committed: turn.committed, terminalState: 'incomplete', upstreamSent: 'unknown',
+        responseId: turn.responseId, nextSequence: turn.nextSequence,
+      })
+      return false
+    }
     const incomplete = event.type === 'response.incomplete'
     if (!turn.committed) {
       pending.push(line)
@@ -284,15 +293,16 @@ function createEventReader({ collaboration, timing, armIdle, headers, rejectAcce
 
 // node-fetch supplies the native ClientRequest to its agent. Observe the actual socket assigned to this POST.
 const usedHttpSockets = new WeakSet()
-function observeHttpExit(exit, onSocket, onRequest) {
-  const agent = Object.create(exit.agent)
+function observeHttpExit(exit, signal, onSocket, onRequest) {
+  const dial = cancellableDialAgent(exit.agent, signal)
+  const agent = Object.create(dial)
   agent.addRequest = (req, options) => {
     onRequest()
     req.once('socket', (socket) => {
       onSocket(usedHttpSockets.has(socket))
       usedHttpSockets.add(socket)
     })
-    exit.agent.addRequest(req, options)
+    dial.addRequest(req, options)
   }
   return { ...exit, agent }
 }
@@ -324,6 +334,7 @@ export async function streamSiwcResponses({
   onEvent,
   onUpstreamRequest,
   excludedSiwcOwners,
+  reserveHistoryRetry,
   wsSession,
   previousId,
 }) {
@@ -336,6 +347,8 @@ export async function streamSiwcResponses({
   let headers = {}
   let upstreamHttpStatus
   let upstreamSent = '0'
+  let phase = 'prepare'
+  let activeSocket
   const armIdle = () => {
     clearTimeout(idle)
     idle = setTimeout(() => abort.abort(), idleTimeoutMs).unref()
@@ -348,6 +361,10 @@ export async function streamSiwcResponses({
     upstreamHttpStatus,
     siwcRevision: used?.revision,
     siwcTransport: transport,
+    ...(wsSession && {
+      siwcPhase: outcome.ok ? 'terminal' : phase,
+      siwcDelivery: upstreamSent === '0' ? 'not_sent' : turn?.terminal ? 'terminal' : 'unknown',
+    }),
   })
   try {
     if ((envelope?.body || body)?.generate === false) {
@@ -371,11 +388,15 @@ export async function streamSiwcResponses({
     const checkBinding = () => {
       combined.throwIfAborted()
       siwc.assertInUse(vmId, used)
-      if (persistent && !persistentCatalogEntry(siwc.read(vmId)?.models, sourceBody.model)) {
+      const live = siwc.read(vmId)
+      if (wsSession && live?.access_token !== used.access_token) {
+        throw Object.assign(new Error('SIWC credential rotated before send'), { beforeSend: true, rotated: true })
+      }
+      if (persistent && !persistentCatalogEntry(live?.models, sourceBody.model)) {
         const denial = persistentError()
         throw Object.assign(new Error(denial.message), { denial })
       }
-      if (tier && !siwcCatalogSupportsTier(siwc.read(vmId), sourceBody.model, tier)) {
+      if (tier && !siwcCatalogSupportsTier(live, sourceBody.model, tier)) {
         const denial = siwcSpeedError(sourceBody.model, tier)
         throw Object.assign(new Error(denial.message), { denial })
       }
@@ -429,17 +450,25 @@ export async function streamSiwcResponses({
     if (wsSession) {
       armIdle()
       transport = { upstream: 'websocket', connectionReused: false, inputMode: null, inputBytes: 0 }
+      phase = 'handshake'
+      const exit = siwc.inferenceExit(vmId)
       const connection = await wsSession.connect(
         siwc.responsesUrl,
-        siwc.inferenceExit(vmId),
+        exit,
         used,
         authHeaders,
         combined,
       )
       if (connection.socket) {
         const { socket } = connection
+        activeSocket = socket
+        transport.connectionReused = connection.reused
         for (;;) {
+          phase = 'before_send'
           checkBinding()
+          if (siwc.inferenceExit(vmId) !== exit) {
+            throw Object.assign(new Error('SIWC exit changed before send'), { beforeSend: true, exitChanged: true })
+          }
           const frame = wsSession.frame(outgoing, previousId, recovery === 'previous_response_not_found')
           const restorer = startTurn()
           const doneItems = new Map()
@@ -450,9 +479,11 @@ export async function streamSiwcResponses({
             combined,
             () => {
               record('websocket', connection.reused || !!recovery, frame.wire)
+              phase = 'upload'
               upstreamSent = 'unknown'
             },
             async (raw, at) => {
+              phase = 'stream'
               const event = JSON.parse(raw)
               if (event.type === 'response.output_item.done' && Number.isInteger(event.output_index) && event.item) {
                 doneItems.set(event.output_index, event.item)
@@ -463,6 +494,9 @@ export async function streamSiwcResponses({
               for (const prefix of restorer.before(line)) await turn.line(prefix, at)
               return turn.line(await restorer.line(line), at)
             },
+            () => {
+              if (phase === 'upload') phase = 'awaiting_event'
+            },
           )
           if (!turn.terminal && closeCode != null) transport.closeCode = closeCode
           if (!turn.terminal && restorer) {
@@ -472,7 +506,8 @@ export async function streamSiwcResponses({
             !recovery &&
             frame.wire.previous_response_id &&
             !turn.committed &&
-            turn.terminal?.body?.error?.code === 'previous_response_not_found'
+            turn.terminal?.body?.error?.code === 'previous_response_not_found' &&
+            !combined.aborted && reserveHistoryRetry?.() !== false
           ) {
             recovery = 'previous_response_not_found'
             upstreamSent = '0'
@@ -493,7 +528,7 @@ export async function streamSiwcResponses({
               : replay
             wsSession.remember(frame, turn.responseId, items)
           } else {
-            wsSession.close()
+            wsSession.close(socket)
           }
           break
         }
@@ -509,8 +544,10 @@ export async function streamSiwcResponses({
     if (!turn) {
       checkBinding()
       const { stream_id, ...wire } = outgoing
+      phase = 'http'
       const exit = observeHttpExit(
         siwc.inferenceExit(vmId),
+        combined,
         (reused) => {
           transport.connectionReused = reused
           upstreamSent = 'unknown'
@@ -554,15 +591,30 @@ export async function streamSiwcResponses({
         }),
     )
   } catch (error) {
-    wsSession?.close()
+    if (transport && Number.isInteger(error.closeCode)) transport.closeCode = error.closeCode
+    if (activeSocket) wsSession.close(activeSocket)
+    else if (phase === 'handshake') wsSession.close()
     if (error.denial) {
       return result({ ok: false, status: 400, committed: false, admissionBlocked: true,
         terminalState: 'rejected', upstreamSent, body: { error: error.denial } })
     }
     const committed = turn?.committed === true
+    if (signal?.aborted) {
+      return result(failure(499, 'client_cancelled', '客户端已取消请求。', {
+        committed, upstreamSent, terminalState: 'cancelled', transportError: false,
+      }))
+    }
+    if (wsSession && upstreamSent === 'unknown' && phase !== 'http' && !turn?.terminal) {
+      return result(failure(502, 'siwc_upstream_stream_incomplete', 'SIWC 响应在终止事件前断开。', {
+        committed, upstreamSent, terminalState: 'incomplete', responseId: turn?.responseId,
+        nextSequence: turn?.nextSequence, lastEventType: turn?.lastEventType,
+        lastEventAgoMs: turn?.lastEventAt == null ? null : Math.max(0, Date.now() - turn.lastEventAt),
+        failureReason: combined.aborted ? 'stream_timeout' : 'websocket_interrupted',
+      }))
+    }
     return result(
       failure(
-        error.status || (signal?.aborted ? 499 : 502),
+        error.status || 502,
         error.publicMessage ? error.code : 'siwc_upstream_transport',
         error.publicMessage || 'SIWC 调用中断或出口不可用。',
         {
@@ -570,8 +622,12 @@ export async function streamSiwcResponses({
           responseId: turn?.responseId,
           nextSequence: turn?.nextSequence,
           upstreamSent,
-          transportError: !error.status && !signal?.aborted,
-          terminalState: signal?.aborted ? 'cancelled' : committed ? 'incomplete' : 'rejected',
+          ...(wsSession && upstreamSent === '0' && !error.status && (error.beforeSend || phase === 'handshake') && {
+            siwcReconnect: error.rotated ? 'credential_rotated' : error.exitChanged ? 'exit_changed' :
+              error.beforeSend ? 'stale_socket' : 'handshake_failed',
+          }),
+          transportError: !error.status,
+          terminalState: committed ? 'incomplete' : 'rejected',
         },
       ),
     )
