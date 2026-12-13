@@ -356,7 +356,7 @@ export function SummaryTab({
   const live = inFlight ? resolveLiveMeta(row) : null
   const success = isSuccessfulRequest(row)
   const cancelled = row.finalState === 'cancelled'
-  const committedFailure = !inFlight && !cancelled && isCommittedFailure(row.statusCode, row.finalState)
+  const committedFailure = !inFlight && !cancelled && isCommittedFailure(row.statusCode, row.finalState, row.via)
   const slotCode = row.vmCode || row.vmId || row.vmName || row.providerChain?.length ? finalProviderName(row) : null
   const clientSession = clientSessionLabel(row)
   const slotEmail = row.sourceEmail || row.vmEmail || row.providerName || null

@@ -4,6 +4,7 @@
  */
 import crypto, { createHash } from 'node:crypto'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
@@ -1230,6 +1231,8 @@ export async function handleCodexProtocol({
   let websocketRecoveryTried = false
   let hops = 0
   let attempts = retryRoute?.attempts || 0
+  let siwcReconnect = null
+  let historyRetried = false
   let switches = retryRoute?.switches || 0
   let counted = false
   let compatibleTools = null
@@ -1633,12 +1636,21 @@ export async function handleCodexProtocol({
         if (blocked) return blockedCodexResult(blocked)
         logBag.upstream_response_model = null
         if (useSiwc) {
+          if (req._kinResponsesWs) req._kinResponsesWs.siwcTurn = true
           return (ops.streamSiwcResponses || streamSiwcResponses)({
             ...args,
             siwc,
             wsSession: useSiwcWs ? wsSession : undefined,
             previousId: req._responsesWsReplay?.previous_response_id,
             excludedSiwcOwners: overloadedOwners,
+            reserveHistoryRetry() {
+              // An explicit history miss rejected the create. Charge its full replay to
+              // the same request budget as account switches and transport recovery.
+              if (historyRetried || attempts >= failoverBudget.maxAttempts || gone.signal.aborted) return false
+              historyRetried = true
+              attempts++
+              return true
+            },
             onUpstreamRequest(sessionHeaders, cacheKey, owner, wire) {
               siwcAttemptOwner = owner
               logBag.attempt_count += 1
@@ -1930,6 +1942,7 @@ export async function handleCodexProtocol({
         sameAccountRetries < failoverBudget.maxSameAccountRetries &&
         attempts < failoverBudget.maxAttempts
       ) {
+        if (result?.siwcReconnect && siwcReconnect) break
         const recoverExpiredConnection = nativeResponses && codexWebsocketExpired(result)
         if (recoverExpiredConnection) {
           // Only the WebSocket bridge has expanded connection-local history.
@@ -1954,13 +1967,27 @@ export async function handleCodexProtocol({
           })
         )
           break
+        if (result.siwcReconnect) {
+          siwcReconnect = {
+            reconnect: result.siwcReconnect,
+            reconnectPhase: result.siwcPhase,
+            ...(result.siwcTransport?.closeCode != null && { reconnectCloseCode: result.siwcTransport.closeCode }),
+          }
+        }
         sameAccountRetries += 1
         attempts += 1
         if (!useSiwc) logBag.attempt_count += 1
         logBag.codex_same_account_retried = sameAccountRetries
         if (!recoverExpiredConnection) {
           hops += 1
-          await new Promise((resolve) => setTimeout(resolve, sameRetryDelayMs))
+          await delay(sameRetryDelayMs, undefined, { signal: gone.signal }).catch((error) => {
+            if (!gone.signal.aborted) throw error
+          })
+          if (gone.signal.aborted) {
+            logBag.final_state = 'cancelled'
+            await releaseActiveLeaseNow({ outcome: 'aborted' })
+            return
+          }
         }
         hopEmitted = false
         const retried = await runAttempt(recoverExpiredConnection)
@@ -1999,6 +2026,10 @@ export async function handleCodexProtocol({
         const upstreamRequestId = sanitizeErrorToken(result?.headers?.['x-request-id'])
         logBag.failure_diagnostics = {
           component: 'codex-siwc',
+          ...(result?.siwcPhase && { phase: result.siwcPhase, delivery: result.siwcDelivery }),
+          ...(siwcReconnect && { ...siwcReconnect, reconnectSucceeded: result?.terminalState === 'verified' }),
+          ...(result?.siwcReconnect && { reconnectBlocked: result.siwcReconnect }),
+          ...(useSiwcWs && { clientOutputStarted: clientFirstWriteMs != null }),
           upstreamRequestId,
           upstreamHttpStatus: result?.upstreamHttpStatus ?? null,
           ...(result?.siwcTransport && { transport: { inbound: req._kinResponsesWs ? 'websocket' : 'http', ...result.siwcTransport } }),
@@ -2065,7 +2096,7 @@ export async function handleCodexProtocol({
       logBag.cache_read_tokens = logged?.cache_read_input_tokens ?? logged?.cache_read_tokens ?? null
       logBag.cache_creation_tokens = logged?.cache_creation_input_tokens ?? logged?.cache_creation_tokens ?? null
 
-      if (useSiwc && gone.signal.aborted) {
+      if (useSiwc && (gone.signal.aborted || result.terminalState === 'cancelled')) {
         logBag.final_state = 'cancelled'
         const outcome = result === siwcFailover?.result
           ? { outcome: 'error', ...buildCodexFailureReport(result) }
@@ -2239,7 +2270,7 @@ export async function handleCodexProtocol({
       const localAdmissionChanged = ['credential_blocked', 'quota_exhausted', 'vm_stopped', 'siwc_mode_changed', 'model_persistent_unavailable', 'model_fast_unavailable', 'model_ultrafast_unavailable'].includes(
         result?.body?.error?.code,
       )
-      if (!policyRefusal && upstreamSentOf(result) !== 'unknown' && (localAdmissionChanged || overloadBeforeDelivery || isCodexFailoverError(result))) {
+      if (!policyRefusal && !result?.siwcReconnect && upstreamSentOf(result) !== 'unknown' && (localAdmissionChanged || overloadBeforeDelivery || isCodexFailoverError(result))) {
         const sw = await switchCodexNode(failureReport)
         if (sw.ok) continue
         if (sw.aborted) {

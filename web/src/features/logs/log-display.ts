@@ -82,10 +82,15 @@ function isFailedTerminal(state: string | null | undefined): boolean {
 }
 
 export function isSuccessfulRequest(
-  row: Pick<UsageLogRow, 'statusCode' | 'finalState' | 'errorClass'>
+  row: Pick<UsageLogRow, 'statusCode' | 'finalState' | 'errorClass'> &
+    Partial<Pick<UsageLogRow, 'via' | 'errorCode'>>
 ): boolean {
   return (
     isSuccessStatus(row.statusCode) &&
+    row.via !== 'siwc-prewarm' &&
+    (row.via !== 'codex-siwc' ||
+      !row.finalState ||
+      (row.finalState === 'verified' && !row.errorCode)) &&
     row.finalState !== 'cancelled' &&
     row.finalState !== 'siwc-prewarm' &&
     !isFailedTerminal(row.finalState) &&
@@ -108,9 +113,12 @@ export function statusBadgeLabel(
 
 export function isCommittedFailure(
   statusCode: number | null,
-  finalState: string | null | undefined
+  finalState: string | null | undefined,
+  via?: string | null
 ): boolean {
   return (
+    finalState !== 'siwc-prewarm' &&
+    !(via === 'codex-siwc' && finalState === 'cancelled') &&
     statusCode != null &&
     statusCode >= 200 &&
     statusCode < 300 &&
@@ -819,6 +827,7 @@ const TERMINAL_STATE_LABELS: Record<string, string> = {
   failed_retryable: '可重试失败',
   upstream_error: '上游错误',
   policy_blocked: '策略拦截',
+  refusal_guard: '拒答拦截',
   refusal_device: '设备风控拦截',
   refusal_session: '会话风控拦截',
   error: '错误',

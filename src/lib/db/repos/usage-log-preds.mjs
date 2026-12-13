@@ -15,9 +15,23 @@ const CANCEL_PRED = `((status IS NULL OR status < 400 OR status = 499) AND (fina
 const FAILED_STATE_PRED = `final_state IN (${FAILED_REQUEST_STATES.map((state) => `'${state}'`).join(', ')})`
 export const ERROR_PRED = `(NOT COALESCE(${CANCEL_PRED}, FALSE) AND (status >= 400 OR (error_code IS NOT NULL AND error_code != '') OR ${FAILED_STATE_PRED}))`
 export const SIWC_PREWARM_PRED = "(COALESCE(final_state, '') = 'siwc-prewarm')"
-export const SUCCESS_PRED = `(status < 400 AND NOT ${SIWC_PREWARM_PRED} AND NOT COALESCE(${ERROR_PRED}, FALSE))`
+// Preserve each reader's existing HTTP rules for legacy rows and other providers.
+// A known SIWC terminal state, however, requires a verified, error-free 2xx.
+export const SIWC_COMPLETION_PRED = `(NOT ${SIWC_PREWARM_PRED} AND COALESCE(via, '') <> 'siwc-prewarm' AND (
+  COALESCE(via, '') <> 'codex-siwc' OR COALESCE(final_state, '') = '' OR
+  (final_state = 'verified' AND status BETWEEN 200 AND 299 AND COALESCE(error_code, '') = '')
+))`
+
+export function allowsSiwcCompletion(row) {
+  if (row.final_state === 'siwc-prewarm' || row.via === 'siwc-prewarm') return false
+  if (row.via !== 'codex-siwc' || !row.final_state) return true
+  return row.final_state === 'verified' && row.status >= 200 && row.status < 300 && !row.error_code
+}
+
+const HTTP_SUCCESS_PRED = `(status < 400 AND NOT ${SIWC_PREWARM_PRED} AND NOT COALESCE(${ERROR_PRED}, FALSE))`
+export const SUCCESS_PRED = `(${HTTP_SUCCESS_PRED} AND ${SIWC_COMPLETION_PRED})`
 const SLA_OK_PRED = `(status = 429 OR (error_code IS NOT NULL AND error_code != '' AND error_code IN (${SLA_OK_CODES_SQL})))`
-export const SLA_SUCCESS_PRED = `(${SUCCESS_PRED} OR ${SLA_OK_PRED})`
+export const SLA_SUCCESS_PRED = `(${HTTP_SUCCESS_PRED} OR ${SLA_OK_PRED})`
 export const SLA_ERROR_PRED = `(${ERROR_PRED} AND NOT (${SLA_OK_PRED}))`
 
 // After migration 037 every row stores disjoint input. Prompt (cache hit

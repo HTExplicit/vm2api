@@ -28,6 +28,7 @@ import {
   PROMPT_TOKENS_SQL,
   SIWC_PREWARM_PRED,
   SUCCESS_PRED,
+  allowsSiwcCompletion,
   ownerPred,
   ownerPredPg,
   totalTokens as rowTotalTokens,
@@ -955,6 +956,8 @@ function buildFilter(filters, defaultMuted, { splitOr = false, pg = false } = {}
   const statusCode = clampInt(filters.status_code, 0, 999, null)
   if (statusCode != null) {
     where.push(`status = ${bind(statusCode)}`)
+  } else if (filters.status === 'ok' || filters.status === 'success') {
+    where.push(SUCCESS_PRED)
   } else if (filters.exclude_status_200) {
     where.push('(status IS NULL OR status < 200 OR status >= 300)')
   }
@@ -1238,7 +1241,7 @@ function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Dat
     if (rawStatus === 'in_flight' || rawStatus === 'inflight') {
       if (!inFlight) return null
     } else if (rawStatus === 'ok' || rawStatus === 'success') {
-      if (inFlight || row.status == null || Number(row.status) < 200 || Number(row.status) >= 400 || isErrorRow(row)) {
+      if (inFlight || row.status == null || Number(row.status) < 200 || Number(row.status) >= 400 || isErrorRow(row) || !allowsSiwcCompletion(row)) {
         return null
       }
     } else if (rawStatus === 'error') {
@@ -1277,7 +1280,7 @@ function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Dat
   if (filters.debug_only && row.log_mode !== 'debug') return null
   if (filters.errors_only && (inFlight || !isErrorRow(row))) return null
   if (filters.failed_only) {
-    if (inFlight) return null
+    if (inFlight || row.final_state === 'siwc-prewarm') return null
     const non2xx = row.status == null || Number(row.status) < 200 || Number(row.status) >= 300
     const badFinal = row.final_state != null && row.final_state !== '' && row.final_state !== 'verified'
     if (!non2xx && !badFinal && !isErrorRow(row)) return null
@@ -1458,7 +1461,7 @@ function aggregateScannedSummaryRows(rawRows, keep) {
   let ttftN = 0
   for (const r of rows) {
     if (r.error_class) acc.errors++
-    else if (r.status != null && r.status < 400 && r.final_state !== 'siwc-prewarm') acc.success++
+    else if (r.status != null && r.status < 400 && allowsSiwcCompletion(r)) acc.success++
     acc.cost += num(r.total_cost)
     acc.actual_cost += num(r.actual_cost)
     for (const k of [

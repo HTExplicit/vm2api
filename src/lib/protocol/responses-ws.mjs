@@ -1038,7 +1038,7 @@ export function createResponsesWsHandler({
           const snap = bridge.snapshot()
           if (
             bridge.terminal === 'completed' ||
-            (bridge.terminal === 'incomplete' && snap?.incompleteReason === 'interrupted')
+            (bridge.terminal === 'incomplete' && snap?.incompleteReason === 'interrupted' && !req._kinResponsesWs.siwcTurn)
           ) {
             // Local prewarm already registered its replay prefix.
             if (snap && !localPrewarm) {

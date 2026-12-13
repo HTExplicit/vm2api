@@ -1,6 +1,6 @@
-import { test } from 'node:test'
+import { beforeEach, afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import {
   GPT_SEED_VERSION,
@@ -18,17 +18,18 @@ import {
   syncGptIdsIntoPolicy,
 } from '../../src/lib/protocol/gpt-model-policy.mjs'
 
-function withDb(t) {
-  openDatabase({ dbPath: ':memory:' })
+let database
+beforeEach(async () => {
+  database = await openTestDatabase({ global: true })
   loadGptModelPolicy({ force: true })
-  t.after(() => {
-    closeDatabase()
-    loadGptModelPolicy({ force: true })
-  })
-}
+})
 
-test('Ultrafast patch preserves synced membership and persists only selected flags', (t) => {
-  withDb(t)
+afterEach(async () => {
+  await database?.close()
+  loadGptModelPolicy({ force: true })
+})
+
+test('Ultrafast patch preserves synced membership and persists only selected flags', () => {
   syncGptIdsIntoPolicy(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-luna'])
   const before = structuredClone(getGptModelPolicy())
   assert.equal(patchGptUltrafastAliases({ 'gpt-6.2-sol': true, 'gpt-6-luna': true }).ok, false)
@@ -51,8 +52,7 @@ test('Ultrafast patch preserves synced membership and persists only selected fla
   assert.equal(loadGptModelPolicy({ force: true }).models['gpt-6.2-sol'].expose_ultrafast, false)
 })
 
-test('seed enables image models', (t) => {
-  withDb(t)
+test('seed enables image models', () => {
   assert.deepEqual(getGptModelPolicy().image_tools, {
     'gpt-image-2.6-flare': { enabled: true },
     'gpt-image-2.6-sunburst': { enabled: true },
@@ -72,8 +72,7 @@ test('seed enables image models', (t) => {
   )
 })
 
-test('save keeps only known image ids with boolean enabled', (t) => {
-  withDb(t)
+test('save keeps only known image ids with boolean enabled', () => {
   saveGptModelPolicy({
     image_tools: {
       'gpt-image-2.5-sunburst': { enabled: false },
@@ -94,15 +93,13 @@ test('save keeps only known image ids with boolean enabled', (t) => {
   assert.equal(stored.image_tools['gpt-image-future'], undefined)
 })
 
-test('save without image_tools keeps the current switches', (t) => {
-  withDb(t)
+test('save without image_tools keeps the current switches', () => {
   saveGptModelPolicy({ image_tools: { 'gpt-image-2.5-flare': { enabled: false } } })
   saveGptModelPolicy({ models: { 'gpt-6-luna': { enabled: true } } })
   assert.equal(getGptModelPolicy().image_tools['gpt-image-2.5-flare'].enabled, false)
 })
 
-test('reset and reload restore image switches', (t) => {
-  withDb(t)
+test('reset and reload restore image switches', () => {
   saveGptModelPolicy({ image_tools: { 'gpt-image-2.5-flare': { enabled: false } } })
   loadGptModelPolicy({ force: true })
   assert.equal(isImageToolModelEnabled('gpt-image-2.5-flare'), false)
@@ -110,8 +107,7 @@ test('reset and reload restore image switches', (t) => {
   assert.equal(isImageToolModelEnabled('gpt-image-2.5-flare'), true)
 })
 
-test('isImageToolModelEnabled folds snapshots and returns null for unknown ids', (t) => {
-  withDb(t)
+test('isImageToolModelEnabled folds snapshots and returns null for unknown ids', () => {
   saveGptModelPolicy({ image_tools: { 'gpt-image-2.5-sunburst': { enabled: false } } })
   assert.equal(isImageToolModelEnabled('gpt-image-2.5-sunburst-2026-09-08'), false)
   assert.equal(isImageToolModelEnabled('gpt-image-2.5-flare'), true)
@@ -119,16 +115,14 @@ test('isImageToolModelEnabled folds snapshots and returns null for unknown ids',
   assert.equal(isImageToolModelEnabled(''), null)
 })
 
-test('image models never enter the GPT chat catalog', (t) => {
-  withDb(t)
+test('image models never enter the GPT chat catalog', () => {
   saveGptModelPolicy({ models: { 'gpt-image-2.5-flare': { enabled: true } } })
   assert.equal(getGptModelPolicy().models['gpt-image-2.5-flare'], undefined)
   const synced = syncGptIdsIntoPolicy([{ id: 'gpt-6-luna' }, { id: 'gpt-image-2.5-flare' }])
   assert.deepEqual(synced.ids, ['gpt-6-luna'])
 })
 
-test('sync stores catalog metadata and replaces it on the next sync', (t) => {
-  withDb(t)
+test('sync stores catalog metadata and replaces it on the next sync', () => {
   syncGptIdsIntoPolicy([
     {
       id: 'gpt-6-luna',
@@ -147,8 +141,7 @@ test('sync stores catalog metadata and replaces it on the next sync', (t) => {
   assert.equal(listGptPolicyModels().find((m) => m.id === 'gpt-6-luna').catalog.max_context_window, 1000000)
 })
 
-test('Fast exposure defaults off, survives sync, and is persisted by panel save', (t) => {
-  withDb(t)
+test('Fast exposure defaults off, survives sync, and is persisted by panel save', () => {
   assert.equal(getGptModelPolicy().models['gpt-6-luna'].expose_fast, false)
   syncGptIdsIntoPolicy([
     {
@@ -170,8 +163,7 @@ test('Fast exposure defaults off, survives sync, and is persisted by panel save'
   assert.deepEqual(listGptSpeedAliases(), [])
 })
 
-test('Fast aliases require priority and never replace actual or mapped ids', (t) => {
-  withDb(t)
+test('Fast aliases require priority and never replace actual or mapped ids', () => {
   syncGptIdsIntoPolicy([
     { id: 'gpt-6-luna', catalog: { service_tiers: [{ id: 'flex', name: 'flex' }] } },
     { id: 'gpt-6-luna-fast', catalog: { service_tiers: [{ id: 'priority', name: 'fast' }] } },
@@ -191,15 +183,13 @@ test('Fast aliases require priority and never replace actual or mapped ids', (t)
   assert.deepEqual(listGptSpeedAliases({ mappingKeys: ['gpt-6-luna-fast'] }), [])
 })
 
-test('sync without metadata keeps the previous catalog', (t) => {
-  withDb(t)
+test('sync without metadata keeps the previous catalog', () => {
   syncGptIdsIntoPolicy([{ id: 'gpt-6-luna', catalog: { context_window: 272000 } }])
   syncGptIdsIntoPolicy(['gpt-6-luna'])
   assert.equal(getGptModelPolicy().models['gpt-6-luna'].catalog.context_window, 272000)
 })
 
-test('panel save keeps the synced catalog; only a sync writes it', (t) => {
-  withDb(t)
+test('panel save keeps the synced catalog; only a sync writes it', () => {
   syncGptIdsIntoPolicy([{ id: 'gpt-6-luna', catalog: { context_window: 272000 } }])
   saveGptModelPolicy({
     models: { 'gpt-6-luna': { enabled: true, catalog: { context_window: 1, synced_at: 'stale' } } },
@@ -209,8 +199,7 @@ test('panel save keeps the synced catalog; only a sync writes it', (t) => {
   assert.equal(getGptModelPolicy().models['gpt-7'].catalog, undefined)
 })
 
-test('the static fallback catalog ships the 6.2 series enabled', (t) => {
-  withDb(t)
+test('the static fallback catalog ships the 6.2 series enabled', () => {
   assert.equal(isGptModelEnabled('gpt-6.2-astra'), true)
   assert.equal(isGptModelEnabled('gpt-6.2-sol'), true)
   const ids = listGptPolicyModels().map((m) => m.id)
@@ -221,8 +210,7 @@ test('the static fallback catalog ships the 6.2 series enabled', (t) => {
   assert.equal(getGptModelPolicy().seed_version, GPT_SEED_VERSION)
 })
 
-test('an id outside the fallback catalog still requires explicit enablement', (t) => {
-  withDb(t)
+test('an id outside the fallback catalog still requires explicit enablement', () => {
   const id = 'gpt-6.2-not-in-account-catalog'
   syncGptIdsIntoPolicy([{ id, display_name: 'Account catalog model', catalog: {} }])
   assert.equal(isGptModelEnabled(id), false)
@@ -235,8 +223,7 @@ test('an id outside the fallback catalog still requires explicit enablement', (t
   assert.equal(isGptModelEnabled('gpt-7-unknown-to-the-catalog'), false)
 })
 
-test('a sync that confirms the 6.2 series keeps it enabled and takes the upstream catalog', (t) => {
-  withDb(t)
+test('a sync that confirms the 6.2 series keeps it enabled and takes the upstream catalog', () => {
   syncGptIdsIntoPolicy([
     { id: 'gpt-6.2-astra', catalog: { context_window: 272000 } },
     { id: 'gpt-6.2-sol', catalog: {} },
@@ -248,8 +235,7 @@ test('a sync that confirms the 6.2 series keeps it enabled and takes the upstrea
   assert.ok(models['gpt-6.2-astra'].catalog.synced_at)
 })
 
-test('a synced policy backfills the seed generation without reviving dropped ids', (t) => {
-  withDb(t)
+test('a synced policy backfills the seed generation without reviving dropped ids', () => {
   new SettingsRepo().set('gpt_model_policy', {
     version: 1,
     source: 'codex',
@@ -265,8 +251,7 @@ test('a synced policy backfills the seed generation without reviving dropped ids
   assert.equal(new SettingsRepo().get('gpt_model_policy', null).seed_version, GPT_SEED_VERSION)
 })
 
-test('the backfill corrects a 6.2 row the old sync default had disabled, keeping upstream facts', (t) => {
-  withDb(t)
+test('the backfill corrects a 6.2 row the old sync default had disabled, keeping upstream facts', () => {
   new SettingsRepo().set('gpt_model_policy', {
     version: 1,
     source: 'codex',
@@ -278,8 +263,7 @@ test('the backfill corrects a 6.2 row the old sync default had disabled, keeping
   assert.equal(row.catalog.context_window, 9)
 })
 
-test('the backfill runs once; a policy already on this generation is left alone', (t) => {
-  withDb(t)
+test('the backfill runs once; a policy already on this generation is left alone', () => {
   new SettingsRepo().set('gpt_model_policy', {
     version: 1,
     seed_version: GPT_SEED_VERSION,

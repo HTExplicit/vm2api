@@ -1,12 +1,66 @@
 import { createHash } from 'node:crypto'
 import { on } from 'node:events'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { channel } from 'node:diagnostics_channel'
 import { Response } from 'node-fetch'
 import { WebSocket } from 'ws'
 import { stableStringify } from '../cache/cache-client.mjs'
 
+// Proxy agents create the TCP socket before handing it to ClientRequest. Aborting
+// the request alone cannot stop a stalled SOCKS or CONNECT negotiation. Observe
+// only sockets created inside this dial and release ownership on handoff.
+const clientSockets = channel('net.client.socket')
+const currentDial = new AsyncLocalStorage()
+const closeCodes = new WeakMap()
+function observeDial({ socket }) {
+  const dial = currentDial.getStore()
+  if (!dial?.sockets) return
+  // Local DNS may complete after cancellation. Let connect() install its error
+  // handlers before destroying the late socket.
+  if (dial.cancelled) queueMicrotask(() => socket.destroy())
+  else dial.sockets.add(socket)
+}
+let activeDials = 0
+
+export function cancellableDialAgent(agent, signal) {
+  if (!agent?.connect || !signal) return agent
+  // The pool and its counters belong to the shared slot agent, even though
+  // connect() needs the cancellation signal from this particular request.
+  const scoped = Object.create(agent, {
+    totalSocketCount: {
+      get: () => agent.totalSocketCount,
+      set: (value) => { agent.totalSocketCount = value },
+    },
+  })
+  scoped.connect = async (req, options) => {
+    signal.throwIfAborted()
+    const dial = { sockets: new Set(), cancelled: false }
+    const cancel = () => {
+      dial.cancelled = true
+      for (const socket of dial.sockets) socket.destroy()
+    }
+    if (activeDials++ === 0) clientSockets.subscribe(observeDial)
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      const connected = await currentDial.run(dial, () => agent.connect(req, options))
+      if (signal.aborted) {
+        connected.destroy()
+        signal.throwIfAborted()
+      }
+      return connected
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      dial.sockets = null
+      if (--activeDials === 0) clientSockets.unsubscribe(observeDial)
+    }
+  }
+  return scoped
+}
+
 // Owned by one downstream WebSocket. Its caller serializes turns and acquires a fresh lease each time.
 export class SiwcResponsesSocket {
-  close() {
+  close(expected = this.socket) {
+    if (expected !== this.socket) return
     const socket = this.socket
     this.socket = null
     this.binding = null
@@ -28,7 +82,7 @@ export class SiwcResponsesSocket {
     }
     this.close()
     const socket = new WebSocket(url.replace(/^http/, 'ws'), {
-      agent: exit.agent,
+      agent: cancellableDialAgent(exit.agent, signal),
       headers: { ...headers, 'OpenAI-Beta': 'responses_websockets=2026-02-06' },
     })
     this.socket = socket
@@ -42,12 +96,12 @@ export class SiwcResponsesSocket {
     // An idle peer can reset the connection between turns.
     socket.on('error', () => {})
     socket.once('close', (code) => {
-      binding.closeCode = code
+      closeCodes.set(socket, code)
       if (this.socket === socket) this.close()
     })
     const { promise, resolve, reject } = Promise.withResolvers()
     const opened = () => resolve({ socket, reused: false })
-    const closed = () => reject(new Error('SIWC WebSocket closed during upgrade'))
+    const closed = (closeCode) => reject(Object.assign(new Error('SIWC WebSocket closed during upgrade'), { closeCode }))
     const abort = () => {
       reject(signal.reason)
       socket.terminate()
@@ -116,23 +170,34 @@ export class SiwcResponsesSocket {
     }
   }
 
-  async readTurn(socket, wire, signal, onSend, onMessage) {
+  async readTurn(socket, wire, signal, onSend, onMessage, onFlushed) {
     signal.throwIfAborted()
-    if (socket.readyState !== WebSocket.OPEN) throw new Error('SIWC WebSocket closed before send')
-    const binding = this.binding
+    if (socket !== this.socket || socket.readyState !== WebSocket.OPEN) {
+      throw Object.assign(new Error('SIWC WebSocket closed before send'), {
+        beforeSend: true, closeCode: closeCodes.get(socket),
+      })
+    }
     const messages = on(socket, 'message', { signal, close: ['close'], highWaterMark: 32, lowWaterMark: 8 })
+    const cancel = () => this.close(socket)
+    signal.addEventListener('abort', cancel, { once: true })
     try {
       const payload = JSON.stringify(wire)
+      signal.throwIfAborted()
       onSend()
       socket.send(payload, (error) => {
-        if (error) socket.terminate()
+        if (error) this.close(socket)
+        else onFlushed?.()
       })
       for await (const [data, binary] of messages) {
         if (binary) throw new Error('SIWC returned a binary Responses frame')
         if ((await onMessage(data.toString(), Date.now())) === false) break
       }
-      return binding.closeCode
+      return closeCodes.get(socket)
+    } catch (error) {
+      if (closeCodes.has(socket)) error.closeCode = closeCodes.get(socket)
+      throw error
     } finally {
+      signal.removeEventListener('abort', cancel)
       await messages.return()
     }
   }

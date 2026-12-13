@@ -288,7 +288,7 @@ function LogRow({
     inFlight && !effectiveInputTokens && !row.outputTokens
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
-  const committedFail = isCommittedFailure(row.statusCode, row.finalState)
+  const committedFail = isCommittedFailure(row.statusCode, row.finalState, row.via)
   const isErrorRow =
     !inFlight &&
     ((row.statusCode != null && row.statusCode >= 400) || committedFail)
@@ -734,7 +734,7 @@ function MobileLogRow({
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
   const cacheReadStyle = cacheReadTokenStyle(row.cacheReadInputTokens)
-  const committedFail = isCommittedFailure(row.statusCode, row.finalState)
+  const committedFail = isCommittedFailure(row.statusCode, row.finalState, row.via)
   const isErrorRow =
     !inFlight &&
     ((row.statusCode != null && row.statusCode >= 400) || committedFail)
@@ -1460,7 +1460,8 @@ export function VirtualizedLogsTable({
                 const inFlight = isInFlightLog(row)
                 const committedFail = isCommittedFailure(
                   row.statusCode,
-                  row.finalState
+                  row.finalState,
+                  row.via
                 )
                 const isFatalError =
                   !inFlight && row.statusCode != null && row.statusCode >= 500

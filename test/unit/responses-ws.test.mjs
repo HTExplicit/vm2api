@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { WebSocket } from 'ws'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
@@ -1402,7 +1403,9 @@ test('real handleProtocol: interrupt after hop finish bills once without duplica
   }
 })
 
-test('real handleProtocol: a Codex incomplete response reaches WebSocket and its usage counts toward quota', async () => {
+test('real handleProtocol: a Codex incomplete response reaches WebSocket and its usage counts toward quota', async (t) => {
+  const db = await openTestDatabase({ global: true })
+  t.after(() => db.close())
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-key-quota-'))
   writeGptVm(root, 'vm-gpt-a')
   const keys = new ApiKeyStore({ dataDir: fs.mkdtempSync(path.join(root, 'keys-')) })
@@ -1474,7 +1477,6 @@ test('real handleProtocol: a Codex incomplete response reaches WebSocket and its
   } finally {
     opened?.ws?.close()
     await live.close()
-    keys.db.close()
     fs.rmSync(root, { recursive: true })
   }
 })
@@ -2138,7 +2140,9 @@ test('multiplexed WS frame prompt_cache_key isolates mismatched handshake sessio
   }
 })
 
-test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per prompt_cache_key on one WS', async () => {
+test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per prompt_cache_key on one WS', async (t) => {
+  const db = await openTestDatabase({ global: true })
+  t.after(() => db.close())
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-pool-iso-'))
   writeGptVm(root, 'vm-gpt-a')
   const stickyRouter = new StickyRouter({
@@ -2222,7 +2226,6 @@ test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per 
     await once(ws, 'close')
   } finally {
     await live.close()
-    stickyRouter.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -2278,7 +2281,9 @@ test('sessionless Responses WS previous_response_id chain propagates stable _res
   }
 })
 
-test('7-slot pool + real handleProtocol + kin-scheduler keeps sessionless WS warmup, previous_response_id, and unchained follow-ups on the same slot', async () => {
+test('7-slot pool + real handleProtocol + kin-scheduler keeps sessionless WS warmup, previous_response_id, and unchained follow-ups on the same slot', async (t) => {
+  const db = await openTestDatabase({ global: true })
+  t.after(() => db.close())
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-7slot-'))
   for (let i = 1; i <= 7; i += 1) writeGptVm(root, `vm-gpt-${i}`)
   const stickyRouter = new StickyRouter({
@@ -2406,12 +2411,13 @@ test('7-slot pool + real handleProtocol + kin-scheduler keeps sessionless WS war
     assert.ok(firstTurnSlots.size > 1, 'initial turns must distribute across multiple slots in the 7-slot pool')
   } finally {
     await live.close()
-    stickyRouter.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('real handleProtocol + kin-scheduler isolates client_metadata.session_id and client_metadata.thread_id across 4 GPT slots on one WS', async () => {
+test('real handleProtocol + kin-scheduler isolates client_metadata.session_id and client_metadata.thread_id across 4 GPT slots on one WS', async (t) => {
+  const db = await openTestDatabase({ global: true })
+  t.after(() => db.close())
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-client-meta-'))
   for (let i = 1; i <= 4; i += 1) writeGptVm(root, `vm-cm-${i}`)
   const stickyRouter = new StickyRouter({
@@ -2510,7 +2516,6 @@ test('real handleProtocol + kin-scheduler isolates client_metadata.session_id an
     await once(ws, 'close')
   } finally {
     await live.close()
-    stickyRouter.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

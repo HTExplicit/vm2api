@@ -37,6 +37,7 @@ import {
   statusBadgeClass,
   statusBadgeLabel,
   isSuccessfulRequest,
+  isCommittedFailure,
   statusBadgeTooltip,
   stopReasonLabel,
   terminalStateLabel,
@@ -268,6 +269,20 @@ describe('display helpers', () => {
       'HTTP 200 · 响应未完整结束'
     )
     expect(statusBadgeTooltip(200, 'verified', 'worker_timeout')).toBeNull()
+  })
+
+  it('separates SIWC completion, interruption, cancellation and prewarm', () => {
+    const row = { via: 'codex-siwc', statusCode: 200, errorClass: null }
+    for (const finalState of ['started', 'cancelled', 'incomplete', 'refusal_guard', 'siwc-prewarm', 'rejected', 'error', 'exhausted']) {
+      expect(isSuccessfulRequest({ ...row, finalState })).toBe(false)
+    }
+    expect(isSuccessfulRequest({ ...row, finalState: 'verified', errorCode: 'failed' })).toBe(false)
+    expect(isSuccessfulRequest({ ...row, finalState: 'verified' })).toBe(true)
+    expect(isSuccessfulRequest({ ...row, finalState: null })).toBe(true)
+    expect(isCommittedFailure(200, 'cancelled', row.via)).toBe(false)
+    expect(isCommittedFailure(200, 'siwc-prewarm', 'siwc-prewarm')).toBe(false)
+    expect(isCommittedFailure(200, 'incomplete', row.via)).toBe(true)
+    expect(statusBadgeLabel(200, 'refusal_guard', null)).toBe('拒答拦截')
   })
 
   it('uses classified results instead of HTTP 200 for labels and success', () => {

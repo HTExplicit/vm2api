@@ -48,6 +48,7 @@ import { cacheHitStats } from '../../admin/cache-metrics.mjs'
 import { extraWindowSince, WINDOW_5H_MS, WINDOW_7D_MS } from '../../pool/quota-window.mjs'
 import {
   ERROR_PRED,
+  SIWC_COMPLETION_PRED,
   SUCCESS_PRED,
   SLA_ERROR_PRED,
   SLA_SUCCESS_PRED,
@@ -702,7 +703,7 @@ export class UsageLogsRepo {
     const own = ownerPred(owner_user_id)
     const where = own.sql ? `AND ${own.sql}` : ''
     const row = this.db
-      .prepare(`SELECT 1 AS ok FROM usage_logs WHERE status >= 200 AND status < 300 ${where} LIMIT 1`)
+      .prepare(`SELECT 1 AS ok FROM usage_logs WHERE status >= 200 AND status < 300 AND ${SIWC_COMPLETION_PRED} ${where} LIMIT 1`)
       .get(...own.params)
     return !!row
   }
@@ -717,7 +718,7 @@ export class UsageLogsRepo {
     const own = ownerPredPg(owner_user_id, 1)
     const where = own.sql ? `AND ${own.sql}` : ''
     const { rows } = await pgPool.query(
-      `SELECT 1 AS ok FROM usage_logs WHERE status >= 200 AND status < 300 ${where} LIMIT 1`,
+      `SELECT 1 AS ok FROM usage_logs WHERE status >= 200 AND status < 300 AND ${SIWC_COMPLETION_PRED} ${where} LIMIT 1`,
       own.params,
     )
     return rows.length > 0
@@ -1005,7 +1006,7 @@ export class UsageLogsRepo {
     if (error_class && (status == null || status === '')) status = 'error'
     if (status != null && status !== '') {
       if (String(status) === 'error') where.push(ERROR_PRED)
-      else if (String(status) === 'ok') where.push('(status < 400 AND status IS NOT NULL)')
+      else if (status === 'ok' || status === 'success') where.push(`(status < 400 AND ${SIWC_COMPLETION_PRED})`)
       else {
         where.push('status = ?')
         params.push(Number(status))
