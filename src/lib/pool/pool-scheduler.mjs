@@ -1979,6 +1979,7 @@ export class PoolScheduler extends EventEmitter {
       codex_seats: seat.codex_seats,
       codex_inflight: seat.codex_inflight,
       codex_rpm: this.schedulerRuntime?.client?.codexRpmByVm?.() || {},
+      gemini_seats: seat.gemini_seats,
       main_pools: seat.main_pools ?? null,
       pool_queue: {
         global_queue_depth: seat.global_queue_depth,
@@ -1992,6 +1993,7 @@ export class PoolScheduler extends EventEmitter {
     const seats = {}
     const codexSeats = {}
     const codexInflight = this.schedulerRuntime?.client?.codexInflightByVm?.() || {}
+    const geminiSeats = {}
     const snap = liveSnap ?? this.schedulerRuntime?.peekLiveSnapshot?.() ?? null
     if (snap && typeof snap === 'object' && Array.isArray(snap.nodes)) {
       const rankByNodeKey = new Map()
@@ -2098,6 +2100,35 @@ export class PoolScheduler extends EventEmitter {
           }
           continue
         }
+        if (node.node_type === 'gemini_env') {
+          const envId = String(node.node_id || '').trim()
+          if (!envId) continue
+          const nodeKey = String(node.node_key || formatNodeKey('gemini_env', envId))
+          const rankInfo = rankByNodeKey.get(nodeKey) || null
+          const inFlight = Number(node.in_flight) || 0
+          const liveMaxConc = Number(node.effective_max_concurrency) || Number(node.max_concurrency) || 0
+          geminiSeats[envId] = {
+            seats_used: inFlight,
+            seats_max: liveMaxConc,
+            queue_depth: rankInfo?.pool_queue_depth ?? 0,
+            inflight: inFlight,
+            sessions: [],
+            schedule_rank: rankInfo?.schedule_rank ?? null,
+            schedule_rank_reason: rankInfo?.schedule_rank_reason ?? null,
+            main_pool: node.main_pool || 'google',
+            ...(node.availability_state ? { availability_state: node.availability_state } : {}),
+            ...(typeof node.restricted === 'boolean' ? { restricted: node.restricted } : {}),
+            ...(Array.isArray(node.restrict_reasons) ? { restrict_reasons: node.restrict_reasons } : {}),
+            ...(Array.isArray(node.unavailable_reasons) ? { unavailable_reasons: node.unavailable_reasons } : {}),
+            ...(Number(node.restriction_until_ms) > 0
+              ? { restriction_until_ms: Number(node.restriction_until_ms) }
+              : {}),
+            ...(Number(node.effective_sub_weight) > 0
+              ? { effective_sub_weight: Number(node.effective_sub_weight) }
+              : {}),
+          }
+          continue
+        }
         if (node.node_type !== 'claude_vm') continue
         const vmId = String(node.node_id || '').trim()
         if (!vmId) continue
@@ -2157,6 +2188,7 @@ export class PoolScheduler extends EventEmitter {
         seats,
         codex_seats: codexSeats,
         codex_inflight: codexInflight,
+        gemini_seats: geminiSeats,
         global_queue_depth: Number(snap.global_queue_depth) || 0,
         claude_queue_depth: claudeQueueDepth,
         queue_max: Number(snap.queue_max) || this.config.queue_max,
@@ -2174,6 +2206,7 @@ export class PoolScheduler extends EventEmitter {
         seats,
         codex_seats: codexSeats,
         codex_inflight: codexInflight,
+        gemini_seats: geminiSeats,
         global_queue_depth: 0,
         queue_max: this.config.queue_max,
         pools: [],
@@ -2200,6 +2233,7 @@ export class PoolScheduler extends EventEmitter {
       seats,
       codex_seats: codexSeats,
       codex_inflight: codexInflight,
+      gemini_seats: geminiSeats,
       global_queue_depth: 0,
       queue_max: this.config.queue_max,
     }

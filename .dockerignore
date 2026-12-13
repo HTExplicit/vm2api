@@ -17,6 +17,7 @@ data
 **/*.dek
 docs/images
 test
+scripts/ci
 crates
 patches
 .local

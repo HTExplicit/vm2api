@@ -156,7 +156,7 @@ export const GEMINI_DEFAULTS = {
     min_warm_slots: 1,
     session_idle_ttl_secs: 1800,
     max_queue: 32,
-    queue_timeout_ms: 10_000,
+    queue_timeout_ms: 20_000,
     timeout_ms: 300_000,
     first_byte_timeout_ms: 90_000,
     idle_timeout_ms: 180_000,
@@ -947,8 +947,8 @@ export function GeminiConfigPane({
           <div className='grid gap-4 border-t pt-4 sm:grid-cols-3'>
             <StepperSetting
               id='gemini-max-concurrency'
-              label='单账号默认并发槽位'
-              desc='单个 Google 账号可同时处理的最大并发请求槽位数（默认 20）。'
+              label='API Key 默认并发槽位'
+              desc='单个 Google API Key 模式可同时处理的最大并发请求槽位数（默认 20）；OAuth / Antigravity 由调度器固定为单账号 1 在途隔离。'
               value={maxConc}
               min={1}
               max={64}
