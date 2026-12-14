@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
-import { EventEmitter, once } from 'node:events'
+import { EventEmitter, on, once } from 'node:events'
 import { SiwcResponsesSocket } from '../../src/lib/transport/siwc-websocket.mjs'
 import { streamSiwcResponses } from '../../src/lib/transport/siwc-responses.mjs'
 import { createSocksProxyAgent } from '../../src/lib/vm/proxy-agent.mjs'
@@ -4021,6 +4021,62 @@ test('SIWC cancellation during text or a tool call releases the active lease wit
     }
     assert.equal((await released.promise).outcome, 'aborted')
     assert.equal(upstream.requests.length, i + 1)
+  }
+})
+
+test('SIWC client interrupts finish promptly and resume only the original input on the same connection', { timeout: 8000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const user = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => {
+    if (i === 3) return [completion('finished')]
+    return [
+      { type: 'response.created', response: { id: 'active_' + i, status: 'in_progress' } },
+      i === 1
+        ? { type: 'response.output_text.delta', delta: 'discard this' }
+        : { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', name: 'discard', call_id: 'c', arguments: '{}' } },
+    ]
+  })
+  const logs = []
+  const outcomes = []
+  const schedulerRuntime = createMockSchedulerRuntime({
+    projectRoot: f.root, onRelease: ({ payload }) => outcomes.push(payload.outcome),
+  })
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', schedulerRuntime, logs }))
+  const messages = on(client, 'message', { signal: AbortSignal.timeout(6000) })
+  const next = async () => JSON.parse((await messages.next()).value[0])
+  const input = [user('start'), user('choice one'), user('choice two')]
+  try {
+    for (let i = 0; i < 2; i++) {
+      client.send(JSON.stringify({
+        type: 'response.create', model, input: [input[i]], previous_response_id: i ? 'active_1' : undefined,
+      }))
+      const id = 'active_' + (i + 1)
+      assert.equal((await next()).response.id, id)
+      assert.equal((await next()).type, i ? 'response.output_item.done' : 'response.output_text.delta')
+      const interrupt = JSON.stringify({ type: 'response.interrupt', response_id: id, mode: 'discard_partial_items' })
+      client.send(interrupt)
+      if (i === 1) client.send(interrupt)
+      assert.equal((await next()).type, 'response.interrupt.accepted')
+      const replies = [await next()]
+      if (i === 1) replies.push(await next())
+      assert.equal(replies.filter((frame) => frame.type === 'response.interrupt.accepted').length, i)
+      const end = replies.find((frame) => frame.type === 'response.incomplete')
+      assert.equal(end.type, 'response.incomplete')
+      assert.equal(end.response.id, id)
+      assert.equal(end.response.status, 'incomplete')
+      assert.equal(end.response.incomplete_details.reason, 'interrupted')
+      assert.deepEqual(end.response.output, [])
+    }
+    const done = await wsTurn(client, { model, input: [input[2]], previous_response_id: 'active_2' })
+    assert.deepEqual(done.map((frame) => frame.type), ['response.completed'])
+    assert.deepEqual(upstream.requests.map(({ wire }) => wire.input), [input.slice(0, 1), input.slice(0, 2), input])
+    assert.ok(upstream.requests.every(({ wire }) => !wire.previous_response_id))
+    assert.equal(outcomes.filter((outcome) => outcome === 'aborted').length, 2)
+    assert.equal(logs.filter((row) => row.final_state === 'cancelled').length, 2)
+  } finally {
+    await messages.return()
+    client.terminate()
   }
 })
 

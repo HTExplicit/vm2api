@@ -1030,13 +1030,16 @@ export function createResponsesWsHandler({
           if (closed) return
           bridge.finish()
           flushBridge()
-          if (hopClientAborted && bridge.terminal !== 'completed') continue
+          const interruptedId = !bridge.terminal && req._kinResponsesWs.interruptedSiwcId
+          if (hopClientAborted && !interruptedId && bridge.terminal !== 'completed') continue
           if (contentTypeOf(res._headers).includes('application/json')) {
             sendFrame(ws, httpErrorToFrame(res.statusCode, jsonBody))
             continue
           }
-          const snap = bridge.snapshot()
+          // Codex resumes from the interrupted ID. Only the original input survives a local SIWC interrupt.
+          const snap = interruptedId ? { id: interruptedId, output: [] } : bridge.snapshot()
           if (
+            interruptedId ||
             bridge.terminal === 'completed' ||
             (bridge.terminal === 'incomplete' && snap?.incompleteReason === 'interrupted' && !req._kinResponsesWs.siwcTurn)
           ) {
@@ -1050,6 +1053,12 @@ export function createResponsesWsHandler({
                 ...(sessionFields ? { sessionFields } : {}),
                 ...(requestDefaults ? { requestDefaults } : {}),
                 ...(wsChainSessionId ? { wsChainSessionId } : {}),
+              })
+            }
+            if (interruptedId) {
+              sendFrame(ws, {
+                type: 'response.incomplete',
+                response: { id: interruptedId, status: 'incomplete', incomplete_details: { reason: 'interrupted' }, output: [] },
               })
             }
             continue
@@ -1144,7 +1153,10 @@ export function createResponsesWsHandler({
             })
           return
         }
-        if (shouldAbort) abortCurrent()
+        if (shouldAbort) {
+          if (currentReq._kinResponsesWs.siwcTurn) currentReq._kinResponsesWs.interruptedSiwcId = activeResponseId
+          abortCurrent()
+        }
         sendFrame(ws, responseInterruptAcceptedFrame(clientMessage.value))
         return
       }
