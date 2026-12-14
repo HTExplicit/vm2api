@@ -105,7 +105,9 @@ vm2api 先选模型的上下文价格档，再将订阅倍率应用于输入、�
 
 `websocket.enabled` 和 `codex.websocket.enabled` 同时开启时接受客户端 WS，关闭任一开关会使新握手和后续 create 返回 `403 websocket_disabled`。当 `codex.upstream_transport` 为 `http` 时，网关把客户端 WS 请求转为上游 HTTP/SSE。SIWC 可以在客户端 WS 本地完成 `generate:false` 预热，首次生成时携带完整输入。原生 Codex 在强制 HTTP 时对预热返回 `400 unsupported_prewarm`。[OpenAI 传输配置](PANEL_API.md#openai-传输与隐私)
 
-SIWC 在 `prefer_websocket` 下为每条客户端 WS 保留一条上游 WS。每轮重新选槽，同一认证连接上最近完成的响应与本轮适配后的历史前缀匹配时，仅发送 `previous_response_id` 和新增输入。换槽、换票、换出口或历史分支变化时发送完整输入。发送前发现连接失效、凭据轮换或出口变化时，允许在原重试预算内重连一次。上游明确返回 `previous_response_not_found` 且本轮尚无有效输出时，可在总尝试次数内以完整输入重放一次。上游握手返回 426 时，由原 SIWC 槽位改用 HTTP 完成本轮。生成请求发出后若断线且结果不明，网关结束本轮，不自动重发。已交付内容时返回一次 `response.failed`。客户端可在同一连接上引用已完成的父响应继续，失败、取消或中断的轮次不能作为 SIWC 父响应。HTTP 入口的 SIWC 请求按槽位和出口复用连接，每笔请求携带完整输入。
+SIWC 在 `prefer_websocket` 下为每条客户端 WS 保留一条上游 WS。每轮重新选槽，同一认证连接上最近完成的响应与本轮适配后的历史前缀匹配时，仅发送 `previous_response_id` 和新增输入。换槽、换票、换出口或历史分支变化时发送完整输入。发送前发现连接失效、凭据轮换或出口变化时，允许在原重试预算内重连一次。上游明确返回 `previous_response_not_found` 且本轮尚无有效输出时，可在总尝试次数内以完整输入重放一次。上游握手返回 426 时，由原 SIWC 槽位改用 HTTP 完成本轮。生成请求发出后若断线且结果不明，网关结束本轮，不自动重发。已交付内容时返回一次 `response.failed`。客户端可在同一连接上引用已完成的父响应继续，失败、取消或中断的轮次不能作为 SIWC 上游的增量父响应。HTTP 入口的 SIWC 请求按槽位和出口复用连接，每笔请求携带完整输入。
+
+客户端在同一 WebSocket 上用 `response.interrupt` 中断已有响应 ID 的 SIWC 生成时，网关先返回 `response.interrupt.accepted`。本地取消后若该轮尚无终止事件，网关发送 `response.incomplete`，其中 `incomplete_details.reason` 为 `interrupted`，`output` 为空。客户端随后可用该 ID 作为 `previous_response_id` 追加输入。网关在当前连接的回放缓存中只保留该轮输入，丢弃部分输出，向 SIWC 发送展开后的历史。上游自行中断不适用此规则。
 
 SIWC 使用日志中的 `status=ok` 仅匹配 HTTP 2xx、终态为 `verified` 且没有错误码的生成请求。历史记录缺少终态时沿用原规则。按 `status_code=200` 查询仍能查到已发送响应头后中断的请求。预热不计入成功生成，取消单独标记。SLA 统计规则保持不变。
 
