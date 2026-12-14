@@ -398,7 +398,7 @@ export class CodexSiwcService {
       if (!accountMatches || (workspace && attempt.owner.workspace && workspace !== attempt.owner.workspace)) {
         throw issue('siwc_account_mismatch', '登录账号与槽位账号不一致。请选择此槽位原账号与工作区。', 409)
       }
-      await this.locked(vmId, () => {
+      await this.locked(vmId, async () => {
         assertCurrent()
         this.assertAttempt(vmId, sessionId)
         this.write(vmId, {
@@ -411,8 +411,8 @@ export class CodexSiwcService {
           revision: randomUUID(),
           ...fields,
         })
-        this.onBindingChanged?.(vmId, this.view(vmId))
         this.clearSiwcHold(vmId)
+        await this.onBindingChanged?.(vmId, this.view(vmId))
       })
     } finally {
       this.cancel(vmId, sessionId)
@@ -426,17 +426,17 @@ export class CodexSiwcService {
   }
 
   async setEnabled(vmId, enabled) {
-    const activated = await this.locked(vmId, () => {
+    const activated = await this.locked(vmId, async () => {
       const { owner } = this.slot(vmId)
       const record = this.read(vmId)
       if (enabled && !summarizeCodexSiwc(record, owner, this.now())?.has_token) throw needSignIn()
       this.cancel(vmId)
       if (record) this.write(vmId, { ...record, enabled })
-      if (record && enabled !== record.enabled) this.onBindingChanged?.(vmId, this.view(vmId))
       if (!enabled) {
         this.retireInferenceExit(vmId)
         this.clearSiwcHold(vmId)
       }
+      if (record && enabled !== record.enabled) await this.onBindingChanged?.(vmId, this.view(vmId))
       return enabled && !record?.enabled
     })
     if (activated) await this.refreshModels(vmId).catch(() => {})
@@ -444,17 +444,17 @@ export class CodexSiwcService {
   }
 
   unbind(vmId) {
-    return this.locked(vmId, () => {
+    return this.locked(vmId, async () => {
       this.slot(vmId)
       const record = this.read(vmId)
       this.cancel(vmId)
       if (record) {
         const { host_id, owner, client_id, siwc_subject } = record
         this.write(vmId, { host_id, owner, client_id, siwc_subject, enabled: false, state: 'unbound' })
-        this.onBindingChanged?.(vmId, this.view(vmId))
       }
       this.retireInferenceExit(vmId)
       this.clearSiwcHold(vmId)
+      if (record) await this.onBindingChanged?.(vmId, this.view(vmId))
       return this.view(vmId)
     })
   }

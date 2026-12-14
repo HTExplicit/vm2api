@@ -724,6 +724,60 @@ async function infer(f, protocol, partial, { pin = f.vm.id, native, extraRouting
   return { ...res, logBag }
 }
 
+test('Codex detects tool continuations from the current input tail across protocols', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const output = { type: 'function_call_output', call_id: 'fc1', output: 'ok' }
+  const tool = { role: 'tool', tool_call_id: 'fc1', content: 'ok' }
+  const result = { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'fc1', content: 'ok' }] }
+  const assistant = { role: 'assistant', content: 'done' }
+  const user = { role: 'user', content: 'next' }
+  const seen = []
+  const schedulerRuntime = createMockSchedulerRuntime({
+    projectRoot: f.root, onAcquire: ({ params }) => seen.push(params.isToolContinuation),
+  })
+  for (const [protocol, body, expected] of [
+    ['openai.responses', { input: 'first', tools: [{ type: 'function', name: 'run' }] }, false],
+    ['openai.responses', { input: [output] }, true],
+    ['openai.responses', { input: [{ ...output, type: 'custom_tool_call_output' }] }, true],
+    ['openai.responses', { input: [output, assistant, user] }, false],
+    ['openai.responses', { input: [output, { type: 'reasoning', summary: [] }, user] }, false],
+    ['openai.responses', { input: [output, { type: 'function_call', name: 'another', call_id: 'fc2' }] }, false],
+    ['openai.responses', { input: 'next', previous_response_id: 'resp_old' }, true],
+    ['openai.responses', { input: 'next', previous_response_id: '   ' }, false],
+    ['openai.chat', { messages: [assistant, tool] }, true],
+    ['openai.chat', { messages: [tool, assistant, user] }, false],
+    ['anthropic.messages', { messages: [assistant, result], max_tokens: 16 }, true],
+    ['anthropic.messages', { messages: [result, assistant, user], max_tokens: 16 }, false],
+  ]) {
+    await infer(f, protocol, { ...body, stream: false }, { schedulerRuntime })
+    assert.deepEqual(seen.splice(0), [expected], JSON.stringify(body))
+  }
+})
+
+test('SIWC scheduler diagnostics retain only the previous slot quality and the switch reason', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const schedulerRuntime = createMockSchedulerRuntime({
+    projectRoot: f.root,
+    onAcquire({ response }) {
+      response.explain = {
+        affinity: { why: 'session_spill_busy', notes: [{ node: 'private-slot', detail: 'private detail' }] },
+        sticky_escape: { node: 'private-slot', reason: 'error_rate', error_rate: 0.6, ttft_ms: 27_000 },
+        quality: { error_rate_ewma: 0, ttft_ewma_ms: 400 },
+      }
+    },
+  })
+  const { logBag } = await infer(f, 'openai.responses', { input: 'hello', stream: false }, { pin: null, schedulerRuntime })
+  assert.deepEqual(logBag.failure_diagnostics.scheduler, {
+    toolContinuation: false,
+    affinity: 'session_spill_busy',
+    switchReason: 'error_rate',
+    previousTtftMs: 27_000,
+    previousErrorRate: 0.6,
+  })
+})
+
 test('Responses, Chat and Messages use SIWC over the bound exit in streaming and JSON modes', async (t) => {
   const f = fixture(t)
   await f.bind()
@@ -1036,6 +1090,7 @@ test('an uncommitted SIWC 429 switches only to another SIWC slot and holds the f
   assert.deepEqual(f.hits.filter(({ url }) => url.endsWith('/responses')).map(({ exit }) => exit.vmId), [f.vm.id, 'c-siwc'])
   assert.equal(result.payload.id, 'resp_second')
   assert.equal(result.logBag.attempt_count, 2)
+  assert.equal(result.logBag.failure_diagnostics.scheduler.switchReason, 'subscription_sharing_usage_limit_exceeded')
   assert.equal(result.status, 200)
   assert.equal(openAIAccountHold(f.vm.id).reason, 'siwc_rate_limited')
   assert.equal(f.siwc.view(f.vm.id).enabled, true)
@@ -1135,6 +1190,59 @@ function rustScheduler(f) {
       tokenPath: path.join(f.root, 'run', 'scheduler.token'), capFile: path.join(f.root, 'run', 'cap.json'), manageProcess: true },
   })
 }
+
+test('Rust keeps slow SIWC turns incremental and applies binding changes to the next selection', {
+  skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const rt = rustScheduler(f)
+  f.siwc.onBindingChanged = (id, binding) => rt.updateSiwcBinding(id, binding)
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [completion('slow_' + i)])
+  // The client receives response.completed before the scheduler finishes releasing its lease.
+  const rows = Array.from({ length: 3 }, () => Promise.withResolvers())
+  let logged = 0
+  const logs = { push: (row) => rows[logged++].resolve(row) }
+  const release = rt.releaseLease.bind(rt)
+  rt.releaseLease = (id, report) => release(id, { ...report, ttft_ms: 30_000 })
+  let client
+  try {
+    await rt.start({ waitMs: 5000, startLoops: false })
+    client = await wireClient(await listenGateway(t, f, { schedulerRuntime: rt, upstreamTransport: 'prefer_websocket', logs }))
+    const user = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+    const first = (await wsTurn(client, { model, input: [user('first')] })).at(-1)
+    await rows[0].promise
+    slot(f.root, 'b-ordinary')
+    await rt.syncConfigNow('add_peer')
+    await rt.pushTelemetryNow()
+    const second = (await wsTurn(client, { model, input: [user('first'), ...first.response.output, user('second')] })).at(-1)
+    assert.equal(second.response?.id, 'slow_2', JSON.stringify(second))
+    assert.equal(upstream.requests[1].wire.previous_response_id, 'slow_1')
+    assert.equal((await rows[1].promise).failure_diagnostics.scheduler.toolContinuation, false)
+    await wsTurn(client, { model, previous_response_id: 'slow_2', input: 'third' })
+    const third = await rows[2].promise
+    assert.equal(third.failure_diagnostics.scheduler.toolContinuation, true)
+    assert.equal(upstream.requests[2].wire.previous_response_id, 'slow_2')
+    assert.equal(upstream.upgrades.length, 1)
+
+    const explain = (isToolContinuation = false) => rt.explainDispatch({
+      model, protocol: 'openai.responses', nodeTypes: ['codex_vm'], apiKeyKind: 'master',
+      sessionId: third.scheduler_session_id, isToolContinuation,
+    })
+    await f.siwc.setEnabled(f.vm.id, false)
+    assert.equal((await explain()).explain.sticky_escape?.reason, 'ttft')
+    assert.equal((await explain(true)).selected_node.node_id, f.vm.id)
+    await f.siwc.setEnabled(f.vm.id, true)
+    assert.equal((await explain()).selected_node.node_id, f.vm.id)
+    await f.siwc.unbind(f.vm.id)
+    assert.equal((await explain()).selected_node.node_id, 'b-ordinary')
+    await f.bind()
+    assert.equal((await explain()).selected_node.node_id, f.vm.id)
+  } finally {
+    client?.terminate()
+    await rt.shutdown({ drain: false, stopProcess: true })
+  }
+})
 
 test('Rust admits a key scoped to an automatic alias after its pinned legacy catalog refreshes', {
   skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,

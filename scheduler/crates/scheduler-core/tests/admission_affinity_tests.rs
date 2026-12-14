@@ -7452,6 +7452,92 @@ async fn pin_session_with_ttft(
 }
 
 #[tokio::test]
+async fn sticky_escape_siwc_ignores_slow_ttft_but_keeps_error_rate_and_live_mode_changes() {
+    let home = "codex_vm:home";
+    let backup = "codex_vm:backup";
+    let eng = boot_escape_engine(
+        vec![PoolConfig {
+            id: "codex".into(),
+            members: vec![
+                member_cfg(home, NodeType::CodexVm, "home", 1),
+                member_cfg(backup, NodeType::CodexVm, "backup", 2),
+            ],
+            ..Default::default()
+        }],
+        vec![
+            node_cfg(home, NodeType::CodexVm, "home", Provider::Openai, 8, 4, 4),
+            node_cfg(
+                backup,
+                NodeType::CodexVm,
+                "backup",
+                Provider::Openai,
+                8,
+                4,
+                4,
+            ),
+        ],
+    );
+    let set_siwc = |enabled| {
+        eng.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::Full,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: home.into(),
+                runtime_capabilities: Some([("codex_siwc".to_owned(), enabled)].into()),
+                ..Default::default()
+            }],
+        });
+    };
+    let turn = |id: &str, session: &str| {
+        let mut req = base_req(
+            id,
+            "codex",
+            "gpt-6.3-astra",
+            ModelFamily::Openai,
+            session,
+            None,
+        );
+        req.protocol = "openai.responses".into();
+        req
+    };
+    let mut first = turn("first", "chat");
+    first.api_key_scope.allowed_node_keys = vec![home.into()];
+    let lease = eng.acquire(first).await.unwrap();
+    eng.commit(CommitRequest {
+        lease_id: lease.lease_id.clone(),
+    });
+    release_ok_with_ttft(&eng, &lease.lease_id, 30_000);
+
+    set_siwc(true);
+    let next = eng.acquire(turn("next", "chat")).await.unwrap();
+    assert_eq!(next.selected_node.node_key, home);
+    assert_eq!(next.explain.quality.unwrap().ttft_ewma_ms, Some(30_000));
+    assert!(next.explain.sticky_escape.is_none());
+    release_ok_with_ttft(&eng, &next.lease_id, 30_000);
+
+    set_siwc(false);
+    let native = eng.explain(turn("native", "chat")).await.unwrap();
+    assert_eq!(native.selected_node.unwrap().node_key, backup);
+    assert_eq!(
+        native.explain.sticky_escape.unwrap().reason,
+        StickyEscapeReason::Ttft
+    );
+
+    set_siwc(true);
+    for i in 0..4 {
+        let mut req = turn(&format!("failure-{i}"), &format!("other-{i}"));
+        req.api_key_scope.allowed_node_keys = vec![home.into()];
+        let lease = eng.acquire(req).await.unwrap();
+        release_transport_failure(&eng, &lease.lease_id);
+    }
+    let failed = eng.explain(turn("unhealthy", "chat")).await.unwrap();
+    let escape = failed.explain.sticky_escape.unwrap();
+    assert_eq!(failed.selected_node.unwrap().node_key, backup);
+    assert_eq!(escape.reason, StickyEscapeReason::ErrorRate);
+    assert!(escape.error_rate > 0.5);
+    assert_eq!(escape.ttft_ms, Some(30_000));
+}
+
+#[tokio::test]
 async fn sticky_escape_on_ttft_ewma() {
     let eng = boot_escape_engine(
         vec![escape_pool(

@@ -187,6 +187,46 @@ function sessionFrom(req, body) {
   }
 }
 
+// Check the original input with the same turn boundaries as the native gateway.
+function hasTrailingToolResult(protocol, body) {
+  const responses = protocol === 'openai.responses'
+  const items = responses ? body.input : body.messages
+  if (!Array.isArray(items)) return false
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]
+    if (item?.role === 'assistant') break
+    if (responses) {
+      const type = typeof item?.type === 'string' ? item.type : ''
+      if (type === 'reasoning' || type.endsWith('_call')) break
+      if (type.endsWith('_call_output')) return true
+    } else if (protocol === 'openai.chat' && item?.role === 'tool') {
+      return true
+    } else if (protocol === 'anthropic.messages' && Array.isArray(item?.content)) {
+      if (item.content.some((block) => block?.type === 'tool_result')) return true
+    }
+  }
+  return false
+}
+
+function codexSchedulerDiagnostics(decision, toolContinuation, failure) {
+  const { sticky_escape: escape, affinity, slot_switch: change } = decision.explain || {}
+  const prior = decision.prior_node_key
+  const moved = prior && prior !== decision.selected_node?.node_key
+  const reason =
+    escape?.reason ||
+    sanitizeErrorToken(failure?.error_signature) ||
+    failure?.error_class ||
+    (moved && affinity?.notes?.find((n) => n.node === prior)?.reason) ||
+    change?.cause ||
+    ((moved || decision.stood_in) && affinity?.why)
+  return {
+    toolContinuation,
+    ...(affinity?.why && { affinity: affinity.why }),
+    ...(reason && { switchReason: reason }),
+    ...(escape && { previousTtftMs: escape.ttft_ms ?? null, previousErrorRate: escape.error_rate }),
+  }
+}
+
 /** Structural failure evidence only: never retain tool inputs, outputs or raw call IDs. */
 export function codexToolHistorySummary(body, req = {}) {
   const input = Array.isArray(body?.input) ? body.input : []
@@ -1112,9 +1152,11 @@ export async function handleCodexProtocol({
     resolvedSessionIdSource === 'derived_first_turn' ||
     resolvedSessionIdSource === 'derived_multi_turn' ||
     resolvedSessionIdSource === 'derived_digest'
-  const hasPreviousResponseId = Boolean(
-    body?.previous_response_id || inboundSession.previous_response_id || req?._responsesWsReplay?.previous_response_id,
-  )
+  const hasPreviousResponseId = [
+    body?.previous_response_id, inbound?.previous_response_id, inboundSession.previous_response_id,
+    req?._responsesWsReplay?.previous_response_id,
+  ].some((id) => typeof id === 'string' && id.trim())
+  const isToolContinuation = hasPreviousResponseId || hasTrailingToolResult(protocol, inbound || ctx.body)
   const gateDerivedCodexSessions = codex?.gate_derived_sessions === true
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
@@ -1140,6 +1182,7 @@ export async function handleCodexProtocol({
     sessionIdSource: resolvedSessionIdSource,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
     isEphemeralProbe: isResponsesWs ? false : Boolean(effectiveIdentity?.isEphemeralProbe),
+    isToolContinuation,
     // Previous-response continuations must retain FIFO ordering on every attempt.
     // Derived stateless sessions skip FIFO queuing by default (preserving L1 stickiness)
     // unless `routing.codex.gate_derived_sessions` is explicitly enabled.
@@ -1319,6 +1362,7 @@ export async function handleCodexProtocol({
     activeResetGeneration = Number(acquired.reset_generation) || 0
     activeSlotSwitched = activeStoodIn || acquired.sticky_rebound === true ||
       Boolean(acquired.prior_node_key && acquired.prior_node_key !== formatNodeKey('codex_vm', activeVmId))
+    let scheduler = codexSchedulerDiagnostics(acquired, isToolContinuation)
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
@@ -1355,6 +1399,7 @@ export async function handleCodexProtocol({
         activeStoodIn = switched.stood_in === true
         activeResetGeneration = Number(switched.reset_generation) || activeResetGeneration
         activeSlotSwitched = true
+        scheduler = codexSchedulerDiagnostics(switched, isToolContinuation, failureReport)
         activeCommitted = false
         commitPromise = null
         if (switched.resolved_pool_id) logBag.resolved_pool_id = switched.resolved_pool_id
@@ -2021,11 +2066,15 @@ export async function handleCodexProtocol({
         }
       }
       if (result?.failureDiagnostics) logBag.failure_diagnostics = { ...result.failureDiagnostics, kernelRunId }
+      if (!useSiwc && (scheduler.switchReason || isToolContinuation)) {
+        logBag.failure_diagnostics = { ...logBag.failure_diagnostics, scheduler }
+      }
       if (useSiwc) {
         logBag.upstream_status = siwcProviderStatus(result)
         const upstreamRequestId = sanitizeErrorToken(result?.headers?.['x-request-id'])
         logBag.failure_diagnostics = {
           component: 'codex-siwc',
+          scheduler,
           ...(result?.siwcPhase && { phase: result.siwcPhase, delivery: result.siwcDelivery }),
           ...(siwcReconnect && { ...siwcReconnect, reconnectSucceeded: result?.terminalState === 'verified' }),
           ...(result?.siwcReconnect && { reconnectBlocked: result.siwcReconnect }),

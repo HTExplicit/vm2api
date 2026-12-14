@@ -49,6 +49,33 @@ function makeRuntime(overrides = {}) {
   return { runtime, routing, vms }
 }
 
+test('Codex passes the same continuation hint to Rust for acquire, explain and switch', async () => {
+  const seen = []
+  const capture = async (req) => { seen.push(req.is_tool_continuation); return {} }
+  const { runtime } = makeRuntime({ runtimeOpts: { client: {
+    acquire: capture, explain: capture, switchLease: ({ next_attempt }) => capture(next_attempt),
+  } } })
+  runtime.buildConfigSnapshot()
+  const turn = { apiKeyKind: 'master', model: 'gpt-6.3-astra', nodeTypes: ['codex_vm'],
+    protocol: 'openai.responses', isToolContinuation: true }
+  await runtime.acquireNode(turn)
+  await runtime.explainDispatch(turn)
+  await runtime.switchNode({ release_lease_id: 'previous', next_attempt: turn })
+  await runtime.acquireNode({ ...turn, isToolContinuation: false })
+  assert.deepEqual(seen, [true, true, true, false])
+})
+
+test('Codex telemetry uses the actual SIWC binding and preserves other runtime capabilities', () => {
+  const { runtime, vms } = makeRuntime()
+  vms[0].runtime_capabilities = { codex_siwc: true, extra: true }
+  const caps = () => runtime.buildTelemetryBatch().find((u) => u.node_key === 'codex_vm:codex-a').runtime_capabilities
+  assert.deepEqual(caps(), { codex_siwc: false, extra: true })
+  vms[0].codex_siwc = { enabled: true }
+  assert.deepEqual(caps(), { codex_siwc: true, extra: true })
+  vms[0].codex_siwc = null
+  assert.equal(caps().codex_siwc, false)
+})
+
 test('an SIWC-only switch narrows the real Rust acquire payload and never expands an empty intersection', async () => {
   const calls = []
   const { runtime } = makeRuntime({

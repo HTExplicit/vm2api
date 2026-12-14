@@ -7109,7 +7109,18 @@ fn quality_sticky_escape(
     if req.is_tool_continuation || pool.session_overflow_policy == SessionOverflowPolicy::Strict {
         return None;
     }
-    let reason = quality_stats::quality_escape_reason(quality.as_ref(), pool)?;
+    // SIWC thinking time can dominate TTFT. Ignore it only for this decision,
+    // retaining the measured latency in telemetry and in error-rate escapes.
+    let mut decision = quality?;
+    if cand.node_type == NodeType::CodexVm
+        && cand
+            .node_rt
+            .as_ref()
+            .is_some_and(|rt| rt.inner.lock().runtime_capabilities.get("codex_siwc") == Some(&true))
+    {
+        decision.ttft_ms = None;
+    }
+    let reason = quality_stats::quality_escape_reason(Some(&decision), pool)?;
     sticky_escape_route_exists(cand, admitted, spill_exclude)
         .then(|| sticky_escape_explain(&cand.node_key, reason, quality.as_ref()))
 }

@@ -1531,6 +1531,8 @@ export function buildVmRuntimeCapabilities(vm, { projectRoot = '', health = null
       }
     }
   }
+  // Only the server-side binding determines the active grant, including a switch back to OAuth.
+  if (isCodexVm(vm)) caps.codex_siwc = vm.codex_siwc?.enabled === true
   return Object.keys(caps).length > 0 ? caps : null
 }
 
@@ -2459,8 +2461,17 @@ export class SchedulerRuntime {
   }
 
   updateSiwcBinding(vmId, binding) {
-    const entry = this.#inventoryByKey.get(formatNodeKey('codex_vm', vmId))
-    if (entry) entry.item = { ...entry.item, codex_siwc: binding }
+    const nodeKey = formatNodeKey('codex_vm', vmId)
+    const entry = this.#inventoryByKey.get(nodeKey)
+    if (!entry) return
+    const enabled = entry.item.codex_siwc?.enabled === true
+    entry.item = { ...entry.item, codex_siwc: binding }
+    if (enabled === (binding?.enabled === true) || !this.ready) return
+    const caps = buildVmRuntimeCapabilities(entry.item, {
+      projectRoot: this.#cfg?.paths?.project || '', routing: this.#getRoutingConfig(),
+    })
+    this.enqueueTelemetry([{ node_key: nodeKey, runtime_capabilities: caps }])
+    return this.#client.flushTelemetry().catch((err) => this.#onError?.(err, { phase: 'siwc_binding' }))
   }
 
   setExternalLoadProvider(fn) {
@@ -5250,6 +5261,7 @@ export class SchedulerRuntime {
       session_id_source: params.sessionIdSource ?? params.session_id_source ?? null,
       parent_session_id: params.parentSessionId ?? params.parent_session_id ?? null,
       is_ephemeral_probe: Boolean(params.isEphemeralProbe ?? params.is_ephemeral_probe ?? false),
+      is_tool_continuation: params.isToolContinuation === true,
       no_queue: Boolean(params.noQueue ?? params.no_queue ?? false),
       skip_session_gate: Boolean(params.skipSessionGate ?? params.skip_session_gate ?? false),
       is_admin_diagnostic: isAdminDiagnostic,
