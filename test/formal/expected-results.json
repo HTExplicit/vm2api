@@ -256,7 +256,7 @@
   "AccountSwitchBudget.smt2": ["unsat", "unsat", "unsat", "unsat", "unsat", "sat", "sat", "sat"],
   "QuotaRestrictionRecheck.smt2": ["unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "sat", "sat"],
   "SiwcCompletionFilter.smt2": ["unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "sat", "sat", "sat", "sat"],
-  "SiwcRetryBudget.smt2": ["unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "sat", "sat", "sat"],
+  "SiwcRetryBudget.smt2": ["unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "sat", "sat", "sat", "unsat", "unsat", "sat"],
   "WatchBaselineResolution.smt2": ["unsat", "unsat", "unsat", "unsat", "sat", "sat"],
   "SlotDirectoryEpoch.smt2": ["unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "sat", "sat"],
   "SlotScanPrefix.smt2": ["unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "unsat", "sat", "sat", "sat"],

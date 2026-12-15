@@ -697,7 +697,9 @@ export class BackupService {
     let completed = false
     try {
       await notifyRustGatewayRestoring(true)
-      await this.drainRenewals?.()
+      if (await this.drainRenewals?.() === false) {
+        throw Object.assign(new Error('SIWC renewal still in progress'), { code: 'backup_busy' })
+      }
       tmp = this._mkdtemp('kin-restore-')
       const { dbFile, vmFiles } = await this._prepareRestoreArchive(rec, tmp)
 

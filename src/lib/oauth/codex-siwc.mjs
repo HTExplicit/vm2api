@@ -773,14 +773,15 @@ export class CodexSiwcService {
     clearInterval(this.catalogTimer)
   }
 
-  async drainRenewals() {
-    if (!this.flights.size) return
+  async drainRenewals(timeoutMs = 30_000) {
+    if (!this.flights.size) return true
     let timer
     try {
       await Promise.race([
         Promise.allSettled([...this.flights]),
-        new Promise((resolve) => { timer = setTimeout(resolve, 30_000).unref() }),
+        new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs).unref() }),
       ])
+      return this.flights.size === 0
     } finally {
       clearTimeout(timer)
     }

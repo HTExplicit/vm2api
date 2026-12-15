@@ -4311,15 +4311,111 @@ test('SIWC retries a pre-send race once on the current binding and never uploads
       assert.equal(upstream.requests[n].wire.input.length, 2 * n + 1)
       assert.equal(logs.at(-1).attempt_count, 1)
       const diag = logs.at(-1).failure_diagnostics
-      assert.equal(diag.reconnect, typeof reason === 'number' ? 'stale_socket' : reason)
-      if (typeof reason === 'number') assert.equal(diag.reconnectCloseCode, reason)
-      assert.equal(diag.reconnectSucceeded, true)
+      if (typeof reason === 'number') {
+        assert.equal(diag.reconnect, 'stale_socket')
+        assert.equal(diag.reconnectCloseCode, reason)
+        assert.equal(diag.reconnectSucceeded, true)
+      } else {
+        assert.equal(diag.reselection, reason)
+        assert.equal(diag.reconnect, undefined)
+      }
       assert.equal(diag.delivery, 'terminal')
     }
     assert.equal(upstream.upgrades.at(-1).authorization, 'Bearer fresh')
   } finally {
     client.terminate()
   }
+})
+
+test('SIWC credential rotation and a failed handshake have independent, bounded recovery', { timeout: 10000 }, async (t) => {
+  const f = fixture(t)
+  f.setCatalog(() => jsonResponse({ models: [persistentModel()] }))
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [completion('verified_' + i)])
+  for (const [cap, retries, expected] of [[3, 1, 3], [2, 1, 2], [4, 0, 2]]) {
+    let dials = 0
+    const logs = []
+    const before = upstream.requests.length
+    const codexOps = {
+      streamSiwcResponses(args) {
+        const session = args.wsSession
+        if (!Object.hasOwn(session, 'connect')) {
+          const connect = session.connect.bind(session)
+          session.connect = async (...params) => {
+            if (++dials === 2) throw new Error('dropped handshake')
+            const connection = await connect(...params)
+            if (dials === 1) {
+              const record = f.siwc.read(f.vm.id)
+              writeCodexSiwc(f.root, f.vm.id, { ...record, access_token: 'fresh-' + cap })
+            }
+            return connection
+          }
+        }
+        return streamSiwcResponses(args)
+      },
+    }
+    const client = await wireClient(await listenGateway(t, f, {
+      upstreamTransport: 'prefer_websocket', logs, codexOps,
+      failover: { ...recoveryBudget, max_total_attempts: cap, max_same_account_retries: retries },
+    }))
+    try {
+      const result = await wsTurn(client, { model, input: 'test', reasoning: { effort: 'disabled' } })
+      const diag = logs.at(-1).failure_diagnostics
+      assert.equal(dials, expected)
+      assert.equal(diag.reselection, 'credential_rotated')
+      assert.equal(upstream.requests.length - before, expected === 3 ? 1 : 0)
+      if (expected === 3) {
+        assert.equal(result.at(-1).type, 'response.completed')
+        assert.equal(diag.reconnect, 'handshake_failed')
+        assert.equal(diag.reconnectSucceeded, true)
+        assert.equal(upstream.requests.at(-1).headers.authorization, 'Bearer fresh-3')
+      } else {
+        assert.equal(diag.reconnectBlocked, 'handshake_failed')
+        assert.equal(diag.delivery, 'not_sent')
+      }
+    } finally { client.terminate() }
+  }
+})
+
+test('SIWC active heartbeats extend one idle window but cannot bypass progress or total deadlines', { timeout: 10000 }, async (t) => {
+  const f = fixture(t)
+  f.setCatalog(() => jsonResponse({ models: [persistentModel()] }))
+  await f.bind()
+  let mode
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i, socket) => {
+    const pulse = setInterval(() => {
+      if (socket.readyState !== WebSocket.OPEN || mode === 'silent') return
+      if (mode === 'progress') socket.send(JSON.stringify({ type: 'response.in_progress' }))
+      else socket.ping()
+    }, 40)
+    const finish = setTimeout(() => {
+      clearInterval(pulse)
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(completion('done-' + i)))
+    }, mode === 'heartbeat' ? 510 : 1050)
+    socket.once('close', () => { clearInterval(pulse); clearTimeout(finish) })
+    return [{ type: 'response.created', response: { id: 'active-' + i } }]
+  })
+  for (const [kind, reason] of [['heartbeat', null], ['silent', 'idle'], ['stalled', 'progress'], ['progress', null], ['limited', 'total']]) {
+    mode = kind
+    const wsSession = new SiwcResponsesSocket()
+    try {
+      const result = await streamSiwcResponses({
+        siwc: f.siwc, exec: { vmId: f.vm.id }, routing, wsSession,
+        body: { model, reasoning: { effort: 'disabled' }, input: [{ type: 'message', role: 'user', content: 'test' }] },
+        onEvent: async () => {}, timeoutMs: kind === 'limited' ? 550 : 3000, idleTimeoutMs: 370,
+      })
+      assert.equal(result.timeoutReason ?? null, reason, kind)
+      assert.equal(result.terminalState, reason ? 'incomplete' : 'verified', kind)
+      assert.ok(result.lastBusinessEventAt)
+      if (kind === 'heartbeat' || kind === 'stalled') assert.ok(result.lastHeartbeatAt)
+      if (reason) assert.equal(result.siwcDelivery, 'unknown')
+      if (wsSession.socket) {
+        assert.equal(wsSession.socket.listenerCount('ping'), 0)
+        assert.equal(wsSession.socket.listenerCount('pong'), 0)
+      }
+    } finally { wsSession.close() }
+  }
+  assert.equal(upstream.requests.length, 5)
 })
 
 test('SIWC recovery respects both the one-reconnect bound and the total attempt budget', { timeout: 10000 }, async (t) => {

@@ -334,7 +334,12 @@ export async function streamSiwcResponses({
   const { vmId } = exec
   const abort = new AbortController()
   const combined = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal
-  const total = setTimeout(() => abort.abort(), timeoutMs).unref()
+  let timeoutReason
+  const expire = (reason) => {
+    timeoutReason ??= reason
+    abort.abort()
+  }
+  const total = setTimeout(() => expire('total'), timeoutMs).unref()
   let idle, used, response, turn, transport, recovery
   let timing = createStreamTiming()
   let headers = {}
@@ -342,9 +347,22 @@ export async function streamSiwcResponses({
   let upstreamSent = '0'
   let phase = 'prepare'
   let activeSocket
+  let progressAt, heartbeatAt
   const armIdle = () => {
+    progressAt = Date.now()
     clearTimeout(idle)
-    idle = setTimeout(() => abort.abort(), idleTimeoutMs).unref()
+    idle = setTimeout(() => expire('idle'), idleTimeoutMs).unref()
+  }
+  // Ping/pong proves transport liveness only. Bound silent model time even
+  // if the other peer sends heartbeats indefinitely.
+  const heartbeat = () => {
+    if (combined.aborted) return
+    heartbeatAt = Date.now()
+    const remaining = progressAt + 2 * idleTimeoutMs - heartbeatAt
+    clearTimeout(idle)
+    if (remaining <= 0) return expire('progress')
+    idle = setTimeout(() => expire(remaining <= idleTimeoutMs ? 'progress' : 'idle'),
+      Math.min(idleTimeoutMs, remaining)).unref()
   }
   const result = (outcome) => ({
     ...outcome,
@@ -356,6 +374,9 @@ export async function streamSiwcResponses({
     siwcTransport: transport,
     ...(wsSession && {
       siwcPhase: outcome.ok ? 'terminal' : phase,
+      ...(heartbeatAt && { lastHeartbeatAt: heartbeatAt }),
+      ...(turn?.lastEventAt && { lastBusinessEventAt: turn.lastEventAt }),
+      ...(timeoutReason && { timeoutReason }),
       siwcDelivery: upstreamSent === '0' ? 'not_sent' : turn?.terminal ? 'terminal' : 'unknown',
     }),
   })
@@ -492,6 +513,7 @@ export async function streamSiwcResponses({
             () => {
               if (phase === 'upload') phase = 'awaiting_event'
             },
+            heartbeat,
           )
           if (!turn.terminal && closeCode != null) transport.closeCode = closeCode
           if (!turn.terminal && restorer) {

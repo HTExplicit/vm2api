@@ -56,13 +56,21 @@ Codex 0.177.0 起可通过带 `client_version` 的模型目录发现 `persistent
 
 带 `client_version` 的 Codex 模型目录通过 `supports_reasoning_effort_updates` 声明会话内切换推理档位的能力。仅当该模型或速度别名的所有候选账号都明确支持，且没有同名 API 路由时才为真。账号目录缺失或凭据已更换时，需等当前绑定的目录同步后再判断。支持动态更新的模型仍须单独满足「持续」的能力要求。
 
-HTTP 和 WebSocket 使用最后一条非空 `configuration_update.reasoning.effort` 确定本轮模式。SIWC 将更新折叠到顶层，OAuth 保留原始更新顺序。持续模式只选支持该模型和所请求速度的账号，重试沿用同一限制。已知不支持时返回 400 `model_persistent_unavailable`，目录暂时无法确认时返回 503 `persistent_catalog_unavailable`。日志中请求模式为 `persistent`，实际出站值为 `disabled`。此兼容仅适用于 Codex 原生 Responses，不将公开 API 的实验性参数自动转换成客户端指令。
+HTTP 和 WebSocket 使用最后一条非空 `configuration_update.reasoning.effort` 确定本轮模式。SIWC 将有效档位合并到顶层，保留 `context`、`summary` 等独立设置。原生 OAuth 保留原始更新顺序。非法档位返回 400 `invalid_reasoning_effort`，SIWC 无法等价表达的动态配置返回 400 `siwc_unsupported_capability`，错误的 `param` 指向对应字段。日志中持续模式为 `persistent`，出站值为 `disabled`。此兼容仅适用于原生 Responses。
+
+网关按权限、模型和速度筛选账号，再按持续指令、时间预算、时钟工具和动态档位能力分组。目录与首次调度优先选择独立账号最多的兼容组，同数时优先支持 `clock` 的组，再按能力摘要排序。换号和已记录的续接只使用原组，同时重新检查权限和目录。客户端应保持会话标识稳定。能力缓存限于当前进程，最多保留 4096 个会话，单条有效期 24 小时。已知不支持时返回 400 `model_persistent_unavailable`，暂时无法确认目录或恢复原组时返回 503 `persistent_catalog_unavailable`。
+
+### SIWC 续期与恢复
+
+运行中的槽位即使切回普通 Codex 也会保留已绑定授权的续期。停机、禁用和控制面交接时停止发起新续期。相同客户端与刷新令牌共享换票结果。控制面在请求前写入独占记录，成功后将加密结果保存到 `vms/.siwc-renewals/`，再原子更新匹配的槽位。保存失败只重试本地写入。重启后按记录恢复，重新绑定后的旧结果不得覆盖新凭据，同账号仍受已有 429 限制。若上游已消费令牌而成功结果未能持久化，只能使用仍有效的旧访问令牌并重新授权。
+
+面板的 `codex_siwc` 分别报告 `access_valid`、`renewable`、`dispatch_ready`、`renewal_verified`、`last_refresh_success_at` 和 `recovery_state`。授权已保存不保证当前可接单。访问令牌被拒且尚未允许续期时暂停分配，定向请求返回 503 `siwc_refresh_pending`。代理拒绝连接不会使授权失效。备份包含受限的换票记录，恢复归档不会覆盖在线 SIWC 授权或放开已消费的令牌。
 
 ### Codex 速度档位
 
 原生 Codex OAuth 的速度别名由模型页配置。SIWC 的 `<model>-fast` 和 `<model>-ultrafast` 按调用者可访问的账号目录自动公开。账号目录中可见、支持 API 的基础模型列出 `priority` 时可接 Fast，列出 `ultrafast` 时可接 Ultrafast。别名请求和显式 `service_tier` 共用同一选槽规则，Fast 发往上游时统一为 `priority`。GPT-6.2 Astra Ultrafast 仅使用 SIWC。所有可访问账号都缺少所请求的档位时，返回 HTTP 400 `model_fast_unavailable` 或 `model_ultrafast_unavailable`。首次查询账号目录失败且没有已确认可接单的账号时，返回 HTTP 503 `siwc_catalog_unavailable`。
 
-SIWC 在绑定、重新启用和运行中每十分钟刷新账号目录，查询失败时使用同一绑定上次成功的结果。仅同一绑定的并发续期共享一次换票。重新绑定后，旧续期结果不会覆盖新凭据，同一账号仍遵守已有的限流等待时间。
+SIWC 在绑定、重新启用和运行中每十分钟刷新账号目录，查询失败时使用同一绑定上次成功的结果。
 
 SIWC 和原生 Codex OAuth 按请求档位折算订阅费用。速度别名等价于在基础模型上指定 `service_tier`。GPT-6.2 Sol 和 Astra 的 Fast 为 2×、Ultrafast 为 6×。GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra、GPT-6 Sol 和 GPT-6 Luna 的 Fast 为 2.5×，其中 GPT-6.1 Sol 和 GPT-6 Astra 的 Ultrafast 为 8×。其他可用的 Fast 档采用 Pro 通用倍率 2.5×。标准档为 1×。[逐模型套餐倍率](https://learn.chatgpt.com/docs/pricing) · [Pro 套餐说明](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers)
 
@@ -107,7 +115,7 @@ vm2api 先选模型的上下文价格档，再将订阅倍率应用于输入、�
 
 `websocket.enabled` 和 `codex.websocket.enabled` 同时开启时接受客户端 WS，关闭任一开关会使新握手和后续 create 返回 `403 websocket_disabled`。当 `codex.upstream_transport` 为 `http` 时，网关把客户端 WS 请求转为上游 HTTP/SSE。SIWC 可以在客户端 WS 本地完成 `generate:false` 预热，首次生成时携带完整输入。原生 Codex 在强制 HTTP 时对预热返回 `400 unsupported_prewarm`。[OpenAI 传输配置](PANEL_API.md#openai-传输与隐私)
 
-SIWC 在 `prefer_websocket` 下为每条客户端 WS 保留一条上游 WS。每轮重新选槽，同一认证连接上最近完成的响应与本轮适配后的历史前缀匹配时，仅发送 `previous_response_id` 和新增输入。换槽、换票、换出口或历史分支变化时发送完整输入。发送前发现连接失效、凭据轮换或出口变化时，允许在原重试预算内重连一次。上游明确返回 `previous_response_not_found` 且本轮尚无有效输出时，可在总尝试次数内以完整输入重放一次。上游握手返回 426 时，由原 SIWC 槽位改用 HTTP 完成本轮。生成请求发出后若断线且结果不明，网关结束本轮，不自动重发。已交付内容时返回一次 `response.failed`。客户端可在同一连接上引用已完成的父响应继续，失败、取消或中断的轮次不能作为 SIWC 上游的增量父响应。HTTP 入口的 SIWC 请求按槽位和出口复用连接，每笔请求携带完整输入。
+SIWC 在 `prefer_websocket` 下为每条客户端 WS 保留一条上游 WS。每轮重新选槽，同一认证连接上最近完成的响应与本轮适配后的历史前缀匹配时，仅发送 `previous_response_id` 和新增输入。换槽、换票、换出口或历史分支变化时发送完整输入。发送前凭据轮换或出口变化可重新选择连接一次，网络故障可按配置另行重连一次。每次恢复都占用总尝试预算，受单次请求总时限和客户端取消约束。活跃轮次收到 Ping 或 Pong 时允许延长等待，从最近一次业务事件起最多等待两个空闲周期。上游明确返回 `previous_response_not_found` 且本轮尚无有效输出时，可在总尝试次数内以完整输入重放一次。上游握手返回 426 时，由原 SIWC 槽位改用 HTTP 完成本轮。生成请求发出后若断线且结果不明，网关结束本轮，不自动重发。已交付内容时返回一次 `response.failed`。客户端可在同一连接上引用已完成的父响应继续，失败、取消或中断的轮次不能作为 SIWC 上游的增量父响应。HTTP 入口的 SIWC 请求按槽位和出口复用连接，每笔请求携带完整输入。
 
 客户端在同一 WebSocket 上用 `response.interrupt` 中断已有响应 ID 的 SIWC 生成时，网关先返回 `response.interrupt.accepted`。本地取消后若该轮尚无终止事件，网关发送 `response.incomplete`，其中 `incomplete_details.reason` 为 `interrupted`，`output` 为空。客户端随后可用该 ID 作为 `previous_response_id` 追加输入。网关在当前连接的回放缓存中只保留该轮输入，丢弃部分输出，向 SIWC 发送展开后的历史。上游自行中断不适用此规则。
 

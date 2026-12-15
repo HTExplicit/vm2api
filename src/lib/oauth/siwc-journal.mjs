@@ -28,7 +28,9 @@ function directory(root) {
       try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
     }
   }
-  if (!fs.lstatSync(dir).isDirectory()) throw new Error('Invalid SIWC journal directory')
+  const stat = fs.lstatSync(dir)
+  if (!stat.isDirectory()) throw new Error('Invalid SIWC journal directory')
+  if (process.platform !== 'win32' && (stat.mode & 0o077)) fs.chmodSync(dir, 0o700)
   return dir
 }
 

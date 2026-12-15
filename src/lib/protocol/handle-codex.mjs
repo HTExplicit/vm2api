@@ -1291,8 +1291,10 @@ export async function handleCodexProtocol({
   let websocketRecoveryTried = false
   let hops = 0
   let attempts = retryRoute?.attempts || 0
-  let siwcReconnect = null
-  let historyRetried = false
+  let siwcReconnect = retryRoute?.siwcReconnect || null
+  let siwcReselection = retryRoute?.siwcReselection || null
+  let historyRetried = retryRoute?.historyRetried === true
+  let siwcDeadline
   let switches = retryRoute?.switches || 0
   let counted = false
   let compatibleTools = null
@@ -1332,6 +1334,7 @@ export async function handleCodexProtocol({
     if (siwcOverloadRetries.size >= 4096) siwcOverloadRetries.delete(siwcOverloadRetries.keys().next().value)
     siwcOverloadRetries.set(retryKey, {
       excludeNodes: [...excludedNodeKeys], owners: overloadedOwners, attempts, switches: switches + 1, groupId,
+      siwcReconnect, siwcReselection, historyRetried,
       expiresAt: Date.now() + (delay + 60) * 1000,
     })
     logBag.failure_diagnostics.clientRetryAfterSource = advice == null ? 'gateway' : 'upstream'
@@ -1695,9 +1698,13 @@ export async function handleCodexProtocol({
         if (blocked) return blockedCodexResult(blocked)
         logBag.upstream_response_model = null
         if (useSiwc) {
+          siwcDeadline ??= Date.now() + args.timeoutMs
+          const remaining = siwcDeadline - Date.now()
+          if (remaining <= 0) return blockedCodexResult({ error: 'siwc_deadline_exhausted' })
           if (req._kinResponsesWs) req._kinResponsesWs.siwcTurn = true
           return (ops.streamSiwcResponses || streamSiwcResponses)({
             ...args,
+            timeoutMs: remaining,
             siwc,
             wsSession: useSiwcWs ? wsSession : undefined,
             previousId: req._responsesWsReplay?.previous_response_id,
@@ -2009,10 +2016,15 @@ export async function handleCodexProtocol({
       while (
         !policyRefusal &&
         !(useSiwc && siwcModelOverloaded(result)) &&
-        sameAccountRetries < failoverBudget.maxSameAccountRetries &&
-        attempts < failoverBudget.maxAttempts
+        attempts < failoverBudget.maxAttempts &&
+        (!useSiwc || Date.now() < siwcDeadline)
       ) {
-        if (result?.siwcReconnect && siwcReconnect) break
+        // A fresh credential or egress invalidates the selected socket locally.
+        // Re-select once, without consuming the one network reconnect.
+        const reselect = result?.siwcReconnect === 'credential_rotated' || result?.siwcReconnect === 'exit_changed'
+        if (reselect) {
+          if (siwcReselection || upstreamSentOf(result) !== '0') break
+        } else if (sameAccountRetries >= failoverBudget.maxSameAccountRetries || (result?.siwcReconnect && siwcReconnect)) break
         const recoverExpiredConnection = nativeResponses && codexWebsocketExpired(result)
         if (recoverExpiredConnection) {
           // Only the WebSocket bridge has expanded connection-local history.
@@ -2037,18 +2049,20 @@ export async function handleCodexProtocol({
           })
         )
           break
-        if (result.siwcReconnect) {
+        if (reselect) {
+          siwcReselection = { reselection: result.siwcReconnect, reselectionPhase: result.siwcPhase }
+        } else if (result.siwcReconnect) {
           siwcReconnect = {
             reconnect: result.siwcReconnect,
             reconnectPhase: result.siwcPhase,
             ...(result.siwcTransport?.closeCode != null && { reconnectCloseCode: result.siwcTransport.closeCode }),
           }
         }
-        sameAccountRetries += 1
+        if (!reselect) sameAccountRetries += 1
         attempts += 1
         if (!useSiwc) logBag.attempt_count += 1
-        logBag.codex_same_account_retried = sameAccountRetries
-        if (!recoverExpiredConnection) {
+        if (sameAccountRetries) logBag.codex_same_account_retried = sameAccountRetries
+        if (!recoverExpiredConnection && !reselect) {
           hops += 1
           await delay(sameRetryDelayMs, undefined, { signal: gone.signal }).catch((error) => {
             if (!gone.signal.aborted) throw error
@@ -2101,7 +2115,12 @@ export async function handleCodexProtocol({
           component: 'codex-siwc',
           scheduler,
           ...(result?.siwcPhase && { phase: result.siwcPhase, delivery: result.siwcDelivery }),
+          ...(siwcReselection && { ...siwcReselection }),
           ...(siwcReconnect && { ...siwcReconnect, reconnectSucceeded: result?.terminalState === 'verified' }),
+          ...(historyRetried && { historyRetried }),
+          ...(result?.lastHeartbeatAt && { lastHeartbeatAt: result.lastHeartbeatAt }),
+          ...(result?.lastBusinessEventAt && { lastBusinessEventAt: result.lastBusinessEventAt }),
+          ...(result?.timeoutReason && { timeoutReason: result.timeoutReason }),
           ...(result?.siwcReconnect && { reconnectBlocked: result.siwcReconnect }),
           ...(useSiwcWs && { clientOutputStarted: clientFirstWriteMs != null }),
           upstreamRequestId,

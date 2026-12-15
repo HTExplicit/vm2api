@@ -2727,7 +2727,7 @@ async function handoverLeadership() {
   // Logged before anything that can wait: from here on this controller runs no leader jobs, so if the
   // release below comes late, bg-deploy.sh must restart it as leader, not just remove the standby.
   console.log(JSON.stringify({ event: 'handover-jobs-stopped' }))
-  await Promise.all([openaiApiManager.stop(), codexSiwc.drainRenewals()])
+  await Promise.all([openaiApiManager.stop(), codexSiwc.drainRenewals(GATEWAY_EMBEDDED ? 7_000 : 15_000)])
   // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock. Not bounded:
   // demoting with a drain still running would drop the rest of its batches. A flush slower than the
   // script's wait costs a restart of this controller instead.
@@ -2773,6 +2773,7 @@ function endPanelStreams() {
   panelStreams.clear()
 }
 
+let siwcDrain
 const gracefulShutdown = createGracefulShutdown({
   drainTimeoutMs: resolveDrainTimeoutMs(process.env),
   // A backup worker stuck in VACUUM INTO keeps process.exit() waiting on its thread; the database is
@@ -2793,9 +2794,12 @@ const gracefulShutdown = createGracefulShutdown({
     endPanelStreams()
     geminiTerminalDrain = geminiTerminal.close()
     stopLeaderJobs()
-    await codexSiwc.drainRenewals()
+    // Run alongside the request drain, leaving teardown time before the
+    // embedded supervisor's ten-second deadline.
+    siwcDrain = codexSiwc.drainRenewals(GATEWAY_EMBEDDED ? 5_000 : 30_000)
   },
   afterDrain: async () => {
+    await siwcDrain
     stopRiskGcTimer()
     try {
       unsubDistillInvalidation?.()

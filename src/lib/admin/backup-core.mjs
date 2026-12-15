@@ -320,7 +320,7 @@ function stageVmsAndConfig(ctx, tmp, includes, sha256s) {
     if (stat) {
       if (!stat.isDirectory()) throw new Error('Invalid SIWC journal directory')
       for (const name of fs.readdirSync(journal)) {
-        if (JOURNAL_NAME.test(name)) copyVmFile(path.join(JOURNAL_DIR, name))
+        if (JOURNAL_NAME.test(name)) copyVmFile(JOURNAL_DIR + '/' + name)
       }
     }
   }
