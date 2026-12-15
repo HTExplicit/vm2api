@@ -1,5 +1,5 @@
-import { supportsPersistentClient } from './codex-persistent.mjs'
-import { slotPersistentCatalog } from './codex-persistent-catalog.mjs'
+import { CODEX_EFFORTS, supportsPersistentClient } from './codex-persistent.mjs'
+import { persistentGroup } from './codex-persistent-catalog.mjs'
 import { keyAllowsVm } from '../admin/key-scope.mjs'
 import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
@@ -101,7 +101,7 @@ function routeTiers(routes, id, allowsSpeed) {
   return tiers
 }
 
-const REASONING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+const REASONING_LEVELS = CODEX_EFFORTS
 
 export function codexClientCatalog(catalog, { clientVersion = '', slots = [], apiModelIds = new Set() } = {}) {
   const policy = getGptModelPolicy().models
@@ -153,13 +153,8 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
     if (!routes.length || apiRoute) routes.push(row.catalog || {})
     // Never spread one account's instructions into another route or an older client.
     const { model_messages: _messages, ...meta } = routes[0]
-    let persistent
-    if (supportsPersistent) {
-      for (const vm of candidates) {
-        persistent = slotPersistentCatalog(vm, id, indexes)
-        if (persistent) break
-      }
-    }
+    const group = supportsPersistent ? persistentGroup(candidates, id, indexes) : null
+    const persistent = group?.meta
     const efforts = (meta.supported_reasoning_levels || persistent?.supported_reasoning_levels || []).filter(
       (level) =>
         allowedEfforts.includes(level) &&
@@ -178,7 +173,7 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
     )
     // Restricted speeds are scheduled only on entitled accounts. A different account's
     // shorter catalog cannot hide a speed available through an eligible route.
-    if (efforts.includes('persistent') && persistent.experimental_supported_tools?.includes('clock') && !tools.includes('clock')) {
+    if (group?.clock && !tools.includes('clock')) {
       tools.push('clock')
     }
     const tiers = routeTiers(routes, id, allowsSpeed)

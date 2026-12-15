@@ -8,7 +8,7 @@ import { extractOpenaiUsage, openaiAnthropicUsageFromExtract, openaiChatUsageFro
 import { resolveGptSpeedAlias } from './gpt-model-policy.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { claudeStopReasonToOpenAIFinish } from './convert.mjs'
-import { codexEffortUpdate } from './codex-persistent.mjs'
+import { CODEX_EFFORTS, codexReasoning } from './codex-persistent.mjs'
 import { firstNonEmptyEffort } from './log-fields.mjs'
 
 const IDENTITY_KEYS = [
@@ -367,7 +367,7 @@ export function codexTextInput(text) {
   ]
 }
 
-export const CODEX_REASONING_EFFORTS = Object.freeze(['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+export const CODEX_REASONING_EFFORTS = CODEX_EFFORTS
 export const DEFAULT_CODEX_REASONING_EFFORT = 'medium'
 
 export function normalizeCodexReasoningEffort(raw) {
@@ -414,7 +414,11 @@ function stripUnsupportedCodexFields(body = {}, nativeResponses = false) {
       ...(next.reasoning && typeof next.reasoning === 'object' ? next.reasoning : {}),
       effort,
     }
-  } else if (!nativeResponses || codexEffortUpdate(next.input) !== 'disabled') {
+  } else if (nativeResponses && next.reasoning && typeof next.reasoning === 'object') {
+    const { effort: _effort, ...rest } = next.reasoning
+    if (Object.keys(rest).length) next.reasoning = rest
+    else delete next.reasoning
+  } else {
     delete next.reasoning
   }
   if (next.tool_choice != null) {
@@ -496,8 +500,13 @@ export function toCodexResponses(protocol, body, convert = {}, alias) {
   if (!fast.ok) return fast
   const normalized = fast.body
   if (protocol === 'openai.responses') {
+    const reasoning = codexReasoning(normalized)
+    if (reasoning.invalid) return {
+      ok: false, code: 'invalid_reasoning_effort', param: reasoning.invalid, message: '无效的推理档位。',
+    }
     return {
       ok: true,
+      reasoning,
       body: normalizeCodexResponsesInput(normalized),
       converted: typeof normalized.input === 'string',
     }

@@ -2339,7 +2339,7 @@ test('SIWC carries one cache identity on the wire and collapses the last nonblan
   await f.bind()
   const input = [
     { type: 'configuration_update', reasoning: { effort: ' High ' } },
-    { type: 'configuration_update', reasoning: { effort: 10 } },
+    { type: 'configuration_update', reasoning: { effort: null } },
     { type: 'configuration_update', reasoning: { effort: '   ' } },
     { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,AA==' }] },
   ]
@@ -3921,6 +3921,113 @@ test('existing WebSocket continuation and panel test chat both reach SIWC', { ti
   assert.equal(inputs.length, 3)
 })
 
+test('SIWC preserves context across effort changes and rejects unrepresentable updates before sending', async (t) => {
+  const f = fixture(t)
+  const source = persistentModel()
+  source.supported_reasoning_levels.push({ effort: 'minimal' })
+  f.setCatalog(() => jsonResponse({ models: [source] }))
+  await f.bind()
+  const call = (reasoning, updates) => infer(f, 'openai.responses', {
+    reasoning, stream: false, input: [
+      ...updates.map((fields) => ({ type: 'configuration_update', ...fields })),
+      { type: 'message', role: 'user', content: 'next' },
+    ],
+  })
+  const requests = () => f.hits.filter((r) => r.url.endsWith('/responses'))
+  const base = { context: 'all_turns', summary: 'auto' }
+  for (const effort of ['disabled', 'high', 'minimal']) {
+    const top = await call({ ...base, effort }, [])
+    assert.equal(top.status, 200)
+    const update = await call(base, [{ reasoning: { effort } }])
+    assert.equal(update.status, 200)
+    assert.equal(update.logBag.actual_reasoning_effort, effort)
+    for (const hit of requests().slice(-2)) {
+      assert.deepEqual(JSON.parse(hit.init.body).reasoning, { ...base, effort })
+    }
+  }
+  for (const [config, updates, param] of [
+    [{ effort: 'persistent' }, [], 'reasoning.effort'],
+    [base, [{ reasoning: { effort: 10 } }], 'input[0].reasoning.effort'],
+    [base, [{ reasoning: { effort: 'bogus' } }, { reasoning: { effort: 'high' } }], 'input[0].reasoning.effort'],
+    [base, [{ reasoning: { effort: 'disabled' }, text: { format: { type: 'json_object' } } }], 'input[0].text.format'],
+    [base, [{ reasoning: { experimental: { persistent: { deadline: '24h' } } } }], 'input[0].reasoning.experimental'],
+  ]) {
+    const response = await call(config, updates)
+    assert.equal(response.status, 400, JSON.stringify(response.payload))
+    assert.equal(response.payload.error.param, param)
+    assert.equal(requests().length, 6)
+  }
+  const denied = await call(base, [{ reasoning: { effort: 'ultra' } }])
+  assert.equal(denied.status, 400)
+  assert.equal(denied.payload.error.param, 'input[0].reasoning.effort')
+  assert.equal(requests().length, 6)
+})
+
+test('Persistent group is stable across permutations, duplicate accounts and incompatible failover', async (t) => {
+  const f = fixture(t)
+  const slotB = slot(f.root, 'b-small')
+  const slotC = slot(f.root, 'c-large')
+  const source = (seconds, clock) => {
+    const row = persistentModel()
+    row.model_messages.persistent_turn_budget.budget_seconds = seconds
+    if (!clock) row.experimental_supported_tools = []
+    return row
+  }
+  const sources = new Map([[f.vm.id, source(1800, true)], [slotB.id, source(300, false)], [slotC.id, source(1800, true)]])
+  f.setCatalog((id) => jsonResponse({ models: [sources.get(id)] }))
+  for (const id of sources.keys()) await f.bind(id)
+  const rows = listVms(f.root).sort((a, b) => a.id.localeCompare(b.id))
+  const menu = (slots) => codexClientCatalog({ data: [{ id: model, family: 'codex' }] }, {
+    slots, clientVersion: '0.180.0',
+  }).models[0]
+  for (const slots of [rows, rows.toReversed(), [rows[1], rows[0]], [rows[1], rows[1], rows[0]]]) {
+    const entry = menu(slots)
+    assert.equal(entry.model_messages.persistent_turn_budget.budget_seconds, 1800)
+    assert.ok(entry.experimental_supported_tools.includes('clock'))
+  }
+  const body = { input: 'test', reasoning: { effort: 'disabled' }, tools: [{ type: 'clock' }],
+    prompt_cache_key: 'group-stable', stream: false }
+  const rejected = await infer(f, 'openai.responses', body, { pin: slotB.id })
+  assert.equal(rejected.status, 400)
+  const calls = []
+  f.setInference((_wire, id) => {
+    calls.push(id)
+    return id === f.vm.id ? jsonResponse({ error: { code: 'server_is_overloaded' } }, 503) : sse([completion('ok')])
+  })
+  const result = await infer(f, 'openai.responses', body, { pin: null })
+  assert.equal(result.status, 200)
+  assert.deepEqual(calls, [f.vm.id, slotC.id])
+  sources.set(f.vm.id, source(300, false))
+  await f.siwc.refreshModels(f.vm.id)
+  assert.equal(menu(listVms(f.root)).model_messages.persistent_turn_budget.budget_seconds, 300)
+  const same = await infer(f, 'openai.responses', body, { pin: null })
+  assert.equal(same.status, 200)
+  assert.deepEqual(calls, [f.vm.id, slotC.id, slotC.id])
+  sources.set(slotC.id, source(300, false))
+  await f.siwc.refreshModels(slotC.id)
+  const incompatible = await infer(f, 'openai.responses', body, { pin: null })
+  assert.equal(incompatible.status, 503)
+  assert.equal(calls.length, 3)
+})
+
+test('Persistent WebSocket switches to high without losing reasoning context when the baseline omitted effort', async (t) => {
+  const f = fixture(t)
+  f.setCatalog(() => jsonResponse({ models: [persistentModel()] }))
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [completion('switch-context-' + i)])
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket' }))
+  const reasoning = { context: 'all_turns', summary: 'auto' }
+  const input = (effort) => [{ type: 'configuration_update', reasoning: { effort } },
+    { type: 'message', role: 'user', content: 'next' }]
+  try {
+    await wsTurn(client, { model, input: input('disabled'), reasoning })
+    await wsTurn(client, { model, previous_response_id: 'switch-context-1', input: input('high') })
+    await wsTurn(client, { model, previous_response_id: 'switch-context-2', input: 'continue' })
+    assert.deepEqual(upstream.requests.map(({ wire }) => wire.reasoning),
+      ['disabled', 'high', 'high'].map((effort) => ({ ...reasoning, effort })))
+  } finally { client.terminate() }
+})
+
 test('Persistent stays disabled over SIWC HTTP and updates take precedence in both directions', async (t) => {
   const f = fixture(t)
   f.setCatalog(() => jsonResponse({ models: [persistentModel()] }))
@@ -3929,7 +4036,7 @@ test('Persistent stays disabled over SIWC HTTP and updates take precedence in bo
     { type: 'message', role: 'user', content: 'test' }]
   for (const [effort, updates, expected, stream] of [
     ['disabled', [], 'disabled', false],
-    ['high', ['low', ' disabled ', '  ', 1], 'disabled', true],
+    ['high', ['low', ' disabled ', '  ', null], 'disabled', true],
     ['disabled', ['high'], 'high', false],
   ]) {
     const result = await infer(f, 'openai.responses', {
@@ -4048,7 +4155,9 @@ const recoveryBudget = { max_same_account_retries: 3, max_account_switches: 1, s
 for (const code of [1006, 1012, 1011]) {
   test('SIWC socket ' + code + ' preserves only verified parents before and after delivery', { timeout: 10000 }, async (t) => {
     const f = fixture(t)
-    f.setCatalog(() => jsonResponse({ models: [persistentModel()] }))
+    const source = persistentModel()
+    source.supported_reasoning_levels.push({ effort: 'xhigh' })
+    f.setCatalog(() => jsonResponse({ models: [source] }))
     await f.bind()
     const drop = (socket) => code === 1006 ? socket.terminate() : socket.close(code, 'private close reason')
     const tool = { type: 'function_call', name: 'lookup', call_id: 'only_once', arguments: '{}' }

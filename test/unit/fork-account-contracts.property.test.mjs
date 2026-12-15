@@ -145,7 +145,12 @@ test('2441b5f69 stale access and retry deadlines determine the next refresh with
         now,
       )
       assert.equal(summary.next_refresh_at, Math.max(due, earliest, retry))
-      assert.equal(summary.status, retry > now ? 'refresh_backoff' : 'ready')
+      const valid = present && !rejected && expiry > now
+      const ready = valid || Math.max(due, earliest, retry) <= now
+      assert.equal(summary.access_valid, valid)
+      assert.equal(summary.renewable, true)
+      assert.equal(summary.dispatch_ready, ready)
+      assert.equal(summary.status, retry > now ? 'refresh_backoff' : ready ? 'ready' : 'waiting_refresh')
     }),
     {
       seed: 687642,

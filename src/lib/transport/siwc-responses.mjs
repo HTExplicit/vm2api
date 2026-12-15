@@ -1,7 +1,7 @@
 import { raceWithSignal } from '../core/abortable.mjs'
 import { recordCompletedResponseItem, mergeCompletedResponseItems, responsesFailedEvent } from '../protocol/codex-convert.mjs'
 import { sameSiwcOwner, siwcCatalogSupportsTier, siwcModelAvailable, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
-import { codexEffortUpdate, effectiveCodexEffort, persistentCatalogEntry, persistentError } from '../protocol/codex-persistent.mjs'
+import { codexReasoning, effortDenied, persistentCapability, persistentCatalogEntry, persistentError } from '../protocol/codex-persistent.mjs'
 import { codexSpeedTier } from '../protocol/gpt-ids.mjs'
 import { isOpenAIResponsesCommitEvent, readApiSseLines } from '../pool/api-protocol.mjs'
 import { parseSseDataLine } from '../protocol/stream-keepalive.mjs'
@@ -95,6 +95,10 @@ export function siwcRequestProblem(body, nativeOnly = false) {
   if (body?.previous_response_id) {
     return { param: 'previous_response_id', message: 'SIWC 的 HTTP 调用需要在 input 中携带完整历史。' }
   }
+  const config = codexReasoning(body)
+  if (config.invalid || config.unsupported) {
+    return { param: config.invalid || config.unsupported, message: 'SIWC 无法等价传递此推理配置。' }
+  }
   const toolProblem = unsupportedTool(body?.tools, 'tools') ||
     unsupportedTool(body?.tool_choice?.tools, 'tool_choice.tools') ||
     unsupportedTool(body?.tool_choice?.allowed_tools?.tools, 'tool_choice.allowed_tools.tools')
@@ -131,7 +135,7 @@ function prepareSiwcBody(body, outboundSessionId) {
   for (const field of OMIT_FIELDS) delete next[field]
   if (Array.isArray(next.input)) {
     // SIWC accepts reasoning effort at the request level.
-    const update = codexEffortUpdate(next.input)
+    const { update } = codexReasoning(next)
     if (update) next.reasoning = { ...next.reasoning, effort: update }
     next.input = next.input
       .filter((item) => item?.type !== 'configuration_update')
@@ -322,6 +326,8 @@ export async function streamSiwcResponses({
   onUpstreamRequest,
   excludedSiwcOwners,
   reserveHistoryRetry,
+  persistentGroupId,
+  reasoningConfig,
   wsSession,
   previousId,
 }) {
@@ -371,7 +377,8 @@ export async function streamSiwcResponses({
       : null
     const prepared = prepareSiwcBody(envelope?.body || body, envelope?.session?.session_id)
     const outgoing = redaction ? await maskJson(prepared.outgoing, redaction) : prepared.outgoing
-    const persistent = effectiveCodexEffort(outgoing) === 'disabled'
+    const config = reasoningConfig || codexReasoning(outgoing)
+    const { persistent } = config
     const checkBinding = () => {
       combined.throwIfAborted()
       siwc.assertInUse(vmId, used)
@@ -379,7 +386,10 @@ export async function streamSiwcResponses({
       if (wsSession && live?.access_token !== used.access_token) {
         throw Object.assign(new Error('SIWC credential rotated before send'), { beforeSend: true, rotated: true })
       }
-      if (persistent && !persistentCatalogEntry(live?.models, sourceBody.model)) {
+      const denied = effortDenied(live?.models, sourceBody.model, config)
+      if (denied) throw Object.assign(new Error(denied.message), { denial: denied })
+      const meta = persistent && persistentCatalogEntry(live?.models, sourceBody.model)
+      if (persistent && (!meta || (persistentGroupId && persistentCapability(meta)?.id !== persistentGroupId))) {
         const denial = persistentError()
         throw Object.assign(new Error(denial.message), { denial })
       }

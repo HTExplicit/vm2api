@@ -55,8 +55,8 @@ pub const CODEX_KERNEL_HEADER_ALLOWLIST: [&str; 13] = [
 ];
 
 /// Supported active Codex reasoning effort levels (`src/lib/protocol/codex-convert.mjs`).
-pub const CODEX_ACTIVE_REASONING_EFFORTS: [&str; 6] =
-    ["low", "medium", "high", "xhigh", "max", "ultra"];
+pub const CODEX_ACTIVE_REASONING_EFFORTS: [&str; 7] =
+    ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// Default Codex reasoning effort when caller omits or supplies an unknown non-disabled effort.
 pub const DEFAULT_CODEX_REASONING_EFFORT: &str = "medium";
@@ -451,6 +451,7 @@ pub fn normalize_codex_reasoning_effort(raw: Option<&str>) -> Option<&'static st
     let lower = val.to_ascii_lowercase();
     match lower.as_str() {
         "none" | "off" => None,
+        "minimal" => Some("minimal"),
         "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
@@ -692,10 +693,11 @@ fn build_codex_reasoning(
             .and_then(Value::as_str)
             .map(str::trim)
             .is_some_and(|effort| effort.eq_ignore_ascii_case(PERSISTENT_CODEX_REASONING_EFFORT));
-        if !persistent {
-            return None;
-        }
         let mut obj = obj.clone();
+        if !persistent {
+            obj.remove("effort");
+            return (!obj.is_empty()).then_some(Value::Object(obj));
+        }
         obj.insert(
             "effort".to_owned(),
             Value::String(PERSISTENT_CODEX_REASONING_EFFORT.to_owned()),
@@ -3215,6 +3217,7 @@ mod tests {
             ("disabled", Some("disabled")),
             (" Disabled ", Some("disabled")),
             ("xhigh", Some("xhigh")),
+            ("minimal", Some("minimal")),
             ("none", None),
             ("off", None),
             ("0", None),
@@ -3230,7 +3233,10 @@ mod tests {
             let draft = AttemptDraft::from_shared(Arc::new(request));
             let outbound = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap();
             let envelope = outbound.transport_envelope.unwrap();
-            let reasoning = expected.map(|level| json!({"effort": level, "summary": "auto"}));
+            let reasoning = Some(expected.map_or_else(
+                || json!({"summary":"auto"}),
+                |level| json!({"effort": level, "summary": "auto"}),
+            ));
             assert_eq!(
                 envelope["body"].get("reasoning"),
                 reasoning.as_ref(),

@@ -280,6 +280,36 @@ fn last_message_output_config_effort(messages: &[Value]) -> Option<&'static str>
     None
 }
 
+pub(crate) fn invalid_codex_effort(body: &Value) -> Option<String> {
+    fn invalid(item: &Value) -> bool {
+        let Some(value) = item.pointer("/reasoning/effort").filter(|v| !v.is_null()) else {
+            return false;
+        };
+        let Some(level) = value.as_str() else {
+            return true;
+        };
+        let level = level.trim().to_ascii_lowercase();
+        !matches!(level.as_str(), "" | "disabled" | "off" | "none")
+            && !gateway_platform::codex_oauth::CODEX_ACTIVE_REASONING_EFFORTS
+                .contains(&level.as_str())
+    }
+    let body = body
+        .get("response")
+        .filter(|_| body["type"] == "response.create")
+        .unwrap_or(body);
+    if invalid(body) {
+        return Some("reasoning.effort".into());
+    }
+    body["input"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .find_map(|(i, item)| {
+            (item["type"] == "configuration_update" && invalid(item))
+                .then(|| format!("input[{i}].reasoning.effort"))
+        })
+}
+
 pub(crate) fn responses_effort(body: &Value) -> Option<&str> {
     fn effort(item: &Value) -> Option<&str> {
         item.pointer("/reasoning/effort")
@@ -308,6 +338,9 @@ pub(crate) fn responses_effort(body: &Value) -> Option<&str> {
 pub fn reasoning_effort_of_inbound(inbound: &Value) -> Option<&'static str> {
     if inbound.get("input").is_some() {
         if let Some(raw) = responses_effort(inbound) {
+            if raw.eq_ignore_ascii_case("off") {
+                return Some("none");
+            }
             if raw.eq_ignore_ascii_case("disabled") {
                 return Some("persistent");
             }
@@ -927,6 +960,22 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn codex_updates_are_validated_in_timeline_order() {
+        let raw = json!({"input":[{"type":"configuration_update","reasoning":{"effort":"persistent"}},
+            {"type":"configuration_update","reasoning":{"effort":"high"}}]});
+        assert_eq!(
+            invalid_codex_effort(&raw).as_deref(),
+            Some("input[0].reasoning.effort")
+        );
+        for level in ["disabled", "minimal", "high", "off", " "] {
+            assert_eq!(
+                invalid_codex_effort(&json!({"reasoning":{"effort":level}})),
+                None
+            );
+        }
     }
 
     #[test]
