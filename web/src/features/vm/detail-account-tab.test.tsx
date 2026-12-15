@@ -149,6 +149,15 @@ describe('GPT slot credential expiry', () => {
     ]) {
       expect(html).toContain(text)
     }
+    const tls = show({
+      status: 'refresh_backoff',
+      next_refresh_at: retryAt,
+      last_refresh_error: { stage: 'tls_handshake', code: 'ECONNRESET' },
+    })
+    expect(tls).toContain('TLS 握手失败，等待重试')
+    expect(tls).toContain('与授权服务建立 TLS 连接')
+    expect(tls).toContain(fmtExpiresAt(retryAt))
+    expect(tls).not.toContain('需重新绑定')
     const legacy = show({
       status: 'reauth_required',
       next_refresh_at: null,

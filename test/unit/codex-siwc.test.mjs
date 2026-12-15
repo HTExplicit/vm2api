@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import https from 'node:https'
 import net from 'node:net'
 import { EventEmitter, on, once } from 'node:events'
 import { SiwcResponsesSocket } from '../../src/lib/transport/siwc-websocket.mjs'
@@ -413,8 +414,32 @@ test('an expired caller joins an in-flight renewal and waits for the new access 
   assert.equal(renewalHits(f).length, 1)
 })
 
-test('proxy preflight and connection failures persist bounded backoff until rotation succeeds', async (t) => {
-  const f = fixture(t)
+const issuerTls = {
+  cert: fs.readFileSync(new URL('../fixtures/tls/localhost-cert.pem', import.meta.url)),
+  key: fs.readFileSync(new URL('../fixtures/tls/localhost-key.pem', import.meta.url)),
+}
+
+test('proxy preflight and CONNECT rejection persist bounded backoff without consuming a grant', async (t) => {
+  const proxy = http.createServer()
+  let attempts = 0
+  let allow = false
+  const issuer = https.createServer(issuerTls, (_req, res) => {
+    res.end(JSON.stringify({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600 }))
+  })
+  proxy.on('connect', (_req, socket) => {
+    attempts++
+    if (allow) {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      return issuer.emit('connection', socket)
+    }
+    // Even an OAuth-shaped proxy response is not a rejection from the issuer.
+    const body = JSON.stringify({ error: 'invalid_grant' })
+    socket.end(`HTTP/1.1 401 Unauthorized\r\nContent-Length: ${body.length}\r\n\r\n${body}`)
+  })
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  t.after(() => proxy.close())
+  const f = fixture(t, { proxy: { id: 'px-bound', url: 'http://127.0.0.1:' + proxy.address().port } })
   await f.bind()
   f.addTime(58 * 60_000)
   f.siwc.proxyPool = { snapshot: () => ({ proxies: [{ id: 'px-bound', enabled: false }] }) }
@@ -423,37 +448,78 @@ test('proxy preflight and connection failures persist bounded backoff until rota
   assert.equal(f.siwc.view(f.vm.id).status, 'refresh_backoff')
   assert.equal(f.siwc.view(f.vm.id).next_refresh_at, f.options.now() + 30_000)
 
-  const restarted = new CodexSiwcService(f.options)
-  await restarted.renew(f.vm.id)
-  assert.equal(renewalHits(f).length, 0)
-  f.addTime(30_000)
-  f.setRefresh((form) => {
-    assert.equal(form.get('refresh_token'), 'mock-refresh')
-    throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', syscall: 'connect' })
+  const restarted = new CodexSiwcService({
+    ...f.options,
+    fetchImpl: (_url, init) => {
+      init.agent.options.ca = issuerTls.cert
+      return nodeFetch('https://localhost/token', init)
+    },
   })
+  await restarted.renew(f.vm.id)
+  assert.equal(attempts, 0)
+  f.addTime(30_000)
   for (const delay of [60_000, 120_000, 240_000, 300_000, 300_000]) {
-    const count = renewalHits(f).length
+    const count = attempts
     await restarted.renew(f.vm.id)
     assert.equal(restarted.view(f.vm.id).status, 'refresh_backoff')
+    assert.equal(restarted.view(f.vm.id).last_refresh_error.stage, 'proxy_connect')
+    assert.equal(restarted.view(f.vm.id).last_refresh_error.http_status, 401)
+    assert.equal(restarted.read(f.vm.id).refresh_token, 'mock-refresh')
     assert.equal(restarted.view(f.vm.id).next_refresh_at, f.options.now() + delay)
     f.addTime(delay - 1)
     await restarted.renew(f.vm.id)
-    assert.equal(renewalHits(f).length, count + 1)
+    assert.equal(attempts, count + 1)
     f.addTime(1)
   }
-  f.setRefresh(() => jsonResponse({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600 }))
+  allow = true
   assert.equal((await restarted.access(f.vm.id)).access_token, 'new-access')
   assert.equal(restarted.read(f.vm.id).refresh_failures, 0)
   assert.equal(restarted.read(f.vm.id).retry_at, null)
 })
 
-test('SIWC retries a refused or timed-out SOCKS handshake and never replays a delivered refresh', async (t) => {
+test('SIWC direct renewal verifies TLS before handing off and accepts only issuer rejections', async (t) => {
+  let received = 0
+  const issuer = https.createServer(issuerTls, (_req, res) => {
+    received++
+    res.writeHead(401)
+    res.end(JSON.stringify({ error: 'invalid_grant' }))
+  })
+  issuer.listen(0, '127.0.0.1')
+  await once(issuer, 'listening')
+  t.after(() => issuer.close())
+  let trusted = false
+  const f = fixture(t)
+  await f.bind()
+  f.addTime(58 * 60_000)
+  const service = new CodexSiwcService({
+    ...f.options,
+    fetchImpl: (_url, init) => {
+      if (trusted) init.agent.options.ca = issuerTls.cert
+      return nodeFetch('https://127.0.0.1:' + issuer.address().port + '/token', init)
+    },
+  })
+  service.slotExit = () => ({ proxyUrl: '' })
+  await service.renew(f.vm.id)
+  assert.equal(received, 0)
+  assert.equal(service.view(f.vm.id).status, 'refresh_backoff')
+  assert.equal(service.view(f.vm.id).last_refresh_error.stage, 'tls_handshake')
+  trusted = true
+  f.addTime(30_000)
+  await service.renew(f.vm.id)
+  assert.equal(received, 1)
+  assert.equal(service.view(f.vm.id).status, 'reauth_required')
+  assert.equal(service.view(f.vm.id).last_refresh_error.code, 'invalid_grant')
+})
+
+test('SIWC retries SOCKS and origin TLS failures and never replays a delivered refresh', { timeout: 10_000 }, async (t) => {
   let mode = 'refuse'
   let handshakes = 0
   const received = []
   const timeout = new AbortController()
+  const tlsTimeout = new AbortController()
+  const tlsClosed = Promise.withResolvers()
   let stalled
-  const issuer = http.createServer(async (req, res) => {
+  const issuer = https.createServer(issuerTls, async (req, res) => {
     let body = ''
     for await (const chunk of req) body += chunk
     received.push(new URLSearchParams(body).get('refresh_token'))
@@ -476,6 +542,11 @@ test('SIWC retries a refused or timed-out SOCKS handshake and never replays a de
         }
         if (mode === 'refuse') return socket.end(Buffer.from([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]))
         socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]))
+        if (mode === 'reset-tls') return socket.once('data', () => socket.destroy())
+        if (mode === 'stall-tls') {
+          socket.once('close', tlsClosed.resolve)
+          return socket.once('data', () => tlsTimeout.abort())
+        }
         issuer.emit('connection', socket)
       })
     })
@@ -491,10 +562,14 @@ test('SIWC retries a refused or timed-out SOCKS handshake and never replays a de
   f.addTime(58 * 60_000)
   const service = new CodexSiwcService({
     ...f.options,
-    fetchImpl: (_url, init) => nodeFetch('http://issuer.invalid/token', {
-      ...init,
-      signal: mode === 'stall' ? AbortSignal.any([init.signal, timeout.signal]) : init.signal,
-    }),
+    fetchImpl: (_url, init) => {
+      init.agent.options.ca = issuerTls.cert
+      const cancel = mode === 'stall' ? timeout : mode === 'stall-tls' ? tlsTimeout : null
+      return nodeFetch('https://localhost/token', {
+        ...init,
+        signal: cancel ? AbortSignal.any([init.signal, cancel.signal]) : init.signal,
+      })
+    },
   })
   for (const [failure, delay, code] of [['refuse', 30_000, 'socks_connect_failed'], ['stall', 60_000, 'request_timeout']]) {
     mode = failure
@@ -516,6 +591,25 @@ test('SIWC retries a refused or timed-out SOCKS handshake and never replays a de
   // The proxy can still answer the cancelled CONNECT; the old request must not reach the issuer.
   stalled.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]))
   issuer.emit('connection', stalled)
+  mode = 'reset-tls'
+  await service.renew(f.vm.id)
+  const reset = service.view(f.vm.id)
+  assert.equal(reset.status, 'refresh_backoff')
+  assert.equal(reset.last_refresh_error.stage, 'tls_handshake')
+  assert.equal(reset.last_refresh_error.code, 'ECONNRESET')
+  assert.equal(reset.next_refresh_at, f.options.now() + 120_000)
+  assert.deepEqual(received, [])
+  f.addTime(120_000)
+  mode = 'stall-tls'
+  await service.renew(f.vm.id)
+  await tlsClosed.promise
+  const timedOut = service.view(f.vm.id)
+  assert.equal(timedOut.status, 'refresh_backoff')
+  assert.equal(timedOut.last_refresh_error.stage, 'tls_handshake')
+  assert.equal(timedOut.last_refresh_error.code, 'request_timeout')
+  assert.equal(timedOut.next_refresh_at, f.options.now() + 240_000)
+  assert.deepEqual(received, [])
+  f.addTime(240_000)
   mode = 'ok'
   await Promise.all([service.renew(f.vm.id), service.renew(f.vm.id)])
   assert.deepEqual(received, ['mock-refresh'])
@@ -527,12 +621,13 @@ test('SIWC retries a refused or timed-out SOCKS handshake and never replays a de
   await service.renew(f.vm.id)
   assert.equal(service.view(f.vm.id).status, 'refresh_outcome_unknown')
   assert.equal(service.view(f.vm.id).last_refresh_error.stage, 'token_exchange')
+  assert.equal(service.view(f.vm.id).last_refresh_error.code, 'ECONNRESET')
   assert.equal((await service.access(f.vm.id)).access_token, 'next-at')
   f.addTime(3 * 60_000)
   const restarted = new CodexSiwcService(f.options)
   await assert.rejects(restarted.access(f.vm.id), { code: 'siwc_reauth_required' })
   assert.deepEqual(received, ['mock-refresh', 'next-rt'])
-  assert.doesNotMatch(JSON.stringify(restarted.view(f.vm.id)), /next-at|next-rt|issuer\.invalid|socks5h:/)
+  assert.doesNotMatch(JSON.stringify(restarted.view(f.vm.id)), /next-at|next-rt|localhost|socks5h:/)
 })
 
 test('a pending renewal result cannot overwrite a newer binding', async (t) => {

@@ -19,6 +19,7 @@ import { isCodexVm } from '../vm/vm-kind.mjs'
 import { sanitizeCodexCatalogMetadata } from '../protocol/codex-models.mjs'
 import { withVmLock } from '../vm/vm-file.mjs'
 import { createProxyAgent } from '../vm/proxy-agent.mjs'
+import { SiwcRefreshAgent } from '../transport/siwc-refresh.mjs'
 import { resolveSlotOAuthProxy } from '../vm/proxy-resolve.mjs'
 import { decodeJwtPayload } from './openai-jwt.mjs'
 
@@ -44,10 +45,8 @@ const REJECTED_GRANTS = new Set([
   'refresh_token_reused',
   'invalid_client',
 ])
-const DNS_NOT_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN'])
-const CONNECT_NOT_SENT = new Set(['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'])
 const REFRESH_DIAGNOSTIC_CODES = new Set([
-  ...REJECTED_GRANTS, ...DNS_NOT_SENT, ...CONNECT_NOT_SENT, 'ECONNRESET', 'ETIMEDOUT', 'EPIPE',
+  ...REJECTED_GRANTS, 'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE',
   'proxy_unavailable', 'proxy_required', 'siwc_token_exchange_failed', 'siwc_plan_scope_missing', 'siwc_grant_incomplete',
 ])
 
@@ -69,15 +68,6 @@ function instant(value) {
   return Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? ms : null
 }
 
-function wasNotSent(error) {
-  if (DNS_NOT_SENT.has(error?.code)) return true
-  // node-fetch v2 preserves the error code but can wrap the connect syscall in its reason text.
-  return (
-    CONNECT_NOT_SENT.has(error?.code) &&
-    (error.syscall === 'connect' || String(error.message).includes('reason: connect ' + error.code + ' '))
-  )
-}
-
 function renewalBackoff(record, now) {
   const previous =
     Number.isSafeInteger(record.refresh_failures) && record.refresh_failures > 0 ? record.refresh_failures : 0
@@ -91,7 +81,8 @@ function refreshFailure(attempt, error, now) {
   if (!REFRESH_DIAGNOSTIC_CODES.has(code)) {
     if (error?.name === 'AbortError' || error?.name === 'TimeoutError') code = 'request_timeout'
     else if (attempt.stage === 'proxy_selection') code = 'proxy_unavailable'
-    else if (attempt.stage === 'proxy_connect') code = 'socks_connect_failed'
+    else if (attempt.stage === 'proxy_connect') code = attempt.socks ? 'socks_connect_failed' : 'proxy_connect_failed'
+    else if (attempt.stage === 'tls_handshake') code = 'tls_handshake_failed'
     else if (attempt.stage === 'token_response') code = 'token_response_invalid'
     else code = 'token_exchange_failed'
   }
@@ -240,9 +231,9 @@ export class CodexSiwcService {
     return summarizeCodexSiwc(this.read(vmId), owner, this.now())
   }
 
-  slotExit(vm, options) {
+  slotExit(vm) {
     const proxyUrl = resolveSlotOAuthProxy(vm, this.proxyPool)
-    return { proxyUrl, agent: proxyUrl ? createProxyAgent(proxyUrl, options) : undefined }
+    return { proxyUrl, agent: proxyUrl ? createProxyAgent(proxyUrl) : undefined }
   }
 
   inferenceExit(vmId) {
@@ -274,6 +265,11 @@ export class CodexSiwcService {
   }
 
   async postToken(vmId, fields, exit, attempt) {
+    const signal = AbortSignal.timeout(15_000)
+    if (attempt) {
+      attempt.socks = /^socks5h?:/i.test(exit.proxyUrl)
+      exit = { ...exit, agent: new SiwcRefreshAgent(exit.agent, signal, attempt) }
+    }
     const response = await this.request(
       vmId,
       TOKEN_URL,
@@ -281,7 +277,7 @@ export class CodexSiwcService {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
         body: new URLSearchParams({ ...fields, resource: SIWC_RESOURCE }).toString(),
-        signal: AbortSignal.timeout(15_000),
+        signal,
       },
       exit,
     )
@@ -538,7 +534,7 @@ export class CodexSiwcService {
       const attempt = { startedAt: this.now(), stage: 'proxy_selection' }
       let exit
       try {
-        exit = this.slotExit(vm, { trackSocksHandshake: true })
+        exit = this.slotExit(vm)
       } catch (error) {
         const now = this.now()
         return publish({
@@ -572,11 +568,7 @@ export class CodexSiwcService {
       patch = tokenFields(payload, this.now(), record)
     } catch (error) {
       const now = this.now()
-      const handshakePending = exit.agent?.socksHandshakePending
-      const unsent = attempt.stage === 'token_exchange' &&
-        (handshakePending === true || (handshakePending == null && wasNotSent(error)))
-      if (unsent) {
-        attempt.stage = exit.proxyUrl ? 'proxy_connect' : 'connect'
+      if (['proxy_connect', 'connect', 'tls_handshake'].includes(attempt.stage)) {
         patch = renewalBackoff(record, now)
       } else if (attempt.stage === 'token_response' &&
         (REJECTED_GRANTS.has(error?.code) || error?.code === 'siwc_plan_scope_missing')) {
