@@ -584,6 +584,8 @@ describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallbac
         <QueryClientProvider client={new QueryClient()}>
           <OpenaiPane
             websocket={{ enabled: true }}
+            openaiApi={{}}
+            onOpenaiApiChange={() => {}}
             codex={{ catalog_client_version: 'auto', user_agent: userAgent }}
             onWebsocketChange={() => {}}
             onCodexChange={() => {}}
@@ -622,6 +624,8 @@ describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallbac
     // Click the "恢复 auto" button and verify codex.user_agent is reset to 'auto'
     const onCodexChange = vi.fn()
     const tree = OpenaiPane({
+      openaiApi: {},
+      onOpenaiApiChange: () => {},
       websocket: { enabled: true },
       codex: {
         catalog_client_version: 'auto',
