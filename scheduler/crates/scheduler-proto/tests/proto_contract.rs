@@ -22,6 +22,10 @@ fn pool_config_defaults_match_locked_v4_decisions() {
     assert_eq!(p.intra_tier_strategy, IntraTierStrategy::Balanced);
     assert_eq!(p.system_prompt_mode, SystemPromptMode::InheritGlobal);
     assert!(!p.allow_cross_prompt_fallback);
+    assert_eq!(
+        p.sticky_escape_cooldown_ms,
+        DEFAULT_STICKY_ESCAPE_COOLDOWN_MS
+    );
 
     let g_default = GlobalPromptPolicy::default();
     assert_eq!(g_default.mode, SystemPromptMode::Official);
@@ -139,6 +143,21 @@ fn scoped_session_and_machine_keys_isolate_pool_and_model_family() {
     set.insert(ScopedSessionKey::new("p1", ModelFamily::Gemini, "s1"));
     set.insert(ScopedSessionKey::new("p1", ModelFamily::Openai, "s1"));
     assert_eq!(set.len(), 4);
+
+    let k_alpha = ScopedSessionKey::for_api_key("p1", ModelFamily::Gemini, "key_alpha", "default");
+    let k_beta = ScopedSessionKey::for_api_key("p1", ModelFamily::Gemini, "key_beta", "default");
+    assert_ne!(k_alpha, k_beta);
+    assert_eq!(k_alpha.api_key_id.as_str(), "key_alpha");
+    assert_eq!(k_alpha.session_id.as_str(), "default");
+    assert_eq!(k_alpha.to_string(), "p1:gemini:key_alpha:default");
+    assert_eq!(
+        ScopedSessionKey::for_api_key("p1", ModelFamily::Gemini, "", "default"),
+        ScopedSessionKey::new("p1", ModelFamily::Gemini, "default")
+    );
+    assert_eq!(
+        ScopedSessionKey::new("p1", ModelFamily::Gemini, "default").to_string(),
+        "p1:gemini:default"
+    );
 
     let mut mset = HashSet::new();
     mset.insert(ScopedMachineKey::new("p1", ModelFamily::Claude, "m1"));

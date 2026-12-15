@@ -233,7 +233,7 @@ pub(crate) fn is_agy_cli_identity_text(text: &str) -> bool {
 /// `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, or trailing user prose).
 /// Prevents headerless user-only payloads containing leaked `<identity>...</identity><USER_REQUEST>...`
 /// from being promoted into `DirectivePos::Leading` (which would falsely wrap user text in
-/// `<attached_system_prompt>` or trigger `ClientOrigin::AgyCli` WAF bypass).
+/// `<system_prompt>` or trigger `ClientOrigin::AgyCli` WAF bypass).
 pub(crate) fn is_pure_agy_cli_header_block(text: &str) -> bool {
     if !is_agy_cli_identity_text(text) {
         return false;
@@ -2423,6 +2423,7 @@ pub(crate) fn push_anthropic_text_segments(
                 block: FlatBlock::Text {
                     text: raw_text.to_owned(),
                     signature,
+                    phase: None,
                 },
                 block_boundary: true,
                 cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
@@ -2469,6 +2470,7 @@ pub(crate) fn push_anthropic_text_segments(
             block: FlatBlock::Text {
                 text: raw_text.to_owned(),
                 signature,
+                phase: None,
             },
             block_boundary: true,
             cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
@@ -2522,6 +2524,7 @@ pub(crate) fn push_anthropic_text_segments(
                 block: FlatBlock::Text {
                     text: seg.to_owned(),
                     signature: None,
+                    phase: None,
                 },
                 block_boundary: true,
                 cache_ttl: None,
@@ -2562,6 +2565,7 @@ pub(crate) fn push_anthropic_text_segments(
             block: FlatBlock::Text {
                 text: remainder.to_owned(),
                 signature,
+                phase: None,
             },
             block_boundary: !split_any,
             cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
@@ -3078,6 +3082,9 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                 cache_ttl,
                 cache_scope,
                 custom_tool: false,
+                namespace: None,
+                namespace_raw_name: None,
+                namespace_description: None,
                 server_tool_type: None,
                 raw_server_spec: None,
             });
@@ -3119,6 +3126,9 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                     cache_ttl,
                     cache_scope,
                     custom_tool: false,
+                    namespace: None,
+                    namespace_raw_name: None,
+                    namespace_description: None,
                     server_tool_type: Some(CompactString::from(raw_type)),
                     raw_server_spec: Some(tool_val.clone()),
                 });
@@ -3170,6 +3180,9 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
             cache_ttl,
             cache_scope,
             custom_tool: false,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
             server_tool_type: None,
             raw_server_spec: has_extra_custom.then(|| tool_val.clone()),
         });
@@ -3868,7 +3881,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     }
                 }
             }
-            FlatStreamEvent::TextDelta { index, text } => {
+            FlatStreamEvent::TextDelta { index, text, .. } => {
                 if text.is_empty() && !self.upstream_to_client.contains_key(&index) {
                     return Ok(());
                 }
@@ -4246,6 +4259,7 @@ impl AnthropicResponseRenderer {
 
         let mut content: Vec<Value> = Vec::with_capacity(response.blocks.len());
         let mut has_tool_use = false;
+        let mut has_thinking_content = false;
         let mut emitted_thinking_sig = false;
         let mut fallback_gemini_sig: Option<&str> = None;
 
@@ -4269,16 +4283,20 @@ impl AnthropicResponseRenderer {
                                     "type": "redacted_thinking",
                                     "data": data,
                                 }));
+                                continue;
                             }
                             SealedBlob::Opaque {
                                 proto: VendorProto::Anthropic,
                                 payload,
                             } => {
                                 content.push(payload.clone());
+                                continue;
                             }
-                            _ => {}
+                            _ => {
+                                // Foreign vendor sealed blob (e.g. OpenAI Responses encrypted_content):
+                                // fall through so any visible thinking summary text is still rendered.
+                            }
                         }
-                        continue;
                     }
                     let thought_str = text.as_deref().unwrap_or("");
                     if let Some(sig) = signature {
@@ -4310,6 +4328,9 @@ impl AnthropicResponseRenderer {
                     if thought_str.is_empty() && sig_str.is_empty() {
                         continue;
                     }
+                    if !thought_str.is_empty() {
+                        has_thinking_content = true;
+                    }
                     if !sig_str.is_empty() {
                         emitted_thinking_sig = true;
                     }
@@ -4319,7 +4340,9 @@ impl AnthropicResponseRenderer {
                         "signature": sig_str,
                     }));
                 }
-                FlatBlock::Text { text, signature } => {
+                FlatBlock::Text {
+                    text, signature, ..
+                } => {
                     if let Some(sig) = signature.as_ref() {
                         if is_real_gemini_thought_signature(sig) {
                             fallback_gemini_sig.get_or_insert(sig.raw_signature.as_str());
@@ -4429,7 +4452,10 @@ impl AnthropicResponseRenderer {
             }
         }
 
-        if !emitted_thinking_sig {
+        // Mirror `AnthropicStreamEncoder` (#4159): only synthesize the empty signed `thinking`
+        // block when this turn carries real thinking or `tool_use` (multi-turn tool continuation
+        // needs the Gemini `thoughtSignature`); zero-thought pure-text turns end with `text` only.
+        if !emitted_thinking_sig && (has_tool_use || has_thinking_content) {
             if let Some(sig) = fallback_gemini_sig {
                 content.insert(
                     0,
@@ -5627,7 +5653,13 @@ mod tests {
             let mut encoder = AnthropicStreamEncoder::new().with_user_agent(ua);
             let mut out = BytesMut::new();
             encoder
-                .encode(FlatStreamEvent::ThinkingStart { index: 5 }, &mut out)
+                .encode(
+                    FlatStreamEvent::ThinkingStart {
+                        index: 5,
+                        item_id: None,
+                    },
+                    &mut out,
+                )
                 .unwrap();
             assert!(out.is_empty());
             assert_eq!(heartbeat(&mut encoder), ping);
@@ -5643,6 +5675,7 @@ mod tests {
                     FlatStreamEvent::TextDelta {
                         index: 6,
                         text: "answer".into(),
+                        phase: None,
                     },
                     "text_delta",
                 ),
@@ -5653,6 +5686,7 @@ mod tests {
                         call_id: "toolu_test".into(),
                         name: "Read".into(),
                         signature: None,
+                        namespace: None,
                     },
                     "input_json_delta",
                 ),
@@ -5721,7 +5755,10 @@ mod tests {
                 ..Default::default()
             }),
             // Empty ThinkingStart at index 0 (never receives delta) -> skipped!
-            FlatStreamEvent::ThinkingStart { index: 0 },
+            FlatStreamEvent::ThinkingStart {
+                index: 0,
+                item_id: None,
+            },
             // Foreign Responses encrypted_content at index 1 -> skipped!
             FlatStreamEvent::SealedThinking {
                 index: 1,
@@ -5735,6 +5772,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 5,
                 text: "Checking file.".to_owned(),
+                phase: None,
             },
             // Nameless tool call at upstream index 7 -> skipped!
             FlatStreamEvent::ToolCallStart {
@@ -5743,6 +5781,7 @@ mod tests {
                 name: "  ".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallEnd {
                 index: 7,
@@ -5755,6 +5794,7 @@ mod tests {
                 name: "Read".to_owned(),
                 signature: None,
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 9,
@@ -5815,6 +5855,7 @@ mod tests {
                 FlatStreamEvent::TextDelta {
                     index: 0,
                     text: "partial".to_owned(),
+                    phase: None,
                 },
                 &mut trunc_out,
             )
@@ -5848,7 +5889,10 @@ mod tests {
                 reasoning_tokens: None,
                 web_search_requests: None,
             }),
-            FlatStreamEvent::ThinkingStart { index: 0 },
+            FlatStreamEvent::ThinkingStart {
+                index: 0,
+                item_id: None,
+            },
             FlatStreamEvent::ThinkingDelta {
                 index: 0,
                 text: "Checking invariants.".to_owned(),
@@ -5871,6 +5915,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 2,
                 text: "Done.".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::Usage(FlatUsage {
                 output_tokens: Some(19),
@@ -6215,6 +6260,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 3,
                 text: "Final answer.".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::Usage(FlatUsage {
                 input_tokens: Some(80),
@@ -6891,6 +6937,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 2,
                 text: "Rust 1.86 is out.".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::TextCitation {
                 index: 2,
@@ -7032,6 +7079,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 signature: Some(VendorSignature::new(VendorProto::Gemini, None, real_sig)),
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 1,
@@ -7112,6 +7160,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 1,
                 text: "44".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::TextSignature {
                 index: 1,
@@ -7165,6 +7214,7 @@ mod tests {
                 signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
             },
             FlatStreamEvent::TextDelta {
+                phase: None,
                 index: 1,
                 text: "44".to_owned(),
             },
@@ -7213,6 +7263,7 @@ mod tests {
             FlatStreamEvent::TextDelta {
                 index: 0,
                 text: "44".to_owned(),
+                phase: None,
             },
             FlatStreamEvent::TextSignature {
                 index: 0,
@@ -7261,15 +7312,113 @@ mod tests {
         assert_eq!(text_frame2.1["index"], 0);
         assert_eq!(text_frame2.1["delta"]["text"], "44");
 
-        // Non-streaming JSON still prepends signed thinking at content[0] so the final block stays `text`.
+        // Non-streaming JSON must match SSE: zero-thought pure-text turns render ONLY the `text`
+        // block (no synthetic empty `thinking: ""` signed block), like Node `gemini-convert.mjs`.
         let rendered = AnthropicResponseRenderer
             .render(&collector.finish().unwrap())
             .unwrap();
         let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        let content = body["content"].as_array().unwrap();
+        assert_eq!(
+            content.len(),
+            1,
+            "zero-thought pure-text non-streaming must not carry an empty thinking block: {body}"
+        );
+        assert_eq!(body["content"][0]["type"], "text");
+        assert_eq!(body["content"][0]["text"], "44");
+        assert_eq!(body["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn gemini_non_streaming_keeps_signed_thinking_for_real_thinking_and_tool_use_turns() {
+        let real_sig = "CiQBIx_gemini_nonstream_thinking_sig_v1";
+        let render = |events: Vec<FlatStreamEvent>| -> Value {
+            let mut collector = FlatResultCollector::new();
+            for ev in events {
+                collector.push(ev);
+            }
+            let rendered = AnthropicResponseRenderer
+                .render(&collector.finish().unwrap())
+                .unwrap();
+            serde_json::from_slice(&rendered.body).unwrap()
+        };
+        let start = || FlatStreamEvent::MessageStart {
+            message_id: "msg_gem_ns".to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            role: FlatRole::Assistant,
+        };
+
+        // 1. Real thinking content + trailing text signature: signed thinking block is kept.
+        let body = render(vec![
+            start(),
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "28 + 16 = 44".to_owned(),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "44".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::TextSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ]);
         assert_eq!(body["content"][0]["type"], "thinking");
+        assert_eq!(body["content"][0]["thinking"], "28 + 16 = 44");
         assert_eq!(body["content"][0]["signature"], real_sig);
         assert_eq!(body["content"][1]["type"], "text");
-        assert_eq!(body["content"][1]["text"], "44");
+
+        // 2. Zero-thought text + signed text + tool_use without its own signature: the text
+        //    signature MUST still surface as a signed thinking block for tool continuation.
+        let body = render(vec![
+            start(),
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "Calling calc_add".to_owned(),
+                phase: None,
+            },
+            FlatStreamEvent::TextSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "call_ns_1".to_owned(),
+                name: "calc_add".to_owned(),
+                signature: None,
+                is_custom: false,
+                namespace: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: Some("call_ns_1".to_owned()),
+                partial_json: "{\"a\":1,\"b\":2}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: Some("call_ns_1".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ]);
+        let types: Vec<&str> = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, vec!["thinking", "text", "tool_use"], "{body}");
+        assert_eq!(body["content"][0]["thinking"], "");
+        assert_eq!(body["content"][0]["signature"], real_sig);
+        assert_eq!(body["stop_reason"], "tool_use");
     }
 
     #[test]
@@ -7287,6 +7436,7 @@ mod tests {
                 name: "calc_add".to_owned(),
                 signature: Some(VendorSignature::new(VendorProto::Gemini, None, real_sig)),
                 is_custom: false,
+                namespace: None,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 0,
@@ -7352,6 +7502,7 @@ mod tests {
                 role: FlatRole::Assistant,
             },
             FlatStreamEvent::TextDelta {
+                phase: None,
                 index: 0,
                 text: "Calling calc_add".to_owned(),
             },
@@ -7361,6 +7512,7 @@ mod tests {
             },
             FlatStreamEvent::ToolCallStart {
                 is_custom: false,
+                namespace: None,
                 index: 1,
                 call_id: "call_add_2".to_owned(),
                 name: "calc_add".to_owned(),
@@ -7428,6 +7580,7 @@ mod tests {
                 role: FlatRole::Assistant,
             },
             FlatStreamEvent::TextDelta {
+                phase: None,
                 index: 0,
                 text: "Working".to_owned(),
             },
@@ -7437,6 +7590,7 @@ mod tests {
             },
             FlatStreamEvent::ToolCallStart {
                 is_custom: false,
+                namespace: None,
                 index: 1,
                 call_id: "call_add_3".to_owned(),
                 name: "calc_add".to_owned(),
@@ -7495,6 +7649,7 @@ mod tests {
                 FlatStreamEvent::TextDelta {
                     index: 0,
                     text: "ok".to_owned(),
+                    phase: None,
                 },
                 &mut mock_buf,
             )

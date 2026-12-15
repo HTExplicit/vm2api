@@ -116,6 +116,8 @@ pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
                 | "acp_policy"
                 | "acp_spec"
                 | "acp_admission_v1"
+                | "acp_custom_agent_v1"
+                | "custom_agent_profile"
                 | "target_protocol_capabilities"
                 | "capabilities"
                 | "gemini"
@@ -126,6 +128,7 @@ pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
                 | "persona_preset"
                 | "craggemini_system_placement"
                 | "system_placement"
+                | "craggemini_custom_agent_profile"
                 | "is_compact"
                 | "is_responses_compact_route"
                 | "body_is_compact"
@@ -180,6 +183,8 @@ mod tests {
         ("acp_policy", r#"{"acp_admission_v1":true}"#),
         ("acp_spec", r#"{"acp_admission_v1":true}"#),
         ("acp_admission_v1", "true"),
+        ("acp_custom_agent_v1", "true"),
+        ("custom_agent_profile", r#""coding-agent""#),
         (
             "target_protocol_capabilities",
             r#"{"acp_admission_v1":true}"#,
@@ -192,6 +197,7 @@ mod tests {
         ("craggemini_persona_preset", r#""zero""#),
         ("persona_preset", r#""zero""#),
         ("craggemini_system_placement", r#""system_prompt_append""#),
+        ("craggemini_custom_agent_profile", r#""spoofed-agent""#),
         ("system_placement", r#""system""#),
         ("is_compact", "true"),
         ("is_responses_compact_route", "true"),

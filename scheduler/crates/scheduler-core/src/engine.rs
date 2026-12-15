@@ -414,10 +414,10 @@ pub struct SchedulerEngine {
     pub session_gates: Arc<SessionGateTable>,
     nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
-    /// O(1) secondary index `(model_family, session_id) -> latest stick`,
+    /// O(1) secondary index `(model_family, api_key_id, session_id) -> latest stick`,
     /// eliminating full-table `session_sticks` scans in `resolve_prior_session_stick`
     /// and `resolve_parent_node_key`.
-    session_latest_stick: DashMap<(ModelFamily, CompactString), LatestSessionStick>,
+    session_latest_stick: DashMap<(ModelFamily, CompactString, CompactString), LatestSessionStick>,
     machine_sticks: DashMap<ScopedMachineKey, MachineStick>,
     reset_watermarks: DashMap<CompactString, StickyResetWatermarkDto>,
     swrr_states: DashMap<TierBucketKey, Mutex<SwrrRound>>,
@@ -432,6 +432,8 @@ pub struct SchedulerEngine {
     pool_last_probe_at_ms: DashMap<PoolId, Arc<AtomicU64>>,
     /// R7 per-node quality EWMA (memory only, Leader only; cleared on role change).
     quality: QualityStats,
+    /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
+    session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
     daily_ledger: DailySessionLedger,
     health_tracker: CredentialHealthTracker,
     delta_ring: Arc<DirtyDeltaRing>,
@@ -482,6 +484,7 @@ impl SchedulerEngine {
             transient_bans: DashMap::new(),
             pool_last_probe_at_ms: DashMap::new(),
             quality: QualityStats::new(),
+            session_escape_cooldowns: DashMap::new(),
             daily_ledger: DailySessionLedger::new(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
@@ -513,6 +516,7 @@ impl SchedulerEngine {
         if prev != role {
             // R7: the quality EWMA is Leader-only and in-memory; a new term starts from zero.
             self.quality.clear();
+            self.session_escape_cooldowns.clear();
         }
         prev
     }
@@ -523,6 +527,26 @@ impl SchedulerEngine {
     }
 
     /// R7: record one finished attempt. Only the Leader maintains the EWMA.
+    fn in_escape_cooldown(
+        &self,
+        s_key: &ScopedSessionKey,
+        legacy_key: Option<&ScopedSessionKey>,
+        pool: &PoolConfig,
+        now: u64,
+    ) -> bool {
+        if pool.sticky_escape_cooldown_ms == 0 || s_key.session_id.is_empty() {
+            return false;
+        }
+        self.session_escape_cooldowns
+            .get(s_key)
+            .is_some_and(|until| now < *until)
+            || legacy_key.is_some_and(|lk| {
+                self.session_escape_cooldowns
+                    .get(lk)
+                    .is_some_and(|until| now < *until)
+            })
+    }
+
     fn record_quality(&self, node_key: &NodeKey, success: bool, ttft_ms: Option<u64>) {
         if self.role() == Role::Leader {
             self.quality.report(node_key, success, ttft_ms);
@@ -1181,6 +1205,7 @@ impl SchedulerEngine {
     fn record_latest_session_stick(
         &self,
         model_family: ModelFamily,
+        api_key_id: &CompactString,
         session_id: &CompactString,
         pool_id: &PoolId,
         node_key: &NodeKey,
@@ -1191,7 +1216,7 @@ impl SchedulerEngine {
         if session_id.is_empty() {
             return;
         }
-        let idx_key = (model_family, session_id.clone());
+        let idx_key = (model_family, api_key_id.clone(), session_id.clone());
         let next = LatestSessionStick {
             pool_id: pool_id.clone(),
             node_key: node_key.clone(),
@@ -1666,6 +1691,7 @@ impl SchedulerEngine {
                     let stick = SessionStick::from_dto(binding);
                     self.record_latest_session_stick(
                         binding.model_family,
+                        &key.api_key_id,
                         &binding.identity_id,
                         &binding.pool_id,
                         &binding.node_key,
@@ -1900,6 +1926,7 @@ impl SchedulerEngine {
                     let stick = SessionStick::from_dto(binding);
                     self.record_latest_session_stick(
                         binding.model_family,
+                        &key.api_key_id,
                         &binding.identity_id,
                         &binding.pool_id,
                         &binding.node_key,
@@ -2491,7 +2518,12 @@ impl SchedulerEngine {
         //    Empty/whitespace `session_id` bypasses SessionGate (matching sticky/recent-session
         //    guards) so sessionless requests never serialize an entire `(pool, model_family)`.
         let has_session_id = !req.session_id.trim().is_empty();
-        let gate_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
+        let gate_key = ScopedSessionKey::for_api_key(
+            &start_pool.id,
+            req.model_family,
+            &req.api_key_scope.api_key_id,
+            &req.session_id,
+        );
         let t_gate = tokio::time::Instant::now();
         let gate_timeout_ms = if start_pool.session_queue_timeout_ms == 0 {
             scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
@@ -3380,7 +3412,12 @@ impl SchedulerEngine {
             prompt_mask_override: None,
             member_order: 0,
         };
-        let s_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
+        let s_key = ScopedSessionKey::for_api_key(
+            &start_pool.id,
+            req.model_family,
+            &req.api_key_scope.api_key_id,
+            &req.session_id,
+        );
         let now = self.now_ms();
         let mut no_gate: Option<GateHoldGuard> = None;
 
@@ -3461,7 +3498,12 @@ impl SchedulerEngine {
             && !req.skip_session_gate
             && !req.session_id.trim().is_empty()
         {
-            let gk = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
+            let gk = ScopedSessionKey::for_api_key(
+                &start_pool.id,
+                req.model_family,
+                &req.api_key_scope.api_key_id,
+                &req.session_id,
+            );
             let (busy, depth) = self.session_gates.peek(&gk);
             explain.set_gate_peek(busy, depth);
         }
@@ -3485,24 +3527,39 @@ impl SchedulerEngine {
 
         let mut visited_pools = SmallVec::<[PoolId; 4]>::new();
         let mut earliest_restricted_until_ms: Option<u64> = None;
+        let mut waiting_on_in_flight = false;
         let mut waitable_pools: SmallVec<[WaitablePoolPlan; 3]> = SmallVec::new();
 
         loop {
             visited_pools.push(cur_pool.id.clone());
             explain.resolved_pool_id = cur_pool.id.clone();
 
-            let s_key = ScopedSessionKey::new(&cur_pool.id, req.model_family, &req.session_id);
+            let s_key = ScopedSessionKey::for_api_key(
+                &cur_pool.id,
+                req.model_family,
+                &req.api_key_scope.api_key_id,
+                &req.session_id,
+            );
             let legacy_key_opt = req
                 .legacy_session_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != req.session_id.as_str())
-                .map(|lid| ScopedSessionKey::new(&cur_pool.id, req.model_family, lid));
+                .map(|lid| {
+                    ScopedSessionKey::for_api_key(
+                        &cur_pool.id,
+                        req.model_family,
+                        &req.api_key_scope.api_key_id,
+                        lid,
+                    )
+                })
+                .filter(|lk| *lk != s_key);
             let (own_stick, hit_legacy_stick) = if cur_pool.session_sticky_enabled {
                 match affinity::get_live_session_stick_with_legacy(
                     &self.session_sticks,
                     &cur_pool.id,
                     req.model_family,
+                    &req.api_key_scope.api_key_id,
                     &req.session_id,
                     req.legacy_session_id.as_ref(),
                     now,
@@ -3528,7 +3585,12 @@ impl SchedulerEngine {
                     return None;
                 }
                 let pid = req.parent_session_id.as_deref().filter(|s| !s.is_empty())?;
-                let p_key = ScopedSessionKey::new(&cur_pool.id, req.model_family, pid);
+                let p_key = ScopedSessionKey::for_api_key(
+                    &cur_pool.id,
+                    req.model_family,
+                    &req.api_key_scope.api_key_id,
+                    pid,
+                );
                 affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
                     .map(|s| s.pinned_node)
             });
@@ -3559,7 +3621,14 @@ impl SchedulerEngine {
                     .parent_session_id
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .map(|pid| ScopedSessionKey::new(&cur_pool.id, req.model_family, pid));
+                    .map(|pid| {
+                        ScopedSessionKey::for_api_key(
+                            &cur_pool.id,
+                            req.model_family,
+                            &req.api_key_scope.api_key_id,
+                            pid,
+                        )
+                    });
                 for cand in &mut admitted {
                     if cand.metrics.occupied_seats > 0 {
                         if let Some(rt) = cand.node_rt.as_deref() {
@@ -3633,7 +3702,14 @@ impl SchedulerEngine {
                         .parent_session_id
                         .as_deref()
                         .filter(|s| !s.is_empty())
-                        .map(|pid| ScopedSessionKey::new(&cur_pool.id, req.model_family, pid));
+                        .map(|pid| {
+                            ScopedSessionKey::for_api_key(
+                                &cur_pool.id,
+                                req.model_family,
+                                &req.api_key_scope.api_key_id,
+                                pid,
+                            )
+                        });
                     idle_first::compute(
                         &admitted,
                         &self.nodes,
@@ -3723,11 +3799,17 @@ impl SchedulerEngine {
                                 });
                             // R7: quality escape (voluntary, checked before trying the L1 node,
                             // like sub2api) unless an existing migration or session-gate overflow
-                            // already leaves/borrows it, or the caller's remaining deadline
-                            // cannot cover the switch enqueue buffer.
+                            // already leaves/borrows it, the session is in escape cooldown, or the
+                            // caller's remaining deadline cannot cover the switch enqueue buffer.
                             let quality_escape = if migrate_off_429_sink
                                 || migrate_off_standby
                                 || borrow_session_pin
+                                || self.in_escape_cooldown(
+                                    &s_key,
+                                    legacy_key_opt.as_ref(),
+                                    cur_pool,
+                                    now,
+                                )
                                 || (!dry_run
                                     && !is_slot_switch
                                     && remaining_deadline_ms(req_deadline).is_some_and(|rem| {
@@ -3742,6 +3824,7 @@ impl SchedulerEngine {
                                     &admitted,
                                     &spill_exclude,
                                     self.quality.snapshot(&cand.node_key),
+                                    &self.quality,
                                 )
                             };
                             if migrate_off_429_sink || migrate_off_standby {
@@ -3797,16 +3880,35 @@ impl SchedulerEngine {
                                     } else {
                                         Vec::new()
                                     };
-                                    let escape_peers: Vec<&AdmittedCandidate<'_>> = live_admitted
-                                        .iter()
-                                        .filter(|p| {
-                                            p.node_key != home_node_key
-                                                && !spill_exclude.contains(&p.node_key)
-                                                && !p.is_probe_one
-                                                && !p.is_ban_probe
-                                                && priority_group_key(p) <= home_group
-                                        })
-                                        .collect();
+                                    let pinned_quality = self.quality.snapshot(&home_node_key);
+                                    let escape_peers: Vec<&AdmittedCandidate<'_>> =
+                                        if quality_stats::quality_escape_reason(
+                                            pinned_quality.as_ref(),
+                                            cur_pool,
+                                        )
+                                        .is_some()
+                                        {
+                                            live_admitted
+                                                .iter()
+                                                .filter(|p| {
+                                                    p.node_key != home_node_key
+                                                        && !spill_exclude.contains(&p.node_key)
+                                                        && !p.is_probe_one
+                                                        && !p.is_ban_probe
+                                                        && priority_group_key(p) <= home_group
+                                                        && quality_stats::is_better_escape_peer(
+                                                            esc.reason,
+                                                            pinned_quality.as_ref(),
+                                                            self.quality
+                                                                .snapshot(&p.node_key)
+                                                                .as_ref(),
+                                                            cur_pool,
+                                                        )
+                                                })
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
                                     if !escape_peers.is_empty() {
                                         let mut peer_explain = explain.clone();
                                         peer_explain.note(
@@ -3858,6 +3960,16 @@ impl SchedulerEngine {
                                                         stick.generation,
                                                         escape_now,
                                                     );
+                                                    if !s_key.session_id.is_empty()
+                                                        && cur_pool.sticky_escape_cooldown_ms > 0
+                                                    {
+                                                        self.session_escape_cooldowns.insert(
+                                                            s_key.clone(),
+                                                            escape_now.saturating_add(
+                                                                cur_pool.sticky_escape_cooldown_ms,
+                                                            ),
+                                                        );
+                                                    }
                                                     tracing::info!(
                                                         request_id = %req.request_id,
                                                         node_key = %esc.node,
@@ -4192,8 +4304,12 @@ impl SchedulerEngine {
                     } else if let Some(parent_sid) =
                         req.parent_session_id.as_deref().filter(|s| !s.is_empty())
                     {
-                        let p_key =
-                            ScopedSessionKey::new(&cur_pool.id, req.model_family, parent_sid);
+                        let p_key = ScopedSessionKey::for_api_key(
+                            &cur_pool.id,
+                            req.model_family,
+                            &req.api_key_scope.api_key_id,
+                            parent_sid,
+                        );
                         let parent_node_key =
                             affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
                                 .map(|s| s.pinned_node)
@@ -4448,6 +4564,18 @@ impl SchedulerEngine {
                     }
                 }
 
+                // A running request can finish before any excluded peer's reset.
+                // Remember this across fallback pools without changing queue eligibility.
+                waiting_on_in_flight |= admitted.iter().any(|c| {
+                    let mut idle = c.metrics;
+                    idle.in_flight = 0;
+                    c.waitable_seats
+                        && !c.is_probe_one
+                        && !c.is_ban_probe
+                        && c.metrics.in_flight >= c.metrics.max_concurrency
+                        && idle.has_free_slot()
+                });
+
                 // Record dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue eligibility for Pass 2
                 // AFTER scanning all authorized fallback pools non-blockingly!
                 if !dry_run && !req.no_queue && cur_pool.queue_wait_ms > 0 {
@@ -4660,8 +4788,10 @@ impl SchedulerEngine {
                         && without_in_flight.has_free_slot()
                 });
             explain.decide_us = t_total.elapsed().as_micros() as u64;
-            let retry_after_sec =
-                compute_dynamic_retry_after(earliest_restricted_until_ms, self.now_ms());
+            let retry_after_sec = compute_dynamic_retry_after(
+                earliest_restricted_until_ms.filter(|_| !waiting_on_in_flight),
+                self.now_ms(),
+            );
             return Err(ScheduleError::PoolExhausted {
                 retry_after_sec,
                 explain: Box::new(explain),
@@ -4773,7 +4903,14 @@ impl SchedulerEngine {
             .parent_session_id
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|pid| ScopedSessionKey::new(&pool.id, req.model_family, pid));
+            .map(|pid| {
+                ScopedSessionKey::for_api_key(
+                    &pool.id,
+                    req.model_family,
+                    &req.api_key_scope.api_key_id,
+                    pid,
+                )
+            });
 
         // Claim the pool-level probeOne throttle slot BEFORE taking `NodeMutable` (zero nested
         // locks). Automatically rolls back via `Drop` if node/daily reservation fails below.
@@ -5757,8 +5894,12 @@ impl SchedulerEngine {
             return Some((s.pinned_node, s.generation));
         }
         if *origin_pool_id != s_key.pool_id {
-            let origin_key =
-                ScopedSessionKey::new(origin_pool_id, s_key.model_family, &s_key.session_id);
+            let origin_key = ScopedSessionKey::for_api_key(
+                origin_pool_id,
+                s_key.model_family,
+                &s_key.api_key_id,
+                &s_key.session_id,
+            );
             if let Some(s) =
                 affinity::get_live_session_stick(&self.session_sticks, &origin_key, now)
             {
@@ -5768,15 +5909,32 @@ impl SchedulerEngine {
         if s_key.session_id.is_empty() {
             return None;
         }
-        let idx_key = (s_key.model_family, s_key.session_id.clone());
-        self.session_latest_stick.get(&idx_key).and_then(|entry| {
+        let idx_key = (
+            s_key.model_family,
+            s_key.api_key_id.clone(),
+            s_key.session_id.clone(),
+        );
+        if let Some(found) = self.session_latest_stick.get(&idx_key).and_then(|entry| {
             let v = entry.value();
-            if now <= v.expires_at_ms {
-                Some((v.node_key.clone(), v.generation))
-            } else {
-                None
-            }
-        })
+            (now <= v.expires_at_ms).then(|| (v.node_key.clone(), v.generation))
+        }) {
+            return Some(found);
+        }
+        if !s_key.api_key_id.is_empty() {
+            let legacy_idx = (
+                s_key.model_family,
+                CompactString::const_new(""),
+                s_key.session_id.clone(),
+            );
+            return self
+                .session_latest_stick
+                .get(&legacy_idx)
+                .and_then(|entry| {
+                    let v = entry.value();
+                    (now <= v.expires_at_ms).then(|| (v.node_key.clone(), v.generation))
+                });
+        }
+        None
     }
 
     /// O(1) parent session node lookup (zero `session_sticks` full-table scan!).
@@ -5791,7 +5949,12 @@ impl SchedulerEngine {
             return Some(s.pinned_node);
         }
         if *origin_pool_id != pk.pool_id {
-            let origin_pk = ScopedSessionKey::new(origin_pool_id, pk.model_family, &pk.session_id);
+            let origin_pk = ScopedSessionKey::for_api_key(
+                origin_pool_id,
+                pk.model_family,
+                &pk.api_key_id,
+                &pk.session_id,
+            );
             if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, &origin_pk, now)
             {
                 return Some(s.pinned_node);
@@ -5800,15 +5963,32 @@ impl SchedulerEngine {
         if pk.session_id.is_empty() {
             return None;
         }
-        let idx_key = (pk.model_family, pk.session_id.clone());
-        self.session_latest_stick.get(&idx_key).and_then(|entry| {
+        let idx_key = (
+            pk.model_family,
+            pk.api_key_id.clone(),
+            pk.session_id.clone(),
+        );
+        if let Some(found) = self.session_latest_stick.get(&idx_key).and_then(|entry| {
             let v = entry.value();
-            if now <= v.expires_at_ms {
-                Some(v.node_key.clone())
-            } else {
-                None
-            }
-        })
+            (now <= v.expires_at_ms).then(|| v.node_key.clone())
+        }) {
+            return Some(found);
+        }
+        if !pk.api_key_id.is_empty() {
+            let legacy_idx = (
+                pk.model_family,
+                CompactString::const_new(""),
+                pk.session_id.clone(),
+            );
+            return self
+                .session_latest_stick
+                .get(&legacy_idx)
+                .and_then(|entry| {
+                    let v = entry.value();
+                    (now <= v.expires_at_ms).then(|| v.node_key.clone())
+                });
+        }
+        None
     }
 
     /// Fast empty-map short-circuit avoids 4x `format!()` allocations on hot path!
@@ -5938,12 +6118,16 @@ impl SchedulerEngine {
                     .legacy_session_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != slot.session_key.session_id.as_str())?;
-                let legacy_key = ScopedSessionKey::new(
+                    .filter(|s| !s.is_empty() && *s != req.session_id.as_str())?;
+                let legacy_key = ScopedSessionKey::for_api_key(
                     &slot.session_key.pool_id,
                     slot.session_key.model_family,
+                    &req.api_key_scope.api_key_id,
                     lid,
                 );
+                if legacy_key == slot.session_key {
+                    return None;
+                }
                 self.resolve_prior_session_stick(&legacy_key, &req.origin_pool_id, now)
             });
         let prior_node_key = prior_info.as_ref().map(|(nk, _)| nk.clone());
@@ -6280,6 +6464,7 @@ impl SchedulerEngine {
                 }
                 self.record_latest_session_stick(
                     s_key.model_family,
+                    &s_key.api_key_id,
                     &s_key.session_id,
                     &s_key.pool_id,
                     &pinned_node,
@@ -6778,13 +6963,18 @@ impl SchedulerEngine {
                 if let Some((removed_k, removed_v)) = self.session_sticks.remove(&k) {
                     deleted += 1;
                     max_removed_gen = max_removed_gen.max(removed_v.generation);
-                    let idx_key = (removed_k.model_family, removed_k.session_id.clone());
+                    let idx_key = (
+                        removed_k.model_family,
+                        removed_k.api_key_id.clone(),
+                        removed_k.session_id.clone(),
+                    );
                     self.session_latest_stick
                         .remove_if(&idx_key, |_, v| v.pool_id == removed_k.pool_id);
                     self.remove_node_recent_session(&removed_v.pinned_node, &removed_k.session_id);
                     if let Some(sn) = removed_v.stand_in_node.as_ref() {
                         self.remove_node_recent_session(sn, &removed_k.session_id);
                     }
+                    self.session_escape_cooldowns.remove(&removed_k);
                     self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
                         scope_kind: StickyScopeKind::Session,
                         pool_id: removed_k.pool_id,
@@ -6941,6 +7131,8 @@ impl SchedulerEngine {
         self.session_latest_stick
             .retain(|_, v| now <= v.expires_at_ms);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
+        self.session_escape_cooldowns
+            .retain(|_, until_ms| now < *until_ms);
         self.prune_reset_watermarks(now);
         self.sweep_transient_bans(now);
         self.process_due_cooldown_wakeups();
@@ -7493,11 +7685,15 @@ fn priority_group_key(c: &AdmittedCandidate<'_>) -> (u8, u8, std::cmp::Reverse<u
 
 /// R7 escape route: another admitted, non-probe candidate with a free slot right now, in the
 /// L1 node's priority group or a better one (P4: quality must never move a session to a
-/// lower tier).
+/// lower tier), and strictly healthier than the pinned node per R7 hysteresis rules.
 fn sticky_escape_route_exists(
+    pool: &PoolConfig,
     cand: &AdmittedCandidate<'_>,
+    pinned_quality: Option<&NodeQuality>,
+    reason: StickyEscapeReason,
     admitted: &[AdmittedCandidate<'_>],
     spill_exclude: &[NodeKey],
+    quality_stats: &QualityStats,
 ) -> bool {
     let home_group = priority_group_key(cand);
     admitted.iter().any(|p| {
@@ -7507,6 +7703,12 @@ fn sticky_escape_route_exists(
             && !p.is_ban_probe
             && p.metrics.has_free_slot()
             && priority_group_key(p) <= home_group
+            && quality_stats::is_better_escape_peer(
+                reason,
+                pinned_quality,
+                quality_stats.snapshot(&p.node_key).as_ref(),
+                pool,
+            )
     })
 }
 
@@ -7525,7 +7727,7 @@ fn sticky_escape_explain(
 
 /// R7 quality escape (TTFT / error-rate EWMA) for a live L1 hit on `cand`. Voluntary, like the
 /// standby migration: never mid-tool-loop, never in `Strict` overflow pools, and only when a
-/// free slot exists in the same or a better priority group.
+/// free healthier slot exists in the same or a better priority group.
 fn quality_sticky_escape(
     pool: &PoolConfig,
     req: &AcquireRequest,
@@ -7533,6 +7735,7 @@ fn quality_sticky_escape(
     admitted: &[AdmittedCandidate<'_>],
     spill_exclude: &[NodeKey],
     quality: Option<NodeQuality>,
+    quality_stats: &QualityStats,
 ) -> Option<StickyEscapeExplain> {
     if req.is_tool_continuation || pool.session_overflow_policy == SessionOverflowPolicy::Strict {
         return None;
@@ -7549,8 +7752,16 @@ fn quality_sticky_escape(
         decision.ttft_ms = None;
     }
     let reason = quality_stats::quality_escape_reason(Some(&decision), pool)?;
-    sticky_escape_route_exists(cand, admitted, spill_exclude)
-        .then(|| sticky_escape_explain(&cand.node_key, reason, quality.as_ref()))
+    sticky_escape_route_exists(
+        pool,
+        cand,
+        quality.as_ref(),
+        reason,
+        admitted,
+        spill_exclude,
+        quality_stats,
+    )
+    .then(|| sticky_escape_explain(&cand.node_key, reason, quality.as_ref()))
 }
 
 fn pinned_node_model_gated(
