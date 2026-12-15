@@ -186,6 +186,8 @@ export async function startGateway(opts = {}) {
   const child = spawn(process.execPath, [path.join(GATEWAY_ROOT, 'server.mjs')], {
     env,
     cwd: GATEWAY_ROOT,
+    // Crash tests need a private process group for the gateway and its sidecars.
+    detached: process.platform === 'linux' && opts.isolateProcessGroup === true,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let stdout = ''
