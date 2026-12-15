@@ -6,7 +6,7 @@ import { getVm } from '../vm/vm-registry.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
 import { fetchChatgptModelCatalog } from './codex-models.mjs'
-import { persistentCatalogEntry } from './codex-persistent.mjs'
+import { persistentCapability, persistentCatalogEntry } from './codex-persistent.mjs'
 
 const pending = new Map()
 const TTL = 10 * 60_000
@@ -29,9 +29,9 @@ export function saveNativePersistentCatalog(root, id, token, rows) {
     const visible = catalog.visibility === 'list'
     if (catalog.supported_reasoning_levels?.includes('persistent')) {
       models.push({ id, visible, catalog })
-    } else if (typeof catalog.supports_reasoning_effort_updates === 'boolean') {
-      const { supported_in_api, supports_reasoning_effort_updates } = catalog
-      models.push({ id, visible, catalog: { supported_in_api, supports_reasoning_effort_updates } })
+    } else if (typeof catalog.supports_reasoning_effort_updates === 'boolean' || catalog.supported_reasoning_levels?.length) {
+      const { supported_in_api, supports_reasoning_effort_updates, supported_reasoning_levels } = catalog
+      models.push({ id, visible, catalog: { supported_in_api, supports_reasoning_effort_updates, supported_reasoning_levels } })
     }
   }
   const snapshot = { binding, models, fetched_at: Date.now() }
@@ -91,6 +91,29 @@ export async function withPersistentCatalogs(slots, root, siwc, configuredVersio
     } catch { /* A missing capability must not fail the whole model list. */ }
     return { ...slot, persistentUnknown: true }
   }))
+}
+
+// Callers already restrict model, tier, key, owner and pool. Count each
+// account/workspace once. A replay may only use its original capability group.
+export function persistentGroup(slots, model, indexes, requiredId) {
+  const groups = new Map()
+  for (const slot of slots) {
+    const meta = slotPersistentCatalog(slot, model, indexes)
+    if (!meta) continue
+    const capability = persistentCapability(meta)
+    if (requiredId && capability.id !== requiredId) continue
+    if (!groups.has(capability.id)) {
+      groups.set(capability.id, { ...capability, meta, slots: [], accounts: new Set() })
+    }
+    const group = groups.get(capability.id)
+    group.slots.push(slot)
+    group.accounts.add(slot.email || slot.org_uuid
+      ? JSON.stringify([slot.email?.trim().toLowerCase(), slot.org_uuid])
+      : slot.id)
+  }
+  return [...groups.values()].sort((a, b) =>
+    b.accounts.size - a.accounts.size || Number(b.clock) - Number(a.clock) || a.id.localeCompare(b.id),
+  )[0]
 }
 
 export function slotPersistentCatalog(slot, model, indexes) {

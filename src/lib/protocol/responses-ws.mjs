@@ -299,6 +299,7 @@ export function createConnectionReplay({
         requestDefaults: snapshot.requestDefaults || undefined,
         wsChainSessionId: snapshot.wsChainSessionId || undefined,
         prewarm: snapshot.prewarm || undefined,
+        persistentProfile: snapshot.persistentProfile || undefined,
       })
       if (json.length > maxBytes) return false
       const size = Buffer.byteLength(json)
@@ -331,21 +332,22 @@ export function createConnectionReplay({
   }
 }
 
-function rememberResponse(replay, id, body, output, wsChainSessionId, prewarm) {
+function rememberResponse(replay, id, body, output, wsChainSessionId, prewarm, persistentProfile) {
   return replay.remember(id, {
     input: body.input,
     output,
     wsChainSessionId,
     prewarm,
+    persistentProfile,
     sessionFields: frameBodySessionFields(body),
     requestDefaults: selectedFields(body, INHERITED_RESPONSE_CONFIG_KEYS),
   })
 }
 
-function prepareLocalPrewarm(replay, body, model, wsChainSessionId) {
+function prepareLocalPrewarm(replay, body, model, wsChainSessionId, profile) {
   const id = 'resp_prewarm_' + randomUUID()
   const prewarm = { model: body.model || model, instructions: body.instructions }
-  if (!rememberResponse(replay, id, body, [], wsChainSessionId, prewarm)) return null
+  if (!rememberResponse(replay, id, body, [], wsChainSessionId, prewarm, profile)) return null
   const response = {
     id,
     object: 'response',
@@ -726,6 +728,7 @@ export function createResponsesWsHandler({
           }
           let hopBody = decoded.body
           let wsChainSessionId = ''
+          let persistentProfile
           const previousId = typeof hopBody.previous_response_id === 'string' ? hopBody.previous_response_id.trim() : ''
           if (previousId) {
             const resolved = replay.resolve(previousId)
@@ -734,6 +737,7 @@ export function createResponsesWsHandler({
               continue
             }
             wsChainSessionId = resolved.snapshot?.wsChainSessionId || ''
+            persistentProfile = resolved.snapshot?.persistentProfile
             hopBody = expandReplay(hopBody, resolved.snapshot, (value) => value)
           }
           if (!wsChainSessionId && !frameBodySessionId(hopBody) && !upgradeHeaderSessionId(upgradeReq.headers)) {
@@ -748,9 +752,10 @@ export function createResponsesWsHandler({
           req._kinResponsesWs = {
             siwcSocket,
             replayExpanded: !!previousId,
+            persistentProfile,
             prewarm: isProtocolWarmup(decoded.body)
               ? (model) => {
-                  const events = prepareLocalPrewarm(replay, hopBody, model, wsChainSessionId)
+                  const events = prepareLocalPrewarm(replay, hopBody, model, wsChainSessionId, req._kinResponsesWs.persistentProfile)
                   localPrewarm = !!events
                   return events
                 }
@@ -989,7 +994,7 @@ export function createResponsesWsHandler({
           }
           // Only a local SIWC interruption can resume from the original input alone.
           if (interruptedId) {
-            rememberResponse(replay, interruptedId, hopBody, [], wsChainSessionId)
+            rememberResponse(replay, interruptedId, hopBody, [], wsChainSessionId, undefined, req._kinResponsesWs.persistentProfile)
             sendFrame(ws, {
               type: 'response.incomplete',
               response: { id: interruptedId, status: 'incomplete', incomplete_details: { reason: 'interrupted' }, output: [] },
@@ -999,7 +1004,7 @@ export function createResponsesWsHandler({
           if (bridge.canReplay(req._kinResponsesWs.siwcTurn)) {
             // Local prewarm already registered its replay prefix.
             const snap = !localPrewarm && bridge.snapshot()
-            if (snap) rememberResponse(replay, snap.id, hopBody, snap.output, wsChainSessionId)
+            if (snap) rememberResponse(replay, snap.id, hopBody, snap.output, wsChainSessionId, undefined, req._kinResponsesWs.persistentProfile)
             continue
           }
           if (bridge.terminal === 'error' || bridge.terminal === 'failed' || bridge.terminal === 'incomplete') continue

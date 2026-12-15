@@ -112,6 +112,23 @@ describe('GPT slot credential expiry', () => {
     expect(fieldValue(html, 'SIWC 令牌到期')).toBe('未知')
   })
 
+  it('distinguishes a saved binding from successful renewal and pending persistence', () => {
+    const show = (state: Partial<CodexSiwcState>) =>
+      render({ codex_siwc: { ...grant, enabled: true, ...state } })
+    expect(show({ renewal_verified: false })).toContain('尚无自动续期成功记录')
+    expect(
+      show({ renewal_verified: true, last_refresh_success_at: siwcExpiry })
+    ).toContain('自动续期已验证')
+    const held = show({
+      status: 'waiting_refresh',
+      dispatch_ready: false,
+      renewal_verified: false,
+    })
+    expect(held).toContain('访问令牌不可用，等待续期')
+    expect(held).toContain('暂停接单')
+    expect(show({ status: 'save_pending' })).toContain('换票结果等待保存')
+  })
+
   it('shows backoff and handles an immediately due renewal', () => {
     const retryAt = Date.parse('2099-11-27T10:00:00Z')
     const html = render({

@@ -58,7 +58,8 @@ import { BackupRepo } from '../db/repos/backup-repo.mjs'
 import { reconcileVms } from '../vm/vm-db-sync.mjs'
 import { migrateScheduleFields, repairSlotSmbios, repairVmProxyCliEnabled } from '../vm/vm-registry.mjs'
 import { atomicWriteJson, invalidateReadCache, isVmRecordFile } from '../vm/vm-file.mjs'
-import { sameSiwcOwner, SIWC_CREDENTIAL_FILE } from '../vm/codex-siwc-store.mjs'
+import { JOURNAL_DIR, JOURNAL_NAME, validJournalEntry } from '../oauth/siwc-journal.mjs'
+import { SIWC_CREDENTIAL_FILE } from '../vm/codex-siwc-store.mjs'
 
 // tarAvailability / sha256File / the runnable pipeline live in backup-core.mjs;
 // keep the historical export surface for tests and callers.
@@ -104,7 +105,13 @@ async function archiveDigest(file, size = fs.statSync(file).size, buffers = []) 
   }
 }
 
+function journalPath(name) {
+  const prefix = 'vms/' + JOURNAL_DIR + '/'
+  return name.startsWith(prefix) && JOURNAL_NAME.test(name.slice(prefix.length))
+}
+
 function allowedArchiveFile(name) {
+  if (journalPath(name)) return true
   if (['manifest.json', 'db/kin.db', 'db/kin.pgdump', 'db/kin.pg.ndjson.gz'].includes(name)) return true
   if (/^(vms|config)\/[^/\\:]+\.json$/.test(name)) return true
   const nested = /^vms\/[A-Za-z0-9_-]+\/([^/]+)$/.exec(name)
@@ -141,7 +148,7 @@ async function validateArchiveEntries(file) {
     if (name.includes('\\') || name.split('/').some((part) => !part || part === '.' || part === '..')) {
       return 'backup contains an unsafe path'
     }
-    if (raw.endsWith('/') && (['db', 'vms', 'config'].includes(name) || /^vms\/[A-Za-z0-9_-]+$/.test(name))) return null
+    if (raw.endsWith('/') && (['db', 'vms', 'config', 'vms/' + JOURNAL_DIR].includes(name) || /^vms\/[A-Za-z0-9_-]+$/.test(name))) return null
     return allowedArchiveFile(name) ? null : 'backup contains an unsupported path'
   })
 }
@@ -320,9 +327,11 @@ export class BackupService {
     checkIntervalMs = 10 * 60_000,
     getEngine = null,
     isPgRestoreAvailable = null,
+    drainRenewals = null,
   } = {}) {
     this.dataDir = dataDir
     this.projectRoot = projectRoot
+    this.drainRenewals = drainRenewals
     this.configDir = configDir || null
     this.backupDir = backupDir || path.join(dataDir, 'backups')
     this.tmpDir = tmpDir || path.join(dataDir, 'tmp')
@@ -638,7 +647,14 @@ export class BackupService {
         if (key.startsWith('vms/') && this.projectRoot) {
           validateRestoreTarget(this.projectRoot, key)
           let record = null
-          if (path.posix.basename(key) === SIWC_CREDENTIAL_FILE) {
+          if (journalPath(key)) {
+            try {
+              record = JSON.parse(await fs.promises.readFile(file, 'utf8'))
+              if (!validJournalEntry(record)) throw new Error('invalid receipt')
+            } catch {
+              throw corruptBackup('invalid SIWC journal record')
+            }
+          } else if (path.posix.basename(key) === SIWC_CREDENTIAL_FILE) {
             try {
               record = JSON.parse(await fs.promises.readFile(file, 'utf8'))
               if (typeof record?.host_id !== 'string') throw new Error('missing host ID')
@@ -681,6 +697,9 @@ export class BackupService {
     let completed = false
     try {
       await notifyRustGatewayRestoring(true)
+      if (await this.drainRenewals?.() === false) {
+        throw Object.assign(new Error('SIWC renewal still in progress'), { code: 'backup_busy' })
+      }
       tmp = this._mkdtemp('kin-restore-')
       const { dbFile, vmFiles } = await this._prepareRestoreArchive(rec, tmp)
 
@@ -707,10 +726,18 @@ export class BackupService {
         for (const [key, saved] of vmFiles) {
           const dest = path.join(this.projectRoot, key)
           fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 })
+          if (journalPath(key)) {
+            // Archives can add evidence, never turn a live claim into an unused grant.
+            if (!fs.existsSync(dest)) {
+              atomicWriteJson(dest, saved.state === 'deferred' ? { version: 1, state: 'spent', at: saved.at } : saved,
+                { mode: 0o600, durable: true, exclusive: true })
+            }
+            continue
+          }
           if (saved) {
             const current = fs.existsSync(dest) ? JSON.parse(fs.readFileSync(dest, 'utf8')) : null
             // Keep the newer local record, including an explicit local unbind.
-            if (current && (!saved.owner || !current.owner || sameSiwcOwner(current.owner, saved.owner))) continue
+            if (current) continue
             // A snapshot by itself cannot prove the grant did not rotate later.
             if (saved.refresh_token) saved.state = 'refresh_outcome_unknown'
             atomicWriteJson(dest, saved, { mode: 0o600, durable: true })

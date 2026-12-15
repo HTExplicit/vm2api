@@ -561,6 +561,12 @@ export type CodexSiwcState = {
   has_token: boolean
   expires_at: number | null
   next_refresh_at: number | null
+  access_valid?: boolean
+  renewable?: boolean
+  dispatch_ready?: boolean
+  renewal_verified?: boolean
+  last_refresh_success_at?: number | null
+  recovery_state?: string
   last_refresh_error?: {
     at?: number
     stage?:
@@ -568,6 +574,7 @@ export type CodexSiwcState = {
       | 'proxy_connect'
       | 'connect'
       | 'tls_handshake'
+      | 'persistence'
       | 'token_exchange'
       | 'token_response'
       | 'interrupted'

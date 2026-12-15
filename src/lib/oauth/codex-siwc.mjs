@@ -1,4 +1,6 @@
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { compactReceipts, withGrantLock } from './siwc-journal.mjs'
 import { Agent as HttpAgent } from 'node:http'
 import { Agent as HttpsAgent } from 'node:https'
 import fetch from 'node-fetch'
@@ -66,6 +68,10 @@ function instant(value) {
   const text = typeof value === 'string' ? value.trim() : ''
   const ms = typeof value === 'number' || /^\d+(\.\d+)?$/.test(text) ? Number(value) * 1000 : Date.parse(text)
   return Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? ms : null
+}
+
+function paused(vm) {
+  return !vm || vm.status === 'disabled' || vm.status === 'stopped' || !!vm.runtime?.stopped
 }
 
 function renewalBackoff(record, now) {
@@ -198,10 +204,13 @@ function tokenFields(payload, now, previous = {}) {
 
 /** One control-plane owner for each slot's SIWC grant, including across restart. */
 export class CodexSiwcService {
-  constructor({ projectRoot, getVm, proxyPool, fetchImpl = fetch, now = Date.now, onBindingChanged, responsesUrl = SIWC_RESOURCE + '/responses' }) {
-    Object.assign(this, { projectRoot, getVm, proxyPool, fetchImpl, now, onBindingChanged, responsesUrl })
+  constructor({ projectRoot, getVm, proxyPool, getPool, isRestoring, fetchImpl = fetch, now = Date.now, onBindingChanged, responsesUrl = SIWC_RESOURCE + '/responses' }) {
+    Object.assign(this, { projectRoot, getVm, proxyPool, getPool, isRestoring, fetchImpl, now, onBindingChanged, responsesUrl })
     this.attempts = new Map()
     this.refreshes = new Map()
+    this.flights = new Set()
+    this.unsaved = new Map()
+    this.stopping = false
     this.catalogs = new Map()
     this.inferenceExits = new Map()
   }
@@ -233,7 +242,7 @@ export class CodexSiwcService {
 
   slotExit(vm) {
     const proxyUrl = resolveSlotOAuthProxy(vm, this.proxyPool)
-    return { proxyUrl, agent: proxyUrl ? createProxyAgent(proxyUrl) : undefined }
+    return { proxyUrl, agent: proxyUrl ? createProxyAgent(proxyUrl, { requireTunnel: true }) : undefined }
   }
 
   inferenceExit(vmId) {
@@ -241,9 +250,9 @@ export class CodexSiwcService {
     const current = this.inferenceExits.get(vmId)
     if (current?.proxyUrl === proxyUrl) return current
     this.retireInferenceExit(vmId)
-    const options = { keepAlive: true }
+    const options = { keepAlive: true, requireTunnel: true }
     const DirectAgent = this.responsesUrl.startsWith('https:') ? HttpsAgent : HttpAgent
-    const agent = proxyUrl ? createProxyAgent(proxyUrl, options) : new DirectAgent(options)
+    const agent = proxyUrl ? createProxyAgent(proxyUrl, options) : new DirectAgent({ keepAlive: true })
     const exit = { agent, proxyUrl }
     this.inferenceExits.set(vmId, exit)
     return exit
@@ -505,54 +514,138 @@ export class CodexSiwcService {
     // A replacement grant may need its own renewal before the old exchange
     // finishes. Only the current flight can remove itself from the slot.
     const renewal = this.performRenewal(vmId, revision).finally(() => {
+      this.flights.delete(renewal)
       if (this.refreshes.get(vmId)?.renewal === renewal) this.refreshes.delete(vmId)
     })
+    this.flights.add(renewal)
     this.refreshes.set(vmId, { revision, renewal })
     return renewal
   }
 
-  async performRenewal(vmId, revision) {
-    const publish = async (record) => {
-      this.write(vmId, record)
-      await this.onBindingChanged?.(vmId, this.view(vmId))
-    }
-    const claim = await this.locked(vmId, () => {
-      const record = this.read(vmId)
-      if (!record || record.revision !== revision) return null
-      const { vm, owner } = this.slot(vmId)
-      if (!sameSiwcOwner(record.owner, owner)) return null
-      if (record.state === 'refresh_pending') {
-        // A pending record without a live flight may have already spent its refresh token.
-        return publish({
-          ...record,
-          state: 'refresh_outcome_unknown',
-          retry_at: null,
-          last_refresh_error: { at: this.now(), stage: 'interrupted', code: 'refresh_interrupted' },
-        })
-      }
-      if (!siwcCanRenew(record) || siwcRefreshDue(record) > this.now()) return null
-      const attempt = { startedAt: this.now(), stage: 'proxy_selection' }
-      let exit
-      try {
-        exit = this.slotExit(vm)
-      } catch (error) {
-        const now = this.now()
-        return publish({
-          ...record,
-          ...renewalBackoff(record, now),
-          last_refresh_error: refreshFailure(attempt, error, now),
-        })
-      }
-      attempt.stage = 'token_exchange'
-      return { record: this.write(vmId, { ...record, state: 'refresh_pending' }), exit, attempt }
+  // Match the exact binding and grant again after every asynchronous boundary.
+  currentGrant(vmId, original) {
+    const current = this.read(vmId)
+    if (!current || current.revision !== original.revision || current.client_id !== original.client_id ||
+        current.refresh_token !== original.refresh_token || !sameSiwcOwner(original.owner, current.owner)) return null
+    const vm = this.getVm(vmId)
+    return vm && isCodexVm(vm) && sameSiwcOwner(current.owner, this.slot(vmId).owner) ? current : null
+  }
+
+  async writeResult(vmId, original, fields) {
+    return this.locked(vmId, () => {
+      const current = this.currentGrant(vmId, original)
+      if (!current) return false
+      this.write(vmId, { ...current, ...fields })
+      return true
     })
-    if (!claim) return
-    const { record, exit, attempt } = claim
-    const stillClaimed = (current) =>
-      current?.state === 'refresh_pending' &&
-      current.revision === record.revision &&
-      current.refresh_token === record.refresh_token
-    if (!stillClaimed(this.read(vmId))) return
+  }
+
+  async performRenewal(vmId, revision) {
+    const original = this.read(vmId)
+    if (!siwcCanRenew(original) || original.revision !== revision || this.stopping || this.isRestoring?.()) return
+    const now = this.now()
+    const pending = original.state === 'refresh_pending' || original.state === 'save_pending'
+    if (!pending && siwcRefreshDue(original) > now) return
+    if (original.state === 'save_pending' && original.retry_at > now) return
+    const { vm } = this.slot(vmId)
+    if (!pending && paused(vm)) return
+    let changed = false
+    const interrupted = () => ({
+      state: 'refresh_outcome_unknown', retry_at: null,
+      last_refresh_error: { at: this.now(), stage: 'interrupted', code: 'refresh_interrupted' },
+    })
+    await withGrantLock(this.projectRoot, original, this.getPool?.(), async (journal) => {
+      const record = this.currentGrant(vmId, original)
+      if (!record || this.stopping || this.isRestoring?.()) return
+      const { entry } = journal
+      if (entry?.state === 'complete') {
+        let saved
+        try {
+          saved = journal.recover(vmId)
+        } catch {
+          saved = interrupted()
+        }
+        // A provider returning the same RT must never cause a receipt loop.
+        if (saved.refresh_token === record.refresh_token && saved.access_token === record.access_token) saved = interrupted()
+        changed = await this.writeResult(vmId, record, saved)
+        return
+      }
+      if (entry?.state === 'deferred' && entry.retry_at > this.now()) {
+        changed = await this.writeResult(vmId, record, { state: 'ready', retry_at: entry.retry_at })
+        return
+      }
+      let receipt = this.unsaved.get(journal.id)
+      if (!receipt && (entry?.state === 'spent' || entry?.state === 'pending' || (pending && !entry))) {
+        changed = await this.writeResult(vmId, record, interrupted())
+        return
+      }
+
+      let fields
+      if (!receipt) {
+        if (paused(this.getVm(vmId)) || (record.state === 'ready' && siwcRefreshDue(record) > this.now())) return
+        const attempt = { startedAt: this.now(), stage: 'proxy_selection' }
+        let exit
+        try {
+          exit = this.slotExit(this.slot(vmId).vm)
+        } catch (error) {
+          const at = this.now()
+          changed = await this.writeResult(vmId, record, {
+            ...renewalBackoff(record, at), last_refresh_error: refreshFailure(attempt, error, at),
+          })
+          return
+        }
+        const claimed = await this.locked(vmId, () => {
+          const current = this.currentGrant(vmId, record)
+          if (!current || this.stopping || this.isRestoring?.() || paused(this.getVm(vmId))) return false
+          journal.claim(this.now())
+          try {
+            this.write(vmId, { ...current, state: 'refresh_pending' })
+          } catch (error) {
+            // No exchange can have started until both writes complete.
+            journal.save(journal.receipt(vmId, renewalBackoff(record, this.now()), this.now()))
+            throw error
+          }
+          return true
+        })
+        if (!claimed) return
+        if (!this.currentGrant(vmId, record)) {
+          journal.save(journal.receipt(vmId, renewalBackoff(record, this.now()), this.now()))
+          return
+        }
+        fields = await this.exchange(vmId, record, exit, attempt)
+        receipt = journal.receipt(vmId, fields, this.now())
+        this.unsaved.set(journal.id, receipt)
+      }
+      // Only retry local persistence. Never run exchange twice.
+      for (const wait of [0, 100, 500, 2000]) {
+        if (wait) await delay(wait)
+        try {
+          journal.save(receipt)
+          this.unsaved.delete(journal.id)
+          fields ??= receipt.state === 'deferred'
+            ? { state: 'ready', retry_at: receipt.retry_at }
+            : journal.recover(vmId, receipt)
+          changed = await this.writeResult(vmId, record, fields)
+          return
+        } catch {
+          // A failed directory fsync can leave a published replacement.
+          if (!this.currentGrant(vmId, record)) {
+            changed = true
+            return
+          }
+        }
+      }
+      const at = this.now()
+      changed = await this.writeResult(vmId, record, {
+        ...renewalBackoff(record, at), state: 'save_pending',
+        last_refresh_error: { at, stage: 'persistence', code: 'siwc_save_pending' },
+      })
+    })
+    if (changed) await this.onBindingChanged?.(vmId, this.view(vmId))
+  }
+
+  async exchange(vmId, record, exit, attempt) {
+    attempt.stage = 'token_exchange'
     let patch
     try {
       const payload = await this.postToken(
@@ -565,7 +658,7 @@ export class CodexSiwcService {
         exit,
         attempt,
       )
-      patch = tokenFields(payload, this.now(), record)
+      patch = { ...tokenFields(payload, this.now(), record), last_refresh_success_at: this.now() }
     } catch (error) {
       const now = this.now()
       if (['proxy_connect', 'connect', 'tls_handshake'].includes(attempt.stage)) {
@@ -586,13 +679,7 @@ export class CodexSiwcService {
       }
       patch.last_refresh_error = refreshFailure(attempt, error, now)
     }
-    await this.locked(vmId, () => {
-      const current = this.read(vmId)
-      if (!stillClaimed(current)) return
-      const vm = this.getVm(vmId)
-      if (!vm || !isCodexVm(vm) || !sameSiwcOwner(current.owner, this.slot(vmId).owner)) return
-      return publish({ ...current, ...patch })
-    })
+    return patch
   }
 
   rejectAccess(vmId, used) {
@@ -600,6 +687,7 @@ export class CodexSiwcService {
       const current = this.read(vmId)
       if (current?.revision === used.revision && current.access_token === used.access_token) {
         this.write(vmId, { ...current, access_rejected: true })
+        return this.onBindingChanged?.(vmId, this.view(vmId))
       }
     })
   }
@@ -651,10 +739,15 @@ export class CodexSiwcService {
   }
 
   startMaintenance(listSlots) {
+    this.stopping = false
+    const compact = () => {
+      try { compactReceipts(this.projectRoot, this.now()) } catch { /* Leave every receipt intact on read failure. */ }
+    }
+    this.compactionTimer = setInterval(compact, 86_400_000).unref()
     const updateCatalogs = (initial) => {
       for (const vm of listSlots()) {
         const binding = vm.codex_siwc
-        if (vm.status === 'disabled' || vm.status === 'stopped' || vm.runtime?.stopped || !binding?.enabled || !binding.has_token) continue
+        if (paused(vm) || !binding?.enabled || !binding.has_token) continue
         if (!initial || binding.models_fetched_at == null || this.now() - binding.models_fetched_at >= CATALOG_INTERVAL_MS) {
           void this.refreshModels(vm.id).catch(() => {})
         }
@@ -662,7 +755,7 @@ export class CodexSiwcService {
     }
     const tick = () => {
       for (const vm of listSlots()) {
-        if (vm.codex_siwc?.has_refresh && vm.status !== 'disabled') {
+        if (vm.codex_siwc?.has_refresh && !paused(vm)) {
           void this.access(vm.id, { enabled: false }).catch(() => {})
         }
       }
@@ -674,8 +767,24 @@ export class CodexSiwcService {
   }
 
   stopMaintenance() {
+    this.stopping = true
+    clearInterval(this.compactionTimer)
     clearInterval(this.timer)
     clearInterval(this.catalogTimer)
+  }
+
+  async drainRenewals(timeoutMs = 30_000) {
+    if (!this.flights.size) return true
+    let timer
+    try {
+      await Promise.race([
+        Promise.allSettled([...this.flights]),
+        new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs).unref() }),
+      ])
+      return this.flights.size === 0
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   cancelBindings() {

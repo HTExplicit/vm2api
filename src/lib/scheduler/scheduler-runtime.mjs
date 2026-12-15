@@ -4959,6 +4959,8 @@ export class SchedulerRuntime {
 
       const inv = this.#inventoryByKey.get(nodeKey)
       if (siwcOnly && !inv?.item?.codex_siwc?.enabled) continue
+      if (inv?.item?.codex_siwc?.enabled && inv.item.codex_siwc.dispatch_ready === false &&
+          inv.item.codex_siwc.renewable && protocol !== 'openai.search' && protocol !== 'openai.images') continue
 
       // Legacy key scope checks (group_type, allowed_vms, allowed_endpoints, allowed_gemini_envs, category)
       if (useLegacyNodePins) {

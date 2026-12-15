@@ -170,7 +170,7 @@ export class SiwcResponsesSocket {
     }
   }
 
-  async readTurn(socket, wire, signal, onSend, onMessage, onFlushed) {
+  async readTurn(socket, wire, signal, onSend, onMessage, onFlushed, heartbeat) {
     signal.throwIfAborted()
     if (socket !== this.socket || socket.readyState !== WebSocket.OPEN) {
       throw Object.assign(new Error('SIWC WebSocket closed before send'), {
@@ -179,6 +179,10 @@ export class SiwcResponsesSocket {
     }
     const messages = on(socket, 'message', { signal, close: ['close'], highWaterMark: 32, lowWaterMark: 8 })
     const cancel = () => this.close(socket)
+    if (heartbeat) {
+      socket.on('ping', heartbeat)
+      socket.on('pong', heartbeat)
+    }
     signal.addEventListener('abort', cancel, { once: true })
     try {
       const payload = JSON.stringify(wire)
@@ -198,6 +202,10 @@ export class SiwcResponsesSocket {
       throw error
     } finally {
       signal.removeEventListener('abort', cancel)
+      if (heartbeat) {
+        socket.off('ping', heartbeat)
+        socket.off('pong', heartbeat)
+      }
       await messages.return()
     }
   }

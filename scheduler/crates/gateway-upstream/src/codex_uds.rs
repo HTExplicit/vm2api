@@ -357,21 +357,100 @@ struct PooledUdsSender {
     returned_at: Instant,
 }
 
+// Same signature as persistentCapability in codex-persistent.mjs. The
+// protocol only needs the digest, never the template contents in telemetry.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct PersistentProfile {
+    pub clock: bool,
+    pub digest: String,
+}
+
+fn profile(row: &serde_json::Value, model: &str) -> Option<PersistentProfile> {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    let catalog = &row["catalog"];
+    let messages = &catalog["model_messages"];
+    let budget = &messages["persistent_turn_budget"];
+    let valid = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 65536)
+    };
+    if row["id"] != model
+        || row["visible"] != true
+        || catalog["supported_in_api"] != true
+        || !catalog["supported_reasoning_levels"]
+            .as_array()?
+            .iter()
+            .any(|e| e == "persistent")
+        || !valid(&messages["persistent_instructions"])
+        || !valid(&budget["instructions"])
+        || !valid(&budget["deadline_template"])
+        || !(1..=u64::from(u32::MAX)).contains(&budget["budget_seconds"].as_u64()?)
+        || (!budget["refresh_interval_seconds"].is_null()
+            && budget["refresh_interval_seconds"].as_u64()? > u64::from(u32::MAX))
+    {
+        return None;
+    }
+    let clock = catalog["experimental_supported_tools"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|t| t == "clock"));
+    let signature = json!([
+        messages["persistent_instructions"],
+        budget["instructions"],
+        budget["deadline_template"],
+        budget["budget_seconds"],
+        budget["refresh_interval_seconds"],
+        clock,
+        catalog["supports_reasoning_effort_updates"] == true
+    ]);
+    Some(PersistentProfile {
+        clock,
+        digest: hex::encode(Sha256::digest(serde_json::to_vec(&signature).ok()?)),
+    })
+}
+
 pub struct CodexUdsClient {
     project_root: PathBuf,
     fleet_store: Arc<dyn FleetSnapshotStore>,
     http_bridge: Arc<ApiDirectClient>,
     pool: DashMap<PathBuf, VecDeque<PooledUdsSender>>,
     shared_account_gens: DashMap<(PathBuf, String), (u64, Instant)>,
+    persistent_sessions: DashMap<[u8; 32], (PersistentProfile, Instant)>,
     connect_timeout: Duration,
     idle_ttl: Duration,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
 }
 
 impl CodexUdsClient {
+    pub(crate) fn session_profile(&self, key: &[u8; 32]) -> Option<PersistentProfile> {
+        self.persistent_sessions
+            .get(key)
+            .filter(|e| e.1.elapsed() < Duration::from_secs(86_400))
+            .map(|e| e.0.clone())
+    }
+
+    pub(crate) fn remember_profile(&self, key: [u8; 32], profile: PersistentProfile) {
+        if self.persistent_sessions.len() >= 4096 {
+            let oldest = self
+                .persistent_sessions
+                .iter()
+                .min_by_key(|row| row.value().1)
+                .map(|row| *row.key());
+            if let Some(oldest) = oldest {
+                self.persistent_sessions.remove(&oldest);
+            }
+        }
+        self.persistent_sessions
+            .insert(key, (profile, Instant::now()));
+    }
+
     // Node owns discovery, including refresh through each slot's configured exit.
     // The opt-in Rust OAuth transport may only consume the primary account's snapshot.
-    pub(crate) async fn persistent_support(&self, vm_id: &str, model: &str) -> Option<bool> {
+    pub(crate) async fn persistent_support(
+        &self,
+        vm_id: &str,
+        model: &str,
+    ) -> Option<Result<PersistentProfile, ()>> {
         use serde_json::Value;
         use sha2::{Digest, Sha256};
         if vm_id.is_empty()
@@ -387,7 +466,7 @@ impl CodexUdsClient {
         match tokio::fs::read(dir.join("codex-siwc.json")).await {
             Ok(data) => {
                 if serde_json::from_slice::<Value>(&data).ok()?["enabled"] == true {
-                    return Some(false);
+                    return Some(Err(()));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -411,22 +490,13 @@ impl CodexUdsClient {
         if cache["binding"].as_str()? != hex::encode(Sha256::digest(token.as_bytes())) {
             return None;
         }
-        Some(cache["models"].as_array()?.iter().any(|row| {
-            let catalog = &row["catalog"];
-            let messages = &catalog["model_messages"];
-            row["id"] == model
-                && row["visible"] == true
-                && catalog["supported_in_api"] == true
-                && catalog["supported_reasoning_levels"]
-                    .as_array()
-                    .is_some_and(|v| v.iter().any(|e| e == "persistent"))
-                && messages["persistent_instructions"]
-                    .as_str()
-                    .is_some_and(|v| !v.trim().is_empty())
-                && messages["persistent_turn_budget"]["budget_seconds"]
-                    .as_u64()
-                    .is_some_and(|n| n > 0)
-        }))
+        Some(
+            cache["models"]
+                .as_array()?
+                .iter()
+                .find_map(|row| profile(row, model))
+                .ok_or(()),
+        )
     }
 
     pub fn new(
@@ -440,6 +510,7 @@ impl CodexUdsClient {
             http_bridge,
             pool: DashMap::new(),
             shared_account_gens: DashMap::new(),
+            persistent_sessions: DashMap::new(),
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
@@ -1440,6 +1511,26 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UnixListener};
+
+    #[test]
+    fn codex_profile_matches_node_and_requires_all_budget_fields() {
+        let mut row = serde_json::json!({"id":"model","visible":true,"catalog":{
+            "supported_in_api":true,"supported_reasoning_levels":["persistent"],
+            "experimental_supported_tools":["clock"],"model_messages":{
+                "persistent_instructions":"Continue",
+                "persistent_turn_budget":{"instructions":"Timer","deadline_template":"{{deadline}}","budget_seconds":900}
+            }
+        }});
+        let p = profile(&row, "model").unwrap();
+        assert!(p.clock);
+        assert_eq!(
+            p.digest,
+            "9d8b793e0e869277d649273617bd402a788e95852fd77ab3c5674d9b223382f3"
+        );
+        row["catalog"]["model_messages"]["persistent_turn_budget"]["instructions"] =
+            serde_json::Value::Null;
+        assert!(profile(&row, "model").is_none());
+    }
 
     struct DummyFleet;
     impl FleetSnapshotStore for DummyFleet {

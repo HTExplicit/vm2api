@@ -186,6 +186,7 @@
     "src/lib/transport/inference-codec.mjs",
     "src/lib/transport/failure-diagnostics.mjs",
     "src/lib/transport/siwc-collaboration.mjs",
+    "src/lib/transport/siwc-refresh.mjs",
     "src/lib/transport/siwc-responses.mjs",
     "src/lib/transport/siwc-websocket.mjs",
     "src/lib/transport/kernel-router.mjs",

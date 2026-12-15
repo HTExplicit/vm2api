@@ -311,6 +311,12 @@ export function evaluateAccount({
   const base = { source, probed_at: probedAt, in_pool: inPool }
   const pol = policyOf({ policy })
 
+  if (vm.codex_siwc?.enabled && vm.codex_siwc.renewable && vm.codex_siwc.dispatch_ready === false) {
+    return finish(base, {
+      key: 'cool', text: 'SIWC 等待续期', reason: 'siwc_refresh_pending',
+      accept: false, usable: false, until: vm.codex_siwc.next_refresh_at,
+    })
+  }
   if (!token && !refresh) {
     const siwcReauth = vm.codex_siwc?.enabled && vm.codex_siwc.status === 'reauth_required'
     const reason = siwcReauth ? 'siwc_reauth_required' : 'no_credential'

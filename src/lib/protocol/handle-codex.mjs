@@ -87,8 +87,8 @@ import {
   makeProxyFetch,
   refreshCodexAccessToken,
 } from './codex-models.mjs'
-import { codexEffortUpdate, effectiveCodexEffort, persistentError } from './codex-persistent.mjs'
-import { nativePersistentModels, slotPersistentCatalog, withPersistentCatalogs } from './codex-persistent-catalog.mjs'
+import { effortDenied, persistentCapability, persistentError } from './codex-persistent.mjs'
+import { nativePersistentModels, persistentGroup, slotPersistentCatalog, withPersistentCatalogs } from './codex-persistent-catalog.mjs'
 import { codexScopedSlots } from './codex-client-catalog.mjs'
 import {
   classifyCodexFailure,
@@ -100,7 +100,7 @@ import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { appendOpenAiSystemPrompt } from './openai-system-prompt.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
 import { isGptModelEnabled, isImageToolModelEnabled, resolveGptSpeedAlias } from './gpt-model-policy.mjs'
-import { normalizeReasoningEffort, reasoningEffortOf, sessionIdForLog } from './log-fields.mjs'
+import { reasoningEffortOf, sessionIdForLog } from './log-fields.mjs'
 import { redactHeaders } from '../admin/request-log.mjs'
 import {
   extractCallerSession,
@@ -490,7 +490,7 @@ export function codexFailureHold(result, now = Date.now()) {
 }
 
 function blockedCodexResult(block = { error: 'credential_blocked' }) {
-  if (block.code && (block.param === 'service_tier' || block.param === 'reasoning.effort')) {
+  if (block.code && (block.code === 'model_effort_unavailable' || block.param === 'service_tier' || block.param === 'reasoning.effort')) {
     return { ok: false, status: 400, committed: false, admissionBlocked: true, terminalState: 'rejected', body: { error: block } }
   }
   const status = block.error === 'capacity_unavailable' ? 429 : 503
@@ -974,6 +974,7 @@ export async function handleCodexProtocol({
       error: {
         type: 'invalid_request_error',
         code: converted.code,
+        ...(converted.param && { param: converted.param }),
         message: converted.message || 'request could not be converted to Codex Responses',
       },
     })
@@ -1126,12 +1127,9 @@ export async function handleCodexProtocol({
     preCheck.scope?.vm_pool_id ||
     VIRTUAL_POOL_IDS.codex
   const isManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
-  const nativeEffort = protocol === 'openai.responses' ? effectiveCodexEffort(converted.body) : ''
-  const persistent = nativeEffort === 'disabled'
-  if (persistent) logBag.reasoning_effort = 'persistent'
-  else if (protocol === 'openai.responses' && codexEffortUpdate(converted.body.input)) {
-    logBag.reasoning_effort = normalizeReasoningEffort(nativeEffort)
-  }
+  const reasoning = converted.reasoning
+  const persistent = reasoning?.persistent === true
+  if (reasoning?.requested) logBag.reasoning_effort = reasoning.requested
   const speedTier = codexSpeedTier(converted.body.service_tier)
   const serviceTier = speedTier || normalizeServiceTier(converted.body.service_tier)
   const siwcOnly = ctx.siwcOnly || alias.siwcOnly || isAstraUltrafast(converted.body.model, speedTier)
@@ -1229,6 +1227,18 @@ export async function handleCodexProtocol({
     return [...keys]
   }
   const gone = clientGoneSignal(req, res)
+  // Bind the capability, never an account. Re-evaluate current permissions
+  // and inventory on every acquisition, including overload reconnects.
+  const groupKey = persistent && (callerSession || siwcCacheKey || hasPreviousResponseId)
+    ? createHash('sha256').update(JSON.stringify([
+        projectRoot, req.apiKeyRecord?.id || req.apiKeyKind, preCheck.owner?.userId, resolvedOriginPoolId,
+        baseAcquireParams.jevDowngradePoolId, preCheck.pin, callerSession || siwcCacheKey || resolvedAcquireSessionId,
+        converted.body.model, speedTier,
+      ])).digest('hex') : null
+  const cachedGroup = groupKey && persistentSessions.get(groupKey)
+  const inherited = req._kinResponsesWs?.persistentProfile
+  const sameModel = inherited && inherited.model === converted.body.model && inherited.tier === speedTier
+  let groupId = retryRoute?.groupId || (sameModel && inherited.id) || (cachedGroup?.until > Date.now() ? cachedGroup.id : undefined)
   const persistentAdmission = async () => {
     const model = converted.body.model
     const scoped = codexScopedSlots(rt.inventoryVms ?? listVms(projectRoot), {
@@ -1238,13 +1248,19 @@ export async function handleCodexProtocol({
       modelMatchesAllowlist(model, vm.allowed_models ?? vm.policy?.allowed_models))
     const ready = scoped.filter((vm) => isCodexSlotReady(vm) && !vm.unschedulable)
     const rows = await withPersistentCatalogs(ready, projectRoot, siwc, codex.catalog_client_version)
-    const allowed = rows.filter((vm) => codexSlotAllowsModel(vm, model, speedTier) && slotPersistentCatalog(vm, model))
-    if (!allowed.length) {
+    const matched = rows.filter((vm) => codexSlotAllowsModel(vm, model, speedTier))
+    const group = persistentGroup(matched, model, null, groupId)
+    if (!group) {
       const unknown = rows.some((vm) => vm.persistentUnknown || (!vm.codex_siwc?.enabled && !vm.nativePersistentModels))
-      return persistentError(unknown || (!ready.length && scoped.length > 0))
+      return persistentError(unknown || Boolean(groupId) || (!ready.length && scoped.length > 0))
     }
     // Retained by acquire, overload advice and switchNode. Empty lists mean allow-all in Rust.
-    baseAcquireParams.allowedNodeKeys = allowed.map((vm) => formatNodeKey('codex_vm', vm.id))
+    if (!group.clock && converted.body.tools?.some?.((tool) => tool?.type === 'clock')) {
+      return { ...persistentError(), param: 'tools', message: '所选持续推理账号组没有开放 clock 工具。' }
+    }
+    groupId = group.id
+    if (req._kinResponsesWs) req._kinResponsesWs.persistentProfile = { model, tier: speedTier, id: groupId }
+    baseAcquireParams.allowedNodeKeys = group.slots.map((vm) => formatNodeKey('codex_vm', vm.id))
     return null
   }
   const speedAdmission = (onlySiwc, exclusions) => {
@@ -1275,8 +1291,10 @@ export async function handleCodexProtocol({
   let websocketRecoveryTried = false
   let hops = 0
   let attempts = retryRoute?.attempts || 0
-  let siwcReconnect = null
-  let historyRetried = false
+  let siwcReconnect = retryRoute?.siwcReconnect || null
+  let siwcReselection = retryRoute?.siwcReselection || null
+  let historyRetried = retryRoute?.historyRetried === true
+  let siwcDeadline
   let switches = retryRoute?.switches || 0
   let counted = false
   let compatibleTools = null
@@ -1315,7 +1333,8 @@ export async function handleCodexProtocol({
     siwcOverloadRetries.delete(retryKey)
     if (siwcOverloadRetries.size >= 4096) siwcOverloadRetries.delete(siwcOverloadRetries.keys().next().value)
     siwcOverloadRetries.set(retryKey, {
-      excludeNodes: [...excludedNodeKeys], owners: overloadedOwners, attempts, switches: switches + 1,
+      excludeNodes: [...excludedNodeKeys], owners: overloadedOwners, attempts, switches: switches + 1, groupId,
+      siwcReconnect, siwcReselection, historyRetried,
       expiresAt: Date.now() + (delay + 60) * 1000,
     })
     logBag.failure_diagnostics.clientRetryAfterSource = advice == null ? 'gateway' : 'upstream'
@@ -1474,6 +1493,13 @@ export async function handleCodexProtocol({
         stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
       }
 
+      if (useSiwc && reasoning?.unsupported) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        return rejectCodexAdmission({ res, json, stats, logBag, picked: {
+          error: 'siwc_unsupported_capability', param: reasoning.unsupported,
+          message: 'SIWC 无法等价传递此动态配置。',
+        } })
+      }
       const prewarm = req._kinResponsesWs?.prewarm
       if (
         protocol === 'openai.responses' &&
@@ -1634,8 +1660,7 @@ export async function handleCodexProtocol({
         outboundSessionId,
         sessionMode,
       )
-      const outboundEffort = persistent ? 'disabled' :
-        normalizeReasoningEffort(codexEffortUpdate(outboundBody.input)) || reasoningEffortOf(outboundBody)
+      const outboundEffort = reasoning?.effort || reasoningEffortOf(outboundBody)
       if (outboundEffort) {
         logBag.actual_reasoning_effort = outboundEffort
       } else if (logBag.reasoning_effort === 'none') {
@@ -1654,10 +1679,16 @@ export async function handleCodexProtocol({
         if ((readCodexSiwc(projectRoot, vm.id)?.enabled === true) !== useSiwc) {
           return blockedCodexResult({ error: 'siwc_mode_changed' })
         }
+        if (reasoning?.effort && !persistent && !useSiwc) {
+          const denied = effortDenied(nativePersistentModels(projectRoot, vm.id), outboundBody.model, reasoning)
+          if (denied) return blockedCodexResult(denied)
+        }
         if (persistent) {
           const live = useSiwc ? { codex_siwc: siwc.view(vm.id) } : { nativePersistentModels: nativePersistentModels(projectRoot, vm.id) }
           if (!baseAcquireParams.allowedNodeKeys.includes(formatNodeKey('codex_vm', vm.id)) ||
-              !slotPersistentCatalog(live, outboundBody.model)) return blockedCodexResult(persistentError())
+              persistentCapability(slotPersistentCatalog(live, outboundBody.model))?.id !== groupId) {
+            return blockedCodexResult(persistentError())
+          }
         }
         if (isPelicanTestRequest(req)) {
           const blocked = pelicanTestAdmission({ projectRoot, vmId: vm.id, model: outboundBody.model, routing })
@@ -1667,12 +1698,18 @@ export async function handleCodexProtocol({
         if (blocked) return blockedCodexResult(blocked)
         logBag.upstream_response_model = null
         if (useSiwc) {
+          siwcDeadline ??= Date.now() + args.timeoutMs
+          const remaining = siwcDeadline - Date.now()
+          if (remaining <= 0) return blockedCodexResult({ error: 'siwc_deadline_exhausted' })
           if (req._kinResponsesWs) req._kinResponsesWs.siwcTurn = true
           return (ops.streamSiwcResponses || streamSiwcResponses)({
             ...args,
+            timeoutMs: remaining,
             siwc,
             wsSession: useSiwcWs ? wsSession : undefined,
             previousId: req._responsesWsReplay?.previous_response_id,
+            persistentGroupId: groupId,
+            reasoningConfig: reasoning,
             excludedSiwcOwners: overloadedOwners,
             reserveHistoryRetry() {
               // An explicit history miss rejected the create. Charge its full replay to
@@ -1979,10 +2016,15 @@ export async function handleCodexProtocol({
       while (
         !policyRefusal &&
         !(useSiwc && siwcModelOverloaded(result)) &&
-        sameAccountRetries < failoverBudget.maxSameAccountRetries &&
-        attempts < failoverBudget.maxAttempts
+        attempts < failoverBudget.maxAttempts &&
+        (!useSiwc || Date.now() < siwcDeadline)
       ) {
-        if (result?.siwcReconnect && siwcReconnect) break
+        // A fresh credential or egress invalidates the selected socket locally.
+        // Re-select once, without consuming the one network reconnect.
+        const reselect = result?.siwcReconnect === 'credential_rotated' || result?.siwcReconnect === 'exit_changed'
+        if (reselect) {
+          if (siwcReselection || upstreamSentOf(result) !== '0') break
+        } else if (sameAccountRetries >= failoverBudget.maxSameAccountRetries || (result?.siwcReconnect && siwcReconnect)) break
         const recoverExpiredConnection = nativeResponses && codexWebsocketExpired(result)
         if (recoverExpiredConnection) {
           // Only the WebSocket bridge has expanded connection-local history.
@@ -2007,18 +2049,20 @@ export async function handleCodexProtocol({
           })
         )
           break
-        if (result.siwcReconnect) {
+        if (reselect) {
+          siwcReselection = { reselection: result.siwcReconnect, reselectionPhase: result.siwcPhase }
+        } else if (result.siwcReconnect) {
           siwcReconnect = {
             reconnect: result.siwcReconnect,
             reconnectPhase: result.siwcPhase,
             ...(result.siwcTransport?.closeCode != null && { reconnectCloseCode: result.siwcTransport.closeCode }),
           }
         }
-        sameAccountRetries += 1
+        if (!reselect) sameAccountRetries += 1
         attempts += 1
         if (!useSiwc) logBag.attempt_count += 1
-        logBag.codex_same_account_retried = sameAccountRetries
-        if (!recoverExpiredConnection) {
+        if (sameAccountRetries) logBag.codex_same_account_retried = sameAccountRetries
+        if (!recoverExpiredConnection && !reselect) {
           hops += 1
           await delay(sameRetryDelayMs, undefined, { signal: gone.signal }).catch((error) => {
             if (!gone.signal.aborted) throw error
@@ -2071,7 +2115,12 @@ export async function handleCodexProtocol({
           component: 'codex-siwc',
           scheduler,
           ...(result?.siwcPhase && { phase: result.siwcPhase, delivery: result.siwcDelivery }),
+          ...(siwcReselection && { ...siwcReselection }),
           ...(siwcReconnect && { ...siwcReconnect, reconnectSucceeded: result?.terminalState === 'verified' }),
+          ...(historyRetried && { historyRetried }),
+          ...(result?.lastHeartbeatAt && { lastHeartbeatAt: result.lastHeartbeatAt }),
+          ...(result?.lastBusinessEventAt && { lastBusinessEventAt: result.lastBusinessEventAt }),
+          ...(result?.timeoutReason && { timeoutReason: result.timeoutReason }),
           ...(result?.siwcReconnect && { reconnectBlocked: result.siwcReconnect }),
           ...(useSiwcWs && { clientOutputStarted: clientFirstWriteMs != null }),
           upstreamRequestId,
@@ -2150,6 +2199,11 @@ export async function handleCodexProtocol({
       }
 
       if (delivered) {
+        if (groupKey && groupId) {
+          persistentSessions.delete(groupKey)
+          if (persistentSessions.size >= 4096) persistentSessions.delete(persistentSessions.keys().next().value)
+          persistentSessions.set(groupKey, { id: groupId, until: Date.now() + 86_400_000 })
+        }
         if (retryRoute && siwcOverloadRetries.get(retryKey) === retryRoute) siwcOverloadRetries.delete(retryKey)
         logBag.final_state = result.terminalState || 'verified'
         logBag.stop_reason = result.body?.incomplete_details?.reason || null
@@ -2309,7 +2363,7 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      const localAdmissionChanged = ['credential_blocked', 'quota_exhausted', 'vm_stopped', 'siwc_mode_changed', 'model_persistent_unavailable', 'model_fast_unavailable', 'model_ultrafast_unavailable'].includes(
+      const localAdmissionChanged = ['credential_blocked', 'quota_exhausted', 'vm_stopped', 'siwc_mode_changed', 'model_effort_unavailable', 'model_persistent_unavailable', 'model_fast_unavailable', 'model_ultrafast_unavailable'].includes(
         result?.body?.error?.code,
       )
       if (!policyRefusal && !result?.siwcReconnect && upstreamSentOf(result) !== 'unknown' && (localAdmissionChanged || overloadBeforeDelivery || isCodexFailoverError(result))) {
@@ -2372,6 +2426,8 @@ function rejectCodexAdmission({ res, json, stats, logBag, picked, model }) {
   switch (error) {
     case 'credential_blocked':
       return json(res, 503, blockedCodexResult().body)
+    case 'siwc_refresh_pending':
+      return reply(503, 'api_error', error, 'SIWC 等待可续期的时间。')
     case 'vm_stopped':
       return reply(409, 'api_error', error, '槽位已停止。')
     case 'siwc_unsupported_capability':
@@ -2430,6 +2486,7 @@ function beginCodexHopObservability(vmId) {
   }
 }
 
+const persistentSessions = new Map()
 const searchRefreshes = new Map()
 
 function searchCredentials(projectRoot, vm) {

@@ -186,6 +186,18 @@ test('catalog route capabilities respect owner, pin, managed pool and authorized
   )
 })
 
+test('Persistent capability signature matches the native Rust admission profile', async () => {
+  const { persistentCapability } = await import('../../src/lib/protocol/codex-persistent.mjs')
+  const profile = persistentCapability({
+    experimental_supported_tools: ['clock'],
+    model_messages: {
+      persistent_instructions: 'Continue',
+      persistent_turn_budget: { instructions: 'Timer', deadline_template: '{{deadline}}', budget_seconds: 900 },
+    },
+  })
+  assert.equal(profile.id, '9d8b793e0e869277d649273617bd402a788e95852fd77ab3c5674d9b223382f3')
+})
+
 test('Persistent is a version-gated mode with account-scoped instructions and a real turn budget', async () => {
   const { sanitizeCodexCatalogMetadata } = await import('../../src/lib/protocol/codex-models.mjs')
   const messages = {

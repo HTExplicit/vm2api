@@ -1,16 +1,78 @@
+import { createHash } from 'node:crypto'
 import { modelSlug, catalogModel } from './gpt-ids.mjs'
 
-// Persistent is a client work mode. Only native Responses uses "disabled" as its wire effort.
-export function codexEffortUpdate(input) {
-  if (!Array.isArray(input)) return undefined
-  const update = input.findLast((item) =>
-    item?.type === 'configuration_update' && typeof item.reasoning?.effort === 'string' && item.reasoning.effort.trim(),
-  )
-  return update?.reasoning.effort.trim().toLowerCase()
+export const CODEX_EFFORTS = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+
+// Persistent is a native Responses mode. Validate before conversion can replace
+// an unknown level with a default. Only the last change governs this turn.
+export function codexReasoning(body) {
+  let effort = ''
+  let update
+  let param = 'reasoning.effort'
+  let invalid
+  let unsupported
+  function apply(value, field) {
+    if (value == null || (typeof value === 'string' && !value.trim())) return
+    const level = typeof value === 'string' ? value.trim().toLowerCase() : ''
+    const persistent = level === 'disabled' && field !== 'reasoning_effort'
+    if (!CODEX_EFFORTS.includes(level) && !persistent && level !== 'off') {
+      invalid ??= field
+      if (!level) return
+    }
+    effort = level === 'off' ? 'none' : level
+    param = field
+  }
+  // The legacy alias can select an ordinary level only. A nonempty native
+  // setting takes precedence, matching the outbound Responses conversion.
+  apply(body?.reasoning_effort, 'reasoning_effort')
+  apply(body?.reasoning?.effort, 'reasoning.effort')
+  if (body?.reasoning != null && (typeof body.reasoning !== 'object' || Array.isArray(body.reasoning))) invalid = 'reasoning'
+  const input = body?.input
+  if (Array.isArray(input)) {
+    for (const [i, item] of input.entries()) {
+      if (item?.type !== 'configuration_update') continue
+      const prefix = 'input[' + i + ']'
+      const reasoning = item.reasoning
+      if (reasoning != null && (typeof reasoning !== 'object' || Array.isArray(reasoning))) {
+        invalid ??= prefix + '.reasoning'
+      }
+      apply(reasoning?.effort, prefix + '.reasoning.effort')
+      if (param.startsWith('input[')) update = effort
+      // SIWC cannot express configuration items on the wire. Never drop a
+      // second setting while folding an effort update.
+      if (item.text?.format != null) unsupported ??= prefix + '.text.format'
+      const extra = Object.keys(reasoning || {}).find((k) => k !== 'effort' && reasoning[k] != null)
+      if (extra) unsupported ??= prefix + '.reasoning.' + extra
+      const field = Object.keys(item).find((k) => !['type', 'id', 'status', 'reasoning'].includes(k) && item[k] != null)
+      if (field) unsupported ??= prefix + '.' + field
+    }
+  }
+  const persistent = effort === 'disabled'
+  return { effort, update, param, invalid, unsupported, persistent, requested: persistent ? 'persistent' : effort }
 }
 
 export function effectiveCodexEffort(body) {
-  return codexEffortUpdate(body?.input) ?? String(body?.reasoning?.effort || '').trim().toLowerCase()
+  return codexReasoning(body).effort
+}
+
+export function effortDenied(models, model, config) {
+  if (!config?.effort || config.persistent || config.effort === 'none') return null
+  const levels = catalogModel(models, modelSlug(model))?.catalog?.supported_reasoning_levels
+  if (!levels?.length || levels.includes(config.effort)) return null
+  return { type: 'invalid_request_error', code: 'model_effort_unavailable',
+    param: config.param, message: '该账号的模型目录没有开放当前推理档位。' }
+}
+
+export function persistentCapability(meta) {
+  const messages = persistentMessages(meta?.model_messages)
+  if (!messages) return null
+  const budget = messages.persistent_turn_budget
+  const clock = meta.experimental_supported_tools?.includes('clock') === true
+  const signature = JSON.stringify([
+    messages.persistent_instructions, budget.instructions, budget.deadline_template, budget.budget_seconds,
+    budget.refresh_interval_seconds ?? null, clock, meta.supports_reasoning_effort_updates === true,
+  ])
+  return { id: createHash('sha256').update(signature).digest('hex'), clock }
 }
 
 export function supportsPersistentClient(version) {

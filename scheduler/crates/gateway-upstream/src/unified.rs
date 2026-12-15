@@ -8099,19 +8099,105 @@ impl FailoverRunner {
 
         // SIWC lives in Node. In native Rust OAuth mode restrict every attempt to
         // the credential-bound catalog, keeping API-direct requests independent.
-        let persistent = inbound_proto == WireProtocol::OpenAiResponses
+        let codex_responses = inbound_proto == WireProtocol::OpenAiResponses
             && model_family == ModelFamily::Openai
             && !prefer_virtual_api_pool
-            && key_cat != "api"
+            && key_cat != "api";
+        if codex_responses
+            && let Some(param) = crate::log_fields::invalid_codex_effort(&inbound_body_json)
+        {
+            let body = serde_json::json!({"error":{"type":"invalid_request_error","code":"invalid_reasoning_effort","param":param,"message":"Invalid Codex reasoning effort"}});
+            return Ok(UnifiedExecutionOutcome::Immediate(
+                RenderedClientResponse::json(
+                    StatusCode::BAD_REQUEST,
+                    Bytes::from(body.to_string()),
+                ),
+            ));
+        }
+        let persistent = codex_responses
             && crate::log_fields::responses_effort(&inbound_body_json)
                 .is_some_and(|s| s.eq_ignore_ascii_case("disabled"));
+        let profile_key = (persistent && has_stable_scheduler_session).then(|| {
+            use sha2::{Digest, Sha256};
+            let scope = serde_json::json!([
+                ctx.api_key.id,
+                ctx.api_key.owner_id,
+                origin_pool_id,
+                jev_downgrade_pool_id,
+                pinned_node_key,
+                session_id,
+                sched_model,
+                inbound_body_json["service_tier"]
+            ]);
+            <[u8; 32]>::from(Sha256::digest(scope.to_string().as_bytes()))
+        });
         let mut persistent_keys = Vec::new();
+        let mut expected_profile = None;
         if persistent {
             let (base, _) = gateway_platform::codex_oauth::resolve_codex_fast_alias(sched_model);
-            let mut unknown = false;
+            let inherited = profile_key
+                .as_ref()
+                .and_then(|key| self.codex_client().session_profile(key));
+            let mut unknown = inherited.is_some();
+            let (mode, _, pools) = ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
+            let legacy =
+                if panel_diagnostics || mode == PoolBindingMode::StrictPool || !pools.is_empty() {
+                    Vec::new()
+                } else {
+                    resolve_legacy_allowed_node_keys_for_request(
+                        &ctx.api_key,
+                        model_family,
+                        Some(inbound_proto),
+                        Some(facts.requested_model.as_str()),
+                        self.fleet_store().as_ref(),
+                    )
+                };
+            let (owner, strict) = ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
+            let snapshot = self.engine().config_snapshot();
+            let origin = jev_downgrade_pool_id.as_ref().unwrap_or(&origin_pool_id);
+            let mut members = HashSet::new();
+            if let Some(mut pool) = snapshot.get_pool(origin.as_str()) {
+                for _ in 0..3 {
+                    members.extend(
+                        pool.members
+                            .iter()
+                            .filter(|m| m.enabled)
+                            .map(|m| m.node_key.clone()),
+                    );
+                    let Some(next) = pool
+                        .fallback_pool_id
+                        .as_ref()
+                        .and_then(|id| snapshot.get_pool(id))
+                    else {
+                        break;
+                    };
+                    if !next.enabled
+                        || jev_downgrade_pool_id.is_some()
+                        || !snapshot.fallback_prompt_allowed(pool, next)
+                        || (mode == PoolBindingMode::StrictPool && !pools.contains(&next.id))
+                    {
+                        break;
+                    }
+                    pool = next;
+                }
+            }
+            let mut groups = BTreeMap::<_, (HashSet<CompactString>, Vec<NodeKey>)>::new();
             for vm in self.fleet_store().list_vms() {
                 if !vm.node_key.starts_with("codex_vm:")
                     || pinned_node_key.as_ref().is_some_and(|k| k != vm.node_key)
+                    || (!legacy.is_empty() && !legacy.contains(&vm.node_key))
+                    || (!members.is_empty() && !members.contains(&vm.node_key))
+                    || owner.as_ref().is_some_and(|required| {
+                        match vm.owner_id.as_ref().filter(|id| !id.is_empty()) {
+                            Some(actual) => actual != required,
+                            None => {
+                                strict
+                                    && required.as_str() != gateway_store::PLATFORM_OWNER_SENTINEL
+                            }
+                        }
+                    })
+                    || (!vm.allowed_models.is_empty()
+                        && !model_matches_allowlist_entry(&base, &vm.allowed_models))
                 {
                     continue;
                 }
@@ -8120,10 +8206,46 @@ impl FailoverRunner {
                     .persistent_support(&vm.vm_id, &base)
                     .await
                 {
-                    Some(true) => persistent_keys.push(vm.node_key.clone()),
+                    Some(Ok(profile)) => {
+                        if inherited
+                            .as_ref()
+                            .is_some_and(|required| required != &profile)
+                        {
+                            continue;
+                        }
+                        if !vm.schedulable || matches!(vm.status.as_str(), "disabled" | "stopped") {
+                            unknown = true;
+                            continue;
+                        }
+                        let (accounts, keys) = groups.entry(profile).or_default();
+                        accounts.insert(
+                            vm.account_id
+                                .clone()
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or_else(|| vm.vm_id.clone()),
+                        );
+                        keys.push(vm.node_key.clone());
+                    }
                     None => unknown = true,
-                    Some(false) => {}
+                    Some(Err(())) => {}
                 }
+            }
+            let needs_clock = inbound_body_json["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["type"] == "clock"));
+            if let Some((profile, (_, keys))) =
+                groups
+                    .into_iter()
+                    .max_by(|(a, (left, _)), (b, (right, _))| {
+                        left.len()
+                            .cmp(&right.len())
+                            .then_with(|| a.clock.cmp(&b.clock))
+                            .then_with(|| b.digest.cmp(&a.digest))
+                    })
+                && (!needs_clock || profile.clock)
+            {
+                expected_profile = Some(profile);
+                persistent_keys = keys;
             }
             if persistent_keys.is_empty() {
                 let err = CanonicalStreamError {
@@ -9417,6 +9539,7 @@ impl FailoverRunner {
                         &acquired.prompt_policy,
                         turn_binding,
                         turn_session.as_deref(),
+                        expected_profile.as_ref(),
                         Some(deadline),
                     ),
                 )
@@ -9434,7 +9557,15 @@ impl FailoverRunner {
 
                 let (up_status, up_headers, mut up_stream, mut decoder, attempt_meta) =
                     match dispatched {
-                        Ok(tuple) => tuple,
+                        Ok(tuple) => {
+                            if tuple.0.is_success()
+                                && let (Some(key), Some(profile)) =
+                                    (profile_key, expected_profile.as_ref())
+                            {
+                                self.codex_client().remember_profile(key, profile.clone());
+                            }
+                            tuple
+                        }
                         Err(GatewayError::Proto(proto_err)) => {
                             // Client 4xx request/payload contract error (e.g. >190KB ACP prompt or
                             // unrepresentable field): release lease WITHOUT cooling down healthy slot!
@@ -13804,6 +13935,7 @@ impl FailoverRunner {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -13916,6 +14048,7 @@ impl FailoverRunner {
         prompt_policy: &ResolvedPromptPolicy,
         turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
         turn_session: Option<&str>,
+        expected_profile: Option<&crate::codex_uds::PersistentProfile>,
         pre_commit_deadline: Option<Instant>,
     ) -> Result<
         (
@@ -14440,7 +14573,11 @@ impl FailoverRunner {
                             .codex_client()
                             .persistent_support(&slot_ctx.slot_id, &upstream_model)
                             .await
-                            != Some(true)
+                            .and_then(Result::ok)
+                            .as_ref()
+                            .is_none_or(|live| {
+                                expected_profile.is_some_and(|expected| live != expected)
+                            })
                         {
                             return Err(GatewayError::Proto(
                                 gateway_proto::ProtoError::InvalidRequest(
