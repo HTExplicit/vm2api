@@ -25,7 +25,7 @@ import {
   saveGptModelPolicy,
   syncGptIdsIntoPolicy,
 } from '../../src/lib/protocol/gpt-model-policy.mjs'
-import { openAIAccountHold, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { holdOpenAIAccount, openAIAccountHold, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { summarizeVm, getVm, listVms, persistCodexUsage } from '../../src/lib/vm/vm-registry.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
@@ -39,6 +39,8 @@ import { calculateCost } from '../../src/lib/admin/pricing.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
 
+import { captureOpenaiAuth, readOpenaiAuthBlock, recordOpenaiAuthResult } from '../../src/lib/oauth/openai-auth-state.mjs'
+import { codexClientCatalog } from '../../src/lib/protocol/codex-client-catalog.mjs'
 import { nativePersistentModels, saveNativePersistentCatalog } from '../../src/lib/protocol/codex-persistent-catalog.mjs'
 import { sanitizeCodexCatalogMetadata } from '../../src/lib/protocol/codex-models.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
@@ -915,7 +917,7 @@ test('pool exhaustion records reason counts without exposing scheduler details',
     schedulerRuntime: {
       async acquireNode() {
         throw new SchedulerApiError({
-          status: 503, code: 'pool_exhausted',
+          status: 503, code: 'pool_exhausted', retryAfterSec: 17,
           explain: { excluded: [
             { node: 'private-node', reason: 'quota_exhausted', detail: 'internal detail' },
             { node: 'another', reason: 'quota_exhausted' },
@@ -927,6 +929,8 @@ test('pool exhaustion records reason counts without exposing scheduler details',
   })
   assert.equal(result.status, 503)
   assert.deepEqual(result.logBag.failure_diagnostics.schedulerExcluded, { quota_exhausted: 2, capacity_full: 1 })
+  assert.equal(result.logBag.failure_diagnostics.schedulerRetryAfterSec, 17)
+  assert.equal(result.headers['retry-after'], '17')
   assert.doesNotMatch(JSON.stringify([result.payload, result.logBag.failure_diagnostics]), /private-node|internal detail/)
   assert.equal(result.payload.error.code, 'pool_exhausted')
 })
@@ -3229,12 +3233,17 @@ for (const transport of ['http', 'websocket']) {
       const f = fixture(t)
       await f.bind()
       const started = Promise.withResolvers()
-      const released = Promise.withResolvers()
+      // A resumed HTTP turn can finish before the WS close reaches the gateway.
+      // Match each outcome to its own lease, regardless of notification order.
+      const releases = new Map()
       const sessions = []
       const runtime = createMockSchedulerRuntime({
         projectRoot: f.root, sessionGate: true,
-        onAcquire: ({ params }) => sessions.push([params.sessionId, params.isEphemeralProbe]),
-        onRelease: ({ payload }) => released.resolve(payload),
+        onAcquire: ({ rec, params }) => {
+          sessions.push([params.sessionId, params.isEphemeralProbe])
+          releases.set(rec.leaseId, Promise.withResolvers())
+        },
+        onRelease: ({ leaseId, payload }) => releases.get(leaseId).resolve(payload.outcome),
       })
       const host = await listenGateway(t, f, { schedulerRuntime: runtime })
       f.setInference((_body, _slot, init) => {
@@ -3268,7 +3277,7 @@ for (const transport of ['http', 'websocket']) {
       }
       f.setInference(() => sse([completion('continued')]))
       const resumed = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }) })
-      assert.equal((await released.promise).outcome, 'aborted')
+      assert.deepEqual(await Promise.all([...releases.values()].map((item) => item.promise)), ['aborted', 'ok'])
       assert.equal((await resumed.json()).id, 'continued')
       assert.deepEqual(sessions, [['same-siwc-session', false], ['same-siwc-session', false]])
       assert.equal(runtime.activeLeases.size, 0)
@@ -4371,4 +4380,245 @@ test('d7f2f0337 a local SIWC interrupt resumes input only on its own connection'
       [[false, true], 'previous_response_id', true, key],
     ],
   })
+})
+
+test('native and SIWC effort updates follow the current credential and refreshed model catalog', async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  const flag = 'supports_reasoning_effort_updates'
+  const source = { ...listedModel(model), [flag]: true }
+  const account = readCodexAccounts(f.root, id)[0]
+  saveNativePersistentCatalog(f.root, id, account.access_token, [
+    { id: model, catalog: sanitizeCodexCatalogMetadata(source) },
+  ])
+  const menu = () => codexClientCatalog({ data: [{ id: model, family: 'codex' }] }, {
+    slots: [{ ...listVms(f.root)[0], nativePersistentModels: nativePersistentModels(f.root, id) }],
+    clientVersion: '0.177.3',
+  }).models[0]
+  assert.equal(menu()[flag], true)
+  assert.ok(!menu().supported_reasoning_levels.some((l) => l.effort === 'persistent'))
+  writeCodexAccounts(f.root, id, [{ ...account, access_token: 'replacement' }])
+  assert.equal(menu()[flag], false)
+  f.setCatalog(() => jsonResponse({ models: [source] }))
+  await f.bind()
+  assert.equal(menu()[flag], true)
+  f.setCatalog(() => jsonResponse({ models: [{ ...source, [flag]: false }] }))
+  await f.siwc.refreshModels(id)
+  assert.equal(menu()[flag], false)
+})
+
+test('SIWC renewal is shared within a binding, never across a rebind', { timeout: 5000 }, async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  await f.bind()
+  const started = Promise.withResolvers()
+  const old = Promise.withResolvers()
+  const fresh = Promise.withResolvers()
+  const freshStarted = Promise.withResolvers()
+  f.setRefresh(() => { started.resolve(); return old.promise })
+  f.addTime(58 * 60_000)
+  const first = f.siwc.renew(id)
+  await started.promise
+  await f.bind()
+  const rebound = f.siwc.read(id)
+  f.setRefresh(() => { freshStarted.resolve(); return fresh.promise })
+  f.addTime(61 * 60_000)
+  const second = f.siwc.renew(id)
+  try {
+    assert.notEqual(first, second)
+    await freshStarted.promise
+    assert.equal(renewalHits(f).length, 2)
+    old.resolve(jsonResponse({ error: 'invalid_grant' }, 400))
+    await first
+    assert.equal(f.siwc.renew(id), second)
+    assert.equal(f.siwc.read(id).state, 'refresh_pending')
+  } finally {
+    old.resolve(jsonResponse({ error: 'invalid_grant' }, 400))
+    fresh.resolve(jsonResponse({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600, scope }))
+    await Promise.all([first, second])
+  }
+  assert.equal(f.siwc.read(id).revision, rebound.revision)
+  assert.equal(f.siwc.read(id).access_token, 'new-access')
+  assert.equal(f.siwc.view(id).status, 'ready')
+})
+
+test('switching off SIWC during renewal preserves a rotated grant without re-enabling the slot', async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  await f.bind()
+  const started = Promise.withResolvers()
+  const reply = Promise.withResolvers()
+  f.setRefresh(() => { started.resolve(); return reply.promise })
+  f.addTime(61 * 60_000)
+  const pending = f.siwc.access(id)
+  await started.promise
+  await f.siwc.setEnabled(id, false)
+  reply.resolve(jsonResponse({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600, scope }))
+  await assert.rejects(pending, { code: 'siwc_reauth_required' })
+  assert.equal(f.siwc.view(id).enabled, false)
+  assert.equal(f.siwc.read(id).refresh_token, 'new-refresh')
+  await f.siwc.setEnabled(id, true)
+  assert.equal((await f.siwc.access(id)).access_token, 'new-access')
+  assert.equal(renewalHits(f).length, 1)
+})
+
+test('rebinding clears a failed SIWC grant in scheduler and panel without resetting other account restrictions', async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  const observed = []
+  f.siwc.onBindingChanged = (_, view) => observed.push(view.status)
+  await f.bind()
+  f.addTime(58 * 60_000)
+  f.setRefresh(() => jsonResponse({ error: 'invalid_grant' }, 400))
+  await f.siwc.renew(id)
+  assert.equal(observed.at(-1), 'reauth_required')
+  const stale = f.siwc.read(id)
+  const context = captureOpenaiAuth(f.root, id)
+  recordOpenaiAuthResult(context, { status: 401, source: 'inference' })
+  const nativeBlock = readOpenaiAuthBlock(f.root, id)
+  assert.ok(nativeBlock)
+  const hold = holdOpenAIAccount(id, { reason: 'siwc_rate_limited', until: Date.now() + 120_000 })
+  await f.bind()
+  await f.siwc.rejectAccess(id, stale)
+  const binding = listVms(f.root)[0].codex_siwc
+  assert.equal(observed.at(-1), 'ready')
+  assert.equal(binding.status, 'ready')
+  assert.equal(binding.last_refresh_error, undefined)
+  assert.equal(f.siwc.read(id).access_rejected, false)
+  assert.deepEqual(readOpenaiAuthBlock(f.root, id), nativeBlock)
+  assert.deepEqual(openAIAccountHold(id), hold)
+})
+
+test('SIWC keeps the active effort across Astra model switches, compaction, tool results and branches', {
+  timeout: 10000,
+}, async (t) => {
+  const newer = 'gpt-6.3-astra'
+  const older = 'gpt-6.2-astra'
+  const f = fixture(t)
+  const update = (effort) => ({ type: 'configuration_update', reasoning: { effort } })
+  const message = (content) => ({ type: 'message', role: 'user', content })
+  const compact = { type: 'compaction', encrypted_content: 'compacted-history' }
+  const task = { type: 'function_call', name: 'lookup', call_id: 'fc_test', arguments: '{}' }
+  const result = { type: 'function_call_output', call_id: task.call_id, output: 'tool result' }
+  f.setCatalog(() => jsonResponse({ models: [
+    { ...persistentModel(newer), supports_reasoning_effort_updates: true },
+    { ...listedModel(older), supports_reasoning_effort_updates: true,
+      supported_reasoning_levels: [{ effort: 'high' }, { effort: 'max' }] },
+  ] }))
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (wire, i) => {
+    const end = completion('switch_' + i)
+    end.response.model = wire.model
+    if (i === 1) end.response.output = [task]
+    return [end]
+  })
+  const logs = []
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', logs }))
+  async function send(body, effort) {
+    const event = (await wsTurn(client, body)).at(-1)
+    assert.equal(event.type, 'response.completed', JSON.stringify(event))
+    const { wire } = upstream.requests.at(-1)
+    assert.equal(wire.model, body.model)
+    assert.equal(wire.reasoning.effort, effort)
+    assert.ok(wire.input.every((item) => item.type !== 'configuration_update'))
+    assert.equal(logs.at(-1).actual_reasoning_effort, effort)
+    assert.equal(logs.at(-1).reasoning_effort, effort === 'disabled' ? 'persistent' : effort)
+    return wire
+  }
+  try {
+    await send({
+      model: newer, prompt_cache_key: 'stable', reasoning: { effort: 'xhigh', context: 'all_turns' },
+      input: [compact, update('disabled'), message('begin')],
+    }, 'disabled')
+    const down = await send({
+      model: older, previous_response_id: 'switch_1', input: [result, update('max'), update(' ')],
+    }, 'max')
+    assert.equal(down.previous_response_id, undefined)
+    assert.deepEqual(down.input, [compact, message('begin'), task, result])
+    const plain = await send({ model: older, previous_response_id: 'switch_2', input: 'follow-up' }, 'max')
+    assert.equal(plain.previous_response_id, 'switch_2')
+    const invalid = await wsTurn(client, { model: older, previous_response_id: 'switch_3', input: [update('disabled')] })
+    assert.equal(invalid.at(-1).error.code, 'model_persistent_unavailable')
+    assert.equal(upstream.requests.length, 3)
+    const back = await send({
+      model: newer, previous_response_id: 'switch_3', input: [update('disabled'), message('resume')],
+    }, 'disabled')
+    assert.equal(back.previous_response_id, undefined)
+    assert.equal(back.reasoning.context, 'all_turns')
+    assert.deepEqual(back.input[0], compact)
+    const branch = await send({ model: newer, previous_response_id: 'switch_1', input: [result] }, 'disabled')
+    assert.equal(branch.previous_response_id, undefined)
+    assert.deepEqual(branch.input, down.input)
+    assert.ok(upstream.requests.every(({ wire }) => wire.prompt_cache_key === down.prompt_cache_key))
+    assert.equal(upstream.requests.length, 5)
+  } finally {
+    client.terminate()
+  }
+})
+
+test('native OAuth forwards the complete cross-model timeline and checks Persistent on the last update', async (t) => {
+  const f = fixture(t)
+  const older = 'gpt-6.2-astra'
+  const account = readCodexAccounts(f.root, f.vm.id)[0]
+  saveNativePersistentCatalog(f.root, f.vm.id, account.access_token, [
+    { id: older, catalog: sanitizeCodexCatalogMetadata({ ...listedModel(older), supports_reasoning_effort_updates: true }) },
+  ])
+  const input = [
+    { type: 'configuration_update', reasoning: { effort: 'disabled' } },
+    { type: 'message', role: 'user', content: 'prior task' },
+    { type: 'configuration_update', reasoning: { effort: 'high' } },
+  ]
+  const sent = []
+  const native = async ({ envelope }) => {
+    sent.push(envelope.body.input)
+    return { ok: true, status: 200, body: { ...completion().response, model: older } }
+  }
+  const body = { model: older, stream: false, input }
+  const ok = await infer(f, 'openai.responses', body, { native })
+  assert.equal(ok.status, 200, JSON.stringify(ok.payload))
+  assert.equal(ok.logBag.actual_reasoning_effort, 'high')
+  assert.deepEqual(sent, [input])
+  const denied = await infer(f, 'openai.responses', { ...body, input: [...input, input[0]] }, { native })
+  assert.equal(denied.payload.error.code, 'model_persistent_unavailable')
+  assert.equal(sent.length, 1)
+})
+
+test('Rust scheduler inventory switches credential readiness immediately on SIWC rejection, rebind and disable', {
+  skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
+}, async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  await f.bind()
+  const rt = rustScheduler(f)
+  f.siwc.onBindingChanged = (slot, binding) => rt.updateSiwcBinding(slot, binding)
+  const checkInventory = async (ready) => {
+    const current = rt.inventoryVms.find((vm) => vm.id === id)
+    const panel = listVms(f.root).find((vm) => vm.id === id)
+    for (const key of ['has_token', 'has_refresh', 'expires_at', 'auth_block', 'schedulable']) {
+      assert.deepEqual(current[key], panel[key], key)
+    }
+    assert.equal(current.codex_siwc.status, panel.codex_siwc.status)
+    const selection = await rt.explainDispatch({
+      model, protocol: 'openai.responses', nodeTypes: ['codex_vm'], apiKeyKind: 'master',
+    })
+    assert.equal(selection.selected_node?.node_id === id, ready)
+  }
+  try {
+    await rt.start({ waitMs: 5000, startLoops: false })
+    f.addTime(58 * 60_000)
+    f.setRefresh(() => jsonResponse({ error: 'invalid_grant' }, 400))
+    await f.siwc.renew(id)
+    await checkInventory(false)
+    await f.bind()
+    await checkInventory(true)
+    recordOpenaiAuthResult(captureOpenaiAuth(f.root, id), { status: 401, source: 'inference' })
+    await f.siwc.setEnabled(id, false)
+    await checkInventory(false)
+    assert.ok(rt.inventoryVms[0].auth_block)
+    await f.siwc.setEnabled(id, true)
+    await checkInventory(true)
+    assert.equal(rt.inventoryVms[0].auth_block, null)
+  } finally {
+    await rt.shutdown({ drain: false, stopProcess: true })
+  }
 })

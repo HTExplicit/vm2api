@@ -188,7 +188,10 @@ export function sanitizeCodexCatalogMetadata(row = {}, { siwc = false } = {}) {
   if (['tokens', 'bytes'].includes(row.truncation_policy?.mode) && positiveInt(row.truncation_policy.limit)) {
     out.truncation_policy = { mode: row.truncation_policy.mode, limit: row.truncation_policy.limit }
   }
-  for (const key of ['supports_search_tool', 'supports_parallel_tool_calls', 'supported_in_api', 'support_verbosity']) {
+  for (const key of [
+    'supports_search_tool', 'supports_parallel_tool_calls', 'supports_reasoning_effort_updates',
+    'supported_in_api', 'support_verbosity',
+  ]) {
     put(key, typeof row[key] === 'boolean' ? row[key] : undefined)
   }
   return out

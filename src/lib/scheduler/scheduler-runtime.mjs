@@ -2487,13 +2487,28 @@ export class SchedulerRuntime {
     const nodeKey = formatNodeKey('codex_vm', vmId)
     const entry = this.#inventoryByKey.get(nodeKey)
     if (!entry) return
-    const enabled = entry.item.codex_siwc?.enabled === true
-    entry.item = { ...entry.item, codex_siwc: binding }
-    if (enabled === (binding?.enabled === true) || !this.ready) return
-    const caps = buildVmRuntimeCapabilities(entry.item, {
-      projectRoot: this.#cfg?.paths?.project || '', routing: this.#getRoutingConfig(),
-    })
-    this.enqueueTelemetry([{ node_key: nodeKey, runtime_capabilities: caps }])
+    const previous = entry.item
+    const enabled = binding?.enabled === true
+    const switched = (previous.codex_siwc?.enabled === true) !== enabled
+    // Admission also reads the active credential's top-level fields. Switching
+    // back to ordinary OAuth must restore its own expiry and auth verdict.
+    let active = enabled ? binding : previous
+    if (switched && !enabled) active = this.#getVms()?.find((vm) => vm?.id === vmId)
+    entry.item = {
+      ...previous,
+      codex_siwc: binding,
+      has_token: active?.has_token === true,
+      has_refresh: active?.has_refresh === true,
+      expires_at: active?.expires_at ?? null,
+      auth_block: enabled ? null : active?.auth_block ?? null,
+    }
+    if (!this.ready || (!switched && isCodexSlotReady(previous) === isCodexSlotReady(entry.item))) return
+    // Apply the usual scheduling gates, but send only this slot's readiness
+    // and capabilities. An embedded scheduler may own periodic full updates.
+    const live = this.buildTelemetryBatch().find((update) => update.node_key === nodeKey)
+    if (!live) return
+    const { schedulable, unschedulable_reason, runtime_capabilities } = live
+    this.enqueueTelemetry([{ node_key: nodeKey, schedulable, unschedulable_reason, runtime_capabilities }])
     return this.#client.flushTelemetry().catch((err) => this.#onError?.(err, { phase: 'siwc_binding' }))
   }
 
