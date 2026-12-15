@@ -1,0 +1,67 @@
+
+; Linux stat identity in exact integer fields. Equal signatures do not imply
+; equal bytes. Cached text follows the same contract as the original string
+; tuple. Startup guards and read-modify-write paths still use fresh bytes.
+(set-logic QF_LIA)
+(declare-const device Int)
+(declare-const inode Int)
+(declare-const size Int)
+(declare-const modified Int)
+(declare-const changed Int)
+(declare-const oldDev Int)
+(declare-const oldIno Int)
+(declare-const oldSize Int)
+(declare-const oldMod Int)
+(declare-const oldChange Int)
+(declare-const cached Bool)
+(declare-const exists Bool)
+(declare-const enabled Bool)
+(declare-const sameBytes Bool)
+(define-fun identity () Bool
+  (and (= device oldDev) (= inode oldIno) (= size oldSize)
+       (= modified oldMod) (= changed oldChange)))
+(define-fun hit () Bool (and cached enabled exists identity))
+
+(echo "01 Never reuse an absent file or a disabled cache entry")
+(push)
+(assert (and hit (or (not enabled) (not exists))))
+(check-sat)
+(pop)
+
+(echo "02 Restoring mtime and size is insufficient when ctime changes")
+(push)
+(assert (and hit (distinct changed oldChange)))
+(check-sat)
+(pop)
+
+(echo "03 An atomic replacement on another inode invalidates the entry")
+(push)
+(assert (and hit (distinct inode oldIno)))
+(check-sat)
+(pop)
+
+(echo "04 Device and size differences cannot be hidden by timestamps")
+(push)
+(assert (and hit (or (distinct size oldSize) (distinct device oldDev))))
+(check-sat)
+(pop)
+
+(echo "05 Live identical metadata and an enabled cached entry hit")
+(push)
+(assert (and identity cached exists enabled (not hit)))
+(check-sat)
+(pop)
+
+(echo "06 A shortened key ignoring ctime misses a change")
+(push)
+(assert (and (= device oldDev) (= inode oldIno) (= size oldSize) (= modified oldMod) (distinct changed oldChange) cached enabled exists (not hit)))
+(check-sat)
+(get-value (oldChange changed hit))
+(pop)
+
+(echo "07 A stat signature alone cannot establish byte equality")
+(push)
+(assert (and hit (not sameBytes)))
+(check-sat)
+(get-value (sameBytes cached identity hit))
+(pop)

@@ -185,8 +185,9 @@ const UNCERTAIN_SUBMIT_CODES = new Set([
 export function geminiMaintenanceCodeLabel(
   code?: string | null
 ): string | null {
-  if (!code) return null
-  return MAINTENANCE_ERROR_LABELS[code] || null
+  return code && Object.prototype.hasOwnProperty.call(MAINTENANCE_ERROR_LABELS, code)
+    ? MAINTENANCE_ERROR_LABELS[code]
+    : null
 }
 
 export function geminiMaintenanceErrorMessage(code?: string | null) {

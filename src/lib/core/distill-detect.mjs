@@ -73,11 +73,12 @@ function factoryRules() {
 export const DEFAULT_DISTILL_RULES = factoryRules()
 
 export function normalizeText(s) {
+  // A lone ASCII space is already canonical. Replace every other internal whitespace run.
   return String(s || '')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .replace(/\\\s+/g, '\\')
     .trim()
+    .toLowerCase()
+    .replace(/ \s+|[^\S ]\s*/g, ' ')
+    .replace(/\\ /g, '\\')
 }
 
 function contentToText(content) {

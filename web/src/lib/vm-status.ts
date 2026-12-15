@@ -1,7 +1,7 @@
 import type { MainPoolKind, PoolAvailabilityState } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
-import { fmtExpiresAt, pct } from '@/lib/format'
+import { fmtExpiresAt, formatHostPort, pct } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
 import {
   verdictPrimaryView,
@@ -1362,13 +1362,7 @@ export function proxyHostLabel(
       )
     )
   }
-  if (proxy.host) {
-    const host =
-      proxy.host.includes(':') && !proxy.host.startsWith('[')
-        ? `[${proxy.host}]`
-        : proxy.host
-    return `${host}${proxy.port != null ? `:${proxy.port}` : ''}`
-  }
+  if (proxy.host) return formatHostPort(proxy.host, proxy.port)
   return proxy.id || '—'
 }
 

@@ -12,7 +12,7 @@ import { runtimePatch } from '../../src/lib/vm/vm-runtime.mjs'
 import { getVm, listVms, patchVmRecord, persistCodexUsage, summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 import { persistCodexCredentialState, persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
 import { CodexRuntimeStore, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   AccountRuntimeRepo,
   listAllSnapshotsAsync,
@@ -221,14 +221,8 @@ test('power-on preserves a verified memory raise made while boot readiness is pe
 })
 
 test('AccountRuntimeRepo.schedulingSnapshot uses PK-indexed subqueries (no COALESCE/json_each) and matches async PG loaders', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-snap-idx-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
-  t.after(() => {
-    try {
-      db.close()
-    } catch {}
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'runtime_snapshot' })
+  t.after(close)
 
   const executedSql = []
   const origPrepare = db.prepare.bind(db)
@@ -315,50 +309,39 @@ test('AccountRuntimeRepo.schedulingSnapshot uses PK-indexed subqueries (no COALE
 
   // Every schedulingSnapshot query must avoid COALESCE/json_each full-table scan patterns and omit credentials
   assert.equal(executedSql.length, 2)
-  for (const sql of executedSql) {
-    assert.equal(/COALESCE\s*\(\s*a\.id/i.test(sql), false, `must not filter on COALESCE(a.id, ...): ${sql}`)
-    assert.equal(/json_each/i.test(sql), false, `must not use json_each: ${sql}`)
-    assert.equal(/credentials|access_token|refresh_token/i.test(sql), false, `must omit credential columns: ${sql}`)
-    assert.match(sql, /FROM accounts WHERE id\b/i)
-    assert.match(sql, /FROM account_runtime WHERE account_id\b/i)
-    const qCount = (sql.match(/\?/g) || []).length
-    const plan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array(qCount).fill('acc-both'))
-    const planText = plan.map((r) => r.detail || '').join('\n')
-    assert.equal(
-      /SCAN accounts\b|SCAN account_runtime\b/i.test(planText),
-      false,
-      `unexpected full table scan: ${planText}`,
-    )
+  // The fixture has three IDs. Ask PG to show the index paths available to both filtered reads.
+  db.exec('BEGIN')
+  try {
+    db.exec('SET LOCAL enable_seqscan = off')
+    for (const sql of executedSql) {
+      assert.equal(/COALESCE\s*\(\s*a\.id/i.test(sql), false, `must not filter on COALESCE(a.id, ...): ${sql}`)
+      assert.equal(/json_each/i.test(sql), false, `must not use json_each: ${sql}`)
+      assert.equal(/credentials|access_token|refresh_token/i.test(sql), false, `must omit credential columns: ${sql}`)
+      assert.match(sql, /FROM accounts WHERE id\b/i)
+      assert.match(sql, /FROM account_runtime WHERE account_id\b/i)
+      const qCount = (sql.match(/\?/g) || []).length
+      const plan = origPrepare(`EXPLAIN (COSTS OFF) ${sql}`).all(...Array(qCount).fill('acc-both'))
+      const text = plan.map((row) => row['QUERY PLAN']).join('\n')
+      assert.match(text, /\baccounts_pkey\b/)
+      assert.match(text, /\baccount_runtime_pkey\b/)
+      assert.doesNotMatch(text, /Seq Scan on (?:accounts|account_runtime)\b/)
+    }
+  } finally {
+    db.exec('ROLLBACK')
   }
 
   // listAllSnapshotsAsync & listAllVmsAsync run directly via async pgPool (0 sync db.prepare calls)
-  const rawSnapRows = origPrepare(
-    `SELECT a.id, a.vm_id, a.email, a.name, a.platform, a.type,
-            a.status, a.schedulable, a.priority, a.rate_multiplier, a.concurrency,
-            a.concurrency_override, a.max_rpm, a.rpm_override, a.requests,
-            a.tokens_in, a.tokens_out, a.cache_read_tokens, a.cache_creation_tokens,
-            a.extra, a.updated_at, a.load_factor, a.last_used_at, a.created_at,
-            a.temp_unschedulable_until, a.temp_unschedulable_reason, a.rate_limited_at,
-            a.rate_limit_reset_at, a.overload_until, a.session_window_start,
-            a.session_window_end, a.session_window_status,
-            r.account_id AS rt_account_id, r.vm_id AS rt_vm_id, r.status AS rt_status,
-            r.updated_at AS rt_updated_at, r.model_states_json, r.credential_generation,
-            r.refresh_status, r.worker_heartbeat_at, r.worker_status_json
-     FROM accounts a FULL JOIN account_runtime r ON r.account_id = a.id`,
-  ).all()
-  const rawVmRows = origPrepare('SELECT * FROM vms ORDER BY id').all()
   const pgQueries = []
-  const fakePgPool = {
-    async query(sql, params) {
-      pgQueries.push({ sql: String(sql), params })
-      if (/FROM vms\b/i.test(sql)) return { rows: rawVmRows }
-      return { rows: rawSnapRows }
+  const observedPool = {
+    query(sql, params) {
+      pgQueries.push({ sql, params })
+      return pgPool.query(sql, params)
     },
   }
 
   executedSql.length = 0
-  const asyncSnaps = await listAllSnapshotsAsync(fakePgPool)
-  const asyncVms = await listAllVmsAsync(fakePgPool)
+  const asyncSnaps = await listAllSnapshotsAsync(observedPool)
+  const asyncVms = await listAllVmsAsync(observedPool)
   assert.equal(executedSql.length, 0, 'async PG loaders must never touch sync db')
   assert.equal(pgQueries.length, 2)
   assert.equal(asyncSnaps.size, 3)
@@ -588,7 +571,7 @@ test('SchedulerRuntime 200-VM hot path: 0 Atomics.wait / 0 N+1 DB calls, shared 
   })
 
   // Build config snapshot (no DB pools query needed; swallow safe fallback if getDb throws)
-  runtime.buildConfigSnapshot({ configVersion: 1 })
+  const config = runtime.buildConfigSnapshot({ configVersion: 1 })
   syncDbCalls = 0
   pgQueries.length = 0
 
@@ -609,20 +592,34 @@ test('SchedulerRuntime 200-VM hot path: 0 Atomics.wait / 0 N+1 DB calls, shared 
     2,
     '10 requests across 200 VMs must trigger only 1 cold async snapshot load (accounts+vms)',
   )
-  // Fable requests must exclude all 198 Pro VMs AND vm-000 (fable cooldown), leaving ONLY vm-001!
-  assert.deepEqual(acquiredReqs[0].api_key_scope.allowed_node_keys, ['claude_vm:vm-001'])
+  // Node excludes the live model cooldown. Rust applies the Max policy to the published tiers.
+  const candidates = acquiredReqs[0].api_key_scope.allowed_node_keys
+  assert.deepEqual(
+    candidates,
+    vms.slice(1).map((vm) => 'claude_vm:' + vm.id),
+  )
+  assert.equal(config.anthropic_quota.quota.fable_requires_max, true)
+  const maxNodes = config.nodes.filter((node) => node.plan_tier === 'max_5x').map((node) => node.node_key)
+  assert.deepEqual(maxNodes, ['claude_vm:vm-000', 'claude_vm:vm-001'])
+  assert.deepEqual(
+    candidates.filter((key) => maxNodes.includes(key)),
+    ['claude_vm:vm-001'],
+  )
   // Sonnet requests allow all 200 VMs (compact [] representation)
   assert.deepEqual(acquiredReqs[1].api_key_scope.allowed_node_keys, [])
 
-  // 2. pushTelemetryNow reuses warm L1 snapshot with 0 sync DB calls and evaluates account_disabled & quota_guard_stop!
+  // 2. Hard disables and the measured quota for Rust come from the same warm snapshot.
   await runtime.pushTelemetryNow()
   assert.equal(syncDbCalls, 0, 'pushTelemetryNow must execute 0 sync PgSyncDb calls')
   assert.equal(pgQueries.length, 2, 'pushTelemetryNow reuses fresh L1 snapshot with 0 extra PG queries')
   const teleByKey = new Map(pushedTelemetries[0].map((u) => [u.node_key, u]))
   assert.equal(teleByKey.get('claude_vm:vm-002').schedulable, false)
   assert.equal(teleByKey.get('claude_vm:vm-002').unschedulable_reason, 'account_disabled')
-  assert.equal(teleByKey.get('claude_vm:vm-003').schedulable, false)
-  assert.equal(teleByKey.get('claude_vm:vm-003').unschedulable_reason, 'quota_guard_stop')
+  const nearCap = teleByKey.get('claude_vm:vm-003')
+  assert.equal(nearCap.schedulable, true)
+  assert.equal(nearCap.quota_util_5h_pct, 98)
+  assert.equal(config.anthropic_quota.quota.exhaustion_guard, true)
+  assert.equal(config.anthropic_quota.quota.exhaustion_guard_stop, 0.95)
 
   // 3. drainPersistenceNow executes batched UNNEST queries asynchronously on pgPool with 0 sync DB calls
   pgQueries.length = 0
@@ -996,6 +993,7 @@ test('Phase B: CodexRuntimeStore PG async write-behind eliminates hot vm.json wr
             refresh_error_at: params[18][i],
             usage_updated_at: params[19][i],
             updated_at: params[20][i],
+            quota_sample_json: params[21][i],
           })
         }
         return { rows: [], rowCount: ids.length }
@@ -1144,9 +1142,18 @@ test('Phase B: CodexRuntimeStore PG async write-behind eliminates hot vm.json wr
   assert.equal(delRes.db_deleted, 1)
   const codexNode = synced.at(-1).config_snapshot.nodes.find((n) => n.node_key === 'codex_vm:codex-01')
   assert.equal(codexNode?.plan_tier, 'pro')
-  assert.ok(codexNode?.temp_unschedulable_until_ms > now)
+  assert.deepEqual(synced.at(-1).config_snapshot.codex_quota, { limit_5h: 0.85, limit_7d: 0.9 })
+  assert.equal(codexNode.temp_unschedulable_until_ms, undefined)
   const codexTele = telemetries.at(-1).find((u) => u.node_key === 'codex_vm:codex-01')
-  assert.equal(codexTele?.schedulable, false)
   assert.equal(codexTele?.quota_util_5h_pct, 95)
-  assert.equal(codexTele?.temp_unschedulable_reason, 'quota_5h_local')
+  assert.equal(codexTele.temp_unschedulable_until_ms, 0)
+  assert.equal(codexTele.temp_unschedulable_reason, null)
+
+  const until = now + 60_000
+  store.patch('codex-01', null, { temp_unschedulable_until_ms: until, temp_unschedulable_reason: 'proxy_cooldown' })
+  const parked = rt.buildConfigSnapshot().nodes.find((n) => n.node_key === 'codex_vm:codex-01')
+  assert.equal(parked.temp_unschedulable_until_ms, until)
+  const update = rt.buildTelemetryBatch().find((n) => n.node_key === 'codex_vm:codex-01')
+  assert.equal(update.schedulable, false)
+  assert.equal(update.temp_unschedulable_reason, 'proxy_cooldown')
 })

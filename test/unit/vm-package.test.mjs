@@ -1,6 +1,7 @@
 import '../fixtures/kin-computer-test-env.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fc from 'fast-check'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -81,7 +82,11 @@ function claudePackage(id, token = 'sk-ant-oat01-PACKAGE') {
   })
 }
 
-function makeHandler(project, body, { pool, role = 'admin', panelUsers = null, codexKernelOps = null } = {}) {
+function makeHandler(
+  project,
+  body,
+  { pool, role = 'admin', panelUsers = null, codexKernelOps = null, readBody = async () => body } = {},
+) {
   const response = {}
   const handlePanel = createPanelHandler({
     cfg: { paths: { project } },
@@ -105,7 +110,7 @@ function makeHandler(project, body, { pool, role = 'admin', panelUsers = null, c
       response.body = payload
       return true
     },
-    readBody: async () => body,
+    readBody,
   })
   return { handlePanel, response }
 }
@@ -324,24 +329,61 @@ test('user cannot download a package and cannot import past the create quota', a
   assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-other.json')), false)
 })
 
+// 09d9e9b9ef: package import is denied before reading the document or consulting the tenant's create quota.
 test('tenant package imports are forbidden before proxy or credential processing', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-tenant-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  t.after(() => fs.rmSync(root, { recursive: true }))
   const pool = await makePool(t)
-  const panelUsers = { getById: () => ({ vm_create_quota: 5 }) }
   pool.ensureSocks({ host: '10.2.2.2', port: 1080, username: 'alice', password: 's3cret' })
-  const local = claudePackage('vm-t-local')
-  local.proxy = { kind: 'local' }
-  const own = claudePackage('vm-t-own')
-  own.proxy = { host: '10.3.3.3', port: 1080, username: 'bob', password: 'pw' }
-  own.vm.seed_policy = { extra_env: { HTTP_PROXY: 'http://attacker:1' } }
-  for (const doc of [local, claudePackage('vm-t-taken'), own, claudePackage('package')]) {
-    const handler = makeHandler(root, doc, { pool, role: 'user', panelUsers })
-    await handler.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
-    assert.equal(handler.response.status, 403)
-    assert.equal(handler.response.body.error.code, 'forbidden')
-    assert.equal(fs.existsSync(path.join(root, 'vms', `${doc.vm.id}.json`)), false)
-  }
+  const ids = fc.oneof(fc.constant('package'), fc.stringMatching(/^vm-[a-z]{1,8}$/))
+  const local = { kind: 'local' }
+  const bound = claudePackage('example').proxy
+  const own = { host: '10.3.3.3', port: 1080, username: 'bob', password: 'pw' }
+  const quotas = fc.integer({ min: 0, max: 50 })
+  await fc.assert(
+    fc.asyncProperty(
+      ids,
+      fc.constantFrom(local, bound, own),
+      fc.boolean(),
+      quotas,
+      async (id, proxy, seeded, quota) => {
+        const doc = claudePackage(id)
+        doc.proxy = proxy
+        if (seeded) doc.vm.seed_policy = { extra_env: { HTTP_PROXY: 'http://fixture.invalid' } }
+        let bodyReads = 0
+        let quotaReads = 0
+        const handler = makeHandler(root, doc, {
+          pool,
+          role: 'user',
+          async readBody() {
+            bodyReads++
+            return doc
+          },
+          panelUsers: {
+            getById() {
+              quotaReads++
+              return { vm_create_quota: quota }
+            },
+          },
+        })
+        await handler.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+        assert.equal(handler.response.status, 403)
+        assert.equal(handler.response.body.error.code, 'forbidden')
+        assert.deepEqual([bodyReads, quotaReads], [0, 0])
+        assert.equal(fs.existsSync(path.join(root, 'vms', id + '.json')), false)
+      },
+    ),
+    {
+      seed: 9291,
+      numRuns: 64,
+      examples: [
+        ['vm-t-local', local, false, 5],
+        ['vm-t-taken', bound, false, 5],
+        ['vm-t-own', own, true, 5],
+        ['package', bound, false, 5],
+      ],
+    },
+  )
 })
 
 test('admin export returns the SOCKS password', async (t) => {

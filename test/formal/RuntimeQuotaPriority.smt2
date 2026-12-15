@@ -1,0 +1,73 @@
+; One local percentage threshold. This excludes hard provider restrictions,
+; credit overrides and other gates. A published runtime observation takes
+; precedence over edits to the static slot file. Reset values are 0 (missing)
+; or epoch milliseconds. Comparison uses inclusive integer percentage points.
+; This describes the inputs to the gate, not network or clock synchronization.
+(set-logic QF_LIA)
+(declare-const now Int)
+(declare-const threshold Int)
+(declare-const liveUsed Int)
+(declare-const diskUsed Int)
+(declare-const liveReset Int)
+(declare-const diskReset Int)
+(declare-const published Bool)
+(assert (and (> now 0) (> threshold 0) (<= threshold 100)
+  (>= liveUsed 0) (< liveUsed 100) (>= diskUsed 0) (< diskUsed 100)
+  (>= liveReset 0) (>= diskReset 0)))
+(define-fun used () Int (ite published liveUsed diskUsed))
+(define-fun reset () Int (ite published liveReset diskReset))
+(define-fun gate ((u Int) (r Int)) Bool
+  (and (>= u threshold) (or (= r 0) (> r now))))
+(define-fun rejected () Bool (gate used reset))
+(define-fun until () Int (ite (and rejected (> reset now)) reset 0))
+
+(echo "01 Live gate ignores stale static percentages and expiry")
+(push)
+(assert (and published (distinct rejected (gate liveUsed liveReset))))
+(check-sat)
+(pop)
+
+(echo "02 Before a runtime observation the static sample is authoritative")
+(push)
+(assert (and (not published) (distinct rejected (gate diskUsed diskReset))))
+(check-sat)
+(pop)
+
+(echo "03 An observation without a reset cannot invent a deadline")
+(push)
+(assert (and (= reset 0) (distinct until 0)))
+(check-sat)
+(pop)
+
+(echo "04 A past reset is ignored even above a local limit")
+(push)
+(assert (and (> reset 0) (<= reset now) rejected))
+(check-sat)
+(pop)
+
+(echo "05 A positive deadline is exactly the selected future reset")
+(push)
+(assert (and (> until 0) (or (not rejected) (<= until now) (distinct until reset))))
+(check-sat)
+(pop)
+
+(echo "06 Clearing a file-only reset does not clear a live expiry")
+(push)
+(assert (and published (= diskReset 0) (= threshold 90) (= liveUsed 95) (= diskUsed liveUsed) (> until 0)))
+(check-sat)
+(get-value (published now threshold liveUsed diskReset liveReset until))
+(pop)
+
+(echo "07 A local restriction without an expiry may still reject a request")
+(push)
+(assert (and (= reset 0) rejected (= until 0)))
+(check-sat)
+(get-value (threshold used reset rejected until))
+(pop)
+
+(echo "08 A stale high static value need not block a live lower value")
+(push)
+(assert (and published (gate diskUsed diskReset) (not rejected) (< liveUsed threshold)))
+(check-sat)
+(get-value (liveUsed diskUsed threshold liveReset diskReset now))
+(pop)

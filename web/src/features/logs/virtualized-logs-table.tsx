@@ -35,7 +35,7 @@ import type { LogsTableColumn } from './column-visibility'
 import { CostTooltipContent } from './cost-tooltip'
 import {
   RequestResponseModelDisplay,
-  StatusBadge,
+  LogStatusBadge,
   ThinkingEffortBadge,
   ThinkingEffortDisplay,
 } from './log-cells'
@@ -649,16 +649,7 @@ function LogRow({
           onClick={() => onOpenDetail(row)}
         >
           <span className='flex max-w-full items-center gap-1.5'>
-          <StatusBadge
-            statusCode={row.statusCode}
-            finalState={row.finalState}
-            errorCode={row.errorCode}
-            errorClass={row.errorClass}
-            errorLabel={row.errorLabel}
-            inFlight={inFlight}
-            livePhase={live?.phase}
-            attemptCount={live?.attemptCount}
-          />
+          <LogStatusBadge row={row} live={live} />
             {inlineError ? (
               <span
                 className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'
@@ -748,15 +739,7 @@ function MobileLogRow({
     >
       <div className='flex min-w-0 items-center justify-between gap-2'>
         <div className='flex min-w-0 flex-1 items-center gap-1.5'>
-          <StatusBadge
-            statusCode={row.statusCode}
-            finalState={row.finalState}
-            errorCode={row.errorCode}
-            errorLabel={row.errorLabel}
-            inFlight={inFlight}
-            livePhase={live?.phase}
-            attemptCount={live?.attemptCount}
-          />
+          <LogStatusBadge row={row} live={live} />
           {inlineError ? (
             <span
               className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'

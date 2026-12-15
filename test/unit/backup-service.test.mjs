@@ -933,3 +933,24 @@ test('VmsRepo strips nested Codex secrets, keeps has_access/has_refresh flags, a
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('retention keeps the last two completed archives through a clock rollback', async (t) => {
+  const { root, svc } = await setupBackupEnv(t)
+  process.env.KIN_BACKUP_RETENTION = '2'
+  seedVm(root)
+  const base = Date.UTC(2026, 6, 1)
+  t.mock.timers.enable({ apis: ['Date'], now: base })
+  const created = []
+  for (const delta of [0, 4000, 3000, 5000]) {
+    t.mock.timers.setTime(base + delta)
+    created.push(await svc.createBackup({ kind: 'manual' }))
+  }
+  const remaining = await svc.listAsync()
+  const positions = remaining.map((row) => created.findIndex((record) => record.id === row.id))
+  const files = created.map((record) => fs.existsSync(record.file_path))
+  t.diagnostic(
+    JSON.stringify({ retained: positions, files, offsets: created.map((r) => Date.parse(r.created_at) - base) }),
+  )
+  assert.deepEqual(positions, [3, 2])
+  assert.deepEqual(files, [false, false, true, true])
+})

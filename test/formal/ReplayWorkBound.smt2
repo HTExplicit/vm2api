@@ -1,0 +1,56 @@
+; Potential argument for an ordered suffix. The stack starts with all
+; remaining terminal items. Each accepted item adds one unit of potential.
+; A pop irreversibly moves one element into the emitted prefix. Sorting and
+; the separately handled legacy prefix are outside this bound.
+(set-logic QF_LIA)
+(declare-const initial Int)
+(declare-const processed Int)
+(declare-const accepted Int)
+(declare-const emitted Int)
+(declare-const remaining Int)
+(declare-const copies Int)
+(declare-const skip Bool)
+(assert (and (>= initial 0) (>= processed 0) (<= 0 accepted) (<= accepted processed)
+             (>= emitted 0) (>= remaining 0) (= (+ emitted remaining) (+ initial accepted))
+             (<= 0 copies) (<= copies remaining)))
+(define-fun width () Int (ite skip 0 1))
+(define-fun next-emitted () Int (+ emitted copies))
+(define-fun next-remaining () Int (+ (- remaining copies) width))
+(define-fun next-accepted () Int (+ accepted width))
+
+(echo "01 The stack never underflows")
+(push)
+(assert (< next-remaining 0))
+(check-sat)
+(pop)
+
+(echo "02 Every accepted item adds exactly one unit of potential")
+(push)
+(assert (distinct (+ next-emitted next-remaining) (+ initial next-accepted)))
+(check-sat)
+(pop)
+
+(echo "03 The emitted prefix and final drain together stay linear in the input")
+(push)
+(assert (> (+ next-emitted next-remaining) (+ initial processed 1)))
+(check-sat)
+(pop)
+
+(echo "04 Skipping an alias never adds a new item")
+(push)
+(assert (and skip (distinct next-accepted accepted)))
+(check-sat)
+(pop)
+
+(echo "05 An insertion cannot be counted twice")
+(push)
+(assert (> next-accepted (+ processed 1)))
+(check-sat)
+(pop)
+
+(echo "06 Copying a nonempty suffix at every insertion violates the linear bound even at four rows")
+(push)
+(assert (and (= initial 4) (= processed 4) (= emitted 0) (= accepted 4) (> 16 (+ initial processed))))
+(check-sat)
+(get-value (initial processed accepted remaining))
+(pop)

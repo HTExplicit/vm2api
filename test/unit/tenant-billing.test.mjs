@@ -133,10 +133,13 @@ test('billingStats and billingStatsAsync push aligned windows and healthBuckets 
   ]
 
   const executedSql = []
+  const groupedHealth = []
   const origReadRowsAsync = logs._readRowsAsync.bind(logs)
   logs._readRowsAsync = async (sql, params = []) => {
     executedSql.push(String(sql))
-    return origReadRowsAsync(sql, params)
+    const rows = await origReadRowsAsync(sql, params)
+    if (/\bAS slot_idx\b/i.test(sql)) groupedHealth.push({ sql, params, rows })
+    return rows
   }
 
   const syncStats = logs.billingStats({ now, accountWindows })
@@ -148,11 +151,25 @@ test('billingStats and billingStatsAsync push aligned windows and healthBuckets 
     usageLogQueries.every((s) => /\bGROUP BY\b/i.test(s)),
     'every usage_logs query in billingStatsAsync must aggregate in SQL (zero raw event streaming)',
   )
-  assert.ok(
-    usageLogQueries.some(
-      (s) => /EXTRACT\(EPOCH FROM created_at::timestamptz\)/i.test(s) && /GROUP BY 1, 2, 3/i.test(s),
-    ),
-    'PG18 healthBuckets must bucket 30m slots directly in SQL',
+  assert.equal(groupedHealth.length, 1)
+  const [health] = groupedHealth
+  assert.match(health.sql, /width_bucket\(created_at::timestamptz,/i)
+  assert.match(health.sql, /GROUP BY 1, 2, 3/i)
+  assert.deepEqual(health.params[0], [
+    ...Array.from({ length: 48 }, (_, i) => at(DAY - (i * H) / 2)),
+    '2026-11-20T12:00:00.000001Z',
+  ])
+  const counts = health.rows.map((r) => [Number(r.slot_idx), Number(r.success), Number(r.errors)])
+  assert.deepEqual(
+    counts.sort((a, b) => a[0] - b[0]),
+    [
+      [39, 1, 0],
+      [40, 1, 0],
+      [42, 1, 0],
+      [44, 1, 0],
+      [46, 1, 0],
+      [47, 0, 1],
+    ],
   )
 
   for (const stats of [syncStats, asyncStats]) {

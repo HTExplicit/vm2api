@@ -6,10 +6,10 @@ import path from 'node:path'
 import { once } from 'node:events'
 import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
-import { ProxyPool, isLocalForwarderHost } from '../../src/lib/vm/proxy-pool.mjs'
+import { isLocalForwarderHost } from '../../src/lib/vm/proxy-pool.mjs'
 import { createNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
 import { ANTHROPIC_PROBE_TARGET, probeAnthropicThroughProxy } from '../../src/lib/vm/proxy-anthropic-probe.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { makeDisabledProxyPool } from '../lib/proxy-pool.mjs'
 
 /**
  * A row on 127.0.0.1 is a local forwarder: its listener stays up while the node
@@ -31,16 +31,6 @@ function closeServer(t, server) {
     for (const socket of sockets) socket.destroy()
     return new Promise((resolve) => server.close(resolve))
   })
-}
-
-function makePool(t, options = {}) {
-  const pool = new ProxyPool({ db: openDatabase({ dbPath: ':memory:' }), ...options })
-  pool.updateConfig({ enabled: false })
-  t.after(() => {
-    pool.stopScheduler()
-    closeDatabase()
-  })
-  return pool
 }
 
 /** One SOCKS5 request: IPv4 (ATYP 1) or domain (ATYP 3). null until the whole frame is buffered. */
@@ -359,7 +349,7 @@ test('loopback rows classify as local forwarders, remote endpoints do not', () =
 })
 
 test('a forwarder whose upstream is dead fails the probe instead of reporting health', async (t) => {
-  const pool = makePool(t)
+  const pool = await makeDisabledProxyPool(t)
   const socks = await fakeSocks(t, { connect: () => CONNECT_REFUSED })
   const {
     items: [proxy],
@@ -378,7 +368,7 @@ test('a forwarder whose upstream is dead fails the probe instead of reporting he
 })
 
 test('a forwarder without a usable TLS tunnel falls back to DNS and reports tunnel latency', async (t) => {
-  const pool = makePool(t)
+  const pool = await makeDisabledProxyPool(t)
   const socks = await fakeSocks(t, { connect: () => CONNECT_OK })
   const {
     items: [proxy],
@@ -393,7 +383,7 @@ test('a forwarder without a usable TLS tunnel falls back to DNS and reports tunn
 })
 
 test('a forwarder that carries a real TLS handshake is healthy without DNS fallback', async (t) => {
-  const pool = makePool(t)
+  const pool = await makeDisabledProxyPool(t)
   const socks = await fakeTlsSocks(t)
   const {
     items: [proxy],
@@ -408,7 +398,7 @@ test('a forwarder that carries a real TLS handshake is healthy without DNS fallb
 })
 
 test('a lazy CONNECT success without tunnel data is not health', async (t) => {
-  const pool = makePool(t)
+  const pool = await makeDisabledProxyPool(t)
   pool.updateConfig({ probe_timeout_ms: 1000 })
   const socks = await fakeSocks(t, { tunnel: false })
   const {
@@ -424,7 +414,7 @@ test('a lazy CONNECT success without tunnel data is not health', async (t) => {
 })
 
 test('0xff is an auth mismatch, not health', async (t) => {
-  const pool = makePool(t)
+  const pool = await makeDisabledProxyPool(t)
   const socks = await fakeSocks(t, { greeting: [5, 0xff] })
   const {
     items: [proxy],
@@ -439,7 +429,7 @@ test('0xff is an auth mismatch, not health', async (t) => {
 })
 
 test('user/pass forwarders authenticate before the CONNECT verdict', async (t) => {
-  const pool = makePool(t)
+  const pool = await makeDisabledProxyPool(t)
   const socks = await fakeSocks(t, { greeting: [5, 2], connect: () => CONNECT_OK })
   const {
     items: [proxy],
@@ -461,8 +451,8 @@ test('user/pass forwarders authenticate before the CONNECT verdict', async (t) =
 const PROBE_TARGET = { host: 'localhost', port: 443 }
 const HEALTH_FIELDS = ['status', 'consecutive_failures', 'last_error', 'latency_ms', 'last_probe_at', 'enabled']
 
-function anthropicPool(t, extra = {}) {
-  const pool = makePool(t, { anthropicProbe: { target: PROBE_TARGET, ca: TLS_CERT }, ...extra })
+async function anthropicPool(t, extra = {}) {
+  const pool = await makeDisabledProxyPool(t, { anthropicProbe: { target: PROBE_TARGET, ca: TLS_CERT }, ...extra })
   pool.updateConfig({ probe_timeout_ms: 1500 })
   return pool
 }
@@ -480,7 +470,7 @@ test('the production probe target is api.anthropic.com:443', () => {
 test('SOCKS5: the proxy resolves the hostname (ATYP 3) and a verified TLS handshake succeeds', async (t) => {
   const server = await tlsServer(t)
   const socks = await fakeSocks(t, { bridgeTo: server.port })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://127.0.0.1:${socks.port}`)
@@ -501,7 +491,7 @@ test('SOCKS5: the proxy resolves the hostname (ATYP 3) and a verified TLS handsh
 
 test('SOCKS5: a CONNECT the proxy refuses is target_unreachable with the reply code', async (t) => {
   const socks = await fakeSocks(t, { connect: () => CONNECT_REFUSED })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://127.0.0.1:${socks.port}`)
@@ -520,7 +510,7 @@ test('SOCKS5: a tunnel that never answers the handshake is tls_timeout', async (
   // The proxy accepts the CONNECT, then nothing speaks TLS on the other side.
   const idle = await plainServer(t)
   const socks = await fakeSocks(t, { bridgeTo: idle.port })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   pool.updateConfig({ probe_timeout_ms: 1000 })
   const {
     items: [proxy],
@@ -534,7 +524,7 @@ test('SOCKS5: a tunnel that never answers the handshake is tls_timeout', async (
 
 test('SOCKS5: a proxy that never answers the greeting is timeout, not tls_timeout', async (t) => {
   const socks = await fakeSocks(t, { mute: true })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   pool.updateConfig({ probe_timeout_ms: 1000 })
   const {
     items: [proxy],
@@ -550,7 +540,7 @@ test('SOCKS5: a certificate the client does not trust is tls_cert_invalid, not a
   const server = await tlsServer(t)
   const socks = await fakeSocks(t, { bridgeTo: server.port })
   // Same wire, but the pool does not trust the fixture CA: what answered 443 is not Anthropic.
-  const pool = makePool(t, { anthropicProbe: { target: PROBE_TARGET } })
+  const pool = await makeDisabledProxyPool(t, { anthropicProbe: { target: PROBE_TARGET } })
   pool.updateConfig({ probe_timeout_ms: 1500 })
   const {
     items: [proxy],
@@ -567,7 +557,9 @@ test('SOCKS5: a certificate for another hostname is tls_cert_invalid even when i
   const server = await tlsServer(t)
   const socks = await fakeSocks(t, { bridgeTo: server.port })
   // The CA is trusted this time; only the name differs (cert is for localhost / 127.0.0.1).
-  const pool = makePool(t, { anthropicProbe: { target: { host: 'api.anthropic.example', port: 443 }, ca: TLS_CERT } })
+  const pool = await makeDisabledProxyPool(t, {
+    anthropicProbe: { target: { host: 'api.anthropic.example', port: 443 }, ca: TLS_CERT },
+  })
   pool.updateConfig({ probe_timeout_ms: 1500 })
   const {
     items: [proxy],
@@ -582,7 +574,7 @@ test('SOCKS5: a certificate for another hostname is tls_cert_invalid even when i
 test('SOCKS5: bytes that are not TLS after a good CONNECT are tls_failed', async (t) => {
   const plain = await plainServer(t, 'HTTP/1.1 400 Bad Request\r\n\r\n')
   const socks = await fakeSocks(t, { bridgeTo: plain.port })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://127.0.0.1:${socks.port}`)
@@ -600,7 +592,7 @@ test('SOCKS5: credentials are required, checked and then used', async (t) => {
     bridgeTo: server.port,
     authOk: (user, pass) => user === 'kin' && pass === 'secret',
   })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
 
   // The proxy asks for user/pass and the row has none.
   const bare = pool.importLines(`socks5h://127.0.0.1:${socks.port}`).items[0]
@@ -621,7 +613,7 @@ test('SOCKS5: credentials are required, checked and then used', async (t) => {
 
 test('SOCKS5: 0xff (no acceptable method) is an auth failure, and it is never ok', async (t) => {
   const socks = await fakeSocks(t, { greeting: [5, 0xff] })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://127.0.0.1:${socks.port}`)
@@ -688,7 +680,7 @@ test('SOCKS5: the whole bound address is consumed before TLS starts, for every a
     socksServer.listen({ host: '127.0.0.1', port: 0 })
     await once(socksServer, 'listening')
     closeServer(t, socksServer)
-    const pool = anthropicPool(t)
+    const pool = await anthropicPool(t)
     const {
       items: [proxy],
     } = pool.importLines(`socks5h://127.0.0.1:${socksServer.address().port}`)
@@ -701,7 +693,7 @@ test('SOCKS5: the whole bound address is consumed before TLS starts, for every a
 
 test('a port that answers an HTTP page to the SOCKS greeting is not_socks5', async (t) => {
   const http = await plainServer(t, 'HTTP/1.1 400 Bad Request\r\n\r\n')
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://127.0.0.1:${http.port}`)
@@ -719,7 +711,7 @@ test('a closed proxy port is proxy_connect_failed', async (t) => {
   await once(reserved, 'listening')
   const { port } = reserved.address()
   await new Promise((resolve) => reserved.close(resolve))
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://127.0.0.1:${port}`)
@@ -733,7 +725,7 @@ test('a closed proxy port is proxy_connect_failed', async (t) => {
 test('HTTP proxy: CONNECT names the hostname and a verified handshake succeeds', async (t) => {
   const server = await tlsServer(t)
   const http = await fakeHttpProxy(t, { bridgeTo: server.port })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`http://127.0.0.1:${http.port}`)
@@ -748,7 +740,7 @@ test('HTTP proxy: CONNECT names the hostname and a verified handshake succeeds',
 test('HTTP proxy: TLS starts after the blank line, not inside a split reply head', async (t) => {
   const server = await tlsServer(t)
   const http = await fakeHttpProxy(t, { bridgeTo: server.port, splitHead: true })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`http://127.0.0.1:${http.port}`)
@@ -760,7 +752,7 @@ test('HTTP proxy: TLS starts after the blank line, not inside a split reply head
 
 test('HTTP proxy: 407 without credentials is proxy_auth_required, with wrong ones proxy_auth_failed', async (t) => {
   const http = await fakeHttpProxy(t, { authToken: Buffer.from('kin:secret').toString('base64') })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
 
   const bare = pool.importLines(`http://127.0.0.1:${http.port}`).items[0]
   assert.equal((await pool.probeAnthropicById(bare.id)).anthropic.code, 'proxy_auth_required')
@@ -771,7 +763,7 @@ test('HTTP proxy: 407 without credentials is proxy_auth_required, with wrong one
 
 test('HTTP proxy: a non-2xx CONNECT verdict is target_unreachable with the status', async (t) => {
   const http = await fakeHttpProxy(t, { status: 502 })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`http://127.0.0.1:${http.port}`)
@@ -785,7 +777,7 @@ test('HTTP proxy: a non-2xx CONNECT verdict is target_unreachable with the statu
 
 test('HTTP proxy: a port that is not an HTTP proxy is not_http_proxy', async (t) => {
   const banner = await plainServer(t, 'SSH-2.0-OpenSSH_9.6\r\n')
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`http://127.0.0.1:${banner.port}`)
@@ -800,7 +792,7 @@ test('a failed Anthropic probe changes nothing the health model reads and never 
   const disconnects = []
   const disables = []
   const socks = await fakeSocks(t, { connect: () => CONNECT_REFUSED })
-  const pool = anthropicPool(t, {
+  const pool = await anthropicPool(t, {
     onDisconnectVm: (...args) => disconnects.push(args),
     onDisableVm: (...args) => disables.push(args),
   })
@@ -842,7 +834,7 @@ test('a failed Anthropic probe changes nothing the health model reads and never 
 test('concurrent probes of one proxy share a single real connection', async (t) => {
   const server = await tlsServer(t)
   const socks = await fakeSocks(t, { bridgeTo: server.port })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://127.0.0.1:${socks.port}`)
@@ -864,7 +856,7 @@ test('editing the endpoint or credentials makes the old answer disappear; a labe
     bridgeTo: server.port,
     authOk: (user, pass) => user === 'kin' && pass === 'secret',
   })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://kin:secret@127.0.0.1:${socks.port}`)
@@ -901,7 +893,7 @@ test('editing the endpoint or credentials makes the old answer disappear; a labe
 test('removing a proxy drops its stored answer', async (t) => {
   const server = await tlsServer(t)
   const socks = await fakeSocks(t, { bridgeTo: server.port })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://127.0.0.1:${socks.port}`)
@@ -914,13 +906,13 @@ test('removing a proxy drops its stored answer', async (t) => {
 })
 
 test('an unknown proxy id is proxy_not_found and opens no connection', async (t) => {
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   assert.deepEqual(await pool.probeAnthropicById('px-nope'), { ok: false, error: 'proxy_not_found' })
 })
 
 test('IPv6 off: the probe is a policy answer, opens no socket and stores nothing', async (t) => {
   const socks = await fakeSocks(t, { host: '::1' })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://[::1]:${socks.port}`)
@@ -942,7 +934,7 @@ test('IPv6 off: the probe is a policy answer, opens no socket and stores nothing
 test('IPv6 on: an IPv6 literal proxy is probed through the shared normalizer', async (t) => {
   const server = await tlsServer(t)
   const socks = await fakeSocks(t, { host: '::1', bridgeTo: server.port })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   pool.updateConfig({ ipv6_enabled: true })
   const {
     items: [proxy],
@@ -957,7 +949,7 @@ test('IPv6 on: an IPv6 literal proxy is probed through the shared normalizer', a
 test('closing IPv6 mid-probe cancels the socket, answers policy, and records neither result nor failure', async (t) => {
   // Greeting is read but never answered, so the probe stays in flight until policy flips.
   const socks = await fakeSocks(t, { host: '::1', mute: true })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   pool.updateConfig({ ipv6_enabled: true, probe_timeout_ms: 5000 })
   const {
     items: [proxy],
@@ -987,7 +979,7 @@ test('closing IPv6 while the TLS handshake is in flight tears both sockets down 
   // the cancellation registry then holds the TCP socket AND the TLSSocket that wraps it.
   const idle = await plainServer(t)
   const socks = await fakeSocks(t, { host: '::1', bridgeTo: idle.port })
-  const pool = anthropicPool(t)
+  const pool = await anthropicPool(t)
   const {
     items: [proxy],
   } = pool.importLines(`socks5h://[::1]:${socks.port}`)
@@ -1016,7 +1008,9 @@ test('closing IPv6 while the TLS handshake is in flight tears both sockets down 
 
 test('the control plane local row is probed directly and says so', async (t) => {
   const server = await tlsServer(t)
-  const pool = makePool(t, { anthropicProbe: { target: { host: 'localhost', port: server.port }, ca: TLS_CERT } })
+  const pool = await makeDisabledProxyPool(t, {
+    anthropicProbe: { target: { host: 'localhost', port: server.port }, ca: TLS_CERT },
+  })
   pool.ensureLocal()
 
   const res = await pool.probeAnthropicById('px-local')
@@ -1030,7 +1024,7 @@ test('the control plane local row is probed directly and says so', async (t) => 
 test('the control plane local row verifies the certificate too: an untrusted chain is tls_cert_invalid', async (t) => {
   const server = await tlsServer(t)
   // Same listener as the passing case, but the fixture CA is not trusted: what answered is not Anthropic.
-  const pool = makePool(t, { anthropicProbe: { target: { host: 'localhost', port: server.port } } })
+  const pool = await makeDisabledProxyPool(t, { anthropicProbe: { target: { host: 'localhost', port: server.port } } })
   pool.ensureLocal()
 
   const res = await pool.probeAnthropicById('px-local')
@@ -1055,8 +1049,8 @@ function nodeExitUrl(port, nodeId, secret = NODE_SECRET) {
  * dials directly would *succeed* here and the assertions on the fake front
  * (what it saw) are what tell the two routes apart.
  */
-function nodePool(t, server, extra = {}) {
-  const pool = makePool(t, {
+async function nodePool(t, server, extra = {}) {
+  const pool = await makeDisabledProxyPool(t, {
     anthropicProbe: { target: { host: 'localhost', port: server.port }, ca: TLS_CERT },
     ...extra,
   })
@@ -1072,7 +1066,7 @@ test("a node local row is probed through that node's exit, with the exit's decod
     authOk: (user, pass) => user === 'node-a' && pass === NODE_SECRET,
   })
   const asked = []
-  const pool = nodePool(t, server, {
+  const pool = await nodePool(t, server, {
     localExitUrl: async (nodeId) => {
       asked.push(nodeId)
       return nodeExitUrl(socks.port, nodeId)
@@ -1117,7 +1111,7 @@ test('the production node-exit front accepts the probe: domain CONNECT, its own 
   })
   await front.listen()
   t.after(() => front.close())
-  const pool = nodePool(t, server, { localExitUrl: (nodeId) => front.url(nodeId) })
+  const pool = await nodePool(t, server, { localExitUrl: (nodeId) => front.url(nodeId) })
   pool.ensureLocalForNode('node-a')
 
   const res = await pool.probeAnthropicById('px-local-node-a')
@@ -1139,7 +1133,7 @@ test('each node row asks for its own node exit', async (t) => {
     bridgeTo: server.port,
     authOk: (user, pass) => ['node-a', 'node-b'].includes(user) && pass === NODE_SECRET,
   })
-  const pool = nodePool(t, server, { localExitUrl: (nodeId) => nodeExitUrl(socks.port, nodeId) })
+  const pool = await nodePool(t, server, { localExitUrl: (nodeId) => nodeExitUrl(socks.port, nodeId) })
   pool.ensureLocalForNode('node-a')
   pool.ensureLocalForNode('node-b')
 
@@ -1172,7 +1166,7 @@ test('a node exit that is not reachable is node_egress_unavailable, stored, and 
     ['returns nothing', () => '', 'node_egress_unavailable'],
     ['returns something that is not a proxy URL', () => 'not a url', 'node_egress_unavailable'],
   ]
-  const pool = nodePool(t, server)
+  const pool = await nodePool(t, server)
   pool.ensureLocalForNode('node-a')
 
   for (const [label, localExitUrl, error] of variants) {
@@ -1203,7 +1197,7 @@ test('a node exit that is not reachable is node_egress_unavailable, stored, and 
 test('a node exit that refuses the CONNECT is an ordinary target_unreachable on the node row', async (t) => {
   const server = await tlsServer(t)
   const socks = await fakeSocks(t, { greeting: [5, 2], connect: () => CONNECT_REFUSED })
-  const pool = nodePool(t, server, { localExitUrl: (nodeId) => nodeExitUrl(socks.port, nodeId) })
+  const pool = await nodePool(t, server, { localExitUrl: (nodeId) => nodeExitUrl(socks.port, nodeId) })
   pool.ensureLocalForNode('node-a')
 
   const { anthropic } = await pool.probeAnthropicById('px-local-node-a')
@@ -1219,7 +1213,7 @@ test("a failed node-row check changes nothing the health model reads and cascade
   const socks = await fakeSocks(t, { greeting: [5, 2], connect: () => CONNECT_REFUSED })
   const disconnects = []
   const disables = []
-  const pool = nodePool(t, server, {
+  const pool = await nodePool(t, server, {
     vmNodeOf: () => 'node-a',
     localExitUrl: (nodeId) => nodeExitUrl(socks.port, nodeId),
     onDisconnectVm: (...args) => disconnects.push(args),

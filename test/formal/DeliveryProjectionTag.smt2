@@ -1,0 +1,55 @@
+; Strings model the logical text values. The separator is U+0001 and is
+; always escaped, even at the start of a literal key. JSON is abstracted
+; as a reversible payload encoding for the original value and exact bytes.
+; Injectivity, not a particular JSON implementation, is assumed here.
+(set-logic QF_SLIA)
+(declare-const a String)
+(declare-const b String)
+(declare-const dataA String)
+(declare-const dataB String)
+(declare-const escapeA Bool)
+(declare-const escapeB Bool)
+(define-fun tag () String (str.from_code 1))
+(define-fun nul () String (str.from_code 0))
+(assert (=> (or (str.contains a tag) (str.contains a nul)) escapeA))
+(assert (=> (or (str.contains b tag) (str.contains b nul)) escapeB))
+(assert (=> (= dataA dataB) (= a b)))
+(define-fun wireA () String (ite escapeA (str.++ tag dataA) a))
+(define-fun wireB () String (ite escapeB (str.++ tag dataB) b))
+
+(echo "01 A marked field came from the escaped branch")
+(push)
+(assert (and (str.prefixof tag wireA) (not escapeA)))
+(check-sat)
+(pop)
+
+(echo "02 A marked payload never loses its marker")
+(push)
+(assert (and escapeA (not (str.prefixof tag wireA))))
+(check-sat)
+(pop)
+
+(echo "03 An embedded zero cannot pass through unescaped")
+(push)
+(assert (and (str.contains a nul) (not escapeA)))
+(check-sat)
+(pop)
+
+(echo "04 The two branches cannot emit identical representations")
+(push)
+(assert (and (distinct escapeA escapeB) (= wireA wireB)))
+(check-sat)
+(pop)
+
+(echo "05 The same representation cannot name distinct text values")
+(push)
+(assert (and (= wireA wireB) (distinct a b)))
+(check-sat)
+(pop)
+
+(echo "06 Escaping NUL alone would let a literal imitate the marker")
+(push)
+(assert (and (= a (str.++ tag "sample")) (not (str.contains a nul)) (= dataB "sample") escapeB (= a wireB) (distinct a b)))
+(check-sat)
+(get-value (a b escapeA wireB))
+(pop)

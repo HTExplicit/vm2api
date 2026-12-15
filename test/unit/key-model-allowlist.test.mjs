@@ -1,8 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import os from 'node:os'
-import path from 'node:path'
 import { Readable } from 'node:stream'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { SLA_OK_ERROR_CODES } from '../../src/lib/admin/error-class.mjs'
@@ -17,12 +15,7 @@ import {
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
-
-function tmpStore(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-key-models-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  return { dir, store: new ApiKeyStore({ dataDir: dir }) }
-}
+import { openTestConnections } from '../lib/pg-test-db.mjs'
 
 function managed(allowed, extra = {}) {
   return {
@@ -131,8 +124,9 @@ test('/v1/models keeps only listed ids for a limited key', () => {
   })
 })
 
-test('ApiKeyStore stores allowed_models on create, patch and reopen', (t) => {
-  const { dir, store } = tmpStore(t)
+test('ApiKeyStore stores allowed_models on create, patch and reopen', async (t) => {
+  const { db, writer } = await openTestConnections(t, 'allowlist', { withWriter: true })
+  const store = new ApiKeyStore({ db })
   const plain = store.create({ name: 'plain' })
   assert.equal(store.getById(plain.id).allowed_models, '[]')
   assert.deepEqual(store.list().find((k) => k.id === plain.id).allowed_models, [])
@@ -158,7 +152,7 @@ test('ApiKeyStore stores allowed_models on create, patch and reopen', (t) => {
   )
   assert.equal(store.list().length, 2)
 
-  const reopened = new ApiKeyStore({ dataDir: dir })
+  const reopened = new ApiKeyStore({ db: writer })
   assert.deepEqual(reopened.list().find((k) => k.id === rec.id).allowed_models, ['claude-sonnet-5'])
 
   store.update(rec.id, { allowed_models: null })

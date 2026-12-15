@@ -3,24 +3,20 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
+import { makeTestProxyPool } from '../lib/proxy-pool.mjs'
 import { recoverProxyScheduleHold } from '../../src/lib/vm/proxy-schedule-recovery.mjs'
 import { getVm, setScheduleHold, setScheduleOff } from '../../src/lib/vm/vm-registry.mjs'
 
-function fixture(t, { verifyRuntime = async () => true } = {}) {
+async function fixture(t, { verifyRuntime = async () => true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-proxy-recovery-'))
   fs.mkdirSync(path.join(root, 'vms'))
   const wakes = []
-  const pool = new ProxyPool({
-    dataDir: root,
+  const pool = await makeTestProxyPool(t, {
     onDisableVm: (id, message, tag) => setScheduleHold(root, id, 'proxy_cooldown', { tag, message }),
     onEnableVm: (id, _reason, _proxyId, proof) =>
       recoverProxyScheduleHold(root, id, { ...proof, verifyRuntime, wake: (vmId) => wakes.push(vmId) }),
   })
-  t.after(() => {
-    pool.stopScheduler()
-    fs.rmSync(root, { recursive: true, force: true })
-  })
+  t.after(() => fs.rmSync(root, { recursive: true }))
   pool.importLines('192.0.2.1:1080\n192.0.2.2:1080')
   const [current, previous] = pool.snapshot().proxies
   const proxy = pool.getProxyByIdWithAuth(current.id)
@@ -45,7 +41,7 @@ function fixture(t, { verifyRuntime = async () => true } = {}) {
 }
 
 test('a successful probe of an already healthy shared proxy reconciles stale and untagged holds', async (t) => {
-  const { root, current, previous, pool, slot, wakes } = fixture(t)
+  const { root, current, previous, pool, slot, wakes } = await fixture(t)
   await pool.probeById(current.id)
   slot('vm-01', previous.id)
   slot('vm-02', previous.id, { schedule_off: true })
@@ -67,7 +63,7 @@ test('a successful probe of an already healthy shared proxy reconciles stale and
 })
 
 test('concurrent periodic and manual probes share one recovery observation', async (t) => {
-  const { root, current, previous, pool, slot, probe, wakes } = fixture(t)
+  const { root, current, previous, pool, slot, probe, wakes } = await fixture(t)
   slot('vm-01', previous.id)
   const pending = Promise.withResolvers()
   let observations = 0
@@ -87,7 +83,7 @@ test('concurrent periodic and manual probes share one recovery observation', asy
 
 test('failed egress and an unverified rebind both leave the hold for a later probe', async (t) => {
   let ready = false
-  const { root, current, previous, pool, slot, probe } = fixture(t, { verifyRuntime: async () => ready })
+  const { root, current, previous, pool, slot, probe } = await fixture(t, { verifyRuntime: async () => ready })
   slot('vm-01', previous.id)
   pool.probeOne = async () => ({ ...probe, ok: false, scope: 'egress' })
   await pool.probeById(current.id)
@@ -102,7 +98,7 @@ test('failed egress and an unverified rebind both leave the hold for a later pro
 })
 
 test('manual proxy disable survives an overlapping successful probe and an explicit diagnostic probe', async (t) => {
-  const { root, current, pool, slot, probe } = fixture(t)
+  const { root, current, pool, slot, probe } = await fixture(t)
   slot('vm-01', current.id)
   const pending = Promise.withResolvers()
   pool.probeOne = () => pending.promise
@@ -124,7 +120,7 @@ test('obsolete probes cannot clear a newer hold, overwrite a rebind, or lose man
   const entered = new Promise((resolve) => {
     checking = resolve
   })
-  const { root, current, previous, pool, slot } = fixture(t, {
+  const { root, current, previous, pool, slot } = await fixture(t, {
     verifyRuntime: async () => {
       checking()
       return check.promise

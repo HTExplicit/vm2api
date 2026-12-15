@@ -317,7 +317,7 @@ const GEMINI_MODEL_PREFIX_RE = /^gemini-/i
 const GEMINI_PAREN_EFFORT_RE = /\(([^()]+)\)$/
 const GEMINI_TIER_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|max|ultra)$/i
 
-function normalizeGeminiTierToken(raw) {
+export function normalizeGeminiTierToken(raw) {
   const s = String(raw || '')
     .trim()
     .toLowerCase()
@@ -341,14 +341,7 @@ function normalizeGeminiTierToken(raw) {
   return null
 }
 
-function parseGeminiModelForAudit(raw) {
-  let work = String(raw || '')
-    .trim()
-    .split('/')
-    .filter(Boolean)
-    .pop()
-  if (!work) return null
-  work = work.replace(/\[1m\]$/i, '').toLowerCase()
+function parseGeminiModelForAudit(work) {
   if (!GEMINI_MODEL_PREFIX_RE.test(work)) return null
   let effort = null
   const paren = GEMINI_PAREN_EFFORT_RE.exec(work)
@@ -369,6 +362,24 @@ function parseGeminiModelForAudit(raw) {
   return { base: work, effort }
 }
 
+// The legacy panel also accepts the underscore spelling in model suffixes.
+// Keep that display alias out of the protocol's mismatch classification.
+export function geminiAuditEffort(model) {
+  const name = auditModelName(model).replace(/-extra_high(?=-thinking$|$)/, '-extra-high')
+  return parseGeminiModelForAudit(name)?.effort ?? null
+}
+
+function auditModelName(value) {
+  const path = String(value)
+  let end = path.length
+  while (end > 0 && path[end - 1] === '/') end--
+  const name = path.slice(path.lastIndexOf('/', end - 1) + 1, end).trim()
+  return name
+    .replace(/\[1m\]$/i, '')
+    .trimEnd()
+    .toLowerCase()
+}
+
 /**
  * Tri-state model mismatch: null = upstream did not declare a model, 0 = match, 1 = mismatch.
  * Gemini models commonly carry a thinking-tier suffix (e.g. `gemini-4-neon-high`,
@@ -378,15 +389,11 @@ function parseGeminiModelForAudit(raw) {
  */
 export function modelMismatch(requested, upstream) {
   if (!requested || !upstream) return null
-  const norm = (m) =>
-    String(m)
-      .split('/')
-      .filter(Boolean)
-      .pop()
-      .replace(/\[1m\]$/i, '')
-      .toLowerCase()
-  const normReq = norm(requested)
-  const normUp = norm(upstream)
+  const normReq = auditModelName(requested)
+  if (!normReq) return null
+  if (requested === upstream) return 0
+  const normUp = auditModelName(upstream)
+  if (!normUp) return null
   if (normReq === normUp) return 0
   const reqGemini = parseGeminiModelForAudit(normReq)
   const upGemini = parseGeminiModelForAudit(normUp)

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import fc from 'fast-check'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -161,190 +162,218 @@ for (const target of ['crag', 'wrap']) {
   })
 }
 
+// f7e3c1f296: preserve the operator's saved hold throughout the switch and after it returns.
+function testPreservesHold(name, check) {
+  // Holds are persisted as JSON. Both records have the prototype produced by JSON.parse.
+  const jsonRecord = { noNullPrototype: true }
+  const savedHold = fc.record(
+    {
+      reason: fc.constantFrom('proxy_cooldown', 'maintenance', 'operator_hold'),
+      detail: fc.record({ tag: fc.string({ maxLength: 24 }), revision: fc.nat(65535) }, jsonRecord),
+    },
+    jsonRecord,
+  )
+  test(name, (t) =>
+    fc.assert(
+      fc.asyncProperty(savedHold, (hold) => check(t, hold)),
+      {
+        seed: 12938,
+        numRuns: 6,
+        examples: [[{ reason: 'proxy_cooldown', detail: { tag: 'proxy-owned' } }]],
+      },
+    ),
+  )
+}
+
 for (const placement of ['local', 'cluster']) {
   for (const entry of ['slot', 'targets', 'default']) {
-    test(`${placement} KVM ${entry} switches both kernels through guest restart and preserves scheduling`, async (t) => {
-      const priorHold = { reason: 'proxy_cooldown', detail: { tag: 'proxy-owned' } }
-      const parked = { reason: 'oauth_revoked' }
-      const { root, vm, universalCode } = fixture(
-        t,
-        {
-          dataplane: entry === 'default' ? undefined : 'wrap',
-          ...(placement === 'cluster' ? { node_id: 'node-1' } : {}),
-          runtime: { type: 'kvm', container: 'kin-kvm-switch' },
-          machine: { mac: '02:00:00:00:00:01', disk_serial: 'kept-disk' },
-          fingerprint: { guest_machine_id: 'a'.repeat(32), device_id: 'kept-device' },
-          policy: { maxConcurrency: 8, concurrencyOverride: true },
-          schedule_off: true,
-          schedule_hold: priorHold,
-          unschedulable: parked,
-        },
-        { universalBeforeSlot: true },
-      )
-      const registration = path.join(cragLicenseDirectory(root, vm), 'registration.code')
-      assert.equal(fs.existsSync(registration), false)
-      const routing = { inference: { dataplane: 'wrap' } }
-      const events = []
-      let grantPublished = false
-      const operations = {
-        routingConfig: routing,
-        persistRoutingPatch: async (patch) => {
-          assert.equal(grantPublished, true, 'grant publication must precede a new inherited default')
-          Object.assign(routing.inference, patch.inference)
-        },
-        kernelWatchdog: {
-          hold: async () => events.push('hold'),
-          release: () => events.push('release'),
-          reset: () => events.push('reset'),
-        },
-        kernelPolicyOps: {
-          projectCragUniversalVm: async (project, selected) => {
-            assert.equal(project, root)
-            assert.equal(selected.id, vm.id)
-            assert.equal(getVm(root, vm.id).dataplane, vm.dataplane)
-            assert.deepEqual(getVm(root, vm.id).schedule_hold, priorHold)
-            assert.equal(routing.inference.dataplane, 'wrap')
-            if (placement === 'local') await projectCragUniversalVm(project, selected)
-            else await new Promise(setImmediate)
-            grantPublished = true
-            events.push('project')
-            return { ok: true }
+    testPreservesHold(
+      `${placement} KVM ${entry} switches both kernels through guest restart and preserves scheduling`,
+      async (t, priorHold) => {
+        const parked = { reason: 'oauth_revoked' }
+        const { root, vm, universalCode } = fixture(
+          t,
+          {
+            dataplane: entry === 'default' ? undefined : 'wrap',
+            ...(placement === 'cluster' ? { node_id: 'node-1' } : {}),
+            runtime: { type: 'kvm', container: 'kin-kvm-switch' },
+            machine: { mac: '02:00:00:00:00:01', disk_serial: 'kept-disk' },
+            fingerprint: { guest_machine_id: 'a'.repeat(32), device_id: 'kept-device' },
+            policy: { maxConcurrency: 8, concurrencyOverride: true },
+            schedule_off: true,
+            schedule_hold: priorHold,
+            unschedulable: parked,
           },
-          writeKernelConfig: (project, selected, options) => {
-            assert.equal(grantPublished, true, 'guest configuration must wait for grant publication')
-            events.push('configure')
-            return writeKernelConfig(project, selected, { ...options, publish: false })
+          { universalBeforeSlot: true },
+        )
+        const registration = path.join(cragLicenseDirectory(root, vm), 'registration.code')
+        assert.equal(fs.existsSync(registration), false)
+        const routing = { inference: { dataplane: 'wrap' } }
+        const events = []
+        let grantPublished = false
+        const operations = {
+          routingConfig: routing,
+          persistRoutingPatch: async (patch) => {
+            assert.equal(grantPublished, true, 'grant publication must precede a new inherited default')
+            Object.assign(routing.inference, patch.inference)
           },
-          startSlotReady: async () => assert.fail('KVM kernel switching must not recreate the Docker runner'),
-          restartRustKernel: async (exec) => {
-            assert.equal(exec.projectRoot, root)
-            assert.equal(exec.vm.runtime.type, 'kvm')
-            assert.equal(exec.vm.runtime.container, vm.runtime.container)
-            assert.equal(exec.vm.node_id, vm.node_id)
-            assert.deepEqual(getVm(root, vm.id).schedule_hold, priorHold)
-            events.push('restart')
-            return { ok: true }
+          kernelWatchdog: {
+            hold: async () => events.push('hold'),
+            release: () => events.push('release'),
+            reset: () => events.push('reset'),
           },
-        },
-      }
-      for (const target of ['crag', 'wrap']) {
+          kernelPolicyOps: {
+            projectCragUniversalVm: async (project, selected) => {
+              assert.equal(project, root)
+              assert.equal(selected.id, vm.id)
+              assert.equal(getVm(root, vm.id).dataplane, vm.dataplane)
+              assert.deepEqual(getVm(root, vm.id).schedule_hold, priorHold)
+              assert.equal(routing.inference.dataplane, 'wrap')
+              if (placement === 'local') await projectCragUniversalVm(project, selected)
+              else await new Promise(setImmediate)
+              grantPublished = true
+              events.push('project')
+              return { ok: true }
+            },
+            writeKernelConfig: (project, selected, options) => {
+              assert.equal(grantPublished, true, 'guest configuration must wait for grant publication')
+              events.push('configure')
+              return writeKernelConfig(project, selected, { ...options, publish: false })
+            },
+            startSlotReady: async () => assert.fail('KVM kernel switching must not recreate the Docker runner'),
+            restartRustKernel: async (exec) => {
+              assert.equal(exec.projectRoot, root)
+              assert.equal(exec.vm.runtime.type, 'kvm')
+              assert.equal(exec.vm.runtime.container, vm.runtime.container)
+              assert.equal(exec.vm.node_id, vm.node_id)
+              assert.deepEqual(getVm(root, vm.id).schedule_hold, priorHold)
+              events.push('restart')
+              return { ok: true }
+            },
+          },
+        }
+        for (const target of ['crag', 'wrap']) {
+          const response =
+            entry === 'slot'
+              ? await request(root, 'PATCH', '', { dataplane: target }, operations)
+              : await request(
+                  root,
+                  'POST',
+                  '',
+                  { dataplane: target, ...(entry === 'default' ? { all: true } : { ids: [vm.id] }) },
+                  operations,
+                  '/dataplane',
+                )
+          assert.equal(response.status, 200, JSON.stringify(response.body))
+          if (entry !== 'slot') assert.equal(response.body.data.ok_count, 1)
+          const saved = getVm(root, vm.id)
+          assert.equal(saved.dataplane, entry === 'default' ? undefined : target)
+          assert.equal(saved.status, 'running')
+          assert.equal(saved.schedule_off, true)
+          assert.deepEqual(saved.schedule_hold, priorHold)
+          assert.deepEqual(saved.unschedulable, parked)
+          assert.deepEqual(saved.policy, vm.policy)
+          assert.deepEqual(saved.machine, vm.machine)
+          assert.deepEqual(saved.fingerprint, vm.fingerprint)
+          assert.deepEqual(saved.claude, vm.claude)
+          assert.deepEqual(saved.runtime, vm.runtime)
+          const config = JSON.parse(fs.readFileSync(path.join(root, 'vms', vm.id, 'run', 'kernel.json')))
+          assert.equal(config.dataplane, target)
+          assert.equal(config.runtime_kind, 'kvm')
+          assert.equal(config.socket_path, '/run/kin-guest/kernel.sock')
+          assert.equal(config.license_dir, target === 'crag' ? '/run/kin/crag-license' : undefined)
+          if (placement === 'local') assert.equal(fs.readFileSync(registration, 'utf8').trim(), universalCode)
+        }
+        assert.deepEqual(events, [
+          'hold',
+          'project',
+          'configure',
+          'restart',
+          'reset',
+          'release',
+          'hold',
+          'configure',
+          'restart',
+          'reset',
+          'release',
+        ])
+      },
+    )
+
+    testPreservesHold(
+      `${placement} KVM ${entry} projection failure leaves the old kernel and policy intact`,
+      async (t, priorHold) => {
+        const { root, vm } = fixture(
+          t,
+          {
+            dataplane: entry === 'default' ? undefined : 'wrap',
+            ...(placement === 'cluster' ? { node_id: 'node-1' } : {}),
+            runtime: { type: 'kvm', container: 'kin-kvm-switch' },
+            policy: { maxConcurrency: 8, concurrencyOverride: true },
+            schedule_off: true,
+            schedule_hold: priorHold,
+          },
+          { universalBeforeSlot: true },
+        )
+        const kernelFile = path.join(root, 'vms', vm.id, 'cli-home', '.kin', 'kin-kernel')
+        const configFile = path.join(root, 'vms', vm.id, 'run', 'kernel.json')
+        for (const file of [kernelFile, configFile]) {
+          fs.mkdirSync(path.dirname(file), { recursive: true })
+          fs.writeFileSync(file, 'existing-kernel-state')
+        }
+        const routing = { inference: { dataplane: 'wrap' } }
+        const events = []
+        const operations = {
+          routingConfig: routing,
+          persistRoutingPatch: async () => assert.fail('failed projection must not change the global default'),
+          kernelWatchdog: {
+            hold: async () => events.push('hold'),
+            release: () => events.push('release'),
+            reset: () => assert.fail('failed projection must not reset kernel health'),
+          },
+          kernelPolicyOps: {
+            projectCragUniversalVm: async () => {
+              assert.deepEqual(getVm(root, vm.id).schedule_hold, priorHold)
+              assert.equal(getVm(root, vm.id).dataplane, vm.dataplane)
+              events.push('project')
+              if (placement === 'local') throw new Error('license directory unavailable')
+              return { ok: false, error: 'node unavailable' }
+            },
+            writeKernelConfig: () => assert.fail('failed projection must not publish kernel config'),
+            restartRustKernel: async () => assert.fail('failed projection must not restart the guest'),
+            startSlotReady: async () => assert.fail('failed projection must not recreate the runner'),
+          },
+        }
         const response =
           entry === 'slot'
-            ? await request(root, 'PATCH', '', { dataplane: target }, operations)
+            ? await request(root, 'PATCH', '', { dataplane: 'crag' }, operations)
             : await request(
                 root,
                 'POST',
                 '',
-                { dataplane: target, ...(entry === 'default' ? { all: true } : { ids: [vm.id] }) },
+                { dataplane: 'crag', ...(entry === 'default' ? { all: true } : { ids: [vm.id] }) },
                 operations,
                 '/dataplane',
               )
-        assert.equal(response.status, 200, JSON.stringify(response.body))
-        if (entry !== 'slot') assert.equal(response.body.data.ok_count, 1)
+        assert.equal(response.status, 503, JSON.stringify(response.body))
+        assert.equal(response.body.error.code, 'crag_license_projection_failed')
         const saved = getVm(root, vm.id)
-        assert.equal(saved.dataplane, entry === 'default' ? undefined : target)
-        assert.equal(saved.status, 'running')
+        assert.equal(saved.dataplane, vm.dataplane)
+        assert.equal(saved.crag_kernel_version, undefined)
+        assert.equal(saved.status, vm.status)
         assert.equal(saved.schedule_off, true)
         assert.deepEqual(saved.schedule_hold, priorHold)
-        assert.deepEqual(saved.unschedulable, parked)
+        assert.equal(saved.unschedulable, undefined)
         assert.deepEqual(saved.policy, vm.policy)
-        assert.deepEqual(saved.machine, vm.machine)
-        assert.deepEqual(saved.fingerprint, vm.fingerprint)
-        assert.deepEqual(saved.claude, vm.claude)
         assert.deepEqual(saved.runtime, vm.runtime)
-        const config = JSON.parse(fs.readFileSync(path.join(root, 'vms', vm.id, 'run', 'kernel.json')))
-        assert.equal(config.dataplane, target)
-        assert.equal(config.runtime_kind, 'kvm')
-        assert.equal(config.socket_path, '/run/kin-guest/kernel.sock')
-        assert.equal(config.license_dir, target === 'crag' ? '/run/kin/crag-license' : undefined)
-        if (placement === 'local') assert.equal(fs.readFileSync(registration, 'utf8').trim(), universalCode)
-      }
-      assert.deepEqual(events, [
-        'hold',
-        'project',
-        'configure',
-        'restart',
-        'reset',
-        'release',
-        'hold',
-        'configure',
-        'restart',
-        'reset',
-        'release',
-      ])
-    })
-
-    test(`${placement} KVM ${entry} projection failure leaves the old kernel and policy intact`, async (t) => {
-      const priorHold = { reason: 'proxy_cooldown', detail: { tag: 'proxy-owned' } }
-      const { root, vm } = fixture(
-        t,
-        {
-          dataplane: entry === 'default' ? undefined : 'wrap',
-          ...(placement === 'cluster' ? { node_id: 'node-1' } : {}),
-          runtime: { type: 'kvm', container: 'kin-kvm-switch' },
-          policy: { maxConcurrency: 8, concurrencyOverride: true },
-          schedule_off: true,
-          schedule_hold: priorHold,
-        },
-        { universalBeforeSlot: true },
-      )
-      const kernelFile = path.join(root, 'vms', vm.id, 'cli-home', '.kin', 'kin-kernel')
-      const configFile = path.join(root, 'vms', vm.id, 'run', 'kernel.json')
-      for (const file of [kernelFile, configFile]) {
-        fs.mkdirSync(path.dirname(file), { recursive: true })
-        fs.writeFileSync(file, 'existing-kernel-state')
-      }
-      const routing = { inference: { dataplane: 'wrap' } }
-      const events = []
-      const operations = {
-        routingConfig: routing,
-        persistRoutingPatch: async () => assert.fail('failed projection must not change the global default'),
-        kernelWatchdog: {
-          hold: async () => events.push('hold'),
-          release: () => events.push('release'),
-          reset: () => assert.fail('failed projection must not reset kernel health'),
-        },
-        kernelPolicyOps: {
-          projectCragUniversalVm: async () => {
-            assert.deepEqual(getVm(root, vm.id).schedule_hold, priorHold)
-            assert.equal(getVm(root, vm.id).dataplane, vm.dataplane)
-            events.push('project')
-            if (placement === 'local') throw new Error('license directory unavailable')
-            return { ok: false, error: 'node unavailable' }
-          },
-          writeKernelConfig: () => assert.fail('failed projection must not publish kernel config'),
-          restartRustKernel: async () => assert.fail('failed projection must not restart the guest'),
-          startSlotReady: async () => assert.fail('failed projection must not recreate the runner'),
-        },
-      }
-      const response =
-        entry === 'slot'
-          ? await request(root, 'PATCH', '', { dataplane: 'crag' }, operations)
-          : await request(
-              root,
-              'POST',
-              '',
-              { dataplane: 'crag', ...(entry === 'default' ? { all: true } : { ids: [vm.id] }) },
-              operations,
-              '/dataplane',
-            )
-      assert.equal(response.status, 503, JSON.stringify(response.body))
-      assert.equal(response.body.error.code, 'crag_license_projection_failed')
-      const saved = getVm(root, vm.id)
-      assert.equal(saved.dataplane, vm.dataplane)
-      assert.equal(saved.crag_kernel_version, undefined)
-      assert.equal(saved.status, vm.status)
-      assert.equal(saved.schedule_off, true)
-      assert.deepEqual(saved.schedule_hold, priorHold)
-      assert.equal(saved.unschedulable, undefined)
-      assert.deepEqual(saved.policy, vm.policy)
-      assert.deepEqual(saved.runtime, vm.runtime)
-      assert.deepEqual(saved.claude, vm.claude)
-      assert.equal(routing.inference.dataplane, 'wrap')
-      for (const file of [kernelFile, configFile]) assert.equal(fs.readFileSync(file, 'utf8'), 'existing-kernel-state')
-      assert.equal(fs.existsSync(path.join(cragLicenseDirectory(root, vm), 'registration.code')), false)
-      assert.deepEqual(events, ['hold', 'project', 'release'])
-    })
+        assert.deepEqual(saved.claude, vm.claude)
+        assert.equal(routing.inference.dataplane, 'wrap')
+        for (const file of [kernelFile, configFile])
+          assert.equal(fs.readFileSync(file, 'utf8'), 'existing-kernel-state')
+        assert.equal(fs.existsSync(path.join(cragLicenseDirectory(root, vm), 'registration.code')), false)
+        assert.deepEqual(events, ['hold', 'project', 'release'])
+      },
+    )
 
     test(`unlicensed ${placement} KVM ${entry} allows switching to CRAG and defers running start cleanly`, async (t) => {
       const { root, vm } = fixture(t, {

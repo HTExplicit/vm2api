@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type {
-  ClientSystemPolicy,
   PromptMaskMode,
   SchedulerPool,
+  SchedulerPoolMember,
   SystemPromptMode,
   SystemPromptPreset,
 } from '@/types/panel-pools'
@@ -51,6 +51,7 @@ import {
   validatePoolPromptPolicy,
 } from './pool-rules'
 import { SCHEDULER_POOLS_KEY } from './queries'
+import { usePoolPolicyDraft } from './use-pool-policy-draft'
 
 const MODE_CARDS: Array<{
   mode: SystemPromptMode
@@ -107,32 +108,24 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
   const qc = useQueryClient()
   const locked = isPromptLockedProvider(pool.provider_scope)
 
-  const [mode, setMode] = useState<SystemPromptMode>(pool.system_prompt_mode)
-  const [preset, setPreset] = useState<SystemPromptPreset>(() =>
-    normalizePoolPromptPreset(pool.system_prompt_preset)
+  const incoming = useMemo(
+    () => ({
+      mode: locked ? ('passthrough' as const) : pool.system_prompt_mode,
+      preset: normalizePoolPromptPreset(pool.system_prompt_preset),
+      text: locked ? '' : pool.system_prompt_text || '',
+      clientPolicy: pool.client_system_policy || 'prepend_pool',
+      promptMaskMode: locked
+        ? ('off' as const)
+        : normalizePromptMaskMode(pool.prompt_mask_mode),
+      allowedModels: normalizePoolAllowedModelsList(pool.allowed_models),
+    }),
+    [pool, locked]
   )
-  const [text, setText] = useState(pool.system_prompt_text || '')
-  const [clientPolicy, setClientPolicy] = useState<ClientSystemPolicy>(
-    pool.client_system_policy
-  )
-  const [promptMaskMode, setPromptMaskMode] = useState<PromptMaskMode>(() =>
-    normalizePromptMaskMode(pool.prompt_mask_mode)
-  )
-  const [allowedModels, setAllowedModels] = useState<string[]>(() =>
-    normalizePoolAllowedModelsList(pool.allowed_models)
-  )
+  const [
+    { mode, preset, text, clientPolicy, promptMaskMode, allowedModels },
+    setField,
+  ] = usePoolPolicyDraft(incoming, 'mode', ['preset', 'text', 'clientPolicy'])
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
-
-  useEffect(() => {
-    setMode(locked ? 'passthrough' : pool.system_prompt_mode)
-    setPreset(normalizePoolPromptPreset(pool.system_prompt_preset))
-    setText(locked ? '' : pool.system_prompt_text || '')
-    setClientPolicy(pool.client_system_policy || 'prepend_pool')
-    setPromptMaskMode(
-      locked ? 'off' : normalizePromptMaskMode(pool.prompt_mask_mode)
-    )
-    setAllowedModels(normalizePoolAllowedModelsList(pool.allowed_models))
-  }, [pool, locked])
 
   const bytes = utf8ByteLength(text)
   const bytePct = Math.min(
@@ -173,15 +166,21 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
   })
 
   const { anthropicMembers, nonAnthropicMembers } = useMemo(() => {
-    const members = (pool.members || []).filter((m) => m.enabled !== false)
-    const anth = members.filter(
-      (m) =>
-        m.node_type === 'claude_vm' ||
-        (m.node_type === 'api_endpoint' &&
-          (m.protocol === 'anthropic' || m.provider === 'anthropic'))
-    )
-    const other = members.filter((m) => !anth.includes(m))
-    return { anthropicMembers: anth, nonAnthropicMembers: other }
+    const anthropicMembers: SchedulerPoolMember[] = []
+    const nonAnthropicMembers: SchedulerPoolMember[] = []
+    for (const member of pool.members ?? []) {
+      if (member.enabled === false) continue
+      if (
+        member.node_type === 'claude_vm' ||
+        (member.node_type === 'api_endpoint' &&
+          (member.protocol === 'anthropic' || member.provider === 'anthropic'))
+      ) {
+        anthropicMembers.push(member)
+      } else {
+        nonAnthropicMembers.push(member)
+      }
+    }
+    return { anthropicMembers, nonAnthropicMembers }
   }, [pool.members])
 
   const allowedModelsDirty =
@@ -194,7 +193,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
       <div className='space-y-4'>
         <PoolModelSelector
           value={allowedModels}
-          onChange={setAllowedModels}
+          onChange={(models) => setField('allowedModels', models)}
           providerScope={pool.provider_scope}
           disabled={saveMut.isPending}
         />
@@ -246,7 +245,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
     <div className='space-y-5'>
       <PoolModelSelector
         value={allowedModels}
-        onChange={setAllowedModels}
+        onChange={(models) => setField('allowedModels', models)}
         providerScope={pool.provider_scope}
         disabled={saveMut.isPending}
       />
@@ -282,7 +281,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
                 type='button'
                 role='radio'
                 aria-checked={active}
-                onClick={() => setMode(card.mode)}
+                onClick={() => setField('mode', card.mode)}
                 className={cn(
                   'flex cursor-pointer flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-all',
                   active
@@ -333,7 +332,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
           </Label>
           <Select
             value={preset}
-            onValueChange={(v) => setPreset(v as SystemPromptPreset)}
+            onValueChange={(v) => setField('preset', v as SystemPromptPreset)}
           >
             <SelectTrigger id='prompt-preset-select' className='max-w-sm'>
               <SelectValue />
@@ -381,7 +380,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
               id='prompt-body-textarea'
               rows={8}
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => setField('text', e.target.value)}
               placeholder={
                 mode === 'override'
                   ? '输入用于覆盖内置人设的完整 System Prompt 正文…'
@@ -416,7 +415,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
                       type='button'
                       role='radio'
                       aria-checked={selected}
-                      onClick={() => setClientPolicy(pol)}
+                      onClick={() => setField('clientPolicy', pol)}
                       className={cn(
                         'cursor-pointer rounded-lg border px-3 py-2 text-left text-xs transition-colors',
                         selected
@@ -454,7 +453,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
         <Select
           value={promptMaskMode}
           disabled={saveMut.isPending}
-          onValueChange={(v) => setPromptMaskMode(v as PromptMaskMode)}
+          onValueChange={(v) => setField('promptMaskMode', v as PromptMaskMode)}
         >
           <SelectTrigger id='pool-prompt-mask-select' className='max-w-md'>
             <SelectValue />

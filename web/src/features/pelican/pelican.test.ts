@@ -1,7 +1,13 @@
+import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import { extractPelicanHtml } from './output'
 import { PelicanRuns } from './runs'
-import type { PelicanBatch, PelicanResult } from './types'
+import {
+  batchSummary,
+  type PelicanBatch,
+  type PelicanItem,
+  type PelicanResult,
+} from './types'
 
 const success = (vmId: string): PelicanResult => ({
   ok: true,
@@ -10,6 +16,147 @@ const success = (vmId: string): PelicanResult => ({
   reasoning_effort: 'medium',
   text: '<html><body>pelican</body></html>',
   duration_ms: 12,
+})
+
+function gate() {
+  let release!: () => void
+  const promise = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { promise, release }
+}
+
+it('keeps new and retried batches that overlap a pending history clear, including if storage fails', async () => {
+  const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+  const options = fc.record({
+    retry: fc.boolean(),
+    waitForDelete: fc.boolean(),
+    finishFirst: fc.boolean(),
+    failClear: fc.boolean(),
+    accountCount: fc.integer({ min: 1, max: 4 }),
+  })
+  await fc.assert(
+    fc.asyncProperty(
+      options,
+      async ({
+        retry,
+        waitForDelete,
+        finishFirst,
+        failClear,
+        accountCount,
+      }) => {
+        const old = ['old-a', 'old-b'].map((id): PelicanBatch => ({
+          id,
+          createdAt: 1,
+          model: 'test',
+          reasoningEffort: 'high',
+          results: [{ id, vmId: id, vmName: id, status: 'cancelled' }],
+        }))
+        const disk = new Map(old.map((batch) => [batch.id, batch]))
+        const entered = gate(),
+          deletion = gate(),
+          request = gate()
+        const runner = new PelicanRuns(
+          async (vmId) => {
+            await request.promise
+            return success(vmId)
+          },
+          {
+            load: async () => [...disk.values()],
+            save: async (batch) => {
+              disk.set(batch.id, structuredClone(batch))
+            },
+            clear: async () => {
+              entered.release()
+              await deletion.promise
+              if (failClear) throw Error('fixture write failed')
+              disk.clear()
+            },
+          }
+        )
+        await runner.load()
+        const clearing = runner.clear()
+        if (waitForDelete) await entered.promise
+        if (retry) runner.retry('old-a', 'old-a')
+        else
+          runner.start(
+            Array.from({ length: accountCount }, (_, i) => ({
+              vmId: String(i),
+              vmName: String(i),
+            })),
+            'test',
+            'high'
+          )
+        const id = runner.snapshot().batches[0].id
+        if (finishFirst) {
+          request.release()
+          await turn()
+        }
+        deletion.release()
+        await clearing
+        request.release()
+        await turn()
+        const { batches, running, storageError } = runner.snapshot()
+        const expected = [
+          ...new Set([id, ...(failClear ? old.map((b) => b.id) : [])]),
+        ].sort()
+        expect(running).toBe(false)
+        expect(batches.map((b) => b.id).sort()).toEqual(expected)
+        expect([...disk.keys()].sort()).toEqual(expected)
+        expect(Boolean(storageError)).toBe(failClear)
+        const latest = batches.find((b) => b.id === id)!
+        expect(latest.results.every((item) => item.status === 'success')).toBe(
+          true
+        )
+        expect(disk.get(id)).toEqual(latest)
+      }
+    ),
+    { seed: 12502, numRuns: 64 }
+  )
+})
+
+it('summarizes arbitrary restored and live statuses in display order, counting unsent items together', () => {
+  const states = fc.constantFrom<PelicanItem['status']>(
+    'queued',
+    'running',
+    'success',
+    'error',
+    'cancelled',
+    'interrupted'
+  )
+  fc.assert(
+    fc.property(fc.array(states), (statuses) => {
+      const results = statuses.map((status, i) => ({
+        id: String(i),
+        vmId: String(i),
+        vmName: '',
+        status,
+      }))
+      const count = (...allowed: PelicanItem['status'][]) =>
+        statuses.filter((s) => allowed.includes(s)).length
+      const counts = [
+        [count('running'), '生成中'],
+        [count('error'), '失败'],
+        [count('queued', 'cancelled'), '未发送'],
+        [count('interrupted'), '结果未知'],
+      ] as const
+      expect(
+        batchSummary({
+          id: 'test',
+          createdAt: 0,
+          model: 'm',
+          reasoningEffort: 'low',
+          results,
+        })
+      ).toBe(
+        [
+          `${count('success')} / ${results.length} 已完成`,
+          ...counts.filter(([n]) => n > 0).map(([n, label]) => `${n} ${label}`),
+        ].join(' · ')
+      )
+    }),
+    { seed: 12506, numRuns: 80 }
+  )
 })
 
 describe('pelican results', () => {

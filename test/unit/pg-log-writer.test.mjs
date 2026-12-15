@@ -1031,14 +1031,13 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
   assert.equal(skipped.skipped, true)
   assert.equal(skipped.reason, 'lock_busy')
 
-  // 2. Multi-batch usage_logs + monotonic settings + debug age + window-cutoff size trim + request_attempts
+  // 2. Multi-batch usage_logs + monotonic settings + debug age and byte budget + request_attempts
   const usageBatchCounts = [5000, 5000, 1200]
   const debugAgeCounts = [5000, 300]
   const debugSizeBatchCounts = [5000, 8]
   const attemptBatchCounts = [5000, 420]
   let usageCallIdx = 0
   let debugAgeIdx = 0
-  let debugSizeScanCalls = 0
   let debugSizeDelIdx = 0
   let attemptDelIdx = 0
   let unlocked = false
@@ -1065,30 +1064,18 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
         const n = usageBatchCounts[usageCallIdx] ?? 0
         usageCallIdx += 1
         assert.equal(params[1], 5000)
+        assert.match(sql, /INSERT INTO settings[\s\S]+WHERE EXISTS \(SELECT 1 FROM deleted\)/)
+        savedPrunedThrough = params[0]
         return { rows: [{ deleted_count: String(n), archived_accounts: '2' }], rowCount: 1 }
-      }
-      if (sql.startsWith('SELECT value FROM settings WHERE key = $1')) {
-        return { rows: [{ value: JSON.stringify('2026-10-01T00:00:00.000Z') }] }
-      }
-      if (sql.startsWith('INSERT INTO settings')) {
-        savedPrunedThrough = JSON.parse(params[1])
-        return { rows: [], rowCount: 1 }
       }
       if (sql.includes('DELETE FROM request_log_debug') && sql.includes('WHERE ts < $1 LIMIT')) {
         const n = debugAgeCounts[debugAgeIdx] ?? 0
         debugAgeIdx += 1
         return { rows: [], rowCount: n }
       }
-      if (sql.includes('SUM(OCTET_LENGTH(record_json)) OVER')) {
-        debugSizeScanCalls += 1
+      if (sql.includes('DELETE FROM request_log_debug') && sql.includes('WITH budget AS')) {
         assert.equal(params[0], 3000)
-        assert.match(sql, /cutoff_request_id/)
-        return { rows: [{ cutoff_ts: '2026-11-27T08:00:00.000Z', cutoff_request_id: 'req_cutoff_a' }] }
-      }
-      if (sql.includes('DELETE FROM request_log_debug') && sql.includes('ts = $1 AND request_id <= $2')) {
-        assert.equal(params[0], '2026-11-27T08:00:00.000Z')
-        assert.equal(params[1], 'req_cutoff_a')
-        assert.equal(params[2], 5000)
+        assert.equal(params[1], 5000)
         const n = debugSizeBatchCounts[debugSizeDelIdx] ?? 0
         debugSizeDelIdx += 1
         return { rows: [], rowCount: n }
@@ -1116,7 +1103,7 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
   assert.equal(res.usage_logs, 11_200)
   assert.equal(res.usage_batches, 3)
   assert.equal(res.debug_by_age, 5_300)
-  assert.equal(debugSizeScanCalls, 1, 'debug size trim must compute cutoff ts in 1 window scan')
+  assert.equal(debugSizeDelIdx, 2, 'each size batch uses its current byte budget')
   assert.equal(res.debug_by_size, 5_008)
   assert.equal(res.request_log_debug, 10_308)
   assert.equal(res.request_attempts, 5_420)
@@ -1144,24 +1131,7 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
   assert.equal(normAtt.request_id, 'r1')
   assert.equal(normAtt.cooldown_until, 1700000000000)
 
-  // 3. Monotonic guard: when existing pruned_through is NEWER than cutoff, do NOT overwrite
-  let updatedSettings = false
-  const monoPool = createMockPool((sql) => {
-    if (sql.includes('WITH doomed AS')) return { rows: [{ deleted_count: 1, archived_accounts: 1 }] }
-    if (sql.startsWith('SELECT value FROM settings')) {
-      return { rows: [{ value: JSON.stringify('2099-01-01T00:00:00.000Z') }] }
-    }
-    if (sql.startsWith('INSERT INTO settings')) {
-      updatedSettings = true
-      return { rows: [], rowCount: 1 }
-    }
-    return { rows: [], rowCount: 0 }
-  })
-  const monoRes = await runRetentionCleanupAsync(monoPool, { retainDays: 7, now, advisoryLock: false })
-  assert.equal(monoRes.usage_logs, 1)
-  assert.equal(updatedSettings, false)
-
-  // 4. Composite (ts, request_id) cutoff model test: 3 same-timestamp rows (a/b/c, 100B each, budget 200B)
+  // Composite (ts, request_id) cutoff model test: 3 same-timestamp rows (a/b/c, 100B each, budget 200B)
   // must delete only `a` and keep `b`/`c` (prevents regressing to ts-only `WHERE ts <= $1`).
   const sameTsRows = [
     { request_id: 'a', ts: '2026-11-28T10:00:00.000Z', bytes: 100 },
@@ -1169,32 +1139,13 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
     { request_id: 'c', ts: '2026-11-28T10:00:00.000Z', bytes: 100 },
   ]
   const sameTsPool = createMockPool((sql, params = []) => {
-    if (sql.includes('SUM(OCTET_LENGTH(record_json)) OVER')) {
-      assert.match(sql, /SELECT ts AS cutoff_ts, request_id AS cutoff_request_id/)
-      const sorted = [...sameTsRows].sort((x, y) =>
-        x.ts !== y.ts ? (x.ts < y.ts ? 1 : -1) : x.request_id < y.request_id ? 1 : -1,
-      )
-      let cum = 0
-      const over = []
-      for (const r of sorted) {
-        cum += r.bytes
-        if (cum > params[0]) over.push(r)
-      }
-      return {
-        rows: over.length ? [{ cutoff_ts: over[0].ts, cutoff_request_id: over[0].request_id }] : [],
-      }
-    }
-    if (sql.includes('DELETE FROM request_log_debug') && sql.includes('ts = $1 AND request_id <= $2')) {
-      const [cTs, cId, lim] = params
-      let removed = 0
-      for (let i = sameTsRows.length - 1; i >= 0 && removed < lim; i -= 1) {
-        const r = sameTsRows[i]
-        if (r.ts < cTs || (r.ts === cTs && r.request_id <= cId)) {
-          sameTsRows.splice(i, 1)
-          removed += 1
-        }
-      }
-      return { rows: [], rowCount: removed }
+    if (sql.includes('DELETE FROM request_log_debug') && sql.includes('WITH budget AS')) {
+      const [cap, limit] = params
+      const newest = sameTsRows.toSorted((a, b) => b.ts.localeCompare(a.ts) || b.request_id.localeCompare(a.request_id))
+      let bytes = 0
+      const over = newest.filter(row => (bytes += row.bytes) > cap).reverse().slice(0, limit)
+      for (const row of over) sameTsRows.splice(sameTsRows.indexOf(row), 1)
+      return { rows: [{ deleted_count: over.length }], rowCount: 1 }
     }
     return { rows: [], rowCount: 0 }
   })

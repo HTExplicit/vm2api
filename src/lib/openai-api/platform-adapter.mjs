@@ -35,138 +35,187 @@ function expectedPlatformNavigation(value, target) {
   )
 }
 
+// All observers retire synchronously on the first terminal event. In-flight page
+// operations may settle later, including after a timeout or a caller abort.
+function waitForPage(page, signal, timeout, timeoutError, observe) {
+  signal?.throwIfAborted()
+  const closedError = () => problem('platform_browser_closed', '账号浏览器已关闭')
+  if (page.isClosed?.()) throw closedError()
+  return new Promise((resolve, reject) => {
+    const listeners = []
+    const watch = {
+      done: false,
+      on(event, handler) {
+        listeners.push([event, handler])
+        page.on(event, handler)
+      },
+      resolve: (value) => finish(resolve, value),
+      reject: (error) => finish(reject, error),
+    }
+    function finish(settle, value) {
+      if (watch.done) return
+      watch.done = true
+      clearTimeout(deadline)
+      clearTimeout(watch.poll)
+      for (const [event, handler] of listeners) page.off(event, handler)
+      signal?.removeEventListener('abort', aborted)
+      settle(value)
+    }
+    function cancel(reason) {
+      if (watch.done) return
+      watch.reject(reason)
+      watch.onCancel?.(reason)
+    }
+    const aborted = () => cancel(signal.reason)
+    const deadline = setTimeout(() => (timeoutError ? cancel(timeoutError()) : watch.resolve(false)), timeout)
+    watch.on('close', () => cancel(closedError()))
+    signal?.addEventListener('abort', aborted, { once: true })
+    try {
+      observe(watch)
+    } catch (error) {
+      watch.reject(error)
+    }
+  })
+}
+
 /** A Chromium navigation abort is provisional only when this window actually continues. */
 export async function navigatePlatformForObservation(page, url, { timeout = 30_000, signal, observed } = {}) {
-  signal?.throwIfAborted()
-  if (page.isClosed?.()) throw problem('platform_browser_closed', '账号浏览器已关闭')
-  const initialUrl = page.url()
-  const target = new URL(url)
-  return new Promise((resolve, reject) => {
-    let finished = false
+  const expired = () => problem('platform_navigation_timeout', '等待官方页面接续导航超时，请在账号浏览器核对页面。')
+  return waitForPage(page, signal, timeout, expired, (watch) => {
+    const initialUrl = page.url()
+    const target = new URL(url)
     let abortedNavigation = false
     let continued = false
-    let observationComplete = false
-    const finish = (error) => {
-      if (finished) return
-      finished = true
-      clearTimeout(timer)
-      page.off('framenavigated', navigated)
-      page.off('close', closed)
-      signal?.removeEventListener('abort', aborted)
-      error === undefined ? resolve() : reject(error)
+    const confirm = () => {
+      continued = true
+      if (abortedNavigation) watch.resolve()
     }
-    const navigated = (frame) => {
-      if (frame !== page.mainFrame()) return
-      if (expectedPlatformNavigation(frame.url(), target)) continued = true
-      if (abortedNavigation && !observed && continued) finish()
-    }
-    const closed = () => finish(problem('platform_browser_closed', '账号浏览器已关闭'))
-    const aborted = () => finish(signal.reason)
-    const timer = setTimeout(
-      () => finish(problem('platform_navigation_timeout', '等待官方页面接续导航超时，请在账号浏览器核对页面。')),
-      timeout,
-    )
-    page.on('framenavigated', navigated)
-    page.on('close', closed)
-    signal?.addEventListener('abort', aborted, { once: true })
-    if (observed) {
-      observed.then(
-        () => {
-          observationComplete = true
-          if (abortedNavigation) finish()
-        },
-        (error) => finish(error),
-      )
-    }
+    if (observed) observed.then(confirm, watch.reject)
+    else
+      watch.on('framenavigated', (frame) => {
+        if (frame === page.mainFrame() && expectedPlatformNavigation(frame.url(), target)) confirm()
+      })
     Promise.resolve()
       .then(() => {
-        if (!finished) return page.goto(url, { waitUntil: 'domcontentloaded', timeout })
+        if (!watch.done) return page.goto(url, { waitUntil: 'domcontentloaded', timeout })
       })
       .then(
-        () => finish(),
+        () => watch.resolve(),
         (error) => {
-          if (finished) return
-          if (!/net::ERR_ABORTED/.test(error?.message || '')) return finish(error)
+          if (watch.done) return
+          if (!/net::ERR_ABORTED/.test(error?.message || '')) return watch.reject(error)
           abortedNavigation = true
-          if (
-            observed
-              ? observationComplete
-              : continued || (page.url() !== initialUrl && expectedPlatformNavigation(page.url(), target))
-          )
-            finish()
+          if (continued || (!observed && page.url() !== initialUrl && expectedPlatformNavigation(page.url(), target)))
+            watch.resolve()
         },
       )
   })
 }
 
-async function withinBillingRead(page, signal, read) {
-  signal?.throwIfAborted()
-  if (page.isClosed?.()) throw problem('platform_browser_closed', '账号浏览器已关闭')
-  const controller = new AbortController()
-  const deadline = Date.now() + 30_000
-  const abort = () => controller.abort(signal.reason)
-  const closed = () => controller.abort(problem('platform_browser_closed', '账号浏览器已关闭'))
-  const timer = setTimeout(
-    () =>
-      controller.abort(
-        problem('platform_balance_unavailable', '等待当前组织的官方 Billing 余额超时，请在登录窗口核对页面。'),
-      ),
-    30_000,
-  )
-  page.on('close', closed)
-  signal?.addEventListener('abort', abort, { once: true })
-  let cancelled
-  const cancellation = new Promise((resolve, reject) => {
-    cancelled = () => reject(controller.signal.reason)
-    controller.signal.addEventListener('abort', cancelled, { once: true })
+function withinBillingRead(page, signal, read) {
+  const expired = () =>
+    problem('platform_balance_unavailable', '等待当前组织的官方 Billing 余额超时，请在登录窗口核对页面。')
+  return waitForPage(page, signal, 30_000, expired, (watch) => {
+    const controller = new AbortController()
+    const deadline = Date.now() + 30_000
+    watch.onCancel = (reason) => controller.abort(reason)
+    read({ signal: controller.signal, remaining: () => Math.max(1, deadline - Date.now()) }).then(
+      watch.resolve,
+      watch.reject,
+    )
   })
-  try {
-    return await Promise.race([
-      read({ signal: controller.signal, remaining: () => Math.max(1, deadline - Date.now()) }),
-      cancellation,
-    ])
-  } finally {
-    clearTimeout(timer)
-    page.off('close', closed)
-    signal?.removeEventListener('abort', abort)
-    controller.signal.removeEventListener('abort', cancelled)
-  }
 }
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : ''
 }
 
-function items(value) {
-  return Array.isArray(value) ? value : Array.isArray(value?.data) ? value.data : []
+function items(value, fallback = []) {
+  return Array.isArray(value) ? value : Array.isArray(value?.data) ? value.data : fallback
 }
 
-function entity(value, pattern) {
-  if (!value || typeof value !== 'object' || !pattern.test(text(value.id))) return null
-  return { id: value.id, name: text(value.title || value.name || value.display_name) || value.id }
+// The first owner of a local ID uses the ID directly. Only collisions need a
+// qualified key. Validated IDs never contain the separator.
+function metadataKey(rows, id, owner) {
+  const first = rows.get(id)
+  if (first === undefined || (first && (first.organizationId || null) === (owner || null))) return id
+  return (owner || '') + ':' + id
 }
 
-function projectEntity(value) {
-  const project = entity(value, PROJECT_ID)
-  if (!project) return null
-  if (value.is_default === true) project.is_default = true
-  if (value.is_initial === true) project.is_initial = true
-  return project
+function addEntity(rows, value, owner) {
+  const pattern = owner === undefined ? ORGANIZATION_ID : PROJECT_ID
+  if (!value || typeof value !== 'object' || !pattern.test(text(value.id))) return
+  const id = value.id
+  const key = owner === undefined ? id : metadataKey(rows, id, owner)
+  if (rows.has(key)) return id
+  const row = { id, name: text(value.title || value.name || value.display_name) || id }
+  if (owner !== undefined) {
+    if (value.is_default === true) row.is_default = true
+    if (value.is_initial === true) row.is_initial = true
+    row.organizationId = owner
+  }
+  rows.set(key, row)
+  return id
+}
+
+// The public arrays may have been replaced, reordered or populated by a caller.
+// Match the first live pair, even when an invalid stored ID resembles a map key.
+function sameEntity(row, id, owner) {
+  return row.id === id && (row.organizationId || null) === (owner || null)
+}
+
+function mergeMetadata(target, pending) {
+  if (!pending.size) return
+  if (pending.size === 1) {
+    const update = pending.values().next().value
+    const { id, organizationId } = update
+    for (let i = 0; i < target.length; i++) {
+      const row = target[i]
+      if (!sameEntity(row, id, organizationId)) continue
+      Object.assign(row, update)
+      return
+    }
+    target.push(update)
+    return
+  }
+  let remaining = pending.size
+  for (const row of target) {
+    const key = metadataKey(pending, row.id, row.organizationId)
+    const update = pending.get(key)
+    if (!update || !sameEntity(row, update.id, update.organizationId)) continue
+    Object.assign(row, update)
+    remaining--
+    if (!remaining) return
+    // Keep a consumed primary slot distinguishable from an unseen ID.
+    pending.set(key, null)
+  }
+  for (const row of pending.values()) if (row) target.push(row)
 }
 
 /** Keep identity metadata only; session tokens and response bodies are never retained. */
 export function platformIdentityObservation(url, payload, organizationHeader = '') {
-  const path = new URL(url).pathname
+  const view = collectIdentity(new URL(url).pathname, payload, organizationHeader)
+  return { ...view, organizations: [...view.organizations.values()], projects: [...view.projects.values()] }
+}
+
+function collectIdentity(path, payload, organizationHeader) {
   const self = /\/(?:me|user|profile|onboarding|session)(?:\/|$)/i.test(path)
-  const candidates = self ? [payload?.user, payload?.profile, payload?.data?.user, payload?.data, payload] : []
-  const email = candidates.map((value) => text(value?.email)).find((value) => EMAIL.test(value)) || null
-  const organizations = []
-  const projects = []
+  const user =
+    self &&
+    [payload?.user, payload?.profile, payload?.data?.user, payload?.data, payload].find((value) =>
+      EMAIL.test(text(value?.email)),
+    )
+  const email = text(user?.email) || null
+  const currentOrganization =
+    text(organizationHeader) ||
+    text(payload?.organization_id || payload?.org_id) ||
+    path.match(/\/organizations\/(org[-_][a-z\d_-]+)(?:\/|$)/i)?.[1]
+  const organizationId = ORGANIZATION_ID.test(currentOrganization) ? currentOrganization : null
+  const organizations = new Map()
+  const projects = new Map()
   const projectOrganizationIds = new Set()
-  const add = (list, row) => {
-    if (row && !list.some((value) => value.id === row.id)) list.push(row)
-  }
-  if (self || /\/(?:organizations|orgs)(?:\/|$)/i.test(path)) {
+  const organizationPath = /\/(?:organizations|orgs)(?:\/|$)/i.test(path)
+  if (self || organizationPath) {
     for (const value of [
       payload?.user?.orgs,
       payload?.user?.organizations,
@@ -175,43 +224,27 @@ export function platformIdentityObservation(url, payload, organizationHeader = '
       payload?.data?.organizations,
       payload?.data?.orgs,
     ]) {
+      if (!value) continue
       for (const row of items(value)) {
-        const organization = entity(row, ORGANIZATION_ID)
-        add(organizations, organization)
-        if (!organization || ![row.projects, row.projects?.data].some(Array.isArray)) continue
-        projectOrganizationIds.add(organization.id)
-        for (const value of items(row.projects)) {
-          const project = projectEntity(value)
-          if (project) add(projects, { ...project, organizationId: organization.id })
-        }
+        const organization = addEntity(organizations, row)
+        const nested = organization && items(row.projects, null)
+        if (!nested) continue
+        projectOrganizationIds.add(organization)
+        for (const project of nested) addEntity(projects, project, organization)
       }
     }
-    if (/\/(?:organizations|orgs)(?:\/|$)/i.test(path)) {
-      for (const row of items(payload)) add(organizations, entity(row, ORGANIZATION_ID))
-      add(organizations, entity(payload, ORGANIZATION_ID))
+    if (organizationPath) {
+      for (const row of items(payload)) addEntity(organizations, row)
+      addEntity(organizations, payload)
     }
   }
   if (/\/projects\/?$/i.test(path)) {
-    for (const row of items(payload?.projects || payload)) add(projects, projectEntity(row))
-    add(projects, projectEntity(payload?.project || payload))
+    for (const row of items(payload?.projects || payload)) addEntity(projects, row, organizationId)
+    addEntity(projects, payload?.project || payload, organizationId)
+    if (organizationId && (items(payload, null) || items(payload?.projects, null)))
+      projectOrganizationIds.add(organizationId)
   }
-  const pathOrganization = path.match(/\/organizations\/(org[-_][a-z\d_-]+)(?:\/|$)/i)?.[1]
-  const currentOrganization =
-    text(organizationHeader) || text(payload?.organization_id || payload?.org_id) || text(pathOrganization)
-  const organizationId = ORGANIZATION_ID.test(currentOrganization) ? currentOrganization : null
-  if (
-    organizationId &&
-    /\/projects\/?$/i.test(path) &&
-    [payload, payload?.data, payload?.projects, payload?.projects?.data].some(Array.isArray)
-  )
-    projectOrganizationIds.add(organizationId)
-  return {
-    email,
-    organizations,
-    projects: projects.map((project) => ({ ...project, organizationId: project.organizationId || organizationId })),
-    projectOrganizationIds: [...projectOrganizationIds],
-    organizationId,
-  }
+  return { email, organizations, projects, projectOrganizationIds: [...projectOrganizationIds], organizationId }
 }
 
 const MONEY_FIELDS = new Set(['total_available', 'total_paid_available', 'grant_amount', 'used_amount'])
@@ -245,7 +278,7 @@ function combineDecimals(a, b, subtract = false) {
 function grantTime(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null
   const date = new Date(value * 1000)
-  return Number.isFinite(date.getTime()) ? date.toISOString() : null
+  return Number.isFinite(date.getTime()) ? date : null
 }
 
 /** Read monetary JSON tokens before JavaScript can round them to binary floats. */
@@ -256,24 +289,17 @@ export function parsePlatformCreditSummary(raw, now = Date.now()) {
   const balance = decimal(payload?.total_available)
   const paid = decimal(payload?.total_paid_available)
   const grants = []
+  let nextExpiry = Infinity
+  let expiring = null
   for (const row of items(payload?.grants)) {
+    if (!row || row.is_scheduled || row.is_held_for_prepaid_transition) continue
+    const effectiveAt = grantTime(row.effective_at)
+    if (!effectiveAt || effectiveAt.getTime() > now) continue
+    const expiresAt = row.expires_at === null ? null : grantTime(row.expires_at)
+    if (row.expires_at !== null && (!expiresAt || expiresAt.getTime() <= now)) continue
     const granted = decimal(row.grant_amount)
     const used = decimal(row.used_amount)
-    const effectiveAt = grantTime(row.effective_at)
-    const expiresAt = row.expires_at === null ? null : grantTime(row.expires_at)
-    if (
-      !granted ||
-      !used ||
-      granted.units < 0n ||
-      used.units < 0n ||
-      !effectiveAt ||
-      (row.expires_at !== null && !expiresAt) ||
-      row.is_scheduled ||
-      row.is_held_for_prepaid_transition ||
-      Date.parse(effectiveAt) > now ||
-      (expiresAt && Date.parse(expiresAt) <= now)
-    )
-      continue
+    if (!granted || !used || granted.units < 0n || used.units < 0n) continue
     const remaining = combineDecimals(granted, used, true)
     if (remaining.units <= 0n) continue
     grants.push({
@@ -281,26 +307,22 @@ export function parsePlatformCreditSummary(raw, now = Date.now()) {
       name: text(row.name || row.title) || 'API credit',
       granted: decimalText(granted),
       remaining: decimalText(remaining),
-      effective_at: effectiveAt,
-      expires_at: expiresAt,
+      effective_at: effectiveAt.toISOString(),
+      expires_at: expiresAt?.toISOString() ?? null,
     })
+    // ISO years can differ in width. Compare timestamps and accumulate exact units.
+    if (!expiresAt) continue
+    const expiry = expiresAt.getTime()
+    if (expiry > nextExpiry) continue
+    expiring = expiry === nextExpiry ? combineDecimals(expiring, remaining) : remaining
+    nextExpiry = expiry
   }
-  const nextExpiry =
-    grants
-      .map((grant) => grant.expires_at)
-      .filter(Boolean)
-      .sort()[0] || null
-  const expiring = nextExpiry
-    ? grants
-        .filter((grant) => grant.expires_at === nextExpiry)
-        .reduce((total, grant) => combineDecimals(total, decimal(grant.remaining)), { units: 0n, scale: 0 })
-    : null
   return {
     balance: balance ? decimalText(balance) : null,
     paid_balance: paid ? decimalText(paid) : null,
     grants,
     next_expiring_amount: expiring ? decimalText(expiring) : null,
-    next_expiring_at: nextExpiry,
+    next_expiring_at: expiring ? new Date(nextExpiry).toISOString() : null,
   }
 }
 
@@ -505,17 +527,12 @@ export class PlatformAdapter {
       if (!matchingKey) throw error
     }
     if (matchingKey && keySetup && this.keySetup === keySetup) keySetup.responseConfirmed = true
-    const observed = platformIdentityObservation(url.href, payload, headers['openai-organization'])
+    const observed = collectIdentity(url.pathname, payload, headers['openai-organization'])
     if (observed.email) this.identity.email = observed.email.toLowerCase()
     if (observed.organizationId) this.identity.organizationId = observed.organizationId
     for (const organizationId of observed.projectOrganizationIds) this.projectLists.add(organizationId)
-    for (const name of ['organizations', 'projects']) {
-      for (const value of observed[name]) {
-        const prior = this.identity[name].find((row) => row.id === value.id)
-        if (prior) Object.assign(prior, value)
-        else this.identity[name].push(value)
-      }
-    }
+    mergeMetadata(this.identity.organizations, observed.organizations)
+    mergeMetadata(this.identity.projects, observed.projects)
     const created = createdPlatformKey(url.href, request.method(), payload)
     if (created && matchingKey && !this.createdKey && keySetup && this.keySetup === keySetup) {
       await this.saveCreatedKey(created, keySetup)
@@ -766,36 +783,18 @@ export class PlatformAdapter {
   async waitForGeneralOrganization(id, { signal, timeout = 10_000 } = {}) {
     signal?.throwIfAborted()
     if (!this.isGeneralOrganizationPage()) return false
-    return new Promise((resolve, reject) => {
-      let finished = false
-      let poll
-      const finish = (matched, error) => {
-        if (finished) return
-        finished = true
-        clearTimeout(poll)
-        clearTimeout(deadline)
-        this.page.off('close', closed)
-        signal?.removeEventListener('abort', aborted)
-        error === undefined ? resolve(matched) : reject(error)
-      }
-      const closed = () => finish(false, problem('platform_browser_closed', '账号浏览器已关闭'))
-      const aborted = () => finish(false, signal.reason)
+    return waitForPage(this.page, signal, timeout, null, (watch) => {
       const check = async () => {
         try {
-          const state = await this.inspect({ signal })
-          if (finished) return
-          if (!state.authenticated)
-            throw problem('platform_login_required', '请先在账号专用浏览器中完成 OpenAI Platform 登录。')
-          if (state.organizationId === id) return finish(true)
-          if (!this.isGeneralOrganizationPage()) return finish(false)
-          poll = setTimeout(check, 100)
+          const state = await this.requireLogin({ signal })
+          if (watch.done) return
+          if (state.organizationId === id) return watch.resolve(true)
+          if (!this.isGeneralOrganizationPage()) return watch.resolve(false)
+          watch.poll = setTimeout(check, 100)
         } catch (error) {
-          finish(false, error)
+          watch.reject(error)
         }
       }
-      const deadline = setTimeout(() => finish(false), timeout)
-      this.page.on('close', closed)
-      signal?.addEventListener('abort', aborted, { once: true })
       void check()
     })
   }
@@ -803,56 +802,34 @@ export class PlatformAdapter {
   async inspect({ timeout = 0, signal } = {}) {
     signal?.throwIfAborted()
     if (timeout > 0) {
-      return new Promise((resolve, reject) => {
-        let finished = false
+      const expired = () =>
+        problem('platform_identity_unavailable', '等待官方账号信息超时，请稍后重试余额刷新或在账号浏览器核对页面。')
+      return waitForPage(this.page, signal, timeout, expired, (watch) => {
         let inspecting = false
         let changed = false
-        const finish = (state, error) => {
-          if (finished) return
-          finished = true
-          clearTimeout(timer)
-          this.page.off('response', check)
-          this.page.off('framenavigated', check)
-          this.page.off('close', closed)
-          signal?.removeEventListener('abort', aborted)
-          error === undefined ? resolve(state) : reject(error)
-        }
         const check = async () => {
           changed = true
           if (inspecting) return
           inspecting = true
-          while (changed && !finished) {
-            changed = false
-            try {
+          try {
+            while (changed && !watch.done) {
+              changed = false
               const state = await this.inspect({ signal })
+              if (watch.done) return
               const url = new URL(this.page.url())
               const login =
                 ['auth.openai.com', 'auth0.openai.com'].includes(url.hostname) ||
                 (url.hostname === 'platform.openai.com' && /^\/(?:auth|login)(?:\/|$)/.test(url.pathname))
-              if (state.authenticated || login) finish(state)
-            } catch (error) {
-              finish(null, error)
+              if (state.authenticated || login) watch.resolve(state)
             }
+          } catch (error) {
+            watch.reject(error)
+          } finally {
+            inspecting = false
           }
-          inspecting = false
         }
-        const closed = () => finish(null, problem('platform_browser_closed', '账号浏览器已关闭'))
-        const aborted = () => finish(null, signal.reason)
-        const timer = setTimeout(
-          () =>
-            finish(
-              null,
-              problem(
-                'platform_identity_unavailable',
-                '等待官方账号信息超时，请稍后重试余额刷新或在账号浏览器核对页面。',
-              ),
-            ),
-          timeout,
-        )
-        this.page.on('response', check)
-        this.page.on('framenavigated', check)
-        this.page.on('close', closed)
-        signal?.addEventListener('abort', aborted, { once: true })
+        watch.on('response', check)
+        watch.on('framenavigated', check)
         void check()
       })
     }

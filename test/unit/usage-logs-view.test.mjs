@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -1639,7 +1640,7 @@ test('UsageLogsView native async pgPool path executes 0 sync db.prepare calls, o
           ],
         }
       }
-      if (text.includes('SELECT outbound_session_id AS sid') || text.includes('SELECT sid FROM')) {
+      if (trimmed.startsWith('SELECT outbound_session_id AS sid') || trimmed.startsWith('SELECT sid FROM')) {
         return { rows: [{ sid: 'out-2' }, { sid: 'out-1' }] }
       }
       if (text.includes('ROW_NUMBER() OVER')) {
@@ -2275,7 +2276,8 @@ test('PostgreSQL 18 live parity: UsageLogsView async pgPool matches sync and /ap
     assert.equal(rList.status, 200)
     assert.equal(rList.body.data.logs.length, 4)
     assert.equal(
-      queriedSqls.some((s) => s.includes('SELECT * FROM usage_logs')),
+      queriedSqls.some((s) => s.includes('FROM usage_logs') && s.includes('request_id') &&
+        s.includes('created_at DESC, id DESC') && !s.includes('advisor_usage') && !s.includes('image_usage')),
       true,
       '/usage-logs must query usage_logs on native pgPool, not pg-read-worker',
     )
@@ -2443,4 +2445,55 @@ test('listBatch projects actualReasoningEffort alongside reasoningEffort and kee
   assert.equal(hydrogen?.actualReasoningEffort, 'xhigh')
   assert.equal(carbon?.reasoningEffort, 'ultra')
   assert.equal(carbon?.actualReasoningEffort, null)
+})
+
+test('57282c0f6 SIWC terminal evidence agrees across PostgreSQL, scanned summaries and status filters', () => {
+  const db = freshDb()
+  const repo = new UsageLogsRepo(db)
+  const views = [new UsageLogsView(db), new UsageLogsView(db, { mutedErrorClasses: ['quota'] })]
+  const row = fc.record({
+    via: fc.constantFrom('codex-siwc', 'codex-siwc', 'siwc-prewarm'),
+    final_state: fc.constantFrom('started', 'verified', 'verified', 'cancelled', 'incomplete', 'siwc-prewarm', 'future'),
+    status: fc.constantFrom(null, 101, 199, 200, 204, 299, 300, 302, 399, 400, 429, 502),
+    error_code: fc.constantFrom(null, '', 'server_error', 'client_cancelled'),
+  })
+  fc.assert(fc.property(fc.array(row, { minLength: 1, maxLength: 18 }), (rows) => {
+    db.exec('DELETE FROM usage_logs')
+    const records = seed(db, rows)
+    const good = records.filter((r) =>
+      r.via === 'codex-siwc' && r.final_state === 'verified' && !r.error_code && r.status >= 200 && r.status <= 299)
+    const ids = good.map((r) => r.id).reverse()
+    assert.equal(repo.hasSuccessfulRequest(), ids.length > 0)
+    assert.deepEqual(repo.query({ status: 'ok' }).items.map((r) => r.id), ids)
+    for (const view of views) {
+      assert.equal(view.summary({}).successRequests, ids.length)
+      assert.deepEqual(view.listBatch({ status: 'ok' }).logs.map((r) => r.id), ids)
+    }
+  }), { seed: 1930203, numRuns: 40, examples: [[[
+    { via: 'codex-siwc', final_state: 'verified', status: 204, error_code: null },
+    { via: 'codex-siwc', final_state: 'verified', status: 200, error_code: 'client_cancelled' },
+    { via: 'codex-siwc', final_state: 'cancelled', status: 200, error_code: null },
+    { via: 'siwc-prewarm', final_state: 'verified', status: 200, error_code: null },
+  ]]] })
+})
+
+test('equal timestamps keep each response associated with its own log state across page boundaries', () => {
+  const db = freshDb()
+  const store = new RequestLogStore({ db, mode: 'normal' })
+  const view = new UsageLogsView(db)
+  const check = fc.property(fc.uuid(), fc.boolean(), (suffix, reverse) => {
+    db.exec('DELETE FROM usage_logs')
+    const created_at = '2026-01-01T00:00:00.000Z'
+    const pairs = [['a-' + suffix, 'failed'], ['z-' + suffix, 'refusal_session']]
+    const rows = pairs.map(([id, final_state]) => ({ id, request_id: id, created_at, status: 400, final_state }))
+    seed(db, reverse ? rows.reverse() : rows)
+    for (const [id, state] of pairs) {
+      const match = store.queryNormal({ q: id }).items.filter((row) => row.request_id === id)
+      assert.deepEqual(match.map((row) => row.final_state), [state])
+    }
+    const { seen, pages } = pageAll(view, { limit: 1, include_muted: true })
+    assert.equal(pages, 2)
+    assert.deepEqual(seen.map((row) => [row.requestId, row.finalState]), pairs.reverse())
+  })
+  fc.assert(check, { seed: 18329, numRuns: 12, examples: [['00000000-0000-4000-8000-000000000001', true]] })
 })

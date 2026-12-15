@@ -129,24 +129,28 @@ async fn run_gateway(
     .await
     .map_err(std::io::Error::other)?;
 
-    // 3. Spawn hosted Node control-plane child on `127.0.0.1:<node_port>` (stripping FD=9)
-    //    and propagating file-backed `CRAG_PROTOCOL_SPEC_PATH` when present.
-    let spawn_node = cfg.manage_node && route_ownership.needs_node();
-    let node_supervisor = if spawn_node {
-        Some(NodeSupervisor::spawn_with_spec_registry(
-            cfg.clone(),
-            Some(Arc::clone(&spec_registry)),
-        ))
-    } else {
-        None
+    // A deployer can signal us as soon as it sees either readiness event,
+    // including standby-warm from a fast hosted child. Subscribe before spawning it.
+    #[cfg(unix)]
+    let (mut sigusr1, mut sigusr2, mut sighup, mut sigterm, mut sigint) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::user_defined1())?,
+            signal(SignalKind::user_defined2())?,
+            signal(SignalKind::hangup())?,
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
     };
 
-    // Relay Node's `standby-warm` event when booting in blue-green standby mode.
-    if cfg.standby_start {
-        if let Some(sup) = node_supervisor.as_ref() {
-            let mut rx = sup.subscribe_events();
+    // 3. Spawn hosted Node control-plane child on 127.0.0.1.
+    let spawn_node = cfg.manage_node && route_ownership.needs_node();
+    let node_supervisor = if spawn_node {
+        let (sup, mut events) =
+            NodeSupervisor::spawn_with_events(cfg.clone(), Some(Arc::clone(&spec_registry)));
+        if cfg.standby_start {
             tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
+                while let Ok(ev) = events.recv().await {
                     if ev.name == "standby-warm" {
                         println!("{}", ev.raw);
                         break;
@@ -154,7 +158,10 @@ async fn run_gateway(
                 }
             });
         }
-    }
+        Some(sup)
+    } else {
+        None
+    };
 
     // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
     let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
@@ -216,13 +223,6 @@ async fn run_gateway(
     // 5. PID 1 Blue-Green signal loop (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGTERM`, `SIGINT`).
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigusr1 = signal(SignalKind::user_defined1())?;
-        let mut sigusr2 = signal(SignalKind::user_defined2())?;
-        let mut sighup = signal(SignalKind::hangup())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigint = signal(SignalKind::interrupt())?;
-
         loop {
             tokio::select! {
                 _ = sigusr1.recv() => {
@@ -254,86 +254,44 @@ async fn run_gateway(
                 _ = sighup.recv() => {
                     handover.handle_sighup(node_supervisor.as_ref()).await;
                 }
-                _ = sigterm.recv() => {
-                    let _ = http_shutdown_tx.send(());
-                    handover.set_shutting_down(true);
-                    let drained = handover
-                        .wait_inflight_drain(handover.shutdown_drain_timeout())
-                        .await;
-                    info!(
-                        drained,
-                        remaining = handover.in_flight_count(),
-                        "gateway in-flight drain complete"
-                    );
-                    if let Some(w) = wired.as_mut() {
-                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
-                    }
-                    handover
-                        .finalize_sigterm_with_persistence(
-                            node_supervisor,
-                            log_sink.as_ref(),
-                            billing_auth.as_ref(),
-                            Some(&engine),
-                            scheduler_store.as_ref(),
-                            observability.as_ref(),
-                        )
-                        .await;
-                    break;
-                }
-                _ = sigint.recv() => {
-                    let _ = http_shutdown_tx.send(());
-                    handover.set_shutting_down(true);
-                    let drained = handover
-                        .wait_inflight_drain(handover.shutdown_drain_timeout())
-                        .await;
-                    info!(
-                        drained,
-                        remaining = handover.in_flight_count(),
-                        "gateway in-flight drain complete"
-                    );
-                    if let Some(w) = wired.as_mut() {
-                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
-                    }
-                    handover
-                        .finalize_sigterm_with_persistence(
-                            node_supervisor,
-                            log_sink.as_ref(),
-                            billing_auth.as_ref(),
-                            Some(&engine),
-                            scheduler_store.as_ref(),
-                            observability.as_ref(),
-                        )
-                        .await;
-                    break;
-                }
+                _ = sigterm.recv() => break,
+                _ = sigint.recv() => break,
             }
         }
-        scheduler_host.shutdown().await;
     }
 
     #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = http_shutdown_tx.send(());
-        handover.set_shutting_down(true);
-        let _ = handover
-            .wait_inflight_drain(handover.shutdown_drain_timeout())
-            .await;
-        if let Some(w) = wired.as_mut() {
-            w.stop_background_jobs_graceful(Duration::from_secs(3))
-                .await;
-        }
-        handover
-            .finalize_sigterm_with_persistence(
-                node_supervisor,
-                log_sink.as_ref(),
-                billing_auth.as_ref(),
-                Some(&engine),
-                scheduler_store.as_ref(),
-                observability.as_ref(),
-            )
+    let _ = tokio::signal::ctrl_c().await;
+
+    let _ = http_shutdown_tx.send(());
+    handover.set_shutting_down(true);
+    let drained = handover
+        .wait_inflight_drain(handover.shutdown_drain_timeout())
+        .await;
+    #[cfg(not(unix))]
+    let _ = drained;
+    #[cfg(unix)]
+    info!(
+        drained,
+        remaining = handover.in_flight_count(),
+        "gateway in-flight drain complete"
+    );
+    if let Some(w) = wired.as_mut() {
+        w.stop_background_jobs_graceful(Duration::from_secs(3))
             .await;
     }
+    handover
+        .finalize_sigterm_with_persistence(
+            node_supervisor,
+            log_sink.as_ref(),
+            billing_auth.as_ref(),
+            Some(&engine),
+            scheduler_store.as_ref(),
+            observability.as_ref(),
+        )
+        .await;
+    #[cfg(unix)]
+    scheduler_host.shutdown().await;
 
     let _ = server_handle.await;
     Ok(())

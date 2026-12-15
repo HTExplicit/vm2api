@@ -1064,13 +1064,16 @@ test('panel-routes reset-fingerprint preserves physical guest_machine_id and cre
       'reset-fingerprint must keep physical guest_machine_id',
     )
     assert.equal(fs.readFileSync(path.join(slotDir, 'machine-id'), 'utf8').trim(), physicalMid)
-    assert.notEqual(
-      afterReset.machine_profile.device_id,
-      initialProfile.device_id,
-      'reset-fingerprint must reseed profile',
-    )
+    // KVM uses its physical guest identity. A prior overlay must not survive
+    // a reset in the slot, the active worker credentials, or the kernel config.
+    assert.equal(afterReset.profile_generation, 1)
+    assert.equal(afterReset.machine_profile, undefined)
+    assert.equal(afterReset.machine_profile_opt_in, undefined)
+    const activeCredentials = JSON.parse(fs.readFileSync(path.join(homeDir, '.claude', 'credentials.json'), 'utf8'))
+    assert.equal(activeCredentials.machineProfile, undefined)
+    assert.equal(activeCredentials.machine_profile, undefined)
     const kernelAfterReset = JSON.parse(fs.readFileSync(path.join(slotDir, 'run', 'kernel.json'), 'utf8'))
-    assert.equal(kernelAfterReset.machine_profile.device_id, afterReset.machine_profile.device_id)
+    assert.equal(kernelAfterReset.machine_profile, undefined)
 
     const reqClear = Readable.from([])
     reqClear.method = 'POST'

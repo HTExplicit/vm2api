@@ -2565,3 +2565,47 @@ test('tool argument disagreement terminates the client stream instead of recordi
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('783346aef a pre-output WebSocket expiry retries the same expanded turn once over HTTP', async t => {
+  const fc = (await import('fast-check')).default
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-expiry-property-'))
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  writeGptVm(root, 'vm-gpt-a')
+  writeGptVm(root, 'vm-gpt-b')
+  await fc.assert(fc.asyncProperty(fc.uuid(), fc.array(fc.uuid(), { minLength: 1, maxLength: 6 }), async (session, ids) => {
+    const attempts = []
+    const input = ids.flatMap(call_id => [
+      { type: 'function_call', name: 'lookup', call_id, arguments: '{}' },
+      { type: 'function_call_output', call_id, output: 'test-' + call_id },
+    ])
+    const args = codexArgs(root, {
+      ensureCodexKernel: async () => ({ ok: true }),
+      streamCodexKernel: async ({ exec, envelope }) => {
+        attempts.push({ slot: exec.vmId, envelope: structuredClone(envelope) })
+        if (attempts.length === 1) return {
+          ok: false, status: 400, committed: false, terminalState: 'rejected',
+          body: { error: { code: 'websocket_connection_limit_reached', type: 'invalid_request_error', message: 'test expiry' } },
+        }
+        return { ok: true, status: 200, terminalState: 'verified', body: { id: 'ok', status: 'completed', output: [] } }
+      },
+    }, {
+      body: { model: 'gpt-6.2-sol', input, stream: false, prompt_cache_key: session },
+      headers: { 'x-session-id': session },
+      routing: { sticky: { outbound_session: 'passthrough' } },
+    })
+    args.req._kinResponsesWs = { replayExpanded: true }
+    args.req._responsesWsReplay = { previous_response_id: 'prior-' + session }
+    const result = await handleCodexProtocol(args)
+    assert.equal(result.status, 200)
+    assert.equal(attempts.length, 2)
+    const [first, retry] = attempts
+    assert.equal(retry.slot, first.slot)
+    assert.equal(first.envelope.options.upstream_transport, 'prefer_websocket')
+    assert.equal(retry.envelope.options.upstream_transport, 'http')
+    assert.equal(retry.envelope.options.ws_replay, undefined)
+    assert.deepEqual(retry.envelope.body, first.envelope.body)
+    assert.deepEqual(retry.envelope.body.input, input)
+    assert.equal(retry.envelope.session.session_id, session)
+    assert.equal(args.logBag.attempt_count, 2)
+  }), { seed: 934752, numRuns: 12 })
+})

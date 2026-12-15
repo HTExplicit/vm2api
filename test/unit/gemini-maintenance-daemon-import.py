@@ -10,7 +10,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DAEMON = ROOT / "scripts/gemini-maintenance.py"
 APPARMOR = ROOT / "scripts/gemini_host_apparmor.py"
-AGY_PATCH = ROOT / "scripts/gemini_agy_patch.py"
 
 
 class GeminiMaintenanceDaemonImportTests(unittest.TestCase):
@@ -20,9 +19,6 @@ class GeminiMaintenanceDaemonImportTests(unittest.TestCase):
         scripts = Path(tmp.name) / "scripts"
         scripts.mkdir()
         shutil.copy2(DAEMON, scripts / "gemini-maintenance.py")
-        # The daemon imports this sibling before the apparmor helper; always stage it
-        # so the missing-apparmor case fails on the module it is meant to cover.
-        shutil.copy2(AGY_PATCH, scripts / "gemini_agy_patch.py")
         if include_apparmor:
             shutil.copy2(APPARMOR, scripts / "gemini_host_apparmor.py")
         return scripts

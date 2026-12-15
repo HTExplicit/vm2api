@@ -8,7 +8,8 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { verifyCragV2Tree } from '../src/lib/vm/wrap-cli-runtime.mjs'
+import { createFileReadBuffer, equalFileContents, readFileDigest } from '../src/lib/core/file-content.mjs'
+import { verifyCragV2Tree } from '../src/lib/vm/crag-package.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 export function imageAssets(manifest) {
@@ -36,8 +37,10 @@ function assetDigest(name, bytes) {
 }
 
 export function stagedAssets(manifest, dir) {
+  const scratch = createFileReadBuffer()
   return [...imageAssets(manifest)].map(([name, { file }]) => {
-    const result = assetDigest(name, fs.readFileSync(path.join(dir, name)))
+    const { size, digest } = readFileDigest(path.join(dir, name), { scratch })
+    const result = { name, size, digest: `sha256:${digest}` }
     if (file) {
       assert.equal(result.size, file.size, `${name}: pinned size mismatch`)
       assert.equal(result.digest, `sha256:${file.sha256}`, `${name}: pinned checksum mismatch`)
@@ -57,10 +60,12 @@ export function verifyCragArchive(manifest, dir) {
     const checked = verifyCragV2Tree(packageRoot, { arch: 'amd64' })
     assert.equal(checked.ok, true, `CRAG archive signature verification failed: ${checked.code}`)
     assert.equal(members.length, 9, 'the CRAG factory contains nine pinned members')
+    const remaining = new Set(['manifest.json', ...Object.keys(checked.manifest.sha256)])
     for (const file of members) {
       const relative = file.path.slice('share/crag/kernels/v2/amd64/'.length)
+      assert.ok(remaining.delete(relative), `unknown or repeated CRAG factory member: ${relative}`)
       assert.ok(
-        fs.readFileSync(path.join(packageRoot, relative)).equals(fs.readFileSync(path.join(dir, file.asset))),
+        equalFileContents(path.join(packageRoot, relative), path.join(dir, file.asset)),
         `${file.asset}: CRAG archive and image factory differ`,
       )
     }
@@ -177,7 +182,7 @@ function main() {
         const copied = index === 0 ? target : `${target}.duplicate`
         run('docker', ['cp', `${container}:/opt/vm2api/${source}`, copied])
         if (index > 0) {
-          assert.deepEqual(fs.readFileSync(copied), fs.readFileSync(target), `${name}: image copies differ`)
+          assert.ok(equalFileContents(copied, target), `${name}: image copies differ`)
           fs.rmSync(copied)
         }
       }

@@ -1,21 +1,8 @@
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { chromium } from 'playwright-core'
 import { WebSocketServer } from 'ws'
-import { createServer } from '../web/node_modules/vite/dist/node/index.js'
+import { createUiServer, launchUiBrowser } from './ui-smoke-fixture.mjs'
 
 // Real import-page ancestry and browser dialog, with every API/WebSocket local.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const executablePath = process.env.UI_BROWSER_EXE || [
-  'C:/Program Files/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  '/usr/bin/chromium',
-  '/usr/bin/google-chrome',
-].find((candidate) => fs.existsSync(candidate))
-assert.ok(executablePath, 'set UI_BROWSER_EXE to an installed Chromium executable')
-const web = path.join(root, 'web')
 const vmId = 'import-browser-smoke'
 const vmBase = `/api/panel/vms/${vmId}`
 const source = `import React from 'react';
@@ -105,10 +92,7 @@ async function until(predicate, message) {
 }
 
 try {
-  vite = await createServer({
-    root: web,
-    configFile: path.join(web, 'vite.config.ts'),
-    server: { host: '127.0.0.1', port: 0 },
+  vite = await createUiServer({
     plugins: [{
       name: 'offline-import-browser-smoke',
       configureServer(server) {
@@ -134,7 +118,7 @@ try {
   })
   await vite.listen()
   const origin = `http://127.0.0.1:${vite.httpServer.address().port}`
-  client = await chromium.launch({ executablePath, headless: true, args: ['--no-proxy-server', '--disable-background-networking'] })
+  client = await launchUiBrowser(['--disable-background-networking'])
   const context = await client.newContext({ viewport: { width: 1440, height: 1000 } })
   await context.route('**/*', (route) => {
     if (new URL(route.request().url()).origin === origin) return route.continue()

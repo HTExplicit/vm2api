@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
@@ -363,7 +364,7 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       expect(editor).toContain('role="radiogroup" aria-label="调度优先级"')
-      expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      expect(editor).toMatch(/<input type="radio"[^>]*checked=""[^>]*\/>8<\/label>/)
     }
   )
 
@@ -880,28 +881,6 @@ describe('VM account column kernel label', () => {
 })
 
 describe('VM list summary and toggles', () => {
-  it.each(['s', 'l'] as const)(
-    'shows Codex session capacity on %s rack cards without Claude seats',
-    (size) => {
-      const vm: Vm = {
-        id: 'vm-codex',
-        platform: 'openai',
-        status: 'running',
-        has_token: true,
-        seats_max: null,
-        sessions: { active: 0, max: 0 },
-      }
-      const html = renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          <VmRack vms={[vm]} filter='all' size={size} />
-        </QueryClientProvider>
-      )
-      expect(html).toContain('title="GPT 会话数 / 上限"')
-      expect(html).toContain('>会话</span>')
-      expect(html).toContain('>0</b>/不限')
-    }
-  )
-
   it('renders the fleet summary and both list toggles', () => {
     const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
       i === 47 ? [9, 1] : [0, 0]
@@ -3450,4 +3429,180 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(gemMatch?.[1]).not.toContain('opacity-0')
     expect(gemMatch?.[2]).toContain('TOS_VIOLATION')
   })
+})
+
+const officialClaudeTiers = {
+  free: 'Free',
+  pro: 'Pro',
+  max: 'Max',
+  team: 'Team',
+  enterprise: 'Enterprise',
+} as const
+
+function expectAccountPlan(fields: Partial<Vm>, label: string) {
+  const html = render({ has_token: true, platform: 'anthropic', ...fields })
+  const account = html.search(/data-vm-row|aria-label="查看 vm-01 详情"/)
+  expect(account).toBeGreaterThanOrEqual(0)
+  expect(html.slice(account)).toContain('>' + label + '<')
+}
+
+it('fork efc4bdd1b displays every official Claude subscription tier on its account row', () => {
+  for (const [plan, label] of Object.entries(officialClaudeTiers)) {
+    fc.assert(
+      fc.property(fc.boolean(), fc.boolean(), (upper, padded) => {
+        const value = upper ? plan.toUpperCase() : plan
+        expectAccountPlan(
+          { subscription_type: padded ? ` ${value} ` : value },
+          label
+        )
+      }),
+      {
+        seed: 81021,
+        examples: [
+          [true, true],
+          [false, false],
+        ],
+        numRuns: 4,
+      }
+    )
+  }
+})
+
+it('uses the verified subscription when the older account field disagrees', () => {
+  for (const [plan, label] of Object.entries(officialClaudeTiers)) {
+    fc.assert(
+      fc.property(fc.boolean(), (upper) => {
+        expectAccountPlan(
+          {
+            subscription_type: plan === 'free' ? 'pro' : 'free',
+            verified_subscription: {
+              subscription_type: upper ? plan.toUpperCase() : plan,
+            },
+          },
+          label
+        )
+      }),
+      { seed: 81022, examples: [[true], [false]], numRuns: 4 }
+    )
+  }
+})
+
+it('fork 860d79d7b keeps occupied seats, queue depth and active requests independent on each account row', () => {
+  const count = fc.integer({ min: 0, max: 30 })
+  fc.assert(
+    fc.property(count, count, count, (seats, queue, inflight) => {
+      const html = render({
+        has_token: true,
+        platform: 'anthropic',
+        schedulable: true,
+        status: 'running',
+        seats_max: 37,
+        seats_used: seats,
+        queue_depth: queue,
+        inflight,
+      })
+      const start = html.indexOf('data-vm-row')
+      expect(start).toBeGreaterThanOrEqual(0)
+      const row = html.slice(start)
+      let actual: number[]
+      if (row.includes('role="cell"')) {
+        const cells = row
+          .split('role="cell"')
+          .slice(1)
+          .map((cell) =>
+            cell
+              .slice(cell.indexOf('>') + 1)
+              .replace(/<[^>]*>/g, '')
+              .replace(/<[^>]*$/, '')
+              .trim()
+          )
+        const capacity = cells.indexOf(seats + '/37')
+        expect(capacity).toBeGreaterThanOrEqual(0)
+        actual = [
+          Number(cells[capacity].split('/')[0]),
+          Number(cells[capacity + 1]),
+          Number(cells[capacity + 2]),
+        ]
+      } else {
+        // Older tables showed badges only for nonzero values.
+        const badge = row.match(/>席位 (\d+)\/37(?: · 排队 (\d+))?<\/span>/)
+        const active = row.match(/title="在飞 (\d+)"/)
+        actual = [
+          Number(badge?.[1] || 0),
+          Number(badge?.[2] || 0),
+          Number(active?.[1] || 0),
+        ]
+      }
+      expect(actual).toEqual([seats, queue, inflight])
+    }),
+    {
+      seed: 81022,
+      numRuns: 25,
+      examples: [
+        [2, 0, 3],
+        [0, 4, 0],
+        [1, 2, 3],
+      ],
+    }
+  )
+})
+
+function rackCapacity(active: number, max: number, size: 's' | 'l') {
+  const vm: Vm = {
+    id: 'vm-codex',
+    platform: 'openai',
+    status: 'running',
+    has_token: true,
+    seats_max: null,
+    sessions: { active, max },
+  }
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <VmRack vms={[vm]} filter='all' size={size} />
+    </QueryClientProvider>
+  )
+  expect(html).toContain('title="GPT 会话数 / 上限"')
+  expect(html).toContain('>会话</span>')
+  expect(html).toContain(`>${active}</b>/${max || '不限'}`)
+}
+
+it('4c8a79742 both rack sizes show active sessions even at and above the limit', () => {
+  fc.assert(
+    fc.property(fc.nat(300), fc.integer({ min: 1, max: 128 }), (active, max) => {
+      rackCapacity(active, max, 's')
+      rackCapacity(active, max, 'l')
+    }),
+    { seed: 31939, numRuns: 20, examples: [[0, 8], [8, 8], [9, 8]] }
+  )
+})
+
+it('0fc28ebea unlimited sessions preserve active counts in both rack sizes', () => {
+  fc.assert(
+    fc.property(fc.nat(300), (active) => {
+      rackCapacity(active, 0, 's')
+      rackCapacity(active, 0, 'l')
+    }),
+    { seed: 66127, numRuns: 18, examples: [[0], [1]] }
+  )
+})
+
+it('d7f050067 stopped slots preserve active request counts separately from session counts', () => {
+  fc.assert(fc.property(fc.integer({ min: 1, max: 40 }), fc.nat(150), (requests, extra) => {
+    const html = render({ platform: 'openai', schedulable: false, inflight: requests, session_active: requests + extra + 1 })
+    const current = html.match(/data-col-id="inflight"[^>]*>\s*(\d+)\s*</)
+    const legacy = html.match(/data-vm-requesting="(\d+)"/)
+    expect(Number((current ?? legacy)?.[1])).toBe(requests)
+  }), { seed: 740831, numRuns: 14 })
+})
+
+it('3e0f3d11f the slot summary reports saved access independently of the active session', () => {
+  fc.assert(fc.property(fc.boolean(), fc.boolean(), fc.boolean(), (access, refresh, enabled) => {
+    const html = render({
+      platform: 'openai', family: 'codex', has_token: enabled,
+      codex_oauth: { has_access: access, has_refresh: refresh } as Vm['codex_oauth'],
+    })
+    const label = access || refresh ? 'OAuth 已保存' : 'OAuth 未保存'
+    const titles = [...html.matchAll(/title="([^"]*)"/g)].map(match => match[1])
+    expect(titles.some(text => text.includes(label))).toBe(true)
+  }), { seed: 88910, numRuns: 14, examples: [[false, false, true], [true, false, false]] })
 })

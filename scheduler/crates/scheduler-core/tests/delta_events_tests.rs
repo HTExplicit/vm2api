@@ -207,6 +207,134 @@ fn sync_config_is_monotonic_and_idempotent() {
 }
 
 #[test]
+fn concurrent_config_sync_applies_each_version_once_and_keeps_the_highest() {
+    // Against version 2, enumerate stale, equal and two distinct newer versions.
+    for first in 1..=4 {
+        for second in 1..=4 {
+            for third in 1..=4 {
+                check_concurrent_versions([first, second, third]);
+            }
+        }
+    }
+    check_concurrent_versions([u64::MAX, u64::MAX - 1, u64::MAX]);
+}
+
+fn check_concurrent_versions(versions: [u64; 3]) {
+    use std::{collections::BTreeMap, sync::Barrier, thread};
+    const INITIAL: u64 = 2;
+    const POOLS: usize = 64;
+
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: INITIAL,
+                config_snapshot: ConfigSnapshot::default(),
+            })
+            .applied
+    );
+    let start = Barrier::new(versions.len());
+    let submit = |writer: usize, version| {
+        let queue_max = 10 + writer as u32;
+        let pools = (0..POOLS)
+            .map(|i| PoolConfig {
+                id: CompactString::from(format!("pool-{i}")),
+                queue_max,
+                ..Default::default()
+            })
+            .collect();
+        let request = ConfigSyncRequest {
+            config_version: version,
+            config_snapshot: ConfigSnapshot {
+                pools,
+                ..Default::default()
+            },
+        };
+        start.wait();
+        (version, queue_max, engine.sync_config(request))
+    };
+    let replies = thread::scope(|scope| {
+        let workers: Vec<_> = versions
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| scope.spawn(move || submit(i, v)))
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+
+    let highest = INITIAL.max(*versions.iter().max().unwrap());
+    let mut applied = BTreeMap::new();
+    for (requested, limit, reply) in replies {
+        assert!(reply.ok);
+        assert!(
+            (INITIAL.max(requested)..=highest).contains(&reply.config_version),
+            "{versions:?}"
+        );
+        if reply.applied {
+            assert!(requested > INITIAL);
+            assert_eq!(reply.config_version, requested);
+            assert!(
+                applied.insert(requested, limit).is_none(),
+                "{versions:?} applied {requested} twice"
+            );
+        }
+    }
+    let snapshot = engine.live_snapshot();
+    assert_eq!(snapshot.config_version, highest, "{versions:?}");
+    if highest == INITIAL {
+        assert!(snapshot.pools.is_empty());
+    } else {
+        let winning_limit = applied[&highest];
+        assert_eq!(snapshot.pools.len(), POOLS);
+        assert!(
+            snapshot
+                .pools
+                .iter()
+                .all(|pool| pool.queue_max == winning_limit),
+            "{versions:?}"
+        );
+    }
+}
+
+#[test]
+fn cold_db_hydration_cannot_replace_a_concurrent_control_plane_snapshot() {
+    use std::{sync::Barrier, thread};
+
+    for version in [1, 2, 19, u64::MAX] {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        let db_snapshot = ConfigSnapshot {
+            pools: (0..256)
+                .map(|i| PoolConfig {
+                    id: CompactString::from(format!("db-{i}")),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            let hydration = scope.spawn(|| {
+                start.wait();
+                engine.hydrate_topology_from_db(db_snapshot)
+            });
+            start.wait();
+            let reply = engine.sync_config(ConfigSyncRequest {
+                config_version: version,
+                config_snapshot: ConfigSnapshot::default(),
+            });
+            assert!(reply.applied);
+            hydration.join().unwrap();
+        });
+        let published = engine.config_snapshot();
+        assert_eq!(published.config_version(), version);
+        assert!(published.raw.pools.is_empty());
+    }
+}
+
+#[test]
 fn event_ring_replays_within_512_window() {
     let ring = EventRingBuffer::new("ep1");
     for i in 1..=10 {

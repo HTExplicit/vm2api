@@ -17,7 +17,6 @@ UNIT = Path("/etc/systemd/system/vm2api-gemini-maintenance.service")
 FILES = (
     "scripts/gemini-maintenance.py",
     "scripts/gemini_host_apparmor.py",
-    "scripts/gemini_agy_patch.py",
     "deploy/gemini-maintenance.service.example",
     "scripts/gemini-host.py",
     "scripts/gemini_host_account.py",
@@ -25,6 +24,8 @@ FILES = (
     "scripts/gemini_host_native.py",
     "scripts/gemini-host-egress.sh",
     "scripts/fetch-default-gemini.py",
+    "scripts/fetch-artifact-grant.mjs",
+    "src/lib/gemini/artifact-grant.mjs",
     "scripts/install-gemini-payload.mjs",
     "src/lib/gemini/payload.mjs",
     "deploy/payload.json",

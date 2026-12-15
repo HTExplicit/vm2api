@@ -4,6 +4,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { chromium } from 'playwright-core'
+import fc from 'fast-check'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const webRequire = createRequire(path.join(root, 'web/package.json'))
@@ -88,6 +89,13 @@ async function openFixture(t, { view = 'proxy', api, websocket }) {
   })
   await page.goto(`${origin}/offline-ui?view=${view}`)
   return { page, rejectedOrigins, errors }
+}
+
+function replyToArtifactAccess(route, request, role) {
+  assert.equal(role, 'admin', 'tenant pages must not query host downloads')
+  assert.equal(request.method(), 'GET')
+  const products = { crag: { download_available: false }, craggemini: { download_available: false } }
+  return route.fulfill({ json: { ok: true, data: { products } } })
 }
 
 function replyToKernelInstall(route, request, installs, resultForTarget) {
@@ -202,6 +210,54 @@ test('proxy protocols are keyboard selectable and edits preserve stored credenti
   assert.deepEqual(errors, [])
 })
 
+test('fork e844dbae21 pending edits stay disabled from the first rendered update through release', {
+  timeout: 60_000,
+}, async t => {
+  const edits = []
+  let response
+  const { page, rejectedOrigins, errors } = await openFixture(t, {
+    api: async (route, request, pathname) => {
+      assert.equal(pathname, '/api/panel/proxies/offline-proxy')
+      assert.equal(request.method(), 'PUT')
+      edits.push(request.postDataJSON())
+      await response
+      return route.fulfill({ json: { ok: true, data: { workers: [], egress: null } } })
+    },
+  })
+  const edit = page.getByRole('button', { name: '编辑测试代理', exact: true })
+  const dialog = page.getByRole('dialog', { name: '编辑代理', exact: true })
+  const radio = dialog.getByRole('radio', { name: 'HTTP', exact: true })
+  const save = dialog.getByRole('button', { name: '保存', exact: true })
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: 3 }), fc.integer({ min: 1, max: 4 }),
+    async (before, frames) => {
+      const sent = edits.length
+      const gate = Promise.withResolvers()
+      response = gate.promise
+      try {
+        await edit.click()
+        await radio.click()
+        const id = await radio.getAttribute('id')
+        const saving = page.waitForRequest(request => request.url().endsWith('/proxies/offline-proxy'))
+        await save.click()
+        await saving
+        await page.evaluate(async count => {
+          for (let i = 0; i < count; i++) await new Promise(requestAnimationFrame)
+        }, before)
+        await page.waitForFunction(id => document.getElementById(id)?.disabled === true, id)
+        for (let i = 0; i < frames; i++) {
+          await page.evaluate(() => new Promise(requestAnimationFrame))
+          assert.equal(await radio.isDisabled(), true)
+          assert.equal(await radio.isChecked(), true)
+        }
+        assert.deepEqual(edits.slice(sent), [{ scheme: 'http' }])
+      } finally { gate.resolve() }
+      await dialog.waitFor({ state: 'hidden' })
+      assert.equal(edits.length, sent + 1)
+    }), { seed: 1251545, numRuns: 7, examples: [[0, 1], [3, 4]] })
+  assert.deepEqual(rejectedOrigins, [])
+  assert.deepEqual(errors, [])
+})
+
 test('KVM CRAG reinstall confirms once and respects stopped slots and permissions', {
   timeout: 60_000,
 }, async (t) => {
@@ -234,6 +290,7 @@ test('KVM CRAG reinstall confirms once and respects stopped slots and permission
         assert.equal(role, 'admin', 'host entitlement is only queried by admins')
         return route.fulfill({ json: { ok: true, data: { ready: false, state: 'unavailable' } } })
       }
+      if (pathname === '/api/panel/artifacts') return replyToArtifactAccess(route, request, role)
       if (pathname === '/api/panel/kernels') {
         return route.fulfill({
           json: {
@@ -419,7 +476,7 @@ test(
     )
     sockets[1].send(JSON.stringify({ t: 'login', ok: true }))
     await panel
-      .getByText('凭证已保存并同步到槽位，可以收起此面板。', { exact: true })
+      .getByText('凭证已保存并同步到当前实例，可以收起此面板。', { exact: true })
       .waitFor()
     assert.equal(
       await commits.innerText(),
@@ -484,6 +541,7 @@ test(
         )
         if (pathname === '/api/panel/crag-subscription')
           return respond({ ready: false, state: 'unavailable' })
+        if (pathname === '/api/panel/artifacts') return replyToArtifactAccess(route, request, role)
         if (pathname === '/api/panel/crag-subscription/orders')
           return respond({
             host_id: 'offline-host',
@@ -590,7 +648,7 @@ test(
       },
     })
     const switchButton = page.getByRole('button', {
-      name: '本槽切到 CRAG v2',
+      name: '当前实例切到 CRAG v2',
       exact: true,
     })
     const dialog = page.getByRole('alertdialog')
@@ -631,7 +689,7 @@ test(
     job = { ...job, status: 'succeeded', finished_at: '2026-11-16T00:00:01Z' }
     await page.getByText('内核切换完成', { exact: true }).waitFor()
     await page
-      .getByText('本槽内核配置已切换为 CRAG v2；VM 保持停止，下次启动生效。', {
+      .getByText('当前实例内核配置已切换为 CRAG v2；VM 保持停止，下次启动生效。', {
         exact: true,
       })
       .first()
@@ -641,7 +699,7 @@ test(
     await page.getByRole('heading', { name: '推理内核', exact: true }).waitFor()
     assert.equal(
       await page
-        .getByRole('button', { name: '本槽切到 CRAG v2', exact: true })
+        .getByRole('button', { name: '当前实例切到 CRAG v2', exact: true })
         .count(),
       0
     )
@@ -680,6 +738,7 @@ test(
             slot_limit: 2,
             used_slots: 0,
           });
+        if (pathname === "/api/panel/artifacts") return replyToArtifactAccess(route, request, "admin");
         if (pathname === "/api/panel/kernels")
           return respond({
             kernels: [

@@ -397,6 +397,7 @@ pub struct SchedulerEngine {
     bootstrapped: AtomicBool,
     control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
+    // Hold through runtime updates and evictions. Dispatch still reads the ArcSwap.
     topology_overlay: Mutex<TopologyOverlayState>,
     config: ArcSwap<IndexedSnapshot>,
     config_notify: Arc<Notify>,
@@ -1327,6 +1328,7 @@ impl SchedulerEngine {
     /// `/internal/v1/bootstrap` or `/internal/v1/config/sync` (`config_version >= 1`) takes over
     /// seamlessly, and refuses to overwrite once control-plane bootstrap has landed.
     pub fn hydrate_topology_from_db(&self, mut snapshot: ConfigSnapshot) -> bool {
+        let mut topo = self.topology_overlay.lock();
         if self.control_plane_bootstrapped.load(Ordering::Acquire) {
             return false;
         }
@@ -1339,10 +1341,6 @@ impl SchedulerEngine {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
         let (merged_nodes, bypass_crag_license_nodes) = {
-            let mut topo = self.topology_overlay.lock();
-            if self.control_plane_bootstrapped.load(Ordering::Acquire) {
-                return false;
-            }
             topo.base_snapshot = snapshot;
             let merged = topo.build_merged();
             let node_meta: Vec<(NodeKey, u32, Provider)> = merged
@@ -1454,6 +1452,7 @@ impl SchedulerEngine {
         augments: Vec<ExistingNodeAugment>,
         pool_ids: &[&str],
     ) -> bool {
+        let mut topo = self.topology_overlay.lock();
         let now = self.now_ms();
         let overlay_node_keys: HashSet<NodeKey> =
             nodes.iter().map(|n| n.node_key.clone()).collect();
@@ -1467,7 +1466,6 @@ impl SchedulerEngine {
         }
 
         let (node_meta, evict_nodes, evict_pool_nodes, bypass_crag_license_nodes) = {
-            let mut topo = self.topology_overlay.lock();
             let prev_overlay = topo.overlays.get(namespace);
             let empty_incoming = nodes.is_empty() && augments.is_empty();
             let same_overlay = match prev_overlay {
@@ -1560,6 +1558,7 @@ impl SchedulerEngine {
     /// `/internal/v1/bootstrap`: Full warm-up, orphan epoch lease reaping (also releasing
     /// associated SessionGates!), sticky/penalty/telemetry hydration.
     pub fn bootstrap(&self, mut req: BootstrapRequest) -> BootstrapResponse {
+        let mut topo = self.topology_overlay.lock();
         let now = self.now_ms();
         if let Some(ver) = req.config_version {
             req.config_snapshot.config_version = ver;
@@ -1589,7 +1588,6 @@ impl SchedulerEngine {
         }
 
         let (daily_tz, merged_nodes, bypass_crag_license_nodes) = {
-            let mut topo = self.topology_overlay.lock();
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
             let node_meta: Vec<(NodeKey, u32, Provider)> = merged
@@ -2019,23 +2017,23 @@ impl SchedulerEngine {
 
     /// `/internal/v1/config/sync`: Atomic higher-version snapshot replacement via `ArcSwap`.
     pub fn sync_config(&self, mut req: ConfigSyncRequest) -> ConfigSyncResponse {
+        let mut topo = self.topology_overlay.lock();
+        let cur = self.config.load();
+        let cur_ver = cur.config_version();
+        if req.config_version <= cur_ver {
+            return ConfigSyncResponse {
+                ok: true,
+                applied: false,
+                config_version: cur_ver,
+            };
+        }
+
         let now = self.now_ms();
         for node in &req.config_snapshot.nodes {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
         let (merged_nodes, evict_nodes, evict_pool_nodes, bypass_crag_license_nodes) = {
-            let mut topo = self.topology_overlay.lock();
-            let cur = self.config.load();
-            let cur_ver = cur.config_version();
-            if req.config_version <= cur_ver {
-                return ConfigSyncResponse {
-                    ok: true,
-                    applied: false,
-                    config_version: cur_ver,
-                };
-            }
-
             req.config_snapshot.config_version = req.config_version;
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
@@ -7244,6 +7242,38 @@ mod tests {
             model_group: None,
             bypass_model_group_quota: false,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rejected_snapshots_never_allocate_node_state() {
+        for current in [0, 1, 2, u64::MAX] {
+            let engine = SchedulerEngine::new(EngineOptions::default());
+            engine.sync_config(ConfigSyncRequest {
+                config_version: current,
+                config_snapshot: ConfigSnapshot::default(),
+            });
+            for version in [0, current.saturating_sub(1), current] {
+                let snapshot = serde_json::from_value(serde_json::json!({
+                    "nodes": [{
+                        "node_key": "claude_vm:stale",
+                        "node_type": "claude_vm",
+                        "node_id": "stale",
+                        "provider": "anthropic"
+                    }]
+                }))
+                .unwrap();
+                let reply = engine.sync_config(ConfigSyncRequest {
+                    config_version: version,
+                    config_snapshot: snapshot,
+                });
+                assert!(!reply.applied);
+                assert_eq!(reply.config_version, current);
+                assert!(
+                    engine.nodes.is_empty(),
+                    "current={current}, version={version}"
+                );
+            }
         }
     }
 

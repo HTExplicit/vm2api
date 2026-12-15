@@ -4,31 +4,25 @@
  * process restarts never double-send the same period report.
  */
 import { Cron } from 'croner'
+import { zonedParts } from '../../core/timezone.mjs'
 
 export const REPORT_TYPES = Object.freeze(['daily', 'weekly', 'monthly'])
 
 function periodKeyFor(type, nowMs = Date.now(), timeZone = 'Asia/Shanghai') {
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(new Date(nowMs))
-    const y = parts.find((p) => p.type === 'year')?.value || '2026'
-    const m = parts.find((p) => p.type === 'month')?.value || '01'
-    const d = parts.find((p) => p.type === 'day')?.value || '01'
-    if (type === 'monthly') return `${y}-${m}`
+    const { year, month, day } = zonedParts(nowMs, timeZone)
+    const monthKey = `${year}-${String(month).padStart(2, '0')}`
+    if (type === 'monthly') return monthKey
     if (type === 'weekly') {
       // ISO week bucket derived from local date
-      const dt = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)))
+      const dt = new Date(Date.UTC(year, month - 1, day))
       const dayNum = dt.getUTCDay() || 7
       dt.setUTCDate(dt.getUTCDate() + 4 - dayNum)
       const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1))
       const weekNo = Math.ceil(((dt - yearStart) / 86_400_000 + 1) / 7)
       return `${dt.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`
     }
-    return `${y}-${m}-${d}`
+    return `${monthKey}-${String(day).padStart(2, '0')}`
   } catch {
     const iso = new Date(nowMs).toISOString()
     if (type === 'monthly') return iso.slice(0, 7)
@@ -51,17 +45,19 @@ export function isValidCronExpr(expr) {
 export function createReportScheduler({ onTrigger, repo = null, now = () => Date.now() } = {}) {
   const jobs = new Map()
   const memWatermarks = new Map()
+  const pending = new Map()
   let currentCfg = null
 
-  const getWatermark = (type) => {
+  const hasWatermark = (type, key) => {
+    if (memWatermarks.get(type) === key) return true
     const fp = `report_watermark:${type}`
     if (repo) {
       try {
         const st = repo.getIncidentState(fp)
-        if (st?.meta?.period_key) return st.meta.period_key
+        return st?.meta?.period_key === key
       } catch {}
     }
-    return memWatermarks.get(type) || null
+    return false
   }
 
   const setWatermark = (type, periodKey, nowMs) => {
@@ -99,15 +95,28 @@ export function createReportScheduler({ onTrigger, repo = null, now = () => Date
     const nowMs = now()
     const tz = currentCfg?.timezone || 'Asia/Shanghai'
     const periodKey = periodKeyFor(type, nowMs, tz)
-    if (!force && getWatermark(type) === periodKey) {
-      return { ok: true, skipped: true, reason: 'already_sent_for_period', period_key: periodKey }
+    const deliver = async () => {
+      if (!force && hasWatermark(type, periodKey)) {
+        return { ok: true, skipped: true, reason: 'already_sent_for_period', period_key: periodKey }
+      }
+      const result =
+        typeof onTrigger === 'function' ? await onTrigger(type, { force, periodKey, now: nowMs }) : { ok: false }
+      if (result?.ok || result?.skipped) {
+        setWatermark(type, periodKey, nowMs)
+      }
+      return result
     }
-    const result =
-      typeof onTrigger === 'function' ? await onTrigger(type, { force, periodKey, now: nowMs }) : { ok: false }
-    if (result?.ok || result?.skipped) {
-      setWatermark(type, periodKey, nowMs)
+    // Serialize deliveries of one report type, including explicit resends.
+    // Read the watermark at delivery time so a completed request covers its queued peers.
+    const previous = pending.get(type)
+    if (!force && previous?.periodKey === periodKey) return previous.task
+    const task = (previous?.task || Promise.resolve()).then(deliver, deliver)
+    pending.set(type, { periodKey, task })
+    try {
+      return await task
+    } finally {
+      if (pending.get(type)?.task === task) pending.delete(type)
     }
-    return result
   }
 
   const start = (cfg) => {
@@ -124,12 +133,9 @@ export function createReportScheduler({ onTrigger, repo = null, now = () => Date
           spec.cron,
           {
             timezone: tz,
-            protect: true,
             unref: true,
           },
-          () => {
-            runReport(type, { force: false }).catch(() => {})
-          },
+          () => runReport(type, { force: false }).catch(() => {}),
         )
         jobs.set(type, job)
         startedJobs.push(type)

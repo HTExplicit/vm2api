@@ -1,5 +1,5 @@
 /**
- * SOCKS5 Proxy Pool (SQLite-backed)
+ * SOCKS5 Proxy Pool
  * - Bulk import
  * - 1 proxy ↔ up to N VMs (`config.bind_limit`, default 5)
  * - Auto-assign a proxy with remaining capacity on VM create
@@ -299,6 +299,10 @@ function looksLikeHost(value) {
   return true
 }
 
+function insertLocalRow(rows, row) {
+  rows.splice(rows.findLastIndex(isLocalEgressProxy) + 1, 0, row)
+}
+
 function localEgressRecord(nodeId = null) {
   return {
     id: localEgressIdForNode(nodeId),
@@ -579,6 +583,7 @@ export class ProxyPool extends EventEmitter {
 
   _setBoundVmIds(p, ids) {
     const prev = boundVmIdsOf(p)
+    this._bindingBatch?.undo.push(() => setBoundVmIds(p, prev))
     const next = setBoundVmIds(p, ids)
     this._indexProxy(p, prev)
     return next
@@ -777,9 +782,9 @@ export class ProxyPool extends EventEmitter {
   }
 
   save() {
-    // Batched rewrites (local-row migration) persist once at the end.
-    if (this._saveDeferred) {
-      this._savePending = true
+    // Binding changes persist once after the last slot succeeds.
+    if (this._bindingBatch) {
+      this._bindingBatch.dirty = true
       return
     }
     if (typeof this.repo?._resolvePgPool === 'function' && this.repo._resolvePgPool()) {
@@ -795,6 +800,41 @@ export class ProxyPool extends EventEmitter {
     this.repo.replaceAll(proxiesSnap)
     this._resetPersistedBaseline()
     this.emit('change')
+  }
+
+  // The change and its file writes must finish synchronously. Defer the
+  // pool save until all writes succeed, then let PostgreSQL flush normally.
+  commitBindings(change) {
+    if (this._bindingBatch) throw new Error('nested proxy mutation')
+    const rows = this.state.proxies.slice()
+    const batch = { undo: [], dirty: false }
+    this._bindingBatch = batch
+    try {
+      const result = change(batch)
+      this._bindingBatch = null
+      if (batch.dirty) this.save()
+      return result
+    } catch (error) {
+      this.state.proxies = rows
+      let restored = true
+      for (const restore of batch.undo.reverse()) {
+        try {
+          if (restore() === false) restored = false
+        } catch {
+          restored = false
+        }
+      }
+      this._rebuildIndexes()
+      if (!restored) {
+        throw Object.assign(new Error('proxy binding rollback incomplete', { cause: error }), {
+          code: 'proxy_rollback_incomplete',
+          publicMessage: '部分槽位已发生变更或无法恢复，请核对绑定状态',
+        })
+      }
+      throw error
+    } finally {
+      this._bindingBatch = null
+    }
   }
 
   /** Wait for any in-flight async PostgreSQL persistence to finish (shutdown / tests). */
@@ -838,34 +878,39 @@ export class ProxyPool extends EventEmitter {
   }
 
   snapshot({ ownerUserId = undefined } = {}) {
-    const limit = this.bindLimit()
+    const config = this.getConfig()
     const owner = ownerUserId === undefined ? undefined : normalizeOwnerId(ownerUserId)
-    const proxies =
-      ownerUserId === undefined ? this.state.proxies : this.state.proxies.filter((p) => proxyOwnerId(p) === owner)
-    const available = proxies.filter((p) => !proxyBlockedReason(p, this.state.config.ipv6_enabled))
-    const unused = available.filter((p) => p.enabled && boundVmIdsOf(p).length === 0 && p.status !== 'dead').length
-    const open = available.filter((p) => p.enabled && p.status !== 'dead' && boundVmIdsOf(p).length < limit).length
-    const bound = proxies.filter((p) => boundVmIdsOf(p).length > 0).length
-    const dead = proxies.filter((p) => !p.enabled || p.status === 'dead').length
-    const ok = available.filter((p) => p.enabled && p.status === 'ok').length
-    const slotsUsed = proxies.reduce((n, p) => n + boundVmIdsOf(p).length, 0)
-    return {
-      config: { ...this.state.config, bind_limit: limit, bind_limit_gemini: this.bindLimitFor('gemini') },
-      totals: {
-        total: proxies.length,
-        free: unused,
-        open,
-        bound,
-        ok,
-        dead,
-        blocked: proxies.length - available.length,
-        probing: this._probing,
-        slots_used: slotsUsed,
-        slots_cap: proxies.length * limit,
-        bind_limit: limit,
-      },
-      proxies: proxies.map((p) => this.publicProxy(p)),
+    const proxies = []
+    const totals = {
+      total: 0,
+      free: 0,
+      open: 0,
+      bound: 0,
+      ok: 0,
+      dead: 0,
+      blocked: 0,
+      probing: this._probing,
+      slots_used: 0,
+      slots_cap: 0,
+      bind_limit: config.bind_limit,
     }
+    for (const row of this.state.proxies) {
+      if (owner !== undefined && proxyOwnerId(row) !== owner) continue
+      const p = this.publicProxy(row)
+      proxies.push(p)
+      totals.total++
+      totals.slots_used += p.bound_count
+      if (p.bound_count) totals.bound++
+      if (!p.enabled || p.status === 'dead') totals.dead++
+      if (p.blocked_reason) totals.blocked++
+      else if (p.enabled && p.status !== 'dead') {
+        if (!p.bound_count) totals.free++
+        if (p.bound_count < config.bind_limit) totals.open++
+        if (p.status === 'ok') totals.ok++
+      }
+    }
+    totals.slots_cap = totals.total * config.bind_limit
+    return { config, totals, proxies }
   }
 
   /**
@@ -895,7 +940,10 @@ export class ProxyPool extends EventEmitter {
     return snap
   }
 
-  publicProxy(p) {
+  publicProxy(p, _limit, { addressOnly = false } = {}) {
+    const local = isLocalEgressProxy(p)
+    const scheme = local ? 'local' : p.scheme || 'socks5'
+    if (addressOnly) return { id: p.id, host: p.host, port: p.port, label: p.label || null, kind: scheme, scheme }
     const ids = boundVmIdsOf(p)
     const limit = this.bindLimit()
     const blocked = proxyBlockedReason(p, this.state.config.ipv6_enabled)
@@ -919,9 +967,9 @@ export class ProxyPool extends EventEmitter {
       last_probe_at: p.last_probe_at || null,
       last_error: p.last_error || null,
       created_at: p.created_at,
-      kind: isLocalEgressProxy(p) ? 'local' : p.scheme || 'socks5',
-      node_id: isLocalEgressProxy(p) ? localEgressNodeId(p.id) : undefined,
-      scheme: isLocalEgressProxy(p) ? 'local' : p.scheme || 'socks5',
+      kind: scheme,
+      node_id: local ? localEgressNodeId(p.id) : undefined,
+      scheme,
       domain_forward: !!p.domain_forward,
       dns_disable_svcb_https: !!p.dns_disable_svcb_https,
       geo: proxyGeoOf(p),
@@ -941,8 +989,7 @@ export class ProxyPool extends EventEmitter {
     const existing = this._rawById(id)
     if (existing) return { ok: true, created: false, proxy: this.publicProxy(existing) }
     const proxy = localEgressRecord(nodeId)
-    const after = this.state.proxies.reduce((at, p, i) => (isLocalEgressProxy(p) ? i + 1 : at), 0)
-    this.state.proxies.splice(after, 0, proxy)
+    insertLocalRow(this.state.proxies, proxy)
     this._indexProxy(proxy)
     this.save()
     return { ok: true, created: true, proxy: this.publicProxy(proxy) }
@@ -1019,19 +1066,12 @@ export class ProxyPool extends EventEmitter {
    * rewrite each slot's recorded proxy.
    */
   adoptNodeLocalBindings() {
-    const moves = []
     this._rebuildIndexes()
-    this._saveDeferred = true
-    try {
+    return this.commitBindings(() => {
+      const moves = []
       this._adoptNodeLocalBindings(moves)
-    } finally {
-      this._saveDeferred = false
-      if (this._savePending) {
-        this._savePending = false
-        this.save()
-      }
-    }
-    return moves
+      return moves
+    })
   }
 
   _adoptNodeLocalBindings(moves) {
@@ -1188,45 +1228,44 @@ export class ProxyPool extends EventEmitter {
   /** Allocate one healthy proxy with remaining capacity and bind to vmId */
   allocateForVm(vmId, { ownerUserId = null, role = 'admin', dryRun = false, allowPlatformFallback = false } = {}) {
     if (!vmId) return null
-    if (this.state.proxies.some((p) => proxyHasVm(p, vmId) && proxyBlockedReason(p, this.state.config.ipv6_enabled)))
-      return null
-    const existing = this.state.proxies.find(
-      (p) => p.enabled && !proxyBlockedReason(p, this.state.config.ipv6_enabled) && proxyHasVm(p, vmId),
-    )
+    let existing
+    for (const row of this.state.proxies) {
+      if (!proxyHasVm(row, vmId)) continue
+      if (proxyBlockedReason(row, this.state.config.ipv6_enabled)) return null
+      if (!existing && row.enabled) existing = row
+    }
     if (existing) return this.publicProxy(existing)
 
     const limit = this.bindLimit()
     const owner = normalizeOwnerId(ownerUserId)
     const localTarget = this.localTargetForVm(vmId)
-    const proxies = this.state.proxies.slice()
-    if (
-      localTarget !== LOCAL_EGRESS_ID &&
-      proxies.some((p) => p.id === LOCAL_EGRESS_ID) &&
-      !proxies.some((p) => p.id === localTarget)
-    ) {
-      if (dryRun) proxies.push(localEgressRecord(localEgressNodeId(localTarget)))
-      else {
-        this.ensureLocalForNode(localEgressNodeId(localTarget))
-        proxies.push(this.state.proxies.find((p) => p.id === localTarget))
+    let rows = this.state.proxies
+    if (localTarget !== LOCAL_EGRESS_ID && this._rawById(LOCAL_EGRESS_ID) && !this._rawById(localTarget)) {
+      const node = localEgressNodeId(localTarget)
+      if (dryRun) {
+        rows = rows.slice()
+        insertLocalRow(rows, localEgressRecord(node))
+      } else this.ensureLocalForNode(node)
+    }
+    // Minimize (fallback, health rank, load). Load is strictly below the
+    // bind limit. Strict improvement retains the first row in a tie.
+    let pick
+    let best = Infinity
+    for (const p of rows) {
+      if (!p.enabled || p.status === 'dead' || p.status === 'fail') continue
+      if (isLocalEgressProxy(p) && p.id !== localTarget) continue
+      const scope = proxyOwnerId(p)
+      if (scope !== owner && !(owner && allowPlatformFallback && scope === null)) continue
+      if (proxyBlockedReason(p, this.state.config.ipv6_enabled)) continue
+      const load = boundVmIdsOf(p).length
+      if (load >= limit) continue
+      const health = p.status === 'ok' ? 0 : p.status === 'unknown' ? 1 : 2
+      const rank = ((scope === owner ? 0 : 3) + health) * limit + load
+      if (rank < best) {
+        best = rank
+        pick = p
       }
     }
-    const eligible = (p) => {
-      if (isLocalEgressProxy(p) && p.id !== localTarget) return false
-      if (!p.enabled || p.status === 'dead' || p.status === 'fail') return false
-      if (proxyBlockedReason(p, this.state.config.ipv6_enabled)) return false
-      if (boundVmIdsOf(p).length >= limit) return false
-      return true
-    }
-    let candidates = this.state.proxies.filter((p) => eligible(p) && proxyOwnerId(p) === owner)
-    if (candidates.length === 0 && owner && allowPlatformFallback) {
-      candidates = this.state.proxies.filter((p) => eligible(p) && proxyOwnerId(p) === null)
-    }
-    candidates.sort((a, b) => {
-      const score = (x) => (x.status === 'ok' ? 0 : x.status === 'unknown' ? 1 : 2)
-      if (score(a) !== score(b)) return score(a) - score(b)
-      return boundVmIdsOf(a).length - boundVmIdsOf(b).length
-    })
-    const pick = candidates[0]
     if (!pick) return null
     const bound = this.bind(pick.id, vmId, { role, dryRun })
     return bound.ok ? bound.proxy : null
@@ -1256,21 +1295,9 @@ export class ProxyPool extends EventEmitter {
       return { ok: false, error: 'proxy_bind_limit', max: limit, bound_vm_ids: ids }
     }
     if (dryRun) return { ok: true, proxy: this.publicProxy(p), connection_changed: !ids.includes(vm) }
-    for (const x of this.state.proxies) {
-      if (x.id === proxyId) continue
-      const ids = boundVmIdsOf(x)
-      if (ids.includes(vm))
-        this._setBoundVmIds(
-          x,
-          ids.filter((id) => id !== vm),
-        )
-    }
-    if (ids.includes(vm)) {
-      this._indexProxy(p)
-      this.save()
-      return { ok: true, proxy: this.publicProxy(p) }
-    }
-    this._setBoundVmIds(p, [...ids, vm])
+    this._removeBindings(vm, proxyId)
+    if (ids.includes(vm)) this._indexProxy(p)
+    else this._setBoundVmIds(p, [...ids, vm])
     this.save()
     return { ok: true, proxy: this.publicProxy(p) }
   }
@@ -1299,10 +1326,9 @@ export class ProxyPool extends EventEmitter {
     return { ok: true, proxy: this.publicProxy(p), unbound_vm_ids: removed }
   }
 
-  unbindVm(vmId) {
-    const vm = String(vmId || '').trim()
-    if (!vm) return
+  _removeBindings(vm, exceptId) {
     for (const p of this.state.proxies) {
+      if (p.id === exceptId) continue
       const ids = boundVmIdsOf(p)
       if (ids.includes(vm))
         this._setBoundVmIds(
@@ -1310,6 +1336,12 @@ export class ProxyPool extends EventEmitter {
           ids.filter((id) => id !== vm),
         )
     }
+  }
+
+  unbindVm(vmId) {
+    const vm = String(vmId || '').trim()
+    if (!vm) return
+    this._removeBindings(vm)
     this.save()
   }
 
@@ -1339,6 +1371,8 @@ export class ProxyPool extends EventEmitter {
     if (idx < 0) return { ok: false, error: 'proxy_not_found' }
     const [p] = this.state.proxies.splice(idx, 1)
     this._unindexProxy(p)
+    const check = this._anthropicResults.get(p.id)
+    if (check) this._bindingBatch?.undo.push(() => this._anthropicResults.set(p.id, check))
     this._anthropicResults.delete(p.id)
     this.save()
     return { ok: true, removed: this.publicProxy(p) }

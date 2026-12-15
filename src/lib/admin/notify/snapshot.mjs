@@ -11,6 +11,7 @@
  * - Local + cluster node CPU / MEM / DISK status (zero extra SSH)
  * - Threshold & platform anomaly signal generation for the 7-stage noise engine
  */
+import { zonedDayEndMs, zonedDayStartMs, zonedParts } from '../../core/timezone.mjs'
 import { getDb, getPgPool, isDbOpen } from '../../db/database.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../../db/pg/sql-compat.mjs'
 import { ERROR_PRED, SLA_ERROR_PRED } from '../../db/repos/usage-log-preds.mjs'
@@ -197,28 +198,7 @@ export function normalizeProviderKey(raw) {
 
 export function dayStartIsoInTz(now = Date.now(), timeZone = 'Asia/Shanghai') {
   try {
-    const day = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date(now))
-    // Compute timezone offset at midnight by comparing UTC vs local representation
-    const utcGuess = Date.parse(`${day}T00:00:00Z`)
-    const localAtGuess = new Intl.DateTimeFormat('en-GB', {
-      timeZone,
-      hour12: false,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    }).formatToParts(new Date(utcGuess))
-    const p = Object.fromEntries(localAtGuess.map((x) => [x.type, Number(x.value)]))
-    const renderedMs = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second)
-    const offsetMs = renderedMs - utcGuess
-    return new Date(utcGuess - offsetMs).toISOString()
+    return new Date(zonedDayStartMs(now, timeZone)).toISOString()
   } catch {
     const day = new Date(now).toISOString().slice(0, 10)
     return `${day}T00:00:00.000Z`
@@ -1081,37 +1061,6 @@ const EXPIRY_URGENT_DAYS = 3
 // An item that expired longer ago than this and was never alerted is not announced on first sight.
 const EXPIRY_STALE_GRACE_DAYS = 1
 
-function zoneOffsetMs(ms, timeZone) {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    hourCycle: 'h23',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  }).formatToParts(new Date(ms))
-  const get = (t) => Number(parts.find((x) => x.type === t)?.value)
-  return (
-    Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second')) - (ms - (ms % 1000))
-  )
-}
-
-// A date-only value is "valid through the end of that calendar day" in the notify time zone,
-// the same reading the panel gives it; Date.parse alone would roll 02-30 over into March.
-function endOfCalendarDayMs(year, month, day, timeZone) {
-  const wall = Date.UTC(year, month - 1, day, 23, 59, 59, 999)
-  const check = new Date(wall)
-  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1) return null
-  try {
-    const first = wall - zoneOffsetMs(wall, timeZone)
-    return wall - zoneOffsetMs(first, timeZone)
-  } catch {
-    return wall
-  }
-}
-
 export function parseExpiryTimestampMs(value, timeZone = 'Asia/Shanghai') {
   if (value == null || value === '') return null
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -1122,7 +1071,7 @@ export function parseExpiryTimestampMs(value, timeZone = 'Asia/Shanghai') {
     const trimmed = value.trim()
     if (!trimmed) return null
     const dateOnly = EXPIRY_DATE_ONLY_RE.exec(trimmed)
-    if (dateOnly) return endOfCalendarDayMs(Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3]), timeZone)
+    if (dateOnly) return zonedDayEndMs(Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3]), timeZone)
     const ms = Date.parse(trimmed)
     return Number.isFinite(ms) ? ms : null
   }
@@ -1131,14 +1080,8 @@ export function parseExpiryTimestampMs(value, timeZone = 'Asia/Shanghai') {
 
 function formatExpiryDateLabel(ms, timeZone = 'Asia/Shanghai') {
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(new Date(ms))
-    const get = (t) => parts.find((x) => x.type === t)?.value || '00'
-    return `${get('year')}-${get('month')}-${get('day')}`
+    const { year, month, day } = zonedParts(ms, timeZone)
+    return [year, String(month).padStart(2, '0'), String(day).padStart(2, '0')].join('-')
   } catch {
     return new Date(ms).toISOString().slice(0, 10)
   }
@@ -1171,6 +1114,12 @@ export async function collectExpirySnapshot({
   timeZone = 'Asia/Shanghai',
   events = {},
 } = {}) {
+  const parsedDates = new Map()
+  function expiryMs(value) {
+    if (typeof value !== 'string') return parseExpiryTimestampMs(value, timeZone)
+    if (!parsedDates.has(value)) parsedDates.set(value, parseExpiryTimestampMs(value, timeZone))
+    return parsedDates.get(value)
+  }
   const subscriptions = []
   const seenSubKeys = new Set()
 
@@ -1179,7 +1128,7 @@ export async function collectExpirySnapshot({
     if (!vm || vm.enabled === false || String(vm.status || '').toLowerCase() === 'deleted') continue
     const rawExpiry =
       vm.subscription_expires_at ?? vm.claude?.subscription_expires_at ?? vm.codex?.subscription_expires_at
-    const expiresAtMs = parseExpiryTimestampMs(rawExpiry, timeZone)
+    const expiresAtMs = expiryMs(rawExpiry)
     if (expiresAtMs == null) continue
     const c = classifyVmForPlatform(vm, dayStartMs)
     const email = String(vm?.email || vm?.claude?.email || vm?.codex?.email || '').trim() || null
@@ -1221,7 +1170,7 @@ export async function collectExpirySnapshot({
         rawExpiry = resolved.subscription_expires_at
       } catch {}
     }
-    const expiresAtMs = parseExpiryTimestampMs(rawExpiry, timeZone)
+    const expiresAtMs = expiryMs(rawExpiry)
     if (expiresAtMs == null) continue
     const id = String(env.id || env.email || env.account?.email || subscriptions.length)
     const dedupKey = `google:${id}`
@@ -1256,7 +1205,7 @@ export async function collectExpirySnapshot({
   for (const key of rawKeys || []) {
     if (!key) continue
     if (String(key.status || 'active').toLowerCase() !== 'active') continue
-    const expiresAtMs = parseExpiryTimestampMs(key.expires_at, timeZone)
+    const expiresAtMs = expiryMs(key.expires_at)
     if (expiresAtMs == null) continue
     const id = String(key.id || key.key_prefix || key.name || apiKeyItems.length)
     apiKeyItems.push({
@@ -1281,7 +1230,7 @@ export async function collectExpirySnapshot({
     if (!item) continue
     const status = String(item.status || '').toLowerCase()
     if (status && status !== 'valid' && status !== 'expired') continue
-    const expiresAtMs = parseExpiryTimestampMs(item.expires_at_ms ?? item.expires_at, timeZone)
+    const expiresAtMs = expiryMs(item.expires_at_ms ?? item.expires_at)
     if (expiresAtMs == null) continue
     // A host subscription entitlement is one expiry for every seat, but each seat's license_id is
     // `<host>:<seat>`; group those by host so a renewal is one notice, not one per slot.
@@ -1298,7 +1247,7 @@ export async function collectExpirySnapshot({
         label: hostId
           ? `主机订阅 ${hostId.slice(0, 8)}`
           : licenseId || String(item.vm_name || item.vm_id || item.id || 'CRAG'),
-        vm_ids: [],
+        vm_ids: new Set(),
         status: status || 'valid',
         valid: item.valid !== false && status !== 'expired',
         term: item.term ? String(item.term) : null,
@@ -1308,17 +1257,18 @@ export async function collectExpirySnapshot({
       licenseGroups.set(groupKey, group)
     }
     const vmId = item.vm_id ? String(item.vm_id) : null
-    if (vmId && !group.vm_ids.includes(vmId)) group.vm_ids.push(vmId)
+    if (vmId) group.vm_ids.add(vmId)
     if (Array.isArray(item.vm_ids)) {
       for (const vid of item.vm_ids) {
         const s = String(vid || '').trim()
-        if (s && !group.vm_ids.includes(s)) group.vm_ids.push(s)
+        if (s) group.vm_ids.add(s)
       }
     }
   }
   const cragLicenseItems = Array.from(licenseGroups.values()).map((g) => ({
     ...g,
-    slot_count: g.vm_ids.length,
+    vm_ids: [...g.vm_ids],
+    slot_count: g.vm_ids.size,
   }))
 
   return {

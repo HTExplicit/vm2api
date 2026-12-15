@@ -1,4 +1,5 @@
-import { mergeCompletedResponseItems, responsesFailedEvent } from '../protocol/codex-convert.mjs'
+import { raceWithSignal } from '../core/abortable.mjs'
+import { recordCompletedResponseItem, mergeCompletedResponseItems, responsesFailedEvent } from '../protocol/codex-convert.mjs'
 import { sameSiwcOwner, siwcCatalogSupportsTier, siwcModelAvailable, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
 import { codexEffortUpdate, effectiveCodexEffort, persistentCatalogEntry, persistentError } from '../protocol/codex-persistent.mjs'
 import { codexSpeedTier } from '../protocol/gpt-ids.mjs'
@@ -184,20 +185,6 @@ function failureStatus(error, event) {
 
 // Token renewal and catalog fetches are shared by callers. A disconnected caller
 // releases its lease immediately while the shared operation finishes normally.
-async function waitForShared(operation, signal) {
-  let onAbort
-  const cancelled = new Promise((_, reject) => {
-    onAbort = () => reject(signal.reason)
-    if (signal.aborted) onAbort()
-    else signal.addEventListener('abort', onAbort, { once: true })
-  })
-  try {
-    return await Promise.race([operation, cancelled])
-  } finally {
-    signal.removeEventListener('abort', onAbort)
-  }
-}
-
 function hasOutputText(event) {
   const textPart = (part) => part?.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0
   const message = (item) => item?.type === 'message' && item.content?.some?.(textPart)
@@ -371,11 +358,11 @@ export async function streamSiwcResponses({
       return failure(400, 'unsupported_prewarm', 'SIWC 上游不支持 generate=false 预热。')
     }
     combined.throwIfAborted()
-    used = await waitForShared(siwc.access(vmId), combined)
+    used = await raceWithSignal(siwc.access(vmId), combined)
     const sourceBody = envelope?.body || body
     const tier = codexSpeedTier(sourceBody.service_tier)
     const needsCatalog = !used.models || (tier && siwcCatalogSupportsTier(used, sourceBody.model, tier) === null)
-    const models = needsCatalog ? await waitForShared(siwc.refreshModels(vmId), combined) : used.models
+    const models = needsCatalog ? await raceWithSignal(siwc.refreshModels(vmId), combined) : used.models
     if (!siwcModelAvailable(models, body.model))
       return failure(400, 'model_not_allowed', '此 SIWC 账号的模型目录不包含所选模型。')
     const state = await ensureRedaction(routing || {}, { projectRoot: siwc.projectRoot })
@@ -485,9 +472,7 @@ export async function streamSiwcResponses({
             async (raw, at) => {
               phase = 'stream'
               const event = JSON.parse(raw)
-              if (event.type === 'response.output_item.done' && Number.isInteger(event.output_index) && event.item) {
-                doneItems.set(event.output_index, event.item)
-              }
+              recordCompletedResponseItem(doneItems, event)
               if (event.type === 'response.completed') output = event.response?.output
               const line = 'data: ' + raw
               if (!restorer) return turn.line(line, at, event)

@@ -13,6 +13,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { getDb, getPgPool } from '../db/database.mjs'
 import {
@@ -23,7 +24,7 @@ import {
   normalizeCodexRuntimeRecord,
   upsertCodexRuntimeBatchPgAsync,
 } from '../db/repos/codex-runtime-repo.mjs'
-import { buildCodexUsageView, extraToCodexSnapshot, hasSpendableCodexCredits } from '../protocol/codex-usage.mjs'
+import { buildCodexUsageView, codexRuntimeQuotaSample, hasSpendableCodexCredits } from '../protocol/codex-usage.mjs'
 import { enrichCodexAccountIdentity, isCodexVm, readCodexAccounts } from '../vm/codex-slot.mjs'
 import { listVmRecordFiles, readJsonCached } from '../vm/vm-file.mjs'
 
@@ -84,7 +85,7 @@ export function buildCodexRuntimeFromVm(vm, { accounts = null, now = Date.now() 
   const first = firstRaw ? enrichCodexAccountIdentity(firstRaw) : {}
   const codex = vm.codex && typeof vm.codex === 'object' ? vm.codex : {}
   const extra = codex.extra && typeof codex.extra === 'object' ? { ...codex.extra } : {}
-  const usage = buildCodexUsageView(Object.keys(extra).length ? extraToCodexSnapshot(extra) : codex.usage || {})
+  const usage = buildCodexUsageView(Object.keys(extra).length ? extra : codex.usage || {}, now)
   const quota = usage?.quota || {}
   const limitedUntilMs = parseMs(extra.codex_limited_until)
   const tempUntilMs = parseMs(vm.temp_unschedulable_until ?? vm.claude?.temp_unschedulable_until)
@@ -103,6 +104,7 @@ export function buildCodexRuntimeFromVm(vm, { accounts = null, now = Date.now() 
         vm.chatgpt_subscription_active_until ||
         null,
       extra,
+      quota_sample: codexRuntimeQuotaSample(codex.usage, usage),
       credits: codex.credits || vm.codex_credits || null,
       reset_credits: codex.reset_credits || vm.reset_credits || null,
       window_history: codex.window_history || null,
@@ -133,9 +135,22 @@ export function mergeCodexRuntimeIntoVm(vm, rt) {
   if (rt.limited_until_ms != null && !mergedExtra.codex_limited_until) {
     mergedExtra.codex_limited_until = toIso(rt.limited_until_ms)
   }
-  const usage = buildCodexUsageView(
-    Object.keys(mergedExtra).length ? extraToCodexSnapshot(mergedExtra) : vm.codex?.usage || vm.codex_usage || {},
-  )
+  const stored = vm.codex?.usage || vm.codex_usage
+  const usage = buildCodexUsageView(Object.keys(mergedExtra).length ? mergedExtra : stored || {})
+  let sample = rt.quota_sample
+  if (!Object.hasOwn(rt, 'quota_sample') && stored) {
+    const sameMeasurement =
+      usage.snapshot.updated_at != null &&
+      usage.snapshot.updated_at === stored.snapshot?.updated_at &&
+      isDeepStrictEqual(usage.windows, stored.windows)
+    if (!hasAuthoritativeUsage || sameMeasurement) sample = codexRuntimeQuotaSample(stored, usage)
+  }
+  if (sample) {
+    usage.last_success = sample.snapshot ? buildCodexUsageView(sample.snapshot) : null
+    usage.last_success_at = sample.at
+    usage.pending_refresh = Boolean(sample.reason)
+    usage.pending_reason = sample.reason
+  }
   const quota = usage?.quota || {}
 
   const nextCodex = {
@@ -464,6 +479,10 @@ export class CodexRuntimeStore {
     const prev = this._l1.get(id) || null
     const norm = normalizeCodexRuntimeRecord({ ...record, vm_id: id, updated_at: record.updated_at || nowIso }, nowIso)
     if (!norm) return null
+    const pg = this.isPgAsyncMode
+    // Apply the same revision order as the PG upsert before publishing to
+    // memory, Redis or the scheduler. Equal timestamps still use the last put.
+    if (pg && prev && norm.updated_at < prev.updated_at) return prev
     const decoded = decodeCodexRuntimeRow(norm)
     this._l1.set(id, decoded)
     if (this.onWindowUpdate && decoded.extra && Object.keys(decoded.extra).length) {
@@ -473,7 +492,7 @@ export class CodexRuntimeStore {
     const isCritical = Boolean(critical || this._isCriticalTransition(prev, decoded, now))
     if (mirrorRedis) this._mirrorRedisAsync(id, decoded)
 
-    if (this.isPgAsyncMode) {
+    if (pg) {
       this._dirtyIds.add(id)
       if (isCritical) {
         this._pendingCriticalIds.add(id)
@@ -501,8 +520,9 @@ export class CodexRuntimeStore {
   patch(vmId, baseVm, mutator, { critical = false, now = Date.now() } = {}) {
     const id = String(vmId || baseVm?.id || '').trim()
     if (!id) return null
+    const previous = this._l1.get(id)
     const current =
-      this._l1.get(id) ||
+      previous ||
       (baseVm ? buildCodexRuntimeFromVm(baseVm, { now }) : null) ||
       decodeCodexRuntimeRow({ vm_id: id, updated_at: new Date(now).toISOString() })
     const draft = structuredClone(current)
@@ -511,6 +531,9 @@ export class CodexRuntimeStore {
     const next = result && typeof result === 'object' ? result : draft
     next.vm_id = id
     next.updated_at = new Date(now).toISOString()
+    // A patch edits the latest value in hand. A backwards clock step must
+    // not lose an independent field change, or lower the database revision.
+    if (previous?.updated_at > next.updated_at && this.isPgAsyncMode) next.updated_at = previous.updated_at
     return this.put(id, next, { critical, now })
   }
 
@@ -696,7 +719,7 @@ export class CodexRuntimeStore {
 
     if (toUpsert.length) {
       if (this.isPgAsyncMode) {
-        await upsertCodexRuntimeBatchPgAsync(this._resolvePgPool(), toUpsert)
+        await this._writePgBatch(toUpsert)
       } else {
         const repo = this._resolveRepo()
         if (repo) {
@@ -713,6 +736,31 @@ export class CodexRuntimeStore {
     }
 
     return { hydrated: existing.size, backfilled: toUpsert.length, total: this._l1.size }
+  }
+
+  async _writePgBatch(batch) {
+    const pool = this._resolvePgPool()
+    const count = await upsertCodexRuntimeBatchPgAsync(pool, batch)
+    if (count === batch.length) return count
+
+    // Another writer may already have published a newer version. Only a
+    // rejected batch needs a readback. A later put, move or deletion wins
+    // over this in-flight operation, even if it completes during the SELECT.
+    const saved = await listAllCodexRuntimeAsync(
+      pool,
+      batch.map((row) => row.vm_id),
+    )
+    let restored = false
+    for (const row of batch) {
+      const id = row.vm_id
+      const current = saved.get(id)
+      if (this._l1.get(id) !== row || !current || current.updated_at <= row.updated_at) continue
+      this._l1.set(id, current)
+      this._mirrorRedisAsync(id, current)
+      restored = true
+    }
+    if (restored) this._invalidateLocalScheduler()
+    return count
   }
 
   async flush() {
@@ -749,7 +797,7 @@ export class CodexRuntimeStore {
         try {
           let count = 0
           if (this.isPgAsyncMode) {
-            count = await upsertCodexRuntimeBatchPgAsync(this._resolvePgPool(), batch)
+            count = await this._writePgBatch(batch)
           } else {
             const repo = this._resolveRepo()
             count = repo ? repo.upsertBatch(batch) : 0

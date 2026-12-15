@@ -1,84 +1,31 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import pg from 'pg'
-import { checkAdditive, splitStatements } from '../../deploy/bluegreen/migration-guard.mjs'
 import {
   MIGRATION_TABLES,
   migrateSqliteToPostgres,
   preflightSqliteToPostgres,
 } from '../../scripts/migrate-sqlite-to-pg.mjs'
-import { seedMockSqlite } from '../../scripts/seed-mock-sqlite.mjs'
-import { applyMigrations, createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestConnections } from '../lib/pg-test-db.mjs'
+import { createFrozenSqliteDatabase, seedMockSqlite } from '../../scripts/seed-mock-sqlite.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
-import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
+import { applyPgMigrations, listPgMigrationFiles, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
 import { splitSqlStatements, translateSqliteToPg } from '../../src/lib/db/pg/sql-compat.mjs'
-import { SchedulerPoolsRepo, bootstrapSchedulerPools } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import {
+  DEFAULT_ANTHROPIC_PRESET_POOLS,
+  SchedulerPoolsRepo,
+  bootstrapSchedulerPools,
+} from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const SQLITE_MIG_DIR = path.join(ROOT, 'src/lib/db/migrations')
-const SQLITE_076 = path.join(SQLITE_MIG_DIR, '076_scheduler_center.sql')
-const SQLITE_077 = path.join(SQLITE_MIG_DIR, '077_scheduler_pool_prompt_default.sql')
-const SQLITE_083 = path.join(SQLITE_MIG_DIR, '083_scheduler_pool_required_capabilities.sql')
-const PG_008 = path.join(ROOT, 'src/lib/db/pg/pg-migrations/008_scheduler_center.sql')
-const PG_009 = path.join(ROOT, 'src/lib/db/pg/pg-migrations/009_scheduler_pool_prompt_default.sql')
-const PG_019 = path.join(ROOT, 'src/lib/db/pg/pg-migrations/019_scheduler_pool_required_capabilities.sql')
-const GUARD_SCRIPT = path.join(ROOT, 'deploy/bluegreen/migration-guard.mjs')
+// The six SQLite-only cases, including the original CLI check, run against
+// the last SQLite release in test/history/sqlite-last.property.mjs.
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
-
-test('090 SQLite adds scheduler logging and evidence to the published 089 ledger', (t) => {
-  const oldDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-before090-'))
-  const db = new DatabaseSync(':memory:')
-  t.after(() => {
-    db.close()
-    fs.rmSync(oldDir, { recursive: true })
-  })
-  for (const file of fs.readdirSync(SQLITE_MIG_DIR)) {
-    if (file.endsWith('.sql') && file < '090') fs.copyFileSync(path.join(SQLITE_MIG_DIR, file), path.join(oldDir, file))
-  }
-  applyMigrations(db, { migrationsDir: oldDir })
-  const oldLedger = () => db.prepare("SELECT * FROM schema_migrations WHERE version <= '089' ORDER BY version").all()
-  const before = oldLedger()
-  assert.equal(before.at(-1).version, '089')
-  assert.deepEqual(applyMigrations(db), [
-    '090_usage_logs_scheduler_session.sql',
-    '091_evidence_files.sql',
-    '092_usage_logs_scheduler_session_index.sql',
-  ])
-  assert.deepEqual(oldLedger(), before)
-  assert.deepEqual(applyMigrations(db, { migrationsDir: oldDir }), [])
-  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_usage_logs_scheduler_session_created'").get()?.name,
-    'idx_usage_logs_scheduler_session_created')
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM evidence_files").get().n, 0)
-})
-
-test('079 SQLite migration changes only pure OpenAI pool waits and increments changed rows once', (t) => {
-  const old = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pre079-'))
-  t.after(() => fs.rmSync(old, { recursive: true }))
-  for (const file of fs.readdirSync(SQLITE_MIG_DIR)) {
-    if (/^\d+.*\.sql$/.test(file) && file.slice(0, 3) < '079') fs.copyFileSync(path.join(SQLITE_MIG_DIR, file), path.join(old, file))
-  }
-  const db = new DatabaseSync(':memory:')
-  try {
-    applyMigrations(db, { migrationsDir: old })
-    const insert = db.prepare('INSERT INTO scheduler_pools (id, slug, name, provider_scope, session_queue_timeout_ms, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    for (const [id, scope, ms] of [['a', 'openai', 120000], ['b', 'openai', 300000], ['c', 'mixed', 60000]]) {
-      insert.run(id, id, id, scope, ms, 'old', 'old')
-    }
-    applyMigrations(db, { migrationsDir: SQLITE_MIG_DIR })
-    applyMigrations(db, { migrationsDir: SQLITE_MIG_DIR })
-    assert.deepEqual(db.prepare('SELECT session_queue_timeout_ms, config_version FROM scheduler_pools ORDER BY id').all()
-      .map((row) => [row.session_queue_timeout_ms, row.config_version]), [[300000, 2], [300000, 1], [60000, 1]])
-  } finally {
-    db.close()
-  }
-})
 
 const NEW_TABLES = [
   'scheduler_pools',
@@ -87,265 +34,6 @@ const NEW_TABLES = [
   'scheduler_sticky_bindings',
   'scheduler_node_penalties',
 ]
-
-// Pending migrations are derived from the directory (same filter and order as
-// applyMigrations), so adding a later migration does not break these upgrade tests.
-function sqliteMigrationFiles() {
-  return fs
-    .readdirSync(SQLITE_MIG_DIR)
-    .filter((f) => /^\d+.*\.sql$/.test(f))
-    .sort()
-}
-
-function makePre076Db(tmpDir, fileName = 'pre076.db') {
-  const oldDir = path.join(tmpDir, 'migs-pre076')
-  fs.mkdirSync(oldDir, { recursive: true })
-  for (const f of fs.readdirSync(SQLITE_MIG_DIR)) {
-    if (/^\d+.*\.sql$/.test(f) && f < '076') {
-      fs.copyFileSync(path.join(SQLITE_MIG_DIR, f), path.join(oldDir, f))
-    }
-  }
-  const dbPath = path.join(tmpDir, fileName)
-  const db = new DatabaseSync(dbPath)
-  db.exec('PRAGMA foreign_keys = ON')
-  applyMigrations(db, { migrationsDir: oldDir })
-  return { db, dbPath }
-}
-
-function tableColumns(db, table) {
-  return db
-    .prepare(`PRAGMA table_info(${table})`)
-    .all()
-    .map((r) => r.name)
-}
-
-test('SQLite 076 upgrades pre-076 DB cleanly, preserves existing api_keys, and enforces v4 locked defaults', (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-mig-'))
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-  const { db, dbPath } = makePre076Db(tmpDir)
-  const now = '2026-11-27T08:00:00.000Z'
-  db.prepare('INSERT INTO api_keys (id, name, key, status, created_at) VALUES (?, ?, ?, ?, ?)').run(
-    'key_legacy_1',
-    'Legacy Key',
-    'sk-legacy-1',
-    'active',
-    now,
-  )
-
-  const applied = applyMigrations(db)
-  assert.equal(applied[0], '076_scheduler_center.sql')
-  assert.deepEqual(
-    applied,
-    sqliteMigrationFiles().filter((f) => f >= '076'),
-  )
-
-  // Re-applying is idempotent
-  assert.deepEqual(applyMigrations(db), [])
-
-  const tables = new Set(
-    db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all()
-      .map((r) => r.name),
-  )
-  for (const tbl of NEW_TABLES) {
-    assert.ok(tables.has(tbl), `missing SQLite table: ${tbl}`)
-  }
-
-  // Existing api_keys row gets additive columns with exact defaults
-  const legacyKey = db
-    .prepare('SELECT default_pool_id, pool_binding_mode FROM api_keys WHERE id = ?')
-    .get('key_legacy_1')
-  assert.equal(legacyKey.default_pool_id, null)
-  assert.equal(legacyKey.pool_binding_mode, 'legacy_scope')
-
-  // Verify pruned v3/v4 columns are strictly absent
-  const poolCols = new Set(tableColumns(db, 'scheduler_pools'))
-  assert.equal(poolCols.has('prompt_normalization'), false)
-  assert.equal(poolCols.has('serialize_same_session'), false)
-
-  // Verify raw DDL defaults by inserting minimal row
-  db.prepare('INSERT INTO scheduler_pools (id, slug, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
-    'pool_defaults',
-    'defaults',
-    'Defaults Pool',
-    now,
-    now,
-  )
-  const row = db.prepare('SELECT * FROM scheduler_pools WHERE id = ?').get('pool_defaults')
-  assert.equal(row.description, '')
-  assert.equal(row.enabled, 1)
-  assert.equal(row.exclusive_members, 0) // D1 locked
-  assert.equal(row.provider_scope, 'mixed')
-  assert.equal(row.plan_tags_json, '[]')
-  assert.equal(row.pool_role, 'standard')
-  assert.equal(row.sort_order, 0)
-  assert.equal(row.fallback_pool_id, null)
-  assert.equal(row.allow_cross_prompt_fallback, 0)
-  assert.equal(row.intra_tier_strategy, 'least_inflight_swrr')
-  assert.equal(row.session_queue_max, 16)
-  assert.equal(row.session_queue_timeout_ms, 60000)
-  assert.equal(row.queue_wait_ms, 15000)
-  assert.equal(row.queue_max, 50)
-  assert.equal(row.machine_sticky_enabled, 1)
-  assert.equal(row.machine_ttl_seconds, 604800) // 1 week
-  assert.equal(row.session_sticky_enabled, 1)
-  assert.equal(row.session_ttl_seconds, 86400) // 24h
-  assert.equal(row.session_busy_wait_ms, 0) // D2 locked
-  assert.equal(row.session_overflow_policy, 'spill_immediately') // D2 locked
-  assert.equal(row.system_prompt_mode, 'passthrough')
-  assert.equal(row.system_prompt_preset, 'official_full')
-  assert.equal(row.system_prompt_text, '')
-  assert.equal(row.client_system_policy, 'prepend_pool')
-  assert.equal(row.jev_profile, 'inherit_global')
-  assert.equal(row.required_runtime_capabilities_json, '[]')
-  assert.equal(Number(row.config_version), 1)
-
-  db.close()
-
-  // Fresh DB open works cleanly too
-  const fresh = createDatabase({ dbPath: path.join(tmpDir, 'fresh.db') })
-  assert.ok(tableColumns(fresh, 'api_keys').includes('default_pool_id'))
-  assert.ok(tableColumns(fresh, 'api_keys').includes('pool_binding_mode'))
-  fresh.close()
-  assert.ok(fs.existsSync(dbPath))
-})
-
-test('SQLite 076 and PG 008 are pure additive DDL (zero DML), have zero pruned columns, and match column-for-column', (t) => {
-  const sqliteSql = fs.readFileSync(SQLITE_076, 'utf8')
-  const pgSql = fs.readFileSync(PG_008, 'utf8')
-
-  for (const [label, sql] of [
-    ['076_scheduler_center.sql', sqliteSql],
-    ['008_scheduler_center.sql', pgSql],
-  ]) {
-    assert.doesNotMatch(sql, /\bprompt_normalization\b/i, `${label} must not contain prompt_normalization`)
-    assert.doesNotMatch(sql, /\bserialize_same_session\b/i, `${label} must not contain serialize_same_session`)
-    const stmts = splitSqlStatements(sql)
-    assert.ok(stmts.length >= 13, `${label} expected >= 13 DDL statements`)
-    for (const stmt of stmts) {
-      assert.doesNotMatch(
-        stmt,
-        /^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE|RENAME)\b/i,
-        `${label} must be pure additive DDL, found: ${stmt.slice(0, 80)}`,
-      )
-    }
-  }
-
-  // Verify PG 008 uses idempotent ADD COLUMN IF NOT EXISTS
-  assert.match(pgSql, /ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS default_pool_id TEXT/i)
-  assert.match(
-    pgSql,
-    /ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS pool_binding_mode TEXT NOT NULL DEFAULT 'legacy_scope'/i,
-  )
-
-  // Verify exact column-for-column parity between SQLite created tables and PG DDL (008 + additive 014)
-  const pg014Sql = fs.readFileSync(PG_019, 'utf8')
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-parity-'))
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
-  try {
-    for (const tbl of NEW_TABLES) {
-      const cols = tableColumns(db, tbl)
-      const createMatch = pgSql.match(new RegExp(`CREATE TABLE IF NOT EXISTS ${tbl}\\s*\\(([\\s\\S]*?)\\);`, 'i'))
-      assert.ok(createMatch, `PG 008 missing CREATE TABLE ${tbl}`)
-      const body = createMatch[1]
-      for (const col of cols) {
-        const inBase = new RegExp(`\\b${col}\\b`).test(body)
-        const inAlter014 = new RegExp(`ALTER TABLE\\s+${tbl}\\s+ADD COLUMN\\s+IF NOT EXISTS\\s+${col}\\b`, 'i').test(
-          pg014Sql,
-        )
-        assert.ok(inBase || inAlter014, `PG 008/014 table ${tbl} missing column ${col}`)
-      }
-    }
-  } finally {
-    db.close()
-  }
-
-  // Verify 075 SQLite / 014 PG additive DDL parity for required_runtime_capabilities_json
-  const sqlite075Sql = fs.readFileSync(SQLITE_083, 'utf8')
-  assert.match(sqlite075Sql, /ADD COLUMN\s+required_runtime_capabilities_json\s+TEXT\s+NOT\s+NULL\s+DEFAULT\s+'\[\]'/i)
-  assert.match(
-    pg014Sql,
-    /ADD COLUMN IF NOT EXISTS\s+required_runtime_capabilities_json\s+TEXT\s+NOT\s+NULL\s+DEFAULT\s+'\[\]'/i,
-  )
-  const verdict075 = checkAdditive({
-    engine: 'sqlite',
-    files: [{ name: '075_scheduler_pool_required_capabilities.sql', sql: sqlite075Sql }],
-    tableExists: (tbl) => tbl === 'scheduler_pools',
-    rowCount: () => 10_000_000,
-  })
-  assert.equal(verdict075.additive, true, JSON.stringify(verdict075.reasons))
-
-  // Verify all expected indexes exist in both files
-  for (const idx of [
-    'idx_sched_pools_slug',
-    'idx_sched_pools_name',
-    'idx_sched_pool_members_node',
-    'idx_key_pool_bindings_pool',
-    'idx_sched_sticky_expires',
-    'idx_sched_sticky_node',
-  ]) {
-    assert.match(sqliteSql, new RegExp(`INDEX IF NOT EXISTS ${idx}\\b`, 'i'))
-    assert.match(pgSql, new RegExp(`INDEX IF NOT EXISTS ${idx}\\b`, 'i'))
-  }
-})
-
-test('076_scheduler_center.sql passes blue-green migration-guard both via API and real CLI on pre-076 DB', (t) => {
-  const sql = fs.readFileSync(SQLITE_076, 'utf8')
-  const stmts = splitStatements(sql)
-  assert.ok(stmts.length > 0)
-
-  // 1. Direct checkAdditive on a huge database (10M existing rows)
-  const verdict = checkAdditive({
-    engine: 'sqlite',
-    files: [{ name: '076_scheduler_center.sql', sql }],
-    tableExists: (tbl) => tbl === 'api_keys',
-    rowCount: () => 10_000_000,
-  })
-  assert.equal(verdict.additive, true, JSON.stringify(verdict.reasons))
-
-  // 2. Real CLI execution via stdin (exact bg-deploy.sh invocation) against a pre-076 SQLite DB
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-bg-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const migDir = path.join(root, 'src/lib/db/migrations')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.mkdirSync(path.join(root, 'data'), { recursive: true })
-  fs.copyFileSync(SQLITE_076, path.join(migDir, '076_scheduler_center.sql'))
-
-  const { db } = makePre076Db(root, path.join('data', 'kin.db'))
-  db.close()
-
-  const env = { ...process.env }
-  for (const k of [
-    'VM2API_DB_DRIVER',
-    'DB_DRIVER',
-    'DATABASE_URL',
-    'VM2API_DATABASE_URL',
-    'DATABASE_HOST',
-    'VM2API_PG_HOST',
-    'PGHOST',
-    'KIN_DB_PATH',
-    'KIN_DATA_DIR',
-  ]) {
-    delete env[k]
-  }
-  const run = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-', '076_scheduler_center.sql'], {
-    input: fs.readFileSync(GUARD_SCRIPT),
-    encoding: 'utf8',
-    env: {
-      ...env,
-      BG_MIGRATION_GUARD_CLI: '1',
-      BG_PROJECT_ROOT: root,
-      VM2API_DB_DRIVER: 'sqlite',
-    },
-  })
-  assert.equal(run.status, 0, run.stdout + run.stderr)
-  const parsed = JSON.parse(run.stdout)
-  assert.equal(parsed.additive, true, run.stdout)
-  assert.equal(parsed.engine, 'sqlite')
-})
 
 test('migrate-sqlite-to-pg MIGRATION_TABLES, preflight FK checks, and seedMockSqlite cover all 5 new tables', async (t) => {
   for (const tbl of NEW_TABLES) {
@@ -358,7 +46,7 @@ test('migrate-sqlite-to-pg MIGRATION_TABLES, preflight FK checks, and seedMockSq
   assert.ok(MIGRATION_TABLES.indexOf('api_keys') < MIGRATION_TABLES.indexOf('api_key_pool_bindings'))
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-preflight-'))
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true }))
 
   const mockPath = path.join(tmpDir, 'mock.db')
   const seeded = seedMockSqlite({ outPath: mockPath, usageCount: 20 })
@@ -371,7 +59,7 @@ test('migrate-sqlite-to-pg MIGRATION_TABLES, preflight FK checks, and seedMockSq
 
   // Preflight must catch FK orphan rows in scheduler_pool_members and api_key_pool_bindings
   const orphanPath = path.join(tmpDir, 'orphan.db')
-  const db = createDatabase({ dbPath: orphanPath })
+  const db = createFrozenSqliteDatabase(orphanPath)
   db.exec('PRAGMA foreign_keys = OFF')
   const now = new Date().toISOString()
   db.prepare(
@@ -391,12 +79,8 @@ test('migrate-sqlite-to-pg MIGRATION_TABLES, preflight FK checks, and seedMockSq
   assert.equal(badReport.hazards.fkOrphans['api_key_pool_bindings.pool_id'], 1)
 })
 
-test('SchedulerPoolsRepo CRUD, multi-pool membership (D1), prompt provider guard, bindings, sticky & penalties', (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-repo-'))
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
-  t.after(() => db.close())
+test('SchedulerPoolsRepo CRUD, multi-pool membership (D1), prompt provider guard, bindings, sticky & penalties', async (t) => {
+  const { db } = await openTestConnections(t, 'scheduler_m0')
   const repo = new SchedulerPoolsRepo(db)
 
   // OpenAI & Google (including 'gemini' alias) lock system_prompt_mode to 'passthrough'
@@ -560,10 +244,7 @@ test('SchedulerPoolsRepo CRUD, multi-pool membership (D1), prompt provider guard
   assert.equal(repo.purgeExpiredNodePenalties(baseMs), 1)
 })
 
-test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=true, backfills legacy data, and is idempotent without overwriting manual edits', (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-boot-'))
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
+test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=true, backfills legacy data, and is idempotent without overwriting manual edits', async (t) => {
   // 1. Standby guard must execute ZERO DB statements
   const trapDb = {
     prepare() {
@@ -584,8 +265,7 @@ test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=
   })
 
   // 2. Seed legacy vm_pools, vm_pool_members, and api_keys
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
-  t.after(() => db.close())
+  const { db } = await openTestConnections(t, 'scheduler_m0')
   const now = '2026-11-27T08:00:00.000Z'
 
   db.prepare('INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
@@ -645,6 +325,7 @@ test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=
     members: 3,
     bindings: 1,
     apiKeysUpdated: 1,
+    presetPoolsCreated: DEFAULT_ANTHROPIC_PRESET_POOLS.length,
   })
 
   const repo = new SchedulerPoolsRepo(db)
@@ -699,6 +380,7 @@ test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=
     members: 0,
     bindings: 0,
     apiKeysUpdated: 0,
+    presetPoolsCreated: 0,
   })
 
   // 5. Operator manually edits backfilled records -> subsequent bootstrap MUST NOT overwrite manual values
@@ -721,6 +403,7 @@ test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=
     members: 0,
     bindings: 0,
     apiKeysUpdated: 0,
+    presetPoolsCreated: 0,
   })
 
   const afterPool = repo.get('pool_a1b2c3d4')
@@ -762,85 +445,6 @@ test('SQL translation for SchedulerPoolsRepo queries produces valid PostgreSQL S
   )
 })
 
-test('077 SQLite / 009 PG migrations safely repair untouched legacy vm_pools backfill rows without clobbering manual passthrough pools', (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-072-'))
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-  // Build DB through 076 only (simulating pre-077 upgraded host)
-  const upTo076Dir = path.join(tmpDir, 'migs-076')
-  fs.mkdirSync(upTo076Dir, { recursive: true })
-  for (const f of fs.readdirSync(SQLITE_MIG_DIR)) {
-    if (/^\d+.*\.sql$/.test(f) && f <= '076_scheduler_center.sql') {
-      fs.copyFileSync(path.join(SQLITE_MIG_DIR, f), path.join(upTo076Dir, f))
-    }
-  }
-  const dbPath = path.join(tmpDir, 'kin.db')
-  const db = new DatabaseSync(dbPath)
-  db.exec('PRAGMA foreign_keys = ON')
-  t.after(() => db.close())
-  applyMigrations(db, { migrationsDir: upTo076Dir })
-
-  const now = '2026-11-27T08:00:00.000Z'
-  // 1. Untouched legacy vm_pool backfilled under old 076 default (config_version=1, passthrough) -> SHOULD become inherit_global
-  db.prepare('INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
-    'pool_legacy_auto',
-    'Legacy Auto',
-    1,
-    now,
-    now,
-  )
-  db.prepare(
-    "INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, system_prompt_mode, config_version, created_at, updated_at) VALUES (?, ?, ?, 1, 'anthropic', 'passthrough', 1, ?, ?)",
-  ).run('pool_legacy_auto', 'legacy-auto', 'Legacy Auto', now, now)
-
-  // 2. Legacy vm_pool manually edited back to passthrough (config_version=2) -> MUST stay passthrough
-  db.prepare('INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
-    'pool_legacy_manual',
-    'Legacy Manual',
-    1,
-    now,
-    now,
-  )
-  db.prepare(
-    "INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, system_prompt_mode, config_version, created_at, updated_at) VALUES (?, ?, ?, 1, 'anthropic', 'passthrough', 2, ?, ?)",
-  ).run('pool_legacy_manual', 'legacy-manual', 'Legacy Manual', now, now)
-
-  // 3. Direct scheduler_pool explicitly created with passthrough (not in vm_pools) -> MUST stay passthrough
-  db.prepare(
-    "INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, system_prompt_mode, config_version, created_at, updated_at) VALUES (?, ?, ?, 1, 'anthropic', 'passthrough', 1, ?, ?)",
-  ).run('pool_direct_pt', 'direct-pt', 'Direct Passthrough', now, now)
-
-  // 4. OpenAI pool -> MUST stay passthrough
-  db.prepare(
-    "INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, system_prompt_mode, config_version, created_at, updated_at) VALUES (?, ?, ?, 1, 'openai', 'passthrough', 1, ?, ?)",
-  ).run('pool_openai_pt', 'openai-pt', 'OpenAI Pool', now, now)
-
-  const applied = applyMigrations(db)
-  assert.equal(applied[0], '077_scheduler_pool_prompt_default.sql')
-  assert.deepEqual(
-    applied,
-    sqliteMigrationFiles().filter((f) => f > '076_scheduler_center.sql'),
-  )
-
-  const modeOf = (id) =>
-    db.prepare('SELECT system_prompt_mode FROM scheduler_pools WHERE id = ?').get(id).system_prompt_mode
-  assert.equal(modeOf('pool_legacy_auto'), 'inherit_global')
-  assert.equal(modeOf('pool_legacy_manual'), 'passthrough')
-  assert.equal(modeOf('pool_direct_pt'), 'passthrough')
-  assert.equal(modeOf('pool_openai_pt'), 'passthrough')
-
-  // Verify PG 009 updates DDL default and carries the same safe backfill repair
-  const pg009Sql = fs.readFileSync(PG_009, 'utf8')
-  const sqlite072Sql = fs.readFileSync(SQLITE_077, 'utf8')
-  assert.match(
-    pg009Sql,
-    /ALTER TABLE scheduler_pools[\s\S]*ALTER COLUMN system_prompt_mode SET DEFAULT 'inherit_global'/i,
-  )
-  assert.match(pg009Sql, /SET system_prompt_mode = 'inherit_global'/i)
-  assert.match(pg009Sql, /config_version = 1/i)
-  assert.match(sqlite072Sql, /SET system_prompt_mode = 'inherit_global'/i)
-})
-
 test('PostgreSQL 008 migration, SchedulerPoolsRepo, bootstrapSchedulerPools, and sqlite-to-pg --verify parity', {
   skip: !PG_URL,
 }, async (t) => {
@@ -856,7 +460,7 @@ test('PostgreSQL 008 migration, SchedulerPoolsRepo, bootstrapSchedulerPools, and
   const schemaUrl = u.toString()
 
   t.after(async () => {
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    fs.rmSync(tmpDir, { recursive: true })
     const cleanup = new pg.Client({ connectionString: PG_URL })
     await cleanup.connect()
     await cleanup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
@@ -897,9 +501,11 @@ test('PostgreSQL 008 migration, SchedulerPoolsRepo, bootstrapSchedulerPools, and
   }
 })
 
-test('PostgreSQL 012 backfills body policies and 014 preserves the published ledger and later choices', { skip: !PG_URL }, async (t) => {
+test('PostgreSQL 012 backfills body policies and 014 preserves the published ledger and later choices', {
+  skip: !PG_URL,
+}, async (t) => {
   const oldDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-before011-'))
-  const migrationDir = path.dirname(PG_009)
+  const migrationDir = PG_MIGRATIONS_DIR
   for (const file of fs.readdirSync(migrationDir)) {
     if (file.endsWith('.sql') && file < '011') fs.copyFileSync(path.join(migrationDir, file), path.join(oldDir, file))
   }
@@ -957,9 +563,31 @@ test('PostgreSQL 012 backfills body policies and 014 preserves the published led
     '028_usage_logs_scheduler_session.sql',
     '029_evidence_files.sql',
     '030_usage_logs_scheduler_session_index_notx.sql',
+    ...listPgMigrationFiles(migrationDir).filter((file) => file >= '031'),
   ])
-  const schedulerIndex = await pool.query("SELECT indisvalid FROM pg_index WHERE indexrelid = 'idx_usage_logs_scheduler_session_created'::regclass")
+  const schedulerIndex = await pool.query(
+    "SELECT indisvalid FROM pg_index WHERE indexrelid = 'idx_usage_logs_scheduler_session_created'::regclass",
+  )
   assert.deepEqual(schedulerIndex.rows, [{ indisvalid: true }])
+  const quota = await pool.query('SELECT quota_sample_json FROM codex_slot_runtime LIMIT 0')
+  assert.equal(quota.fields[0].name, 'quota_sample_json')
+  const indexes = await pool.query(
+    'SELECT relname, indisvalid FROM pg_index JOIN pg_class ON indexrelid = pg_class.oid ' +
+      'WHERE relnamespace = current_schema()::regnamespace AND relname = ANY($1::text[]) ORDER BY relname',
+    [
+      [
+        'idx_notify_deliv_page',
+        'idx_notify_deliv_decision_page',
+        'idx_notify_deliv_exception_clock',
+        'idx_usage_logs_fable_fallback_created',
+        'idx_backup_archive_name',
+        'idx_backup_ok_recent',
+        'idx_usage_logs_preheader_created',
+      ],
+    ],
+  )
+  assert.equal(indexes.rowCount, 7)
+  assert.ok(indexes.rows.every((row) => row.indisvalid))
   const column = await pool.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'usage_logs' AND column_name = 'completed_billing_tier'`)
   assert.deepEqual(column.rows, [{ data_type: 'text', is_nullable: 'YES', column_default: null }])

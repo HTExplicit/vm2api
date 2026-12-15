@@ -1,3 +1,4 @@
+import { waitForSignal } from '../core/abortable.mjs'
 import { cancelCodexAuthSession, exchangeCodexAuthCode, generateCodexAuthUrl } from './codex-oauth.mjs'
 import { openaiIdentityFromOauthTokens } from './openai-jwt.mjs'
 import { SIWC_REDIRECT_URI } from './codex-siwc.mjs'
@@ -20,31 +21,6 @@ function identityOf(vm) {
 
 function sameIdentity(left, right) {
   return left.accountId === right.accountId && left.email === right.email
-}
-
-function deferred() {
-  let resolve, reject
-  const promise = new Promise((yes, no) => {
-    resolve = yes
-    reject = no
-  })
-  // A callback may arrive before navigation returns or cancellation is awaited.
-  promise.catch(() => {})
-  return { promise, resolve, reject }
-}
-
-async function unlessCancelled(operation, signal) {
-  if (signal.aborted) throw signal.reason
-  let cancel
-  const cancelled = new Promise((_, reject) => {
-    cancel = () => reject(signal.reason)
-    signal.addEventListener('abort', cancel, { once: true })
-  })
-  try {
-    return await Promise.race([operation, cancelled])
-  } finally {
-    signal.removeEventListener('abort', cancel)
-  }
 }
 
 export function parseCodexBrowserCallback(raw, expectedState) {
@@ -118,12 +94,15 @@ export class CodexBrowserLoginService {
       return this.browserManager.state(vmId)
     }
     if (siwcSession) this.siwc.authorization(vmId, siwcSession)
+    const completed = Promise.withResolvers()
+    // Completion can reject before the initiating call starts awaiting it.
+    completed.promise.catch(() => {})
     const job = {
       vmId,
       siwcSession,
       expected: this.resolveIdentity(vmId, vm),
       abort: new AbortController(),
-      completed: deferred(),
+      completed,
       installationId: vm.device_id || vm.codex?.installation_id,
     }
     this.jobs.set(vmId, job)
@@ -196,7 +175,7 @@ export class CodexBrowserLoginService {
         this.assertCurrent(job)
         if (!job.canReturnToAuthorization())
           throw problem('oauth_return_unavailable', '当前 OpenAI 授权已结束，无法返回授权页。')
-        await unlessCancelled(
+        await waitForSignal(
           job.live.page.goto(generated.auth_url, { waitUntil: 'domcontentloaded', timeout: 45_000 }),
           job.abort.signal,
         )
@@ -208,13 +187,13 @@ export class CodexBrowserLoginService {
       job.live.stream?.sendNavigation()
       this.browserManager.setStatus(job.live, 'opening', '正在打开 OpenAI 授权页面…')
       try {
-        await unlessCancelled(
+        await waitForSignal(
           job.live.page.goto(generated.auth_url, { waitUntil: 'domcontentloaded', timeout: 45_000 }),
           job.abort.signal,
         )
       } catch (error) {
         if (!job.exchanging || job.abort.signal.aborted) throw error
-        await unlessCancelled(job.completed.promise, job.abort.signal)
+        await waitForSignal(job.completed.promise, job.abort.signal)
       }
       if (!job.saved) {
         const message = job.siwcSession
@@ -222,7 +201,7 @@ export class CodexBrowserLoginService {
           : '请在此窗口完成 OpenAI 登录、验证码及授权。'
         this.browserManager.setStatus(job.live, 'oauth_waiting', message)
       }
-      await unlessCancelled(job.completed.promise, job.abort.signal)
+      await waitForSignal(job.completed.promise, job.abort.signal)
     } catch (error) {
       if (job.saved) return
       if (job.live && error.code !== 'oauth_cancelled') {

@@ -8,6 +8,7 @@ WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
+COPY src/lib/protocol/model-audit.* src/lib/protocol/log-fields.mjs /src/src/lib/protocol/
 RUN pnpm build
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS helpers

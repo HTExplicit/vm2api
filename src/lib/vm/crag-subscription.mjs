@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   activateCragSubscriptionBinding,
   cragLicenseDeniedResult,
@@ -58,13 +59,6 @@ function applyJitter(ms, jitterRatio = 0.15) {
   return Math.max(1, Math.round(ms * factor))
 }
 
-function sleepMs(ms) {
-  if (!(ms > 0)) return Promise.resolve()
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    timer.unref?.()
-  })
-}
 const terminalRedeem = new Map([
   ['redeem_unavailable', 404],
   ['host_redeem_conflict', 409],
@@ -1746,7 +1740,8 @@ export function createCragSubscription({
           retryAfterSec > 0
             ? Math.min(MAX_TRANSIENT_RETRY_DELAY_MS, retryAfterSec * 1000)
             : applyJitter(transientRetryDelayMs, 0.2)
-        await sleepMs(delayMs)
+        // A foreground caller can be the only work left on the event loop.
+        if (delayMs > 0) await delay(delayMs)
         continue
       }
       break

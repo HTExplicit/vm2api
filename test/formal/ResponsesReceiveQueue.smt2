@@ -1,0 +1,27 @@
+; Only waiting creation frames (including malformed input) are queued.
+; A charge is the original UTF-8 length retained until dequeue. Frame
+; classification and the WebSocket close codes are tested on loopback.
+(set-logic QF_LIA)
+(declare-const slots Int)(declare-const cap Int)
+(declare-const n Int)(declare-const bytes Int)(declare-const wire Int)
+(declare-const head-bytes Int)(declare-const running-bytes Int)
+(assert (and (> slots 0) (>= cap 0) (<= 0 n) (<= n slots) (<= 0 bytes) (<= bytes cap)
+             (>= wire 0) (<= 0 head-bytes) (<= head-bytes bytes) (>= running-bytes 0)))
+(assert (=> (= n 0) (= bytes 0)))
+(assert (=> (= n 1) (= head-bytes bytes)))
+(define-fun admit () Bool (and (< n slots) (<= (+ bytes wire) cap)))
+
+(echo "An accepted append fits both limits including the new frame")
+(push)(assert admit)(assert (or (> (+ n 1) slots) (> (+ bytes wire) cap)))(check-sat)(pop)
+(echo "Dequeue releases exactly the head's charge and leaves the rest in bounds")
+(push)(assert (> n 0))(assert (or (< (- bytes head-bytes) 0) (> (- bytes head-bytes) cap)
+                                  (< (- n 1) 0) (>= (- n 1) slots)))(check-sat)(pop)
+(echo "Dequeue of the final entry resets both counters, including an empty malformed frame")
+(push)(assert (= n 1))(assert (or (distinct (- n 1) 0) (distinct (- bytes head-bytes) 0)))(check-sat)(pop)
+(echo "Counting an in-flight frame can falsely reject a waiting frame that exactly fills the budget")
+(push)(assert admit)(assert (= (+ bytes wire) cap))(assert (> (+ running-bytes bytes wire) cap))
+(check-sat)(get-value (cap bytes wire running-bytes))(pop)
+(echo "Charging decoded string length can admit excess UTF-8 bytes")
+(declare-const units Int)
+(push)(assert (< n slots))(assert (< 0 units))(assert (= wire (* 3 units)))
+(assert (<= (+ bytes units) cap))(assert (not admit))(check-sat)(get-value (bytes cap units wire))(pop)

@@ -3,10 +3,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestConnections } from '../lib/pg-test-db.mjs'
+import fc from 'fast-check'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
-import { OpenaiApiRepo } from '../../src/lib/db/repos/openai-api-repo.mjs'
 import { migrateBrowserData, SHARD_BROWSER_MIGRATION_SETTING } from '../../src/lib/browser/browser-data-migration.mjs'
 
 function fixture(t) {
@@ -16,12 +15,10 @@ function fixture(t) {
   fs.mkdirSync(projectRoot)
   fs.mkdirSync(dataDir)
   const settings = new Map()
-  const beforeCleanup = []
   const settingsRepo = { get: (key) => settings.get(key), set: (key, value) => settings.set(key, value) }
   t.after(() => {
-    for (const close of beforeCleanup) close()
     assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep))
-    fs.rmSync(root, { recursive: true, force: true })
+    fs.rmSync(root, { recursive: true })
   })
   const put = (relative, value = 'keep') => {
     const file = path.join(root, relative)
@@ -29,7 +26,7 @@ function fixture(t) {
     fs.writeFileSync(file, value)
     return file
   }
-  return { root, projectRoot, dataDir, settingsRepo, put, beforeCleanup }
+  return { root, projectRoot, dataDir, settingsRepo, put }
 }
 
 test('only known slot web profiles and the old runtime are removed, once', (t) => {
@@ -105,92 +102,29 @@ test('a slot parent redirected outside the project is not traversed', (t) => {
   assert.notEqual(f.settingsRepo.get(SHARD_BROWSER_MIGRATION_SETTING), true)
 })
 
-test('SQL migration clears only old web state and license, preserving credentials and business rows', (t) => {
+// The old 057 SQL transition is replayed with its original schema by
+// test/history/sqlite-last.property.mjs. Current hosts persist completion on PG.
+test('a fresh connection observes completion without removing new profiles or unrelated state', async (t) => {
   const f = fixture(t)
-  const oldMigrations = path.join(f.root, 'pre057')
-  const migrations = fileURLToPath(new URL('../../src/lib/db/migrations/', import.meta.url))
-  fs.mkdirSync(oldMigrations)
-  for (const name of fs.readdirSync(migrations)) {
-    if (Number(name.split('_')[0]) <= 56) fs.copyFileSync(path.join(migrations, name), path.join(oldMigrations, name))
-  }
-  let db = createDatabase({ dataDir: f.dataDir, migrationsDir: oldMigrations })
-  f.beforeCleanup.push(() => db.close())
-  const endpoint = { id: 'keep-endpoint' }
-  const key = { id: 'keep-key' }
-  db.prepare(`INSERT INTO api_endpoints (id, name, base_url, kind, protocol)
-    VALUES (?, 'keep-endpoint', 'https://api.openai.com', 'openai', 'openai')`).run(endpoint.id)
-  db.prepare(`INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, source_vm_id, source_account_id)
-    VALUES (?, ?, ?, 'slot-a', 'account-a')`).run(key.id, endpoint.id, 'sk-fixture-keep')
-  const api = new OpenaiApiRepo(db)
-  api.upsertAccount('account-a', {
-    vm_id: 'slot-a',
-    organization_id: 'org-a',
-    key_id: key.id,
-    enabled: true,
-    claim_status: 'claimed',
-    operation_id: 'keep-operation',
-    setup_status: 'ready',
+  const { db, writer } = await openTestConnections(t, 'browser_migration', { withWriter: true })
+  const setup = new SettingsRepo(db)
+  const reader = new SettingsRepo(writer)
+  const key = SHARD_BROWSER_MIGRATION_SETTING
+  const file = 'project/vms/slot-a/browser-profile/Default/Cookies'
+  const check = fc.property(fc.string({ maxLength: 48 }), fc.boolean(), (value, repeat) => {
+    setup.set(key, false)
+    setup.set('unrelated', { value })
+    const old = f.put(file, 'previous')
+    const kept = f.put('project/vms/slot-a/codex-credentials.json', JSON.stringify({ value }))
+    const vmIds = repeat ? ['slot-a', 'slot-a'] : ['slot-a']
+    migrateBrowserData({ ...f, settingsRepo: setup, vmIds })
+    assert.equal(fs.existsSync(old), false)
+    assert.equal(reader.get(key), true)
+    const current = f.put(file, value)
+    migrateBrowserData({ ...f, settingsRepo: reader, vmIds })
+    assert.equal(fs.readFileSync(current, 'utf8'), value)
+    assert.equal(fs.readFileSync(kept, 'utf8'), JSON.stringify({ value }))
+    assert.deepEqual(reader.get('unrelated'), { value })
   })
-  api.upsertOrg('org-a', { balance: '12.3456789', endpoint_id: endpoint.id, grants: [{ id: 'keep-grant' }] })
-  db.prepare('UPDATE openai_api_accounts SET fingerprint_json = ?, storage_state_enc = ? WHERE account_id = ?').run(
-    '{"legacy":true}',
-    'old-account-web',
-    'account-a',
-  )
-  db.prepare(`INSERT INTO slot_browser_profiles (vm_id, account_id, fingerprint_json, storage_state_enc, billing_session_enc, created_at, updated_at)
-    VALUES ('slot-a', 'account-a', 'old-device', 'old-cookie', 'old-billing', 'created', 'updated')`).run()
-  db.prepare(`INSERT INTO vms (id, vm_json, access_token, refresh_token, schedulable)
-    VALUES ('slot-a', '{"id":"slot-a"}', 'keep-oauth-access', 'keep-oauth-refresh', 1)`).run()
-  db.prepare(
-    "INSERT INTO usage_logs (id, created_at, vm_id, status) VALUES ('keep-request', 'before', 'slot-a', 200)",
-  ).run()
-  const settings = new SettingsRepo(db)
-  settings.set('account_browser_cloakbrowser_key', 'encrypted-fixture-key')
-  settings.set('unrelated', { keep: true })
-  const tables = ['vms', 'openai_api_accounts', 'openai_api_orgs', 'api_endpoints', 'api_endpoint_keys', 'usage_logs']
-  const before = Object.fromEntries(tables.map((name) => [name, db.prepare(`SELECT * FROM ${name}`).all()]))
-  const oauthFile = f.put('project/vms/slot-a/codex-credentials.json', '{"refresh_token":"keep-file-token"}')
-  const oauth = fs.readFileSync(oauthFile)
-  db.close()
-  db = createDatabase({ dataDir: f.dataDir })
-  const migratedSettings = new SettingsRepo(db)
-  assert.equal(migratedSettings.has('account_browser_cloakbrowser_key'), false)
-  assert.equal(migratedSettings.get(SHARD_BROWSER_MIGRATION_SETTING), false)
-  assert.deepEqual(migratedSettings.get('unrelated'), { keep: true })
-  const state = db.prepare('SELECT * FROM slot_browser_profiles').get()
-  assert.deepEqual(
-    { ...state },
-    {
-      vm_id: 'slot-a',
-      account_id: 'account-a',
-      fingerprint_json: null,
-      storage_state_enc: null,
-      billing_session_enc: null,
-      created_at: 'created',
-      updated_at: 'updated',
-    },
-  )
-  for (const table of tables) {
-    const preservedColumns = Object.keys(before[table][0])
-    const actual = db.prepare(`SELECT ${preservedColumns.join(', ')} FROM ${table}`).all()
-    const expected =
-      table === 'openai_api_accounts'
-        ? before[table].map((row) =>
-            Object.assign(Object.create(null), row, { fingerprint_json: null, storage_state_enc: null }),
-          )
-        : before[table]
-    assert.deepEqual(actual, expected, table)
-  }
-  assert.deepEqual(fs.readFileSync(oauthFile), oauth)
-  migrateBrowserData({ ...f, settingsRepo: migratedSettings, vmIds: ['slot-a'] })
-  db.prepare("UPDATE slot_browser_profiles SET storage_state_enc = 'new-shard-cookies'").run()
-  const stamp = db.prepare("SELECT * FROM schema_migrations WHERE version = '057'").get()
-  db.close()
-  db = createDatabase({ dataDir: f.dataDir })
-  assert.equal(
-    db.prepare('SELECT storage_state_enc FROM slot_browser_profiles').get().storage_state_enc,
-    'new-shard-cookies',
-  )
-  assert.equal(new SettingsRepo(db).get(SHARD_BROWSER_MIGRATION_SETTING), true)
-  assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version = '057'").get(), stamp)
+  fc.assert(check, { seed: 1930226, numRuns: 24 })
 })

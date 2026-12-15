@@ -2562,3 +2562,85 @@ test('expandPreviousResponse inherits requestDefaults from snapshot unless expli
   assert.equal(overridden.tool_choice, 'auto')
   assert.equal(overridden.parallel_tool_calls, false)
 })
+
+test('the WebSocket forwards split UTF-8 bytes from SSE and JSON error responses', async () => {
+  const live = await listen({
+    routing: ENABLED, requireAuth: allowAuth,
+    async handleProtocol(req, res) {
+      const { input } = await readJson(req)
+      const error = input === 'json'
+      const message = '猫🌱'
+      res.setHeader('Content-Type', 'application/json')
+      res.writeHead(error ? 422 : 200, error ? { 'CONTENT-TYPE': 'Application/Json; charset=UTF-8' }
+        : { 'content-type': 'text/event-stream' })
+      const body = error
+        ? JSON.stringify({ error: { code: 'fixture', message } })
+        : '\ufeffdata: ' + JSON.stringify({ type: 'response.completed', response: { id: 'wire', output: [{ text: message }] } }) + '\r\r'
+      for (const byte of Buffer.from(body)) res.write(Buffer.from([byte]))
+      res.end()
+    },
+  })
+  const { ws } = await openWs(live.url)
+  try {
+    for (const input of ['sse', 'json']) {
+      const received = nextFrame(ws)
+      ws.send(JSON.stringify({ type: 'response.create', model: 'fixture', input }))
+      const frame = await received
+      if (input === 'sse') assert.deepEqual(frame.response?.output, [{ text: '猫🌱' }])
+      else {
+        assert.equal(frame.status, 422)
+        assert.equal(frame.error.message, '猫🌱')
+      }
+    }
+  } finally { ws.terminate(); await live.close() }
+})
+
+test('a late interrupt result can affect only the request which issued it', async () => {
+  for (const reject of [false, true]) {
+    const requested = Promise.withResolvers()
+    const outcome = Promise.withResolvers()
+    const completeSecond = Promise.withResolvers()
+    const aborted = []
+    const live = await listen({
+      routing: ENABLED, requireAuth: allowAuth,
+      async handleProtocol(req, res) {
+        const { input: id } = await readJson(req)
+        req.on('aborted', () => aborted.push(id))
+        writeSSEHeaders(res)
+        if (id === 'first') req._onCodexInterruptReady({
+          interrupt() { requested.resolve(); return outcome.promise },
+        })
+        const emit = type => res.write('data: '+JSON.stringify({ type, response:{ id, output:[] } })+'\n\n')
+        emit('response.created')
+        if (id === 'first') await requested.promise
+        else await completeSecond.promise
+        emit('response.completed')
+        res.end()
+      },
+    })
+    const { ws } = await openWs(live.url)
+    try {
+      const first = nextFrame(ws, e => e.type === 'response.created')
+      ws.send(JSON.stringify({ type:'response.create', model:'fixture', input:'first' }))
+      await first
+      const second = nextFrame(ws, e => e.type === 'response.created' && e.response.id === 'second')
+      ws.send(JSON.stringify({ type:'response.create', model:'fixture', input:'second' }))
+      ws.send(JSON.stringify({ type:'response.interrupt', response_id:'first' }))
+      await second
+      const acknowledged = nextFrame(ws, e => e.type === 'response.interrupt.accepted')
+      if (reject) outcome.reject(new Error('interrupted transport'))
+      else outcome.resolve({ ok:false, status:503 })
+      await acknowledged
+      assert.deepEqual(aborted, [])
+      const done = nextFrame(ws,e => e.type === 'response.completed' && e.response.id === 'second')
+      completeSecond.resolve()
+      await done
+    } finally {
+      requested.resolve()
+      outcome.resolve({ ok:true })
+      completeSecond.resolve()
+      ws.terminate()
+      await live.close()
+    }
+  }
+})

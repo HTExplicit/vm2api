@@ -3,6 +3,7 @@ import type {
   InputHTMLAttributes,
   PropsWithChildren,
 } from 'react'
+import fc from 'fast-check'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -263,6 +264,61 @@ afterEach(() => {
 })
 
 describe('Platform key setup handoff', () => {
+  it('fork 39e25d4b3: only the current installation failure offers the settings link', async () => {
+    const socket = await mount()
+    const event = fc.constantFrom(
+      'browser_not_installed',
+      'browser_install_unverified',
+      'browser_data_migration_failed',
+      'active',
+      'connection'
+    )
+    fc.assert(
+      fc.property(fc.array(event, { minLength: 1, maxLength: 8 }), (events) => {
+        socket.status('active', 'ready')
+        for (const kind of events) {
+          if (kind === 'connection') socket.onerror?.()
+          else if (kind === 'active') socket.status(kind, 'fixture')
+          else
+            socket.onmessage?.({
+              data: JSON.stringify({
+                type: 'status',
+                status: 'error',
+                error: kind,
+                message: 'fixture',
+              }),
+            })
+          expect(render().includes('href="#/settings/openai"')).toBe(
+            kind === 'browser_not_installed' ||
+              kind === 'browser_install_unverified'
+          )
+        }
+      }),
+      {
+        seed: 18306,
+        numRuns: 32,
+        examples: [
+          [['browser_not_installed', 'connection']],
+          [['browser_install_unverified', 'browser_data_migration_failed']],
+        ],
+      }
+    )
+  })
+
+  it('a terminal cleanup failure replaces an earlier installation hint', async () => {
+    const socket = await mount()
+    socket.onmessage?.({
+      data: JSON.stringify({
+        type: 'status',
+        status: 'error',
+        error: 'browser_install_unverified',
+      }),
+    })
+    expect(render()).toContain('href="#/settings/openai"')
+    socket.status('close_failed', 'cleanup fixture')
+    expect(render()).not.toContain('href="#/settings/openai"')
+  })
+
   it('links missing browser configuration to settings without redirecting account errors', async () => {
     const socket = await mount()
     socket.onmessage?.({

@@ -1,5 +1,6 @@
 /** Same-host offline admission A/B and billing thread-isolation acceptance. */
 import assert from 'node:assert/strict'
+import { median } from './benchmark-helpers.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -8,7 +9,9 @@ import { parseArgs } from 'node:util'
 
 const { values } = parseArgs({
   options: {
+    'runtime-store': { type: 'boolean', default: false },
     'baseline-root': { type: 'string' },
+    'baseline-scheduler': { type: 'string' },
     'output-dir': { type: 'string', default: 'performance-results' },
   },
 })
@@ -17,19 +20,15 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const baseline = path.resolve(values['baseline-root'])
 const output = path.resolve(values['output-dir'])
 fs.mkdirSync(output, { recursive: true })
-const median = (numbers) => {
-  const ordered = [...numbers].sort((a, b) => a - b)
-  const middle = Math.floor(ordered.length / 2)
-  return ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2
-}
 const rounded = (value) => Math.round(value * 1000) / 1000
 const reduction = (before, after) => rounded((1 - after / before) * 100)
 
-function run(script, args, name) {
+function run(script, args, name, scheduler = null) {
   const report = path.join(output, `${name}.json`)
   const child = spawnSync(process.execPath, [path.join(root, 'scripts', script), ...args, '--output', report], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
+    env: scheduler ? { ...process.env, KIN_SCHEDULER_BIN: path.resolve(scheduler) } : process.env,
     windowsHide: true,
   })
   if (child.error) throw child.error
@@ -43,6 +42,7 @@ for (const slots of [21, 60]) {
     for (const clients of [2, 50]) {
       const name = `${slots}-${pool}-${clients}`
       const args = ['--slots', String(slots), '--pool', pool, '--clients', String(clients)]
+      if (values['runtime-store']) args.push('--runtime-store')
       const results = {}
       // Alternate ordering across cases; both checkouts receive identical warmup.
       for (const mode of cases.length % 2 ? ['candidate', 'baseline'] : ['baseline', 'candidate']) {
@@ -51,6 +51,7 @@ for (const slots of [21, 60]) {
           'benchmark-codex-admission.mjs',
           ['--root', mode === 'baseline' ? baseline : root, ...args],
           `codex-${name}-${mode}`,
+          mode === 'baseline' ? values['baseline-scheduler'] : null,
         ).cases[0]
       }
       const before = results.baseline.summary
@@ -66,6 +67,7 @@ for (const slots of [21, 60]) {
   }
 }
 const admission = {
+  ...(values['runtime-store'] && { runtime_store: 'postgres' }),
   cases,
   median_improvement: {
     cpu_pct: median(cases.map((item) => item.improvement.cpu_pct)),

@@ -307,7 +307,7 @@ export function evaluateClosedLoopAssertions(
   // 1. PG usage_logs completeness
   const missingRows = Math.max(0, expectedCompleted - actualUsageLogs)
   const extraRows = Math.max(0, actualUsageLogs - expectedCompleted)
-  const lossRate = expectedCompleted > 0 ? round6(missingRows / expectedCompleted) : 0
+  const lossRate = expectedCompleted > 0 ? missingRows / expectedCompleted : 0
   const usageLogsPassed = missingRows === 0 || lossRate <= maxLossRate
   if (!usageLogsPassed) {
     failures.push(
@@ -436,6 +436,7 @@ export async function verifyClosedLoop({
       activeRedis = ownedRedis
     }
 
+    const deadline = performance.now() + Number(drainTimeoutMs)
     const drain = await waitForDrain({
       pgClient: activePg,
       redisClient: activeRedis,
@@ -453,26 +454,27 @@ export async function verifyClosedLoop({
     // 1. PG usage_logs count & status breakdown
     let actualUsageLogs = 0
     const usageLogStatusBreakdown = {}
-    let apiKeyRows = []
-    let usageLogAggRows = []
+    let apiKeyBilling
+    const billingOptions = { costToleranceUsd, baselineByKey: baselineApiKeysByKey }
 
     if (activePg) {
       const whereClause = sinceIso ? 'WHERE created_at >= $1' : ''
       const params = sinceIso ? [sinceIso] : []
 
-      const [statusRes, keysRes, aggRes] = await Promise.all([
-        activePg.query(
-          `SELECT COALESCE(status, 0) AS status, COUNT(*)::bigint AS cnt FROM usage_logs ${whereClause} GROUP BY COALESCE(status, 0)`,
-          params,
-        ),
-        activePg.query(`
+      const readLedger = () =>
+        Promise.all([
+          activePg.query(
+            `SELECT COALESCE(status, 0) AS status, COUNT(*)::bigint AS cnt FROM usage_logs ${whereClause} GROUP BY COALESCE(status, 0)`,
+            params,
+          ),
+          activePg.query(`
           SELECT id, quota_requests_used, requests, tokens_in, tokens_out,
                  cache_read_tokens, cache_creation_tokens, quota_used
           FROM api_keys
           WHERE deleted_at IS NULL
         `),
-        activePg.query(
-          `
+          activePg.query(
+            `
           SELECT
             api_key_id,
             COUNT(*)::bigint AS total_logs,
@@ -486,25 +488,32 @@ export async function verifyClosedLoop({
           ${sinceIso ? 'WHERE api_key_id IS NOT NULL AND created_at >= $1' : 'WHERE api_key_id IS NOT NULL'}
           GROUP BY api_key_id
         `,
-          params,
-        ),
-      ])
+            params,
+          ),
+        ])
+
+      // API key usage and request logs flush independently. Keep the final
+      // status breakdown and billing totals from the same observation.
+      let statusRows
+      for (;;) {
+        const [statusRes, keysRes, aggRes] = await readLedger()
+        statusRows = statusRes?.rows || []
+        apiKeyBilling = reconcileApiKeyBilling(keysRes?.rows || [], aggRes?.rows || [], billingOptions)
+        const remaining = deadline - performance.now()
+        if (apiKeyBilling.passed || !(remaining > 0)) break
+        await sleep(Math.min(remaining, Math.max(1, pollIntervalMs)))
+      }
 
       let totalRowsInScope = 0
-      for (const row of statusRes?.rows || []) {
+      for (const row of statusRows) {
         const cnt = num(row.cnt)
         totalRowsInScope += cnt
         usageLogStatusBreakdown[String(row.status)] = cnt
       }
       actualUsageLogs = sinceIso ? totalRowsInScope : Math.max(0, totalRowsInScope - baselineUsageLogCount)
-      apiKeyRows = keysRes?.rows || []
-      usageLogAggRows = aggRes?.rows || []
+    } else {
+      apiKeyBilling = reconcileApiKeyBilling([], [], billingOptions)
     }
-
-    const apiKeyBilling = reconcileApiKeyBilling(apiKeyRows, usageLogAggRows, {
-      costToleranceUsd,
-      baselineByKey: baselineApiKeysByKey,
-    })
 
     // 3. PgLogWriter stats
     const writerInfo = await fetchPgLogWriterAggregate(sutUrls, adminCookie, { fetchImpl })

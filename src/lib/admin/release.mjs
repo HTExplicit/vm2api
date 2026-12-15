@@ -25,7 +25,7 @@ export const SQLITE_LAST_TAG = 'v1.5.160'
 
 const DEFAULT_CACHE_MS = 5 * 60 * 1000
 const GITHUB_TIMEOUT_MS = 8000
-const releaseCache = { at: 0, value: null, error: null }
+let releaseCache = { release: null }
 
 export function projectRoot(explicit) {
   return explicit || process.env.KIN_PROJECT_ROOT || process.env.VM2API_HOST_ROOT || MODULE_PROJECT
@@ -148,25 +148,12 @@ export function parseChangelog(markdown) {
     const nl = part.indexOf('\n')
     const heading = (nl === -1 ? part : part.slice(0, nl)).trim()
     const body = (nl === -1 ? '' : part.slice(nl + 1)).trim()
-    if (/^unreleased$/i.test(heading)) {
-      entries.push({
-        version: 'unreleased',
-        tag: null,
-        date: null,
-        heading,
-        title: firstParagraph(body),
-        body,
-        bullets: bulletsOf(body),
-        needs_wrap_cli_sync: /wrap-cli\/sync/i.test(body),
-      })
-      continue
-    }
     const m = heading.match(/^v?(\d+\.\d+\.\d+)\s*[—–-]\s*(\d{4}-\d{2}-\d{2})?/)
-    if (!m) continue
+    if (!m && !/^unreleased$/i.test(heading)) continue
     entries.push({
-      version: m[1],
-      tag: `v${m[1]}`,
-      date: m[2] || null,
+      version: m?.[1] || 'unreleased',
+      tag: m ? `v${m[1]}` : null,
+      date: m?.[2] || null,
       heading,
       title: firstParagraph(body),
       body,
@@ -177,17 +164,31 @@ export function parseChangelog(markdown) {
   return entries
 }
 
-export function loadChangelog(root = projectRoot()) {
-  const candidates = [path.join(root, 'CHANGELOG.md'), path.join(MODULE_PROJECT, 'CHANGELOG.md')]
-  for (const file of candidates) {
+// Compare the bytes, including for same-size rewrites with restored timestamps.
+// Retain one parsed document and never expose its mutable rows to callers.
+let lastChangelog
+
+function changelogRows(root, current) {
+  for (const dir of new Set([root, MODULE_PROJECT])) {
     try {
-      if (!fs.existsSync(file)) continue
-      return parseChangelog(fs.readFileSync(file, 'utf8'))
+      const bytes = fs.readFileSync(path.join(dir, 'CHANGELOG.md'))
+      if (!lastChangelog?.bytes.equals(bytes)) lastChangelog = { bytes, all: parseChangelog(bytes) }
+      const log = lastChangelog
+      if (current !== undefined && log.current !== current) {
+        log.newer = changelogSince(log.all, current)
+        log.current = current
+      }
+      const rows = current === undefined ? log.all : log.newer
+      return rows.map((row) => ({ ...row, bullets: row.bullets.slice() }))
     } catch {
-      // try next
+      // Try the packaged changelog if the project copy cannot be read.
     }
   }
   return []
+}
+
+export function loadChangelog(root = projectRoot()) {
+  return changelogRows(root)
 }
 
 export function changelogSince(entries, currentVersion) {
@@ -242,10 +243,6 @@ export function githubApiHeaders(accept = 'application/vnd.github+json') {
   return headers
 }
 
-function githubHeaders() {
-  return githubApiHeaders()
-}
-
 export function publicRelease(payload) {
   if (!payload || typeof payload !== 'object') return null
   const tag = payload.tag_name || payload.tag || ''
@@ -261,54 +258,66 @@ export function publicRelease(payload) {
   }
 }
 
+// A forced refresh can bypass the successful value's TTL, but it must not
+// bypass a server's retry time. An ordinary permission failure is not a limit.
+function retryAt(res, now) {
+  if (res.status !== 429 && res.status !== 403) return 0
+  const get = (name) => String(res.headers?.get?.(name) ?? '').trim()
+  const retry = get('retry-after')
+  const exhausted = get('x-ratelimit-remaining') === '0'
+  const reset = exhausted ? get('x-ratelimit-reset') : ''
+  const at = now()
+  const until = /^\d+$/.test(retry) ? at + Number(retry) * 1000 : Date.parse(retry)
+  const end = /^\d+$/.test(reset) ? Number(reset) * 1000 : NaN
+  const deadlines = [until, end].filter((ts) => Number.isSafeInteger(ts) && ts >= at)
+  if (deadlines.length) return Math.max(...deadlines)
+  return res.status === 429 || exhausted ? at + 60_000 : 0
+}
+
+async function requestRelease(fetchImpl, now) {
+  if (!fetchImpl) return { error: 'fetch_unavailable' }
+  try {
+    const res = await fetchImpl(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+      headers: githubApiHeaders(),
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    })
+    if (!res.ok) {
+      res.body?.cancel?.()?.catch?.(() => {})
+      return { error: `github_http_${res.status}`, retryAt: retryAt(res, now) }
+    }
+    const release = publicRelease(await res.json())
+    return release ? { release } : { error: 'github_empty' }
+  } catch (err) {
+    return { error: String(err?.message || err || 'github_unreachable') }
+  }
+}
+
 export async function fetchLatestRelease({
   fetchImpl = globalThis.fetch,
   now = Date.now,
   cacheMs = DEFAULT_CACHE_MS,
 } = {}) {
-  const ts = now()
-  if (releaseCache.value && !releaseCache.error && ts - releaseCache.at < cacheMs) {
-    return { release: releaseCache.value, error: null, cached: true }
+  const at = now()
+  const prev = releaseCache
+  if (at < prev.retryAt || (prev.release && !prev.error && at >= prev.at && at - prev.at < cacheMs)) {
+    return { release: prev.release, error: prev.error, cached: true }
   }
-  if (!fetchImpl) {
-    releaseCache.at = 0
-    releaseCache.error = 'fetch_unavailable'
-    return { release: releaseCache.value, error: 'fetch_unavailable', cached: false }
-  }
-  try {
-    const res = await fetchImpl(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
-      headers: githubHeaders(),
-      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+  if (prev.pending && prev.fetchImpl === fetchImpl) return prev.pending
+  // Publish ownership before invoking the transport. Clearing the cache or
+  // starting a different transport detaches this result from later readers.
+  const owner = { ...prev, fetchImpl }
+  releaseCache = owner
+  owner.pending = Promise.resolve()
+    .then(() => requestRelease(fetchImpl, now))
+    .then(({ release = prev.release, error = null, retryAt = 0 }) => {
+      if (releaseCache === owner) releaseCache = { at, release, error, retryAt }
+      return { release, error, cached: false }
     })
-    if (!res.ok) {
-      const error = `github_http_${res.status}`
-      releaseCache.at = 0
-      releaseCache.error = error
-      return { release: releaseCache.value, error, cached: false }
-    }
-    const release = publicRelease(await res.json())
-    if (!release) {
-      const error = 'github_empty'
-      releaseCache.at = 0
-      releaseCache.error = error
-      return { release: releaseCache.value, error, cached: false }
-    }
-    releaseCache.at = ts
-    releaseCache.value = release
-    releaseCache.error = null
-    return { release, error: null, cached: false }
-  } catch (err) {
-    const error = String(err?.message || err || 'github_unreachable')
-    releaseCache.at = 0
-    releaseCache.error = error
-    return { release: releaseCache.value, error, cached: false }
-  }
+  return owner.pending
 }
 
 export function clearReleaseCache() {
-  releaseCache.at = 0
-  releaseCache.value = null
-  releaseCache.error = null
+  releaseCache = { release: null }
 }
 
 export async function buildUpdateStatus({
@@ -323,10 +332,9 @@ export async function buildUpdateStatus({
 } = {}) {
   const project = projectRoot(root)
   const current = currentVersion || readLocalVersion(project)
-  const entries = loadChangelog(project)
+  const newer = changelogRows(project, current)
   const remote = await fetchLatestRelease({ fetchImpl, now, cacheMs })
   const latest = remote.error ? null : remote.release?.version || null
-  const newer = changelogSince(entries, current)
   const updateAvailable = latest ? compareSemver(latest, current) > 0 : null
   const needsWrap = newer.some((entry) => entry.needs_wrap_cli_sync)
   const normalizedEngine = String(dbEngine || 'sqlite').toLowerCase()

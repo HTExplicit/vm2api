@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   IntraTierStrategy,
@@ -44,6 +44,7 @@ import {
   updateSchedulerPool,
 } from './api'
 import {
+  defaultSessionQueueTimeoutMs,
   INTRA_TIER_STRATEGY_LABELS,
   isPromptLockedProvider,
   MACHINE_TTL_MAX_SECONDS,
@@ -69,6 +70,7 @@ import {
   schedulerStickyQueryOptions,
 } from './queries'
 import { TtlDurationInput } from './ttl-input'
+import { usePoolPolicyDraft } from './use-pool-policy-draft'
 
 const OVERFLOW_OPTIONS: Array<{
   value: SessionOverflowPolicy
@@ -102,64 +104,51 @@ export function PoolStickyTab({
   allPools: SchedulerPool[]
 }) {
   const qc = useQueryClient()
-  const [machineEnabled, setMachineEnabled] = useState(
-    pool.machine_sticky_enabled
+  const defaultTimeout = defaultSessionQueueTimeoutMs(pool.provider_scope)
+  const incoming = useMemo(
+    () => ({
+      machineEnabled: pool.machine_sticky_enabled,
+      machineTtl: pool.machine_ttl_seconds,
+      sessionEnabled: pool.session_sticky_enabled,
+      sessionTtl: pool.session_ttl_seconds,
+      overflowPolicy: pool.session_overflow_policy,
+      busyWaitMs: pool.session_busy_wait_ms,
+      sessionQueueMax: pool.session_queue_max,
+      sessionQueueTimeoutMs: pool.session_queue_timeout_ms ?? defaultTimeout,
+      queueWaitMs: pool.queue_wait_ms,
+      queueMax: pool.queue_max,
+      strategy: pool.intra_tier_strategy,
+      idleFirstWindowInput: String(
+        pool.unbound_idle_first_window_seconds ?? ''
+      ),
+      fallbackPoolId: pool.fallback_pool_id || '',
+      allowCrossPrompt: pool.allow_cross_prompt_fallback,
+    }),
+    [pool, defaultTimeout]
   )
-  const [machineTtl, setMachineTtl] = useState(pool.machine_ttl_seconds)
-  const [sessionEnabled, setSessionEnabled] = useState(
-    pool.session_sticky_enabled
-  )
-  const [sessionTtl, setSessionTtl] = useState(pool.session_ttl_seconds)
-  const [overflowPolicy, setOverflowPolicy] = useState<SessionOverflowPolicy>(
-    pool.session_overflow_policy
-  )
-  const [busyWaitMs, setBusyWaitMs] = useState(pool.session_busy_wait_ms)
-  const [sessionQueueMax, setSessionQueueMax] = useState(pool.session_queue_max)
-  const [sessionQueueTimeoutMs, setSessionQueueTimeoutMs] = useState(
-    pool.session_queue_timeout_ms
-  )
-  const [queueWaitMs, setQueueWaitMs] = useState(pool.queue_wait_ms)
-  const [queueMax, setQueueMax] = useState(pool.queue_max)
-  const [strategy, setStrategy] = useState<IntraTierStrategy>(
-    pool.intra_tier_strategy
-  )
-  const [idleFirstWindowInput, setIdleFirstWindowInput] = useState<string>(
-    () =>
-      pool.unbound_idle_first_window_seconds == null
-        ? ''
-        : String(pool.unbound_idle_first_window_seconds)
-  )
-  const [fallbackPoolId, setFallbackPoolId] = useState<string>(
-    pool.fallback_pool_id || ''
-  )
-  const [allowCrossPrompt, setAllowCrossPrompt] = useState(
-    pool.allow_cross_prompt_fallback
-  )
+  const [draft, setField] = usePoolPolicyDraft(incoming, 'overflowPolicy', [
+    'busyWaitMs',
+  ])
+  const {
+    machineEnabled,
+    machineTtl,
+    sessionEnabled,
+    sessionTtl,
+    overflowPolicy,
+    busyWaitMs,
+    sessionQueueMax,
+    sessionQueueTimeoutMs,
+    queueWaitMs,
+    queueMax,
+    strategy,
+    idleFirstWindowInput,
+    fallbackPoolId,
+    allowCrossPrompt,
+  } = draft
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false)
   const [stickyKindFilter, setStickyKindFilter] = useState<
     'all' | 'machine' | 'session'
   >('all')
-
-  useEffect(() => {
-    setMachineEnabled(pool.machine_sticky_enabled)
-    setMachineTtl(pool.machine_ttl_seconds)
-    setSessionEnabled(pool.session_sticky_enabled)
-    setSessionTtl(pool.session_ttl_seconds)
-    setOverflowPolicy(pool.session_overflow_policy)
-    setBusyWaitMs(pool.session_busy_wait_ms)
-    setSessionQueueMax(pool.session_queue_max)
-    setSessionQueueTimeoutMs(pool.session_queue_timeout_ms)
-    setQueueWaitMs(pool.queue_wait_ms)
-    setQueueMax(pool.queue_max)
-    setStrategy(pool.intra_tier_strategy)
-    setIdleFirstWindowInput(
-      pool.unbound_idle_first_window_seconds == null
-        ? ''
-        : String(pool.unbound_idle_first_window_seconds)
-    )
-    setFallbackPoolId(pool.fallback_pool_id || '')
-    setAllowCrossPrompt(pool.allow_cross_prompt_fallback)
-  }, [pool])
 
   const stickyQ = useQuery({
     ...schedulerStickyQueryOptions({
@@ -264,7 +253,7 @@ export function PoolStickyTab({
     (overflowPolicy === 'spill_immediately' ? 0 : busyWaitMs) !==
       pool.session_busy_wait_ms ||
     sessionQueueMax !== pool.session_queue_max ||
-    sessionQueueTimeoutMs !== pool.session_queue_timeout_ms ||
+    sessionQueueTimeoutMs !== incoming.sessionQueueTimeoutMs ||
     queueWaitMs !== pool.queue_wait_ms ||
     queueMax !== pool.queue_max ||
     strategy !== pool.intra_tier_strategy ||
@@ -295,7 +284,7 @@ export function PoolStickyTab({
             <Switch
               id='pool-machine-sticky'
               checked={machineEnabled}
-              onCheckedChange={setMachineEnabled}
+              onCheckedChange={(value) => setField('machineEnabled', value)}
             />
           </div>
           <div className='space-y-1.5'>
@@ -309,7 +298,7 @@ export function PoolStickyTab({
               preferredUnit='days'
               presets={[86400, 259200, 604800, 1209600, 2592000]}
               disabled={!machineEnabled}
-              onChange={setMachineTtl}
+              onChange={(value) => setField('machineTtl', value)}
             />
           </div>
           <div className='border-t pt-3'>
@@ -339,7 +328,7 @@ export function PoolStickyTab({
             <Switch
               id='pool-session-sticky'
               checked={sessionEnabled}
-              onCheckedChange={setSessionEnabled}
+              onCheckedChange={(value) => setField('sessionEnabled', value)}
             />
           </div>
           <div className='space-y-1.5'>
@@ -353,7 +342,7 @@ export function PoolStickyTab({
               preferredUnit='hours'
               presets={[3600, 21600, 86400, 259200, 604800]}
               disabled={!sessionEnabled}
-              onChange={setSessionTtl}
+              onChange={(value) => setField('sessionTtl', value)}
             />
           </div>
         </div>
@@ -384,9 +373,10 @@ export function PoolStickyTab({
                 role='radio'
                 aria-checked={active}
                 onClick={() => {
-                  setOverflowPolicy(opt.value)
-                  if (opt.value === 'spill_immediately') setBusyWaitMs(0)
-                  else if (busyWaitMs === 0) setBusyWaitMs(3000)
+                  setField('overflowPolicy', opt.value)
+                  if (opt.value === 'spill_immediately')
+                    setField('busyWaitMs', 0)
+                  else if (busyWaitMs === 0) setField('busyWaitMs', 3000)
                 }}
                 className={cn(
                   'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors',
@@ -424,7 +414,8 @@ export function PoolStickyTab({
             disabled={overflowPolicy === 'spill_immediately'}
             value={overflowPolicy === 'spill_immediately' ? 0 : busyWaitMs}
             onChange={(e) =>
-              setBusyWaitMs(
+              setField(
+                'busyWaitMs',
                 Math.min(
                   SESSION_BUSY_WAIT_MAX_MS,
                   Math.max(0, Number(e.target.value) || 0)
@@ -482,7 +473,8 @@ export function PoolStickyTab({
               max={SESSION_QUEUE_MAX_LIMIT}
               value={sessionQueueMax}
               onChange={(e) =>
-                setSessionQueueMax(
+                setField(
+                  'sessionQueueMax',
                   Math.min(
                     SESSION_QUEUE_MAX_LIMIT,
                     Math.max(SESSION_QUEUE_MAX_MIN, Number(e.target.value) || 1)
@@ -495,7 +487,7 @@ export function PoolStickyTab({
           <div className='space-y-1.5'>
             <Label htmlFor='pool-session-queue-timeout' className='text-xs'>
               单会话最长等待超时 session_queue_timeout_ms（1000–300000，默认
-              60000ms）
+              {defaultTimeout}ms）
             </Label>
             <Input
               id='pool-session-queue-timeout'
@@ -505,12 +497,13 @@ export function PoolStickyTab({
               step={1000}
               value={sessionQueueTimeoutMs}
               onChange={(e) =>
-                setSessionQueueTimeoutMs(
+                setField(
+                  'sessionQueueTimeoutMs',
                   Math.min(
                     SESSION_QUEUE_TIMEOUT_MAX_MS,
                     Math.max(
                       SESSION_QUEUE_TIMEOUT_MIN_MS,
-                      Number(e.target.value) || 60000
+                      Number(e.target.value) || defaultTimeout
                     )
                   )
                 )
@@ -533,7 +526,9 @@ export function PoolStickyTab({
             </Label>
             <Select
               value={strategy}
-              onValueChange={(v) => setStrategy(v as IntraTierStrategy)}
+              onValueChange={(v) =>
+                setField('strategy', v as IntraTierStrategy)
+              }
             >
               <SelectTrigger id='pool-intra-strategy' className='h-8 text-xs'>
                 <SelectValue />
@@ -567,7 +562,8 @@ export function PoolStickyTab({
               step={1000}
               value={queueWaitMs}
               onChange={(e) =>
-                setQueueWaitMs(
+                setField(
+                  'queueWaitMs',
                   Math.min(
                     POOL_QUEUE_WAIT_MAX_MS,
                     Math.max(
@@ -591,7 +587,8 @@ export function PoolStickyTab({
               max={POOL_QUEUE_MAX_LIMIT}
               value={queueMax}
               onChange={(e) =>
-                setQueueMax(
+                setField(
+                  'queueMax',
                   Math.min(
                     POOL_QUEUE_MAX_LIMIT,
                     Math.max(POOL_QUEUE_MAX_MIN, Number(e.target.value) || 50)
@@ -618,7 +615,9 @@ export function PoolStickyTab({
                 step={60}
                 placeholder='留空跟随全局（Claude/混合池默认 300）'
                 value={idleFirstWindowInput}
-                onChange={(e) => setIdleFirstWindowInput(e.target.value)}
+                onChange={(e) =>
+                  setField('idleFirstWindowInput', e.target.value)
+                }
                 className='h-8 max-w-60 font-mono text-xs tabular-nums'
               />
               {idleFirstWindowInput !== '' ? (
@@ -627,7 +626,7 @@ export function PoolStickyTab({
                   variant='ghost'
                   size='sm'
                   className='h-8 text-xs'
-                  onClick={() => setIdleFirstWindowInput('')}
+                  onClick={() => setField('idleFirstWindowInput', '')}
                 >
                   恢复跟随全局
                 </Button>
@@ -645,7 +644,7 @@ export function PoolStickyTab({
               <Select
                 value={fallbackPoolId || '__none__'}
                 onValueChange={(v) =>
-                  setFallbackPoolId(v === '__none__' ? '' : v)
+                  setField('fallbackPoolId', v === '__none__' ? '' : v)
                 }
               >
                 <SelectTrigger
@@ -671,7 +670,9 @@ export function PoolStickyTab({
                 <label className='flex cursor-pointer items-center gap-2 text-xs'>
                   <Checkbox
                     checked={allowCrossPrompt}
-                    onCheckedChange={(v) => setAllowCrossPrompt(v === true)}
+                    onCheckedChange={(v) =>
+                      setField('allowCrossPrompt', v === true)
+                    }
                   />
                   允许跨不同 System Prompt 模式 Fallback（默认禁止）
                 </label>

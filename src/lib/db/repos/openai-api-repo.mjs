@@ -1,39 +1,49 @@
+import { upsertTimestampedRow } from '../timestamped-row.mjs'
 import { getDb, withTransaction } from '../database.mjs'
 import { maybeDecrypt } from '../secure.mjs'
+import { matchesApiKeyOwner } from '../../openai-api/key-state.mjs'
 
-const ACCOUNT_FIELDS = {
-  vm_id: 'vm_id',
-  organization_id: 'organization_id',
-  key_id: 'key_id',
-  enabled: 'enabled',
-  claim_status: 'claim_status',
-  ineligibility_reason: 'ineligibility_reason',
-  operation_id: 'operation_id',
-  destination_account_id: 'destination_account_id',
-  offer: 'offer_json',
-  offer_checked_at: 'offer_checked_at',
-  link_checked_at: 'link_checked_at',
-  benefit: 'benefit_json',
-  destinations: 'destinations_json',
-  delivery: 'delivery_json',
-  setup_status: 'setup_status',
-  last_error: 'last_error',
-  call_error: 'call_error_json',
-}
-const ORG_FIELDS = {
-  display_name: 'display_name',
-  project_id: 'project_id',
-  endpoint_id: 'endpoint_id',
-  balance: 'balance',
-  paid_balance: 'paid_balance',
-  grants: 'grants_json',
-  next_expiring_amount: 'next_expiring_amount',
-  next_expiring_at: 'next_expiring_at',
-  balance_checked_at: 'balance_checked_at',
-  balance_error: 'balance_error',
-}
 const JSON_FIELDS = new Set(['offer', 'benefit', 'destinations', 'delivery', 'grants', 'call_error'])
 const MONEY_FIELDS = new Set(['balance', 'paid_balance', 'next_expiring_amount'])
+
+function columns(...keys) {
+  return Object.fromEntries(keys.map((key) => [key, JSON_FIELDS.has(key) ? key + '_json' : key]))
+}
+
+const ACCOUNT_FIELDS = columns(
+  'vm_id',
+  'organization_id',
+  'key_id',
+  'enabled',
+  'claim_status',
+  'ineligibility_reason',
+  'operation_id',
+  'destination_account_id',
+  'offer',
+  'offer_checked_at',
+  'link_checked_at',
+  'benefit',
+  'destinations',
+  'delivery',
+  'setup_status',
+  'last_error',
+  'call_error',
+)
+const ORG_FIELDS = columns(
+  'display_name',
+  'project_id',
+  'endpoint_id',
+  'balance',
+  'paid_balance',
+  'grants',
+  'next_expiring_amount',
+  'next_expiring_at',
+  'balance_checked_at',
+  'balance_error',
+)
+
+// The field mapping is immutable within this module. Reuse it for every account row.
+const accountColumns = Object.entries(ACCOUNT_FIELDS)
 
 function encode(key, value) {
   if (key === 'enabled') return value ? 1 : 0
@@ -48,10 +58,14 @@ function orgRow(row) {
   return { ...value, grants: grants_json == null ? [] : JSON.parse(grants_json) }
 }
 
+function keyRow(row) {
+  return row ? { ...row, api_key: maybeDecrypt(row.api_key), disabled: !!row.disabled } : null
+}
+
 function accountRow(row) {
   if (!row) return null
   const value = { account_id: row.account_id, created_at: row.created_at, updated_at: row.updated_at }
-  for (const [key, column] of Object.entries(ACCOUNT_FIELDS)) {
+  for (const [key, column] of accountColumns) {
     if (key === 'enabled') value[key] = !!row[column]
     else if (JSON_FIELDS.has(key)) value[key] = row[column] == null ? null : JSON.parse(row[column])
     else value[key] = row[column]
@@ -97,14 +111,85 @@ export class OpenaiApiRepo {
     return this._listAccounts.all().map(accountRow)
   }
 
+  // Only scheduling metadata crosses the synchronous bridge. Pending observations
+  // are independent of the balance switch, including for disabled accounts.
+  listRefreshCandidates(includeBalance) {
+    return this.db
+      .prepare(`
+      SELECT a.account_id, a.vm_id, a.organization_id, a.key_id, a.enabled, a.setup_status,
+             a.claim_status, a.operation_id, COALESCE(NULLIF(o.balance_checked_at, ''), o.updated_at) AS checked_at
+      FROM openai_api_accounts a LEFT JOIN openai_api_orgs o ON o.organization_id = a.organization_id
+      WHERE (a.claim_status = 'pending' AND a.operation_id <> '')
+         OR (? = 1 AND a.enabled <> 0 AND a.key_id <> '' AND a.organization_id <> '' AND a.setup_status <> 'needs_login')
+      ORDER BY a.created_at, a.account_id
+    `)
+      .all(includeBalance ? 1 : 0)
+  }
+
   listOrgs() {
     return this._listOrgs.all().map(orgRow)
   }
 
   getKey(keyId) {
     if (!keyId) return null
-    const row = this._getKey.get(keyId)
-    return row ? { ...row, api_key: maybeDecrypt(row.api_key), disabled: !!row.disabled } : null
+    return keyRow(this._getKey.get(keyId))
+  }
+
+  listMetadata(slots, bindings) {
+    const orgs = new Map()
+    const orgIds = [...new Set(bindings.map((b) => b?.record?.organization_id).filter(Boolean))]
+    if (orgIds.length) {
+      const placeholders = orgIds.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(`SELECT * FROM openai_api_orgs WHERE organization_id IN (${placeholders})`)
+        .all(...orgIds)
+      for (const row of rows) orgs.set(row.organization_id, row)
+    }
+
+    // Match all three identity fields before reading related endpoint flags or billing data.
+    const wanted = bindings.flatMap((b, i) => (b?.record?.key_id ? [[b.record.key_id, slots[i].id, b.accountId]] : []))
+    const selected = new Map()
+    if (wanted.length) {
+      const values = wanted.map(() => '(?,?,?)').join(',')
+      const rows = this.db
+        .prepare(`WITH wanted(key_id, slot_id, account_id) AS (VALUES ${values})
+        SELECT k.id, k.source_vm_id, k.source_account_id, k.api_key, k.disabled, k.cooldown_until, k.endpoint_id,
+          e.id AS found_endpoint, e.disabled AS endpoint_disabled, e.disable_cooling,
+          p.account_id AS billing_owner, p.billing_session_enc
+        FROM api_endpoint_keys k JOIN wanted w
+          ON k.id = w.key_id AND k.source_vm_id = w.slot_id AND k.source_account_id = w.account_id
+        LEFT JOIN api_endpoints e ON e.id = k.endpoint_id
+        LEFT JOIN slot_browser_profiles p ON p.vm_id = w.slot_id`)
+        .all(...wanted.flat())
+      for (const {
+        found_endpoint,
+        endpoint_disabled,
+        disable_cooling,
+        billing_owner,
+        billing_session_enc,
+        ...key
+      } of rows) {
+        selected.set(key.id, {
+          key: keyRow(key),
+          readEndpoint: () =>
+            found_endpoint == null ? null : { disabled: !!endpoint_disabled, disable_cooling: !!disable_cooling },
+          readBilling: () => ({
+            account_id: billing_owner,
+            billing_session: billing_session_enc == null ? null : JSON.parse(maybeDecrypt(billing_session_enc)),
+          }),
+        })
+      }
+    }
+    return bindings.map((context, i) => {
+      const entry = selected.get(context?.record?.key_id)
+      // Another requested slot can select the same key ID.
+      const owned = matchesApiKeyOwner(entry?.key, slots[i].id, context?.accountId) ? entry : null
+      return {
+        details: { context, org: orgRow(orgs.get(context?.record?.organization_id)), key: owned?.key },
+        readEndpoint: owned?.readEndpoint,
+        readBilling: owned?.readBilling,
+      }
+    })
   }
 
   /** Detach one local credential, keeping the account's claim and organization history. */
@@ -168,12 +253,6 @@ export class OpenaiApiRepo {
     const entries = Object.keys(fields)
       .filter((key) => Object.hasOwn(patch, key) && patch[key] !== undefined)
       .map((key) => [fields[key], encode(key, patch[key])])
-    const stamp = new Date().toISOString()
-    const columns = [idColumn, ...entries.map(([column]) => column), 'created_at', 'updated_at']
-    const updates = [...entries.map(([column]) => `${column} = excluded.${column}`), 'updated_at = excluded.updated_at']
-    this.db
-      .prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})
-        ON CONFLICT(${idColumn}) DO UPDATE SET ${updates.join(', ')}`)
-      .run(id, ...entries.map(([, value]) => value), stamp, stamp)
+    upsertTimestampedRow(this.db, table, idColumn, id, entries)
   }
 }

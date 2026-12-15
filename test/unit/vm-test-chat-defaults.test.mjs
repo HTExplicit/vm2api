@@ -3,18 +3,16 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { readVmTestChatDefaults, resolveVmTestChatPrompt } from '../../src/lib/admin/vm-test-chat-defaults.mjs'
 
 test('test-chat defaults persist the original text, validate the limit, and keep read/write permissions', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-test-chat-defaults-'))
-  t.after(() => {
-    closeDatabase()
-    fs.rmSync(root, { recursive: true, force: true })
-  })
-  openDatabase({ dataDir: root })
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  const pg = await openTestDatabase({ prefix: 'chat_defaults', global: true })
+  t.after(pg.close)
   const settings = new SettingsRepo()
   settings.set('vm_test_schedule:vm-existing', { prompt: 'scheduled original', enabled: false })
   const call = async (role, method, body) => {

@@ -1,0 +1,61 @@
+; Model an ordered search among the supported providers. A positive rank
+; means a matching candidate. Rank zero means no exact candidate anywhere.
+; Exact ranks include overrides, snapshot entries and built-in entries.
+; Only a valid provider wildcard can produce a price after that search fails.
+(set-logic QF_LIA)
+(declare-const exact Int)
+(declare-const wildcard Int)
+(declare-const candidates Bool)
+(declare-const overrideMatch Bool)
+(declare-const snapshotMatch Bool)
+(declare-const builtinMatch Bool)
+(assert (and (<= 0 exact 3) (<= 0 wildcard 3)))
+(assert (=> (not candidates) (= exact 0)))
+(define-fun oldMatch () Bool (or overrideMatch (and (not overrideMatch) (or overrideMatch snapshotMatch builtinMatch))))
+(define-fun newMatch () Bool (or overrideMatch snapshotMatch builtinMatch))
+(define-fun oldChoice () Int (ite (> exact 0) exact (ite candidates wildcard 0)))
+(define-fun newChoice () Int (ite (> exact 0) exact (ite (and candidates (> wildcard 0)) wildcard 0)))
+
+(echo "01 Dropping the repeated exact override probe preserves membership")
+(push)
+(assert (distinct oldMatch newMatch))
+(check-sat)
+(pop)
+
+(echo "02 Filtering impossible provider fallbacks preserves resolution")
+(push)
+(assert (distinct newChoice oldChoice))
+(check-sat)
+(pop)
+
+(echo "03 An earlier wildcard cannot hide a later exact match")
+(push)
+(assert (and (> exact 0) (< 0 wildcard exact) (distinct newChoice exact)))
+(check-sat)
+(pop)
+
+(echo "04 An empty candidate list never binds a provider wildcard")
+(push)
+(assert (and (not candidates) (distinct newChoice 0)))
+(check-sat)
+(pop)
+
+(echo "05 An unknown model without an override stays unpriced")
+(push)
+(assert (and (= exact 0) (= wildcard 0) (distinct newChoice 0)))
+(check-sat)
+(pop)
+
+(echo "06 Discarding all fallbacks loses a configured wildcard")
+(push)
+(assert (and candidates (= exact 0) (= wildcard 1) (distinct newChoice 0)))
+(check-sat)
+(get-value (exact wildcard newChoice))
+(pop)
+
+(echo "07 Trying a wildcard first can price the wrong provider")
+(push)
+(assert (and candidates (= exact 2) (= wildcard 1) (distinct newChoice wildcard)))
+(check-sat)
+(get-value (exact wildcard newChoice))
+(pop)

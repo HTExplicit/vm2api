@@ -1,0 +1,92 @@
+; A connection holds distinct response IDs ordered by the time of their last
+; accepted write. Sizes are the measured UTF-8 envelope sizes. Reads return
+; newly decoded values. JSON encoding and the database-free WS protocol are
+; exercised by the executable properties, not modeled as arithmetic here.
+(set-logic ALL)
+(declare-const cap Int)(declare-const slots Int)(declare-const bytes Int)
+(declare-const count Int)(declare-const previous Int)(declare-const incoming Int)
+(declare-const exists Bool)
+(assert (and (>= cap 0) (>= slots 0) (<= 0 count) (<= count slots) (<= 0 bytes) (<= bytes cap)
+             (> incoming 0) (ite exists (and (> count 0) (> previous 0) (<= previous bytes)) (= previous 0))))
+; Removing the only old entry, or starting empty, leaves zero retained bytes.
+(assert (=> (= count (ite exists 1 0)) (= bytes previous)))
+(define-fun accepts () Bool (and (>= slots 1) (<= incoming cap)))
+(define-fun pending-bytes () Int (+ (- bytes previous) incoming))
+(define-fun pending-count () Int (+ (- count (ite exists 1 0)) 1))
+(define-fun over ((n Int) (b Int)) Bool (or (> n slots) (> b cap)))
+
+(echo "An accepted newest response always fits if all older responses have been evicted")
+(push)(assert accepts)(assert (over 1 incoming))(check-sat)(pop)
+(echo "If pending exceeds either limit, the excess cannot come exclusively from the newest entry")
+(push)(assert accepts)(assert (over pending-count pending-bytes))
+(assert (<= pending-count 1))(check-sat)(pop)
+(echo "One FIFO removal decreases both ranks, preserves the newest, and cannot undercount its bytes")
+(declare-const rest Int)(declare-const oldest Int)(declare-const n Int)
+(push)(assert (and accepts (>= n 2) (>= rest 0) (> oldest 0)))
+(define-fun before () Int (+ incoming rest oldest))
+(assert (or (>= (- before oldest) before) (< (- before oldest) incoming) (>= (- n 1) n)))
+(check-sat)(pop)
+
+(define-sort Versions () (Array String Int))
+(declare-const order Versions)(declare-const clock Int)(declare-const id String)
+(declare-const left String)(declare-const right String)
+(define-fun write-order () Versions (ite accepts (store order id (+ clock 1)) order))
+(echo "A rejected replacement changes no other entry and leaves its previous ordinal and size in force")
+(push)(assert (not accepts))
+(assert (or (distinct write-order order) (distinct (ite accepts pending-bytes bytes) bytes)))
+(check-sat)(pop)
+(echo "On a successful overwrite the rewritten key follows every surviving older key")
+(push)(assert accepts)(assert (distinct id left))(assert (<= (select order left) clock))
+(assert (<= (select write-order id) (select write-order left)))(check-sat)(pop)
+(echo "The relative order of two unrelated responses survives replacement")
+(push)(assert (and (distinct left id) (distinct right id)))
+(assert (distinct (< (select order left) (select order right))
+                  (< (select write-order left) (select write-order right))))(check-sat)(pop)
+(echo "Removing a response before checking an oversized replacement can discard usable history")
+(push)(assert exists)(assert (> incoming cap))(assert (>= slots 1))
+(assert (> bytes (- bytes previous)))(check-sat)(get-value (cap slots bytes previous incoming))(pop)
+(echo "Promoting a response on read can change which intact response is evicted next")
+(push)(assert (distinct left right))(assert (= (select order left) 0))(assert (= (select order right) 1))
+(assert (< (select order left) (select order right)))
+(assert (> (select (store order left 2) left) (select (store order left 2) right)))
+(check-sat)(get-value (left right))(pop)
+
+(declare-const arena (Array Int Int))(declare-const cached Int)(declare-const decoded Int)(declare-const edit Int)
+(echo "Mutating a separately decoded object preserves the retained value")
+(push)(assert (distinct cached decoded))(assert (distinct (select (store arena decoded edit) cached) (select arena cached)))
+(check-sat)(pop)
+(echo "With an aliased return, editing the returned history can alter the next continuation")
+(push)(assert (= cached decoded))(assert (distinct edit (select arena cached)))
+(assert (distinct (select (store arena decoded edit) cached) (select arena cached)))
+(check-sat)(get-value (cached decoded edit))(pop)
+
+(declare-const prefix Int)(declare-const a Int)(declare-const b Int)
+(echo "Adding a common terminal prefix preserves the strict order of local tool indices")
+(push)(assert (and (>= prefix 0) (>= a 0) (< a b)))(assert (>= (+ prefix a) (+ prefix b)))(check-sat)(pop)
+(echo "Applying a tool-only prefix to an already absolute index moves the item")
+(push)(assert (and (> prefix 0) (>= a 0)))(assert (distinct (+ prefix a) a))
+(check-sat)(get-value (prefix a))(pop)
+
+; Partition the code units in the ID and scalar input between their JSON
+; representations. Supplementary scalars consume two UTF-16 units. Lone
+; surrogates and control characters with a Unicode escape consume six bytes.
+(declare-const ascii Int)(declare-const escaped Int)(declare-const two-byte Int)
+(declare-const three-byte Int)(declare-const pairs Int)(declare-const hex-escaped Int)
+(declare-const overhead Int)
+(assert (and (>= ascii 0) (>= escaped 0) (>= two-byte 0) (>= three-byte 0)
+             (>= pairs 0) (>= hex-escaped 0) (>= overhead 0)))
+(define-fun units () Int (+ ascii escaped two-byte three-byte (* 2 pairs) hex-escaped))
+(define-fun encoded-bytes () Int
+  (+ overhead ascii (* 2 escaped) (* 2 two-byte) (* 3 three-byte) (* 4 pairs) (* 6 hex-escaped)))
+(echo "The code-unit lower bound never rejects an envelope that fits")
+(push)(assert (> units cap))(assert (<= encoded-bytes cap))(check-sat)(pop)
+(echo "Code units alone can admit an oversized envelope, even ignoring metadata")
+(push)(assert (= overhead 0))(assert (= pairs 1))(assert (<= units cap))(assert (> encoded-bytes cap))
+(check-sat)(get-value (units cap encoded-bytes))(pop)
+
+; In the serialized JSON, punctuation and each character of an escape are
+; already individual ASCII units. Count the bytes of this resulting text.
+(define-fun json-units () Int (+ ascii two-byte three-byte (* 2 pairs)))
+(define-fun json-bytes () Int (+ ascii (* 2 two-byte) (* 3 three-byte) (* 4 pairs)))
+(echo "An envelope below the three-bytes-per-unit bound can be allocated without another sizing pass")
+(push)(assert (<= (* 3 json-units) cap))(assert (> json-bytes cap))(check-sat)(pop)

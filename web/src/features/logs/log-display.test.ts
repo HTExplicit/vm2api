@@ -1,4 +1,5 @@
 import type { ProviderChainItem, UsageLogRow } from '@/types/panel-usage-logs'
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { ERROR_CLASS_TONE, errorClassTone } from '@/lib/log-tone'
 import {
@@ -269,6 +270,29 @@ describe('display helpers', () => {
       'HTTP 200 · 响应未完整结束'
     )
     expect(statusBadgeTooltip(200, 'verified', 'worker_timeout')).toBeNull()
+  })
+
+  it('57282c0f6 requires a verified, error-free SIWC 2xx when a terminal state is present', () => {
+    const row = fc.record({
+      via: fc.constantFrom('codex-siwc', 'siwc-prewarm'),
+      statusCode: fc.option(fc.integer({ min: 100, max: 599 })),
+      finalState: fc.constantFrom('verified', 'started', 'cancelled', 'incomplete', 'siwc-prewarm', 'future'),
+      errorCode: fc.constantFrom(null, '', 'client_cancelled', 'server_error'),
+      errorClass: fc.constantFrom(null, 'transport'),
+    })
+    fc.assert(
+      fc.property(row, (r) => {
+        const ok =
+          r.statusCode != null &&
+          Math.floor(r.statusCode / 100) === 2 &&
+          r.via === 'codex-siwc' &&
+          r.finalState === 'verified' &&
+          !r.errorCode &&
+          !r.errorClass
+        expect(isSuccessfulRequest(r)).toBe(ok)
+      }),
+      { seed: 1930204, numRuns: 300 }
+    )
   })
 
   it('separates SIWC completion, interruption, cancellation and prewarm', () => {
@@ -1033,4 +1057,26 @@ describe('progressive cache-read token color scale', () => {
     expect(cacheReadTokenClass(2_000_000)).toContain('bg-purple-100/85')
     expect(cacheReadTokenClass(2_000_000)).toContain('ring-1')
   })
+})
+
+it('keeps explicit effort authoritative and falls back only for legacy Gemini rows', () => {
+  fc.assert(
+    fc.property(
+      fc.constantFrom('high', 'extra_high', 'extra-high', 'ultra', 'low'),
+      fc.constantFrom('none', 'medium', 'ultra'),
+      fc.constantFrom(null, 'minimal', 'none'),
+      fc.boolean(),
+      (suffix, requested, explicit, parens) => {
+        const tier = suffix === 'high' || suffix === 'low' ? suffix : 'xhigh'
+        const token = parens ? `(${suffix})` : `-${suffix}`
+        const display = resolveThinkingEffortDisplay({
+          reasoningEffort: requested,
+          actualReasoningEffort: explicit,
+          actualResponseModel: `models/Gemini-4-neon${token}[1M]/`,
+        })
+        expect(display?.actual).toBe(explicit ?? (requested === 'none' ? 'none' : tier))
+      }
+    ),
+    { seed: 18302, numRuns: 100 }
+  )
 })

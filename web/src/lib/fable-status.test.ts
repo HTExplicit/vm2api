@@ -1,5 +1,8 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
+  concInfo,
+  sessionCapOf,
   fableCardInfo,
   fableState,
   fableUsedOf,
@@ -118,4 +121,45 @@ describe('Fable quota readings', () => {
     expect(info.reset).toBe(reset)
     expect(info.bits.some((bit) => bit.includes('后重置'))).toBe(true)
   })
+})
+
+it('0fc28ebea session display distinguishes missing, unlimited and capped data in either shape', () => {
+  const optional = fc.option(fc.nat(512), { nil: undefined })
+  fc.assert(
+    fc.property(
+      optional,
+      optional,
+      optional,
+      optional,
+      (used, limit, active, max) => {
+        const row = {
+          session_active: used,
+          session_max: limit,
+          sessions: { active, max },
+        }
+        const cap = sessionCapOf(row)
+        const title = concInfo(row, undefined, 1).title
+        const expected = limit === undefined ? max : limit
+        if (expected === undefined) {
+          expect(cap).toBeNull()
+          expect(title).not.toContain('会话')
+        } else {
+          const count = used === undefined ? (active ?? 0) : used
+          expect(cap).toEqual({ active: count, max: expected })
+          expect(title).toContain(
+            `会话 ${count}/${expected === 0 ? '不限' : expected}`
+          )
+        }
+      }
+    ),
+    {
+      seed: 92331,
+      numRuns: 150,
+      examples: [
+        [0, 0, 10, 20],
+        [undefined, undefined, 7, 0],
+        [0, undefined, 2, undefined],
+      ],
+    }
+  )
 })

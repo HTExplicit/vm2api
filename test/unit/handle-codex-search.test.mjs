@@ -4,7 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
+import fc from 'fast-check'
+import { codexFailureHold, handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_APP_VERSION, CODEX_SEARCH_URL } from '../../src/lib/protocol/codex-models.mjs'
 import { readCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
@@ -209,6 +210,7 @@ test('ordinary search 429 keeps credits and uses Retry-After instead of the full
   const vm = getVm(root, 'vm-gpt-rate-a')
   fs.writeFileSync(path.join(root, 'vms', 'vm-gpt-rate-a.json'), JSON.stringify({ ...vm, schedule_level_manual: 10, codex: { credits } }))
   const started = Date.now()
+  t.mock.method(Date, 'now', () => started)
   const { res } = await search(root, {
     ops: {
       fetchImpl: async (_url, init) => {
@@ -233,7 +235,25 @@ test('ordinary search 429 keeps credits and uses Retry-After instead of the full
   assert.equal(stored.codex.extra.codex_limited_until, undefined)
   const hold = openAIAccountHold('vm-gpt-rate-a')
   assert.equal(hold.reason, 'rate_limited')
-  assert.ok(hold.until >= started + 23_000 && hold.until <= Date.now() + 23_000)
+  assert.equal(hold.set_at, started)
+  assert.equal(hold.until, started + 23_000)
+})
+
+test('ordinary 429 retry advice rounds up from the observation time for both wire formats', () => {
+  fc.assert(fc.property(fc.integer({ min: 1, max: 86_400_000 }), fc.nat(86400), (delay, offset) => {
+    const expiry = Date.UTC(2026, 0, 1) + offset * 1000
+    const now = expiry - delay
+    const until = now + Math.floor((delay + 999) / 1000) * 1000
+    for (const headers of [
+      { 'retry-after': String(delay / 1000) },
+      { 'Retry-After': new Date(expiry).toUTCString() },
+      new Map([['retry-after', String(delay / 1000)]]),
+    ]) {
+      const result = { status: 429, headers, body: { error: { code: 'rate_limit_exceeded' } } }
+      assert.deepEqual(codexFailureHold(result, now), { reason: 'rate_limited', until })
+      assert.equal(codexFailureHold({ ...result, committed: true }, now), null)
+    }
+  }), { seed: 1250418, numRuns: 160, examples: [[1, 0], [1000, 0], [1001, 0], [23000, 0]] })
 })
 
 test('search quota failure after token rotation applies to the refreshed credential generation', async (t) => {

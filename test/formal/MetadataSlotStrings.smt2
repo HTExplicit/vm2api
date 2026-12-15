@@ -1,0 +1,62 @@
+; A validated raw ID is colon-free. Qualified addresses include a colon
+; even for an unknown owner. To compare distinct qualified owners,
+; split at their longest common prefix. The next symbols are either
+; different owner characters or a separator and an owner character.
+(set-logic QF_SLIA)
+(declare-const x String)
+(declare-const y String)
+(declare-const a String)
+(declare-const b String)
+(declare-const prefix String)
+(declare-const u String)
+(declare-const v String)
+(assert (and (not (str.contains x ":")) (not (str.contains y ":"))
+             (not (str.contains a ":")) (not (str.contains b ":"))))
+(assert (and (= (str.len u) 1) (= (str.len v) 1) (distinct u ":") (distinct v ":")))
+(define-fun key ((owner String) (id String)) String (str.++ owner ":" id))
+(declare-const stored String)
+(declare-const stored-owner String)
+(define-fun accepted () Bool (and (= stored x) (= stored-owner a)))
+
+(echo "01 No raw ID can equal a qualified address")
+(push)
+(assert (= x (key a y)))
+(check-sat)
+(pop)
+
+(echo "02 No ambiguity exists when an owner is empty")
+(push)
+(assert (and (= a "") (distinct b "") (= (key a x) (key b y))))
+(check-sat)
+(pop)
+
+(echo "03 Matching owners require the same local ID")
+(push)
+(assert (and (= a b) (distinct x y) (= (key a x) (key b y))))
+(check-sat)
+(pop)
+
+(echo "04 An owner prefix ends at a separator")
+(push)
+(assert (= (key prefix x) (key (str.++ prefix u) y)))
+(check-sat)
+(pop)
+
+(echo "05 Different owner symbols distinguish all tails")
+(push)
+(assert (and (distinct u v) (= (key (str.++ prefix u) x) (key (str.++ prefix v) y))))
+(check-sat)
+(pop)
+
+(echo "06 A malformed raw ID shaped like a qualified key is rejected by pair validation")
+(push)
+(assert (and (= stored (key a x)) accepted))
+(check-sat)
+(pop)
+
+(echo "07 Matching only the serialized key would admit this invalid stored ID")
+(push)
+(assert (and (= x "proj_0") (= a "org-0") (= stored (key a x)) (= stored-owner "") (not accepted)))
+(check-sat)
+(get-value (x a stored stored-owner accepted))
+(pop)

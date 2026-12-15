@@ -15,7 +15,7 @@ export function codexSpeedTier(value) {
 }
 
 export function isAstraUltrafast(model, serviceTier) {
-  const id = String(model || '').split('/').at(-1).trim().toLowerCase()
+  const id = modelSlug(model || '').trim().toLowerCase()
   return id === 'gpt-6.2-astra-ultrafast' ||
     (id === 'gpt-6.2-astra' && String(serviceTier || '').trim().toLowerCase() === 'ultrafast')
 }
@@ -35,4 +35,34 @@ export function isSyncableGptCatalogId(id) {
   if (!isGptSeriesId(slug)) return false
   if (/luna-wm/i.test(slug) || /(?:^|[-_])wm(?:[-_]|$)/i.test(slug)) return false
   return true
+}
+
+// The catalog uses the final path component, including an empty trailing component.
+export function modelSlug(model) {
+  const raw = String(model)
+  return raw.slice(raw.lastIndexOf('/') + 1)
+}
+
+// Synchronous catalog construction only. Inputs may change between calls.
+export function catalogIndexes() {
+  return { models: new Map(), keys: new Map(), allowlists: new Map(), policy: null }
+}
+
+// Short lists and individual requests stay linear.
+export function catalogModel(models, id, indexes) {
+  if (indexes && models?.length >= 16) {
+    let byId = indexes.models.get(models)
+    if (!byId) {
+      byId = new Map()
+      for (const row of models) {
+        // Preserve the first match, even when a later row is visible.
+        if (row == null) return models.find((entry) => entry.id === id)
+        const key = row.id
+        if (!byId.has(key)) byId.set(key, row)
+      }
+      indexes.models.set(models, byId)
+    }
+    return byId.get(id)
+  }
+  return models?.find((row) => row.id === id)
 }

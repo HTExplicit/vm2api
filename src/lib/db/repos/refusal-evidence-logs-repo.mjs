@@ -21,7 +21,7 @@
  */
 import { getDb } from '../database.mjs'
 
-const ACTIVE_REFUSAL_SOURCE_IDS_SQL = `
+export const ACTIVE_REFUSAL_SOURCE_IDS_SQL = `
   SELECT source_request_id AS request_id FROM refusal_guards
     WHERE source_request_id IS NOT NULL AND source_request_id != ''
   UNION

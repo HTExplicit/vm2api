@@ -149,12 +149,14 @@ export class ApiEndpointStore {
     return this.repo.listHydrated().map((ep) => publicEndpointView(ep, { reveal }))
   }
 
-  listRaw() {
+  // Ownership checks need only the IDs and owners of the specified endpoints.
+  listRaw(options) {
+    if (options?.ownershipFor) return this.repo.listOwnership(options.ownershipFor)
     return this.repo.listHydrated()
   }
 
-  getRaw(id) {
-    return this.repo.getHydrated(id)
+  getRaw(id, options) {
+    return options?.metadataOnly === true ? this.repo.getMetadata(id) : this.repo.getHydrated(id)
   }
 
   getKey(id) {
@@ -293,7 +295,8 @@ export class ApiEndpointStore {
     return (await this.repo.listHydratedAsync()).map((ep) => publicEndpointView(ep, { reveal }))
   }
 
-  async listRawAsync() {
+  async listRawAsync(options) {
+    if (options?.ownershipFor) return this.repo.listOwnershipAsync(options.ownershipFor)
     return this.repo.listHydratedAsync()
   }
 

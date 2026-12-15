@@ -114,8 +114,9 @@ function installPreviewFit() {
 /** Only the iframe gets the fit script; source, clipboard and download stay original. */
 export function pelicanPreviewDocument(html: string): string {
   const script = `<script data-pelican-preview-fit>(${installPreviewFit.toString()})()</script>`
-  const bodyEnd = html.toLowerCase().lastIndexOf('</body')
-  return bodyEnd < 0
-    ? html + script
-    : html.slice(0, bodyEnd) + script + html.slice(bodyEnd)
+  // Case conversion can expand Unicode characters and shift the insertion point.
+  let bodyEnd = html.length
+  for (const tag of html.matchAll(/<\/body\s*>/gi))
+    bodyEnd = tag.index ?? bodyEnd
+  return html.slice(0, bodyEnd) + script + html.slice(bodyEnd)
 }

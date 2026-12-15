@@ -12,10 +12,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
-const MIGRATION = fs.readFileSync(
-  new URL('../../src/lib/db/migrations/069_proxy_dns_disable_svcb_https.sql', import.meta.url),
-  'utf8',
-)
+// Frozen byte-for-byte from the final SQLite release. See test/history/sqlite-last.property.mjs.
+const MIGRATION = fs.readFileSync(new URL('../fixtures/069_proxy_dns_disable_svcb_https.sql', import.meta.url), 'utf8')
 
 /** Only the columns the migration reads or writes. */
 function seed(t, poolConfig) {

@@ -473,10 +473,10 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
     kernelBytes = await fetchReleaseBytes(kernel.url, fetchImpl, MAX_KERNEL_DOWNLOAD_BYTES, KERNEL_RELEASE_ASSET)
     cliBytes = await fetchReleaseBytes(cliNode.url, fetchImpl, MAX_CLI_NODE_DOWNLOAD_BYTES, CLI_NODE_RELEASE_ASSET)
     if (ccNode.ok) {
-    ccBytes = await fetchReleaseBytes(ccNode.url, fetchImpl, MAX_CC_NODE_DOWNLOAD_BYTES, CC_NODE_RELEASE_ASSET)
+      ccBytes = await fetchReleaseBytes(ccNode.url, fetchImpl, MAX_CC_NODE_DOWNLOAD_BYTES, CC_NODE_RELEASE_ASSET)
     }
     if (crag.ok) {
-    cragBytes = await fetchReleaseBytes(crag.url, fetchImpl, MAX_CRAG_DOWNLOAD_BYTES, KERNEL_CRAG_RELEASE_ASSET)
+      cragBytes = await fetchReleaseBytes(crag.url, fetchImpl, MAX_CRAG_DOWNLOAD_BYTES, KERNEL_CRAG_RELEASE_ASSET)
     }
   } catch (error) {
     return {
@@ -502,10 +502,10 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
     }
   }
   if (ccBytes) {
-  const ccCheck = inspectLinuxAmd64Elf(ccBytes)
-  if (!ccCheck.ok) {
-    return { ok: false, code: 'cc_node_not_elf', error: ccCheck.error || 'cc-node binary is not a linux amd64 ELF' }
-  }
+    const ccCheck = inspectLinuxAmd64Elf(ccBytes)
+    if (!ccCheck.ok) {
+      return { ok: false, code: 'cc_node_not_elf', error: ccCheck.error || 'cc-node binary is not a linux amd64 ELF' }
+    }
   }
   return {
     ok: true,
@@ -521,9 +521,9 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
     },
     ccNode: ccBytes
       ? {
-      asset: ccNode.asset,
-      size: ccBytes.length,
-      bytes: ccBytes,
+          asset: ccNode.asset,
+          size: ccBytes.length,
+          bytes: ccBytes,
         }
       : null,
     crag: cragBytes ? { asset: crag.asset, size: cragBytes.length, bytes: cragBytes } : null,

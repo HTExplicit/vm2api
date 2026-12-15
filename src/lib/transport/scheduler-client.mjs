@@ -4,9 +4,126 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { MinuteWindow, RPM_WINDOW_MS } from '../core/rpm-window.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../../..')
+
+// Capture the wire image before any asynchronous work. Callers may immediately reuse
+// their outcome object, including its nested quota headers.
+class LeaseRelease {
+  retryUntil = null
+
+  constructor(value) {
+    const json = JSON.stringify(value)
+    this.id = JSON.parse(json)?.lease_id
+    this.bytes = Buffer.from(json)
+  }
+}
+
+// Cache plain objects only for small snapshots. Above this size a large object
+// spread costs more than rebuilding from ordered entries on the supported runtime.
+const MAX_CACHED_SLOT_KEYS = 2048
+
+// Build the count index only if a reader asks for more than its own lease.
+// JSON snapshots retain first-surviving-lease order independently of index order.
+class SlotCounts extends Map {
+  #snapshot = null
+
+  constructor(leases, recent = false) {
+    super()
+    for (const entry of leases.values()) {
+      const vmId = recent ? entry.vmId : entry
+      if (vmId) this.change(vmId, 1)
+    }
+    this.#snapshot = this
+  }
+
+  change(vmId, delta) {
+    const n = (this.get(vmId) || 0) + delta
+    if (n) this.set(vmId, n)
+    else this.delete(vmId)
+    this.#snapshot = null
+  }
+
+  snapshot(leases, recent = false) {
+    if (!this.size) return {}
+    if (!this.#snapshot) {
+      const ordered = new Map()
+      for (const entry of leases.values()) {
+        const id = recent ? entry.vmId : entry
+        if (id) ordered.set(id, this.get(id))
+        if (ordered.size === this.size) break
+      }
+      this.#snapshot = ordered
+    }
+    if (this.#snapshot instanceof Map) {
+      const view = Object.fromEntries(this.#snapshot)
+      if (this.size > MAX_CACHED_SLOT_KEYS) return view
+      this.#snapshot = view
+    }
+    return { ...this.#snapshot }
+  }
+}
+
+class SlotStarts {
+  #recent = new Map()
+  #counts
+  #next = Infinity
+  #latest = -Infinity
+  // Only timestamps below the preceding high water mark need separate expiry.
+  #late = new MinuteWindow()
+  #byTime = new Map()
+
+  #remove(id) {
+    this.#counts?.change(this.#recent.get(id).vmId, -1)
+    this.#recent.delete(id)
+  }
+
+  #expire(now) {
+    if (now < this.#next) return
+    // Remove out-of-order starts first. All remaining expired entries form a prefix.
+    if (this.#byTime.size) {
+      this.#late.expireEach(now, (time) => {
+        for (const id of this.#byTime.get(time)) this.#remove(id)
+        this.#byTime.delete(time)
+      })
+    }
+    this.#next = (this.#late.at(0) ?? Infinity) + RPM_WINDOW_MS
+    for (const [id, entry] of this.#recent) {
+      if (now < entry.expires) {
+        this.#next = Math.min(this.#next, entry.expires)
+        break
+      }
+      this.#remove(id)
+    }
+    if (!this.#recent.size) this.#latest = -Infinity
+  }
+
+  record(id, vmId, now) {
+    this.#expire(now)
+    if (this.#recent.has(id)) return
+    if (now < this.#latest) {
+      const group = this.#byTime.get(now)
+      if (group) group.push(id)
+      else {
+        this.#late.add(now)
+        this.#byTime.set(now, [id])
+      }
+    } else this.#latest = now
+    const expires = now + RPM_WINDOW_MS
+    this.#next = Math.min(this.#next, expires)
+    this.#recent.set(id, { vmId, expires })
+    this.#counts?.change(vmId, 1)
+  }
+
+  snapshot(now) {
+    this.#expire(now)
+    this.#counts ??= new SlotCounts(this.#recent, true)
+    return this.#counts.snapshot(this.#recent, true)
+  }
+}
+
 const MAX_BODY = 64 * 1024 * 1024
 const MAX_STDERR_BYTES = 4096
 
@@ -417,8 +534,9 @@ export class SchedulerClient {
   #exitHook = null
 
   #activeLeases = new Map() // lease ID -> Codex VM ID, or null for other leases
+  #inflight
   #pendingReleases = new Map() // completed leases whose release hasn't been acknowledged
-  #codexStarts = new Map() // non-ephemeral Codex lease ID -> { vmId, startedAt }
+  #codexStarts = new SlotStarts()
   #heartbeatTimer = null
   #heartbeatInFlight = false
 
@@ -530,35 +648,31 @@ export class SchedulerClient {
   }
 
   codexInflightByVm() {
-    const counts = new Map()
-    for (const vmId of this.#activeLeases.values()) {
-      if (vmId) counts.set(vmId, (counts.get(vmId) || 0) + 1)
-    }
-    return Object.fromEntries(counts)
+    this.#inflight ??= new SlotCounts(this.#activeLeases)
+    return this.#inflight.snapshot(this.#activeLeases)
   }
 
   codexInflight(vmId, ownLeaseId = null) {
-    let count = 0
-    for (const [leaseId, slot] of this.#activeLeases) {
-      if (slot === vmId && leaseId !== ownLeaseId) count += 1
+    if (!this.#activeLeases.size) return 0
+    if (!vmId) {
+      let count = 0
+      for (const [id, slot] of this.#activeLeases) if (slot === vmId && id !== ownLeaseId) count++
+      return count
     }
-    return count
+    if (this.#activeLeases.size === 1 && this.#activeLeases.has(ownLeaseId)) return 0
+    this.#inflight ??= new SlotCounts(this.#activeLeases)
+    const total = this.#inflight.get(vmId) || 0
+    if (!total || ownLeaseId === null) return total
+    return this.#activeLeases.get(ownLeaseId) === vmId ? total - 1 : total
   }
 
-  #pruneCodexStarts(now) {
-    for (const [leaseId, { startedAt }] of this.#codexStarts) {
-      if (now - startedAt < 60_000) break
-      this.#codexStarts.delete(leaseId)
-    }
+  #changeInflight(vmId, delta) {
+    this.#inflight?.change(vmId, delta)
+    this.#onCodexInflightChange?.()
   }
 
   codexRpmByVm(now = Date.now()) {
-    this.#pruneCodexStarts(now)
-    const counts = new Map()
-    for (const { vmId } of this.#codexStarts.values()) {
-      counts.set(vmId, (counts.get(vmId) || 0) + 1)
-    }
-    return Object.fromEntries(counts)
+    return this.#codexStarts.snapshot(now)
   }
 
   get stopped() {
@@ -648,7 +762,11 @@ export class SchedulerClient {
     }
     const token = tokenOverride !== undefined ? String(tokenOverride || '') : this.#resolveToken()
     const hasBody = bodyObj !== undefined && bodyObj !== null
-    const payload = hasBody ? Buffer.from(JSON.stringify(bodyObj)) : null
+    const payload = !hasBody
+      ? null
+      : bodyObj instanceof LeaseRelease
+        ? bodyObj.bytes
+        : Buffer.from(JSON.stringify(bodyObj))
     const headers = {}
     if (token) headers['x-kin-internal-token'] = token
     if (hasBody) {
@@ -708,7 +826,7 @@ export class SchedulerClient {
           }
         })
         res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8')
+          const text = size ? (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size)).toString('utf8') : ''
           const status = res.statusCode || 0
           this.#consecutiveTransportFailures = 0
           if (status >= 200 && status < 300) {
@@ -758,8 +876,7 @@ export class SchedulerClient {
         }
       })
 
-      if (payload) req.write(payload)
-      req.end()
+      req.end(payload)
     })
   }
 
@@ -866,7 +983,7 @@ export class SchedulerClient {
 
   #scheduleCrashRespawn(code, sig) {
     if (this.#stopping || !this.#autoRestart || this.#respawnTimer) return
-    const now = Date.now()
+    const now = performance.now()
     this.#crashTimestamps = this.#crashTimestamps.filter((ts) => now - ts < 2_000)
     this.#crashTimestamps.push(now)
     // First crash respawns almost immediately (<10ms) to achieve <100ms recovery; rapid loops apply modest cap.
@@ -882,9 +999,11 @@ export class SchedulerClient {
   }
 
   async #waitForListenerReady(child, waitMs) {
-    const deadline = Date.now() + Math.max(50, waitMs)
+    // Timeouts measure elapsed time. Host clock corrections cannot consume
+    // the startup budget or extend reconnect attempts indefinitely.
+    const deadline = performance.now() + Math.max(50, waitMs)
     let lastError = null
-    while (Date.now() < deadline) {
+    while (performance.now() < deadline) {
       if (this.#stopping) {
         throw new SchedulerUnavailableError('scheduler client stopped', { reason: 'client_stopped' })
       }
@@ -913,7 +1032,7 @@ export class SchedulerClient {
       }
       try {
         const res = await this.#rawRequest('GET', '/internal/v1/health', null, {
-          timeoutMs: Math.min(DEFAULT_TIMEOUTS.health, Math.max(50, deadline - Date.now())),
+          timeoutMs: Math.min(DEFAULT_TIMEOUTS.health, Math.max(50, deadline - performance.now())),
         })
         if (res?.ok) return res
       } catch (err) {
@@ -1086,7 +1205,8 @@ export class SchedulerClient {
     return this.#ensureBootedInternal({ waitMs, forceEpochIncrement: true })
   }
 
-  async #requestWithReconnect(method, endpointPath, bodyObj, { timeoutMs, signal, allowRetry = true } = {}) {
+  async #requestWithReconnect(method, endpointPath, bodyObj, timeoutMs, signal) {
+    const options = { timeoutMs, signal }
     if (signal?.aborted) throw makeAbortError(signal)
     if (this.#stopping) {
       throw new SchedulerUnavailableError('scheduler client stopped', { reason: 'client_stopped' })
@@ -1116,7 +1236,7 @@ export class SchedulerClient {
     }
 
     try {
-      return await this.#rawRequest(method, endpointPath, bodyObj, { timeoutMs, signal })
+      return await this.#rawRequest(method, endpointPath, bodyObj, options)
     } catch (err) {
       if (isAbortError(err, signal)) throw makeAbortError(signal)
 
@@ -1128,8 +1248,7 @@ export class SchedulerClient {
       const transportFailure =
         isTransportError(err) || (err instanceof SchedulerUnavailableError && err.reason === 'endpoint_unresolved')
 
-      if (!allowRetry || (!transportFailure && !unbootstrappedRecoverable)) {
-        if (transportFailure) this.#consecutiveTransportFailures += 1
+      if (!transportFailure && !unbootstrappedRecoverable) {
         if (err instanceof SchedulerApiError || err instanceof SchedulerUnavailableError) throw err
         throw new SchedulerUnavailableError(`scheduler unavailable: ${err.message}`, {
           reason: 'transport_error',
@@ -1141,7 +1260,7 @@ export class SchedulerClient {
         this.#resetAgent()
       }
 
-      const deadline = Date.now() + this.#reconnectWindowMs
+      const deadline = performance.now() + this.#reconnectWindowMs
       try {
         if (this.#manageProcess) {
           if (!this.#autoRestart && !this.#child) {
@@ -1152,18 +1271,18 @@ export class SchedulerClient {
           }
           await raceWithDeadline(
             this.#ensureBootedInternal({
-              waitMs: Math.max(10, deadline - Date.now()),
+              waitMs: Math.max(10, deadline - performance.now()),
               forceEpochIncrement: false,
             }),
-            Math.max(1, deadline - Date.now()),
+            Math.max(1, deadline - performance.now()),
             signal,
           )
         } else if (unbootstrappedRecoverable) {
           if (this.#everBootstrapped) this.#nextEpoch()
-          await raceWithDeadline(this.#runBootstrapHook(), Math.max(1, deadline - Date.now()), signal)
+          await raceWithDeadline(this.#runBootstrapHook(), Math.max(1, deadline - performance.now()), signal)
         } else {
           // External sidecar transient connect failure: short pause then 1 reconnect attempt within <=300ms (epoch unchanged).
-          await sleep(Math.min(50, Math.max(10, deadline - Date.now())), signal)
+          await sleep(Math.min(50, Math.max(10, deadline - performance.now())), signal)
         }
       } catch (recErr) {
         if (isAbortError(recErr, signal)) throw makeAbortError(signal)
@@ -1176,7 +1295,7 @@ export class SchedulerClient {
       }
 
       if (signal?.aborted) throw makeAbortError(signal)
-      if (Date.now() > deadline) {
+      if (performance.now() > deadline) {
         throw new SchedulerUnavailableError(
           `scheduler unavailable: exceeded ${this.#reconnectWindowMs}ms reconnect window`,
           {
@@ -1186,23 +1305,21 @@ export class SchedulerClient {
         )
       }
 
-      // Update controller_epoch on retried acquire/switch/heartbeat/bootstrap if respawn bumped epoch
+      // Only scheduling requests carrying an epoch need updating after a respawn.
       let retryBody = bodyObj
-      if (retryBody && typeof retryBody === 'object') {
-        if (endpointPath === '/internal/v1/schedule/acquire' && retryBody.controller_epoch) {
-          retryBody = { ...retryBody, controller_epoch: this.#controllerEpoch }
-        } else if (endpointPath === '/internal/v1/schedule/switch' && retryBody.next_attempt?.controller_epoch) {
-          retryBody = {
-            ...retryBody,
-            next_attempt: { ...retryBody.next_attempt, controller_epoch: this.#controllerEpoch },
-          }
-        } else if (endpointPath === '/internal/v1/schedule/heartbeat' && retryBody.controller_epoch) {
-          retryBody = { ...retryBody, controller_epoch: this.#controllerEpoch }
+      const topLevel =
+        endpointPath === '/internal/v1/schedule/acquire' || endpointPath === '/internal/v1/schedule/heartbeat'
+      if (topLevel && bodyObj?.controller_epoch) {
+        retryBody = { ...bodyObj, controller_epoch: this.#controllerEpoch }
+      } else if (endpointPath === '/internal/v1/schedule/switch' && bodyObj?.next_attempt?.controller_epoch) {
+        retryBody = {
+          ...bodyObj,
+          next_attempt: { ...bodyObj.next_attempt, controller_epoch: this.#controllerEpoch },
         }
       }
 
       try {
-        return await this.#rawRequest(method, endpointPath, retryBody, { timeoutMs, signal })
+        return await this.#rawRequest(method, endpointPath, retryBody, options)
       } catch (retryErr) {
         if (isAbortError(retryErr, signal)) throw makeAbortError(signal)
         if (retryErr instanceof SchedulerApiError) {
@@ -1249,22 +1366,14 @@ export class SchedulerClient {
       ...(payload.active_penalties ? { active_penalties: payload.active_penalties } : {}),
       ...(payload.initial_telemetry ? { initial_telemetry: payload.initial_telemetry } : {}),
     }
-    const res = await this.#requestWithReconnect('POST', '/internal/v1/bootstrap', body, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    const res = await this.#requestWithReconnect('POST', '/internal/v1/bootstrap', body, timeoutMs, signal)
     this.#bootstrapped = true
     this.#everBootstrapped = true
     return res
   }
 
   async syncConfig(payload, { timeoutMs = DEFAULT_TIMEOUTS.syncConfig, signal } = {}) {
-    return this.#requestWithReconnect('POST', '/internal/v1/config/sync', payload, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('POST', '/internal/v1/config/sync', payload, timeoutMs, signal)
   }
 
   async pushTelemetry(nodesOrPayload, { timeoutMs = DEFAULT_TIMEOUTS.pushTelemetry, signal, _fromFlush = false } = {}) {
@@ -1287,11 +1396,7 @@ export class SchedulerClient {
       }
     }
     const body = { nodes }
-    return this.#requestWithReconnect('POST', '/internal/v1/nodes/telemetry', body, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('POST', '/internal/v1/nodes/telemetry', body, timeoutMs, signal)
   }
 
   // Note on AbortSignal race: if `signal` aborts while queued in Rust SessionGate, dropping the HTTP
@@ -1310,11 +1415,13 @@ export class SchedulerClient {
       sessionBusyWaitMs: options.sessionBusyWaitMs ?? options.session_busy_wait_ms,
       queueWaitMs: options.queueWaitMs ?? options.queue_wait_ms,
     })
-    const res = await this.#requestWithReconnect('POST', '/internal/v1/schedule/acquire', body, {
+    const res = await this.#requestWithReconnect(
+      'POST',
+      '/internal/v1/schedule/acquire',
+      body,
       timeoutMs,
-      signal: options.signal,
-      allowRetry: true,
-    })
+      options.signal,
+    )
     if (this.#autoTrackLeases && res?.lease_id) {
       this.trackLease(res.lease_id, res.selected_node, body.is_ephemeral_probe)
     }
@@ -1324,9 +1431,10 @@ export class SchedulerClient {
   async switchLease(request, options = {}) {
     const releaseLeaseId = request?.release_lease_id
     // The outgoing attempt has ended. Keep heartbeating its lease until the switch is resolved.
-    if (this.#activeLeases.get(releaseLeaseId)) {
+    const vmId = this.#activeLeases.get(releaseLeaseId)
+    if (vmId) {
       this.#activeLeases.set(releaseLeaseId, null)
-      this.#onCodexInflightChange?.()
+      this.#changeInflight(vmId, -1)
     }
     const body = {
       ...request,
@@ -1344,11 +1452,13 @@ export class SchedulerClient {
       queueWaitMs: options.queueWaitMs ?? options.queue_wait_ms,
     })
     try {
-      const res = await this.#requestWithReconnect('POST', '/internal/v1/schedule/switch', body, {
+      const res = await this.#requestWithReconnect(
+        'POST',
+        '/internal/v1/schedule/switch',
+        body,
         timeoutMs,
-        signal: options.signal,
-        allowRetry: true,
-      })
+        options.signal,
+      )
       if (this.#autoTrackLeases) {
         this.untrackLease(releaseLeaseId)
         this.trackLease(res?.lease_id, res?.selected_node, body.next_attempt?.is_ephemeral_probe)
@@ -1369,11 +1479,7 @@ export class SchedulerClient {
           controller_epoch: String(leaseIdsOrPayload?.controller_epoch || this.#controllerEpoch),
           lease_ids: Array.isArray(leaseIdsOrPayload?.lease_ids) ? leaseIdsOrPayload.lease_ids : [],
         }
-    const res = await this.#requestWithReconnect('POST', '/internal/v1/schedule/heartbeat', body, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    const res = await this.#requestWithReconnect('POST', '/internal/v1/schedule/heartbeat', body, timeoutMs, signal)
     if (Array.isArray(res?.missing)) {
       for (const id of res.missing) this.untrackLease(id)
     }
@@ -1382,62 +1488,69 @@ export class SchedulerClient {
 
   async commit(leaseIdOrPayload, { timeoutMs = DEFAULT_TIMEOUTS.commit, signal } = {}) {
     const body = typeof leaseIdOrPayload === 'string' ? { lease_id: leaseIdOrPayload } : leaseIdOrPayload
-    return this.#requestWithReconnect('POST', '/internal/v1/schedule/commit', body, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('POST', '/internal/v1/schedule/commit', body, timeoutMs, signal)
   }
 
   async release(payloadOrLeaseId, outcomeOrOptions = {}, maybeOptions = {}) {
-    let body
-    let opts
-    if (typeof payloadOrLeaseId === 'string') {
-      if (typeof outcomeOrOptions === 'string') {
-        body = { lease_id: payloadOrLeaseId, outcome: outcomeOrOptions }
-        opts = maybeOptions || {}
-      } else {
-        body = { lease_id: payloadOrLeaseId, ...(outcomeOrOptions || {}) }
-        opts = maybeOptions || {}
-      }
-    } else {
-      body = payloadOrLeaseId || {}
-      opts = outcomeOrOptions || {}
-    }
-    const leaseId = body.lease_id
-    const send = () =>
-      this.#requestWithReconnect('POST', '/internal/v1/schedule/release', body, {
-        timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUTS.release,
-        signal: opts.signal,
-      })
+    const byId = typeof payloadOrLeaseId === 'string'
+    const outcome = typeof outcomeOrOptions === 'string' ? { outcome: outcomeOrOptions } : outcomeOrOptions
+    const body = byId ? { lease_id: payloadOrLeaseId, ...outcome } : payloadOrLeaseId || {}
+    const opts = (byId ? maybeOptions : outcomeOrOptions) || {}
+    let request
     try {
-      let reply
+      if (opts.signal?.aborted) throw makeAbortError(opts.signal)
+      request = new LeaseRelease(body)
+    } catch (cause) {
+      if (this.#autoTrackLeases) this.untrackLease(body.lease_id)
+      const error = isAbortError(cause, opts.signal)
+        ? cause
+        : new SchedulerUnavailableError(`scheduler unavailable: ${cause.message}`, { reason: 'transport_error', cause })
+      this.#onError?.(error, { phase: 'release' })
+      throw error
+    }
+    const { id } = request
+    if (!this.#autoTrackLeases || !id) return this.#sendRelease(request, opts)
+    if (!this.#pendingReleases.has(id)) this.#pendingReleases.set(id, request)
+    // Start the send even if an observer fails, and stop renewal before yielding.
+    const sending = this.#sendRelease(request, opts)
+    try {
+      this.untrackLease(id)
+    } catch (error) {
+      await sending
+      throw error
+    }
+    return sending
+  }
+
+  async #sendRelease(request, { timeoutMs, signal } = {}) {
+    const { id } = request
+    const pending = this.#pendingReleases.get(id)
+    const timeout = timeoutMs ?? DEFAULT_TIMEOUTS.release
+    const send = () => this.#requestWithReconnect('POST', '/internal/v1/schedule/release', request, timeout, signal)
+    let keepPending = false
+    try {
       try {
-        reply = await send()
+        return await send()
       } catch (err) {
         // Release is idempotent by lease ID, including when only the reply was lost.
         if (!(err instanceof SchedulerUnavailableError) || err.reason !== 'timeout') throw err
-        reply = await send()
+        return await send()
       }
-      this.#pendingReleases.delete(leaseId)
-      return reply
     } catch (err) {
       const unavailable =
         err instanceof SchedulerUnavailableError || (err instanceof SchedulerApiError && err.status >= 500)
-      if (unavailable && !this.#stopping && this.#autoTrackLeases && leaseId && !this.#pendingReleases.has(leaseId)) {
-        this.#pendingReleases.set(leaseId, {
-          body,
-          retryUntil: Date.now() + (this.#leaseTtlMs || DEFAULT_LEASE_TTL_MS),
-        })
-      } else if (err instanceof SchedulerApiError && !unavailable) {
-        this.#pendingReleases.delete(leaseId)
+      if (!this.#stopping && unavailable) {
+        request.retryUntil ??= Date.now() + (this.#leaseTtlMs || DEFAULT_LEASE_TTL_MS)
+        keepPending = true
+      } else if (pending !== request && isAbortError(err, signal)) {
+        // Cancelling a duplicate does not cancel the original release.
+        keepPending = true
       }
       this.#onError?.(err, { phase: 'release' })
       throw err
     } finally {
-      if (this.#autoTrackLeases && leaseId) {
-        this.untrackLease(leaseId)
-      }
+      // A late reply cannot recreate a cleared entry or erase a new one with the same ID.
+      if (!keepPending && pending && pending === this.#pendingReleases.get(id)) this.#pendingReleases.delete(id)
     }
   }
 
@@ -1446,11 +1559,7 @@ export class SchedulerClient {
       ...request,
       controller_epoch: String(request?.controller_epoch || this.#controllerEpoch),
     }
-    return this.#requestWithReconnect('POST', '/internal/v1/schedule/explain', body, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('POST', '/internal/v1/schedule/explain', body, timeoutMs, signal)
   }
 
   async drainPersistence(params = {}, { timeoutMs = DEFAULT_TIMEOUTS.drainPersistence, signal } = {}) {
@@ -1462,20 +1571,12 @@ export class SchedulerClient {
         endpoint: '/internal/v1/persistence/drain',
       })
     }
-    return this.#requestWithReconnect('POST', '/internal/v1/persistence/drain', params || {}, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('POST', '/internal/v1/persistence/drain', params || {}, timeoutMs, signal)
   }
 
   async querySticky(filter = {}, { timeoutMs = DEFAULT_TIMEOUTS.sticky, signal } = {}) {
     const qs = buildQueryString(filter)
-    return this.#requestWithReconnect('GET', `/internal/v1/sticky${qs}`, null, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('GET', `/internal/v1/sticky${qs}`, null, timeoutMs, signal)
   }
 
   async deleteSticky(filter = {}, { timeoutMs = DEFAULT_TIMEOUTS.sticky, signal } = {}) {
@@ -1484,65 +1585,33 @@ export class SchedulerClient {
       payload.record_reset = Boolean(payload.recordReset)
     }
     delete payload.recordReset
-    return this.#requestWithReconnect('DELETE', '/internal/v1/sticky', payload, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('DELETE', '/internal/v1/sticky', payload, timeoutMs, signal)
   }
 
   async unrestNode(nodeKeyOrPayload, { timeoutMs = DEFAULT_TIMEOUTS.unrestNode, signal } = {}) {
     const body = typeof nodeKeyOrPayload === 'string' ? { node_key: nodeKeyOrPayload } : nodeKeyOrPayload
-    return this.#requestWithReconnect('POST', '/internal/v1/admin/unrest', body, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('POST', '/internal/v1/admin/unrest', body, timeoutMs, signal)
   }
 
   async observeHealth(payload, { timeoutMs = DEFAULT_TIMEOUTS.pushTelemetry, signal } = {}) {
-    return this.#requestWithReconnect('POST', '/internal/v1/health/observe', payload, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('POST', '/internal/v1/health/observe', payload, timeoutMs, signal)
   }
 
   async notifyCredentialReplaced(payload, { timeoutMs = DEFAULT_TIMEOUTS.unrestNode, signal } = {}) {
-    return this.#requestWithReconnect('POST', '/internal/v1/health/credential-replaced', payload, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('POST', '/internal/v1/health/credential-replaced', payload, timeoutMs, signal)
   }
 
   async healthShadowReport({ timeoutMs = DEFAULT_TIMEOUTS.live, signal } = {}) {
-    return this.#requestWithReconnect('GET', '/internal/v1/health/shadow-report', null, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('GET', '/internal/v1/health/shadow-report', null, timeoutMs, signal)
   }
 
   async resetHealthBreaker(platform, { timeoutMs = DEFAULT_TIMEOUTS.unrestNode, signal } = {}) {
-    return this.#requestWithReconnect(
-      'POST',
-      '/internal/v1/health/breaker/reset',
-      { platform: String(platform || '').trim() },
-      {
-        timeoutMs,
-        signal,
-        allowRetry: true,
-      },
-    )
+    const body = { platform: String(platform || '').trim() }
+    return this.#requestWithReconnect('POST', '/internal/v1/health/breaker/reset', body, timeoutMs, signal)
   }
 
   async liveSnapshot({ timeoutMs = DEFAULT_TIMEOUTS.live, signal } = {}) {
-    return this.#requestWithReconnect('GET', '/internal/v1/live', null, {
-      timeoutMs,
-      signal,
-      allowRetry: true,
-    })
+    return this.#requestWithReconnect('GET', '/internal/v1/live', null, timeoutMs, signal)
   }
 
   subscribeEvents({ after, signal, onEvent, onError, onOpen, connectTimeoutMs = DEFAULT_TIMEOUTS.eventsConnect } = {}) {
@@ -1806,16 +1875,12 @@ export class SchedulerClient {
   trackLease(leaseId, selectedNode, ephemeral = false) {
     if (!leaseId) return
     const id = String(leaseId)
-    if (this.#activeLeases.has(id)) return
+    if (this.#activeLeases.has(id) || (this.#pendingReleases.size && this.#pendingReleases.has(id))) return
     const vmId = selectedNode?.node_type === 'codex_vm' ? selectedNode.node_id : null
     this.#activeLeases.set(id, vmId)
     if (!vmId) return
-    if (!ephemeral) {
-      const now = Date.now()
-      this.#pruneCodexStarts(now)
-      if (!this.#codexStarts.has(id)) this.#codexStarts.set(id, { vmId, startedAt: now })
-    }
-    this.#onCodexInflightChange?.()
+    if (!ephemeral) this.#codexStarts.record(id, vmId, Date.now())
+    this.#changeInflight(vmId, 1)
   }
 
   untrackLease(leaseId) {
@@ -1823,14 +1888,15 @@ export class SchedulerClient {
     const id = String(leaseId)
     const vmId = this.#activeLeases.get(id)
     this.#activeLeases.delete(id)
-    if (vmId) this.#onCodexInflightChange?.()
+    if (vmId) this.#changeInflight(vmId, -1)
   }
 
   clearTrackedLeases() {
-    const hadCodexLeases = [...this.#activeLeases.values()].some(Boolean)
+    const hadCodexLeases = this.#inflight ? this.#inflight.size > 0 : [...this.#activeLeases.values()].some(Boolean)
+    this.#inflight = null
     this.#activeLeases.clear()
     this.#pendingReleases.clear()
-    this.#codexStarts.clear()
+    this.#codexStarts = new SlotStarts()
     if (hadCodexLeases) this.#onCodexInflightChange?.()
   }
 
@@ -1841,9 +1907,10 @@ export class SchedulerClient {
     }
     this.#heartbeatInFlight = true
     const retries = []
-    for (const [id, { body, retryUntil }] of this.#pendingReleases) {
-      if (Date.now() >= retryUntil) this.#pendingReleases.delete(id)
-      else retries.push(this.release(body))
+    for (const [id, release] of this.#pendingReleases) {
+      if (release.retryUntil === null) continue
+      if (Date.now() >= release.retryUntil) this.#pendingReleases.delete(id)
+      else retries.push(this.#sendRelease(release))
     }
     const releases = Promise.allSettled(retries)
     try {

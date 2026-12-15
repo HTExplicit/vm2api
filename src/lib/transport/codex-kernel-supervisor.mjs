@@ -598,8 +598,23 @@ function waitForChildExit(child, timeoutMs) {
   })
 }
 
+// An exiting process can be overtaken by a new listener at the same path.
+function socketIdentity(file) {
+  if (!file || (process.platform === 'win32' && file.startsWith('\\\\.\\pipe\\'))) return null
+  try {
+    return fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }) || null
+  } catch {
+    return false
+  }
+}
+
+function sameSocketIdentity(a, b) {
+  return a && b && a.dev === b.dev && a.ino === b.ino && a.ctimeNs === b.ctimeNs
+}
+
 /** SIGTERM, then SIGKILL. Unlink the socket only after the process is actually gone. */
 export async function finishCodexRecycle(child, socketPath, { termMs = 2000, killMs = 1000 } = {}) {
+  const original = socketIdentity(socketPath)
   if (!childHasExited(child)) {
     try {
       child.kill('SIGTERM')
@@ -615,7 +630,7 @@ export async function finishCodexRecycle(child, socketPath, { termMs = 2000, kil
   if (!exited) return { exited: false }
   if (socketPath) {
     try {
-      fs.unlinkSync(socketPath)
+      if (sameSocketIdentity(original, socketIdentity(socketPath))) fs.unlinkSync(socketPath)
     } catch {}
     clearCodexKernelSocketCache(socketPath)
   }
@@ -625,12 +640,8 @@ export async function finishCodexRecycle(child, socketPath, { termMs = 2000, kil
 // A detached process survives its controller. Verify actual socket ownership instead
 // of trusting persisted PIDs (which may already belong to an unrelated process).
 async function stopDetachedKernel(paths, { termMs = 2000, killMs = 1000 } = {}) {
-  let original
-  try {
-    original = fs.statSync(paths.socketPath)
-  } catch {
-    return { ok: false, reason: 'untracked_kernel' }
-  }
+  const original = socketIdentity(paths.socketPath)
+  if (!original || !original.isSocket()) return { ok: false, reason: 'untracked_kernel' }
   try {
     const { stdout } = await runFile(
       'python3',
@@ -643,8 +654,7 @@ async function stopDetachedKernel(paths, { termMs = 2000, killMs = 1000 } = {}) 
     if (!result.ok)
       return { ...result, reason: result.reason === 'recycle_timeout' ? result.reason : 'untracked_kernel' }
     try {
-      const current = fs.statSync(paths.socketPath)
-      if (current.dev === original.dev && current.ino === original.ino) fs.unlinkSync(paths.socketPath)
+      if (sameSocketIdentity(original, socketIdentity(paths.socketPath))) fs.unlinkSync(paths.socketPath)
     } catch {}
     clearCodexKernelSocketCache(paths.socketPath)
     return { ok: true, stopped: true }
@@ -657,7 +667,14 @@ async function stopDetachedKernel(paths, { termMs = 2000, killMs = 1000 } = {}) 
 export function stopPerSlotCodexKernel(exec, opts = {}) {
   const vmId = exec?.vmId || exec?.vm?.id || (typeof exec === 'string' ? exec : '')
   if (!vmId) return Promise.resolve({ ok: true, stopped: false })
-  if (stops.has(vmId)) return stops.get(vmId)
+  const pendingStop = stops.get(vmId)
+  if (pendingStop) {
+    return pendingStop.then((result) =>
+      result.skipped || result.code === 'slot_intent_changed'
+        ? opts.startupRecoveryCheck?.() || stopPerSlotCodexKernel(exec, opts)
+        : result,
+    )
+  }
   invalidateCodexKernelHealthCache(vmId)
   const pending = (async () => {
     const child = starts.get(vmId)
@@ -666,6 +683,8 @@ export function stopPerSlotCodexKernel(exec, opts = {}) {
       if (!paths.socketPath || !fs.existsSync(paths.socketPath)) return { ok: true, stopped: false }
       const health = await codexKernelHealth(exec, { timeoutMs: 500 })
       if (health.code === 'ENOENT' || health.code === 'ECONNREFUSED') return { ok: true, stopped: false }
+      const changed = opts.startupRecoveryCheck?.()
+      if (changed) return changed
       // Verify the detached owner; do not interrupt the draining controller.
       if (isOverlap() || handoverRole() !== 'leader') return { ok: false, reason: 'controller_overlap' }
       return stopDetachedKernel(paths, opts)
@@ -689,9 +708,11 @@ export function stopPerSlotCodexKernel(exec, opts = {}) {
 export async function stopCodexKernelAndWait(exec, opts = {}) {
   const vmId = exec?.vmId || exec?.vm?.id || (typeof exec === 'string' ? exec : '')
   if (vmId && sharedAccountState.has(vmId)) {
+    const changed = opts.startupRecoveryCheck?.()
+    if (changed) return changed
     await removeSharedCodexAccount(vmId, { ...opts, force: opts.force !== false }).catch(() => {})
   }
-  return stopPerSlotCodexKernel(exec, opts)
+  return opts.startupRecoveryCheck?.() || stopPerSlotCodexKernel(exec, opts)
 }
 
 function writeSharedKernelConfig(paths, opts = {}) {
@@ -1148,8 +1169,18 @@ function sameAccountEnvContent(a, b) {
   )
 }
 
-function syncSlotConfigMetaFromShared(ref, accountEnv, identity, routing) {
-  if (!ref || !accountEnv) return
+function publishSharedAccount(socketPath, { accountEnv, identity }, routing) {
+  const { ref } = accountEnv
+  const entry = {
+    envGeneration: accountEnv.env_generation,
+    accountEnv,
+    deviceId: identity.deviceId,
+    clientEnvironment: identity.clientEnvironment,
+    telemetryRuntime: identity.telemetryRuntime,
+    credentialPath: accountEnv.credential_path,
+    socketPath,
+  }
+  sharedAccountState.set(ref, entry)
   latestSlotConfigMeta.set(ref, {
     routing: routing ?? latestSlotConfigMeta.get(ref)?.routing,
     proxyUrl: accountEnv.proxy_url,
@@ -1158,6 +1189,7 @@ function syncSlotConfigMetaFromShared(ref, accountEnv, identity, routing) {
     maxConcurrency: accountEnv.max_concurrency,
     codexIdentity: identity || null,
   })
+  return entry
 }
 
 function buildSharedAccountEnv(projectRoot, vm, opts = {}, baseGeneration = 1, expectedGeneration = 0) {
@@ -1229,10 +1261,12 @@ async function ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts = {}) {
 
 const HARD_DOWN_CODEX_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
 
+export function canRegisterSharedCodexAccount(vm) {
+  return Boolean(vm?.id) && !HARD_DOWN_CODEX_STATUSES.has(String(vm.status || '').toLowerCase())
+}
+
 export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
-  const activeVms = (Array.isArray(vms) ? vms : []).filter(
-    (vm) => vm?.id && !HARD_DOWN_CODEX_STATUSES.has(String(vm.status || '').toLowerCase()),
-  )
+  const activeVms = (Array.isArray(vms) ? vms : []).filter(canRegisterSharedCodexAccount)
   const projectRoot = resolveProjectRootFromExecOrOpts(null, opts)
   const vmsDir = resolveVmsDir(opts)
   const shared = await ensureSharedCodexKernel({ ...opts, vmsDir })
@@ -1263,31 +1297,24 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
       const cached = sharedAccountState.get(ref)
       const kernelGen = kernelGens.get(ref) || 0
       const baseGen = Math.max(cached?.envGeneration || 0, kernelGen)
-      const probe = buildSharedAccountEnv(projectRoot, vm, opts, Math.max(1, baseGen), baseGen)
-      const unchanged =
-        cached && cached.socketPath === shared.socketPath && sameAccountEnvContent(cached.accountEnv, probe.accountEnv)
-      const nextGen = unchanged && baseGen >= 1 ? baseGen : baseGen + 1
-      const { accountEnv, identity } = buildSharedAccountEnv(projectRoot, vm, opts, nextGen, baseGen)
-      built.push({ ref, accountEnv, identity })
+      const entry = buildSharedAccountEnv(projectRoot, vm, opts, baseGen + 1, baseGen)
+      if (
+        baseGen >= 1 &&
+        cached?.socketPath === shared.socketPath &&
+        sameAccountEnvContent(cached.accountEnv, entry.accountEnv)
+      ) {
+        entry.accountEnv.env_generation = baseGen
+      }
+      built.push(entry)
     }
     return built
   }
 
-  let listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5000 })
-  let revision = listed.ok ? listed.registry_revision : undefined
-  let built = buildListWithKernelGens(listed.ok ? listed.accounts : [])
-  let ack = await reconcileCodexAccounts(
-    target,
-    {
-      accounts: built.map((item) => item.accountEnv),
-      ...(revision ? { expected_registry_revision: revision } : {}),
-    },
-    { timeoutMs: opts.timeoutMs ?? 15_000 },
-  )
-  // Retry once on conditional reconcile CAS conflict.
-  if (!ack.ok && ack.status === 409 && ack.code === 'generation_conflict') {
-    listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5000 })
-    revision = listed.ok ? listed.registry_revision : undefined
+  // A revision conflict gets one retry, rebuilding identities against the newly listed generations.
+  let built, ack
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5000 })
+    const revision = listed.ok ? listed.registry_revision : undefined
     built = buildListWithKernelGens(listed.ok ? listed.accounts : [])
     ack = await reconcileCodexAccounts(
       target,
@@ -1297,24 +1324,15 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
       },
       { timeoutMs: opts.timeoutMs ?? 15_000 },
     )
+    if (ack.ok || ack.status !== 409 || ack.code !== 'generation_conflict') break
   }
   if (!ack.ok) return ack
 
-  // Refresh local cache to match reconciled set for this shared socket.
   clearSharedAccountsForSocket(shared.socketPath)
   const generations = {}
   for (const item of built) {
-    sharedAccountState.set(item.ref, {
-      envGeneration: item.accountEnv.env_generation,
-      accountEnv: item.accountEnv,
-      deviceId: item.identity.deviceId,
-      clientEnvironment: item.identity.clientEnvironment,
-      telemetryRuntime: item.identity.telemetryRuntime,
-      credentialPath: item.accountEnv.credential_path,
-      socketPath: shared.socketPath,
-    })
-    syncSlotConfigMetaFromShared(item.ref, item.accountEnv, item.identity, opts.routing)
-    generations[item.ref] = item.accountEnv.env_generation
+    const entry = publishSharedAccount(shared.socketPath, item, opts.routing)
+    generations[item.accountEnv.ref] = entry.envGeneration
   }
   const daemonState = sharedDaemons.get(shared.configPath)
   if (daemonState?.cachedHealth) {
@@ -1355,7 +1373,10 @@ export function missingSharedAccountRefs(expectedRefs, listedAccounts) {
 export async function reconcileSharedCodexAccountsVerified(vms = [], opts = {}) {
   const maxAttempts = Math.max(1, Number(opts.verifyAttempts ?? 3) || 1)
   const retryDelayMs = Math.max(0, Number(opts.verifyRetryDelayMs ?? 1_500) || 0)
-  const expectedRefs = (Array.isArray(vms) ? vms : []).map((vm) => String(vm?.id || '').trim()).filter(Boolean)
+  const expectedRefs = (Array.isArray(vms) ? vms : [])
+    .filter(canRegisterSharedCodexAccount)
+    .map((vm) => String(vm?.id || '').trim())
+    .filter(Boolean)
   let last = null
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     last = await reconcileSharedCodexAccounts(vms, opts)
@@ -1368,7 +1389,7 @@ export async function reconcileSharedCodexAccountsVerified(vms = [], opts = {}) 
     }
     const listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5_000 }).catch(() => null)
     const missing = missingSharedAccountRefs(expectedRefs, listed?.ok ? listed.accounts : [])
-    if (missing.length === 0) {
+    if (listed?.ok && missing.length === 0) {
       return {
         ...last,
         verified: true,
@@ -1391,159 +1412,77 @@ export async function upsertSharedCodexAccount(vm, opts = {}) {
   const ref = String(vm.id).trim()
   const projectRoot = resolveProjectRootFromExecOrOpts(opts.exec || null, opts)
   const vmsDir = resolveVmsDir(opts, opts.exec || null)
+  const check = opts.startupRecoveryCheck
   const shared = await ensureSharedCodexKernel({ ...opts, vmsDir })
-  if (!shared.ok) return shared
+  const beforeStop = check?.()
+  if (beforeStop || !shared.ok) return beforeStop || shared
 
-  // Single-writer red line: stop any residual ABI 1 per-slot kernel before registering in ABI 2.
+  // Keep the per-slot writer stopped before registering on the shared daemon.
   const stopped = await ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts)
-  if (!stopped.ok) return { ok: false, reason: stopped.reason }
+  const beforeRegistration = check?.()
+  if (beforeRegistration || !stopped.ok || stopped.skipped) return beforeRegistration || stopped
 
-  const target = {
-    mode: 'shared',
-    socketPath: shared.socketPath,
-    tokenPath: shared.tokenPath,
-    token: shared.token,
-  }
+  const target = { mode: 'shared', socketPath: shared.socketPath, tokenPath: shared.tokenPath, token: shared.token }
+  const daemon = sharedDaemons.get(shared.configPath)
+  const ready = (daemon?.cachedHealth?.registry_state || shared.health?.registry_state) === 'ready'
   const cached = sharedAccountState.get(ref)
   const sameSocket = cached && cached.socketPath === shared.socketPath
-  const prevGen = sameSocket ? cached.envGeneration : 0
-  const probe = buildSharedAccountEnv(projectRoot, vm, opts, Math.max(1, prevGen), prevGen)
-
-  // Fast path: already registered on this live shared daemon with identical AccountEnv.
-  const daemonState = sharedDaemons.get(shared.configPath)
-  const knownReady = (daemonState?.cachedHealth?.registry_state || shared.health?.registry_state) === 'ready'
-  if (sameSocket && knownReady && !opts.force && sameAccountEnvContent(cached.accountEnv, probe.accountEnv)) {
-    return {
-      ok: true,
-      mode: 'shared',
-      cached: true,
-      ref,
-      envGeneration: cached.envGeneration,
-      socketPath: shared.socketPath,
-      tokenPath: shared.tokenPath,
-      token: shared.token,
-      deviceId: cached.deviceId,
-      clientEnvironment: cached.clientEnvironment,
-      telemetryRuntime: cached.telemetryRuntime,
-      accountEnv: cached.accountEnv,
-      health: shared.health,
-      describe: shared.describe,
-    }
-  }
-
-  // ABI 2 requires reconcile before PUT when registry_state is `empty`.
-  if (!knownReady) {
-    const existingAccounts = []
-    for (const [knownRef, entry] of sharedAccountState.entries()) {
-      if (entry.socketPath === shared.socketPath && knownRef !== ref) {
-        existingAccounts.push(entry.accountEnv)
-      }
-    }
-    const { accountEnv, identity } = buildSharedAccountEnv(projectRoot, vm, opts, Math.max(1, prevGen + 1), 0)
-    const ack = await reconcileCodexAccounts(
-      target,
-      { accounts: [...existingAccounts, accountEnv] },
-      { timeoutMs: opts.timeoutMs ?? 10_000 },
-    )
-    if (!ack.ok) return ack
-    sharedAccountState.set(ref, {
-      envGeneration: accountEnv.env_generation,
-      accountEnv,
-      deviceId: identity.deviceId,
-      clientEnvironment: identity.clientEnvironment,
-      telemetryRuntime: identity.telemetryRuntime,
-      credentialPath: accountEnv.credential_path,
-      socketPath: shared.socketPath,
-    })
-    syncSlotConfigMetaFromShared(ref, accountEnv, identity, opts.routing)
-    if (daemonState?.cachedHealth) {
-      daemonState.cachedHealth = { ...daemonState.cachedHealth, registry_state: ack.registry_state || 'ready' }
-    }
-    return {
-      ok: true,
-      mode: 'shared',
-      reconciled: true,
-      ref,
-      envGeneration: accountEnv.env_generation,
-      socketPath: shared.socketPath,
-      tokenPath: shared.tokenPath,
-      token: shared.token,
-      deviceId: identity.deviceId,
-      clientEnvironment: identity.clientEnvironment,
-      telemetryRuntime: identity.telemetryRuntime,
-      accountEnv,
-      health: daemonState?.cachedHealth || shared.health,
-      describe: shared.describe,
-    }
-  }
-
-  const nextGen = prevGen + 1
-  let { accountEnv, identity } = buildSharedAccountEnv(projectRoot, vm, opts, nextGen, prevGen)
-  let putRes = await upsertCodexAccount(target, ref, accountEnv, { timeoutMs: opts.timeoutMs ?? 5000 })
-
-  // Handle kernel restarted / empty mid-flight (503 registry_not_ready).
-  if (!putRes.ok && putRes.status === 503 && putRes.code === 'registry_not_ready') {
-    const existingAccounts = []
-    for (const [knownRef, entry] of sharedAccountState.entries()) {
-      if (entry.socketPath === shared.socketPath && knownRef !== ref) {
-        existingAccounts.push(entry.accountEnv)
-      }
-    }
-    const rec = await reconcileCodexAccounts(
-      target,
-      { accounts: [...existingAccounts, accountEnv] },
-      { timeoutMs: opts.timeoutMs ?? 10_000 },
-    )
-    if (!rec.ok) return rec
-    putRes = { ok: true, status: 200, ref, env_generation: accountEnv.env_generation }
-    if (daemonState?.cachedHealth) {
-      daemonState.cachedHealth = { ...daemonState.cachedHealth, registry_state: rec.registry_state || 'ready' }
-    }
-  } else if (
-    !putRes.ok &&
-    putRes.status === 409 &&
-    (putRes.code === 'generation_conflict' || putRes.code === 'stale_generation')
-  ) {
-    // Adopted a detached shared daemon whose registry already holds a higher generation for this ref.
-    const listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5000 })
-    const row = listed.ok ? listed.accounts?.find((a) => a.ref === ref) : null
-    const kernelGen = Number(row?.env_generation || 0)
-    const bumpedGen = Math.max(kernelGen, nextGen) + 1
-    const rebuilt = buildSharedAccountEnv(projectRoot, vm, opts, bumpedGen, kernelGen)
-    accountEnv = rebuilt.accountEnv
-    identity = rebuilt.identity
-    putRes = await upsertCodexAccount(target, ref, accountEnv, { timeoutMs: opts.timeoutMs ?? 5000 })
-  }
-
-  if (!putRes.ok) return putRes
-
-  const finalGen = Number(putRes.env_generation || accountEnv.env_generation)
-  accountEnv.env_generation = finalGen
-  sharedAccountState.set(ref, {
-    envGeneration: finalGen,
-    accountEnv,
-    deviceId: identity.deviceId,
-    clientEnvironment: identity.clientEnvironment,
-    telemetryRuntime: identity.telemetryRuntime,
-    credentialPath: accountEnv.credential_path,
-    socketPath: shared.socketPath,
-  })
-  syncSlotConfigMetaFromShared(ref, accountEnv, identity, opts.routing)
-  return {
+  const prev = sameSocket ? cached.envGeneration : 0
+  let built = buildSharedAccountEnv(projectRoot, vm, opts, prev + 1, ready ? prev : 0)
+  const result = (entry, extra) => ({
+    ...target,
     ok: true,
-    mode: 'shared',
     ref,
-    envGeneration: finalGen,
-    socketPath: shared.socketPath,
-    tokenPath: shared.tokenPath,
-    token: shared.token,
-    deviceId: identity.deviceId,
-    clientEnvironment: identity.clientEnvironment,
-    telemetryRuntime: identity.telemetryRuntime,
-    accountEnv,
-    health: daemonState?.cachedHealth || shared.health,
+    envGeneration: entry.envGeneration,
+    deviceId: entry.deviceId,
+    clientEnvironment: entry.clientEnvironment,
+    telemetryRuntime: entry.telemetryRuntime,
+    accountEnv: entry.accountEnv,
+    health: daemon?.cachedHealth || shared.health,
     describe: shared.describe,
+    ...extra,
+  })
+  if (sameSocket && ready && !opts.force && sameAccountEnvContent(cached.accountEnv, built.accountEnv)) {
+    return result(cached, { cached: true, health: shared.health })
   }
+
+  const timeoutMs = opts.timeoutMs ?? 5000
+  let ack
+  if (ready) {
+    ack = await upsertCodexAccount(target, ref, built.accountEnv, { timeoutMs })
+    const afterPut = check?.()
+    if (afterPut) return afterPut
+  }
+  // An empty registry needs all peers, including when a restart races with PUT.
+  if (!ready || (!ack.ok && ack.status === 503 && ack.code === 'registry_not_ready')) {
+    const accounts = []
+    for (const [other, entry] of sharedAccountState) {
+      if (other !== ref && entry.socketPath === shared.socketPath) accounts.push(entry.accountEnv)
+    }
+    accounts.push(built.accountEnv)
+    ack = await reconcileCodexAccounts(target, { accounts }, { timeoutMs: opts.timeoutMs ?? 10_000 })
+    const afterReconcile = check?.()
+    if (afterReconcile || !ack.ok) return afterReconcile || ack
+    if (daemon?.cachedHealth) {
+      daemon.cachedHealth = { ...daemon.cachedHealth, registry_state: ack.registry_state || 'ready' }
+    }
+  } else if (!ack.ok && ack.status === 409 && ['generation_conflict', 'stale_generation'].includes(ack.code)) {
+    // A detached daemon can already hold a newer generation. Retry once using its current value.
+    const listed = await listSharedCodexAccounts(target, { timeoutMs })
+    const beforeRetry = check?.()
+    if (beforeRetry) return beforeRetry
+    const row = listed.ok ? listed.accounts?.find((a) => a.ref === ref) : null
+    const current = Number(row?.env_generation || 0)
+    const next = Math.max(current, built.accountEnv.env_generation) + 1
+    built = buildSharedAccountEnv(projectRoot, vm, opts, next, current)
+    ack = await upsertCodexAccount(target, ref, built.accountEnv, { timeoutMs })
+    const afterRetry = check?.()
+    if (afterRetry) return afterRetry
+  }
+  if (!ack.ok) return ack
+  if (ack.env_generation) built.accountEnv.env_generation = Number(ack.env_generation)
+  const entry = publishSharedAccount(shared.socketPath, built, opts.routing)
+  return result(entry, ready ? {} : { reconciled: true })
 }
 
 export async function removeSharedCodexAccount(vmIdOrVm, opts = {}) {
@@ -1568,6 +1507,8 @@ export async function removeSharedCodexAccount(vmIdOrVm, opts = {}) {
   let envGeneration = Number(opts.envGeneration ?? opts.env_generation ?? cached?.envGeneration ?? 0)
   if (!(envGeneration >= 1)) {
     const listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 3000 })
+    const changed = opts.startupRecoveryCheck?.()
+    if (changed) return changed
     const row = listed.ok ? listed.accounts?.find((a) => a.ref === ref) : null
     envGeneration = Number(row?.env_generation || 1)
   }
@@ -1616,15 +1557,18 @@ export function ensureCodexKernel(execOrVm, opts = {}) {
 }
 
 async function ensureCodexKernelOnce(exec, vm, vmId, projectRoot, opts = {}) {
+  const beforeEnsure = opts.startupRecoveryCheck?.()
+  if (beforeEnsure) return beforeEnsure
   const wantShared = opts.mode === 'shared' || (opts.mode !== 'per-slot' && getCodexKernelMode() === 'shared')
   if (wantShared && vm?.id) {
     const inFlight = effectiveCodexInFlight(vmId)
     const ownSeat = ownsCodexKernelInFlight(vmId, opts.requestLease) ? 1 : 0
-    const perSlotBusy = hasResidualPerSlotKernel(projectRoot, vmId) && inFlight > ownSeat
-    const perSlotOverlap =
-      hasResidualPerSlotKernel(projectRoot, vmId) && !starts.has(vmId) && (isOverlap() || handoverRole() !== 'leader')
+    const residual = hasResidualPerSlotKernel(projectRoot, vmId)
+    const perSlotBusy = residual && inFlight > ownSeat
+    const perSlotOverlap = residual && !starts.has(vmId) && (isOverlap() || handoverRole() !== 'leader')
     if (!perSlotBusy && !perSlotOverlap) {
       const upserted = await upsertSharedCodexAccount(vm, { ...opts, projectRoot, exec })
+      if (upserted.skipped || upserted.code === 'slot_intent_changed') return upserted
       if (upserted.ok) {
         return {
           ok: true,
@@ -1671,7 +1615,9 @@ async function ensurePerSlotCodexKernelOnce(
   const stopping = stops.get(vmId)
   if (stopping) {
     const stopped = await stopping
-    if (!stopped.ok) return stopped
+    const changed = startupRecoveryCheck?.()
+    if (changed) return changed
+    if (!stopped.ok && stopped.code !== 'slot_intent_changed') return stopped
   }
   const bin = codexKernelBinPath()
   if (!bin) return { ok: false, reason: 'bin_missing' }
@@ -1693,8 +1639,8 @@ async function ensurePerSlotCodexKernelOnce(
   const stale =
     !stampedBinDigest || shouldRecycleCodexKernel({ wanted, stamped, inFlight, binDigest, stampedBinDigest })
   if (!reuseHealthy && stale && inFlight <= ownSeat && !isOverlap() && handoverRole() === 'leader') {
-    const stopped = await stopCodexKernelAndWait(exec)
-    if (!stopped.ok) return stopped
+    const stopped = await stopCodexKernelAndWait(exec, { startupRecoveryCheck })
+    if (!stopped.ok || stopped.skipped) return stopped
   } else if (trackedAlive && !forceHealthCheck && healthCacheTtlMs > 0) {
     const cachedHealth = getCachedCodexKernelHealth(vmId, paths.socketPath, healthCacheTtlMs)
     if (cachedHealth) {
@@ -1702,24 +1648,41 @@ async function ensurePerSlotCodexKernelOnce(
       return { ok: true, mode: 'per-slot', reused: true, cachedHealth: true, health: cachedHealth }
     }
   }
-  const live = await waitForHealth(exec, Math.min(800, Math.max(200, Number(timeoutMs) || 800)))
+  const original = socketIdentity(paths.socketPath)
+  const live = await waitForHealth(exec, Math.min(800, Math.max(200, Number(timeoutMs) || 800)), startupRecoveryCheck)
+  if (live.cancelled) return live.cancelled
   if (live.ok) {
     if (trackedAlive) recordCodexKernelHealthCache(vmId, paths.socketPath, live.health)
     return { ok: true, mode: 'per-slot', reused: true, health: live.health }
   }
-  const current = starts.get(vmId)
-  if (!childHasExited(current)) {
-    const waited = await waitForHealth(exec, timeoutMs)
-    if (waited.ok) recordCodexKernelHealthCache(vmId, paths.socketPath, waited.health)
-    return waited.ok ? { ...waited, mode: 'per-slot' } : waited
+  const waitForChild = async () => {
+    const ready = await waitForHealth(exec, timeoutMs, startupRecoveryCheck)
+    if (ready.cancelled) return ready.cancelled
+    if (ready.ok) recordCodexKernelHealthCache(vmId, paths.socketPath, ready.health)
+    return ready.ok ? { ...ready, mode: 'per-slot' } : ready
   }
+  if (!childHasExited(starts.get(vmId))) return waitForChild()
   // A slow or unhealthy listener still owns the path; never unlink its live socket.
   if (!['ENOENT', 'ECONNREFUSED'].includes(live.health?.code)) return live
-  try {
-    if (paths.socketPath) fs.unlinkSync(paths.socketPath)
-  } catch {}
   const changed = startupRecoveryCheck?.()
   if (changed) return changed
+  const current = socketIdentity(paths.socketPath)
+  if (current !== null) {
+    // A missing socket may have been created while the last probe was sleeping.
+    if (
+      !current ||
+      !current.isSocket() ||
+      live.health.code !== 'ECONNREFUSED' ||
+      !sameSocketIdentity(original, current)
+    ) {
+      return { ok: false, reason: 'socket_path_occupied' }
+    }
+    try {
+      fs.unlinkSync(paths.socketPath)
+    } catch (error) {
+      if (error.code !== 'ENOENT') return { ok: false, reason: 'socket_unlink_failed' }
+    }
+  }
   clearCodexKernelSocketCache(paths.socketPath)
   invalidateCodexKernelHealthCache(vmId)
   const child = spawn(bin, [paths.configPath], {
@@ -1747,12 +1710,10 @@ async function ensurePerSlotCodexKernelOnce(
   })
   writeLimitStamp(paths.configPath, wanted)
   writeBinStamp(paths.configPath, binDigest)
-  const ready = await waitForHealth(exec, timeoutMs)
-  if (ready.ok) recordCodexKernelHealthCache(vmId, paths.socketPath, ready.health)
-  return ready.ok ? { ...ready, mode: 'per-slot' } : ready
+  return waitForChild()
 }
 
-async function waitForHealth(exec, timeoutMs) {
+async function waitForHealth(exec, timeoutMs, check) {
   const deadline = Date.now() + Math.max(200, Number(timeoutMs) || 8000)
   let last = { ok: false, reason: 'not_ready' }
   while (Date.now() < deadline) {
@@ -1762,6 +1723,8 @@ async function waitForHealth(exec, timeoutMs) {
       reason: 'health_error',
       error: String(error.message || error),
     }))
+    const cancelled = check?.()
+    if (cancelled) return { cancelled }
     if (last?.ok || Number(last?.status) === 200) return { ok: true, health: last }
     await new Promise((r) => setTimeout(r, 100))
   }

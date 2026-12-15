@@ -1,10 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
-import { closeDatabaseAsync, createDatabase, getDb, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { zonedDayStartMs } from '../../src/lib/core/timezone.mjs'
 import { createKeySelfHandler, decodeCursor, encodeCursor } from '../../src/lib/protocol/key-self.mjs'
@@ -12,16 +9,6 @@ import { createKeySelfHandler, decodeCursor, encodeCursor } from '../../src/lib/
 const MASTER = 'master-secret-for-key-self-tests'
 const NOW = Date.parse('2026-11-06T12:00:00.000Z')
 const DAY = 86400_000
-
-function freshDb(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-key-self-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
-  t.after(() => {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
-  return db
-}
 
 /** Same identity rules as server.mjs requireAuth: master, panel session, managed key (+ canAccept unless keyGate is off). */
 function fakeRequireAuth(store) {
@@ -56,8 +43,16 @@ function fakeRequireAuth(store) {
   }
 }
 
-function setup(t, { db = freshDb(t), rate, localReads = true } = {}) {
+async function setup(t, { global = false, rate } = {}) {
+  const { db, close } = await openTestDatabase({ prefix: 'key_self', global })
   const store = new ApiKeyStore({ db })
+  t.after(async () => {
+    try {
+      await store.close()
+    } finally {
+      await close()
+    }
+  })
   const logs = new UsageLogsRepo(db)
   const handle = createKeySelfHandler({
     json(res, status, body) {
@@ -66,7 +61,7 @@ function setup(t, { db = freshDb(t), rate, localReads = true } = {}) {
     },
     requireAuth: fakeRequireAuth(store),
     apiKeyStore: store,
-    getUsageLogs: () => (localReads ? logs : assert.fail('usage read fell back to the main thread')),
+    getUsageLogs: () => logs,
     ...(rate ? { rate } : {}),
   })
   const call = async (pathAndQuery, { key, headers = {}, panelSession = false, now = NOW } = {}) => {
@@ -118,7 +113,7 @@ function assertNoLeak(body) {
 }
 
 test('quota returns the key limits, usage and the canAccept verdict', async (t) => {
-  const { store, call } = setup(t)
+  const { store, call } = await setup(t)
   addUser(store, 'u-owner', { concurrency: 3 })
   const rec = store.create({
     name: 'client-a',
@@ -169,7 +164,7 @@ test('quota returns the key limits, usage and the canAccept verdict', async (t) 
 })
 
 test('quota limits read null when unlimited; keys without an owner have no user concurrency', async (t) => {
-  const { store, call } = setup(t)
+  const { store, call } = await setup(t)
   const rec = store.create({ name: 'free', max_concurrency: 0 })
   const { body } = await call('/v1/me/quota', { key: rec.key })
   assert.deepEqual(body.usd, { limit: null, used: 0, remaining: null, exceeded: false })
@@ -189,7 +184,7 @@ test('quota limits read null when unlimited; keys without an owner have no user 
 })
 
 test('admin owners show no user concurrency cap, same as canAccept', async (t) => {
-  const { store, call } = setup(t)
+  const { store, call } = await setup(t)
   addUser(store, 'u-admin', { role: 'admin', concurrency: 1 })
   const rec = store.create({ name: 'ops', user_id: 'u-admin', max_concurrency: 0 })
   store.acquire(rec)
@@ -201,7 +196,7 @@ test('admin owners show no user concurrency cap, same as canAccept', async (t) =
 })
 
 test('master key and panel sessions get 400; disabled, deleted and disabled-owner keys get 401', async (t) => {
-  const { store, call } = setup(t)
+  const { store, call } = await setup(t)
   for (const p of ['/v1/me/quota', '/v1/me/usage']) {
     const master = await call(p, { headers: { authorization: `Bearer ${MASTER}` } })
     assert.equal(master.status, 400)
@@ -234,7 +229,7 @@ test('master key and panel sessions get 400; disabled, deleted and disabled-owne
 })
 
 test('expired and exhausted keys still read their quota and see why they are refused', async (t) => {
-  const { store, call } = setup(t)
+  const { store, call } = await setup(t)
   const expired = store.create({ name: 'old', expires_at: new Date(Date.now() - 1000).toISOString() })
   let res = await call('/v1/me/quota', { key: expired.key, now: Date.now() })
   assert.equal(res.status, 200)
@@ -262,7 +257,7 @@ test('expired and exhausted keys still read their quota and see why they are ref
 })
 
 test('every limit flag agrees with canAccept', async (t) => {
-  const { store, call } = setup(t)
+  const { store, call } = await setup(t)
   addUser(store, 'u-cap', { concurrency: 1 })
   const now = Date.now()
   const scenarios = [
@@ -319,7 +314,7 @@ test('every limit flag agrees with canAccept', async (t) => {
 })
 
 test('self queries take no concurrency, RPM or usage', async (t) => {
-  const { store, logs, call } = setup(t)
+  const { store, logs, call } = await setup(t)
   const rec = store.create({ name: 'quiet', rpm: 1, max_concurrency: 1 })
   for (let i = 0; i < 5; i++) {
     assert.equal((await call('/v1/me/quota', { key: rec.key })).status, 200)
@@ -336,7 +331,7 @@ test('self queries take no concurrency, RPM or usage', async (t) => {
 })
 
 test('usage sums today / 7d / 30d by client model and sees only this key', async (t) => {
-  const { store, logs, call } = setup(t)
+  const { store, logs, call } = await setup(t)
   addUser(store, 'u-owner')
   addUser(store, 'u-other')
   const mine = store.create({ name: 'mine', user_id: 'u-owner' })
@@ -430,7 +425,7 @@ test('usage sums today / 7d / 30d by client model and sees only this key', async
 })
 
 test('usage today follows tz; unknown tz falls back to UTC', async (t) => {
-  const { store, call } = setup(t)
+  const { store, call } = await setup(t)
   const rec = store.create({ name: 'tz' })
   const sh = await call('/v1/me/usage?tz=Asia/Shanghai', { key: rec.key })
   assert.equal(sh.body.timezone, 'Asia/Shanghai')
@@ -441,7 +436,7 @@ test('usage today follows tz; unknown tz falls back to UTC', async (t) => {
 })
 
 test('recent requests page by cursor without gaps or repeats, capped at 100', async (t) => {
-  const { store, logs, call } = setup(t)
+  const { store, logs, call } = await setup(t)
   const rec = store.create({ name: 'pager' })
   const other = store.create({ name: 'noise' })
   const tied = new Date(NOW - 10 * 60_000).toISOString()
@@ -499,29 +494,36 @@ test('recent requests page by cursor without gaps or repeats, capped at 100', as
   assert.equal(bad.body.error.param, 'before')
 })
 
-test('key self-service reads seek the existing api_key_id index', (t) => {
-  const db = freshDb(t)
-  const plan = (sql, ...params) =>
-    db
-      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
-      .all(...params)
-      .map((r) => r.detail)
-      .join('\n')
+test('key self-service reads seek the existing api_key_id index', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'key_self_plan' })
+  t.after(close)
+  await pgPool.query(`
+    INSERT INTO usage_logs (id, api_key_id, created_at)
+    SELECT i::text, 'k-' || (i % 256)::text,
+           to_char(timestamp '2026-11-06' + i * interval '1 second', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+    FROM generate_series(1, 8192) AS i
+  `)
+  await pgPool.query('ANALYZE usage_logs')
   const seen = []
-  const logs = new UsageLogsRepo(db)
-  const prepare = db.prepare.bind(db)
-  db.prepare = (sql) => {
-    if (/FROM usage_logs\s+WHERE api_key_id/.test(sql)) seen.push(sql)
-    return prepare(sql)
-  }
-  logs.keyUsagePeriods({ apiKeyId: 'k', periods: [{ name: 'today', since: NOW }] })
-  logs.keyRecentRequests({ apiKeyId: 'k', before: { created_at: new Date(NOW).toISOString(), id: 'log_x' } })
-  db.prepare = prepare
+  const logs = new UsageLogsRepo(db, {
+    pgPool: {
+      async query(sql, params) {
+        const plan = await pgPool.query('EXPLAIN (FORMAT JSON) ' + sql, params)
+        seen.push(plan.rows[0]['QUERY PLAN'][0].Plan)
+        return pgPool.query(sql, params)
+      },
+    },
+  })
+  await logs.keyUsagePeriodsAsync({ apiKeyId: 'k-17', periods: [{ name: 'today', since: NOW - DAY }] })
+  await logs.keyRecentRequestsAsync({
+    apiKeyId: 'k-17',
+    before: { created_at: new Date(NOW).toISOString(), id: 'log_x' },
+  })
   assert.equal(seen.length, 2)
-  for (const sql of seen) {
-    const detail = plan(sql, ...Array.from({ length: (sql.match(/\?/g) || []).length }, () => 'x'))
-    assert.match(detail, /USING INDEX idx_reqlog_key \(api_key_id=\? AND created_at[<>]\?\)/, detail)
+  function usesKeyIndex(node) {
+    return (node['Index Name'] && node['Index Cond']?.includes('api_key_id')) || (node.Plans || []).some(usesKeyIndex)
   }
+  for (const plan of seen) assert.ok(usesKeyIndex(plan), JSON.stringify(plan))
 })
 
 test('cursor round-trips and rejects junk', () => {
@@ -539,7 +541,7 @@ test('cursor round-trips and rejects junk', () => {
 })
 
 test('self queries are rate limited per key with Retry-After', async (t) => {
-  const { store, call } = setup(t, { rate: { capacity: 3, refillPerSec: 1 / 20 } })
+  const { store, call } = await setup(t, { rate: { capacity: 3, refillPerSec: 1 / 20 } })
   const a = store.create({ name: 'a' })
   const b = store.create({ name: 'b' })
   assert.equal((await call('/v1/me/quota', { key: a.key })).status, 200)
@@ -553,20 +555,17 @@ test('self queries are rate limited per key with Retry-After', async (t) => {
   assert.equal(store.canAccept(store.getById(a.id)).ok, true, 'inference gate is untouched')
 })
 
-test('usage reads go through the read-only worker pool when it runs', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-key-self-pool-'))
-  openDatabase({ dataDir: dir, pooled: true })
-  t.after(async () => {
-    await closeDatabaseAsync()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
-  const { store, logs, call } = setup(t, { db: getDb(), localReads: false })
+test('usage reads use the asynchronous PostgreSQL readers when the pool runs', async (t) => {
+  const { store, logs, call } = await setup(t, { global: true })
   const rec = store.create({ name: 'pooled' })
   seedLog(logs, { api_key_id: rec.id, created_at: new Date(NOW - 60_000).toISOString(), actual_cost: 1.5 })
+  const local = logs.keyUsagePeriods({ apiKeyId: rec.id, periods: [{ name: 'today', since: '2026-11-06T00:00:00Z' }] })
+  for (const method of ['keyUsagePeriods', 'keyRecentRequests']) {
+    t.mock.method(logs, method, () => assert.fail('usage read called synchronous ' + method))
+  }
   const pooled = await call('/v1/me/usage', { key: rec.key })
   assert.equal(pooled.status, 200)
   assert.equal(pooled.body.periods.today.cost, 1.5)
   assert.equal(pooled.body.recent.items.length, 1)
-  const local = logs.keyUsagePeriods({ apiKeyId: rec.id, periods: [{ name: 'today', since: '2026-11-06T00:00:00Z' }] })
   assert.deepEqual(pooled.body.periods.today, local.today)
 })

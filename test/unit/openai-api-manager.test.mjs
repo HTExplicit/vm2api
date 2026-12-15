@@ -1,4 +1,5 @@
 import test from 'node:test'
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -6,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { EventEmitter } from 'node:events'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SlotBrowserRepo } from '../../src/lib/db/repos/slot-browser-repo.mjs'
 import { OpenaiApiRepo } from '../../src/lib/db/repos/openai-api-repo.mjs'
 import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
@@ -23,9 +24,27 @@ async function until(predicate, message = 'manager did not settle') {
   }
 }
 
-function fixture(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-api-manager-'))
-  const db = createDatabase({ dataDir: directory })
+async function fixture(t) {
+  const { db, close } = await openTestDatabase({ prefix: 'account_manager' })
+  let directory, manager
+  t.after(async () => {
+    try {
+      if (manager) {
+        await manager.stop()
+        await until(() => !manager.running)
+      }
+    } finally {
+      try {
+        await close()
+      } finally {
+        if (directory) {
+          assert.ok(path.resolve(directory).startsWith(path.resolve(os.tmpdir()) + path.sep))
+          fs.rmSync(directory, { recursive: true })
+        }
+      }
+    }
+  })
+  directory = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-api-manager-'))
   const repo = new OpenaiApiRepo(db)
   const profiles = new SlotBrowserRepo(db)
   const store = new ApiEndpointStore({ db })
@@ -114,7 +133,7 @@ function fixture(t) {
     }
     dispose() {}
   }
-  let manager = new OpenaiApiManager({
+  manager = new OpenaiApiManager({
     cfg: { paths: { project: directory } },
     repo,
     credits,
@@ -228,13 +247,6 @@ function fixture(t) {
     })
     return profiles.get(entry.vm.id)
   }
-  t.after(async () => {
-    await manager.stop()
-    await until(() => !manager.running)
-    db.close()
-    assert.ok(path.resolve(directory).startsWith(path.resolve(os.tmpdir()) + path.sep))
-    fs.rmSync(directory, { recursive: true, force: true })
-  })
   return {
     directory,
     get manager() {
@@ -277,7 +289,7 @@ function fixture(t) {
 }
 
 test('an empty GPT slot without an account or balance job keeps its panel list readable', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const vm = { id: 'vm-empty', family: 'codex', status: 'stopped', schedulable: false, codex: {} }
   fs.mkdirSync(path.join(f.directory, 'vms'))
   fs.writeFileSync(path.join(f.directory, 'vms', `${vm.id}.json`), JSON.stringify(vm))
@@ -309,7 +321,7 @@ test('an empty GPT slot without an account or balance job keeps its panel list r
 })
 
 test('refreshing an unbound grant leaves configuration to an explicit request', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   await f.manager.refresh(entry.vm.id)
   f.repo.upsertAccount(entry.accountId, { claim_status: 'pending' })
@@ -324,8 +336,8 @@ test('refreshing an unbound grant leaves configuration to an explicit request', 
   assert.equal(f.repo.getAccount(entry.accountId).claim_status, 'pending')
 })
 
-test('API resolver follows current identity and proxy, independently of OAuth lifecycle and Platform session', (t) => {
-  const f = fixture(t)
+test('API resolver follows current identity and proxy, independently of OAuth lifecycle and Platform session', async (t) => {
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.repo.upsertAccount(entry.accountId, { setup_status: 'needs_login', storage_state: null })
@@ -347,7 +359,7 @@ test('API resolver follows current identity and proxy, independently of OAuth li
 })
 
 test('two accounts use separate persistent profiles, sessions and keys while sharing one organization project', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   f.manager.setup(a.vm.id)
@@ -382,7 +394,7 @@ test('two accounts use separate persistent profiles, sessions and keys while sha
 })
 
 test('new account keys resolve the default project instead of inheriting a legacy organization project', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.repo.upsertOrg('org-test', { project_id: 'proj-legacy-vm2api' })
   f.behavior.configure = async (options, adapterOptions) => {
@@ -400,7 +412,7 @@ test('new account keys resolve the default project instead of inheriting a legac
 })
 
 test('existing account keys are reused without reconfiguring or moving their project', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.repo.upsertOrg('org-test', { project_id: 'proj-legacy-vm2api' })
@@ -417,7 +429,7 @@ test('existing account keys are reused without reconfiguring or moving their pro
 })
 
 test('an error can retry immediately in the retained browser after the old job is removed', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   let attempts = 0
   let retried = false
@@ -461,7 +473,7 @@ test('an error can retry immediately in the retained browser after the old job i
 })
 
 test('same-window retry with an already saved key never creates or replaces it', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   let inspected = 0
@@ -486,7 +498,7 @@ test('same-window retry with an already saved key never creates or replaces it',
 })
 
 test('saving a new key precedes balance work and a balance failure neither loses the key nor starts a model query', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.behavior.balanceError = Object.assign(new Error('Billing temporarily unavailable'), { code: 'balance_unavailable' })
   f.manager.setup(entry.vm.id)
@@ -508,7 +520,7 @@ test('saving a new key precedes balance work and a balance failure neither loses
 })
 
 test('missing Billing sessions request login without opening a browser and preserve enabled API keys and the last balance', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.repo.upsertOrg('org-test', { balance: '12.5', balance_checked_at: '2020-01-01T00:00:00Z' })
@@ -525,7 +537,7 @@ test('missing Billing sessions request login without opening a browser and prese
 })
 
 test('a same-window general navigation continuation still verifies identity, reuses the key and saves HTTP Billing', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.behavior.goto = (url, page, setUrl) => {
@@ -551,7 +563,7 @@ test('a same-window general navigation continuation still verifies identity, reu
 })
 
 test('a continued general navigation cannot accept a different account identity', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.repo.upsertOrg('org-test', { balance: '12.5' })
@@ -573,7 +585,7 @@ test('a continued general navigation cannot accept a different account identity'
 })
 
 test('an ordinary general navigation error fails before identity and preserves the inference key', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.behavior.goto = () => {
@@ -589,7 +601,7 @@ test('an ordinary general navigation error fails before identity and preserves t
 })
 
 test('missing identity remains a retryable observation error and Billing authentication failures request login', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.repo.upsertOrg('org-test', { balance: '12.5', balance_checked_at: '2020-01-01T00:00:00Z' })
@@ -614,7 +626,7 @@ test('missing identity remains a retryable observation error and Billing authent
 })
 
 test('claim observations cannot postpone a failed balance retry', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   f.cacheBilling(entry)
@@ -648,7 +660,7 @@ test('claim observations cannot postpone a failed balance retry', async (t) => {
 })
 
 test('a different logged-in email cannot create a project key or contaminate account session state', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.behavior.inspect = () => ({ authenticated: true, email: 'someone-else@example.test', organizations: [] })
   f.manager.setup(entry.vm.id)
@@ -663,7 +675,7 @@ test('a different logged-in email cannot create a project key or contaminate acc
 })
 
 test('changing an account proxy during key creation rejects the stale task before saving a secret', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.behavior.configure = async (options) => {
     entry.vm.proxy = { url: 'socks5h://127.0.0.1:2080' }
@@ -677,7 +689,7 @@ test('changing an account proxy during key creation rejects the stale task befor
 })
 
 test('background refresh observes ten-minute freshness, skips disabled accounts and deduplicates shared organizations', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   const c = f.add('vm-c', 'account-c')
@@ -701,7 +713,7 @@ test('background refresh observes ten-minute freshness, skips disabled accounts 
 })
 
 test('a shared organization can refresh through another account when the first account needs login', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   f.installKey(a)
@@ -718,7 +730,7 @@ test('a shared organization can refresh through another account when the first a
 })
 
 test('another requested login is visibly queued while one is active and both are removed on shutdown', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   f.behavior.authenticated = false
@@ -739,7 +751,7 @@ test('another requested login is visibly queued while one is active and both are
 })
 
 test('deleted slots cannot interrupt queue cleanup or leak a newly opened browser', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   f.behavior.configure = async (options, adapterOptions) => {
@@ -764,7 +776,7 @@ test('deleted slots cannot interrupt queue cleanup or leak a newly opened browse
 })
 
 test('stopping while a browser is launching closes it before any Platform operation can run', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const originalCreate = f.manager.browserManager.createSession
   let release
@@ -791,7 +803,7 @@ test('stopping while a browser is launching closes it before any Platform operat
 })
 
 test('browser tickets cannot attach to a slot after its account identity changes', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.behavior.authenticated = false
   f.manager.setup(entry.vm.id)
@@ -821,7 +833,7 @@ test('browser tickets cannot attach to a slot after its account identity changes
 })
 
 test('a late key creation response after cancellation cannot save an account key or endpoint', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   let release
   let awaitingKey = false
@@ -848,7 +860,7 @@ test('a late key creation response after cancellation cannot save an account key
 })
 
 test('a deferred Billing result after cancellation cannot replace the old balance, fetch models or write ready', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   f.repo.upsertOrg('org-test', { balance: '12.5000', balance_checked_at: '2020-01-01T00:00:00Z' })
@@ -879,7 +891,7 @@ test('a deferred Billing result after cancellation cannot replace the old balanc
 })
 
 test('cancelling a background balance task waiting on a retained same-slot browser does not reopen it', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   const manual = await f.manager.browserManager.acquire(entry.vm.id, { purpose: 'oauth', interactive: true })
@@ -898,7 +910,7 @@ test('cancelling a background balance task waiting on a retained same-slot brows
 })
 
 test('a background refresh waiting on manual A cannot block interactive B after A closes', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   f.installKey(a)
@@ -931,7 +943,7 @@ test('a background refresh waiting on manual A cannot block interactive B after 
 })
 
 test('manual Platform setup promotes a same-slot background refresh without waiting for its own window to close', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   f.installKey(a)
   f.repo.upsertOrg('org-test', { balance_checked_at: '2020-01-01T00:00:00Z' })
@@ -956,7 +968,7 @@ test('manual Platform setup promotes a same-slot background refresh without wait
 })
 
 test('explicit setup waits for a cancelled HTTP task before starting the browser', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   f.installKey(a)
   f.cacheBilling(a)
@@ -981,7 +993,7 @@ test('explicit setup waits for a cancelled HTTP task before starting the browser
 })
 
 test('cancelling before a pending promotion runs prevents the interactive follow-up', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   f.installKey(a)
   await f.manager.browserManager.acquire(a.vm.id, { purpose: 'oauth', interactive: true })
@@ -997,7 +1009,7 @@ test('cancelling before a pending promotion runs prevents the interactive follow
 })
 
 test('cached Billing HTTP survives manager restart and updates only the canonical cookie jar', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   const before = f.cacheBilling(entry)
@@ -1021,7 +1033,7 @@ test('cached Billing HTTP survives manager restart and updates only the canonica
 })
 
 test('balance view follows the shared HTTP queue and clears transient state after completion', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   for (const entry of [a, b]) {
@@ -1054,7 +1066,7 @@ test('balance view follows the shared HTTP queue and clears transient state afte
 })
 
 test('balance view explains a manual-browser wait and cancellation leaves no active refresh state', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   const key = f.installKey(a)
@@ -1072,8 +1084,8 @@ test('balance view explains a manual-browser wait and cancellation leaves no act
   assert.equal(f.repo.getAccount(a.accountId).enabled, true)
 })
 
-test('balance view preserves login and refresh failures independently of inference and manual-only refresh', (t) => {
-  const f = fixture(t)
+test('balance view preserves login and refresh failures independently of inference and manual-only refresh', async (t) => {
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.cacheBilling(entry)
@@ -1094,7 +1106,7 @@ test('balance view preserves login and refresh failures independently of inferen
 })
 
 test('active interactive login is reported as needs-login before the task completes', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   f.behavior.authenticated = false
@@ -1110,7 +1122,7 @@ test('active interactive login is reported as needs-login before the task comple
 })
 
 test('HTTP authentication failure requires an explicit connection before later HTTP refreshes', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.cacheBilling(entry)
@@ -1140,7 +1152,7 @@ test('HTTP authentication failure requires an explicit connection before later H
 })
 
 test('missing Billing sessions remain pending login across restart until explicitly connected', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   f.repo.upsertOrg('org-test', { balance: '12.5', balance_checked_at: '2020-01-01T00:00:00Z' })
@@ -1162,7 +1174,7 @@ test('missing Billing sessions remain pending login across restart until explici
 })
 
 test('network and ordinary HTTP errors retain the old balance and never start recovery or affect inference state', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.cacheBilling(entry)
@@ -1184,7 +1196,7 @@ test('network and ordinary HTTP errors retain the old balance and never start re
 })
 
 test('balances of any sign do not release quota blocks and manual resume changes neither the API switch nor invalid-key state', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const block = '9999-12-31T23:59:59.999Z'
   const key = f.installKey(entry, { cooldown_until: block, disabled: true })
@@ -1215,7 +1227,7 @@ test('balances of any sign do not release quota blocks and manual resume changes
 })
 
 test('refresh interval changes apply live and zero keeps manual HTTP refresh available', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   f.cacheBilling(entry)
@@ -1242,7 +1254,7 @@ test('refresh interval changes apply live and zero keeps manual HTTP refresh ava
 })
 
 test('failed HTTP retries use the current interval rather than the value saved when the request failed', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   f.cacheBilling(entry)
@@ -1266,7 +1278,7 @@ test('failed HTTP retries use the current interval rather than the value saved w
 })
 
 test('waiting HTTP work uses the latest bound proxy after a manual browser closes', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   f.installKey(a)
@@ -1283,7 +1295,7 @@ test('waiting HTTP work uses the latest bound proxy after a manual browser close
 })
 
 test('a proxy change while HTTP is in flight cannot replace the balance or cookies', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   const before = f.cacheBilling(entry)
@@ -1304,7 +1316,7 @@ test('a proxy change while HTTP is in flight cannot replace the balance or cooki
 })
 
 test('cancelled queued HTTP work cannot let a later request overlap its predecessor', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entries = [f.add(), f.add('vm-b', 'account-b'), f.add('vm-c', 'account-c')]
   for (const entry of entries) {
     f.installKey(entry)
@@ -1338,7 +1350,7 @@ test('cancelled queued HTTP work cannot let a later request overlap its predeces
 })
 
 test('deleting a slot during HTTP cancels the job and does not recreate its saved state', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   f.cacheBilling(entry)
@@ -1361,7 +1373,7 @@ test('deleting a slot during HTTP cancels the job and does not recreate its save
 })
 
 test('a manual browser opened during HTTP prevents the old response from overwriting its cookies', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   const before = f.cacheBilling(entry)
@@ -1383,7 +1395,7 @@ test('a manual browser opened during HTTP prevents the old response from overwri
 
 for (const failurePoint of ['addKey', 'account', 'reload']) {
   test(`new key saving retries ${failurePoint} failures without duplicate or partial local records`, async (t) => {
-    const f = fixture(t)
+    const f = await fixture(t)
     const entry = f.add()
     const created = { organizationId: 'org-test', projectId: 'proj-test', apiKey: 'sk-atomic-fixture-secret' }
     if (failurePoint === 'addKey') {
@@ -1441,7 +1453,7 @@ for (const failurePoint of ['addKey', 'account', 'reload']) {
 }
 
 test('a key save reuses an unassociated matching source key and rejects another secret', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const endpoint = f.store.create({ kind: 'openai', name: 'Interrupted local save' })
   const created = { organizationId: 'org-test', projectId: 'proj-test', apiKey: 'sk-existing-unassociated-fixture' }
@@ -1467,7 +1479,7 @@ test('a key save reuses an unassociated matching source key and rejects another 
 })
 
 test('manual key input keeps one configuring job and wires continue to the active adapter', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   let options, complete
   f.behavior.configure = (value) => {
@@ -1531,7 +1543,7 @@ test('manual key input keeps one configuring job and wires continue to the activ
 })
 
 test('closing a browser aborts manual key input and prevents a late key save', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   let options
   f.behavior.configure = (value) => {
@@ -1555,7 +1567,7 @@ test('closing a browser aborts manual key input and prevents a late key save', a
 })
 
 test('setting the interval to zero lets in-flight HTTP finish and drops queued background work without changing its state', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   f.installKey(a)
@@ -1592,7 +1604,7 @@ test('setting the interval to zero lets in-flight HTTP finish and drops queued b
 })
 
 test('setting the interval to zero during HTTP prevents a later 401 from starting browser recovery', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   const block = '9999-12-31T23:59:59.999Z'
@@ -1625,7 +1637,7 @@ test('setting the interval to zero during HTTP prevents a later 401 from startin
 })
 
 test('background work waiting for a manual browser does not request HTTP or recover a missing session after zero is saved', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   f.installKey(a)
@@ -1643,7 +1655,7 @@ test('background work waiting for a manual browser does not request HTTP or reco
 })
 
 test('a read-only local database preserves the active task and captured secret until saving is retried', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const created = { apiKey: 'sk-readonly-local-save-fixture', remoteKeyId: 'key-readonly-fixture' }
   let adapter,
@@ -1657,7 +1669,7 @@ test('a read-only local database preserves the active task and captured secret u
     const live = f.manager.sessions.get(entry.vm.id)
     live.adapter.continueKeySetup = () => adapter.continueKeySetup()
     live.adapter.dispose = () => adapter.dispose()
-    f.repo.db.exec('PRAGMA query_only = ON')
+    f.repo.db.exec('SET default_transaction_read_only TO on')
     try {
       await assert.rejects(adapter.saveCreatedKey(created, setup), /readonly|read-only/i)
       failed = true
@@ -1680,7 +1692,7 @@ test('a read-only local database preserves the active task and captured secret u
     assert.equal(adapter.createdKey.apiKey, created.apiKey)
     assert.equal(f.store.listRaw().length, 0)
     assert.equal(f.repo.db.isTransaction, false)
-    f.repo.db.exec('PRAGMA query_only = OFF')
+    f.repo.db.exec('SET default_transaction_read_only TO off')
     await live.checkLogin()
     await f.settle()
     assert.equal(f.repo.getAccount(entry.accountId).setup_status, 'ready')
@@ -1690,12 +1702,12 @@ test('a read-only local database preserves the active task and captured secret u
     assert.equal(f.calls.sessions.length, 1)
     assert.equal(f.calls.configured.length, 1)
   } finally {
-    f.repo.db.exec('PRAGMA query_only = OFF')
+    f.repo.db.exec('SET default_transaction_read_only TO off')
   }
 })
 
 test('manual first binding is local, claimed-only, and keeps one encrypted upstream secret', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const previousSecret = process.env.VM2API_DB_SECRET
   process.env.VM2API_DB_SECRET = 'fixture-account-key-encryption'
   t.after(() => {
@@ -1737,8 +1749,8 @@ test('manual first binding is local, claimed-only, and keeps one encrypted upstr
   assert.equal(f.repo.getKey(saved.key_id).api_key, 'sk-manual-first')
 })
 
-test('manual replacement preserves local key identity and switch but clears prior call constraints only when changed', (t) => {
-  const f = fixture(t)
+test('manual replacement preserves local key identity and switch but clears prior call constraints only when changed', async (t) => {
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.repo.upsertAccount(entry.accountId, {
@@ -1762,7 +1774,7 @@ test('manual replacement preserves local key identity and switch but clears prio
 })
 
 test('local unbinding clears account references and its unused endpoint without removing claim, organization, or another account', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const a = f.add()
   const b = f.add('vm-b', 'account-b')
   const first = f.installKey(a)
@@ -1791,7 +1803,7 @@ test('local unbinding clears account references and its unused endpoint without 
 })
 
 test('manual account operations reject stale identities and a key belonging to a different slot', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   for (const action of [
@@ -1818,7 +1830,7 @@ test('manual account operations reject stale identities and a key belonging to a
 })
 
 test('Billing success cannot erase an upstream call error and resolver rereads key and effective constraints', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   const key = f.installKey(entry)
   f.cacheBilling(entry)
@@ -1840,8 +1852,8 @@ test('Billing success cannot erase an upstream call error and resolver rereads k
   assert.equal(f.manager.resolveAccountKey(key).enabled, false)
 })
 
-test('an old in-flight key failure cannot rewrite a replacement key error state', (t) => {
-  const f = fixture(t)
+test('an old in-flight key failure cannot rewrite a replacement key error state', async (t) => {
+  const f = await fixture(t)
   const entry = f.add()
   const previous = f.installKey(entry)
   f.manager.bindKey(entry.vm.id, { account_id: entry.accountId, api_key: 'sk-new-dispatch-secret' })
@@ -1853,7 +1865,7 @@ test('an old in-flight key failure cannot rewrite a replacement key error state'
 })
 
 test('local unbinding does not close an unrelated retained OAuth login browser', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const entry = f.add()
   f.installKey(entry)
   const browser = await f.manager.browserManager.acquire(entry.vm.id, {
@@ -1864,4 +1876,48 @@ test('local unbinding does not close an unrelated retained OAuth login browser',
   await f.manager.removeKey(entry.vm.id, { account_id: entry.accountId })
   assert.equal(f.manager.browserManager.jobs.get(entry.vm.id), browser)
   assert.equal(f.calls.closed.length, 0)
+})
+
+// 893317d218. Re-enter immediately from the error notification. A failed
+// inspection must release its job and input lock before the next attempt.
+test('a burst of failed inspections retires each job and keeps one browser session', async (t) => {
+  const f = await fixture(t)
+  const entry = f.add()
+  const id = entry.vm.id
+  const states = []
+  const manager = f.manager.browserManager
+  const setStatus = manager.setStatus.bind(manager)
+  let retries = 0
+  f.behavior.inspect = () => {
+    throw new Error('injected inspection failure')
+  }
+  manager.setStatus = (live, status, ...rest) => {
+    setStatus(live, status, ...rest)
+    if (status !== 'error') return
+    states.push([f.manager.jobs.has(id), live.inputLocked, live.checkLogin])
+    if (retries > 0) {
+      retries--
+      f.manager.setup(id)
+    }
+  }
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: 1, max: 5 }), async (burst) => {
+      const start = states.length
+      retries = burst - 1
+      f.manager.setup(id)
+      await f.settle()
+      assert.equal(retries, 0)
+      assert.deepEqual(
+        states.slice(start),
+        Array.from({ length: burst }, () => [false, false, null]),
+      )
+      assert.equal(f.manager.jobs.size, 0)
+      assert.equal(manager.state(id).status, 'error')
+      assert.equal(f.calls.sessions.length, 1)
+      assert.equal(f.calls.maxLiveBrowsers, 1)
+      assert.equal(f.calls.closed.length, 0)
+      assert.equal(f.calls.configured.length, 0)
+    }),
+    { seed: 1251514, numRuns: 12, examples: [[2], [5]] },
+  )
 })

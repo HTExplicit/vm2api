@@ -1,3 +1,5 @@
+import { shareClose } from './close-operation.mjs'
+import { waitForSignal, waitWithTimeout } from '../core/abortable.mjs'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -9,73 +11,55 @@ function problem(code, message) {
 }
 
 function processState(child) {
-  const state = { child, exited: false, error: null }
-  state.done = new Promise((resolve) => {
-    child.once('exit', () => {
-      state.exited = true
-      resolve()
-    })
-    child.once('error', (error) => {
-      state.error = error
-      if (!child.pid) {
-        state.exited = true
-        resolve()
-      }
-    })
+  const done = Promise.withResolvers()
+  const state = { child, exited: false, error: null, done: done.promise }
+  const exit = () => {
+    state.exited = true
+    done.resolve()
+  }
+  child.once('exit', exit)
+  child.once('error', (error) => {
+    state.error = error
+    if (!child.pid) exit()
   })
   return state
 }
 
 async function stopProcess(state, timeout = 5000) {
   if (!state || state.exited) return
-  const wait = async () => {
-    let timer
-    try {
-      return await Promise.race([
-        state.done.then(() => true),
-        new Promise((resolve) => {
-          timer = setTimeout(() => resolve(false), timeout)
-        }),
-      ])
-    } finally {
-      clearTimeout(timer)
-    }
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    state.child.kill(signal)
+    await waitWithTimeout(state.done, timeout)
+    if (state.exited) return
   }
-  state.child.kill('SIGTERM')
-  if (await wait()) return
-  state.child.kill('SIGKILL')
-  if (!(await wait())) throw problem('browser_display_close_failed', '浏览器显示进程尚未退出，请重试关闭。')
+  throw problem('browser_display_close_failed', '浏览器显示进程尚未退出，请重试关闭。')
 }
 
-function displayNumber(state, signal, timeout) {
-  return new Promise((resolve, reject) => {
-    const stream = state.child.stdio[3]
-    let value = ''
-    const finish = (error, number) => {
-      clearTimeout(timer)
-      stream.off('data', data)
-      state.child.off('error', failed)
-      state.child.off('exit', failed)
-      signal?.removeEventListener('abort', aborted)
-      if (error) reject(error)
-      else resolve(number)
+async function displayNumber(state, signal, timeout) {
+  const stream = state.child.stdio[3]
+  const number = Promise.withResolvers()
+  const failed = () => number.reject(problem('browser_display_failed', '无法启动浏览器虚拟显示。'))
+  let value = ''
+  const data = (chunk) => {
+    value += chunk.toString()
+    if (value.includes('\n')) {
+      const text = value.trim()
+      if (/^\d+$/.test(text)) number.resolve(text)
+      else failed()
     }
-    const failed = () => finish(problem('browser_display_failed', '无法启动浏览器虚拟显示。'))
-    const aborted = () => finish(signal.reason)
-    const data = (chunk) => {
-      value += chunk.toString()
-      if (!value.includes('\n')) return
-      const number = value.trim()
-      if (!/^\d+$/.test(number)) return failed()
-      finish(null, number)
-    }
-    const timer = setTimeout(failed, timeout)
-    stream.on('data', data)
-    state.child.once('error', failed)
-    state.child.once('exit', failed)
-    signal?.addEventListener('abort', aborted, { once: true })
-    if (signal?.aborted) aborted()
-  })
+  }
+  const timer = setTimeout(failed, timeout)
+  stream.on('data', data)
+  state.child.once('error', failed)
+  state.child.once('exit', failed)
+  try {
+    return await waitForSignal(number.promise, signal)
+  } finally {
+    clearTimeout(timer)
+    stream.off('data', data)
+    state.child.off('error', failed)
+    state.child.off('exit', failed)
+  }
 }
 
 async function waitForWindowManager(env, signal, states) {
@@ -102,18 +86,19 @@ export async function createHeadedDisplay({ signal } = {}, overrides = {}) {
   const stop = overrides.stopProcess || stopProcess
   let xvfb
   let openbox
-  let closing
   let env
-  const close = () => {
-    if (closing) return closing
-    closing = (async () => {
-      await stop(openbox)
-      await stop(xvfb)
-    })().finally(() => {
-      closing = null
+  const owner = {}
+  const close = () =>
+    shareClose(owner, async () => {
+      if (openbox) {
+        await stop(openbox)
+        openbox = null
+      }
+      if (xvfb) {
+        await stop(xvfb)
+        xvfb = null
+      }
     })
-    return closing
-  }
   try {
     xvfb = processState(
       spawnProcess('Xvfb', ['-displayfd', '3', '-screen', '0', '1920x1080x24', '-nolisten', 'tcp', '-noreset'], {

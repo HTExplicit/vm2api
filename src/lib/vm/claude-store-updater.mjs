@@ -22,6 +22,7 @@ import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { elf64ExecutableMachine } from './elf-header.mjs'
 import { decodeLicenseBytes } from './crag-license.mjs'
 import { CRAG_CLAUDE_SEMVER_RE, CRAG_CLAUDE_VERSION } from './slot-engine.mjs'
 import { validateReadOnlyNoFollowPath } from './custom-os-runtime.mjs'
@@ -92,18 +93,11 @@ export function inspectElfAndGlibc(
   } catch (err) {
     return { ok: false, code: 'claude_binary_unreadable', error: `cannot read binary: ${err?.message || err}` }
   }
-  if (
-    bytes.length < 64 ||
-    bytes.readUInt32BE(0) !== 0x7f454c46 ||
-    bytes[4] !== 2 ||
-    bytes[5] !== 1 ||
-    bytes[6] !== 1 ||
-    ![2, 3].includes(bytes.readUInt16LE(16))
-  ) {
+  const actualMachine = elf64ExecutableMachine(bytes)
+  if (actualMachine == null) {
     return { ok: false, code: 'claude_elf_invalid', error: 'staged binary is not a valid Linux ELF64 executable' }
   }
   const expectedMachine = arch === 'arm64' ? 183 : 62
-  const actualMachine = bytes.readUInt16LE(18)
   if (actualMachine !== expectedMachine) {
     return {
       ok: false,

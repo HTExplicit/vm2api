@@ -45,7 +45,7 @@ if (process.argv.includes('--client-once')) {
           res.writeHead(selected.status ?? 200, { 'content-type': 'application/json' });
           res.end(selected.raw ?? JSON.stringify({
             ...(selected.body ?? { ok: true, version: 'local-fixture' }),
-            fixture: { responded_at: Date.now(), path: req.url, method: req.method,
+            fixture: { responded_at: Number(process.hrtime.bigint() / 1_000_000n), path: req.url, method: req.method,
               headers: [req.headers['x-kin-internal-token'], req.headers['x-internal-token']] },
           }));
         }, selected.delayMs ?? 0);
@@ -82,7 +82,8 @@ if (process.argv.includes('--client-once')) {
         await configure({ delayMs: 15 })
         const pending = workerHealth(exec, { timeoutMs: 600 })
         blockCaller(1000)
-        const unblocked = Date.now()
+        // Both processes sample the same monotonic clock across wall-clock corrections.
+        const unblocked = Number(process.hrtime.bigint() / 1_000_000n)
         const result = await pending
         assert.equal(result.status, 200)
         assert.equal(result.ok, true)
@@ -112,6 +113,17 @@ if (process.argv.includes('--client-once')) {
         assert.equal(publicInvalid.process_up, false)
         assert.equal(publicInvalid.reachable, false)
         assert.equal(publicInvalid.error_code, 'worker_invalid_json')
+
+        // An exact-size health response is valid. The first excess byte must stop the read.
+        const limit = 1024 * 1024
+        const body = JSON.stringify({ ok: true })
+        for (const extra of [0, 1]) {
+          await configure({ raw: body.padEnd(limit + extra) })
+          const measured = await workerHealth(exec, { timeoutMs: 600 })
+          assert.equal(measured.ok, extra === 0)
+          if (extra) assert.equal(measured.code, 'worker_response_too_large')
+          else assert.equal(measured.status, 200)
+        }
 
         await configure({ status: 401, body: { ok: false, error: { code: 'unauthorized' } } })
         const rejected = await workerHealth(exec, { timeoutMs: 600 })

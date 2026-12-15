@@ -40,30 +40,24 @@ export function isVmRecordFile(base) {
   return !isReservedVmId(name.slice(0, -5))
 }
 
+// A record may introduce an alias without changing its filename. Readers that
+// cache directory order also need to observe local writes and fs.watch events.
+export let vmRecordGeneration = 0
+
 /** Slot record file names inside `dir` (missing/unreadable dir → `[]`). */
 export function listVmRecordFiles(dir) {
   try {
     return fs.readdirSync(dir).filter(isVmRecordFile)
   } catch {
+    // An interrupted enumeration cannot certify an empty directory.
+    vmRecordGeneration++
     return []
   }
 }
 
-/* --------------------------------------------------------------------------
- * Slot-record read cache.
- *
- * A scheduling attempt reads every slot record, and the pool re-runs the
- * attempt on every request, retry and failover. Caching UTF-8 text (never a
- * parsed object) keyed by path + statSignature(dev:ino:size:mtimeNs:ctimeNs)
- * avoids repeating those decodes while the on-disk identity is unchanged.
- * Using bigint stat with ctimeNs catches same-size external rewrites even
- * when mtime is preserved or restored. Callers always receive a newly
- * parsed object, so mutating a returned record cannot poison the next read.
- *
- * `KIN_VM_READ_CACHE_MS=0` disables the cache (escape hatch). The name is
- * historical; the value is only an on/off switch, not a TTL. Capacity is a
- * fixed LRU so deleted paths cannot accumulate without bound.
- * ------------------------------------------------------------------------ */
+// Check each hit against the current filesystem revision. Text readers parse
+// independent copies. Routing readers share a deep-frozen object. A value of
+// zero for KIN_VM_READ_CACHE_MS bypasses caching; this is not a time-to-live.
 const readCache = new Map()
 
 /** Conservative bound: a large fleet of records + credential files, LRU. */
@@ -76,71 +70,11 @@ const readCacheEnabled = (() => {
   return Number.isFinite(value) ? value > 0 : true
 })()
 
-function isNotFound(err) {
-  return err && err.code === 'ENOENT'
-}
-
-function statSignature(stat) {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
-}
-
-function putReadCache(file, entry) {
-  if (readCache.has(file)) readCache.delete(file)
-  readCache.set(file, entry)
-  if (readCache.size <= VM_READ_CACHE_MAX_ENTRIES) return
-  const oldest = readCache.keys().next().value
-  if (oldest !== undefined && oldest !== file) readCache.delete(oldest)
-}
-
-/** File text for `file`. Missing file → null; other I/O throws. */
-export function readFileCached(file) {
-  if (!readCacheEnabled) {
-    try {
-      return fs.readFileSync(file, 'utf8')
-    } catch (err) {
-      if (isNotFound(err)) return null
-      throw err
-    }
-  }
-  let stat
-  try {
-    stat = fs.statSync(file, { bigint: true })
-  } catch (err) {
-    readCache.delete(file)
-    if (isNotFound(err)) return null
-    throw err
-  }
-  const sig = statSignature(stat)
-  const hit = readCache.get(file)
-  if (hit && hit.sig === sig) {
-    putReadCache(file, hit)
-    return hit.text
-  }
-  let text
-  try {
-    text = fs.readFileSync(file, 'utf8')
-  } catch (err) {
-    readCache.delete(file)
-    if (isNotFound(err)) return null
-    throw err
-  }
-  putReadCache(file, { sig, text })
-  return text
-}
-
-/*
- * Shared parse cache for hot-path config files (routing.json).
- *
- * In-process writers go through atomicWriteJson, which invalidates the entry
- * after the rename; the next read re-parses lazily. Writers outside the process
- * (scp, manual edits, other processes) send no notice, so every read still does
- * one stat and compares dev/ino/size/mtimeNs/ctimeNs. ctime moves on any content
- * or utimes change, so a same-size swap with a restored mtime is still caught.
- *
- * The returned object is deep-frozen and shared across callers: read it, never
- * mutate it. Copy first when a caller needs a modified version.
- */
 const parsedJsonCache = new Map()
+
+function sameRevision(a, b) {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+}
 
 function deepFreeze(value) {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value
@@ -148,38 +82,49 @@ function deepFreeze(value) {
   return Object.freeze(value)
 }
 
-function parseFrozen(file) {
-  let text
+function cachedRead(file, cache, decode) {
   try {
-    text = fs.readFileSync(file, 'utf8')
-  } catch (err) {
-    if (isNotFound(err)) return null
-    throw err
+    if (!readCacheEnabled) return decode(fs.readFileSync(file, 'utf8'))
+    const stat = fs.statSync(file, { bigint: true })
+    const hit = cache.get(file)
+    cache.delete(file)
+    if (hit && sameRevision(hit, stat)) {
+      cache.set(file, hit)
+      return hit.value
+    }
+    // A symlink can change between stat and open and then change back.
+    // Only cache bytes under the identity of the descriptor that supplied them.
+    const fd = fs.openSync(file, 'r')
+    try {
+      const text = fs.readFileSync(fd, 'utf8')
+      const value = decode(text)
+      if (value !== null && sameRevision(stat, fs.fstatSync(fd, { bigint: true }))) {
+        const { dev, ino, size, mtimeNs, ctimeNs } = stat
+        cache.set(file, { dev, ino, size, mtimeNs, ctimeNs, value })
+        if (cache.size > VM_READ_CACHE_MAX_ENTRIES) cache.delete(cache.keys().next().value)
+      }
+      return value
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch (error) {
+    cache.delete(file)
+    if (error?.code === 'ENOENT') return null
+    throw error
   }
-  return deepFreeze(JSON.parse(text))
 }
 
-/**
- * Parsed JSON shared across callers as one deep-frozen object. Missing file → null;
- * corrupt JSON throws (and drops any stale entry) so each caller keeps its own fallback.
- */
+const textValue = (text) => text
+const frozenJson = (text) => deepFreeze(JSON.parse(text))
+
+/** Missing file → null. Other I/O errors propagate. */
+export function readFileCached(file) {
+  return cachedRead(file, readCache, textValue)
+}
+
+/** Corrupt input throws and evicts the stale entry. */
 export function readJsonParsedCached(file) {
-  if (!readCacheEnabled) return parseFrozen(file)
-  let stat
-  try {
-    stat = fs.statSync(file, { bigint: true })
-  } catch (err) {
-    parsedJsonCache.delete(file)
-    if (isNotFound(err)) return null
-    throw err
-  }
-  const sig = statSignature(stat)
-  const hit = parsedJsonCache.get(file)
-  if (hit && hit.sig === sig) return hit.doc
-  parsedJsonCache.delete(file)
-  const doc = parseFrozen(file)
-  if (doc != null) parsedJsonCache.set(file, { sig, doc })
-  return doc
+  return cachedRead(file, parsedJsonCache, frozenJson)
 }
 
 /** Parsed JSON for `file`. Missing file → null; corrupt JSON and other I/O throw. */
@@ -189,12 +134,28 @@ export function readJsonCached(file) {
   return JSON.parse(text)
 }
 
+// Prefix scans need only a slot ID. Keep the immutable string on the same
+// bounded, revision-checked entry as the text. Never retain a mutable object.
+export function readVmRecordId(file) {
+  const text = readFileCached(file)
+  if (text == null) return null
+  const hit = readCache.get(file)
+  if (hit && Object.hasOwn(hit, 'recordId')) return hit.recordId
+  const id = JSON.parse(text)?.id
+  if (hit && typeof id === 'string') hit.recordId = id
+  return id
+}
+
 /** Drop one path (or the whole cache). Returns whether a path entry was present. */
 export function invalidateReadCache(file = null) {
   if (!file) {
+    vmRecordGeneration++
     readCache.clear()
     parsedJsonCache.clear()
     return
+  }
+  if (typeof file === 'string' && path.basename(path.dirname(file)) === 'vms' && isVmRecordFile(path.basename(file))) {
+    vmRecordGeneration++
   }
   parsedJsonCache.delete(file)
   return readCache.delete(file)
@@ -206,8 +167,10 @@ export function invalidateVmSlotReadCache(projectRoot, id) {
   invalidateReadCache(path.join(projectRoot, 'vms', `${id}.json`))
   const home = path.join(projectRoot, 'vms', id)
   const prefix = home + path.sep
-  for (const file of readCache.keys()) {
-    if (file === home || file.startsWith(prefix)) readCache.delete(file)
+  for (const cache of [readCache, parsedJsonCache]) {
+    for (const file of cache.keys()) {
+      if (file === home || (typeof file === 'string' && file.startsWith(prefix))) cache.delete(file)
+    }
   }
 }
 
@@ -282,40 +245,146 @@ export async function withVmLock(key, fn, { signal } = {}) {
   }
 }
 
-function writeAtomicText(filePath, data, parsedOrData, { mode, durable = false } = {}) {
-  const dir = path.dirname(filePath)
-  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`)
-  fs.writeFileSync(tmp, data, { mode, flush: durable })
+const powerChanges = new Map()
+
+export function vmPowerChangePending(key) {
+  return powerChanges.has(key)
+}
+
+export function withVmPowerChange(key, fn) {
+  const run = withVmLock(key, fn)
+  powerChanges.set(key, run)
+  return run.finally(() => {
+    if (powerChanges.get(key) === run) powerChanges.delete(key)
+  })
+}
+
+// A concurrent rename can move the exclusively opened file and reuse its name.
+function checkStagedFile(file, owner, linked = false) {
+  const entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
+  // Creating a hard link changes ctime. Its source must still be the same inode.
+  const owned =
+    entry?.isFile() &&
+    (linked
+      ? entry.dev === owner.dev && entry.ino === owner.ino
+      : entry.birthtimeNs === owner.birthtimeNs && sameRevision(entry, owner))
+  if (!owned) throw Object.assign(new Error('Staged file changed before publication'), { code: 'ESTALE' })
+}
+
+function discardStagedFile(file, owner, linked = false) {
   try {
-    fs.renameSync(tmp, filePath)
+    checkStagedFile(file, owner, linked)
+    fs.unlinkSync(file)
+  } catch {}
+}
+
+function stageFile(file, data, mode, flush) {
+  const fd = fs.openSync(file, 'wx', mode)
+  let owner, failure
+  try {
+    fs.writeFileSync(fd, data)
+    if (mode != null) {
+      try {
+        fs.fchmodSync(fd, mode)
+      } catch {}
+    }
+    if (flush) fs.fsyncSync(fd)
   } catch (e) {
+    failure = e
+  }
+  // Capture the descriptor revision even for a short write. Preserve the
+  // primary error if inspecting or closing the descriptor also fails.
+  try {
+    owner = fs.fstatSync(fd, { bigint: true })
+  } catch (e) {
+    failure ??= e
+  }
+  try {
+    fs.closeSync(fd)
+  } catch (e) {
+    failure ??= e
+  }
+  if (failure) {
+    if (owner) discardStagedFile(file, owner)
+    throw failure
+  }
+  return owner
+}
+
+/** Create a new file without replacing another writer's bytes. */
+export function writeNewFile(file, data, { mode, flush = false } = {}) {
+  checkStagedFile(file, stageFile(file, data, mode, flush))
+}
+
+function writeAtomicText(
+  filePath,
+  data,
+  parsedOrData,
+  { mode, durable = false, beforePublish, exclusive = false } = {},
+) {
+  const dir = path.dirname(filePath)
+  const stem = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+  let tmp = stem + '.tmp'
+  let owner
+  for (let suffix = 1; ; suffix++) {
     try {
-      fs.unlinkSync(tmp)
-    } catch {}
+      owner = stageFile(tmp, data, mode, durable)
+      break
+    } catch (error) {
+      if (error.code !== 'EEXIST' || error.syscall !== 'open') throw error
+      tmp = `${stem}.${suffix}.tmp`
+    }
+  }
+  try {
+    if (beforePublish && !beforePublish(data)) {
+      discardStagedFile(tmp, owner)
+      return false
+    }
+    // Recheck after the caller's guard. The check and the OS operation
+    // are separate, so external writers still need to coordinate.
+    checkStagedFile(tmp, owner)
+    if (exclusive) {
+      let linked = false
+      try {
+        fs.linkSync(tmp, filePath)
+        linked = true
+      } catch (error) {
+        if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EMLINK'].includes(error.code)) throw error
+        checkStagedFile(tmp, owner)
+        fs.copyFileSync(tmp, filePath, fs.constants.COPYFILE_EXCL)
+      }
+      discardStagedFile(tmp, owner, linked)
+    } else fs.renameSync(tmp, filePath)
+  } catch (e) {
+    discardStagedFile(tmp, owner)
     throw e
   }
   invalidateReadCache(filePath)
-  if (durable && process.platform !== 'win32') {
-    const fd = fs.openSync(dir, 'r')
-    try {
-      fs.fsyncSync(fd)
-    } finally {
-      fs.closeSync(fd)
+  try {
+    if (durable && process.platform !== 'win32') {
+      const directory = fs.openSync(dir, 'r')
+      try {
+        fs.fsyncSync(directory)
+      } finally {
+        fs.closeSync(directory)
+      }
     }
+  } finally {
+    // A failed directory sync still leaves the replacement visible to readers.
+    if (parsedOrData !== undefined) notifyVmWrite(filePath, parsedOrData)
   }
-  if (mode) {
-    try {
-      fs.chmodSync(filePath, mode)
-    } catch {}
-  }
-  invalidateReadCache(filePath)
-  notifyVmWrite(filePath, parsedOrData)
   return true
 }
 
-export function atomicWriteJson(filePath, obj, { mode, durable = false } = {}) {
+/** Rename commits its database changes separately and may have to restore the original bytes. */
+export function writeJsonNoHook(file, obj, options) {
+  const bytes = typeof obj === 'string' || Buffer.isBuffer(obj) ? obj : JSON.stringify(obj, null, 2)
+  return writeAtomicText(file, bytes, undefined, options)
+}
+
+export function atomicWriteJson(filePath, obj, options) {
   const data = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2)
-  return writeAtomicText(filePath, data, obj, { mode, durable })
+  return writeAtomicText(filePath, data, obj, options)
 }
 
 export function writeJsonIfChanged(filePath, obj, { mode } = {}) {

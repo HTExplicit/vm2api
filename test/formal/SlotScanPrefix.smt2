@@ -1,0 +1,120 @@
+; One epoch of a directory snapshot, one arbitrary requested id. A position
+; represents a readable slot file, or a skipped entry. A complete refresh
+; can additionally decline duplicate ids and defer them to the full list.
+; Neither the order of filenames nor the order of queries is constrained.
+; This checks the base and inductive steps of the incremental prefix scan.
+(set-logic QF_LIA)
+(declare-const files Int)
+(declare-const cursor Int)
+(declare-const first Int)
+(declare-const saved Int)
+(declare-const isMatch Bool)
+(assert (and (>= files 0) (<= 0 cursor) (<= cursor files)
+             (<= 0 first) (<= first files)))
+; first = files denotes absence. Later entries may repeat that id.
+(assert (=> (or (< cursor first) (= cursor files)) (not isMatch)))
+(assert (=> (and (= first cursor) (< first files)) isMatch))
+(define-fun known ((n Int)) Int (ite (< first n) first (- 1)))
+(define-fun correct () Bool (= saved (known cursor)))
+(define-fun advance () Int (ite (< cursor files) (+ cursor 1) cursor))
+(define-fun inserted () Int (ite (and isMatch (= saved (- 1))) cursor saved))
+(define-fun overwritten () Int (ite isMatch cursor saved))
+; Charges for a successful sequence of direct lookup requests within
+; one epoch. A cache miss advances the cursor, a hit rechecks one file.
+(declare-const selections Int)
+(declare-const visits Int)
+(declare-const stop Int)
+(assert (and (>= selections 0) (>= visits 0) (<= cursor stop) (<= stop files)))
+(define-fun work () Int (+ visits (ite (= stop cursor) 1 (- stop cursor))))
+; Equality with the disk view requires observing each order change.
+; Assume no wraparound or concurrent mutation inside the current lookup.
+(declare-const published Bool)
+(declare-const delivered Bool)
+(declare-const dirChanged Bool)
+(declare-const incomplete Bool)
+(declare-const current Int)
+(assert (and (<= 0 current) (<= current files)))
+(define-fun reset () Bool (or published delivered dirChanged incomplete))
+(define-fun changed () Bool (not (= first current)))
+(define-fun stale () Bool (and correct changed (>= saved 0) (not reset)))
+
+(echo "01 An empty prefix has no first match")
+(push)
+(assert (distinct (known 0) (- 1)))
+(check-sat)
+(pop)
+
+(echo "02 Inserting only unseen IDs preserves first matches at each position")
+(push)
+(assert (and correct (distinct inserted (known advance))))
+(check-sat)
+(pop)
+
+(echo "03 All remembered positions are strictly before the next unexamined file")
+(push)
+(assert (and correct (>= saved 0) (or (>= saved cursor) (distinct saved first))))
+(check-sat)
+(pop)
+
+(echo "04 At exhaustion a missing key has no matching record")
+(push)
+(assert (and correct (= cursor files) (= saved (- 1)) (< first files)))
+(check-sat)
+(pop)
+
+(echo "05 An earlier match survives an arbitrary later duplicate")
+(push)
+(assert (and correct isMatch (< first cursor) (distinct inserted first)))
+(check-sat)
+(pop)
+
+(echo "06 Work starts within the prefix plus lookup bound")
+(push)
+(assert (and (= cursor 0) (= visits 0) (= selections 0) (> visits (+ cursor selections))))
+(check-sat)
+(pop)
+
+(echo "07 Adding a lookup preserves the prefix plus lookup bound")
+(push)
+(assert (and (<= visits (+ cursor selections)) (> work (+ stop selections 1))))
+(check-sat)
+(pop)
+
+(echo "08 A complete stable epoch costs at most files plus lookups in record checks")
+(push)
+(assert (and (<= visits (+ cursor selections)) (> visits (+ files selections))))
+(check-sat)
+(pop)
+
+(echo "09 A delivered change or incomplete scan prevents reusing stale order")
+(push)
+(assert (and stale (or published delivered dirChanged incomplete)))
+(check-sat)
+(pop)
+
+(echo "10 Observable changes suffice for every remembered ID")
+(push)
+(assert (and (=> changed reset) stale))
+(check-sat)
+(pop)
+
+(echo "11 Overwriting an earlier entry with a duplicate reverses the selected file")
+(push)
+(assert (and correct isMatch (< first cursor) (distinct overwritten first)))
+(check-sat)
+(get-value (files first cursor overwritten inserted))
+(pop)
+
+(echo "12 Restarting the scan per id can exceed the whole epoch bound in two queries")
+(push)
+(assert (and (> files 1) (= cursor (- files 1)) (= stop files) (> (+ cursor stop) (+ files 2))))
+(check-sat)
+(get-value (files cursor stop))
+(pop)
+
+(echo "13 Until notification arrives a hidden external edit can introduce an earlier alias")
+(push)
+(assert (and stale (< current first)))
+(check-sat)
+(get-value (files first current saved delivered published dirChanged))
+(pop)

@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import {
   activateCragLicense,
   activateCragSubscriptionBinding,
@@ -346,6 +347,63 @@ test('KVM subscription initialization refuses noncanonical or mismatched guest i
   const moved = { ...vm, fingerprint: { guest_machine_id: different } }
   assert.equal(getCragLicense(root, moved).license.code, 'license_binding_mismatch')
   assert.equal(getCragLicense(root, vm).license.valid, true)
+})
+
+test('a different local guest identity is rejected without replacing its files', (t) => {
+  const { root, vm, registration } = fixture(t, { placement: { runtime: { type: 'kvm' } } })
+  const machine = vm.fingerprint.guest_machine_id
+  const file = path.join(root, 'vms', vm.id, 'machine-id')
+  const prior = fs.readFileSync(registration)
+  fc.assert(
+    fc.property(fc.integer({ min: 0, max: 31 }), fc.boolean(), (i, newline) => {
+      const changed = machine.slice(0, i) + (machine[i] === 'a' ? 'b' : 'a') + machine.slice(i + 1)
+      const contents = changed + (newline ? '\n' : '')
+      fs.writeFileSync(file, contents)
+      const before = fs.lstatSync(file, { bigint: true })
+      assert.throws(() => prepareCragSubscriptionBinding(root, vm), { code: 'license_binding_mismatch' })
+      assert.equal(fs.readFileSync(file, 'utf8'), contents)
+      assert.equal(fs.lstatSync(file, { bigint: true }).ino, before.ino)
+      assert.deepEqual(fs.readFileSync(registration), prior)
+    }),
+    {
+      seed: 1930224,
+      numRuns: 32,
+      examples: [
+        [0, false],
+        [31, true],
+      ],
+    },
+  )
+})
+
+test('a concurrent machine-id creator keeps its exact file on both exclusive publication paths', (t) => {
+  const { root, vm, registration } = fixture(t, { placement: { runtime: { type: 'kvm' } } })
+  const machine = vm.fingerprint.guest_machine_id
+  const file = path.join(root, 'vms', vm.id, 'machine-id')
+  const prior = fs.readFileSync(registration)
+  const files = fs.readdirSync(path.dirname(file)).sort()
+  const link = fs.linkSync
+  let winner, inode, fallback
+  t.mock.method(fs, 'linkSync', (source, dest) => {
+    if (dest === file) {
+      fs.writeFileSync(file, winner, { flag: 'wx' })
+      inode = fs.lstatSync(file, { bigint: true }).ino
+      if (fallback) throw Object.assign(new Error('no hard links'), { code: 'ENOTSUP' })
+    }
+    return link(source, dest)
+  })
+  for (fallback of [false, true]) {
+    for (winner of [machine, (machine[0] === 'a' ? 'b' : 'a') + machine.slice(1)]) {
+      fs.unlinkSync(file)
+      inode = null
+      if (winner === machine) assert.ok(prepareCragSubscriptionBinding(root, vm))
+      else assert.throws(() => prepareCragSubscriptionBinding(root, vm), { code: 'license_binding_mismatch' })
+      assert.equal(fs.readFileSync(file, 'utf8'), winner)
+      assert.equal(fs.lstatSync(file, { bigint: true }).ino, inode)
+      assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), files)
+      assert.deepEqual(fs.readFileSync(registration), prior)
+    }
+  }
 })
 
 test('KVM subscription initialization does not repair an existing machine-id directory or link', (t) => {

@@ -30,7 +30,8 @@ export function allowsSiwcCompletion(row) {
 
 const HTTP_SUCCESS_PRED = `(status < 400 AND NOT ${SIWC_PREWARM_PRED} AND NOT COALESCE(${ERROR_PRED}, FALSE))`
 export const SUCCESS_PRED = `(${HTTP_SUCCESS_PRED} AND ${SIWC_COMPLETION_PRED})`
-const SLA_OK_PRED = `(status = 429 OR (error_code IS NOT NULL AND error_code != '' AND error_code IN (${SLA_OK_CODES_SQL})))`
+// A transport failure can precede HTTP headers. NULL must not turn NOT exempt into UNKNOWN.
+const SLA_OK_PRED = `(COALESCE(status = 429, FALSE) OR (error_code IS NOT NULL AND error_code != '' AND error_code IN (${SLA_OK_CODES_SQL})))`
 export const SLA_SUCCESS_PRED = `(${HTTP_SUCCESS_PRED} OR ${SLA_OK_PRED})`
 export const SLA_ERROR_PRED = `(${ERROR_PRED} AND NOT (${SLA_OK_PRED}))`
 
@@ -69,4 +70,14 @@ export function ownerPredPg(ownerUserId, startIndex = 1) {
     sql: `(user_id = ${p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p})`,
     params: [id],
   }
+}
+
+/** Milliseconds from the start of an attempt to the completion of its receipt. */
+export function attemptElapsedMsSql(attempt, receipt, postgres) {
+  const start = `${attempt}.started_at`
+  const end = `${receipt}.created_at`
+  // SQLite exposes Julian days as doubles. Compare the elapsed time at its stored millisecond precision.
+  return postgres
+    ? `(EXTRACT(EPOCH FROM (CAST(${end} AS timestamptz) - CAST(${start} AS timestamptz))) * 1000)`
+    : `ROUND((julianday(${end}) - julianday(${start})) * 86400000)`
 }

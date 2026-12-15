@@ -1,13 +1,14 @@
 import test from 'node:test'
+import fc from 'fast-check'
+import '../fixtures/kin-computer-test-env.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import net from 'node:net'
 import os from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createDatabase } from '../../src/lib/db/database.mjs'
 import { ProxiesRepo } from '../../src/lib/db/repos/proxies-repo.mjs'
-import { REPO_ROOT, startGateway, api, seedVm } from '../harness.mjs'
+import { REPO_ROOT, startGateway, seedGatewayDatabase, api, seedVm } from '../harness.mjs'
 
 test('panel login → cookie → /api/panel/me', async () => {
   const gw = await startGateway()
@@ -38,13 +39,13 @@ test('panel login → cookie → /api/panel/me', async () => {
   }
 })
 
-test('admin database metrics endpoint returns a safe SQLite snapshot', async () => {
+test('admin database metrics endpoint returns a safe PostgreSQL snapshot', async () => {
   const gw = await startGateway()
   try {
     const response = await api(gw, 'GET', '/api/panel/database/metrics')
     assert.equal(response.status, 200, response.text)
     const data = response.json.data || response.json
-    assert.equal(data.database.engine, 'sqlite')
+    assert.equal(data.database.engine, 'postgres')
     assert.equal(data.database.ok, true)
     assert.equal(data.database.journal_mode, 'wal')
     assert.equal(typeof data.database.probe_latency_ms, 'number')
@@ -230,59 +231,78 @@ test('sessionKey import rejected when bound proxy is dead', async () => {
   }
 })
 
-test('gateway startup re-probes an automatically disabled bound proxy', async (t) => {
+test('3b1929791 / 0d2ce559b gateway startup recovers automatic holds and preserves manual holds in either order', async (t) => {
   const mockProxy = net.createServer((socket) => {
     socket.once('data', () => socket.end('HTTP/1.1 200 Connection Established\r\n\r\n'))
   })
   await new Promise((resolve) => mockProxy.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise((resolve) => mockProxy.close(resolve)))
-  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-auto-proxy-'))
-  const vm = seedVm({ project, oauth: false })
-  const endpoint = {
-    ...vm.proxy,
-    scheme: 'http',
-    port: mockProxy.address().port,
-    url: `http://127.0.0.1:${mockProxy.address().port}`,
-  }
-  Object.assign(vm, {
-    family: 'codex',
-    proxy: endpoint,
-    schedulable: false,
-    schedule_off: true,
-    schedule_hold: {
-      reason: 'proxy_cooldown',
-      detail: { tag: endpoint.id, message: 'proxy_probe_failed:connection_closed' },
+  const port = mockProxy.address().port
+  const parent = fs.realpathSync(os.tmpdir())
+  await fc.assert(
+    fc.asyncProperty(fc.array(fc.boolean(), { maxLength: 4 }), fc.boolean(), async (extra, reverse) => {
+      const project = fs.mkdtempSync(path.join(parent, 'kin-auto-proxy-'))
+      let gw
+      try {
+        // Both rows have a previous failure. Only the matching bound hold
+        // distinguishes the operator's disabled proxy from a recoverable one.
+        const fixtures = [reverse, !reverse, ...extra].map((manual, index) => {
+          const id = 'vm-sim-0' + (index + 1)
+          const vm = seedVm({ project, id, oauth: false })
+          const endpoint = { ...vm.proxy, scheme: 'http', port, url: 'http://127.0.0.1:' + port }
+          const message = manual ? 'proxy_manually_disabled' : 'proxy_probe_failed:connection_closed'
+          Object.assign(vm, {
+            family: 'codex',
+            proxy: endpoint,
+            schedulable: false,
+            schedule_off: true,
+            schedule_hold: { reason: 'proxy_cooldown', detail: { tag: endpoint.id, message } },
+          })
+          const file = path.join(project, 'vms', id + '.json')
+          fs.writeFileSync(file, JSON.stringify(vm))
+          const row = { ...endpoint, status: 'dead', enabled: false, bound_vm_id: id, last_error: 'connection_closed' }
+          return { row, file, manual, hold: vm.schedule_hold }
+        })
+        await seedGatewayDatabase(project, (db) => {
+          const repo = new ProxiesRepo(db)
+          repo.setConfig({ enabled: true })
+          repo.replaceAll(fixtures.map((f) => f.row))
+        })
+        gw = await startGateway({ project, oauth: false })
+        let rows
+        for (let attempt = 0; attempt < 20; attempt++) {
+          const response = await api(gw, 'GET', '/api/panel/proxies')
+          assert.equal(response.status, 200, response.text)
+          rows = new Map((response.json.data || response.json).proxies.map((row) => [row.id, row]))
+          if (fixtures.every(({ manual, row }) => manual || rows.get(row.id)?.last_probe_at)) break
+          await delay(100)
+        }
+        for (const { row, file, manual, hold } of fixtures) {
+          const actual = rows.get(row.id)
+          assert.equal(actual.enabled, !manual)
+          assert.equal(actual.status, manual ? 'dead' : 'ok')
+          assert.equal(Boolean(actual.last_probe_at), !manual)
+          const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+          assert.deepEqual(saved.schedule_hold, manual ? hold : undefined)
+          assert.equal(saved.schedule_off, true)
+          assert.equal(saved.schedulable, false)
+        }
+      } finally {
+        if (gw) await gw.stop({ dropSchema: true })
+        assert.equal(path.dirname(fs.realpathSync(project)), parent)
+        fs.rmSync(project, { recursive: true })
+      }
+    }),
+    {
+      seed: 1930412,
+      numRuns: 5,
+      examples: [
+        [[], false],
+        [[], true],
+        [[false, true, true], false],
+      ],
     },
-  })
-  const vmFile = path.join(project, 'vms', `${vm.id}.json`)
-  fs.writeFileSync(vmFile, JSON.stringify(vm))
-  const db = createDatabase({ dataDir: path.join(project, 'data') })
-  const repo = new ProxiesRepo(db)
-  repo.setConfig({ enabled: true })
-  repo.replaceAll([
-    { ...endpoint, status: 'dead', enabled: false, bound_vm_id: vm.id, last_error: 'connection_closed' },
-  ])
-  db.close()
-  const gw = await startGateway({ project, oauth: false })
-  try {
-    let row
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const response = await api(gw, 'GET', '/api/panel/proxies')
-      assert.equal(response.status, 200, response.text)
-      row = (response.json.data || response.json).proxies.find(({ id }) => id === endpoint.id)
-      if (row?.enabled && row?.last_probe_at) break
-      await delay(100)
-    }
-    assert.equal(row?.enabled, true)
-    assert.equal(row?.status, 'ok')
-    const saved = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
-    assert.equal(saved.schedule_hold, undefined)
-    assert.equal(saved.schedule_off, true)
-    assert.equal(saved.schedulable, false)
-  } finally {
-    await gw.stop()
-    if (fs.existsSync(project)) fs.rmSync(project, { recursive: true })
-  }
+  )
 })
 
 test('proxy disconnect_on_error can be toggled via config', async () => {
@@ -651,6 +671,9 @@ test('global engine PUT restores routing when persistence fails', async () => {
     const before = await api(gw, 'GET', '/api/panel/routing')
     assert.equal(before.status, 200, before.text)
     const previousEngine = (before.json.data || before.json).inference.engine
+    // The old engine names normalize to rust. Change a live setting as well,
+    // so that retaining the engine alone cannot hide a partial application.
+    const previousStrict = (before.json.data || before.json).inference.strict
     const targetEngine = previousEngine === 'go' ? 'rust' : 'go'
 
     const vmPath = path.join(gw.project, 'vms', 'vm-sim-01.json')
@@ -663,14 +686,15 @@ test('global engine PUT restores routing when persistence fails', async () => {
     fs.mkdirSync(routingPath)
 
     const update = await api(gw, 'PUT', '/api/panel/routing', {
-      body: { inference: { engine: targetEngine } },
+      body: { inference: { engine: targetEngine, strict: !previousStrict } },
     })
     assert.equal(update.status, 503, update.text)
-    assert.equal(update.json.error.code, 'routing_persist_failed')
+    assert.equal(update.json.error.code, 'EISDIR')
 
     const after = await api(gw, 'GET', '/api/panel/routing')
     assert.equal(after.status, 200, after.text)
     assert.equal((after.json.data || after.json).inference.engine, previousEngine)
+    assert.equal((after.json.data || after.json).inference.strict, previousStrict)
   } finally {
     await gw.stop()
   }
@@ -727,13 +751,8 @@ test('OpenAI scheduling HTTP saves preserve platform isolation, pins and atomic 
 
 test('OpenAI scheduling HTTP panel status uses live OpenAI gates, not Claude thresholds', async () => {
   const gw = await startGateway()
-  const id = 'vm-openai-status'
   try {
-    const create = await api(gw, 'POST', '/api/panel/vms/create', {
-      body: { id, platform: 'openai', start: false, auto_allocate_proxy: false },
-    })
-    assert.equal(create.status, 200, create.text)
-    const file = path.join(gw.project, 'vms', `${id}.json`)
+    let count = 0
     const future = new Date(Date.now() + 3600000).toISOString()
     const past = new Date(Date.now() - 60000).toISOString()
     for (const scenario of [
@@ -743,6 +762,15 @@ test('OpenAI scheduling HTTP panel status uses live OpenAI gates, not Claude thr
       { limit: 0.9, used: 105, reset: past, accept: true },
       { limit: 0.9, used: null, reset: null, accept: true },
     ]) {
+      // A PG runtime sample takes precedence over an edited static file.
+      // Give each cold-start observation a fresh slot, and check this
+      // precedence separately for the slot with a live local restriction.
+      const id = 'vm-openai-status-' + ++count
+      const create = await api(gw, 'POST', '/api/panel/vms/create', {
+        body: { id, platform: 'openai', start: false, auto_allocate_proxy: false },
+      })
+      assert.equal(create.status, 200, create.text)
+      const file = path.join(gw.project, 'vms', `${id}.json`)
       const save = await api(gw, 'PUT', '/api/panel/routing', {
         body: { codex: { quota: { limit_5h: scenario.limit } } },
       })
@@ -767,6 +795,17 @@ test('OpenAI scheduling HTTP panel status uses live OpenAI gates, not Claude thr
       assert.equal(row.quota_policy, null)
       if (!scenario.accept) assert.equal(row.availability.reason, 'quota_5h_local')
       if (!scenario.reset) assert.equal(row.availability.until, null)
+      if (!scenario.accept && scenario.reset) {
+        assert.equal(row.availability.until, Date.parse(future))
+        delete vm.codex.extra.codex_5h_reset_at
+        fs.writeFileSync(file, JSON.stringify(vm))
+        const again = await api(gw, 'GET', '/api/panel/vms')
+        assert.equal(again.status, 200, again.text)
+        const live = again.json.data.items.find((item) => item.id === id)
+        assert.equal(live.availability.accept, false)
+        assert.equal(live.availability.until, Date.parse(future))
+        assert.equal(live.codex_usage.quota.reset_5h, future)
+      }
     }
   } finally {
     await gw.stop()

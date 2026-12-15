@@ -14,6 +14,8 @@ import { readAll, usagePoolEnabled } from '../sqlite-pool.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../pg/sql-compat.mjs'
 import {
   FABLE_PRED_SQL,
+  OUTCOME_CANDIDATES_SQL,
+  LEGACY_FABLE_FALLBACK_SQL,
   GEMINI_USAGE_VIA_LIST_SQL,
   LIFETIME_ACCOUNT_SQL,
   UNPRICED_PRED_SQL,
@@ -24,7 +26,7 @@ import {
   resetWatermarkBefore,
   runDashboardAggregation,
 } from '../pg/dashboard-aggregator.mjs'
-import { USAGE_LOG_COLUMNS, usageLogToRow } from '../pg/pg-log-writer.mjs'
+import { USAGE_LOG_COLUMNS, USAGE_LOG_COLUMN_TYPES, syncUsageLogToRow } from '../pg/pg-log-writer.mjs'
 import {
   archiveReferencedRefusalEvidence,
   evidenceSummaryBelongsToOwner,
@@ -33,7 +35,7 @@ import {
   pruneOrphanedRefusalEvidence,
 } from './refusal-evidence-logs-repo.mjs'
 import { getCacheRuntime } from '../../cache/index.mjs'
-import { parseFailureDiagnostics } from '../../transport/failure-diagnostics.mjs'
+import { parseErrorDetails, parseFailureDiagnostics } from '../../transport/failure-diagnostics.mjs'
 import { collectErrors, enrichLogRow, excludeErrorClassSql, ingressAuthSql } from '../../admin/error-class.mjs'
 import {
   costColumnsFromUsage,
@@ -44,9 +46,11 @@ import {
   sumCostBuckets as sumCostColumns,
   UNPRICED_MODEL,
 } from '../../admin/pricing.mjs'
+import { pagePriceLookup } from '../../admin/price-catalog.mjs'
 import { cacheHitStats } from '../../admin/cache-metrics.mjs'
 import { extraWindowSince, WINDOW_5H_MS, WINDOW_7D_MS } from '../../pool/quota-window.mjs'
 import {
+  attemptElapsedMsSql,
   ERROR_PRED,
   SIWC_COMPLETION_PRED,
   SUCCESS_PRED,
@@ -59,7 +63,7 @@ import {
   TOTAL_TOKENS_SQL,
   totalTokens,
 } from './usage-log-preds.mjs'
-import { collapseBlockKeywords, foldInterceptRows } from '../../protocol/intercept-stats.mjs'
+import { foldInterceptRows } from '../../protocol/intercept-stats.mjs'
 import { reportTimezone, zonedDayStartMs } from '../../core/timezone.mjs'
 import { isStickySelectionReason } from '../../protocol/log-fields.mjs'
 
@@ -92,19 +96,17 @@ function addKeyUsage(into, row) {
 const DB_CREATED_AT_KEY = 'usage_logs_db_created_at'
 const PRUNED_THROUGH_KEY = 'usage_logs_pruned_through'
 const BILLING_STATS_CACHE_TTL_MS = 10_000
+const FULL_ROLLUP_RECHECK_MS = 60_000
+const BILLING_HEALTH_KEY = Symbol('billing-health')
 const BILLING_BACKFILL_INTERVAL_MS = 60_000
-// Most clean HTTP rows have no error or terminal-state metadata. Avoid the full
-// cancellation/error classification for those rows when aggregating billing health.
-const CLEAN_HTTP_SUCCESS = '(status < 400 AND error_code IS NULL AND final_state IS NULL)'
+// An ordinary response with no error code and no failure state can
+// bypass the full cancellation and SLA classification.
+const CLEAN_HTTP_SUCCESS = "(status < 400 AND COALESCE(error_code, '') = '' AND COALESCE(final_state, '') IN ('', 'verified'))"
 const BILLING_SLA_COUNTS = `
         COUNT(*) FILTER (WHERE ${CLEAN_HTTP_SUCCESS} OR ${SLA_SUCCESS_PRED}) AS success,
         COUNT(*) FILTER (WHERE CASE WHEN ${CLEAN_HTTP_SUCCESS} THEN FALSE ELSE ${SLA_ERROR_PRED} END) AS errors`
 const MAX_INLINE_ALIGNED_WINDOWS = 250
 const ROLLUP_HOUR_MS = 3_600_000
-
-function posSql(col) {
-  return `GREATEST(COALESCE(${col}, 0), 0)`
-}
 
 function buildAlignedWindowValuesCte(name, cols, rows, params, { pgNative = false } = {}) {
   if (!rows.length) return null
@@ -119,33 +121,34 @@ function buildAlignedWindowValuesCte(name, cols, rows, params, { pgNative = fals
   return `${name}(${cols.join(', ')}) AS MATERIALIZED (VALUES ${tuples.join(', ')})`
 }
 
-function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now, pgNative = false, params = null }) {
-  const list = Array.isArray(accountWindows) ? accountWindows : []
+function buildAlignedWindowJoins(windows, { fiveHStart, sevenDStart, pgNative = false, params = null }) {
   const exactRules = []
   const exactSeen = new Set()
   const accRules = []
   const accSeen = new Set()
   const vmRules = []
   const vmSeen = new Set()
-  const boundaryInstantsMs = []
+  // A dashboard can repeat the same reset across hundreds of accounts.
+  // The split-hour query also needs each distinct instant only once.
+  const stamps = new Map()
+  const stamp = ms => {
+    if (!stamps.has(ms)) stamps.set(ms, new Date(ms).toISOString())
+    return stamps.get(ms)
+  }
   const fiveHMs = Date.parse(fiveHStart)
   const sevenDMs = Date.parse(sevenDStart)
   let hasCustomW5 = false
   let hasCustomW7 = false
-  let hasCustomFable = false
+  let earliestFableMs = Infinity
 
-  for (const w of list) {
-    const w5Ms = extraWindowSince(w?.reset_5h, WINDOW_5H_MS, now) ?? fiveHMs
-    const w7Ms = extraWindowSince(w?.reset_7d, WINDOW_7D_MS, now) ?? sevenDMs
-    const wfMs = w?.reset_7d_oi ? (extraWindowSince(w.reset_7d_oi, WINDOW_7D_MS, now) ?? sevenDMs) : null
-    const w5 = new Date(w5Ms).toISOString()
-    const w7 = new Date(w7Ms).toISOString()
-    const wf = wfMs != null ? new Date(wfMs).toISOString() : null
-    boundaryInstantsMs.push(w5Ms, w7Ms)
-    if (wfMs != null) boundaryInstantsMs.push(wfMs)
+  for (const w of windows || []) {
+    const w5 = stamp(w.since5h ?? fiveHMs)
+    const w7 = stamp(w.since7d ?? sevenDMs)
+    const wfMs = w.sinceFable === undefined ? null : w.sinceFable ?? sevenDMs
+    const wf = wfMs == null ? null : stamp(wfMs)
+    if (wfMs != null) earliestFableMs = Math.min(earliestFableMs, wfMs)
     if (w5 !== fiveHStart) hasCustomW5 = true
     if (w7 !== sevenDStart) hasCustomW7 = true
-    if (wf != null) hasCustomFable = true
 
     const acc = w?.account_id || ''
     const vm = w?.vm_id || ''
@@ -164,11 +167,13 @@ function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now,
     }
   }
 
+  const boundaryInstantsMs = stamps.keys()
   const pushTextParam = (target, val) => {
     target.push(val)
     return pgNative ? `CAST($${target.length} AS TEXT)` : 'CAST(? AS TEXT)'
   }
 
+  const hasCustomFable = Number.isFinite(earliestFableMs)
   if (!hasCustomW5 && !hasCustomW7 && !hasCustomFable) {
     const w5Target = pgNative && params ? params : []
     const w7Target = pgNative && params ? params : []
@@ -189,7 +194,10 @@ function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now,
   const ctes = []
   const joins = []
   const cteParams = pgNative && params ? params : []
-  const exactCte = buildAlignedWindowValuesCte('win_exact', ['acc', 'vm', 'w5', 'w7', 'wf'], exactRules, cteParams, {
+  // One distinct pair per nonempty account makes every exact rule equal
+  // to its first account fallback. The hourly plan keeps its split-hour joins.
+  const overrides = exactRules.length > accRules.length
+  const exactCte = (pgNative || overrides) && buildAlignedWindowValuesCte('win_exact', ['acc', 'vm', 'w5', 'w7', 'wf'], exactRules, cteParams, {
     pgNative,
   })
   if (exactCte) {
@@ -228,95 +236,162 @@ function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now,
     w7Expr: `COALESCE(${w7Parts.join(', ')})`,
     w7Params: pgNative && params ? [] : w7Target,
     wfExpr: hasCustomFable ? `CASE ${wfBranches.join(' ')} ELSE CAST(NULL AS TEXT) END` : null,
+    overrides,
     wantFable: hasCustomFable,
+    earliestFableMs,
     boundaryInstantsMs,
   }
 }
 
-function rollupBucketColumnsSql(prefix, filterExpr, { clampPositive = false, sumReqCount = false } = {}) {
-  const num = (col) => (clampPositive ? `GREATEST(${col}, 0)` : col)
-  const reqExpr = sumReqCount
-    ? `COALESCE(SUM(req_count) FILTER (WHERE ${filterExpr}), 0)`
-    : `COUNT(*) FILTER (WHERE ${filterExpr})`
-  return `
-      ${reqExpr} AS ${prefix}_requests,
-      COALESCE(SUM(is_success) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_success,
-      COALESCE(SUM(is_error) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_errors,
-      COALESCE(SUM(${num('input_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_input_tokens,
-      COALESCE(SUM(${num('output_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_output_tokens,
-      COALESCE(SUM(${num('cache_read_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_read_tokens,
-      COALESCE(SUM(${num('cache_creation_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_creation_tokens,
-      COALESCE(SUM(prompt_tokens) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_prompt_tokens,
-      COALESCE(SUM(${num('input_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_input_cost,
-      COALESCE(SUM(${num('output_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_output_cost,
-      COALESCE(SUM(${num('cache_read_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_read_cost,
-      COALESCE(SUM(${num('cache_creation_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_creation_cost,
-      COALESCE(SUM(${num('total_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_total_cost,
-      COALESCE(SUM(is_unpriced) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_unpriced`
+// Input projection and decoding share a fixed, ordered list of metrics.
+// SQL inputs include signed corrections. Only aligned amounts are clamped.
+const TOKEN_FIELDS = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens']
+const COST_FIELDS = ['input_cost', 'output_cost', 'cache_read_cost', 'cache_creation_cost', 'total_cost']
+const AMOUNT_FIELDS = [...TOKEN_FIELDS, 'prompt_tokens', ...COST_FIELDS]
+const sumColumns = fields => fields.map(field => `COALESCE(SUM(${field}), 0) AS ${field}`).join(', ')
+const TOKEN_SUMS = `${sumColumns(TOKEN_FIELDS)}, COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens`
+const AMOUNT_SUMS = `${TOKEN_SUMS}, ${sumColumns(COST_FIELDS)}`
+const COUNTERS = { success: 'is_success', errors: 'is_error', unpriced: 'is_unpriced' }
+const BASE_AMOUNTS = AMOUNT_FIELDS.map(field => 'base.' + field).join(',\n          ')
+
+function amountColumns(source) {
+  return AMOUNT_FIELDS.map(field => {
+    const cast = field.endsWith('_cost') ? '::double precision' : '::bigint'
+    const raw = field === 'prompt_tokens' ? `(${PROMPT_TOKENS_SQL})` : `COALESCE(${source}${field}, 0)`
+    const value = source === 'r.' ? 'r.' + field : raw
+    return `${value}${source ? cast : ''} AS ${field}`
+  }).join(',\n          ')
+}
+
+const RAW_AMOUNTS = amountColumns('')
+const TAIL_AMOUNTS = amountColumns('u.')
+const HOURLY_AMOUNTS = amountColumns('r.')
+const BUCKET_COLUMNS = Object.fromEntries(['', 'all', 'today', 'w5', 'w7', 'wf'].map(prefix => {
+  const fields = prefix === 'wf' ? [...TOKEN_FIELDS, 'total_cost', 'unpriced'] : ['success', 'errors', ...AMOUNT_FIELDS, 'unpriced']
+  return [prefix, fields.map(field => ({ field, key: prefix ? prefix + '_' + field : field, cost: field.endsWith('_cost') }))]
+}))
+
+// Compile the fixed part once for each input shape. The raw query counts rows,
+// while the hourly query sums the number of receipts represented by each row.
+function billingProjection(hourly) {
+  const keys = 'account_id, vm_id, lifetime_account_id'
+  const bucket = (prefix, clamp = false) => {
+    const filter = prefix === 'all' ? '' : ` FILTER (WHERE in_${prefix})`
+    const sum = value => `COALESCE(SUM(${value})${filter}, 0)`
+    const requests = hourly ? sum('req_count') : 'COUNT(*)' + filter
+    const columns = BUCKET_COLUMNS[prefix].map(({ field, key }) => {
+      const amount = clamp && field !== 'prompt_tokens' ? `GREATEST(${field}, 0)` : field
+      return `${sum(COUNTERS[field] ?? amount)} AS ${key}`
+    })
+    return [requests + ' AS ' + prefix + '_requests', ...columns].join(',\n      ')
+  }
+  const totals = [bucket('all'), bucket('today')]
+  const windows = [false, true].map(clamp => [...totals, bucket('w5', clamp), bucket('w7', clamp)].join(',\n        '))
+  const fable = ',\n      ' + bucket('wf', true)
+  return (aligned, wantFable) => `SELECT
+        ${hourly ? keys : 'ids[1] AS account_id, ids[2] AS vm_id, ids[3] AS lifetime_account_id'},
+        ${windows[Number(aligned)]}${wantFable ? fable : ''}
+      FROM scoped
+      GROUP BY ${hourly ? keys : 'ids'}
+      ORDER BY all_total_cost DESC`
+}
+
+// Direct and split-hour reads use the same classification and source keys.
+// Split rows join BIGINT rollups, whereas the direct query counts raw rows.
+function billingSource(wantFable, where = null) {
+  const flag = predicate => `CASE WHEN ${predicate} THEN 1 ELSE 0 END`
+  const counter = predicate => where ? `(${flag(predicate)})::bigint` : flag(predicate)
+  return `SELECT
+          COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
+          ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
+          ${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
+          created_at,
+          ${flag(VALID_ISO_TS_SQL)} AS valid_ts,
+          ${where ? '1::bigint AS req_count,' : ''}
+          ${counter(SLA_SUCCESS_PRED)} AS is_success,
+          ${counter(SLA_ERROR_PRED)} AS is_error,
+          ${counter(UNPRICED_PRED_SQL)} AS is_unpriced,
+          ${wantFable ? flag(FABLE_PRED_SQL) + ' AS is_fable,' : ''}
+          ${where ? TAIL_AMOUNTS : RAW_AMOUNTS}
+        FROM usage_logs${where ? ' u WHERE ' + where : ''}`
+}
+
+function windowColumns(win, wantFable, today) {
+  const fable = wantFable
+    ? `,\n          (base.valid_ts = 1 AND base.is_fable = 1 AND (${win.wfExpr}) IS NOT NULL AND base.created_at >= (${win.wfExpr})) AS in_wf`
+    : ''
+  return `base.is_success, base.is_error, base.is_unpriced,
+          ${BASE_AMOUNTS},
+          (base.valid_ts = 1 AND base.created_at >= ${today}) AS in_today,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w5Expr})) AS in_w5,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w7Expr})) AS in_w7${fable}
+        FROM base${win.joins.length ? '\n        ' + win.joins.join('\n        ') : ''}`
+}
+
+const rawBillingProjection = billingProjection(false)
+const hourlyBillingProjection = billingProjection(true)
+
+function costAmounts(row) {
+  const values = {}
+  for (const field of AMOUNT_FIELDS) values[field] = Number(row?.[field] || 0)
+  return values
 }
 
 function readRollupBucket(row, prefix, { roundCosts = false, emptyWithoutPrompt = false } = {}) {
-  const requests = Number(row?.[`${prefix}_requests`] || 0)
+  const requests = Number(row?.[prefix ? prefix + '_requests' : 'requests'] || 0)
   if (emptyWithoutPrompt && requests === 0) {
     return { ...emptyCostBucket(), unpriced: 0 }
   }
-  const costVal = (key) => {
-    const n = Number(row?.[`${prefix}_${key}`] || 0)
-    return roundCosts ? round8(n) : n
+  const bucket = { requests }
+  for (const { field, key, cost } of BUCKET_COLUMNS[prefix]) {
+    const n = Number(row?.[key] || 0)
+    bucket[field] = roundCosts && cost ? round8(n) : n
   }
-  return {
-    requests,
-    success: Number(row?.[`${prefix}_success`] || 0),
-    errors: Number(row?.[`${prefix}_errors`] || 0),
-    input_tokens: Number(row?.[`${prefix}_input_tokens`] || 0),
-    output_tokens: Number(row?.[`${prefix}_output_tokens`] || 0),
-    cache_read_tokens: Number(row?.[`${prefix}_cache_read_tokens`] || 0),
-    cache_creation_tokens: Number(row?.[`${prefix}_cache_creation_tokens`] || 0),
-    prompt_tokens: Number(row?.[`${prefix}_prompt_tokens`] || 0),
-    input_cost: costVal('input_cost'),
-    output_cost: costVal('output_cost'),
-    cache_read_cost: costVal('cache_read_cost'),
-    cache_creation_cost: costVal('cache_creation_cost'),
-    total_cost: costVal('total_cost'),
-    unpriced: Number(row?.[`${prefix}_unpriced`] || 0),
-  }
+  return bucket
 }
 
-function mergeCostBucketPair(a, b, { roundCosts = false, emptyWithoutPrompt = false } = {}) {
+function mergeCostBucketPair(a, b, { roundCosts = false } = {}) {
   if (!a) return b
-  if (!b) return a
-  const requests = Number(a.requests || 0) + Number(b.requests || 0)
-  if (emptyWithoutPrompt && requests === 0) {
-    return { ...emptyCostBucket(), unpriced: 0 }
+  // These are partial SQL sums for one slot. A signed correction must survive
+  // a split by lifetime identity. Aligned windows already clamp each raw row.
+  // The accumulator always belongs to this invocation, never to the caller.
+  for (const field of Object.keys(b)) {
+    const sum = (a[field] ?? 0) + b[field]
+    a[field] = roundCosts && field.endsWith('_cost') ? round8(sum) : sum
   }
-  const merged = {
-    ...sumCostBuckets([a, b]),
-    unpriced: Number(a.unpriced || 0) + Number(b.unpriced || 0),
-  }
-  if (roundCosts) {
-    merged.input_cost = round8(merged.input_cost)
-    merged.output_cost = round8(merged.output_cost)
-    merged.cache_read_cost = round8(merged.cache_read_cost)
-    merged.cache_creation_cost = round8(merged.cache_creation_cost)
-    merged.total_cost = round8(merged.total_cost)
-  }
-  return merged
+  return a
 }
 
-function billingStatsCacheKey(accountWindows) {
-  if (!Array.isArray(accountWindows) || accountWindows.length === 0) return 'rolling'
-  const normalized = accountWindows
-    .map((win) => ({
-      account_id: win?.account_id || '',
-      vm_id: win?.vm_id || '',
-      reset_5h: win?.reset_5h || null,
-      reset_7d: win?.reset_7d || null,
-      reset_7d_oi: win?.reset_7d_oi || null,
-    }))
-    .sort((a, b) =>
-      `${a.account_id}\0${a.vm_id}`.localeCompare(`${b.account_id}\0${b.vm_id}`, 'en', { sensitivity: 'case' }),
-    )
-  return JSON.stringify(normalized)
+function billingWindows(accountWindows, now) {
+  if (!Array.isArray(accountWindows) || !accountWindows.length) return null
+  return Array.from(accountWindows, (win) => ({
+    account_id: win?.account_id,
+    vm_id: win?.vm_id || null,
+    since5h: extraWindowSince(win?.reset_5h, WINDOW_5H_MS, now),
+    since7d: extraWindowSince(win?.reset_7d, WINDOW_7D_MS, now),
+    sinceFable: win?.reset_7d_oi ? extraWindowSince(win.reset_7d_oi, WINDOW_7D_MS, now) : undefined,
+  }))
+}
+
+// Capture the reporting day and the ordered account rules before an async read can yield.
+function billingScope(at, { accountWindows, now = at }, cacheable) {
+  const windows = billingWindows(accountWindows, now)
+  const todayStart = shanghaiDayStartIso(new Date(at))
+  const key = cacheable ? todayStart + '|' + (windows ? JSON.stringify(windows) : 'rolling') : null
+  return { windows, todayStart, now, key }
+}
+
+function cachedBill(cache, key, asOf, at = Date.now()) {
+  const entry = cache.get(key)
+  if (entry && entry.as_of <= asOf && at < entry.expires_at) return entry.value
+}
+
+function rememberBill(cache, key, value, asOf, baseExpiry = Infinity) {
+  const at = Date.now()
+  if (cache.size > 32) {
+    for (const [k, entry] of cache) if (entry.expires_at <= at) cache.delete(k)
+  }
+  cache.set(key, { value, as_of: asOf, expires_at: Math.min(at + BILLING_STATS_CACHE_TTL_MS, baseExpiry) })
 }
 
 // Preserve per-row prompt denominators when aligning account quota windows.
@@ -329,137 +404,59 @@ function sumCostBuckets(rows) {
   }
 }
 
-const SUMMARY_COLUMNS = [
-  'id',
-  'request_id',
-  'created_at',
-  'log_mode',
-  'method',
-  'path',
-  'protocol',
-  'model',
-  'stream',
-  'status',
-  'duration_ms',
-  'api_key_kind',
-  'api_key_id',
-  'vm_id',
-  'account_id',
-  'source_account_id',
-  'source_vm_id',
-  'source_email',
-  'workspace',
-  'input_tokens',
-  'output_tokens',
-  'error_code',
-  'error_message',
-  'failure_diagnostics_json',
-  'user_agent',
-  'ip_address',
-  'api_key_presented',
-  'has_tools',
-  'via',
-  'cache_read_tokens',
-  'cache_creation_tokens',
-  'cache_creation_5m_tokens',
-  'cache_creation_1h_tokens',
-  'requested_model',
-  'upstream_model',
-  'sent_model',
-  'upstream_response_model',
-  'model_mismatch',
-  'first_token_ms',
-  'first_byte_ms',
-  'generation_ms',
-  'stop_reason',
-  'attempt_count',
-  'final_state',
-  'final_account_id',
-  'usage_account_id',
-  'input_cost',
-  'output_cost',
-  'cache_read_cost',
-  'cache_creation_cost',
-  'web_search_requests',
-  'web_search_cost',
-  'total_cost',
-  'pricing_model',
-  'price_source',
-  'price_version',
-  'user_id',
-  'group_id',
-  'actual_cost',
-  'rate_multiplier',
-  'service_tier',
-  'upstream_service_tier',
-  'completed_billing_tier',
-  'subscription_billing_tier',
-  'subscription_allowance_multiplier',
-  'siwc_allowance_multiplier',
-  'cache_write_12h_tokens',
-  'speed',
-  'long_context',
-  'session_id',
-  'outbound_session_id',
-  'scheduler_session_id',
-  'reasoning_effort',
-  'actual_reasoning_effort',
-  'inbound_device_id',
-  'upstream_status',
-  'upstream_400_message',
-  'intercept',
-  'jev_state',
-  'vm_owner_user_id',
-  'image_model',
-  'image_usage',
-  'image_input_tokens',
-  'image_output_tokens',
-  'image_cost',
-  'advisor_usage',
-  'advisor_cost',
-  'upstream_type',
-  'error_details',
-]
+function summarizeCostBuckets(rows) {
+  const bucket = sumCostBuckets(rows)
+  return { ...bucket, ...cacheHitStats(bucket) }
+}
 
-function parseErrorDetails(value) {
-  if (value == null || value === '') return null
-  if (typeof value === 'object' && !Array.isArray(value)) return value
-  try {
-    const parsed = JSON.parse(String(value))
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
-  } catch {
-    return null
+// Frozen SQLite snapshots can be read even when they predate newer summary columns.
+const SUMMARY_INSERT = `INTO usage_logs (${USAGE_LOG_COLUMNS.join(', ')})
+  VALUES (${USAGE_LOG_COLUMNS.map(() => '?').join(', ')})`
+
+// Read the same recorded inputs for range repricing and both backfill paths.
+const REPRICE_COSTS = [
+  'input_cost', 'output_cost', 'cache_read_cost', 'cache_creation_cost',
+  'web_search_cost', 'image_cost', 'advisor_cost', 'total_cost',
+]
+const REPRICE_META = ['pricing_model', 'price_source', 'price_version', 'long_context']
+const REPRICE_SELECT = `created_at, model, upstream_model, requested_model,
+  input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+  cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
+  rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
+  subscription_billing_tier, subscription_allowance_multiplier, speed, protocol, via, image_model, image_usage,
+  advisor_usage, ${[...REPRICE_COSTS, ...REPRICE_META].join(', ')}`
+const PG_PRICE_ROWS = `SELECT id, ${REPRICE_SELECT} FROM usage_logs`
+// Legacy SQLite IDs may be NULL, BLOBs or strings containing NUL. Keep the
+// exact rowid and check the stored type and bytes in case the rowid is reused.
+const SQLITE_ID = 'typeof(id) || hex(id)'
+const SQLITE_PRICE_ROWS = `SELECT CAST(rowid AS TEXT) AS _rowid, ${SQLITE_ID} AS id, ${REPRICE_SELECT} FROM usage_logs`
+const MISSING_PRICES = ' WHERE pricing_model IS NULL LIMIT '
+const REPRICE_PAGE = 2000
+
+function priceUpdate(columns) {
+  const keys = ['id', ...columns]
+  const casts = keys.map((key, i) => {
+    const type = USAGE_LOG_COLUMN_TYPES[USAGE_LOG_COLUMNS.indexOf(key)]
+    if (!type) throw new Error(`Missing usage log column type for ${key}`)
+    return `$${i + 1}::${type}[]`
+  })
+  return {
+    columns, keys,
+    sqlite: `UPDATE usage_logs SET ${columns.map(k => k + ' = ?').join(', ')} WHERE rowid = ? AND ${SQLITE_ID} = ?`,
+    postgres: `UPDATE usage_logs AS u SET ${columns.map(k => k + ' = v.' + k).join(', ')}
+      FROM UNNEST(${casts.join(', ')}) AS v(${keys.join(', ')}) WHERE u.id = v.id`,
   }
 }
 
-function toRow(rec) {
-  return SUMMARY_COLUMNS.map((c) => {
-    if (c === 'id') return rec.id ?? rec.request_id ?? globalThis.crypto.randomUUID()
-    if (c === 'failure_diagnostics_json')
-      return rec.failure_diagnostics == null ? null : JSON.stringify(rec.failure_diagnostics)
-    if (c === 'created_at') return rec.created_at ?? rec.ts ?? null
-    if (c === 'ip_address') return rec.ip_address ?? rec.ip ?? null
-    if (c === 'stream') return rec.stream ? 1 : 0
-    if (c === 'has_tools') return rec.has_tools == null ? null : rec.has_tools ? 1 : 0
-    if (c === 'error_details' || c === 'advisor_usage') {
-      if (rec[c] == null || rec[c] === '') return null
-      return typeof rec[c] === 'string' ? rec[c] : JSON.stringify(rec[c])
-    }
-    if (c === 'cache_creation_tokens' && rec[c] == null) return null
-    if (
-      c === 'input_tokens' ||
-      c === 'output_tokens' ||
-      c === 'cache_read_tokens' ||
-      c === 'cache_creation_tokens' ||
-      c === 'cache_creation_5m_tokens' ||
-      c === 'cache_creation_1h_tokens' ||
-      c === 'web_search_requests' ||
-      c === 'image_input_tokens' ||
-      c === 'image_output_tokens'
-    )
-      return Number(rec[c]) || 0
-    return rec[c] ?? null
-  })
+const REPRICE = priceUpdate([...REPRICE_COSTS, ...REPRICE_META])
+const BACKFILL = priceUpdate([...REPRICE_COSTS, 'actual_cost', ...REPRICE_META])
+
+function pgPriceUpdate(updates, writeActualCost, onlyNullPricing) {
+  // Keep the same ID order for every column of the batch.
+  updates.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  const { keys, postgres } = writeActualCost ? BACKFILL : REPRICE
+  const sql = postgres + (onlyNullPricing ? ' AND u.pricing_model IS NULL' : '')
+  return { sql, params: keys.map(key => updates.map(row => row[key] ?? null)) }
 }
 
 function fromRow(row) {
@@ -491,14 +488,16 @@ function timeCond(since, until) {
   return { cond: where.length ? `WHERE ${where.join(' AND ')}` : '', params }
 }
 
-function resolveAccountWindow(windows, row) {
-  const list = Array.isArray(windows) ? windows : []
-  return (
-    list.find((w) => w.account_id === row.account_id && (w.vm_id || null) === (row.vm_id || null)) ||
-    list.find((w) => w.account_id && w.account_id === row.account_id) ||
-    list.find((w) => w.vm_id && w.vm_id === row.vm_id) ||
-    null
-  )
+function indexAccountWindows(windows) {
+  const pairs = new Map(), accounts = new Map(), vms = new Map()
+  for (const win of windows) {
+    if (!pairs.has(win.account_id)) pairs.set(win.account_id, new Map())
+    const byVm = pairs.get(win.account_id)
+    if (!byVm.has(win.vm_id)) byVm.set(win.vm_id, win)
+    if (win.account_id && !accounts.has(win.account_id)) accounts.set(win.account_id, win)
+    if (win.vm_id && !vms.has(win.vm_id)) vms.set(win.vm_id, win)
+  }
+  return (row) => pairs.get(row.account_id)?.get(row.vm_id || null) ?? accounts.get(row.account_id) ?? vms.get(row.vm_id)
 }
 
 function accountEventKey(row) {
@@ -635,6 +634,192 @@ function summarizeLatency(values) {
   }
 }
 
+// Both readers report the same request population. Diagnostic collections and
+// attempt selection counts have their own filters and intentionally stay separate.
+export function windowStatsQueries(cond, native = false) {
+  const where = `${cond ? cond + ' AND' : 'WHERE'} NOT ${SIWC_PREWARM_PRED}`
+  const minute = native ? 'SUBSTR(created_at, 1, 16)' : "strftime('%Y-%m-%dT%H:%M', created_at)"
+  const buckets = `SELECT ${minute} AS minute, COUNT(*) AS requests, COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0) AS tokens
+    FROM usage_logs ${where}
+    GROUP BY minute`
+  const latency = native ? `,
+      COUNT(duration_ms) AS dur_samples,
+      AVG(duration_ms) AS dur_avg,
+      MAX(duration_ms) AS dur_max,
+      PERCENTILE_CONT(ARRAY[0.5, 0.9, 0.95, 0.99]) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_percentiles,
+      COUNT(first_token_ms) AS ttft_count,
+      AVG(first_token_ms) AS ttft_avg,
+      MAX(first_token_ms) AS ttft_max,
+      PERCENTILE_CONT(ARRAY[0.5, 0.9, 0.95, 0.99]) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_percentiles` : ''
+  return {
+    where,
+    counts: `SELECT
+      COUNT(*) AS requests,
+      SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END) AS success,
+      SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
+      SUM(CASE WHEN status = 429 THEN 1 ELSE 0 END) AS status_429,
+      SUM(CASE WHEN status = 529 THEN 1 ELSE 0 END) AS status_529,
+      SUM(CASE WHEN status = 503 THEN 1 ELSE 0 END) AS status_503,
+      SUM(CASE WHEN stream = 1 THEN 1 ELSE 0 END) AS stream_requests,
+      SUM(CASE WHEN first_token_ms IS NOT NULL THEN 1 ELSE 0 END) AS ttft_samples,
+      ${TOKEN_SUMS},
+      COALESCE(SUM(total_cost), 0) AS total_cost${latency}
+      FROM usage_logs ${where}`,
+    // Each ISO minute occurs once. PostgreSQL compares arrays lexicographically,
+    // so the first element alone selects the latest pair without a second scan.
+    // Compute the two numeric peaks independently before reducing to one row.
+    rates: native
+      ? `SELECT latest[2] AS requests, latest[3] AS tokens, peak_requests, peak_tokens FROM (
+          SELECT MAX(ARRAY[minute, requests::text, tokens::text]) AS latest,
+            MAX(requests) AS peak_requests, MAX(tokens) AS peak_tokens
+          FROM (${buckets}) AS minutes
+        ) AS stats`
+      : `SELECT requests, tokens, MAX(requests) OVER () AS peak_requests, MAX(tokens) OVER () AS peak_tokens
+        FROM (${buckets}) AS minutes ORDER BY minute DESC LIMIT 1`,
+    byModel: `SELECT COALESCE(NULLIF(upstream_model, ''), NULLIF(model, ''), '—') AS model,
+      COUNT(*) AS requests,
+      SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
+      SUM(CASE WHEN first_token_ms IS NOT NULL THEN 1 ELSE 0 END) AS ttft_samples,
+      CAST(AVG(first_token_ms) AS INTEGER) AS avg_first_token_ms,
+      CAST(AVG(duration_ms) AS INTEGER) AS avg_duration_ms
+      FROM usage_logs ${where}
+      GROUP BY 1
+      ORDER BY requests DESC
+      LIMIT 12`,
+  }
+}
+
+export function stickyWindowStats(rows) {
+  let selections = 0, hits = 0
+  for (const row of rows) {
+    const n = Number(row.n || 0)
+    selections += n
+    if (isStickySelectionReason(row.selection_reason)) hits += n
+  }
+  return { selections, hits, rate: selections > 0 ? hits / selections : null }
+}
+
+export function windowStatsResult({ since, until, counts, minute, byModel, sticky, duration, ttft, errors: collection }) {
+  const requests = Number(counts.requests || 0)
+  const success = Number(counts.success || 0)
+  const errors = Number(counts.errors || 0)
+  const cache = cacheHitStats(counts)
+  const output = Number(counts.output_tokens || 0)
+  const tokens = cache.input_tokens + output + cache.cache_read_tokens + cache.cache_creation_tokens
+  const start = since ? Date.parse(since) : null
+  const end = until ? Date.parse(until) : Date.now()
+  const seconds = Number.isFinite(start) && Number.isFinite(end) ? Math.max(1, (end - start) / 1000) : Math.max(1, requests)
+  const rate = (field, total) => ({
+    current: Number(minute?.[field] || 0) / 60,
+    peak: Math.max(0, Number(minute?.['peak_' + field] || 0)) / 60,
+    avg: total / seconds,
+  })
+  return {
+    since: since ? new Date(since).toISOString() : null,
+    until: until ? new Date(until).toISOString() : new Date().toISOString(),
+    window_seconds: Math.round(seconds),
+    requests,
+    success,
+    errors,
+    sla: requests ? success / requests : 1,
+    error_rate: requests ? errors / requests : 0,
+    status_429: Number(counts.status_429 || 0),
+    status_529: Number(counts.status_529 || 0),
+    status_503: Number(counts.status_503 || 0),
+    stream_requests: Number(counts.stream_requests || 0),
+    input_tokens: cache.input_tokens,
+    output_tokens: output,
+    cache_read_tokens: cache.cache_read_tokens,
+    cache_creation_tokens: cache.cache_creation_tokens,
+    prompt_tokens: cache.prompt_tokens,
+    cache_hit_rate: cache.cache_hit_rate,
+    sticky,
+    total_cost: Number(counts.total_cost || 0),
+    qps: rate('requests', requests),
+    tps: rate('tokens', tokens),
+    duration,
+    ttft,
+    by_model: byModel.map(r => ({
+      model: r.model,
+      requests: Number(r.requests || 0),
+      errors: Number(r.errors || 0),
+      ttft_samples: Number(r.ttft_samples || 0),
+      avg_first_token_ms: r.avg_first_token_ms == null ? null : Number(r.avg_first_token_ms),
+      avg_duration_ms: r.avg_duration_ms == null ? null : Number(r.avg_duration_ms),
+    })),
+    error_collection: collection,
+  }
+}
+
+function accountActivitySql(pg) {
+  const wanted = pg
+    ? 'SELECT ord - 1, id FROM bounds, unnest(ids) WITH ORDINALITY AS input(id, ord)'
+    : "SELECT key, CASE type WHEN 'object' THEN unhex(json_extract(value, '$.hex')) ELSE value END FROM bounds, json_each(ids)"
+  const exact = `${attemptElapsedMsSql('a', 'l', pg)} - 1000 <= l.duration_ms`
+  // In the int32 range the interval is exact even after adding the tolerance.
+  // Larger BIGINTs need numeric comparison to avoid overflow in either operation.
+  const withinDuration = pg ? `CASE WHEN l.duration_ms BETWEEN -2147483648 AND 2147483647 THEN
+    (l.created_at::timestamptz - a.started_at::timestamptz) <= (l.duration_ms + 1000) * INTERVAL '1 millisecond'
+    ELSE ${exact} END` : exact
+  // Any attributed attempt for this request covers its summary, even on another account.
+  const legacy = `NOT EXISTS (
+    SELECT 1 FROM request_attempts a WHERE a.request_id = l.request_id AND a.source_account_id IS NOT NULL
+      AND a.started_at <= l.created_at AND (l.duration_ms IS NULL OR ${withinDuration})
+  )`
+  const unpriced = `l.total_cost IS NULL AND (l.input_tokens > 0 OR l.output_tokens > 0 OR l.cache_read_tokens > 0
+    OR l.cache_creation_tokens > 0 OR l.image_input_tokens > 0 OR l.image_output_tokens > 0 OR l.web_search_requests > 0)`
+  // Group by stored source once. The final join restores all input positions,
+  // including distinct bindings that compare equal in the database.
+  const selected = pg ? '= ANY(b.ids)' : 'IN (SELECT id FROM wanted)'
+  const scan = (table, alias, timestamp) => `FROM bounds b CROSS JOIN ${table} ${alias}
+      WHERE ${alias}.source_account_id ${selected} AND ${alias}.${timestamp} BETWEEN b.since AND b.until`
+  // PostgreSQL can seek by source and time. Frozen SQLite has no such
+  // index, so visit older rows in bulk only when an inactive source exists.
+  const history = pg ? `activity AS MATERIALIZED (
+      SELECT s.pos, s.id, b.since, c.n, c.latest, CASE WHEN c.latest IS NULL THEN
+        (SELECT MAX(started_at) FROM request_attempts WHERE source_account_id = s.id AND started_at < b.since)
+      END AS last_attempt
+      FROM wanted s CROSS JOIN bounds b LEFT JOIN calls c ON c.owner = s.id
+    )` : `inactive AS (SELECT id FROM wanted EXCEPT SELECT owner FROM calls),
+    cutoff AS (SELECT since FROM bounds WHERE EXISTS (SELECT 1 FROM inactive)),
+    past(owner, last_used) AS (
+      SELECT source_account_id, MAX(at) FROM (
+        SELECT source_account_id, started_at AS at FROM cutoff CROSS JOIN request_attempts NOT INDEXED
+        WHERE source_account_id IN inactive AND started_at < cutoff.since
+        UNION ALL
+        SELECT l.source_account_id, l.created_at FROM cutoff CROSS JOIN usage_logs l NOT INDEXED
+        WHERE l.source_account_id IN inactive AND l.created_at < cutoff.since AND ${legacy}
+      ) GROUP BY source_account_id
+    ), activity AS (
+      SELECT w.pos, w.id, c.n, COALESCE(c.latest, p.last_used) AS latest FROM wanted w
+      LEFT JOIN calls c ON c.owner = w.id LEFT JOIN past p ON p.owner = w.id
+    )`
+  const last = pg ? `COALESCE(s.latest, (SELECT l.created_at FROM usage_logs l WHERE l.source_account_id = s.id
+        AND l.created_at >= COALESCE(s.last_attempt, '') AND l.created_at < s.since AND ${legacy}
+        ORDER BY l.created_at DESC LIMIT 1), s.last_attempt)` : 's.latest'
+  return `
+    WITH bounds(ids, since, until) AS NOT MATERIALIZED (VALUES (CAST(? AS ${pg ? 'text[]' : 'text'}), CAST(? AS text), CAST(? AS text))),
+    wanted(pos, id) AS (${wanted}), receipts AS MATERIALIZED (
+      SELECT l.source_account_id AS owner, l.request_id, l.created_at, l.duration_ms, l.total_cost,
+        ${unpriced} AS unpriced ${scan('usage_logs', 'l', 'created_at')}
+    ), daily AS (
+      SELECT owner, SUM(total_cost) AS cost, COUNT(*) FILTER (WHERE unpriced) AS unpriced FROM receipts GROUP BY owner
+    ), calls AS (
+      SELECT owner, SUM(n) AS n, MAX(latest) AS latest FROM (
+        SELECT a.source_account_id AS owner, COUNT(*) AS n, MAX(a.started_at) AS latest
+        ${scan('request_attempts', 'a', 'started_at')} GROUP BY owner
+        UNION ALL
+        SELECT l.owner, COUNT(*), MAX(l.created_at) FROM receipts l WHERE ${legacy} GROUP BY l.owner
+      ) events GROUP BY owner
+    ), ${history}
+    SELECT CAST(COALESCE(s.n, 0) AS DOUBLE PRECISION) AS today_requests,
+      CASE WHEN d.cost IS NULL AND d.unpriced > 0 THEN NULL ELSE COALESCE(d.cost, 0) END AS today_cost,
+      ${last} AS last_used_at,
+      CAST(COALESCE(d.unpriced, 0) AS DOUBLE PRECISION) AS unpriced_requests
+    FROM activity s LEFT JOIN daily d ON d.owner = s.id ORDER BY s.pos
+  `
+}
+
 export class UsageLogsRepo {
   constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
@@ -642,20 +827,13 @@ export class UsageLogsRepo {
     // Panel endpoints request the same expensive billing snapshot several times
     // during one refresh. Keep this cache repository-local so it never affects
     // request accounting or persists across processes.
+    this._preferFullRollupUntil = 0
     this._billingStatsCache = new Map()
     this._billingStatsInflight = new Map()
     this._billingBackfillAt = 0
     this._billingBackfillInflight = null
     this._coverageMetaCache = { schemaRow: undefined, originRow: null, prunedRow: null, fetchedAt: 0 }
     this._coverageMetaGen = 0
-    this._insert = db.prepare(`
-      INSERT INTO usage_logs (${SUMMARY_COLUMNS.join(', ')})
-      VALUES (${SUMMARY_COLUMNS.map(() => '?').join(', ')})
-    `)
-    this._insertIfAbsent = db.prepare(`
-      INSERT OR IGNORE INTO usage_logs (${SUMMARY_COLUMNS.join(', ')})
-      VALUES (${SUMMARY_COLUMNS.map(() => '?').join(', ')})
-    `)
     this._insertDebug = db.prepare(`
       INSERT INTO request_log_debug (request_id, ts, record_json) VALUES (?, ?, ?)
       ON CONFLICT(request_id) DO UPDATE SET ts = excluded.ts, record_json = excluded.record_json
@@ -677,7 +855,6 @@ export class UsageLogsRepo {
     // OCTET_LENGTH counts encoded bytes and lets SQLite read TEXT size from metadata without loading each body.
     this._debugBytes = db.prepare('SELECT COALESCE(SUM(OCTET_LENGTH(record_json)), 0) AS n FROM request_log_debug')
     this._debugCount = db.prepare('SELECT COUNT(*) AS n FROM request_log_debug')
-    this._deleteOldUsage = db.prepare('DELETE FROM usage_logs WHERE created_at < ?')
     this._deleteOldDebug = db.prepare('DELETE FROM request_log_debug WHERE ts < ?')
     this._selectPruneBatch = db.prepare(
       'SELECT id, created_at FROM usage_logs WHERE created_at < ? ORDER BY created_at ASC, id ASC LIMIT ?',
@@ -747,79 +924,32 @@ export class UsageLogsRepo {
   /** Account API calls, including rejected attempts; costs stay on the final summary. */
   accountApiUsage(accountIds, now = Date.now(), timezone = 'UTC') {
     const ids = [...new Set((accountIds || []).filter(Boolean))]
-    const out = new Map(
-      ids.map((id) => [
-        id,
-        {
-          today_requests: 0,
-          today_cost: 0,
-          last_used_at: null,
-          unpriced_requests: 0,
-        },
-      ]),
-    )
-    if (!ids.length) return out
+    if (!ids.length) return new Map()
     const since = new Date(zonedDayStartMs(now, reportTimezone(timezone))).toISOString()
     const until = new Date(now).toISOString()
-    const marks = ids.map(() => '?').join(', ')
-    const attempts = this.db
-      .prepare(`
-      SELECT source_account_id, SUM(started_at >= ? AND started_at <= ?) AS requests,
-             MAX(started_at) AS last_used_at
-      FROM request_attempts
-      WHERE source_account_id IN (${marks}) AND started_at <= ?
-      GROUP BY source_account_id
-    `)
-      .all(since, until, ...ids, until)
-    for (const row of attempts) {
-      const stat = out.get(row.source_account_id)
-      stat.today_requests = Number(row.requests)
-      stat.last_used_at = row.last_used_at
-    }
-    // Before API attempts were recorded, a proven source on the main log is one
-    // call. Do not count a modern request's final summary a second time.
-    const legacy = this.db
-      .prepare(`
-      SELECT l.source_account_id, SUM(l.created_at >= ?) AS requests, MAX(l.created_at) AS last_used_at
-      FROM usage_logs l
-      WHERE l.source_account_id IN (${marks}) AND l.created_at <= ?
-        AND NOT EXISTS (
-          SELECT 1 FROM request_attempts a WHERE a.request_id = l.request_id
-            AND a.source_account_id IS NOT NULL
-            AND a.started_at <= l.created_at
-            AND (l.duration_ms IS NULL OR
-              julianday(a.started_at) >= julianday(l.created_at) - (l.duration_ms + 1000) / 86400000.0)
-        )
-      GROUP BY l.source_account_id
-    `)
-      .all(since, ...ids, until)
-    for (const row of legacy) {
-      const stat = out.get(row.source_account_id)
-      stat.today_requests += Number(row.requests)
-      if (!stat.last_used_at || row.last_used_at > stat.last_used_at) stat.last_used_at = row.last_used_at
-    }
-    const costs = this.db
-      .prepare(`
-      SELECT source_account_id, SUM(total_cost) AS cost,
-        SUM(CASE WHEN total_cost IS NULL AND (
-          input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_creation_tokens > 0
-          OR image_input_tokens > 0 OR image_output_tokens > 0 OR web_search_requests > 0
-        ) THEN 1 ELSE 0 END) AS unpriced_requests
-      FROM usage_logs
-      WHERE source_account_id IN (${marks}) AND created_at >= ? AND created_at <= ?
-      GROUP BY source_account_id
-    `)
-      .all(...ids, since, until)
-    for (const row of costs) {
-      const stat = out.get(row.source_account_id)
-      stat.unpriced_requests = Number(row.unpriced_requests)
-      stat.today_cost = row.cost == null && stat.unpriced_requests > 0 ? null : Number(row.cost || 0)
-    }
-    return out
+    const pg = this.db.engine === 'postgres'
+    this._accountApiUsage ??= this.db.prepare(accountActivitySql(pg))
+    const lookupIds = (pg ? sanitizePgParams(ids) : ids).map((id) => {
+      // JSON escape decoding differs from binding UTF-8 directly for an unpaired surrogate.
+      if (typeof id === 'string') return id.toWellFormed()
+      if (pg && typeof id !== 'object') return id
+      // Retain the database's original binding semantics for older callers.
+      // SQLite compares a bound REAL 23 to TEXT '23.0', and a BLOB only to a BLOB.
+      this._accountApiId ??= this.db.prepare(pg
+        ? 'SELECT CAST(? AS TEXT) AS id'
+        : `SELECT typeof(v) = 'blob' AS binary, CASE typeof(v) WHEN 'blob' THEN hex(v) ELSE CAST(v AS TEXT) END AS id
+           FROM (SELECT ? AS v)`)
+      const value = this._accountApiId.get(id)
+      return value.binary ? { hex: value.id } : value.id
+    })
+    const rows = this._accountApiUsage.all(pg ? lookupIds : JSON.stringify(lookupIds), since, until)
+    // The left join emits exactly one row per input position, including inactive accounts.
+    return new Map(rows.map((row, i) => [ids[i], { ...row }]))
   }
 
   insertSummary(rec) {
-    this._insert.run(...toRow(rec))
+    this._insert ??= this.db.prepare('INSERT ' + SUMMARY_INSERT)
+    this._insert.run(...syncUsageLogToRow(rec))
     return rec
   }
 
@@ -849,7 +979,8 @@ export class UsageLogsRepo {
 
   /** INSERT OR IGNORE (legacy import path). @returns true when inserted */
   insertSummaryIfAbsent(rec) {
-    return this._insertIfAbsent.run(...toRow(rec)).changes > 0
+    this._insertIfAbsent ??= this.db.prepare('INSERT OR IGNORE ' + SUMMARY_INSERT)
+    return this._insertIfAbsent.run(...syncUsageLogToRow(rec)).changes > 0
   }
 
   insertDebug(requestId, ts, record) {
@@ -909,12 +1040,12 @@ export class UsageLogsRepo {
   getDebug(requestId) {
     const row = this._getDebug.get(requestId)
     if (row) {
-    try {
-      return enrichLogRow(JSON.parse(row.record_json))
-    } catch {
-      return null
+      try {
+        return enrichLogRow(JSON.parse(row.record_json))
+      } catch {
+        return null
+      }
     }
-  }
     const evidence = getRefusalEvidenceDebug(this.db, requestId)
     return evidence ? enrichLogRow(evidence) : null
   }
@@ -1013,7 +1144,7 @@ export class UsageLogsRepo {
       }
     }
     if (!error_class && exclude_error_class) {
-      const excludeSql = excludeErrorClassSql(exclude_error_class)
+      const excludeSql = excludeErrorClassSql(exclude_error_class, { usageLog: true })
       if (excludeSql) where.push(excludeSql)
     }
     if (since) {
@@ -1079,11 +1210,7 @@ export class UsageLogsRepo {
       SELECT strftime('${fmt}', created_at) AS bucket,
              COUNT(*) AS requests,
              SUM(CASE WHEN ${ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
-             COALESCE(SUM(input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(output_tokens), 0) AS output_tokens,
-             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-             COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-             COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
+             ${TOKEN_SUMS},
              COALESCE(SUM(total_cost), 0) AS total_cost,
              ${avgDurationSql},
              ${avgFirstTokenSql}
@@ -1129,16 +1256,7 @@ export class UsageLogsRepo {
       .prepare(`
       SELECT COUNT(*) AS requests,
              SUM(CASE WHEN ${ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
-             COALESCE(SUM(input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(output_tokens), 0) AS output_tokens,
-             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-             COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-             COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-             COALESCE(SUM(input_cost), 0) AS input_cost,
-             COALESCE(SUM(output_cost), 0) AS output_cost,
-             COALESCE(SUM(cache_read_cost), 0) AS cache_read_cost,
-             COALESCE(SUM(cache_creation_cost), 0) AS cache_creation_cost,
-             COALESCE(SUM(total_cost), 0) AS total_cost
+             ${AMOUNT_SUMS}
       FROM usage_logs
     `)
       .get()
@@ -1179,11 +1297,22 @@ export class UsageLogsRepo {
     return { usage, model: row.image_model, only }
   }
 
+  // Two SQLite updates and up to nine reads per connection. Dates, limits
+  // and cursors are bound parameters, so they cannot grow the set of SQL keys.
+  _priceStatement(sql) {
+    if (this.db.engine === 'postgres') return this.db.prepare(sql)
+    if (this._priceStatements?.db !== this.db) this._priceStatements = { db: this.db, bySql: new Map() }
+    const { bySql } = this._priceStatements
+    if (!bySql.has(sql)) bySql.set(sql, this.db.prepare(sql))
+    return bySql.get(sql)
+  }
+
   _computeRepriceBatch(rows, { writeActualCost = false } = {}) {
     let changed = 0
     let still_unpriced = 0
     let delta_usd = 0
     const updates = []
+    const lookup = pagePriceLookup()
     for (const r of rows) {
       const model = r.upstream_model || r.model || r.requested_model
       const priced = costColumnsFromUsage(
@@ -1192,22 +1321,10 @@ export class UsageLogsRepo {
         this._imageForPrice(r),
         Date.parse(r.created_at),
         r,
+        lookup,
       )
       const nextPricingModel = priced.pricing_model ?? UNPRICED_MODEL
-      const nextLongContext = priced.long_context == null ? null : priced.long_context ? 1 : 0
-      const same =
-        (r.input_cost ?? null) === (priced.input_cost ?? null) &&
-        (r.output_cost ?? null) === (priced.output_cost ?? null) &&
-        (r.cache_read_cost ?? null) === (priced.cache_read_cost ?? null) &&
-        (r.cache_creation_cost ?? null) === (priced.cache_creation_cost ?? null) &&
-        (r.web_search_cost ?? null) === (priced.web_search_cost ?? null) &&
-        (r.image_cost ?? null) === (priced.image_cost ?? null) &&
-        (r.advisor_cost ?? null) === (priced.advisor_cost ?? null) &&
-        (r.total_cost ?? null) === (priced.total_cost ?? null) &&
-        (r.pricing_model ?? null) === (priced.pricing_model ?? null) &&
-        (r.price_source ?? null) === (priced.price_source ?? null) &&
-        (r.price_version ?? null) === (priced.price_version ?? null) &&
-        (r.long_context ?? null) === (priced.long_context ?? null)
+      const same = REPRICE.columns.every(key => (r[key] ?? null) === (priced[key] ?? null))
       if (priced.pricing_model === UNPRICED_MODEL || priced.total_cost == null) still_unpriced += 1
       if (!same) {
         changed += 1
@@ -1216,94 +1333,33 @@ export class UsageLogsRepo {
       }
       const needsWrite = writeActualCost || !same || (r.pricing_model ?? null) !== nextPricingModel
       if (!needsWrite) continue
-      const parsedRate = r.rate_multiplier == null ? 1 : Number(r.rate_multiplier)
-      const rate = Number.isFinite(parsedRate) ? parsedRate : 1
-      const actual = writeActualCost ? (priced.total_cost == null ? null : priced.total_cost * rate) : undefined
-      updates.push({
-        id: String(r.id),
-        input_cost: priced.input_cost ?? null,
-        output_cost: priced.output_cost ?? null,
-        cache_read_cost: priced.cache_read_cost ?? null,
-        cache_creation_cost: priced.cache_creation_cost ?? null,
-        web_search_cost: priced.web_search_cost ?? null,
-        image_cost: priced.image_cost ?? null,
-        advisor_cost: priced.advisor_cost ?? null,
-        total_cost: priced.total_cost ?? null,
-        actual_cost: actual,
-        pricing_model: nextPricingModel,
-        price_source: priced.price_source ?? null,
-        price_version: priced.price_version ?? null,
-        long_context: nextLongContext,
-      })
+      const update = { id: String(r.id), actual_cost: undefined }
+      if (r._rowid !== undefined) update._rowid = r._rowid
+      for (const key of REPRICE.columns) update[key] = priced[key] ?? null
+      update.pricing_model = nextPricingModel
+      if (writeActualCost) {
+        const rate = Number(r.rate_multiplier ?? 1)
+        update.actual_cost = priced.total_cost == null ? null : priced.total_cost * (Number.isFinite(rate) ? rate : 1)
+      }
+      updates.push(update)
     }
     return { rows: rows.length, changed, still_unpriced, delta_usd, updates }
   }
 
   _repriceRows(rows, { writeActualCost = false } = {}) {
-    if (!rows.length) return { rows: 0, changed: 0, still_unpriced: 0, delta_usd: 0 }
-    const batch = this._computeRepriceBatch(rows, { writeActualCost })
-    if (!batch.updates.length) {
-      return {
-        rows: batch.rows,
-        changed: batch.changed,
-        still_unpriced: batch.still_unpriced,
-        delta_usd: batch.delta_usd,
-      }
+    const { updates, ...report } = this._computeRepriceBatch(rows, { writeActualCost })
+    if (!updates.length) return report
+    if (this.db.engine === 'postgres') {
+      // One atomic statement, including the guard against a concurrent backfill.
+      const { sql, params } = pgPriceUpdate(updates, writeActualCost, writeActualCost)
+      this.db.prepare(sql).run(...params)
+      return report
     }
-    const upd = writeActualCost
-      ? this.db.prepare(`
-      UPDATE usage_logs
-         SET input_cost = ?, output_cost = ?, cache_read_cost = ?,
-             cache_creation_cost = ?, web_search_cost = ?, image_cost = ?, advisor_cost = ?, total_cost = ?,
-             actual_cost = ?, pricing_model = ?, price_source = ?, price_version = ?,
-             long_context = ?
-       WHERE id = ?
-    `)
-      : this.db.prepare(`
-      UPDATE usage_logs
-         SET input_cost = ?, output_cost = ?, cache_read_cost = ?,
-             cache_creation_cost = ?, web_search_cost = ?, image_cost = ?, advisor_cost = ?, total_cost = ?,
-             pricing_model = ?, price_source = ?, price_version = ?, long_context = ?
-       WHERE id = ?
-    `)
+    const { columns, sqlite } = writeActualCost ? BACKFILL : REPRICE
+    const update = this._priceStatement(sqlite + (writeActualCost ? ' AND pricing_model IS NULL' : ''))
     this.db.exec('BEGIN')
     try {
-      for (const u of batch.updates) {
-        if (writeActualCost) {
-          upd.run(
-            u.input_cost,
-            u.output_cost,
-            u.cache_read_cost,
-            u.cache_creation_cost,
-            u.web_search_cost,
-            u.image_cost,
-            u.advisor_cost,
-            u.total_cost,
-            u.actual_cost,
-            u.pricing_model,
-            u.price_source,
-            u.price_version,
-            u.long_context,
-            u.id,
-          )
-        } else {
-          upd.run(
-            u.input_cost,
-            u.output_cost,
-            u.cache_read_cost,
-            u.cache_creation_cost,
-            u.web_search_cost,
-            u.image_cost,
-            u.advisor_cost,
-            u.total_cost,
-            u.pricing_model,
-            u.price_source,
-            u.price_version,
-            u.long_context,
-            u.id,
-          )
-        }
-      }
+      for (const row of updates) update.run(...columns.map(key => row[key]), row._rowid, row.id)
       this.db.exec('COMMIT')
     } catch (e) {
       try {
@@ -1311,180 +1367,13 @@ export class UsageLogsRepo {
       } catch {}
       throw e
     }
-    return {
-      rows: batch.rows,
-      changed: batch.changed,
-      still_unpriced: batch.still_unpriced,
-      delta_usd: batch.delta_usd,
-    }
+    return report
   }
 
   async _applyPgRepriceUpdatesAsync(pool, updates, { writeActualCost = false, onlyNullPricing = false } = {}) {
     if (!updates.length) return 0
-    // Sort by primary key `id` to keep lock acquisition order deterministic and prevent PG 40P01 deadlocks.
-    updates.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    const ids = []
-    const inputCosts = []
-    const outputCosts = []
-    const cacheReadCosts = []
-    const cacheCreationCosts = []
-    const webSearchCosts = []
-    const imageCosts = []
-    const advisorCosts = []
-    const totalCosts = []
-    const actualCosts = []
-    const pricingModels = []
-    const priceSources = []
-    const priceVersions = []
-    const longContexts = []
-    for (const u of updates) {
-      ids.push(u.id)
-      inputCosts.push(u.input_cost)
-      outputCosts.push(u.output_cost)
-      cacheReadCosts.push(u.cache_read_cost)
-      cacheCreationCosts.push(u.cache_creation_cost)
-      webSearchCosts.push(u.web_search_cost)
-      imageCosts.push(u.image_cost)
-      advisorCosts.push(u.advisor_cost)
-      totalCosts.push(u.total_cost)
-      if (writeActualCost) actualCosts.push(u.actual_cost ?? null)
-      pricingModels.push(u.pricing_model)
-      priceSources.push(u.price_source)
-      priceVersions.push(u.price_version)
-      longContexts.push(u.long_context)
-    }
-    const whereExtra = onlyNullPricing ? ' AND u.pricing_model IS NULL' : ''
-    if (writeActualCost) {
-      const res = await pool.query(
-        `
-          UPDATE usage_logs AS u
-             SET input_cost = v.input_cost,
-                 output_cost = v.output_cost,
-                 cache_read_cost = v.cache_read_cost,
-                 cache_creation_cost = v.cache_creation_cost,
-                 web_search_cost = v.web_search_cost,
-                 image_cost = v.image_cost,
-                 advisor_cost = v.advisor_cost,
-                 total_cost = v.total_cost,
-                 actual_cost = v.actual_cost,
-                 pricing_model = v.pricing_model,
-                 price_source = v.price_source,
-                 price_version = v.price_version,
-                 long_context = v.long_context
-            FROM UNNEST(
-              $1::text[],
-              $2::double precision[],
-              $3::double precision[],
-              $4::double precision[],
-              $5::double precision[],
-              $6::double precision[],
-              $7::double precision[],
-              $8::double precision[],
-              $9::double precision[],
-              $10::double precision[],
-              $11::text[],
-              $12::text[],
-              $13::text[],
-              $14::integer[]
-            ) AS v(
-              id,
-              input_cost,
-              output_cost,
-              cache_read_cost,
-              cache_creation_cost,
-              web_search_cost,
-              image_cost,
-              advisor_cost,
-              total_cost,
-              actual_cost,
-              pricing_model,
-              price_source,
-              price_version,
-              long_context
-            )
-           WHERE u.id = v.id${whereExtra}
-        `,
-        [
-          ids,
-          inputCosts,
-          outputCosts,
-          cacheReadCosts,
-          cacheCreationCosts,
-          webSearchCosts,
-          imageCosts,
-          advisorCosts,
-          totalCosts,
-          actualCosts,
-          pricingModels,
-          priceSources,
-          priceVersions,
-          longContexts,
-        ],
-      )
-      return Number(res?.rowCount || 0)
-    }
-    const res = await pool.query(
-      `
-          UPDATE usage_logs AS u
-             SET input_cost = v.input_cost,
-                 output_cost = v.output_cost,
-                 cache_read_cost = v.cache_read_cost,
-                 cache_creation_cost = v.cache_creation_cost,
-                 web_search_cost = v.web_search_cost,
-                 image_cost = v.image_cost,
-                 advisor_cost = v.advisor_cost,
-                 total_cost = v.total_cost,
-                 pricing_model = v.pricing_model,
-                 price_source = v.price_source,
-                 price_version = v.price_version,
-                 long_context = v.long_context
-            FROM UNNEST(
-              $1::text[],
-              $2::double precision[],
-              $3::double precision[],
-              $4::double precision[],
-              $5::double precision[],
-              $6::double precision[],
-              $7::double precision[],
-              $8::double precision[],
-              $9::double precision[],
-              $10::text[],
-              $11::text[],
-              $12::text[],
-              $13::integer[]
-            ) AS v(
-              id,
-              input_cost,
-              output_cost,
-              cache_read_cost,
-              cache_creation_cost,
-              web_search_cost,
-              image_cost,
-              advisor_cost,
-              total_cost,
-              pricing_model,
-              price_source,
-              price_version,
-              long_context
-            )
-           WHERE u.id = v.id${whereExtra}
-        `,
-      [
-        ids,
-        inputCosts,
-        outputCosts,
-        cacheReadCosts,
-        cacheCreationCosts,
-        webSearchCosts,
-        imageCosts,
-        advisorCosts,
-        totalCosts,
-        pricingModels,
-        priceSources,
-        priceVersions,
-        longContexts,
-      ],
-    )
+    const { sql, params } = pgPriceUpdate(updates, writeActualCost, onlyNullPricing)
+    const res = await pool.query(sql, params)
     return Number(res?.rowCount || 0)
   }
 
@@ -1502,50 +1391,24 @@ export class UsageLogsRepo {
         return this.backfillMissingCosts({ limit })
       }
       const cap = Math.max(1, Math.min(20000, Number(limit) || 4000))
-      const res = await pool.query(
-        `
-        SELECT id, created_at, model, upstream_model, requested_model,
-               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-               cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
-               advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
-               web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
-               price_source, price_version, long_context
-        FROM usage_logs
-        WHERE pricing_model IS NULL
-        LIMIT $1
-        `,
-        [cap],
-      )
+      const res = await pool.query(PG_PRICE_ROWS + MISSING_PRICES + '$1', [cap])
       const rows = res?.rows || []
       if (!rows.length) return 0
       const batch = this._computeRepriceBatch(rows, { writeActualCost: true })
-      if (batch.updates.length) {
-        const updatedIds = new Set(batch.updates.map((u) => u.id))
-        let minCreatedMs = Infinity
-        let hasInvalidTs = false
-        for (const r of rows) {
-          if (!updatedIds.has(String(r.id))) continue
-          const ms = Date.parse(String(r.created_at || ''))
-          if (!Number.isFinite(ms)) {
-            hasInvalidTs = true
-            break
-          }
-          if (ms < minCreatedMs) minCreatedMs = ms
-        }
-        const affected = await this._applyPgRepriceUpdatesAsync(pool, batch.updates, {
-          writeActualCost: true,
-          onlyNullPricing: true,
-        })
-        if (affected > 0) {
-          const rewindIso = hasInvalidTs || !Number.isFinite(minCreatedMs) ? null : new Date(minCreatedMs).toISOString()
-          await resetWatermarkBefore(pool, rewindIso).catch(() => {})
-          markDashboardUsageDirty()
-          if (invalidateCache) this.invalidateBillingCache()
-          if (awaitAggregation) {
-            await runDashboardAggregation(pool).catch(() => {})
-          }
-        }
+      const affected = await this._applyPgRepriceUpdatesAsync(pool, batch.updates, {
+        writeActualCost: true,
+        onlyNullPricing: true,
+      })
+      if (affected > 0) {
+        // Every selected row is submitted for backfill. Rewind conservatively
+        // if a concurrent writer won a row or a stored timestamp is invalid.
+        let earliest = Infinity
+        for (const row of rows) earliest = Math.min(earliest, Date.parse(row.created_at))
+        const rewindIso = Number.isFinite(earliest) ? new Date(earliest).toISOString() : null
+        await resetWatermarkBefore(pool, rewindIso).catch(() => {})
+        markDashboardUsageDirty()
+        if (invalidateCache) this.invalidateBillingCache()
+        if (awaitAggregation) await runDashboardAggregation(pool).catch(() => {})
       }
       return batch.rows
     })().finally(() => {
@@ -1575,100 +1438,45 @@ export class UsageLogsRepo {
    * Only `pricing_model IS NULL` rows; those set actual_cost = total_cost × rate_multiplier.
    */
   backfillMissingCosts({ limit = 4000 } = {}) {
-    const rows = this.db
-      .prepare(`
-      SELECT id, created_at, model, upstream_model, requested_model,
-             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-             cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-             rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
-             subscription_billing_tier, subscription_allowance_multiplier,
-             speed, protocol, via, image_model, image_usage,
-             advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
-             web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
-             price_source, price_version, long_context
-      FROM usage_logs
-      WHERE pricing_model IS NULL
-      LIMIT ?
-    `)
-      .all(Math.max(1, Math.min(20000, Number(limit) || 4000)))
+    const select = this.db.engine === 'postgres' ? PG_PRICE_ROWS : SQLITE_PRICE_ROWS
+    const cap = Math.max(1, Math.min(20000, Number(limit) || 4000))
+    const rows = this._priceStatement(select + MISSING_PRICES + '?').all(cap)
     return this._repriceRows(rows, { writeActualCost: true }).rows
   }
 
-  /** Rewrite cost columns in [since, until]; never actual_cost / rate_multiplier. */
+  /** Rewrite cost columns in [since, until] without changing actual charges. */
   repriceRange({ since, until } = {}) {
     const { cond, params } = timeCond(since, until)
-    const isPg = this.db?.engine === 'postgres'
-    if (isPg) {
-      const where = cond ? `${cond} AND id > ?` : 'WHERE id > ?'
-      const page = this.db.prepare(`
-        SELECT id, created_at, model, upstream_model, requested_model,
-               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-               cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
-               subscription_billing_tier, subscription_allowance_multiplier,
-               speed, protocol, via, image_model, image_usage,
-               advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
-               web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
-               price_source, price_version, long_context
-        FROM usage_logs ${where}
-        ORDER BY id
-        LIMIT 2000
-      `)
-      const out = { rows: 0, changed: 0, still_unpriced: 0, delta_usd: 0 }
-      let after = ''
-      for (;;) {
-        const rows = page.all(...params, after)
-        if (!rows.length) break
-        const part = this._repriceRows(rows, { writeActualCost: false })
-        out.rows += part.rows
-        out.changed += part.changed
-        out.still_unpriced += part.still_unpriced
-        out.delta_usd += part.delta_usd
-        after = String(rows.at(-1).id)
-      }
-      out.delta_usd = Math.round(out.delta_usd * 1e8) / 1e8
-      if (out.changed > 0 || out.rows > 0) {
-        this.invalidateBillingCache()
-        const pgPool = getPgPool()
-        if (pgPool && isDbOpen() && this.db === getDb()) {
-          const sinceIso = since ? new Date(since).toISOString() : null
-          void resetWatermarkBefore(pgPool, sinceIso)
-            .then(() => runDashboardAggregation(pgPool))
-            .catch(() => {})
-        }
-      }
-      return out
-    }
-    const where = cond ? `${cond} AND rowid > ?` : 'WHERE rowid > ?'
-    // Keyset pages keep a month-long range from loading every row at once.
-    const page = this.db.prepare(`
-      SELECT rowid AS _rowid, id, created_at, model, upstream_model, requested_model,
-             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-             cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-             rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
-             subscription_billing_tier, subscription_allowance_multiplier,
-             speed, protocol, via, image_model, image_usage,
-             advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
-             web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
-             price_source, price_version, long_context
-      FROM usage_logs ${where}
-      ORDER BY rowid
-      LIMIT 2000
-    `)
+    const pg = this.db.engine === 'postgres'
+    const key = pg ? 'id' : 'rowid'
+    const select = (pg ? PG_PRICE_ROWS : SQLITE_PRICE_ROWS) + ' ' + cond
+    const order = ` ORDER BY ${key} LIMIT ${REPRICE_PAGE}`
+    // Neither an empty ID nor zero is a lower bound for all valid stored keys.
+    let rows = this._priceStatement(select + order).all(...params)
+    let next
     const out = { rows: 0, changed: 0, still_unpriced: 0, delta_usd: 0 }
-    let after = 0
-    for (;;) {
-      const rows = page.all(...params, after)
-      if (!rows.length) break
-      const part = this._repriceRows(rows, { writeActualCost: false })
+    while (rows.length) {
+      const part = this._repriceRows(rows)
       out.rows += part.rows
       out.changed += part.changed
       out.still_unpriced += part.still_unpriced
       out.delta_usd += part.delta_usd
-      after = rows.at(-1)._rowid
+      if (rows.length < REPRICE_PAGE) break
+      next ??= this._priceStatement(`${select} ${cond ? 'AND' : 'WHERE'} ${key} > ?${order}`)
+      const last = rows.at(-1)
+      rows = next.all(...params, pg ? last.id : last._rowid)
     }
     out.delta_usd = Math.round(out.delta_usd * 1e8) / 1e8
-    if (out.changed > 0 || out.rows > 0) this.invalidateBillingCache()
+    if (out.rows) {
+      this.invalidateBillingCache()
+      const pool = pg && getPgPool()
+      if (pool && isDbOpen() && this.db === getDb()) {
+        const sinceIso = since ? new Date(since).toISOString() : null
+        void resetWatermarkBefore(pool, sinceIso)
+          .then(() => runDashboardAggregation(pool))
+          .catch(() => {})
+      }
+    }
     return out
   }
 
@@ -1686,7 +1494,6 @@ export class UsageLogsRepo {
     }
     const sinceIso = since ? new Date(since).toISOString() : null
     const untilIso = until ? new Date(until).toISOString() : null
-    const PAGE_SIZE = 2000
     const out = { rows: 0, changed: 0, still_unpriced: 0, delta_usd: 0 }
     let cursorCreatedAt = null
     let cursorId = null
@@ -1706,19 +1513,11 @@ export class UsageLogsRepo {
         params.push(cursorCreatedAt, cursorId)
         clauses.push(`(created_at, id) < ($${params.length - 1}, $${params.length})`)
       }
-      params.push(PAGE_SIZE)
+      params.push(REPRICE_PAGE)
       const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
       const res = await pool.query(
         `
-        SELECT id, created_at, model, upstream_model, requested_model,
-               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-               cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, completed_billing_tier, siwc_allowance_multiplier, cache_write_12h_tokens,
-               subscription_billing_tier, subscription_allowance_multiplier, speed, protocol, via, image_model, image_usage,
-               advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
-               web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
-               price_source, price_version, long_context
-        FROM usage_logs
+        ${PG_PRICE_ROWS}
         ${whereSql}
         ORDER BY created_at DESC, id DESC
         LIMIT $${params.length}
@@ -1738,7 +1537,7 @@ export class UsageLogsRepo {
       out.still_unpriced += part.still_unpriced
       out.delta_usd += part.delta_usd
 
-      if (rows.length < PAGE_SIZE) break
+      if (rows.length < REPRICE_PAGE) break
       const last = rows.at(-1)
       cursorCreatedAt = String(last.created_at)
       cursorId = String(last.id)
@@ -1786,16 +1585,7 @@ export class UsageLogsRepo {
     return `
       SELECT
         COUNT(*) AS requests,
-        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-        COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-        COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-        COALESCE(SUM(input_cost), 0) AS input_cost,
-        COALESCE(SUM(output_cost), 0) AS output_cost,
-        COALESCE(SUM(cache_read_cost), 0) AS cache_read_cost,
-        COALESCE(SUM(cache_creation_cost), 0) AS cache_creation_cost,
-        COALESCE(SUM(total_cost), 0) AS total_cost,
+        ${AMOUNT_SUMS},
         COALESCE(SUM(CASE WHEN pricing_model = '${UNPRICED_MODEL}' AND (${TOTAL_TOKENS_SQL}) > 0 THEN 1 ELSE 0 END), 0) AS unpriced
       FROM usage_logs ${cond}
     `
@@ -1804,16 +1594,7 @@ export class UsageLogsRepo {
   _formatCostSelectRow(row) {
     const out = {
       requests: Number(row?.requests || 0),
-      input_tokens: Number(row?.input_tokens || 0),
-      output_tokens: Number(row?.output_tokens || 0),
-      cache_read_tokens: Number(row?.cache_read_tokens || 0),
-      cache_creation_tokens: Number(row?.cache_creation_tokens || 0),
-      prompt_tokens: Number(row?.prompt_tokens || 0),
-      input_cost: Number(row?.input_cost || 0),
-      output_cost: Number(row?.output_cost || 0),
-      cache_read_cost: Number(row?.cache_read_cost || 0),
-      cache_creation_cost: Number(row?.cache_creation_cost || 0),
-      total_cost: Number(row?.total_cost || 0),
+      ...costAmounts(row),
       unpriced: Number(row?.unpriced || 0),
     }
     return { ...out, ...cacheHitStats(out) }
@@ -1839,16 +1620,7 @@ export class UsageLogsRepo {
         ${withLifetime ? `${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,` : ''}
         COUNT(*) AS requests,
         ${BILLING_SLA_COUNTS},
-        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-        COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-        COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-        COALESCE(SUM(input_cost), 0) AS input_cost,
-        COALESCE(SUM(output_cost), 0) AS output_cost,
-        COALESCE(SUM(cache_read_cost), 0) AS cache_read_cost,
-        COALESCE(SUM(cache_creation_cost), 0) AS cache_creation_cost,
-        COALESCE(SUM(total_cost), 0) AS total_cost,
+        ${AMOUNT_SUMS},
         COALESCE(SUM(CASE WHEN pricing_model = '${UNPRICED_MODEL}' AND (${TOTAL_TOKENS_SQL}) > 0 THEN 1 ELSE 0 END), 0) AS unpriced
       FROM usage_logs ${cond}
       GROUP BY 1, 2${withLifetime ? ', 3' : ''}
@@ -1861,20 +1633,7 @@ export class UsageLogsRepo {
       account_id: r.account_id,
       vm_id: withLifetime ? r.vm_id : r.vm_id || null,
       ...(withLifetime ? { lifetime_account_id: r.lifetime_account_id } : {}),
-      requests: Number(r.requests || 0),
-      success: Number(r.success || 0),
-      errors: Number(r.errors || 0),
-      input_tokens: Number(r.input_tokens || 0),
-      output_tokens: Number(r.output_tokens || 0),
-      cache_read_tokens: Number(r.cache_read_tokens || 0),
-      cache_creation_tokens: Number(r.cache_creation_tokens || 0),
-      prompt_tokens: Number(r.prompt_tokens || 0),
-      input_cost: Number(r.input_cost || 0),
-      output_cost: Number(r.output_cost || 0),
-      cache_read_cost: Number(r.cache_read_cost || 0),
-      cache_creation_cost: Number(r.cache_creation_cost || 0),
-      total_cost: Number(r.total_cost || 0),
-      unpriced: Number(r.unpriced || 0),
+      ...readRollupBucket(r, ''),
     }))
   }
 
@@ -1903,16 +1662,7 @@ export class UsageLogsRepo {
              COALESCE(long_context, 0) AS long_context,
              COUNT(*) AS requests,
              SUM(CASE WHEN pricing_model = '${UNPRICED_MODEL}' THEN 1 ELSE 0 END) AS unpriced_requests,
-             COALESCE(SUM(input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(output_tokens), 0) AS output_tokens,
-             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-             COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-             COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-             COALESCE(SUM(input_cost), 0) AS input_cost,
-             COALESCE(SUM(output_cost), 0) AS output_cost,
-             COALESCE(SUM(cache_read_cost), 0) AS cache_read_cost,
-             COALESCE(SUM(cache_creation_cost), 0) AS cache_creation_cost,
-             COALESCE(SUM(total_cost), 0) AS total_cost
+             ${AMOUNT_SUMS}
       FROM usage_logs ${cond}
       GROUP BY 1, 2, 3, 4
       ORDER BY total_cost DESC, requests DESC
@@ -1926,16 +1676,7 @@ export class UsageLogsRepo {
       long_context: Number(r.long_context || 0),
       requests: Number(r.requests || 0),
       unpriced_requests: Number(r.unpriced_requests || 0),
-      input_tokens: Number(r.input_tokens || 0),
-      output_tokens: Number(r.output_tokens || 0),
-      cache_read_tokens: Number(r.cache_read_tokens || 0),
-      cache_creation_tokens: Number(r.cache_creation_tokens || 0),
-      prompt_tokens: Number(r.prompt_tokens || 0),
-      input_cost: Number(r.input_cost || 0),
-      output_cost: Number(r.output_cost || 0),
-      cache_read_cost: Number(r.cache_read_cost || 0),
-      cache_creation_cost: Number(r.cache_creation_cost || 0),
-      total_cost: Number(r.total_cost || 0),
+      ...costAmounts(r),
     }))
   }
 
@@ -2139,11 +1880,7 @@ export class UsageLogsRepo {
       SELECT strftime('%Y-%m-%d', created_at, '+8 hours') AS day,
              COUNT(*) AS requests,
              SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
-             COALESCE(SUM(input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(output_tokens), 0) AS output_tokens,
-             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-             COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-             COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
+             ${TOKEN_SUMS},
              COALESCE(SUM(total_cost), 0) AS total_cost,
              COALESCE(SUM(duration_ms), 0) AS duration_ms_sum,
              SUM(CASE WHEN duration_ms IS NOT NULL THEN 1 ELSE 0 END) AS duration_n
@@ -2286,6 +2023,7 @@ export class UsageLogsRepo {
   /** Clear in-process billing snapshot cache and related DashboardCache namespaces. */
   invalidateBillingCache() {
     this._billingStatsCache.clear()
+    this._billingStatsInflight = new Map()
     this._coverageMetaGen += 1
     this._coverageMetaCache = { schemaRow: undefined, originRow: null, prunedRow: null, fetchedAt: 0 }
     getCacheRuntime()
@@ -2342,31 +2080,20 @@ export class UsageLogsRepo {
   }
 
   _billingStats(opts, maintain) {
-    const { accountWindows = null, now = Date.now() } = opts
-    const cacheable = !Object.hasOwn(opts, 'now') && opts.bypass !== true
     const cacheNow = Date.now()
-    const key = billingStatsCacheKey(accountWindows)
-    const cached = cacheable ? this._billingStatsCache.get(key) : null
-    if (cached && cached.expires_at > cacheNow && cached.value.today_start === shanghaiDayStartIso())
-      return cached.value
+    const cacheable = !this.db.isTransaction && !Object.hasOwn(opts, 'now') && opts.bypass !== true
+    const { windows, todayStart, now, key } = billingScope(cacheNow, opts, cacheable)
+    const cached = cacheable && cachedBill(this._billingStatsCache, key, now, cacheNow)
+    if (cached) return cached
 
     // Historical cost repair is maintenance, not part of rendering a panel.
     // Limit it independently so several panel endpoints cannot repeat the same
     // synchronous scan in a single refresh.
     if (maintain) this.maintainBillingCosts(cacheNow)
 
-    const value = this._computeBillingStats({ accountWindows, now, cacheable })
-    if (this._billingStatsCache.size > 32) {
-      for (const [cacheKey, entry] of this._billingStatsCache) {
-        if (entry.expires_at <= cacheNow) this._billingStatsCache.delete(cacheKey)
-      }
-    }
+    const value = this._computeBillingStats({ windows, now, todayStart, cacheable })
     // A later scope may reuse an older base, but cannot extend its lifetime.
-    if (cacheable)
-      this._billingStatsCache.set(key, {
-        value,
-        expires_at: Date.now() + BILLING_STATS_CACHE_TTL_MS,
-      })
+    if (cacheable) rememberBill(this._billingStatsCache, key, value, now, this._billingStatsCache.get(BILLING_HEALTH_KEY)?.expires_at)
     return value
   }
 
@@ -2377,48 +2104,33 @@ export class UsageLogsRepo {
    * singleflight coalescing (even under `bypass=true` refresh storms).
    */
   async billingStatsAsync(opts = {}) {
-    const { accountWindows = null, now = Date.now(), bypass = false } = opts
+    const { bypass = false } = opts
     const cacheable = !Object.hasOwn(opts, 'now')
-    const key = billingStatsCacheKey(accountWindows)
-    const inflightKey = `${this._cacheScope()}:${key}`
+    const { windows, todayStart, now, key } = billingScope(Date.now(), opts, cacheable)
+    // Capture the current group before a dashboard loader can be deferred.
+    // Invalidation detaches it, including queued and unfinished reads.
+    const pending = this._billingStatsInflight
+    const inflightKey = cacheable ? `${this._cacheScope()}:${key}` : null
     const runSingleflightLoad = () => {
-      const existing = cacheable ? this._billingStatsInflight.get(inflightKey) : null
+      const existing = cacheable ? pending.get(inflightKey) : null
       if (existing) return existing
       const promise = (async () => {
         // Trigger historical NULL-pricing repair off the synchronous GET path via detached
         // singleflight async PG update (zero Atomics.wait / zero added GET latency).
         void this._scheduleBillingBackfillAsync(Date.now())
-        const value = await this._computeBillingStatsAsync({
-          accountWindows,
-          now: cacheable ? Date.now() : now,
-          bypass,
-        })
-        if (cacheable) {
-          if (this._billingStatsCache.size > 32) {
-            const cleanNow = Date.now()
-            for (const [cacheKey, entry] of this._billingStatsCache) {
-              if (entry.expires_at <= cleanNow) this._billingStatsCache.delete(cacheKey)
-            }
-          }
-          this._billingStatsCache.set(key, { value, expires_at: Date.now() + BILLING_STATS_CACHE_TTL_MS })
-        }
+        const value = await this._computeBillingStatsAsync({ windows, now, todayStart, bypass })
+        if (cacheable && pending === this._billingStatsInflight) rememberBill(this._billingStatsCache, key, value, now)
         return value
       })().finally(() => {
-        if (cacheable && this._billingStatsInflight.get(inflightKey) === promise) {
-          this._billingStatsInflight.delete(inflightKey)
-        }
+        if (cacheable && pending.get(inflightKey) === promise) pending.delete(inflightKey)
       })
-      if (cacheable) this._billingStatsInflight.set(inflightKey, promise)
+      if (cacheable) pending.set(inflightKey, promise)
       return promise
     }
     if (!cacheable) return runSingleflightLoad()
     const dashboard = getCacheRuntime().dashboard
     if (!dashboard?.cache?.enabled) {
-      if (!bypass) {
-        const cached = this._billingStatsCache.get(key)
-        if (cached && cached.expires_at > Date.now()) return cached.value
-      }
-      return runSingleflightLoad()
+      return (!bypass && cachedBill(this._billingStatsCache, key, now)) || runSingleflightLoad()
     }
     return dashboard.getOrSetSWR(
       'billing-stats',
@@ -2428,112 +2140,28 @@ export class UsageLogsRepo {
     )
   }
 
-  _billingRollupQuery({ accountWindows = null, todayStart, fiveHStart, sevenDStart, now }) {
-    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
-    const win = aligned
-      ? buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now })
-      : {
-          ctes: [],
-          joins: [],
-          cteParams: [],
-          w5Expr: 'CAST(? AS TEXT)',
-          w5Params: [fiveHStart],
-          w7Expr: 'CAST(? AS TEXT)',
-          w7Params: [sevenDStart],
-          wfExpr: null,
-          wantFable: false,
-        }
+  _billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now, windows = billingWindows(accountWindows, now) }) {
+    const aligned = windows !== null
+    const win = buildAlignedWindowJoins(windows, { fiveHStart, sevenDStart })
     const wantFable = aligned && win.wantFable
 
-    const fableCols = wantFable
-      ? `,
-      COUNT(*) FILTER (WHERE in_wf) AS wf_requests,
-      COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_input_tokens,
-      COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_output_tokens,
-      COALESCE(SUM(GREATEST(cache_read_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_read_tokens,
-      COALESCE(SUM(GREATEST(cache_creation_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_creation_tokens,
-      COALESCE(SUM(GREATEST(total_cost, 0)) FILTER (WHERE in_wf), 0) AS wf_total_cost,
-      COALESCE(SUM(is_unpriced) FILTER (WHERE in_wf), 0) AS wf_unpriced`
-      : ''
-
     const winCteSql = win.ctes.length ? `${win.ctes.join(',\n      ')},\n      ` : ''
-    const winJoinSql = win.joins.length ? `\n        ${win.joins.join('\n        ')}` : ''
-
+    // OFFSET 0 evaluates each projection once without a second wide spool.
+    // Keep the JIT barrier for plans with distinct account and VM overrides.
+    // One text-array key preserves all three nullable identifiers and lets
+    // PostgreSQL hash the small number of observed groups without a full sort.
     const sql = `
       WITH ${winCteSql}base AS (
-        SELECT
-          COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-          ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
-          ${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
-          created_at,
-          CASE WHEN ${VALID_ISO_TS_SQL} THEN 1 ELSE 0 END AS valid_ts,
-          CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END AS is_success,
-          CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END AS is_error,
-          CASE WHEN ${UNPRICED_PRED_SQL} THEN 1 ELSE 0 END AS is_unpriced,
-          ${wantFable ? `CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END AS is_fable,` : ''}
-          COALESCE(input_tokens, 0) AS input_tokens,
-          COALESCE(output_tokens, 0) AS output_tokens,
-          COALESCE(cache_read_tokens, 0) AS cache_read_tokens,
-          COALESCE(cache_creation_tokens, 0) AS cache_creation_tokens,
-          (${PROMPT_TOKENS_SQL}) AS prompt_tokens,
-          COALESCE(input_cost, 0) AS input_cost,
-          COALESCE(output_cost, 0) AS output_cost,
-          COALESCE(cache_read_cost, 0) AS cache_read_cost,
-          COALESCE(cache_creation_cost, 0) AS cache_creation_cost,
-          COALESCE(total_cost, 0) AS total_cost
-        FROM usage_logs
+        ${billingSource(wantFable)}
+        OFFSET 0
       ),
-      scoped AS MATERIALIZED (
+      scoped AS ${win.overrides ? 'MATERIALIZED ' : ''}(
         SELECT
-          base.account_id,
-          base.vm_id,
-          base.lifetime_account_id,
-          base.is_success,
-          base.is_error,
-          base.is_unpriced,
-          base.input_tokens,
-          base.output_tokens,
-          base.cache_read_tokens,
-          base.cache_creation_tokens,
-          base.prompt_tokens,
-          base.input_cost,
-          base.output_cost,
-          base.cache_read_cost,
-          base.cache_creation_cost,
-          base.total_cost,
-          (base.valid_ts = 1 AND base.created_at >= CAST(? AS TEXT)) AS in_today,
-          (base.valid_ts = 1 AND base.created_at >= (${win.w5Expr})) AS in_w5,
-          (base.valid_ts = 1 AND base.created_at >= (${win.w7Expr})) AS in_w7${
-            wantFable
-              ? `,\n          (base.valid_ts = 1 AND base.is_fable = 1 AND (${win.wfExpr}) IS NOT NULL AND base.created_at >= (${win.wfExpr})) AS in_wf`
-              : ''
-          }
-        FROM base${winJoinSql}
+          ARRAY[base.account_id, base.vm_id, base.lifetime_account_id] AS ids,
+          ${windowColumns(win, wantFable, 'CAST(? AS TEXT)')}
+        OFFSET 0
       )
-      SELECT
-        account_id,
-        vm_id,
-        lifetime_account_id,
-        COUNT(*) AS all_requests,
-        SUM(is_success) AS all_success,
-        SUM(is_error) AS all_errors,
-        COALESCE(SUM(input_tokens), 0) AS all_input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS all_output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS all_cache_read_tokens,
-        COALESCE(SUM(cache_creation_tokens), 0) AS all_cache_creation_tokens,
-        COALESCE(SUM(prompt_tokens), 0) AS all_prompt_tokens,
-        COALESCE(SUM(input_cost), 0) AS all_input_cost,
-        COALESCE(SUM(output_cost), 0) AS all_output_cost,
-        COALESCE(SUM(cache_read_cost), 0) AS all_cache_read_cost,
-        COALESCE(SUM(cache_creation_cost), 0) AS all_cache_creation_cost,
-        COALESCE(SUM(total_cost), 0) AS all_total_cost,
-        COALESCE(SUM(is_unpriced), 0) AS all_unpriced,
-        ${rollupBucketColumnsSql('today', 'in_today')},
-        ${rollupBucketColumnsSql('w5', 'in_w5', { clampPositive: aligned })},
-        ${rollupBucketColumnsSql('w7', 'in_w7', { clampPositive: aligned })}${fableCols}
-      FROM scoped
-      GROUP BY account_id, vm_id, lifetime_account_id
-      ORDER BY all_total_cost DESC
+      ${rawBillingProjection(aligned, wantFable)}
     `
     const params = [...win.cteParams, todayStart, ...win.w5Params, ...win.w7Params]
     return { sql, params, wantFable }
@@ -2549,6 +2177,7 @@ export class UsageLogsRepo {
    *      `reset_7d`, `reset_7d_oi`, rolling `5h`/`7d`, or `todayStart`), plus any sealed
    *      hour with `has_negative = 1` when `aligned = true` (preserving exact per-row
    *      `GREATEST(col, 0)` clamping).
+   *   4. Legacy Fable classifications affecting a requested window or outcome group.
    *
    * Preserves #3285 `VALUES ... AS MATERIALIZED` hash joins and `scoped AS MATERIALIZED`
    * with `FILTER (WHERE ...)` so PG18 LLVM JIT never explodes at 120+ windows.
@@ -2559,31 +2188,23 @@ export class UsageLogsRepo {
     fiveHStart,
     sevenDStart,
     now,
+    windows = billingWindows(accountWindows, now),
     sealedHourMs,
     prunedThroughMs = null,
+    checkPreheader = true,
   }) {
     if (!Number.isFinite(sealedHourMs)) return null
     const unprunedHourMs = prunedThroughMs != null ? Math.ceil(prunedThroughMs / ROLLUP_HOUR_MS) * ROLLUP_HOUR_MS : null
     if (unprunedHourMs != null && unprunedHourMs >= sealedHourMs) return null
 
-    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
+    const aligned = windows !== null
     const params = []
     const addParam = (val) => {
       params.push(val)
       return `$${params.length}`
     }
 
-    const win = aligned
-      ? buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now, pgNative: true, params })
-      : {
-          ctes: [],
-          joins: [],
-          w5Expr: `CAST(${addParam(fiveHStart)} AS TEXT)`,
-          w7Expr: `CAST(${addParam(sevenDStart)} AS TEXT)`,
-          wfExpr: null,
-          wantFable: false,
-          boundaryInstantsMs: [],
-        }
+    const win = buildAlignedWindowJoins(windows, { fiveHStart, sevenDStart, pgNative: true, params })
     const wantFable = aligned && win.wantFable
 
     const minRollupMs = unprunedHourMs ?? -Infinity
@@ -2611,62 +2232,62 @@ export class UsageLogsRepo {
     const unprunedTextPh = unprunedHourIso ? `${addParam(unprunedHourIso)}::text` : null
     const todayTextPh = `CAST(${addParam(todayStart)} AS TEXT)`
 
-    const needSplitCte = aligned || splitHourIsos.length > 0
     const ctes = [...win.ctes]
-    if (needSplitCte) {
-      const splitParts = []
-      if (splitHourIsos.length > 0) {
-        splitParts.push(`SELECT unnest(${addParam(splitHourIsos)}::timestamptz[]) AS b`)
-      }
-      if (aligned) {
-        const negConds = ['has_negative = 1', `bucket_start < ${sealedTsPh}`]
-        if (unprunedTsPh) negConds.push(`bucket_start >= ${unprunedTsPh}`)
-        splitParts.push(
-          `SELECT DISTINCT bucket_start AS b FROM usage_dashboard_hourly_accounts WHERE ${negConds.join(' AND ')}`,
-        )
-      }
-      ctes.push(`split_hours(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
-        SELECT
-          b AS bucket_start,
-          to_char(b AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lo_iso,
-          to_char((b + INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS hi_iso
-        FROM (
-          ${splitParts.join('\n          UNION\n          ')}
-        ) s(b)
-      )`)
+    const sealedRange = `created_at < ${sealedTextPh}${unprunedTextPh ? ' AND created_at >= ' + unprunedTextPh : ''}`
+    const splitParts = []
+    if (splitHourIsos.length > 0) {
+      splitParts.push(`SELECT unnest(${addParam(splitHourIsos)}::timestamptz[]) AS b`)
     }
+    if (aligned) {
+      const negConds = ['has_negative = 1', `bucket_start < ${sealedTsPh}`]
+      if (unprunedTsPh) negConds.push(`bucket_start >= ${unprunedTsPh}`)
+      splitParts.push(
+        `SELECT DISTINCT bucket_start AS b FROM usage_dashboard_hourly_accounts WHERE ${negConds.join(' AND ')}`,
+      )
+    }
+    // A legacy writer may have used a different Fable flag. Revisit those
+    // hours only when the flag matters for a window or a count correction.
+    if (wantFable || checkPreheader) {
+      const match = []
+      if (wantFable) match.push(`created_at >= ${addParam(new Date(win.earliestFableMs).toISOString())}::text`)
+      if (checkPreheader) match.push(OUTCOME_CANDIDATES_SQL)
+      splitParts.push(`SELECT DISTINCT date_trunc('hour', created_at::timestamptz, 'UTC') AS b
+        FROM usage_logs WHERE ${LEGACY_FABLE_FALLBACK_SQL} AND (${match.join(' OR ')})
+          AND ${sealedRange} AND ${VALID_ISO_TS_SQL} AND pg_input_is_valid(created_at, 'timestamptz')`)
+    }
+    if (splitParts.length) ctes.push(`split_hours(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
+      SELECT
+        b AS bucket_start,
+        to_char(b AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lo_iso,
+        to_char((b + INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS hi_iso
+      FROM (
+        ${splitParts.join('\n          UNION\n          ')}
+      ) s(b)
+    )`)
 
     const rollupConds = [`r.bucket_start < ${sealedTsPh}`]
     if (unprunedTsPh) rollupConds.push(`r.bucket_start >= ${unprunedTsPh}`)
-    if (needSplitCte) {
-      rollupConds.push('NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)')
-    }
+    if (splitParts.length) rollupConds.push('NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)')
 
-    const rawSelect = (whereSql) => `
-        SELECT
-          COALESCE(NULLIF(u.final_account_id, ''), NULLIF(u.account_id, ''), u.vm_id, '—') AS account_id,
-          ${canonicalUsageVmIdSql('u.vm_id', 'u.via')} AS vm_id,
-          ${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
-          u.created_at,
-          CASE WHEN ${VALID_ISO_TS_SQL} THEN 1 ELSE 0 END AS valid_ts,
-          1::bigint AS req_count,
-          CASE WHEN ${SLA_SUCCESS_PRED} THEN 1::bigint ELSE 0::bigint END AS is_success,
-          CASE WHEN ${SLA_ERROR_PRED} THEN 1::bigint ELSE 0::bigint END AS is_error,
-          CASE WHEN ${UNPRICED_PRED_SQL} THEN 1::bigint ELSE 0::bigint END AS is_unpriced,
-          ${wantFable ? `CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END AS is_fable,` : ''}
-          COALESCE(u.input_tokens, 0)::bigint AS input_tokens,
-          COALESCE(u.output_tokens, 0)::bigint AS output_tokens,
-          COALESCE(u.cache_read_tokens, 0)::bigint AS cache_read_tokens,
-          COALESCE(u.cache_creation_tokens, 0)::bigint AS cache_creation_tokens,
-          (${PROMPT_TOKENS_SQL})::bigint AS prompt_tokens,
-          COALESCE(u.input_cost, 0)::double precision AS input_cost,
-          COALESCE(u.output_cost, 0)::double precision AS output_cost,
-          COALESCE(u.cache_read_cost, 0)::double precision AS cache_read_cost,
-          COALESCE(u.cache_creation_cost, 0)::double precision AS cache_creation_cost,
-          COALESCE(u.total_cost, 0)::double precision AS total_cost
-        FROM usage_logs u
-        WHERE ${whereSql}`
+    const rawSelect = where => billingSource(wantFable, where)
 
+    // Older writers skipped failures before headers. For a sealed group, the
+    // gap between requests and outcomes is neutral rows plus omitted failures.
+    // The partial index is a superset of neutral rows and pre-header errors.
+    // Limit repairs to observed failures, leaving fully classified groups intact.
+    if (checkPreheader) ctes.push(`outcome_gaps AS (
+      SELECT date_trunc('hour', u.created_at::timestamptz, 'UTC') AS bucket_start,
+        COALESCE(NULLIF(u.final_account_id, ''), NULLIF(u.account_id, ''), u.vm_id, '—') AS account_id,
+        COALESCE(${canonicalUsageVmIdSql('u.vm_id', 'u.via')}, '') AS vm_id,
+        COALESCE(${LIFETIME_ACCOUNT_SQL}, '') AS lifetime_account_id,
+        CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END AS is_fable,
+        COUNT(*) FILTER (WHERE u.status IS NULL AND ${SLA_ERROR_PRED}) AS preheader,
+        COUNT(*) FILTER (WHERE (${SLA_SUCCESS_PRED} OR ${SLA_ERROR_PRED}) IS NOT TRUE) AS neutral
+      FROM usage_logs u
+      WHERE ${OUTCOME_CANDIDATES_SQL} AND ${sealedRange}
+        AND ${VALID_ISO_TS_SQL} AND pg_input_is_valid(created_at, 'timestamptz')
+      GROUP BY 1, 2, 3, 4, 5
+    )`)
     const baseBranches = [
       `
         SELECT
@@ -2677,105 +2298,61 @@ export class UsageLogsRepo {
           1 AS valid_ts,
           r.total_requests::bigint AS req_count,
           r.sla_success::bigint AS is_success,
-          r.sla_errors::bigint AS is_error,
+          r.sla_errors${checkPreheader ? ` + CASE WHEN g.preheader > 0
+            THEN LEAST(g.preheader, GREATEST(0, r.total_requests - r.sla_success - r.sla_errors - g.neutral))
+            ELSE 0 END` : ''} AS is_error,
           r.unpriced::bigint AS is_unpriced,
           ${wantFable ? 'r.is_fable::int AS is_fable,' : ''}
-          r.input_tokens::bigint AS input_tokens,
-          r.output_tokens::bigint AS output_tokens,
-          r.cache_read_tokens::bigint AS cache_read_tokens,
-          r.cache_creation_tokens::bigint AS cache_creation_tokens,
-          r.prompt_tokens::bigint AS prompt_tokens,
-          r.input_cost::double precision AS input_cost,
-          r.output_cost::double precision AS output_cost,
-          r.cache_read_cost::double precision AS cache_read_cost,
-          r.cache_creation_cost::double precision AS cache_creation_cost,
-          r.total_cost::double precision AS total_cost
+          ${HOURLY_AMOUNTS}
         FROM usage_dashboard_hourly_accounts r
+        ${checkPreheader ? 'LEFT JOIN outcome_gaps g USING (bucket_start, account_id, vm_id, lifetime_account_id, is_fable)' : ''}
         WHERE ${rollupConds.join(' AND ')}`,
     ]
-    if (needSplitCte) {
-      baseBranches.push(`
-        SELECT s.*
-        FROM split_hours sh
-        CROSS JOIN LATERAL (${rawSelect('u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso')}
-        ) s`)
-    }
+    if (splitParts.length) baseBranches.push(`
+      SELECT s.*
+      FROM split_hours sh
+      CROSS JOIN LATERAL (${rawSelect('u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso')}) s`)
     baseBranches.push(rawSelect(`u.created_at >= ${sealedTextPh}`))
     if (unprunedTextPh) {
       baseBranches.push(rawSelect(`u.created_at < ${unprunedTextPh}`))
     }
 
-    const fableCols = wantFable
-      ? `,
-      COALESCE(SUM(req_count) FILTER (WHERE in_wf), 0) AS wf_requests,
-      COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_input_tokens,
-      COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_output_tokens,
-      COALESCE(SUM(GREATEST(cache_read_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_read_tokens,
-      COALESCE(SUM(GREATEST(cache_creation_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_creation_tokens,
-      COALESCE(SUM(GREATEST(total_cost, 0)) FILTER (WHERE in_wf), 0) AS wf_total_cost,
-      COALESCE(SUM(is_unpriced) FILTER (WHERE in_wf), 0) AS wf_unpriced`
-      : ''
-
     const ctePrefix = ctes.length ? `${ctes.join(',\n      ')},\n      ` : ''
-    const winJoinSql = win.joins.length ? `\n        ${win.joins.join('\n        ')}` : ''
-
+    // Keep the JIT barrier for joined per-account rules. Unaligned
+    // windows can consume the projection without a second wide spool.
     const sql = `
-      WITH ${ctePrefix}base AS (${baseBranches.join('\n        UNION ALL')}
+      WITH ${ctePrefix}base AS (${baseBranches.join('\n        UNION ALL\n        ')}
       ),
-      scoped AS MATERIALIZED (
+      scoped AS ${win.joins.length ? 'MATERIALIZED ' : ''}(
         SELECT
           base.account_id,
           base.vm_id,
           base.lifetime_account_id,
           base.req_count,
-          base.is_success,
-          base.is_error,
-          base.is_unpriced,
-          base.input_tokens,
-          base.output_tokens,
-          base.cache_read_tokens,
-          base.cache_creation_tokens,
-          base.prompt_tokens,
-          base.input_cost,
-          base.output_cost,
-          base.cache_read_cost,
-          base.cache_creation_cost,
-          base.total_cost,
-          (base.valid_ts = 1 AND base.created_at >= ${todayTextPh}) AS in_today,
-          (base.valid_ts = 1 AND base.created_at >= (${win.w5Expr})) AS in_w5,
-          (base.valid_ts = 1 AND base.created_at >= (${win.w7Expr})) AS in_w7${
-            wantFable
-              ? `,\n          (base.valid_ts = 1 AND base.is_fable = 1 AND (${win.wfExpr}) IS NOT NULL AND base.created_at >= (${win.wfExpr})) AS in_wf`
-              : ''
-          }
-        FROM base${winJoinSql}
+          ${windowColumns(win, wantFable, todayTextPh)}
+        OFFSET 0
       )
-      SELECT
-        account_id,
-        vm_id,
-        lifetime_account_id,
-        COALESCE(SUM(req_count), 0) AS all_requests,
-        COALESCE(SUM(is_success), 0) AS all_success,
-        COALESCE(SUM(is_error), 0) AS all_errors,
-        COALESCE(SUM(input_tokens), 0) AS all_input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS all_output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS all_cache_read_tokens,
-        COALESCE(SUM(cache_creation_tokens), 0) AS all_cache_creation_tokens,
-        COALESCE(SUM(prompt_tokens), 0) AS all_prompt_tokens,
-        COALESCE(SUM(input_cost), 0) AS all_input_cost,
-        COALESCE(SUM(output_cost), 0) AS all_output_cost,
-        COALESCE(SUM(cache_read_cost), 0) AS all_cache_read_cost,
-        COALESCE(SUM(cache_creation_cost), 0) AS all_cache_creation_cost,
-        COALESCE(SUM(total_cost), 0) AS all_total_cost,
-        COALESCE(SUM(is_unpriced), 0) AS all_unpriced,
-        ${rollupBucketColumnsSql('today', 'in_today', { sumReqCount: true })},
-        ${rollupBucketColumnsSql('w5', 'in_w5', { clampPositive: aligned, sumReqCount: true })},
-        ${rollupBucketColumnsSql('w7', 'in_w7', { clampPositive: aligned, sumReqCount: true })}${fableCols}
-      FROM scoped
-      GROUP BY account_id, vm_id, lifetime_account_id
-      ORDER BY all_total_cost DESC
+      ${hourlyBillingProjection(aligned, wantFable)}
     `
-    return { sql, params, wantFable, splitHours: splitHourIsos.length }
+    // The omission can only exist in a group with an unclassified request.
+    // Check for pre-header failures under the same statement snapshot, and
+    // skip that index lookup entirely if the counts already partition the group.
+    const statement = checkPreheader ? sql : `SELECT result.*,
+      CASE WHEN all_requests > all_success + all_errors THEN EXISTS (
+        SELECT 1 FROM usage_logs WHERE status IS NULL AND ${SLA_ERROR_PRED} AND ${sealedRange}
+      ) ELSE FALSE END AS recheck_outcomes
+      FROM (${sql}) AS result`
+    return { sql: statement, params, wantFable, splitHours: splitHourIsos.length }
+  }
+
+  async _readAccountRollup(pool, options, query) {
+    const rows = (await pool.query(query.sql, query.params)).rows
+    if (options.checkPreheader || !rows.some(row => row.recheck_outcomes !== false)) return rows
+    // Keep only a temporary preference for the complete query. Never reuse
+    // the probe's amounts, totals or row set after a possible undercount.
+    this._preferFullRollupUntil = performance.now() + FULL_ROLLUP_RECHECK_MS
+    const full = this._billingRollupFromAccountAggQuery({ ...options, checkPreheader: true })
+    return (await pool.query(full.sql, full.params)).rows
   }
 
   _unpackBillingRollupRows(rows, { aligned = false, wantFable = false } = {}) {
@@ -2786,6 +2363,13 @@ export class UsageLogsRepo {
     const sevenById = new Map()
     const fableById = wantFable ? new Map() : null
 
+    const options = { roundCosts: aligned, emptyWithoutPrompt: aligned }
+    const addWindow = (buckets, key, row, prefix) => {
+      const current = buckets.get(key)
+      const part = readRollupBucket(row, prefix, options)
+      if (current) mergeCostBucketPair(current, part, options)
+      else buckets.set(key, part)
+    }
     for (const r of rows || []) {
       const baseId = {
         account_id: r.account_id,
@@ -2801,63 +2385,58 @@ export class UsageLogsRepo {
 
       const todayBucket = readRollupBucket(r, 'today')
       if (todayBucket.requests > 0) {
-        const prevToday = todayById.get(key)
-        todayById.set(
-          key,
-          prevToday ? { ...baseId, ...mergeCostBucketPair(prevToday, todayBucket) } : { ...baseId, ...todayBucket },
-        )
+        const prior = todayById.get(key)
+        if (prior) mergeCostBucketPair(prior, todayBucket)
+        else todayById.set(key, { ...baseId, ...todayBucket })
       }
 
-      const w5Bucket = readRollupBucket(r, 'w5', { roundCosts: aligned, emptyWithoutPrompt: aligned })
-      fiveById.set(
-        key,
-        mergeCostBucketPair(fiveById.get(key), w5Bucket, { roundCosts: aligned, emptyWithoutPrompt: aligned }),
-      )
-
-      const w7Bucket = readRollupBucket(r, 'w7', { roundCosts: aligned, emptyWithoutPrompt: aligned })
-      sevenById.set(
-        key,
-        mergeCostBucketPair(sevenById.get(key), w7Bucket, { roundCosts: aligned, emptyWithoutPrompt: aligned }),
-      )
-
+      addWindow(fiveById, key, r, 'w5')
+      addWindow(sevenById, key, r, 'w7')
       if (fableById) {
-        const prevFable = fableById.get(key) || {
-          requests: 0,
-          input_tokens: 0,
-          output_tokens: 0,
-          cache_read_tokens: 0,
-          cache_creation_tokens: 0,
-          total_cost: 0,
-          unpriced: 0,
-        }
-        prevFable.requests += Number(r.wf_requests || 0)
-        prevFable.input_tokens += Number(r.wf_input_tokens || 0)
-        prevFable.output_tokens += Number(r.wf_output_tokens || 0)
-        prevFable.cache_read_tokens += Number(r.wf_cache_read_tokens || 0)
-        prevFable.cache_creation_tokens += Number(r.wf_cache_creation_tokens || 0)
-        prevFable.total_cost = round8(prevFable.total_cost + Number(r.wf_total_cost || 0))
-        prevFable.unpriced += Number(r.wf_unpriced || 0)
-        fableById.set(key, prevFable)
+        // This window rounds the accumulated value, not each SQL partial.
+        const total = mergeCostBucketPair(fableById.get(key), readRollupBucket(r, 'wf'))
+        total.total_cost = round8(total.total_cost)
+        fableById.set(key, total)
       }
     }
 
     const accountsToday = [...todayById.values()]
-    const w5Sum = sumCostBuckets([...fiveById.values()])
-    const w7Sum = sumCostBuckets([...sevenById.values()])
-    const window5hFallback = aligned ? null : { ...w5Sum, ...cacheHitStats(w5Sum) }
-    const window7dFallback = aligned ? null : { ...w7Sum, ...cacheHitStats(w7Sum) }
+    const rollingTotal = (byId) => {
+      const sum = { ...emptyCostBucket(), prompt_tokens: 0, unpriced: 0 }
+      for (const bucket of byId.values()) mergeCostBucketPair(sum, bucket)
+      return { ...sum, ...cacheHitStats(sum) }
+    }
+    const window5hFallback = aligned ? null : rollingTotal(fiveById)
+    const window7dFallback = aligned ? null : rollingTotal(sevenById)
     return { allAccountRows, accountsToday, fiveById, sevenById, fableById, window5hFallback, window7dFallback }
   }
 
-  _buildBillingBase({ lifetimeRows, allAccountRows, accountsToday, health }) {
+  _assembleBillingStats({
+    windows,
+    todayStart,
+    fiveHStart,
+    sevenDStart,
+    lifetimeRows,
+    allAccountRows,
+    accountsToday,
+    events,
+    fiveById,
+    sevenById,
+    fableById = null,
+    health,
+    window5hFallback,
+    window7dFallback,
+    coverage,
+  }) {
+    const keyOf = (a) => a.account_id + '\0' + (a.vm_id || '')
     const bySlot = new Map()
-    const lifetime = new Map(lifetimeRows.map((row) => [row.account_id, {
+    const lifetime = new Map(lifetimeRows.map(row => [row.account_id, {
       account_id: row.account_id,
       total_cost: Number(row.total_cost || 0),
       total_tokens: Number(row.total_tokens || 0),
     }]))
-    for (const { lifetime_account_id, vm_id, ...costs } of allAccountRows) {
-      const row = { ...costs, vm_id: vm_id || null }
+    for (const row of allAccountRows) {
+      const { lifetime_account_id, account_id, vm_id, ...costs } = row
       if (lifetime_account_id) {
         const previous = lifetime.get(lifetime_account_id)
         lifetime.set(lifetime_account_id, {
@@ -2866,60 +2445,27 @@ export class UsageLogsRepo {
           total_tokens: (previous?.total_tokens || 0) + totalTokens(row),
         })
       }
-      // Preserve the SQL groups for NULL and empty VM IDs while joining the
-      // extra lifetime-account groups back into the existing slot totals.
-      const key = JSON.stringify([row.account_id, vm_id])
+      // Preserve SQL NULL and empty slot groups while folding lifetime splits.
+      const key = JSON.stringify([account_id, vm_id])
       const previous = bySlot.get(key)
-      if (previous) {
-        for (const field of Object.keys(costs)) {
-          if (field !== 'account_id') previous[field] += row[field]
-        }
-      } else bySlot.set(key, row)
+      if (previous) mergeCostBucketPair(previous, costs)
+      else bySlot.set(key, { account_id, ...costs, vm_id: vm_id || null })
     }
-    return {
-      accountsTotal: [...bySlot.values()].sort((left, right) => right.total_cost - left.total_cost),
-      accountsToday,
-      lifetimeAccounts: [...lifetime.values()],
-      health,
-    }
-  }
-
-  _assembleBillingStats({
-    accountWindows,
-    now,
-    todayStart,
-    fiveHStart,
-    sevenDStart,
-    lifetimeRows,
-    allAccountRows,
-    accountsToday: todayRows,
-    events,
-    fiveById,
-    sevenById,
-    fableById,
-    health: healthBuckets,
-    window5hFallback,
-    window7dFallback,
-    coverage,
-  }) {
-    const { accountsTotal, accountsToday, lifetimeAccounts, health } = this._buildBillingBase({
-      lifetimeRows, allAccountRows, accountsToday: todayRows, health: healthBuckets,
-    })
-    const keyOf = (a) => a.account_id + '\0' + (a.vm_id || '')
-    const totalBucket = sumCostBuckets(accountsTotal)
-    const todayBucket = sumCostBuckets(accountsToday)
-    const total = { ...totalBucket, ...cacheHitStats(totalBucket) }
-    const today = { ...todayBucket, ...cacheHitStats(todayBucket) }
+    const accountsTotal = [...bySlot.values()].sort((left, right) => right.total_cost - left.total_cost)
+    const total = summarizeCostBuckets(accountsTotal)
+    const today = summarizeCostBuckets(accountsToday)
     const todayById = new Map(accountsToday.map((a) => [keyOf(a), a]))
-    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
+    const aligned = windows !== null
     const useSqlAligned = aligned && events == null
     const eventsByKey = aligned && !useSqlAligned ? groupCostEvents(events) : null
+    const findWindow = aligned ? indexAccountWindows(windows) : null
+    const rolling5h = Date.parse(fiveHStart), rolling7d = Date.parse(sevenDStart)
     const accounts = accountsTotal.map((a) => {
       const k = keyOf(a)
       const t = todayById.get(k) || emptyCostBucket()
-      const win = aligned ? resolveAccountWindow(accountWindows, a) : null
-      const since5 = aligned ? (extraWindowSince(win?.reset_5h, WINDOW_5H_MS, now) ?? Date.parse(fiveHStart)) : null
-      const since7 = aligned ? (extraWindowSince(win?.reset_7d, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)) : null
+      const win = findWindow?.(a)
+      const since5 = win?.since5h ?? rolling5h
+      const since7 = win?.since7d ?? rolling7d
       const w = useSqlAligned
         ? fiveById?.get(k) || { ...emptyCostBucket(), unpriced: 0 }
         : aligned
@@ -2931,8 +2477,8 @@ export class UsageLogsRepo {
           ? bucketEventsSince(eventsByKey.get(k) || [], since7)
           : sevenById.get(k) || emptyCostBucket()
       let window_fable = null
-      if (aligned && win?.reset_7d_oi) {
-        const sinceFable = extraWindowSince(win.reset_7d_oi, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)
+      if (win?.sinceFable !== undefined) {
+        const sinceFable = win.sinceFable ?? rolling7d
         const fable = useSqlAligned
           ? fableById?.get(k) || { ...emptyCostBucket(), unpriced: 0 }
           : bucketEventsSince(eventsByKey.get(k) || [], sinceFable, isFableRow)
@@ -2981,18 +2527,8 @@ export class UsageLogsRepo {
         health_24h: health.get(k) || null,
       }
     })
-    const window5h = aligned
-      ? {
-          ...sumCostBuckets(accounts.map((a) => a.window_5h)),
-          ...cacheHitStats(sumCostBuckets(accounts.map((a) => a.window_5h))),
-        }
-      : window5hFallback
-    const window7d = aligned
-      ? {
-          ...sumCostBuckets(accounts.map((a) => a.window_7d)),
-          ...cacheHitStats(sumCostBuckets(accounts.map((a) => a.window_7d))),
-        }
-      : window7dFallback
+    const window5h = aligned ? summarizeCostBuckets(accounts.map((a) => a.window_5h)) : window5hFallback
+    const window7d = aligned ? summarizeCostBuckets(accounts.map((a) => a.window_7d)) : window7dFallback
     return {
       source: 'anthropic-official',
       currency: 'USD',
@@ -3009,93 +2545,56 @@ export class UsageLogsRepo {
       window_7d: window7d,
       total,
       accounts,
-      lifetime_accounts: lifetimeAccounts,
+      lifetime_accounts: [...lifetime.values()],
     }
   }
 
-  _eventsSinceForWindows(accountWindows, sevenDStart, now) {
+  _eventsSinceForWindows(windows, sevenDStart) {
     let earliest = Date.parse(sevenDStart)
-    for (const win of accountWindows || []) {
-      for (const [reset, dur] of [
-        [win.reset_5h, WINDOW_5H_MS],
-        [win.reset_7d, WINDOW_7D_MS],
-        [win.reset_7d_oi, WINDOW_7D_MS],
-      ]) {
-        const start = extraWindowSince(reset, dur, now)
+    for (const win of windows) {
+      for (const start of [win.since5h, win.since7d, win.sinceFable]) {
         if (start != null && start < earliest) earliest = start
       }
     }
     return new Date(earliest).toISOString()
   }
 
-  _computeBillingStats({ accountWindows = null, now = Date.now(), cacheable = false } = {}) {
-    const todayStart = shanghaiDayStartIso()
+  _computeBillingStats({ accountWindows, now = Date.now(), todayStart = shanghaiDayStartIso(),
+    windows = billingWindows(accountWindows, now), cacheable = false } = {}) {
     const fiveHStart = new Date(now - WINDOW_5H_MS).toISOString()
     const sevenDStart = new Date(now - WINDOW_7D_MS).toISOString()
-    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
-    const useSqlRollup = !aligned || accountWindows.length <= MAX_INLINE_ALIGNED_WINDOWS
     const lifetimeRows = this.db
       .prepare('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive')
       .all()
 
-    let allAccountRows
-    let accountsToday
-    let events = null
-    let fiveById = null
-    let sevenById = null
-    let fableById = null
-    let window5hFallback = null
-    let window7dFallback = null
-
-    if (useSqlRollup) {
-      const rollup = this._billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now })
+    let periods
+    if (!windows || windows.length <= MAX_INLINE_ALIGNED_WINDOWS) {
+      const rollup = this._billingRollupQuery({ windows, todayStart, fiveHStart, sevenDStart })
       const rawRollupRows = this.db.prepare(rollup.sql).all(...rollup.params)
-      const unpacked = this._unpackBillingRollupRows(rawRollupRows, { aligned, wantFable: rollup.wantFable })
-      allAccountRows = unpacked.allAccountRows
-      accountsToday = unpacked.accountsToday
-      fiveById = unpacked.fiveById
-      sevenById = unpacked.sevenById
-      fableById = unpacked.fableById
-      window5hFallback = unpacked.window5hFallback
-      window7dFallback = unpacked.window7dFallback
+      periods = this._unpackBillingRollupRows(rawRollupRows, { aligned: windows !== null, wantFable: rollup.wantFable })
     } else {
-      const keyOf = (a) => a.account_id + '\0' + (a.vm_id || '')
-      allAccountRows = this.costByAccount({ withLifetime: true })
-      accountsToday = this.costByAccount({ since: todayStart })
-      const eventsSince = this._eventsSinceForWindows(accountWindows, sevenDStart, now)
-      events = this._costEventsSince(eventsSince)
-      fiveById = aligned ? null : new Map(this.costByAccount({ since: fiveHStart }).map((a) => [keyOf(a), a]))
-      sevenById = aligned ? null : new Map(this.costByAccount({ since: sevenDStart }).map((a) => [keyOf(a), a]))
+      periods = {
+        allAccountRows: this.costByAccount({ withLifetime: true }),
+        accountsToday: this.costByAccount({ since: todayStart }),
+        events: this._costEventsSince(this._eventsSinceForWindows(windows, sevenDStart)),
+      }
     }
 
-    const health = this.healthBuckets({ now })
+    // This 24-hour chart has no account-window filter. All sync panel scopes
+    // share its lifetime and are evicted together by invalidateBillingCache.
+    const shared = cacheable && cachedBill(this._billingStatsCache, BILLING_HEALTH_KEY, now)
+    const health = shared || this.healthBuckets({ now })
+    if (cacheable && !shared) rememberBill(this._billingStatsCache, BILLING_HEALTH_KEY, health, now)
     const coverage = this.logCoverageStart()
-    return this._assembleBillingStats({
-      accountWindows,
-      now,
-      todayStart,
-      fiveHStart,
-      sevenDStart,
-      lifetimeRows,
-      allAccountRows,
-      accountsToday,
-      events,
-      fiveById,
-      sevenById,
-      fableById,
-      health,
-      window5hFallback,
-      window7dFallback,
-      coverage,
-    })
+    return this._assembleBillingStats({ windows, todayStart, fiveHStart, sevenDStart, lifetimeRows, health, coverage, ...periods })
   }
 
-  async _computeBillingStatsAsync({ accountWindows = null, now = Date.now(), bypass = false } = {}) {
-    const todayStart = shanghaiDayStartIso()
+  async _computeBillingStatsAsync({ accountWindows, now = Date.now(), todayStart = shanghaiDayStartIso(),
+    windows = billingWindows(accountWindows, now), bypass = false } = {}) {
     const fiveHStart = new Date(now - WINDOW_5H_MS).toISOString()
     const sevenDStart = new Date(now - WINDOW_7D_MS).toISOString()
-    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
-    const useSqlRollup = !aligned || accountWindows.length <= MAX_INLINE_ALIGNED_WINDOWS
+    const aligned = windows !== null
+    const useSqlRollup = !aligned || windows.length <= MAX_INLINE_ALIGNED_WINDOWS
     const slots = 48
     const slotMin = 30
     const slotMs = slotMin * 60_000
@@ -3120,74 +2619,47 @@ export class UsageLogsRepo {
         ? Promise.resolve(this._coverageMetaCache.prunedRow)
         : this._readRowAsync('SELECT value FROM settings WHERE key = ?', [PRUNED_THROUGH_KEY])
 
-    let lifetimeRows
-    let allAccountRows
-    let accountsToday
-    let events = null
-    let fiveById = null
-    let sevenById = null
-    let fableById = null
-    let window5hFallback = null
-    let window7dFallback = null
-    let healthRows
-    let originRow
-    let schemaRow
-    let prunedRow
-
+    let readPeriods
     if (useSqlRollup) {
       const pgPool = this.db?.engine === 'postgres' ? this._resolvePgPool() : null
-      const rollupState = pgPool ? await readDashboardRollupStateAsync(pgPool) : null
-      const aggRollup =
-        pgPool && rollupState?.ready
-          ? this._billingRollupFromAccountAggQuery({
-              accountWindows,
-              todayStart,
-              fiveHStart,
-              sevenDStart,
-              now,
-              sealedHourMs: rollupState.sealedHourMs,
-              prunedThroughMs: rollupState.prunedThroughMs,
-            })
-          : null
-      const rollup = aggRollup || this._billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now })
-      let rawRollupRows
-      ;[lifetimeRows, rawRollupRows, healthRows, originRow, schemaRow, prunedRow] = await Promise.all([
-        this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
-        aggRollup
-          ? pgPool.query(aggRollup.sql, aggRollup.params).then((r) => r.rows)
-          : this._readRowsAsync(rollup.sql, rollup.params),
-        this._readRowsAsync(healthQuery.sql, healthQuery.params),
-        readOriginRow(),
-        readSchemaRow(),
-        readPrunedRow(),
-      ])
-      const unpacked = this._unpackBillingRollupRows(rawRollupRows, { aligned, wantFable: rollup.wantFable })
-      allAccountRows = unpacked.allAccountRows
-      accountsToday = unpacked.accountsToday
-      fiveById = unpacked.fiveById
-      sevenById = unpacked.sevenById
-      fableById = unpacked.fableById
-      window5hFallback = unpacked.window5hFallback
-      window7dFallback = unpacked.window7dFallback
+      const preferFull = this._preferFullRollupUntil > performance.now()
+      const rollupState = pgPool ? await readDashboardRollupStateAsync(pgPool, { billing: !preferFull }) : null
+      const options = {
+        windows, todayStart, fiveHStart, sevenDStart,
+        sealedHourMs: rollupState?.sealedHourMs, prunedThroughMs: rollupState?.prunedThroughMs,
+        checkPreheader: preferFull || rollupState?.recentGaps === true,
+      }
+      const aggRollup = pgPool && rollupState?.ready
+        ? this._billingRollupFromAccountAggQuery(options) : null
+      const rollup = aggRollup || this._billingRollupQuery(options)
+      readPeriods = async () => {
+        const rows = aggRollup ? await this._readAccountRollup(pgPool, options, rollup)
+          : await this._readRowsAsync(rollup.sql, rollup.params)
+        return this._unpackBillingRollupRows(rows, { aligned, wantFable: rollup.wantFable })
+      }
     } else {
-      const eventsSince = this._eventsSinceForWindows(accountWindows, sevenDStart, now)
-      const todayCond = timeCond(todayStart, null)
-      let allRawRows
-      let todayRawRows
-      ;[lifetimeRows, allRawRows, todayRawRows, events, healthRows, originRow, schemaRow, prunedRow] =
-        await Promise.all([
-          this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
+      readPeriods = async () => {
+        const todayCond = timeCond(todayStart, null)
+        const [all, today, events] = await Promise.all([
           this._readRowsAsync(this._costByAccountSql({ cond: '', withLifetime: true })),
           this._readRowsAsync(this._costByAccountSql({ cond: todayCond.cond, withLifetime: false }), todayCond.params),
-          this._readRowsAsync(this._costEventsSinceSql(), [eventsSince]),
-          this._readRowsAsync(healthQuery.sql, healthQuery.params),
-          readOriginRow(),
-          readSchemaRow(),
-          readPrunedRow(),
+          this._readRowsAsync(this._costEventsSinceSql(), [this._eventsSinceForWindows(windows, sevenDStart)]),
         ])
-      allAccountRows = this._formatCostByAccountRows(allRawRows, { withLifetime: true })
-      accountsToday = this._formatCostByAccountRows(todayRawRows, { withLifetime: false })
+        return {
+          allAccountRows: this._formatCostByAccountRows(all, { withLifetime: true }),
+          accountsToday: this._formatCostByAccountRows(today, { withLifetime: false }),
+          events,
+        }
+      }
     }
+    const [lifetimeRows, periods, healthRows, originRow, schemaRow, prunedRow] = await Promise.all([
+      this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
+      readPeriods(),
+      this._readRowsAsync(healthQuery.sql, healthQuery.params),
+      readOriginRow(),
+      readSchemaRow(),
+      readPrunedRow(),
+    ])
     if ((!metaFresh || needSchema) && metaGen === this._coverageMetaGen) {
       this._coverageMetaCache = {
         schemaRow: schemaRow?.t
@@ -3219,24 +2691,7 @@ export class UsageLogsRepo {
     const covStart = Math.max(created, Number.isFinite(pruned) ? pruned : -Infinity)
     const coverage = Number.isFinite(covStart) ? new Date(covStart).toISOString() : null
 
-    return this._assembleBillingStats({
-      accountWindows,
-      now,
-      todayStart,
-      fiveHStart,
-      sevenDStart,
-      lifetimeRows,
-      allAccountRows,
-      accountsToday,
-      events,
-      health,
-      fiveById,
-      sevenById,
-      fableById,
-      window5hFallback,
-      window7dFallback,
-      coverage,
-    })
+    return this._assembleBillingStats({ windows, todayStart, fiveHStart, sevenDStart, lifetimeRows, health, coverage, ...periods })
   }
 
   /**
@@ -3273,60 +2728,6 @@ export class UsageLogsRepo {
     return this._settingJson(PRUNED_THROUGH_KEY)
   }
 
-  // Aggregate indexed account windows inside SQLite; do not materialize the
-  // entire fleet's week of events for each individual VM detail request.
-  _costBucketSince(account, sinceMs, fable = false) {
-    const where = [
-      account.vm_id ? 'vm_id = ?' : "(vm_id IS NULL OR vm_id = '')",
-      'created_at >= ?',
-      "COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') = ?",
-    ]
-    const params = account.vm_id ? [account.vm_id] : []
-    params.push(new Date(sinceMs).toISOString(), account.account_id)
-    if (fable) {
-      // Match String.trim(), including tabs and Unicode whitespace.
-      const whitespace =
-        '\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
-      where.push("INSTR(LOWER(COALESCE(NULLIF(TRIM(upstream_model, ?), ''), TRIM(model, ?))), 'fable') > 0")
-      params.push(whitespace, whitespace)
-    }
-    where.push("unixepoch(created_at, 'subsec') IS NOT NULL")
-    const statements = (this._costBucketStatements ??= new Map())
-    const key = `${account.vm_id ? 'vm' : 'empty'}:${fable}`
-    let statement = statements.get(key)
-    if (!statement) {
-      // The Fable window only returns requests, tokens, total cost and unpriced rows.
-      const breakdown = fable ? '' : `
-        ${BILLING_SLA_COUNTS},
-        COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-        COALESCE(SUM(MAX(COALESCE(input_cost, 0), 0)), 0) AS input_cost,
-        COALESCE(SUM(MAX(COALESCE(output_cost, 0), 0)), 0) AS output_cost,
-        COALESCE(SUM(MAX(COALESCE(cache_read_cost, 0), 0)), 0) AS cache_read_cost,
-        COALESCE(SUM(MAX(COALESCE(cache_creation_cost, 0), 0)), 0) AS cache_creation_cost,`
-      statement = this.db.prepare(`
-      SELECT COUNT(*) AS requests, ${breakdown}
-        COALESCE(SUM(MAX(COALESCE(input_tokens, 0), 0)), 0) AS input_tokens,
-        COALESCE(SUM(MAX(COALESCE(output_tokens, 0), 0)), 0) AS output_tokens,
-        COALESCE(SUM(MAX(COALESCE(cache_read_tokens, 0), 0)), 0) AS cache_read_tokens,
-        COALESCE(SUM(MAX(COALESCE(cache_creation_tokens, 0), 0)), 0) AS cache_creation_tokens,
-        COALESCE(SUM(MAX(COALESCE(total_cost, 0), 0)), 0) AS total_cost,
-        COALESCE(SUM(CASE WHEN pricing_model = '${UNPRICED_MODEL}' AND (${TOTAL_TOKENS_SQL}) > 0 THEN 1 ELSE 0 END), 0) AS unpriced
-      FROM usage_logs WHERE ${where.join(' AND ')}
-      `)
-      statements.set(key, statement)
-    }
-    const row = statement.get(...params)
-    if (!row.requests) return { ...emptyCostBucket(), unpriced: 0 }
-    const out = { ...row }
-    const costFields = fable
-      ? ['total_cost']
-      : ['input_cost', 'output_cost', 'cache_read_cost', 'cache_creation_cost', 'total_cost']
-    for (const field of costFields) {
-      out[field] = Math.round(out[field] * 1e8) / 1e8
-    }
-    return out
-  }
-
   /**
    * Request health per slot: `[[success, errors] x slots]`, oldest first, last
    * slot ends at `now`. Success / error use the SLA predicates so the counts
@@ -3340,37 +2741,57 @@ export class UsageLogsRepo {
     const sinceIso = new Date(start).toISOString()
     const nowIso = new Date(now).toISOString()
     const isPg = this.db?.engine === 'postgres'
-    const slotExpr = isPg
-      ? 'LEAST(CAST(? AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM created_at::timestamptz) * 1000.0) - CAST(? AS DOUBLE PRECISION)) / CAST(? AS DOUBLE PRECISION))::int))'
-      : 'MIN(? - 1, MAX(0, CAST((ROUND((julianday(created_at) - 2440587.5) * 86400000.0) - ?) / ? AS INTEGER)))'
+    // A longer fractional suffix sorts before Z, even for an instant
+    // after the boundary. The text index narrows the UTC range to whole
+    // seconds. Membership and bucketing then use the timestamp itself.
+    const cuts = isPg && Number.isInteger(slots) && slots > 0 && slots <= 256 &&
+      Number.isSafeInteger(slotMs) && slotMs > 0 && Number.isSafeInteger(start) &&
+      sinceIso[4] === '-' && !sinceIso.startsWith('0000') && nowIso[4] === '-'
+    const params = []
     const vmCond = vmId ? vmIdMatchCond(vmId) : null
-    const sql = `
+    const clock = isPg ? "pg_input_is_valid(created_at, 'timestamptz')" : 'julianday(created_at) IS NOT NULL'
+    const read = `FROM usage_logs
+      WHERE created_at >= ? AND created_at <= ?
+        AND (COALESCE(final_state, '') <> 'siwc-prewarm' OR status >= 400 OR NULLIF(error_code, '') IS NOT NULL)
+        AND ${VALID_ISO_TS_SQL} AND ${clock}${vmCond ? ' AND ' + vmCond.sql : ''}`
+    let source = read
+    let slotExpr
+    if (cuts) {
+      // Keep the array bounded. PostgreSQL timestamps are discrete
+      // microseconds. The exclusive final cut includes exactly now.
+      const limits = Array.from({ length: slots }, (_, i) => new Date(start + i * slotMs).toISOString())
+      limits.push(nowIso.slice(0, -1) + '001Z')
+      params.push(limits)
+      slotExpr = 'width_bucket(created_at::timestamptz, CAST(? AS timestamptz[])) - 1'
+    } else {
+      // SQLite's Julian-day parser rounds .999999 into the next second.
+      // Split UTC seconds from their fraction before converting to microseconds.
+      const micros = isPg ? 'EXTRACT(EPOCH FROM created_at::timestamptz) * 1000000' : `CASE
+        WHEN SUBSTR(created_at, 20, 1) = '.' AND SUBSTR(created_at, -1) = 'Z'
+          THEN unixepoch(SUBSTR(created_at, 1, 19)) * 1000000
+            + CAST(SUBSTR(SUBSTR(created_at, 21, LENGTH(created_at) - 21) || '000000', 1, 6) AS INTEGER)
+        ELSE ROUND((julianday(created_at) - 2440587.5) * 86400000) * 1000 END`
+      source = `FROM (SELECT account_id, final_account_id, vm_id, via, status, error_code, final_state,
+        ${micros} AS at_us ${read}${isPg ? ' OFFSET 0' : ' LIMIT -1 OFFSET 0'}) AS sampled
+        WHERE at_us BETWEEN CAST(? AS BIGINT) * 1000 AND CAST(? AS BIGINT) * 1000`
+      slotExpr = isPg
+        ? 'LEAST(CAST(? AS INTEGER) - 1, FLOOR((at_us - CAST(? AS BIGINT) * 1000) / CAST(? AS NUMERIC))::int)'
+        : 'MIN(? - 1, CAST((at_us - ? * 1000) / ? AS INTEGER))'
+      params.push(slots, start, slotMs * 1000)
+    }
+    params.push(sinceIso.slice(0, 19), nowIso.slice(0, 19) + 'Z', ...(vmCond?.params || []))
+    if (cuts) params.push(slots)
+    else params.push(start, now)
+    const sql = `SELECT * FROM (
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
         ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
         ${slotExpr} AS slot_idx,
-        SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END) AS success,
-        SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors
-      FROM usage_logs
-      WHERE created_at >= ? AND created_at <= ? AND ${VALID_ISO_TS_SQL}
-        AND ((${SLA_SUCCESS_PRED}) OR (${SLA_ERROR_PRED}))${vmCond ? ` AND ${vmCond.sql}` : ''}
-      GROUP BY 1, 2, 3
-    `
-    const params = [slots, start, slotMs, sinceIso, nowIso, ...(vmCond ? vmCond.params : [])]
+        ${BILLING_SLA_COUNTS}
+      ${source}
+      GROUP BY 1, 2, 3${cuts ? ' OFFSET 0' : ''}
+    ) AS buckets WHERE (success > 0 OR errors > 0)${cuts ? ' AND slot_idx >= 0 AND slot_idx < ?' : ''}`
     return { sql, params, slotMs, start }
-  }
-
-  _healthBucketsSql(hasVmId = false) {
-    return `
-      SELECT
-        COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-        ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
-        created_at,
-        CASE WHEN ${CLEAN_HTTP_SUCCESS} OR ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END AS success,
-        CASE WHEN ${CLEAN_HTTP_SUCCESS} THEN 0 WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END AS errors
-      FROM usage_logs
-      WHERE created_at >= ?${hasVmId ? ' AND vm_id = ?' : ''}
-    `
   }
 
   _formatHealthBuckets(rows, { now, slots, slotMs, start, vmId = null }) {
@@ -3434,11 +2855,8 @@ export class UsageLogsRepo {
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
         ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
         created_at,
-        CASE
-          WHEN LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), TRIM(model), '')) LIKE '%fable%' THEN 1
-          ELSE 0
-        END AS fable,
-        CASE WHEN pricing_model = '${UNPRICED_MODEL}' AND (${TOTAL_TOKENS_SQL}) > 0 THEN 1 ELSE 0 END AS unpriced,
+        CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END AS fable,
+        CASE WHEN ${UNPRICED_PRED_SQL} THEN 1 ELSE 0 END AS unpriced,
         CASE WHEN ${CLEAN_HTTP_SUCCESS} OR ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END AS success,
         CASE WHEN ${CLEAN_HTTP_SUCCESS} THEN 0 WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END AS errors,
         COALESCE(input_tokens, 0) AS input_tokens,
@@ -3507,15 +2925,15 @@ export class UsageLogsRepo {
   _formatOwnerBilling({ items, grouped, sinceIso, untilIso }) {
     const num = (row, key) => Number(row?.[key] || 0)
     const formattedItems = (items || []).map((row) => ({
-        vm_id: grouped === 'vm' ? row.id || null : undefined,
-        api_key_id: grouped === 'key' ? row.id || null : undefined,
-        requests: num(row, 'requests'),
-        ok: num(row, 'ok'),
-        fail: num(row, 'fail'),
-        tokens_in: num(row, 'tokens_in'),
-        tokens_out: num(row, 'tokens_out'),
-        cost_usd: num(row, 'cost_usd'),
-        official_cost_usd: num(row, 'official_cost_usd'),
+      vm_id: grouped === 'vm' ? row.id || null : undefined,
+      api_key_id: grouped === 'key' ? row.id || null : undefined,
+      requests: num(row, 'requests'),
+      ok: num(row, 'ok'),
+      fail: num(row, 'fail'),
+      tokens_in: num(row, 'tokens_in'),
+      tokens_out: num(row, 'tokens_out'),
+      cost_usd: num(row, 'cost_usd'),
+      official_cost_usd: num(row, 'official_cost_usd'),
     }))
     const totals = formattedItems.reduce(
       (acc, item) => {
@@ -3598,135 +3016,22 @@ export class UsageLogsRepo {
   windowStats({ since = null, until = null, owner_user_id = null } = {}) {
     const { cond, params } = timeCond(since, until)
     const own = ownerPred(owner_user_id)
-    let where = cond ? `${cond} AND NOT ${SIWC_PREWARM_PRED}` : `WHERE NOT ${SIWC_PREWARM_PRED}`
-    const allParams = [...params]
-    if (own.sql) {
-      where += ` AND ${own.sql}`
-      allParams.push(...own.params)
-    }
-    const counts = this.db
-      .prepare(`
-      SELECT
-        COUNT(*) AS requests,
-        SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END) AS success,
-        SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
-        SUM(CASE WHEN status = 429 THEN 1 ELSE 0 END) AS status_429,
-        SUM(CASE WHEN status = 529 THEN 1 ELSE 0 END) AS status_529,
-        SUM(CASE WHEN status = 503 THEN 1 ELSE 0 END) AS status_503,
-        SUM(CASE WHEN stream = 1 THEN 1 ELSE 0 END) AS stream_requests,
-        SUM(CASE WHEN first_token_ms IS NOT NULL THEN 1 ELSE 0 END) AS ttft_samples,
-        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-        COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-        COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-        COALESCE(SUM(total_cost), 0) AS total_cost
-      FROM usage_logs ${where}
-    `)
-      .get(...allParams)
-    const requests = Number(counts?.requests || 0)
-    const success = Number(counts?.success || 0)
-    const errors = Number(counts?.errors || 0)
-    const inputTokens = Number(counts?.input_tokens || 0)
-    const outputTokens = Number(counts?.output_tokens || 0)
-    const cacheRead = Number(counts?.cache_read_tokens || 0)
-    const cacheWrite = Number(counts?.cache_creation_tokens || 0)
-    const cache = cacheHitStats({
-      input_tokens: inputTokens,
-      cache_read_tokens: cacheRead,
-      cache_creation_tokens: cacheWrite,
-      prompt_tokens: Number(counts?.prompt_tokens || 0),
-    })
-    const tokens = inputTokens + outputTokens + cacheRead + cacheWrite
-
-    const startMs = since ? Date.parse(since) : null
-    const endMs = until ? Date.parse(until) : Date.now()
-    const windowSeconds =
-      Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(1, (endMs - startMs) / 1000) : Math.max(1, requests)
-
-    const minuteRows = this.db
-      .prepare(`
-      SELECT strftime('%Y-%m-%dT%H:%M', created_at) AS minute,
-             COUNT(*) AS requests,
-             COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0) AS tokens
-      FROM usage_logs ${where}
-      GROUP BY minute
-      ORDER BY minute ASC
-    `)
-      .all(...allParams)
-    const peakReq = minuteRows.reduce((m, r) => Math.max(m, Number(r.requests || 0)), 0)
-    const peakTok = minuteRows.reduce((m, r) => Math.max(m, Number(r.tokens || 0)), 0)
-    const lastMinute = minuteRows.length ? minuteRows[minuteRows.length - 1] : null
-
-    const ttftWhere = where ? `${where} AND first_token_ms IS NOT NULL` : 'WHERE first_token_ms IS NOT NULL'
-    const durWhere = where ? `${where} AND duration_ms IS NOT NULL` : 'WHERE duration_ms IS NOT NULL'
-    const ttfts = this.db
-      .prepare(`SELECT first_token_ms AS v FROM usage_logs ${ttftWhere}`)
-      .all(...allParams)
-      .map((r) => r.v)
-    const durs = this.db
-      .prepare(`SELECT duration_ms AS v FROM usage_logs ${durWhere}`)
-      .all(...allParams)
-      .map((r) => r.v)
-
-    const byModel = this.db
-      .prepare(`
-      SELECT COALESCE(NULLIF(upstream_model, ''), NULLIF(model, ''), '—') AS model,
-             COUNT(*) AS requests,
-             SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
-             SUM(CASE WHEN first_token_ms IS NOT NULL THEN 1 ELSE 0 END) AS ttft_samples,
-             CAST(AVG(first_token_ms) AS INTEGER) AS avg_first_token_ms,
-             CAST(AVG(duration_ms) AS INTEGER) AS avg_duration_ms
-      FROM usage_logs ${where}
-      GROUP BY 1
-      ORDER BY requests DESC
-      LIMIT 12
-    `)
-      .all(...allParams)
-
-    return {
-      since: since ? new Date(since).toISOString() : null,
-      until: until ? new Date(until).toISOString() : new Date().toISOString(),
-      window_seconds: Math.round(windowSeconds),
-      requests,
-      success,
-      errors,
-      sla: requests ? success / requests : 1,
-      error_rate: requests ? errors / requests : 0,
-      status_429: Number(counts?.status_429 || 0),
-      status_529: Number(counts?.status_529 || 0),
-      status_503: Number(counts?.status_503 || 0),
-      stream_requests: Number(counts?.stream_requests || 0),
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      cache_read_tokens: cacheRead,
-      cache_creation_tokens: cacheWrite,
-      prompt_tokens: cache.prompt_tokens,
-      cache_hit_rate: cache.cache_hit_rate,
+    const scope = own.sql ? `${cond ? cond + ' AND' : 'WHERE'} ${own.sql}` : cond
+    const args = [...params, ...own.params]
+    const sql = windowStatsQueries(scope)
+    const counts = this.db.prepare(sql.counts).get(...args) || {}
+    const minute = this.db.prepare(sql.rates).get(...args)
+    const latency = field => summarizeLatency(this.db
+      .prepare(`SELECT ${field} AS v FROM usage_logs ${sql.where} AND ${field} IS NOT NULL`)
+      .all(...args).map(row => row.v))
+    return windowStatsResult({
+      since, until, counts, minute,
+      duration: latency('duration_ms'),
+      ttft: latency('first_token_ms'),
+      byModel: this.db.prepare(sql.byModel).all(...args),
       sticky: this._stickyWindow({ since, until, owner_user_id }),
-      total_cost: Number(counts?.total_cost || 0),
-      qps: {
-        current: lastMinute ? Number(lastMinute.requests || 0) / 60 : 0,
-        peak: peakReq / 60,
-        avg: requests / windowSeconds,
-      },
-      tps: {
-        current: lastMinute ? Number(lastMinute.tokens || 0) / 60 : 0,
-        peak: peakTok / 60,
-        avg: tokens / windowSeconds,
-      },
-      duration: summarizeLatency(durs),
-      ttft: summarizeLatency(ttfts),
-      by_model: byModel.map((r) => ({
-        model: r.model,
-        requests: Number(r.requests || 0),
-        errors: Number(r.errors || 0),
-        ttft_samples: Number(r.ttft_samples || 0),
-        avg_first_token_ms: r.avg_first_token_ms ?? null,
-        avg_duration_ms: r.avg_duration_ms ?? null,
-      })),
-      error_collection: this.errorCollection({ since, until, owner_user_id }),
-    }
+      errors: this.errorCollection({ since, until, owner_user_id }),
+    })
   }
 
   _stickyWindow({ since = null, until = null, owner_user_id = null } = {}) {
@@ -3755,18 +3060,7 @@ export class UsageLogsRepo {
         GROUP BY 1
       `)
         .all(...params)
-      let selections = 0
-      let hits = 0
-      for (const row of rows) {
-        const n = Number(row.n || 0)
-        selections += n
-        if (isStickySelectionReason(row.selection_reason)) hits += n
-      }
-      return {
-        selections,
-        hits,
-        rate: selections > 0 ? hits / selections : null,
-      }
+      return stickyWindowStats(rows)
     } catch {
       return empty
     }
@@ -3874,10 +3168,10 @@ export class UsageLogsRepo {
       const ph = ids.map(() => '?').join(', ')
       const isFinalBatch = batch.length < size
       const boundary = isFinalBatch ? cutoff : String(batch[batch.length - 1].created_at || cutoff)
-    this.db.exec('BEGIN')
-    try {
-      this.db
-        .prepare(`
+      this.db.exec('BEGIN')
+      try {
+        this.db
+          .prepare(`
         INSERT INTO account_lifetime_usage_archive (account_id, total_cost, total_tokens)
         SELECT ${LIFETIME_ACCOUNT_SQL}, COALESCE(SUM(total_cost), 0), COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0)
         FROM usage_logs
@@ -3889,22 +3183,22 @@ export class UsageLogsRepo {
       `)
           .run(...ids)
         const deleted = this.db.prepare(`DELETE FROM usage_logs WHERE id IN (${ph})`).run(...ids).changes
-      if (deleted > 0) {
+        if (deleted > 0) {
           totalDeleted += deleted
-        const prev = this._prunedThrough()
+          const prev = this._prunedThrough()
           if (!prev || prev < boundary) {
             upsertPruned.run(JSON.stringify(boundary), new Date().toISOString())
+          }
         }
-      }
-      this.db.exec('COMMIT')
+        this.db.exec('COMMIT')
         if (deleted === 0 || isFinalBatch) break
-    } catch (e) {
-      try {
-        this.db.exec('ROLLBACK')
-      } catch {}
-      throw e
+      } catch (e) {
+        try {
+          this.db.exec('ROLLBACK')
+        } catch {}
+        throw e
+      }
     }
-  }
     if (totalDeleted > 0) {
       const prev = this._prunedThrough()
       if (!prev || prev < cutoff) {

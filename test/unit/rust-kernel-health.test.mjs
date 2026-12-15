@@ -1446,6 +1446,14 @@ test('handleAgentSessions + real kin-scheduler + DailySessionGate: pre-header re
   assert.equal(dailySessionGate.statusForVm(realVm).used, 0)
   assert.equal(dailySessionGate.statusForVm(realVm).pending, 0)
 
+  // The simulated 500 has also started a 30s transient ban. Its expiry
+  // races the 30s recovery queue. Model an explicit recovery on this test
+  // daemon before testing daily accounting. Leave persisted penalties alone.
+  const recovered = await rt.unrestNode('claude_vm:vm-a', { clearBan: true, clearDbPenalties: false })
+  assert.equal(recovered.ok, true)
+  assert.equal(dailySessionGate.statusForVm(realVm).used, 0)
+  assert.equal(dailySessionGate.statusForVm(realVm).pending, 0)
+
   // 3. Streaming 200 commits once and caps slot (1/1)
   mode = 'ok'
   const rOk = await send({ session_id: 'default', prompt: 'hello from A' })

@@ -59,7 +59,14 @@ type VmProxyTabProps = {
   onGeo: () => void
 }
 
-export function VmProxyTab(props: VmProxyTabProps) {
+export function VmProxyTab({
+  visible = true,
+  ...props
+}: VmProxyTabProps & { visible?: boolean }) {
+  return visible ? <VmProxyTabContent {...props} /> : null
+}
+
+function VmProxyTabContent(props: VmProxyTabProps) {
   const {
     vm,
     proxy,

@@ -1,9 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import fc from 'fast-check'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { translateSqliteToPg } from '../../src/lib/db/pg/sql-compat.mjs'
 import { gateVerdict } from '../../src/lib/protocol/intercept-stats.mjs'
@@ -12,15 +10,24 @@ import { estimateWindow } from '../../src/lib/admin/window-estimate.mjs'
 
 let seq = 0
 
-function freshDb() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ulrepo-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'logs.db') })
-  db.exec(`
-    INSERT INTO users (id, email, username, password_hash) VALUES ('u1', 'a@x', 'alice', 'x'), ('u2', 'b@x', 'bob', 'x');
-    INSERT INTO api_keys (id, name, key, user_id) VALUES ('k1', 'alice-key', 'sk-1', 'u1'), ('k2', 'bob-key', 'sk-2', 'u2');
-    INSERT INTO vms (id, name, vm_json) VALUES ('vm-a', 'Slot A', '{}');
-  `)
-  return { dir, db, repo: new UsageLogsRepo(db) }
+function pgTest(name, run) {
+  test(name, { skip: !getTestPgUrl() }, run)
+}
+
+async function freshDb() {
+  const fixture = await openTestDatabase({ prefix: 'usage_logs_repo' })
+  const db = fixture.db
+  try {
+    db.exec(`
+      INSERT INTO users (id, email, username, password_hash) VALUES ('u1', 'a@x', 'alice', 'x'), ('u2', 'b@x', 'bob', 'x');
+      INSERT INTO api_keys (id, name, key, user_id) VALUES ('k1', 'alice-key', 'sk-1', 'u1'), ('k2', 'bob-key', 'sk-2', 'u2');
+      INSERT INTO vms (id, name, vm_json) VALUES ('vm-a', 'Slot A', '{}');
+    `)
+    return { db, repo: new UsageLogsRepo(db), pgPool: fixture.pgPool, close: fixture.close }
+  } catch (error) {
+    await fixture.close()
+    throw error
+  }
 }
 
 function storedDebugBytes(db) {
@@ -53,8 +60,8 @@ function assertHit(stats, prompt, read, label) {
   assert.equal(stats.cache_hit_rate, prompt > 0 ? read / prompt : null, `${label} cache_hit_rate`)
 }
 
-test('debugBytes counts stored JSON bytes for empty, ASCII, and UTF-8 records', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('debugBytes counts stored JSON bytes for empty, ASCII, and UTF-8 records', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     assert.equal(storedDebugBytes(db), 0)
     assert.equal(repo.debugBytes(), 0)
@@ -68,13 +75,12 @@ test('debugBytes counts stored JSON bytes for empty, ASCII, and UTF-8 records', 
     assert.equal(storedDebugBytes(db), expected)
     assert.equal(repo.debugBytes(), expected)
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('trimDebugToMaxBytes removes oldest UTF-8 records until actual bytes fit', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('trimDebugToMaxBytes removes oldest UTF-8 records until actual bytes fit', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const record = { body: '中'.repeat(10) }
     const serialized = JSON.stringify(record)
@@ -103,13 +109,12 @@ test('trimDebugToMaxBytes removes oldest UTF-8 records until actual bytes fit', 
     assert.ok(storedDebugBytes(db) <= maxBytes)
     assert.equal(repo.debugBytes(), storedDebugBytes(db))
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('mixed Claude/Codex usage keeps a row-wise prompt denominator on totals and windows', () => {
-  const { db, repo } = freshDb()
+pgTest('mixed Claude/Codex usage keeps a row-wise prompt denominator on totals and windows', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     seed(repo, [
       {
@@ -144,12 +149,12 @@ test('mixed Claude/Codex usage keeps a row-wise prompt denominator on totals and
     assertHit(repo.windowStats({ since, owner_user_id: 'u1' }), 200, 190, 'owner window')
     assertHit(repo.windowStats({ since, owner_user_id: 'u2' }), 100, 50, 'other owner')
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('empty usage windows keep a null cache hit rate', () => {
-  const { db, repo } = freshDb()
+pgTest('empty usage windows keep a null cache hit rate', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     assertHit(repo.totals(), 0, 0, 'empty totals')
     assertHit(repo.billingStats().total, 0, 0, 'empty billing')
@@ -157,12 +162,12 @@ test('empty usage windows keep a null cache hit rate', () => {
     assert.equal(empty.requests, 0)
     assertHit(empty, 0, 0, 'empty window')
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('billingStats reuses identical panel snapshots but separates account windows', () => {
-  const { db, repo } = freshDb()
+pgTest('billingStats reuses identical panel snapshots but separates account windows', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     let computes = 0
     const compute = repo._computeBillingStats.bind(repo)
@@ -186,12 +191,12 @@ test('billingStats reuses identical panel snapshots but separates account window
     repo.billingStats({ accountWindows: winA, now: Date.parse('2026-10-19T00:00:00.000Z') })
     assert.equal(computes, 4)
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('billingStats TTL starts after a slow aggregation finishes', () => {
-  const { db, repo } = freshDb()
+pgTest('billingStats TTL starts after a slow aggregation finishes', async () => {
+  const { db, repo, close } = await freshDb()
   const realNow = Date.now
   try {
     let clock = 1_000_000
@@ -211,12 +216,12 @@ test('billingStats TTL starts after a slow aggregation finishes', () => {
     assert.equal(computes, 2)
   } finally {
     Date.now = realNow
-    db.close()
+    await close()
   }
 })
 
-test('billingStats rate-limits maintenance backfill independently of cache keys', () => {
-  const { db, repo } = freshDb()
+pgTest('billingStats rate-limits maintenance backfill independently of cache keys', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     let backfills = 0
     repo.backfillMissingCosts = () => {
@@ -228,12 +233,12 @@ test('billingStats rate-limits maintenance backfill independently of cache keys'
     repo.billingStats({ accountWindows: [{ account_id: 'acc-2', vm_id: 'vm-a' }] })
     assert.equal(backfills, 1)
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('billingStats derives global totals from account aggregates without duplicate full scans', () => {
-  const { db, repo } = freshDb()
+pgTest('billingStats derives global totals from account aggregates without duplicate full scans', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     seed(repo, [
       { account_id: 'acc-1', vm_id: 'vm-a', input_tokens: 20, cache_read_tokens: 80, total_cost: 1 },
@@ -257,12 +262,12 @@ test('billingStats derives global totals from account aggregates without duplica
       bill.accounts.reduce((sum, row) => sum + row.total_cost, 0),
     )
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('aligned account windows re-sum per-row prompt tokens instead of mixed Anthropic formula', () => {
-  const { db, repo } = freshDb()
+pgTest('aligned account windows re-sum per-row prompt tokens instead of mixed Anthropic formula', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const now = Date.parse('2026-09-26T12:00:00.000Z')
     seed(repo, [
@@ -301,12 +306,12 @@ test('aligned account windows re-sum per-row prompt tokens instead of mixed Anth
     const rolling = repo.billingStats({ now })
     assertHit(rolling.window_5h, 10_205, 190, 'rolling 5h')
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('converted non-streaming Anthropic API usage stays disjoint in UsageLogsRepo totals', () => {
-  const { db, repo } = freshDb()
+pgTest('converted non-streaming Anthropic API usage stays disjoint in UsageLogsRepo totals', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const upstream = {
       model: 'gpt-5.4',
@@ -344,12 +349,12 @@ test('converted non-streaming Anthropic API usage stays disjoint in UsageLogsRep
     assert.equal(message.usage.cache_read_input_tokens, 80)
     assertHit(repo.totals(), 200, 160, 'converted+codex totals')
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('billingStats window tokens are total including cache', () => {
-  const { db, repo } = freshDb()
+pgTest('billingStats window tokens are total including cache', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const now = Date.parse('2026-09-26T12:00:00.000Z')
     seed(repo, [
@@ -367,12 +372,12 @@ test('billingStats window tokens are total including cache', () => {
     const window = repo.windowStats({ since: '2026-09-26T00:00:00.000Z', until: '2026-09-26T12:00:00.000Z' })
     assert.equal(window.input_tokens + window.output_tokens + window.cache_read_tokens, 102)
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('log coverage follows recorded prunes, not the oldest row or the current retention', () => {
-  const { db, repo } = freshDb()
+pgTest('log coverage follows recorded prunes, not the oldest row or the current retention', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const now = Date.now()
     const iso = (msAgo) => new Date(now - msAgo).toISOString()
@@ -400,12 +405,12 @@ test('log coverage follows recorded prunes, not the oldest row or the current re
     })
     assert.equal(week.status, 'log_gap')
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('lifetime usage follows the account across slots and survives repeated pruning', () => {
-  const { db, repo } = freshDb()
+pgTest('lifetime usage follows the account across slots and survives repeated pruning', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const old = new Date(Date.now() - 30 * 86400_000).toISOString()
     seed(repo, [
@@ -431,12 +436,12 @@ test('lifetime usage follows the account across slots and survives repeated prun
     assert.equal(repo.cleanup({ retainDays: 7 }).usage_logs, 0)
     assert.deepEqual(lifetime(), expected)
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('lifetime account identity preserves committed stream failure diagnostics and classification', () => {
-  const { db, repo } = freshDb()
+pgTest('lifetime account identity preserves committed stream failure diagnostics and classification', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const diagnostics = {
       kernelRequestId: 'kernel-fixture',
@@ -469,12 +474,12 @@ test('lifetime account identity preserves committed stream failure diagnostics a
     assert.equal(bill.lifetime_accounts[0].account_id, 'openai:fixture')
     assert.equal(bill.lifetime_accounts[0].total_tokens, 12)
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('a failed prune rolls back the lifetime archive and leaves the original logs intact', () => {
-  const { db, repo } = freshDb()
+pgTest('a failed prune rolls back the lifetime archive and leaves the original logs intact', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     seed(repo, [
       {
@@ -485,24 +490,26 @@ test('a failed prune rolls back the lifetime archive and leaves the original log
       },
     ])
     db.exec(
-      "CREATE TRIGGER fail_usage_delete BEFORE DELETE ON usage_logs BEGIN SELECT RAISE(ABORT, 'fixture delete failure'); END",
+      `CREATE FUNCTION refuse_usage_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture delete failure'; END $$;
+       CREATE TRIGGER fail_usage_delete BEFORE DELETE ON usage_logs FOR EACH ROW EXECUTE FUNCTION refuse_usage_delete()`,
     )
     assert.throws(() => repo.cleanup({ retainDays: 7 }), /fixture delete failure/)
     assert.equal(repo.count(), 1)
     assert.deepEqual(db.prepare('SELECT * FROM account_lifetime_usage_archive').all(), [])
     assert.equal(db.prepare("SELECT value FROM settings WHERE key = 'usage_logs_pruned_through'").get(), undefined)
-    db.exec('DROP TRIGGER fail_usage_delete')
+    db.exec('DROP TRIGGER fail_usage_delete ON usage_logs')
     assert.equal(repo.cleanup({ retainDays: 7 }).usage_logs, 1)
     const archived = db.prepare('SELECT * FROM account_lifetime_usage_archive').get()
     assert.equal(archived.account_id, 'openai:fixture')
     assert.equal(archived.total_tokens, 10)
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('window_fable only counts fable rows since reset_7d_oi', () => {
-  const { db, repo } = freshDb()
+pgTest('window_fable only counts fable rows since reset_7d_oi', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const now = Date.parse('2026-09-26T12:00:00.000Z')
     seed(repo, [
@@ -560,12 +567,12 @@ test('window_fable only counts fable rows since reset_7d_oi', () => {
     })
     assert.equal(none.accounts[0].window_fable, null)
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('unpricedModels lists unpriced rows', () => {
-  const { db, repo } = freshDb()
+pgTest('unpricedModels lists unpriced rows', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     seed(repo, [
       { model: 'mystery', pricing_model: 'unpriced', input_tokens: 10 },
@@ -577,12 +584,12 @@ test('unpricedModels lists unpriced rows', () => {
     assert.equal(rows[0].model, 'mystery')
     assert.equal(rows[0].requests, 2)
   } finally {
-    db.close()
+    await close()
   }
 })
 
-test('healthBuckets counts SLA success / errors per 30-minute slot and skips idle slots', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('healthBuckets counts SLA success / errors per 30-minute slot and skips idle slots', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const now = Date.parse('2026-11-15T12:00:00.000Z')
     const at = (minAgo) => new Date(now - minAgo * 60_000).toISOString()
@@ -620,13 +627,12 @@ test('healthBuckets counts SLA success / errors per 30-minute slot and skips idl
       [['api_error', 1]],
     )
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('billingStats attaches health_24h per account row', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('billingStats attaches health_24h per account row', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const now = Date.now()
     seed(repo, [{ vm_id: 'vm-a', account_id: 'acc-a', created_at: new Date(now - 60_000).toISOString(), status: 200 }])
@@ -634,13 +640,12 @@ test('billingStats attaches health_24h per account row', () => {
     assert.equal(row.health_24h.length, 48)
     assert.deepEqual(row.health_24h[47], [1, 0])
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('request health shares fork terminal-state and cancellation SLA classification', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('request health shares fork terminal-state and cancellation SLA classification', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const now = Date.parse('2026-11-16T12:00:00.000Z')
     const created_at = new Date(now - 60_000).toISOString()
@@ -670,13 +675,12 @@ test('request health shares fork terminal-state and cancellation SLA classificat
       new Set(['200', 'ECONNRESET', 'upstream_timeout', 'upstream_auth_error']),
     )
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('billing health shares the 10-second base across account-window scopes', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('fork 19dd09aa7 billing health shares the 10-second base across account-window scopes', async () => {
+  const { db, repo, close } = await freshDb()
   const realNow = Date.now
   try {
     let clock = Date.parse('2026-11-16T12:00:00.000Z')
@@ -688,66 +692,110 @@ test('billing health shares the 10-second base across account-window scopes', ()
       healthReads++
       return healthBuckets(opts)
     }
-    const first = repo.billingStats().accounts[0].health_24h
-    const otherScope = repo.billingStats({ accountWindows: [{ account_id: 'acc-a', vm_id: 'vm-a' }] })
-    assert.strictEqual(otherScope.accounts[0].health_24h, first)
-    assert.equal(healthReads, 1)
-    clock += 10_001
-    repo.billingStats({ accountWindows: [{ account_id: 'acc-a', vm_id: 'vm-a' }] })
-    assert.equal(healthReads, 2)
+    const options = { accountWindows: [{ account_id: 'acc-a', vm_id: 'vm-a' }] }
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 9999 }), fc.boolean(), (delay, invalidate) => {
+        repo.invalidateBillingCache()
+        healthReads = 0
+        const base = Date.parse('2026-11-16T12:00:00.000Z')
+        clock = base
+        const first = repo.billingStats().accounts[0].health_24h
+        clock += delay
+        assert.strictEqual(repo.billingStatsReadOnly(options).accounts[0].health_24h, first)
+        assert.equal(healthReads, 1)
+        if (invalidate) repo.invalidateBillingCache()
+        else clock = base + 10_000
+        assert.notStrictEqual(repo.billingStats(options).accounts[0].health_24h, first)
+        assert.equal(healthReads, 2)
+        repo.billingStatsReadOnly({ ...options, now: clock - 500 })
+        repo.billingStatsReadOnly({ ...options, bypass: true })
+        assert.equal(healthReads, 4)
+      }),
+      {
+        seed: 420017,
+        numRuns: 10,
+        examples: [
+          [9999, false],
+          [0, true],
+        ],
+      },
+    )
   } finally {
     Date.now = realNow
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('health aggregation preserves millisecond boundaries relative to a non-aligned now', () => {
-  for (const [slots, slotMin] of [
-    [48, 30],
-    [84, 120],
-  ]) {
-    const { dir, db, repo } = freshDb()
-    try {
-      const now = Date.parse('2026-11-16T12:17:42.437Z')
-      const slotMs = slotMin * 60_000
-      const start = now - slots * slotMs
-      const samples = [
-        [start - 1, 500],
-        [start, 200],
-        [start + 1, 500],
-        [start + slotMs - 1, 200],
-        [start + slotMs, 500],
-        [start + slotMs + 1, 200],
-        [now - 1, 500],
-        [now, 200],
-        [now + 1, 500],
-      ]
-      seed(
-        repo,
-        samples.map(([at, status]) => ({
-          created_at: new Date(at).toISOString(),
-          status,
-          vm_id: 'vm-a',
-          account_id: 'acc-a',
-        })),
-      )
-      seed(repo, [{ created_at: '2026-11-16T12:17:41.invalidZ', vm_id: 'vm-a', account_id: 'acc-a' }])
-      const expected = Array.from({ length: slots }, () => [0, 0])
-      expected[0] = [2, 1]
-      expected[1] = [1, 1]
-      expected[slots - 1] = [1, 1]
-      assert.deepEqual(repo.healthBuckets({ now, slots, slotMin }).get('acc-a\0vm-a'), expected)
-      assert.deepEqual(repo.healthBuckets({ now, slots, slotMin, vmId: 'vm-a' }).get('vm-a'), expected)
-    } finally {
-      db.close()
-      fs.rmSync(dir, { recursive: true, force: true })
-    }
+pgTest('fork 5150072da health aggregation preserves millisecond boundaries relative to a non-aligned now', async () => {
+  const { db, repo, pgPool, close } = await freshDb()
+  const native = new UsageLogsRepo(db, { pgPool })
+  try {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom([48, 30], [84, 120]),
+        fc.integer({ min: 0, max: 999 }),
+        fc.constantFrom('invalidZ', '000junkZ', '000+99:99'),
+        async ([slots, slotMin], offset, suffix) => {
+          db.exec('DELETE FROM usage_logs')
+          const now = Date.parse('2026-11-16T12:17:42.000Z') + offset
+          const slotMs = slotMin * 60_000
+          const start = now - slots * slotMs
+          const samples = [
+            [start - 1, 500],
+            [start, 200],
+            [start + 1, 500],
+            [start + slotMs - 1, 200],
+            [start + slotMs, 500],
+            [start + slotMs + 1, 200],
+            [now - 1, 500],
+            [now, 200],
+            [now + 1, 500],
+          ]
+          seed(
+            repo,
+            samples.map(([at, status]) => ({
+              created_at: new Date(at).toISOString(),
+              status,
+              vm_id: 'vm-a',
+              account_id: 'acc-a',
+            })),
+          )
+          seed(repo, [{ created_at: '2026-11-16T12:17:41.' + suffix, vm_id: 'vm-a', account_id: 'acc-a' }])
+          const expected = Array.from({ length: slots }, () => [0, 0])
+          expected[0] = [2, 1]
+          expected[1] = [1, 1]
+          expected[slots - 1] = [1, 1]
+          assert.deepEqual(repo.healthBuckets({ now, slots, slotMin }).get('acc-a\0vm-a'), expected)
+          assert.deepEqual(repo.healthBuckets({ now, slots, slotMin, vmId: 'vm-a' }).get('vm-a'), expected)
+          const q = native._healthBucketsGroupedQuery({ now, slots, slotMin })
+          const rows = await native._readRowsAsync(q.sql, q.params)
+          assert.deepEqual(
+            native._formatHealthBuckets(rows, { now, slots, slotMs, start }).get('acc-a\0vm-a'),
+            expected,
+          )
+          if (slots === 48) {
+            assert.deepEqual(repo.billingStatsReadOnly({ now }).accounts[0].health_24h, expected)
+            const bill = await native.billingStatsAsync({ now })
+            assert.deepEqual(bill.accounts[0].health_24h, expected)
+          }
+        },
+      ),
+      {
+        seed: 431266,
+        numRuns: 10,
+        examples: [
+          [[48, 30], 437, 'invalidZ'],
+          [[84, 120], 0, '000junkZ'],
+        ],
+      },
+    )
+  } finally {
+    await close()
   }
 })
 
-test('health aggregation merges empty VM identities and accumulates accounts for one VM', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('health aggregation merges empty VM identities and accumulates accounts for one VM', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const now = Date.parse('2026-11-16T12:17:42.437Z')
     const created_at = new Date(now - 1).toISOString()
@@ -770,16 +818,15 @@ test('health aggregation merges empty VM identities and accumulates accounts for
     assert.equal(one.size, 1)
     assert.deepEqual(one.get('vm-a')[47], [1, 1])
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
 // Locks the arithmetic of the per-window accumulator (#1497): it sums rows in a
 // single pass instead of building an intermediate row object per event, and the
 // edges below are where a rewrite would silently change a number.
-test('aligned windows keep boundary, sign, unpriced and Fable rules per row', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('aligned windows keep boundary, sign, unpriced and Fable rules per row', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const now = Date.parse('2026-11-20T12:00:00.000Z')
     const H = 3600_000
@@ -860,13 +907,12 @@ test('aligned windows keep boundary, sign, unpriced and Fable rules per row', ()
     const empty = stats.accounts.find((a) => a.account_id === 'acc-2')
     assert.equal(empty, undefined, 'an account with no usage rows has no account row')
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('ownerBilling runs a single grouped query and computes totals from items', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('ownerBilling runs a single grouped query and computes totals from items', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     seed(repo, [
       {
@@ -920,13 +966,12 @@ test('ownerBilling runs a single grouped query and computes totals from items', 
     assert.equal(billed.totals.cost_usd, 6)
     assert.equal(billed.totals.official_cost_usd, 4.5)
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('_pruneUsage archives and deletes old rows in bounded batches without losing lifetime totals', () => {
-  const { dir, db, repo } = freshDb()
+pgTest('_pruneUsage archives and deletes old rows in bounded batches without losing lifetime totals', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const oldStart = Date.parse('2026-01-01T00:00:00.000Z')
     db.exec('BEGIN')
@@ -965,114 +1010,115 @@ test('_pruneUsage archives and deletes old rows in bounded batches without losin
     assert.equal(archived.total_tokens, 180)
     assert.equal(repo._prunedThrough(), cutoff)
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('windowStats orders minute buckets ascending and repriceRangeAsync uses composite keyset + id-sorted UNNEST', async () => {
-  const { dir, db, repo } = freshDb()
-  try {
-    const sqls = []
-    const origPrepare = db.prepare.bind(db)
-    db.prepare = (sql) => {
-      sqls.push(String(sql))
-      return origPrepare(sql)
-    }
+pgTest(
+  'windowStats selects the latest minute after aggregating peaks and repriceRangeAsync uses composite keyset + id-sorted UNNEST',
+  async () => {
+    const { db, repo, close } = await freshDb()
     try {
-      repo.windowStats({ since: '2026-01-01T00:00:00.000Z', until: '2026-01-01T01:00:00.000Z' })
-    } finally {
-      db.prepare = origPrepare
-    }
-    assert.ok(
-      sqls.some((s) => /GROUP BY minute\s+ORDER BY minute ASC/i.test(s)),
-      'windowStats must explicitly ORDER BY minute ASC for PG parity',
-    )
+      const sqls = []
+      const origPrepare = db.prepare.bind(db)
+      db.prepare = (sql) => {
+        sqls.push(String(sql))
+        return origPrepare(sql)
+      }
+      try {
+        repo.windowStats({ since: '2026-01-01T00:00:00.000Z', until: '2026-01-01T01:00:00.000Z' })
+      } finally {
+        db.prepare = origPrepare
+      }
+      assert.ok(
+        sqls.some((s) => /MAX\(requests\) OVER \(\)[\s\S]*GROUP BY minute[\s\S]*ORDER BY minute DESC LIMIT 1/i.test(s)),
+        'windowStats must select the newest bucket after computing the full range peaks',
+      )
 
-    // Verify PG repriceRangeAsync path uses (created_at, id) keyset, id-sorted UNNEST UPDATE, and resets watermark.
-    const pgQueries = []
-    const fakePgDb = {
-      engine: 'postgres',
-      prepare: (s) => db.prepare(s),
-    }
-    const pgRepo = new UsageLogsRepo(fakePgDb)
-    const fakePool = {
-      async query(sql, params = []) {
-        const text = String(sql)
-        pgQueries.push({ sql: text, params })
-        if (/SELECT id, created_at, model/i.test(text)) {
-          return {
-            rows: [
-              {
-                id: 'log-z',
-                created_at: '2026-06-01T10:02:00.000Z',
-                model: 'claude-sonnet-4-5',
-                upstream_model: 'claude-sonnet-4-5',
-                requested_model: 'claude-sonnet-4-5',
-                input_tokens: 1000,
-                output_tokens: 500,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                cache_creation_5m_tokens: 0,
-                cache_creation_1h_tokens: 0,
-                web_search_requests: 0,
-                total_cost: 0,
-                pricing_model: null,
-              },
-              {
-                id: 'log-a',
-                created_at: '2026-06-01T10:01:00.000Z',
-                model: 'claude-sonnet-4-5',
-                upstream_model: 'claude-sonnet-4-5',
-                requested_model: 'claude-sonnet-4-5',
-                input_tokens: 2000,
-                output_tokens: 1000,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                cache_creation_5m_tokens: 0,
-                cache_creation_1h_tokens: 0,
-                web_search_requests: 0,
-                total_cost: 0,
-                pricing_model: null,
-              },
-            ],
+      // Verify PG repriceRangeAsync path uses (created_at, id) keyset, id-sorted UNNEST UPDATE, and resets watermark.
+      const pgQueries = []
+      const fakePgDb = {
+        engine: 'postgres',
+        prepare: (s) => db.prepare(s),
+      }
+      const pgRepo = new UsageLogsRepo(fakePgDb)
+      const fakePool = {
+        async query(sql, params = []) {
+          const text = String(sql)
+          pgQueries.push({ sql: text, params })
+          if (/SELECT id, created_at, model/i.test(text)) {
+            return {
+              rows: [
+                {
+                  id: 'log-z',
+                  created_at: '2026-06-01T10:02:00.000Z',
+                  model: 'claude-sonnet-4-5',
+                  upstream_model: 'claude-sonnet-4-5',
+                  requested_model: 'claude-sonnet-4-5',
+                  input_tokens: 1000,
+                  output_tokens: 500,
+                  cache_read_tokens: 0,
+                  cache_creation_tokens: 0,
+                  cache_creation_5m_tokens: 0,
+                  cache_creation_1h_tokens: 0,
+                  web_search_requests: 0,
+                  total_cost: 0,
+                  pricing_model: null,
+                },
+                {
+                  id: 'log-a',
+                  created_at: '2026-06-01T10:01:00.000Z',
+                  model: 'claude-sonnet-4-5',
+                  upstream_model: 'claude-sonnet-4-5',
+                  requested_model: 'claude-sonnet-4-5',
+                  input_tokens: 2000,
+                  output_tokens: 1000,
+                  cache_read_tokens: 0,
+                  cache_creation_tokens: 0,
+                  cache_creation_5m_tokens: 0,
+                  cache_creation_1h_tokens: 0,
+                  web_search_requests: 0,
+                  total_cost: 0,
+                  pricing_model: null,
+                },
+              ],
+            }
           }
-        }
-        return { rows: [], rowCount: 1 }
-      },
-      async connect() {
-        return {
-          async query(sql, params = []) {
-            pgQueries.push({ sql: String(sql), params })
-            return { rows: [{ locked: false }], rowCount: 1 }
-          },
-          release() {},
-        }
-      },
+          return { rows: [], rowCount: 1 }
+        },
+        async connect() {
+          return {
+            async query(sql, params = []) {
+              pgQueries.push({ sql: String(sql), params })
+              return { rows: [{ locked: false }], rowCount: 1 }
+            },
+            release() {},
+          }
+        },
+      }
+      const res = await pgRepo.repriceRangeAsync({
+        since: '2026-06-01T10:00:00.000Z',
+        until: '2026-06-01T11:00:00.000Z',
+        pgPool: fakePool,
+        awaitAggregation: true,
+      })
+      assert.equal(res.rows, 2)
+      assert.equal(res.changed, 2)
+      const selectQ = pgQueries.find((q) => /SELECT id, created_at, model/i.test(q.sql))
+      const updateQ = pgQueries.find((q) => /UPDATE usage_logs AS u/i.test(q.sql))
+      const wmQ = pgQueries.find((q) => /UPDATE usage_dashboard_aggregation_watermark/i.test(q.sql))
+      assert.ok(selectQ && /ORDER BY created_at DESC, id DESC/i.test(selectQ.sql))
+      assert.ok(updateQ && /FROM UNNEST\(/i.test(updateQ.sql))
+      assert.deepEqual(updateQ.params[0], ['log-a', 'log-z'], 'UNNEST UPDATE ids must be sorted ascending')
+      assert.ok(wmQ, 'repriceRangeAsync must rewind dashboard aggregation watermark')
+    } finally {
+      await close()
     }
-    const res = await pgRepo.repriceRangeAsync({
-      since: '2026-06-01T10:00:00.000Z',
-      until: '2026-06-01T11:00:00.000Z',
-      pgPool: fakePool,
-      awaitAggregation: true,
-    })
-    assert.equal(res.rows, 2)
-    assert.equal(res.changed, 2)
-    const selectQ = pgQueries.find((q) => /SELECT id, created_at, model/i.test(q.sql))
-    const updateQ = pgQueries.find((q) => /UPDATE usage_logs AS u/i.test(q.sql))
-    const wmQ = pgQueries.find((q) => /UPDATE usage_dashboard_aggregation_watermark/i.test(q.sql))
-    assert.ok(selectQ && /ORDER BY created_at DESC, id DESC/i.test(selectQ.sql))
-    assert.ok(updateQ && /FROM UNNEST\(/i.test(updateQ.sql))
-    assert.deepEqual(updateQ.params[0], ['log-a', 'log-z'], 'UNNEST UPDATE ids must be sorted ascending')
-    assert.ok(wmQ, 'repriceRangeAsync must rewind dashboard aggregation watermark')
-  } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
+  },
+)
 
-test('protocolEntryStats uses a single SQL scan without keywords and matches protocolEntryStatsAsync', async () => {
-  const { dir, db, repo } = freshDb()
+pgTest('protocolEntryStats uses a single SQL scan without keywords and matches protocolEntryStatsAsync', async () => {
+  const { db, repo, close } = await freshDb()
   try {
     const since = '2026-11-20T00:00:00.000Z'
     const routeVerdict = gateVerdict({
@@ -1249,7 +1295,36 @@ test('protocolEntryStats uses a single SQL scan without keywords and matches pro
     assert.deepEqual(asyncSqls[0].params, [since])
     assert.deepEqual(asyncStats, syncStats)
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
+
+pgTest(
+  'pre-header failures reach account health, billing and top errors without guessing missing outcomes',
+  async () => {
+    const { repo, close } = await freshDb()
+    try {
+      const now = Date.parse('2026-11-16T12:00:00Z')
+      const created_at = new Date(now - 60_000).toISOString()
+      seed(
+        repo,
+        [
+          { error_code: 'ECONNRESET' },
+          { final_state: 'transport_error', error_code: 'upstream_timeout' },
+          { final_state: 'cancelled', error_code: 'client_cancelled' },
+          { final_state: 'rejected', error_code: 'upstream_rate_limit' },
+          {},
+        ].map((row) => ({ created_at, vm_id: 'vm-a', account_id: 'a', status: null, ...row })),
+      )
+      assert.deepEqual(repo.healthBuckets({ now, vmId: 'vm-a' }).get('vm-a')[47], [2, 2])
+      const account = repo.billingStats({ now }).accounts.find((row) => row.account_id === 'a')
+      assert.deepEqual([account.window_7d_success, account.window_7d_errors], [2, 2])
+      assert.deepEqual(
+        new Set(repo.topErrors({ vmId: 'vm-a', since: created_at }).map((row) => row.code)),
+        new Set(['ECONNRESET', 'upstream_timeout']),
+      )
+    } finally {
+      await close()
+    }
+  },
+)

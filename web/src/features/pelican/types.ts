@@ -25,8 +25,7 @@ export type PelicanResult = {
 
 export type PelicanItem = PelicanAccount & {
   id: string
-  status:
-    'queued' | 'running' | 'success' | 'error' | 'cancelled' | 'interrupted'
+  status: keyof typeof PELICAN_STATUS
   result?: PelicanResult
 }
 
@@ -36,4 +35,28 @@ export type PelicanBatch = {
   model: string
   reasoningEffort: string
   results: PelicanItem[]
+}
+
+export const PELICAN_STATUS = {
+  queued: { label: '未发送', color: 'text-muted-foreground' },
+  running: { label: '生成中', color: 'text-primary' },
+  success: { label: '已完成', color: 'text-[color:var(--status-ok)]' },
+  error: { label: '失败', color: 'text-[color:var(--status-bad)]' },
+  cancelled: { label: '未发送', color: 'text-muted-foreground' },
+  interrupted: { label: '结果未知', color: 'text-[color:var(--status-warn)]' },
+} as const
+
+export function batchSummary(batch: PelicanBatch) {
+  const counts = { 已完成: 0, 生成中: 0, 失败: 0, 未发送: 0, 结果未知: 0 }
+  for (const { status } of batch.results) {
+    const tone = PELICAN_STATUS[status]
+    if (tone) counts[tone.label]++
+  }
+  const { 已完成, ...rest } = counts
+  return [
+    `${已完成} / ${batch.results.length} 已完成`,
+    ...Object.entries(rest)
+      .filter(([, n]) => n)
+      .map(([label, n]) => `${n} ${label}`),
+  ].join(' · ')
 }

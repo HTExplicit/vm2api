@@ -85,10 +85,18 @@ impl NodeSupervisor {
         cfg: GatewayConfig,
         spec_registry: Option<Arc<SpecRegistry>>,
     ) -> Self {
+        Self::spawn_with_events(cfg, spec_registry).0
+    }
+
+    /// The initial receiver must exist before a fast child can publish readiness.
+    pub fn spawn_with_events(
+        cfg: GatewayConfig,
+        spec_registry: Option<Arc<SpecRegistry>>,
+    ) -> (Self, broadcast::Receiver<NodeEvent>) {
         let child_pid = Arc::new(AtomicI32::new(0));
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
-        let (events_tx, _) = broadcast::channel::<NodeEvent>(64);
+        let (events_tx, events) = broadcast::channel::<NodeEvent>(64);
 
         let pid_slot = Arc::clone(&child_pid);
         let stop_flag = Arc::clone(&stopping);
@@ -215,13 +223,14 @@ impl NodeSupervisor {
             }
         });
 
-        Self {
+        let supervisor = Self {
             child_pid,
             stopping,
             stop_notify,
             events_tx,
             task_handle: Some(task_handle),
-        }
+        };
+        (supervisor, events)
     }
 
     pub fn pid(&self) -> Option<i32> {
@@ -411,9 +420,8 @@ mod tests {
             node_script: script_path.clone(),
             ..Default::default()
         };
-        let sup = NodeSupervisor::spawn(cfg);
-        let ev = sup
-            .wait_for_event("ready", Duration::from_secs(3))
+        let (sup, mut events) = NodeSupervisor::spawn_with_events(cfg, None);
+        let ev = NodeSupervisor::wait_for_event_on(&mut events, "ready", Duration::from_secs(3))
             .await
             .expect("expected ready event from child");
         assert_eq!(

@@ -382,7 +382,10 @@ test('official VM list preserves sorting, live counts, responsive access and det
   const secondary = page.getByRole('button', { name: '次要信息常显', exact: true })
   await grouping.click()
   await row.waitFor({ state: 'hidden' })
-  await page.getByRole('button', { name: /关闭调用/ }).click()
+  const unavailable = page.getByRole('button', { name: /^不可用/ })
+  assert.equal(await unavailable.getAttribute('aria-expanded'), 'false')
+  await unavailable.click()
+  assert.equal(await unavailable.getAttribute('aria-expanded'), 'true')
   await row.waitFor()
   await grouping.click()
   const scrollPane = page.locator('[data-vm-table]')
@@ -455,23 +458,47 @@ test('official VM list preserves sorting, live counts, responsive access and det
     await page.screenshot({ path: path.join(screenshotDirectory, 'vm-list-desktop.png'), fullPage: true })
   }
   await page.setViewportSize({ width: 390, height: 844 })
+  await page.locator('[data-vm-table][data-first-col-mode="mobile"]').waitFor()
   assert.ok(
     await scrollPane.evaluate((el) => {
       const viewport = document.documentElement
       return el.scrollWidth > el.clientWidth && viewport.scrollWidth <= viewport.clientWidth + 1
     }),
   )
-  await scrollPane.evaluate((el) => (el.scrollLeft = el.scrollWidth))
-  assert.ok(await scrollPane.evaluate((el) => el.scrollLeft > 0))
-  assert.equal(await account.evaluate((el) => getComputedStyle(el).position), 'sticky')
-  const name = await account.getByText('测试槽', { exact: true }).boundingBox()
-  assert.ok(name && name.x >= 0 && name.x + name.width <= 390)
+  const name = account.getByText('测试槽', { exact: true })
+  const email = account.getByText(vm.email, { exact: true })
+  assert.equal(await name.count(), 0)
+  assert.match(await email.getAttribute('title'), /测试槽/)
+  const position = () => account.evaluate((el) => getComputedStyle(el).position)
+  const scrollRight = () =>
+    scrollPane.evaluate((el) => {
+      el.scrollLeft = el.scrollWidth
+      return el.scrollLeft
+    })
+  await scrollPane.evaluate((el) => (el.scrollLeft = 0))
+  assert.equal(await position(), 'relative')
+  const mobile = await email.boundingBox()
+  assert.ok(mobile && mobile.width > 0 && mobile.x >= 0 && mobile.x + mobile.width <= 390)
+  const offset = await scrollRight()
+  assert.ok(offset > 0)
+  const shifted = await email.boundingBox()
+  assert.ok(shifted && Math.abs(shifted.x + offset - mobile.x) <= 1)
+  await scrollPane.evaluate((el) => (el.scrollLeft = 0))
+  const restored = await email.boundingBox()
+  assert.ok(restored && Math.abs(restored.x - mobile.x) <= 1)
   if (screenshotDirectory) {
-    await scrollPane.evaluate((el) => (el.scrollLeft = 0))
     await page.screenshot({ path: path.join(screenshotDirectory, 'vm-list-mobile.png') })
   }
 
+  await page.setViewportSize({ width: 820, height: 900 })
+  await name.waitFor()
+  assert.equal(await position(), 'sticky')
+  assert.ok((await scrollRight()) > 0)
+  const pinned = await name.boundingBox()
+  assert.ok(pinned && pinned.x >= 0 && pinned.x + pinned.width <= 820)
+  await scrollPane.evaluate((el) => (el.scrollLeft = 0))
   await page.setViewportSize({ width: 1440, height: 900 })
+  assert.equal(await position(), 'sticky')
   for (role of ['user', 'super']) {
     await page.reload()
     await row.waitFor()

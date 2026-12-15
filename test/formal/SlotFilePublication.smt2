@@ -1,0 +1,52 @@
+
+; File identity is the full exact metadata tuple. Distinct tuples block
+; publication. The storage contract here assumes stable descriptor bytes
+; within a revision. It cannot establish that a filesystem has that property.
+(set-logic QF_LIA)
+(declare-const before Int)
+(declare-const opened Int)
+(declare-const afterRead Int)
+(declare-const atHit Int)
+(declare-const fromFd Int)
+(declare-const expected Int)
+(declare-const decoded Bool)
+(declare-const readOk Bool)
+(declare-const cacheOn Bool)
+(declare-const stableFd Bool)
+(define-fun publish () Bool (and readOk decoded cacheOn (= before afterRead)))
+(define-fun reuse () Bool (and publish (= before atHit)))
+(define-fun oldReuse () Bool (and readOk decoded cacheOn (= before atHit)))
+(assert (=> stableFd (= opened afterRead)))
+(assert (=> (and stableFd (= opened atHit)) (= expected fromFd)))
+
+(echo "01 A changed descriptor revision prevents publication")
+(push)
+(assert (and (distinct before afterRead) publish))
+(check-sat)
+(pop)
+
+(echo "02 Failed reads and failed decoding cannot seed the cache")
+(push)
+(assert (and (or (not readOk) (not decoded)) reuse))
+(check-sat)
+(pop)
+
+(echo "03 Reused bytes belong to the hit revision if the descriptor stayed stable")
+(push)
+(assert (and reuse stableFd (distinct fromFd expected)))
+(check-sat)
+(pop)
+
+(echo "04 A path-only check accepts the wrong bytes after replacement and restoration")
+(push)
+(assert (and oldReuse stableFd (distinct opened before) (distinct fromFd expected) (not publish)))
+(check-sat)
+(get-value (before opened atHit fromFd expected oldReuse publish))
+(pop)
+
+(echo "05 Identical metadata alone does not exclude a concurrent write")
+(push)
+(assert (and reuse (not stableFd) (= opened before) (distinct fromFd expected)))
+(check-sat)
+(get-value (before opened afterRead fromFd expected stableFd))
+(pop)

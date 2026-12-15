@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startGateway, api } from '../harness.mjs'
+import { startGateway, api, requestLog } from '../harness.mjs'
 
 const MODEL = 'claude-haiku-4-5-20251001'
 
@@ -23,10 +23,9 @@ test('normal mode writes summary log with X-Request-ID', async () => {
     const rid = res.headers.get('x-request-id')
     assert.ok(rid)
 
-    const logs = await api(gw, 'GET', '/api/panel/request-logs?mode=normal&limit=10')
-    assert.equal(logs.status, 200, logs.text)
-    assert.ok(logs.json.items?.length >= 1)
-    const hit = logs.json.items.find((x) => x.request_id === rid) || logs.json.items[0]
+    await res.arrayBuffer()
+    const hit = await requestLog(gw, rid)
+    assert.equal(hit.request_id, rid)
     assert.equal(hit.protocol, 'anthropic.messages')
     assert.equal(hit.status, 200)
     assert.ok(hit.duration_ms >= 0)
@@ -58,12 +57,10 @@ test('non-stream and stream logs persist cache usage, upstream model and stop_re
     const ridB = stream.headers.get('x-request-id')
     await stream.text() // drain SSE
 
-    await new Promise((r) => setTimeout(r, 80))
-    const logs = await api(gw, 'GET', '/api/panel/request-logs?mode=normal&limit=20')
-    assert.equal(logs.status, 200, logs.text)
-    for (const rid of [ridA, ridB]) {
-      const hit = logs.json.items.find((x) => x.request_id === rid)
-      assert.ok(hit, `log row for ${rid}`)
+    await nonStream.arrayBuffer()
+    assert.notEqual(ridA, ridB)
+    const [regular, streamRow] = await Promise.all([requestLog(gw, ridA), requestLog(gw, ridB)])
+    for (const hit of [regular, streamRow]) {
       assert.equal(hit.input_tokens, 12)
       assert.equal(hit.output_tokens, 4)
       assert.equal(hit.cache_read_tokens, 3)
@@ -75,7 +72,6 @@ test('non-stream and stream logs persist cache usage, upstream model and stop_re
       assert.equal(hit.model_mismatch, 0)
       assert.equal(hit.stop_reason, 'end_turn')
     }
-    const streamRow = logs.json.items.find((x) => x.request_id === ridB)
     assert.ok(
       streamRow.first_token_ms != null && streamRow.first_token_ms >= 0,
       `first_token_ms=${streamRow.first_token_ms}`,
@@ -105,20 +101,15 @@ test('debug header stores full redacted body', async () => {
     const rid = res.headers.get('x-request-id')
     assert.ok(rid)
 
-    // allow finish handler to flush
-    await new Promise((r) => setTimeout(r, 50))
-
-    const logs = await api(gw, 'GET', `/api/panel/request-logs/${rid}`)
-    assert.equal(logs.status, 200, logs.text)
-    const item = logs.json.item
+    await res.arrayBuffer()
+    const item = await requestLog(gw, rid, { debug: true })
     assert.equal(item.request_id, rid)
     assert.ok(item.inbound_body)
     const blob = JSON.stringify(item.inbound_body)
     assert.match(blob, /REDACTED/)
     assert.doesNotMatch(blob, /ABCDEFGH1234567890/)
-    assert.ok(
-      item.headers?.authorization === '***REDACTED***' || item.headers?.Authorization === '***REDACTED***' || true,
-    )
+    assert.equal(item.headers?.authorization ?? item.headers?.Authorization, '***REDACTED***')
+    assert.equal(JSON.stringify(item).includes(gw.apiKey), false)
   } finally {
     await gw.stop()
   }

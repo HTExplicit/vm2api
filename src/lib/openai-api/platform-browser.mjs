@@ -1,3 +1,5 @@
+import { shareClose } from '../browser/close-operation.mjs'
+import { waitWithTimeout } from '../core/abortable.mjs'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
@@ -130,47 +132,36 @@ export async function createPlatformBrowserSession(
   let browser
   let context
   let exited
-  let closing
-  let browserClosed = false
-  let relayClosed = false
-  let displayClosed = false
   let warning = null
-  const close = () => {
-    if (closing) return closing
-    closing = (async () => {
-      if (!browserClosed) {
-        if (browser) {
-          const child = browser.process()
-          if (!processExited(child)) {
-            try {
-              await browser.close()
-            } catch {
-              // A disconnected protocol may race the owned process's exit.
-              if (!processExited(child)) throw problem('browser_close_failed', '浏览器退出未完成，请重试关闭。')
-            }
+  const owner = {}
+  const close = () =>
+    shareClose(owner, async () => {
+      if (browser) {
+        const child = browser.process()
+        if (!processExited(child)) {
+          try {
+            await browser.close()
+          } catch {
+            if (!processExited(child)) throw problem('browser_close_failed', '浏览器退出未完成，请重试关闭。')
           }
-          if (!processExited(child)) throw problem('browser_close_failed', '浏览器进程仍在运行，请重试关闭。')
-          if (child.signalCode || child.exitCode !== 0) warning = '浏览器异常退出，最后的网页状态可能未保存。'
         }
-        browserClosed = true
+        if (!processExited(child)) throw problem('browser_close_failed', '浏览器进程仍在运行，请重试关闭。')
+        if (child.signalCode || child.exitCode !== 0) warning = '浏览器异常退出，最后的网页状态可能未保存。'
+        browser = null
       }
-      if (!relayClosed) {
+      if (relay) {
         try {
-          await relay?.close()
-          relayClosed = true
+          await relay.close()
         } catch {
           throw problem('browser_close_failed', '浏览器代理连接关闭未完成，请重试关闭。')
         }
+        relay = null
       }
-      if (!displayClosed) {
-        await display?.close()
-        displayClosed = true
+      if (display) {
+        await display.close()
+        display = null
       }
-    })().finally(() => {
-      closing = null
     })
-    return closing
-  }
   try {
     relay = await (overrides.createRelay || createBoundProxyRelay)(proxy)
     signal?.throwIfAborted()
@@ -238,17 +229,9 @@ export async function createPlatformBrowserSession(
         return warning
       },
       async exportCookies() {
-        let timer
-        try {
-          return await Promise.race([
-            context.cookies(),
-            new Promise((_, reject) => {
-              timer = setTimeout(() => reject(problem('browser_cookie_timeout', '浏览器 Cookie 保存超时。')), 3000)
-            }),
-          ])
-        } finally {
-          clearTimeout(timer)
-        }
+        return waitWithTimeout(context.cookies(), 3000, () => {
+          throw problem('browser_cookie_timeout', '浏览器 Cookie 保存超时。')
+        })
       },
       close,
     }

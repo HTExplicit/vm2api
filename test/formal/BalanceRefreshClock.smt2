@@ -1,0 +1,56 @@
+; One tick uses a fixed interval, millisecond time, and ordered account rows.
+; A missing or malformed clock cannot suppress work. Pending observations
+; always require a current identity and invalidate earlier clock hints.
+(set-logic ALL)
+(declare-const interval Int)
+(declare-const now Int)
+(declare-const failed Int)
+(declare-const hasFailure Bool)
+(declare-const checked Int)
+(declare-const valid Bool)
+(declare-const hint Int)
+(declare-const validHint Bool)
+(declare-const afterAwait Bool)
+(declare-const enabled Bool)
+(declare-const complete Bool)
+(declare-const loginRequired Bool)
+(declare-const alreadyQueued Bool)
+(declare-const pending Bool)
+(declare-const sameBinding Bool)
+(declare-const stopped Bool)
+(assert (>= interval 0))
+(define-fun cooled () Bool (or (not hasFailure) (>= (- now failed) interval)))
+(define-fun eligible () Bool
+  (and (> interval 0) enabled complete (not loginRequired) (not alreadyQueued) cooled))
+(define-fun freshHint () Bool (and (not afterAwait) validHint (< (- now hint) interval)))
+(define-fun due () Bool (or (not valid) (>= (- now checked) interval)))
+(define-fun inspect () Bool (or pending (and eligible (not freshHint))))
+(define-fun pushJob () Bool (and inspect eligible due sameBinding (not stopped)))
+; At fixed interval the old deadline and current elapsed-time rules coincide.
+(push)(assert hasFailure)(assert (distinct cooled (>= now (+ failed interval))))(check-sat)(pop)
+(push)(assert hasFailure)(assert (= now (+ failed interval)))(assert (not cooled))(check-sat)(pop)
+(push)(assert (= interval 0))(assert pushJob)(check-sat)(pop)
+(push)(assert pending)(assert (not inspect))(check-sat)(pop)
+(push)(assert (or stopped (not sameBinding) loginRequired alreadyQueued))(assert pushJob)(check-sat)(pop)
+; If a snapshot is still current, prefiltering by it cannot change the
+; reference decision. Only a fresh hit is trusted, never a stale hit.
+(push)(assert (= validHint valid))(assert (= hint checked))
+(assert (distinct pushJob (and eligible due sameBinding (not stopped))))(check-sat)(pop)
+(push)(assert valid)(assert (< (- now checked) interval))(assert pushJob)(check-sat)(pop)
+; Changed organization clocks after waiting must not be hidden by old hints.
+(push)(assert afterAwait)(assert validHint)(assert (< (- now hint) interval))
+(assert (not pending))(assert valid)(assert pushJob)
+(check-sat)(get-value (interval now hint checked inspect pushJob))(pop)
+; An old binding can appear ready even after the slot was reassigned.
+(push)(assert pending)(assert eligible)(assert due)(assert (not stopped))
+(assert (not sameBinding))(assert (not pushJob))
+(check-sat)(get-value (sameBinding eligible due pushJob))(pop)
+; Organization deduplication advances on successful enqueue only.
+(declare-const accepted Bool)
+(declare-const nextEligible Bool)
+(define-fun claimed () Bool (or alreadyQueued (and pushJob accepted)))
+(define-fun nextJob () Bool (and nextEligible (not claimed)))
+(push)(assert pushJob)(assert accepted)(assert nextJob)(check-sat)(pop)
+(push)(assert pushJob)(assert (not accepted))(assert nextEligible)(assert (not nextJob))(check-sat)(pop)
+(push)(assert pushJob)(assert (not accepted))(assert nextJob)
+(check-sat)(get-value (pushJob accepted nextJob))(pop)

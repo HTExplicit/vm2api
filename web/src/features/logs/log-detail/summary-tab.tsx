@@ -33,7 +33,7 @@ import {
   formatUpstream400ActionLabel,
   upstream400CategoryLabel,
 } from '@/features/risk/upstream-400'
-import { StatusBadge, ThinkingEffortDisplay } from '../log-cells'
+import { LogStatusBadge, ThinkingEffortDisplay } from '../log-cells'
 import {
   actualCacheRate,
   cacheCostSplit,
@@ -445,16 +445,7 @@ export function SummaryTab({
         <div>
           <div className='flex items-center gap-2'>
             {committedFailure ? <span className='text-sm font-semibold text-rose-700'>流内失败</span> : null}
-            <StatusBadge
-              statusCode={row.statusCode}
-              finalState={row.finalState}
-              errorCode={row.errorCode}
-              errorClass={row.errorClass}
-              errorLabel={row.errorLabel}
-              inFlight={inFlight}
-              livePhase={live?.phase}
-              attemptCount={live?.attemptCount}
-            />
+            <LogStatusBadge row={row} live={live} />
           </div>
           <p className='text-sm text-muted-foreground'>
             {inFlight

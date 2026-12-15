@@ -10,6 +10,8 @@
  */
 
 import { getDb, getPgPool, isDbOpen, resolveStoreDb, withTransaction } from '../db/database.mjs'
+import { LOCKED_WINDOW_ACCOUNT_IDS, writeAccountWindows } from '../db/pg/account-window-writes.mjs'
+import { withPgTransaction } from '../db/pg/repo-helper.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { AccountsRepo, rowToAccount } from '../db/repos/accounts-repo.mjs'
@@ -32,6 +34,7 @@ import {
   wipeElapsedWindow,
 } from './quota-window.mjs'
 import { HISTORY_WINDOW_MS, rollWindowHistory } from './window-history.mjs'
+import { RPM_WINDOW_MS, RpmBuckets } from '../core/rpm-window.mjs'
 import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from './quota-tiers.mjs'
 import { resolvePolicyModelId } from '../protocol/model-policy.mjs'
 import { isFableCreditsRequiredMessage, isOrganizationDisabledUsageResult } from './upstream-error-policy.mjs'
@@ -85,6 +88,7 @@ const DEFAULT_ACCOUNT_L1_TTL_MS = 200
 const RECENT_ALLOC_RING_LIMIT = 5
 const MAX_RECENT_ALLOC_ACCOUNTS = 4_096
 const MAX_PENDING_ALLOCS = 10_000
+const ALLOCATION_BATCH_SIZE = 500
 const MAX_ALLOCATIONS_PER_ACCOUNT = 50
 const REDIS_QUOTA_HASH_PREFIX = 'quota:acct:'
 const REDIS_QUOTA_TTL_SEC = 3_600
@@ -177,7 +181,7 @@ export class AccountQuota {
     this.concurrency = config?.concurrency || { default_max_per_account: 2 }
     this.tiers = normalizeTiers(config?.tiers, this.config, this.concurrency)
     this.inflight = new Map() // accountId → count
-    this.rpmBuckets = new Map() // accountId → number[] timestamps ms
+    this.rpmBuckets = new RpmBuckets()
     // Settled-in-band hops whose Extra reading has not yet moved.
     this.staleSettled = new Map()
     this.observedUtil = new Map()
@@ -199,6 +203,7 @@ export class AccountQuota {
     // Dirty-set batch queues (PG async mode, modeled on sub2api & ApiKeyStore)
     this._dirtyAccounts = new Map() // accountId -> latest account snapshot
     this._pendingAllocs = [] // Array<{ accountId, alloc }>
+    this._pendingAllocationCommit = null
     this._pendingWindows = new Map() // accountId -> { accountId, vmId, sessionWindowEnd, sessionWindowStart, sessionWindowStatus, updatedAt }
     this._quotaFlushTimer = null
     this._quotaFlushChain = Promise.resolve()
@@ -548,7 +553,8 @@ export class AccountQuota {
           $8::integer[], $9::integer[], $10::integer[], $11::integer[],
           $12::bigint[], $13::bigint[], $14::bigint[], $15::bigint[], $16::bigint[],
           $17::text[], $18::text[], $19::text[]
-        )
+        ) AS v(id)
+        ORDER BY v.id COLLATE "C"
         ON CONFLICT (id) DO UPDATE SET
           vm_id = COALESCE(EXCLUDED.vm_id, accounts.vm_id),
           email = COALESCE(EXCLUDED.email, accounts.email),
@@ -596,9 +602,6 @@ export class AccountQuota {
       const wEnds = []
       const wStatuses = []
       const wUpdated = []
-      const rtIds = []
-      const rtVmIds = []
-      const rtUpdated = []
       for (const w of windowsBatch) {
         wIds.push(String(w.accountId))
         wVmIds.push(w.vmId ?? null)
@@ -606,13 +609,9 @@ export class AccountQuota {
         wEnds.push(toIsoMs(w.sessionWindowEnd))
         wStatuses.push(w.sessionWindowStatus ?? null)
         wUpdated.push(w.updatedAt || nowIso)
-        if (w.vmId) {
-          rtIds.push(String(w.accountId))
-          rtVmIds.push(String(w.vmId))
-          rtUpdated.push(w.updatedAt || nowIso)
-        }
       }
-      await pgPool.query(
+      await writeAccountWindows(
+        pgPool,
         `UPDATE accounts AS a
         SET
           vm_id = COALESCE(v.vm_id, a.vm_id),
@@ -622,20 +621,9 @@ export class AccountQuota {
           updated_at = v.updated_at
         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
           AS v(id, vm_id, session_window_start, session_window_end, session_window_status, updated_at)
-        WHERE a.id = v.id`,
+        WHERE a.id = v.id AND a.id = ANY(${LOCKED_WINDOW_ACCOUNT_IDS})`,
         [wIds, wVmIds, wStarts, wEnds, wStatuses, wUpdated],
       )
-      if (rtIds.length > 0) {
-        await pgPool.query(
-          `INSERT INTO account_runtime (account_id, vm_id, status, model_states_json, credential_generation, updated_at)
-          SELECT v.account_id, v.vm_id, 'unknown', '{}', 0, v.updated_at
-          FROM UNNEST($1::text[], $2::text[], $3::text[]) AS v(account_id, vm_id, updated_at)
-          ON CONFLICT (account_id) DO UPDATE SET
-            vm_id = COALESCE(EXCLUDED.vm_id, account_runtime.vm_id),
-            updated_at = EXCLUDED.updated_at`,
-          [rtIds, rtVmIds, rtUpdated],
-        )
-      }
     }
 
     if (allocsBatch.length > 0) {
@@ -650,6 +638,7 @@ export class AccountQuota {
       const tIns = []
       const tOuts = []
       const trimCandidates = new Set()
+      const nextCounts = new Map()
       for (const item of allocsBatch) {
         const { accountId, alloc } = item
         aIds.push(String(accountId))
@@ -662,41 +651,62 @@ export class AccountQuota {
         claims.push(alloc.claim ?? null)
         tIns.push(alloc.tokens_in != null ? Math.trunc(Number(alloc.tokens_in) || 0) : null)
         tOuts.push(alloc.tokens_out != null ? Math.trunc(Number(alloc.tokens_out) || 0) : null)
-        const nextCount = (this._allocInsertCounts.get(accountId) || 0) + 1
-        if (nextCount >= ALLOC_TRIM_EVERY) {
-          this._allocInsertCounts.set(accountId, 0)
-          trimCandidates.add(String(accountId))
-        } else {
-          this._allocInsertCounts.set(accountId, nextCount)
-        }
+        const count = (nextCounts.get(accountId) ?? this._allocInsertCounts.get(accountId) ?? 0) + 1
+        if (count === ALLOC_TRIM_EVERY) trimCandidates.add(String(accountId))
+        nextCounts.set(accountId, count % ALLOC_TRIM_EVERY)
       }
-      await pgPool.query(
-        `INSERT INTO account_allocations (
+      // Only a pool can lend us a transaction. Direct clients and adapters
+      // retain their caller's transaction boundaries.
+      const ownTransaction = typeof pgPool.connect === 'function' && typeof pgPool.totalCount === 'number'
+      const insert = `INSERT INTO account_allocations (
           account_id, at, source, util_5h, util_7d, status_5h, status_7d, claim, tokens_in, tokens_out
         )
         SELECT * FROM UNNEST(
           $1::text[], $2::text[], $3::text[], $4::double precision[], $5::double precision[],
           $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[]
-        )`,
-        [aIds, ats, sources, u5s, u7s, s5s, s7s, claims, tIns, tOuts],
-      )
-      if (trimCandidates.size > 0) {
-        await pgPool.query(
-          `DELETE FROM account_allocations
-          WHERE id IN (
-            SELECT old.id
-            FROM unnest($1::text[]) AS a(account_id)
-            CROSS JOIN LATERAL (
-              SELECT id
-              FROM account_allocations
-              WHERE account_id = a.account_id
-              ORDER BY id DESC
-              OFFSET $2::integer
-            ) old
-          )`,
-          [[...trimCandidates], MAX_ALLOCATIONS_PER_ACCOUNT],
+        )`
+      let xid
+      const writeAllocations = async (client) => {
+        const result = await client.query(
+          ownTransaction ? `WITH added AS (${insert}) SELECT pg_current_xact_id()::text AS xid` : insert,
+          [aIds, ats, sources, u5s, u7s, s5s, s7s, claims, tIns, tOuts],
         )
+        if (trimCandidates.size > 0) {
+          await client.query(
+            `DELETE FROM account_allocations
+            WHERE id IN (
+              SELECT old.id
+              FROM unnest($1::text[]) AS a(account_id)
+              CROSS JOIN LATERAL (
+                SELECT id
+                FROM account_allocations
+                WHERE account_id = a.account_id
+                ORDER BY id DESC
+                OFFSET $2::integer
+              ) old
+            )`,
+            [[...trimCandidates], MAX_ALLOCATIONS_PER_ACCOUNT],
+          )
+        }
+        if (ownTransaction) {
+          xid = result.rows[0]?.xid
+          if (!xid) throw new Error('Missing PostgreSQL allocation transaction ID')
+        }
       }
+      if (ownTransaction) {
+        try {
+          await withPgTransaction(pgPool, writeAllocations)
+        } catch (error) {
+          // All statements completed but COMMIT did not return normally.
+          if (xid) {
+            this._pendingAllocationCommit = { pool: pgPool, xid, items: new Set(allocsBatch), counts: nextCounts }
+          }
+          throw error
+        }
+      } else {
+        await writeAllocations(pgPool)
+      }
+      for (const [id, count] of nextCounts) this._allocInsertCounts.set(id, count)
     }
   }
 
@@ -733,7 +743,8 @@ export class AccountQuota {
       let totalWindows = 0
       let totalAllocs = 0
       const pgPool = this._resolvePgPool()
-      for (let round = 0; round < 16; round += 1) {
+      // A single drain must cover a full queue, even during shutdown.
+      for (let round = 0; round * ALLOCATION_BATCH_SIZE < MAX_PENDING_ALLOCS; round += 1) {
         if (this._dirtyAccounts.size === 0 && this._pendingWindows.size === 0 && this._pendingAllocs.length === 0) {
           break
         }
@@ -741,10 +752,37 @@ export class AccountQuota {
         this._dirtyAccounts.clear()
         const windowsEntries = [...this._pendingWindows.entries()]
         this._pendingWindows.clear()
-        const allocsBatch = this._pendingAllocs.splice(0, 500)
+        let allocsBatch = this._pendingAllocs.splice(0, ALLOCATION_BATCH_SIZE)
         const accountsBatch = accountsEntries.map(([, acc]) => acc)
         const windowsBatch = windowsEntries.map(([, w]) => w)
         try {
+          // A lost COMMIT response is not a rollback. Resolve the original
+          // transaction on the same pool before retrying any of its entries.
+          const pending = this._pendingAllocationCommit
+          if (pending) {
+            if (pending.pool !== pgPool) throw new Error('Pending allocation belongs to a different database pool')
+            // An unresolved history must not delay new account and window updates.
+            if (accountsBatch.length || windowsBatch.length) {
+              await this._applyQuotaBatchToPg(pgPool, accountsBatch, windowsBatch, [])
+              totalAccounts += accountsBatch.length
+              totalWindows += windowsBatch.length
+              accountsEntries.length = 0
+              accountsBatch.length = 0
+              windowsEntries.length = 0
+              windowsBatch.length = 0
+            }
+            const { rows } = await pgPool.query('SELECT pg_xact_status($1::xid8) AS state', [pending.xid])
+            const state = rows[0]?.state
+            if (state === 'committed') {
+              const fresh = allocsBatch.filter((item) => !pending.items.has(item))
+              totalAllocs += allocsBatch.length - fresh.length
+              allocsBatch = fresh
+              for (const [id, count] of pending.counts) this._allocInsertCounts.set(id, count)
+            } else if (state !== 'aborted') {
+              throw new Error('Allocation commit has not been confirmed')
+            }
+            this._pendingAllocationCommit = null
+          }
           if (pgPool && typeof pgPool.query === 'function') {
             await this._applyQuotaBatchToPg(pgPool, accountsBatch, windowsBatch, allocsBatch)
           } else {
@@ -776,7 +814,7 @@ export class AccountQuota {
           if (failedAt - this._lastQuotaFlushWarnAt >= QUOTA_FLUSH_ERROR_LOG_THROTTLE_MS) {
             this._lastQuotaFlushWarnAt = failedAt
             console.error(
-              `[account-quota] dirty-set flush failed (accounts=${accountsBatch.length}, allocs=${allocsBatch.length}, failures=${this._quotaFlushFailures}):`,
+              `[account-quota] dirty-set flush failed (accounts=${accountsBatch.length}, windows=${windowsBatch.length}, allocs=${allocsBatch.length}, failures=${this._quotaFlushFailures}):`,
               errMsg,
             )
           }
@@ -784,7 +822,7 @@ export class AccountQuota {
             flushedAccounts: totalAccounts,
             flushedWindows: totalWindows,
             flushedAllocs: totalAllocs,
-            failed: accountsBatch.length + allocsBatch.length,
+            failed: accountsBatch.length + windowsBatch.length + allocsBatch.length,
             error: errMsg,
           }
         }
@@ -831,6 +869,8 @@ export class AccountQuota {
     this._dirtyAccounts.clear()
     this._pendingWindows.clear()
     this._pendingAllocs.length = 0
+    this._pendingAllocationCommit = null
+    this._allocInsertCounts.clear()
     this._snapshotRawCache = null
     this._prepareBatchStatements()
     this._attachRepoHooks()
@@ -2667,19 +2707,12 @@ export class AccountQuota {
   }
 
   _rpmCount(accountId, now = Date.now()) {
-    const windowMs = 60_000
-    let arr = this.rpmBuckets.get(accountId) || []
-    arr = arr.filter((t) => now - t < windowMs)
-    this.rpmBuckets.set(accountId, arr)
-    const oldest = arr.length ? arr[0] : 0
-    return { n: arr.length, resetAt: oldest ? oldest + windowMs : null }
+    const window = this.rpmBuckets.read(accountId, now)
+    return { n: window?.length || 0, resetAt: window ? window.at(0) + RPM_WINDOW_MS : null }
   }
 
   _rpmTouch(accountId, now = Date.now()) {
-    const arr = this.rpmBuckets.get(accountId) || []
-    arr.push(now)
-    this.rpmBuckets.set(accountId, arr)
-    return arr.length
+    return this.rpmBuckets.record(accountId, now)
   }
 
   rebindToVm(accountUuid, vmId, { email = null } = {}) {

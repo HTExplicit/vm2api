@@ -1,0 +1,78 @@
+; Prefix scan, one directory entry, one lookup. Integer identity represents
+; string equality. Non-string ids, cache misses and explicit cache bypass
+; take the ordinary parse path. A tag is installed only by successfully
+; parsing the same text. Existing file-cache assumptions are made explicit.
+; No changes during one stat/read pair or hidden revision collisions unless
+; the corresponding assumption below is dropped.
+(set-logic QF_LIA)
+(declare-const current Int)
+(declare-const earlier Int)
+(declare-const requested Int)
+(declare-const canonicalName Bool)
+(declare-const cacheEnabled Bool)
+(declare-const present Bool)
+(declare-const valid Bool)
+(declare-const cached Bool)
+(declare-const sameRevision Bool)
+(declare-const tagged Bool)
+(declare-const invalidated Bool)
+(define-fun hit () Bool (and cacheEnabled cached sameRevision (not invalidated)))
+(define-fun textId () Int (ite hit earlier current))
+(define-fun useTag () Bool (and present valid (not canonicalName) hit tagged))
+(define-fun projected () Int (ite useTag earlier textId))
+(define-fun previousMatch () Bool (and present valid (= textId requested)))
+(define-fun nextMatch () Bool (and present valid (= projected requested)))
+(define-fun visible () Bool (and canonicalName nextMatch))
+(define-fun faithful () Bool (=> sameRevision (= earlier current)))
+(define-fun diskMatch () Bool (and present valid (= current requested)))
+
+(echo "01 First-match membership equals reparsing the revision-checked text")
+(push)
+(assert (distinct previousMatch nextMatch))
+(check-sat)
+(pop)
+
+(echo "02 A canonical filename never substitutes a tag for the full selected record")
+(push)
+(assert (and visible useTag))
+(check-sat)
+(pop)
+
+(echo "03 Bypassed or invalidated entries cannot reuse a stale identity")
+(push)
+(assert (and (or invalidated (not cacheEnabled) (not sameRevision)) (distinct nextMatch diskMatch)))
+(check-sat)
+(pop)
+
+(echo "04 Under the file-cache assumption the projection matches the live identity")
+(push)
+(assert (and faithful (distinct nextMatch diskMatch)))
+(check-sat)
+(pop)
+
+(echo "05 Missing and malformed records do not become matches from a prior tag")
+(push)
+(assert (and (or (not valid) (not present)) nextMatch))
+(check-sat)
+(pop)
+
+(echo "06 A preceding cached alias still blocks a later canonical definition")
+(push)
+(assert (and faithful useTag nextMatch (not visible)))
+(check-sat)
+(get-value (earlier current requested canonicalName useTag))
+(pop)
+
+(echo "07 An unchecked tag would miss a newly written alias")
+(push)
+(assert (and (not sameRevision) cached tagged diskMatch (distinct earlier requested)))
+(check-sat)
+(get-value (earlier current requested sameRevision nextMatch))
+(pop)
+
+(echo "08 An undetectable collision would also affect full parsing of cached text")
+(push)
+(assert (and useTag (distinct diskMatch nextMatch)))
+(check-sat)
+(get-value (earlier current requested sameRevision diskMatch previousMatch nextMatch))
+(pop)

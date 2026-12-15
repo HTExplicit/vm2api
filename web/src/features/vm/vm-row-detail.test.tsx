@@ -1,9 +1,12 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
+import fc from 'fast-check'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { VmHealthPayload } from './queries'
+import { vmWindows } from './vm-rack-model'
 import { VmRowDetail } from './vm-row-detail'
+import { windowTiming } from './window-timing'
 
 const controls = vi.hoisted(() => ({
   role: 'admin' as string | null,
@@ -387,4 +390,148 @@ describe('VM row quota integration', () => {
       expect(html).not.toContain('data-testid="claude-reset-actions"')
     }
   )
+})
+
+it('cdf8ea57f scheduling details keep the reason for both restricted and unavailable slots', () => {
+  fc.assert(
+    fc.property(fc.nat(), fc.boolean(), (suffix, available) => {
+      const reason = '窗口维护 ' + suffix
+      const html = section(
+        render(
+          available
+            ? {
+                schedule_state: 'on',
+                availability_state: 'available',
+                restricted: true,
+                restriction_text: reason,
+              }
+            : {
+                schedule_state: 'unschedulable',
+                availability_state: 'unavailable',
+                unschedulable_text: reason,
+              }
+        ),
+        '用量窗口明细'
+      )
+      expect(html).toContain(`调度${available ? '可用' : '不可用'}：${reason}`)
+      expect(html).not.toContain('data-testid="claude-reset-actions"')
+    }),
+    {
+      seed: 86110,
+      numRuns: 28,
+      examples: [
+        [0, true],
+        [0, false],
+      ],
+    }
+  )
+})
+
+it('bb118e645 the expanded row omits duplicated host and seat metadata', () => {
+  fc.assert(
+    fc.property(fc.uuid(), fc.integer({ min: 1, max: 20 }), (name, seats) => {
+      const html = render({
+        email: name + '@example.test',
+        node_name: 'node-' + name,
+        seats_max: seats,
+      })
+      expect(html).not.toContain('aria-label="账号信息"')
+      expect(html).not.toContain('node-' + name)
+      expect(html).not.toContain('席位占用')
+      expect(html.split(name + '@example.test').length).toBeLessThanOrEqual(2)
+    }),
+    { seed: 351811, numRuns: 12 }
+  )
+})
+
+it('541c8cd23 each quota refresh action remains in its own usage card', () => {
+  fc.assert(
+    fc.property(
+      fc.integer({ min: 1, max: 98 }),
+      fc.integer({ min: 1, max: 98 }),
+      (short, week) => {
+        const page = render({
+          platform: 'openai',
+          family: 'codex',
+          has_token: true,
+          codex_usage: {
+            pending_refresh: true,
+            last_success_at: '2026-11-16T11:00:00Z',
+            last_success: {
+              windows: [
+                { id: '5h', used_percent: short },
+                { id: '7d', used_percent: week },
+              ],
+            },
+          },
+          codex_credits: {
+            status: 'pending',
+            has_credits: true,
+            unlimited: false,
+            balance: '12.345',
+            fetched_at: '2026-11-16T11:00:00Z',
+            invalidated_at: null,
+          },
+        })
+        const html = section(page, '用量窗口明细')
+        const action = page.includes('data-testid="codex-quota-actions"')
+          ? 'data-testid="codex-quota-actions"'
+          : '刷新额度和积分'
+        expect(page.split(action)).toHaveLength(2)
+        expect(html).toContain(action)
+        expect(html).toContain(short + '%')
+        expect(html).toContain(week + '%')
+      }
+    ),
+    { seed: 518381, numRuns: 14 }
+  )
+})
+
+it('5e1475ab1 c292cc071 9cb367614 detail usage and elapsed time follow actual quota windows under the query provider', () => {
+  const prop = fc.property(
+    fc.constantFrom('7d', '24h'),
+    fc.integer({ min: 0, max: 100 }),
+    fc.integer({ min: 1, max: 99 }),
+    (id, used, elapsed) => {
+      const minutes = id === '7d' ? 10080 : 1440
+      const reset = new Date(
+        NOW + minutes * 600 * (100 - elapsed)
+      ).toISOString()
+      const quota = {
+        id,
+        label: id,
+        used_percent: used,
+        window_minutes: minutes,
+        reset_at: reset,
+      }
+      const vm: Vm = {
+        id: 'window',
+        platform: 'openai',
+        family: 'codex',
+        has_token: true,
+        utilization_7d: used / 100,
+        reset_7d: reset,
+        codex_usage: { windows: [quota] },
+      }
+      const original = structuredClone(vm)
+      const window = vmWindows(vm).find((row) => row.key === id)!
+      expect(window.durationMs).toBe(minutes * 60_000)
+      expect(window.pct).toBe(used)
+      expect(windowTiming(window, NOW).elapsedPct).toBeCloseTo(elapsed, 6)
+      const card = section(render(vm), '用量窗口明细')
+      expect(card).toContain('>' + id.toUpperCase() + '</b>')
+      expect(card).toContain('>' + used + '%</b>')
+      expect(card).toContain('时间已过 ' + elapsed + '%')
+      expect(vm).toEqual(original)
+    }
+  )
+  fc.assert(prop, {
+    seed: 8902160,
+    numRuns: 32,
+    examples: [
+      ['7d', 18, 60],
+      ['24h', 1, 50],
+      ['7d', 1, 60],
+    ],
+  })
 })

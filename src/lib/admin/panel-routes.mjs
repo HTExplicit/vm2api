@@ -179,6 +179,7 @@ import { publicKeyView } from './api-keys.mjs'
 import {
   assertKeyResourceOwnership,
   assertVmScope,
+  keyEndpointIds,
   keyScopeFromRecord,
   keyTierPolicyFromRecord,
   normalizeGroupType,
@@ -274,6 +275,7 @@ import {
   bindVmProxy,
   adoptVmProxyBinding,
   patchVmRecord,
+  persistStoppedVm,
   parseVmDisplayName,
   vmHasClaudeCredential,
   vmHasSchedulableCredential,
@@ -289,14 +291,13 @@ import {
 import {
   HOLD_MAINTENANCE,
   HOLD_PROXY,
-  applyScheduleOff,
   applyUnschedulable,
   migrateScheduleRecord,
 } from '../pool/schedule-state.mjs'
 import { createEmptyLifecycleSummary } from '../db/repos/credential-lifecycles-repo.mjs'
 import { buildAutoStopCancelled, sanitizeAutoStop, summarizeAutoStop } from '../vm/dead-slot-reaper.mjs'
 import { fillVmTimezoneFromExit, syncVmTimezoneFromProxy } from '../vm/proxy-timezone.mjs'
-import { proxyScheme } from '../vm/proxy-pool.mjs'
+import { boundVmIdsOf, proxyHasVm, proxyScheme } from '../vm/proxy-pool.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { stampVmKind, isCodexVm } from '../vm/vm-kind.mjs'
 import { parseAllowedModelsPatch } from '../pool/slot-model-gate.mjs'
@@ -334,7 +335,7 @@ import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
 import { mapPool } from '../core/map-pool.mjs'
 import * as panel from './panel-api.mjs'
 import { GATEWAY_CAPABILITIES } from '../vm/execution-context.mjs'
-import { withVmLock, atomicWriteJson, isValidVmId, invalidateVmSlotReadCache } from '../vm/vm-file.mjs'
+import { withVmLock, withVmPowerChange, atomicWriteJson, isValidVmId, invalidateVmSlotReadCache } from '../vm/vm-file.mjs'
 import { applyRunPlacement, newCragSlotRunPaths, removeRecordedRunPlacement } from '../vm/new-slot-run-dir.mjs'
 import { graduateWarmup, normalizeWarmupConfig, startWarmup, warmupOf, warmupSummary } from '../pool/account-warmup.mjs'
 import { successCountSince } from '../pool/warmup-monitor.mjs'
@@ -342,7 +343,7 @@ import { snapshotDatabaseMetricsAsync } from '../db/database-metrics.mjs'
 import { queryActiveUsage } from '../oauth/active-usage-query.mjs'
 import { getUsageCache } from '../oauth/usage-cache.mjs'
 import { DB_INSTANCE_ID, getDb, getDbEngine, getDbPath, getPgPool, isDbOpen } from '../db/database.mjs'
-import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
+import { labelVmPoolsAsync } from '../db/repos/vm-pools-repo.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 import { PANEL_STATUS_SYM, createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
@@ -633,6 +634,7 @@ function onboardingPayloadFor(req, ctx) {
 
 /** Scrolling-log query string → `UsageLogsView` filters. Empty strings are dropped. */
 function usageLogFilters(req, u) {
+  const sessionIds = u.searchParams.getAll('session_ids').filter(Boolean)
   const get = (k) => {
     const v = u.searchParams.get(k)
     return v == null || v === '' ? null : v
@@ -648,6 +650,7 @@ function usageLogFilters(req, u) {
     account_id: get('account_id'),
     source_account_id: get('source_account_id'),
     session_id: get('session_id'),
+    ...(sessionIds.length ? { session_ids: sessionIds } : {}),
     model: get('model'),
     endpoint: get('endpoint'),
     protocol: get('protocol'),
@@ -1221,6 +1224,14 @@ function reserveVmId(vmsDir, id) {
   }
 }
 
+async function backupScheduleView(service, config) {
+  if (config === undefined) {
+    config = typeof service.getScheduleAsync === 'function' ? await service.getScheduleAsync() : service.getSchedule()
+  }
+  const next = typeof service.nextAutoAtAsync === 'function' ? await service.nextAutoAtAsync(config) : service.nextAutoAt(config)
+  return { config, next_auto_at: next }
+}
+
 export function createPanelHandler(ctx) {
   let slotInventoryRunner = null
   const json = (res, status, ...args) => {
@@ -1430,20 +1441,20 @@ export function createPanelHandler(ctx) {
   const codexSiwc = ctx.codexSiwc
   const changingProxies = new Set()
   const applyProxyChange = async (res, vmIds, change, proxyIds = []) => {
-    const previous = vmIds.length
-      ? proxyPool
-          .snapshot()
-          .proxies.filter((proxy) => (proxy.bound_vm_ids || []).some((id) => vmIds.includes(id)))
-          .map((proxy) => proxy.id)
-      : []
-    const targets = new Set([...proxyIds, ...previous])
+    const affected = new Set(vmIds)
+    const targets = new Set(proxyIds)
+    if (affected.size) {
+      for (const proxy of proxyPool.state?.proxies ?? proxyPool.snapshot().proxies) {
+        if (boundVmIdsOf(proxy).some((id) => affected.has(id))) targets.add(proxy.id)
+      }
+    }
     if ([...targets].some((id) => changingProxies.has(id))) {
       json(res, 409, { ok: false, error: { code: 'proxy_changing', message: '代理正在变更，请稍后重试' } })
       return null
     }
     for (const id of targets) changingProxies.add(id)
     const run = async () => {
-      for (const vmId of new Set(vmIds)) {
+      for (const vmId of affected) {
         const results = await Promise.allSettled([
           codexBrowserLogin?.cancel(vmId),
           openaiApiManager?.cancel(vmId),
@@ -1479,6 +1490,103 @@ export function createPanelHandler(ctx) {
       for (const id of targets) changingProxies.delete(id)
     }
   }
+  function changeSlotBindings(res, vmIds, change, proxyIds) {
+    const run = () => (proxyIds.length && proxyPool.commitBindings ? proxyPool.commitBindings(change) : change())
+    return applyProxyChange(res, vmIds, run, proxyIds)
+  }
+
+  // Persist the selected binding while browser opens are excluded. The
+  // follow-up reload must never write the same snapshot a second time.
+  function bindProxyForSlot(res, vmId, id = null) {
+    const plan = id ? proxyPool.bind(id, vmId, { dryRun: true }) : proxyPool.allocateForVm(vmId, { dryRun: true })
+    if (!plan) return { ok: false }
+    if (id && !plan.ok) return plan
+    const target = id ? plan.proxy : plan
+    const changed = id ? plan.connection_changed : !proxyHasVm(target, vmId)
+    return changeSlotBindings(
+      res,
+      changed ? [vmId] : [],
+      (options) => {
+        const result = proxyPool.bind(id || target.id, vmId)
+        if (result.ok) bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyForVm(vmId), options)
+        return result
+      },
+      [target.id],
+    )
+  }
+
+  async function finishProxyBinding(vmId, proxyId, mode) {
+    const root = cfg.paths.project
+    if (mode !== 'import' && egressEnabled() && !isHostCodexSlot(getVm(root, vmId))) {
+      let bound = proxyPool.getProxyForVm(vmId)
+      if (!bound && mode === 'bind') bound = proxyPool.getProxyByIdWithAuth(proxyId)
+      await (ctx.ensureProxyEgress || ensureProxyEgress)(root, bound)
+    }
+    // Workers read the timezone at startup.
+    const timezone = await syncVmTimezoneFromProxy(root, proxyPool, vmId, { proxyId })
+    await syncCodexProxyIdentityAndKernel({
+      cfg,
+      routingConfig: ctx.routingConfig,
+      proxyPool,
+      vmId,
+      proxyId,
+      ops: ctx.codexKernelOps,
+    })
+    const vm = getVm(root, vmId)
+    const running = vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1'
+    if (!running && mode === 'import') return { worker: null, timezone }
+    const worker = running ? await reloadSlotReady(vm, root, { routing: ctx.routingConfig }) : null
+    const egress = checkSlotEgress(vmId, proxyId, { vm: running ? getVm(root, vmId) : vm })
+    if (running) {
+      if (egress.ok === false) setScheduleHold(root, vmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
+      else if (worker.ok) restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
+      probeReloadedProxy(recoveredProxyBinding(vm, worker), [vmId])
+    }
+    return { worker, timezone, egress }
+  }
+
+  function detachProxy(res, id, vmId, remove) {
+    const current =
+      typeof proxyPool.getById === 'function'
+        ? proxyPool.getById(id)
+        : proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
+    const bound = boundVmIdsOf(current)
+    const targets = vmId ? bound.filter((target) => target === vmId) : bound
+    return changeSlotBindings(
+      res,
+      targets,
+      (options) => {
+        const result = remove ? proxyPool.remove(id) : proxyPool.unbind(id, vmId || null)
+        if (result.ok) {
+          for (const slot of result.unbound_vm_ids || targets) {
+            patchVmRecord(
+              cfg.paths.project,
+              slot,
+              (record) => {
+                if (record.proxy?.id && record.proxy.id !== id) return false
+                adoptVmProxyBinding(record, null)
+                migrateScheduleRecord(record)
+                if (record.unschedulable?.reason !== 'proxy_required') applyUnschedulable(record, 'proxy_required')
+              },
+              options,
+            )
+          }
+        }
+        return result
+      },
+      [id],
+    )
+  }
+
+  // Delete and reset share the same root and confirmation callback. A
+  // keep-mode reset retains the subscription for the existing identity.
+  function teardownPanelSlot(vm, mode = 'traits') {
+    const destroy = ctx.destroySlot || destroySlot
+    return teardownSlot(vm, cfg.paths.project, mode === 'keep' ? null : ctx.cragSubscription, (requireConfirmation) =>
+      destroy(vm, cfg.paths.project, { requireConfirmation }),
+    )
+  }
+
   const slotBrowserRepo = ctx.slotBrowserRepo
   const openaiApiRepo = ctx.openaiApiRepo
   const panelUsers = ctx.panelUsers
@@ -1838,7 +1946,7 @@ export function createPanelHandler(ctx) {
     }
     const id = value.trim()
     if (id !== previous) {
-      const endpoint = apiEndpointStore.getRaw(id)
+      const endpoint = apiEndpointStore.getRaw(id, { metadataOnly: true })
       if (!endpoint || endpoint.disabled) {
         throw Object.assign(new Error('所选 API 渠道不存在或已停用'), { code: 'api_endpoint_unavailable' })
       }
@@ -1846,10 +1954,29 @@ export function createPanelHandler(ctx) {
     return id
   }
 
+  function keyInventoryVms(ids) {
+    if (!ids) return listVms(cfg.paths.project)
+    if (!ids.length) return []
+    const wanted = new Set(ids)
+    return listVms(cfg.paths.project, null, { include: vm => wanted.has(vm.id) })
+  }
+
   /** Slots a key may be scoped to; a tenant's foreign slots read as missing. */
-  function keyScopeVms(req) {
+  function keyScopeVms(req, ids) {
     const ident = panelIdentity(req)
-    return filterVmsForPanel(listVms(cfg.paths.project), { role: ident.role, userId: req.panelUserId })
+    return filterVmsForPanel(keyInventoryVms(ids), { role: ident.role, userId: req.panelUserId })
+  }
+
+  async function keyOwnerInventory(policy) {
+    const ids = keyEndpointIds(policy)
+    const endpointStore = ids.length ? apiEndpointStore : null
+    const gemini = policy.allowed_gemini_envs?.length ? ctx.geminiOwnersRepo : null
+    const projection = { ownershipFor: ids }
+    const [endpoints, geminiOwnerMap] = await Promise.all([
+      typeof endpointStore?.listRawAsync === 'function' ? endpointStore.listRawAsync(projection) : endpointStore?.listRaw?.(projection),
+      typeof gemini?.ownerMapAsync === 'function' ? gemini.ownerMapAsync() : gemini?.ownerMap?.(),
+    ])
+    return { vms: keyInventoryVms(policy.allowed_vms), endpoints, geminiOwnerMap }
   }
 
   function assertAccountApiScope(scope, previous = null) {
@@ -3550,7 +3677,10 @@ export function createPanelHandler(ctx) {
               200,
               panel.ok(
                 buildOpenaiApiKeyList(
-                  listVms(cfg.paths.project),
+                  listVms(cfg.paths.project, null, {
+                    include: isCodexVm,
+                    select: openaiApiManager?.selectListSlot?.bind(openaiApiManager),
+                  }),
                   openaiApiManager,
                   requestLog?.repo,
                   url.searchParams.get('timezone'),
@@ -4026,17 +4156,6 @@ export function createPanelHandler(ctx) {
                 typeof apiKeyStore.repo.listAsync === 'function'
                   ? await apiKeyStore.repo.listAsync()
                   : apiKeyStore.repo.list()
-              let vmPoolNames = null
-              const getVmPoolNames = async () => {
-                if (vmPoolNames) return vmPoolNames
-                vmPoolNames = new Map()
-                try {
-                  for (const pool of await new VmPoolsRepo(apiKeyStore.db).listAsync()) {
-                    vmPoolNames.set(pool.id, pool.name)
-                  }
-                } catch {}
-                return vmPoolNames
-              }
               rawById = new Map()
               mine = []
               for (const raw of rawList) {
@@ -4045,10 +4164,10 @@ export function createPanelHandler(ctx) {
                 const view = publicKeyView(rec, { reveal: false })
                 if (filterOwner && normalizeOwnerId(view.owner_id) !== filterOwner) continue
                 view.inflight = Math.max(apiKeyStore.inflight?.get?.(rec.id) || 0, liveInflightByKey.get(rec.id) || 0)
-                if (view.vm_pool_id) view.vm_pool_name = (await getVmPoolNames()).get(view.vm_pool_id) || null
                 rawById.set(rec.id, rec)
                 mine.push(view)
               }
+              await labelVmPoolsAsync(apiKeyStore.db, mine, apiKeyStore._pgPool)
             } else {
               const snap =
                 typeof apiKeyStore.snapshotAsync === 'function'
@@ -4112,9 +4231,7 @@ export function createPanelHandler(ctx) {
         if (
           ident.role !== 'admin' &&
           (isMixedOrApiCategory(body?.category) ||
-            String(body?.group_type || '')
-              .trim()
-              .toLowerCase() === 'openai_apikey')
+            normalizeGroupType(body?.group_type) === 'openai_apikey')
         ) {
           return json(res, 403, {
             ok: false,
@@ -4169,12 +4286,7 @@ export function createPanelHandler(ctx) {
           } else if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
             scopeInput.vm_pool_id = body.vm_pool_id
           }
-          if (
-            String(scopeInput.group_type || '')
-              .trim()
-              .toLowerCase() === 'openai_apikey'
-          )
-            scopeInput.vm_pool_id = null
+          if (normalizeGroupType(scopeInput.group_type) === 'openai_apikey') scopeInput.vm_pool_id = null
           const hasPoolBinding = Boolean(
             poolBinding &&
               (poolBinding.pool_binding_mode === 'strict_pool' ||
@@ -4192,7 +4304,7 @@ export function createPanelHandler(ctx) {
             if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
               await assertVmPoolExistsAsync(pools, scope.vm_pool_id)
             } else if (!scope.vm_pool_id && !hasPoolBinding) {
-              assertVmScope(keyScopeVms(req), scope)
+              assertVmScope(keyScopeVms(req, scope.allowed_vms), scope)
             }
           }
           const enforceMultiTierOwnership =
@@ -4218,18 +4330,8 @@ export function createPanelHandler(ctx) {
               { owner_id: policy.owner_id, user_id: input.user_id, permission_tier: policy.permission_tier },
               { ownerRole: ident.role },
             )
-            const [endpointsList, geminiOwnerMap] = await Promise.all([
-              typeof apiEndpointStore?.listRawAsync === 'function'
-                ? apiEndpointStore.listRawAsync()
-                : apiEndpointStore?.listRaw?.() || [],
-              typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
-                ? ctx.geminiOwnersRepo.ownerMapAsync()
-                : ctx.geminiOwnersRepo?.ownerMap?.() || null,
-            ])
             assertKeyResourceOwnership({
-              vms: listVms(cfg.paths.project),
-              endpoints: endpointsList,
-              geminiOwnerMap,
+              ...(await keyOwnerInventory(policy)),
               policy: {
                 ...policy,
                 default_pool_id: poolBinding?.default_pool_id ?? null,
@@ -4344,9 +4446,7 @@ export function createPanelHandler(ctx) {
         if (
           ident.role !== 'admin' &&
           (isMixedOrApiCategory(body?.category) ||
-            String(body?.group_type || '')
-              .trim()
-              .toLowerCase() === 'openai_apikey')
+            normalizeGroupType(body?.group_type) === 'openai_apikey')
         ) {
           return json(res, 403, {
             ok: false,
@@ -4409,12 +4509,7 @@ export function createPanelHandler(ctx) {
           } else if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
             scopeInput.vm_pool_id = body.vm_pool_id
           }
-          if (
-            String(scopeInput.group_type || '')
-              .trim()
-              .toLowerCase() === 'openai_apikey'
-          )
-            scopeInput.vm_pool_id = null
+          if (normalizeGroupType(scopeInput.group_type) === 'openai_apikey') scopeInput.vm_pool_id = null
           const effectiveHasPoolBinding = poolBinding
             ? Boolean(
                 poolBinding.pool_binding_mode === 'strict_pool' ||
@@ -4443,7 +4538,7 @@ export function createPanelHandler(ctx) {
               if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
                 await assertVmPoolExistsAsync(pools, scope.vm_pool_id)
               } else if (!scope.vm_pool_id && !effectiveHasPoolBinding) {
-                assertVmScope(keyScopeVms(req), scope)
+                assertVmScope(keyScopeVms(req, scope.allowed_vms), scope)
               }
             }
             input.group_type = scope.group_type
@@ -4483,18 +4578,8 @@ export function createPanelHandler(ctx) {
                 { owner_id: policy.owner_id, user_id: currentRec?.user_id, permission_tier: policy.permission_tier },
                 { ownerRole: ident.role },
               )
-              const [endpointsList, geminiOwnerMap] = await Promise.all([
-                typeof apiEndpointStore?.listRawAsync === 'function'
-                  ? apiEndpointStore.listRawAsync()
-                  : apiEndpointStore?.listRaw?.() || [],
-                typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
-                  ? ctx.geminiOwnersRepo.ownerMapAsync()
-                  : ctx.geminiOwnersRepo?.ownerMap?.() || null,
-              ])
               assertKeyResourceOwnership({
-                vms: listVms(cfg.paths.project),
-                endpoints: endpointsList,
-                geminiOwnerMap,
+                ...(await keyOwnerInventory(policy)),
                 policy: {
                   ...policy,
                   default_pool_id: poolBinding?.default_pool_id ?? currentRec?.default_pool_id ?? null,
@@ -5183,8 +5268,8 @@ export function createPanelHandler(ctx) {
               ? requestLog.repo.belongsToOwner(requestId, owner_user_id)
               : Boolean(requestLog.getDebug(requestId, { owner_user_id }))
           if (!allowed) {
-          return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
-        }
+            return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
+          }
         }
         const attemptsRepo = typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo
         const liveAttempts =
@@ -5505,21 +5590,15 @@ export function createPanelHandler(ctx) {
         if (await handleSlotInventoryRoute({ req, res, url, json, runner: slotInventoryRunner })) return true
       }
       if (req.method === 'GET' && p === '/api/panel/backups') {
-        const [items, config, nextAutoAt] = await Promise.all([
+        const [items, schedule] = await Promise.all([
           typeof backupService.listAsync === 'function' ? backupService.listAsync() : backupService.list(),
-          typeof backupService.getScheduleAsync === 'function'
-            ? backupService.getScheduleAsync()
-            : backupService.getSchedule(),
-          typeof backupService.nextAutoAtAsync === 'function'
-            ? backupService.nextAutoAtAsync()
-            : backupService.nextAutoAt(),
+          backupScheduleView(backupService),
         ])
         return json(res, 200, {
           ok: true,
           engine: getDbEngine(),
           items,
-          config,
-          next_auto_at: nextAutoAt,
+          ...schedule,
           restoring: backupService.isRestoring,
         })
       }
@@ -5536,19 +5615,7 @@ export function createPanelHandler(ctx) {
         }
       }
       if (req.method === 'GET' && p === '/api/panel/backups/config') {
-        const [config, nextAutoAt] = await Promise.all([
-          typeof backupService.getScheduleAsync === 'function'
-            ? backupService.getScheduleAsync()
-            : backupService.getSchedule(),
-          typeof backupService.nextAutoAtAsync === 'function'
-            ? backupService.nextAutoAtAsync()
-            : backupService.nextAutoAt(),
-        ])
-        return json(res, 200, {
-          ok: true,
-          config,
-          next_auto_at: nextAutoAt,
-        })
+        return json(res, 200, { ok: true, ...(await backupScheduleView(backupService)) })
       }
       if (req.method === 'PUT' && p === '/api/panel/backups/config') {
         const body = await readBody(req, 8192).catch(() => ({}))
@@ -5557,11 +5624,7 @@ export function createPanelHandler(ctx) {
             typeof backupService.updateScheduleAsync === 'function'
               ? await backupService.updateScheduleAsync(body || {})
               : backupService.updateSchedule(body || {})
-          const nextAutoAt =
-            typeof backupService.nextAutoAtAsync === 'function'
-              ? await backupService.nextAutoAtAsync()
-              : backupService.nextAutoAt()
-          return json(res, 200, { ok: true, config, next_auto_at: nextAutoAt })
+          return json(res, 200, { ok: true, ...(await backupScheduleView(backupService, config)) })
         } catch (e) {
           return json(res, 400, { ok: false, error: { message: String(e.message || e), code: e.code } })
         }
@@ -5926,9 +5989,9 @@ export function createPanelHandler(ctx) {
           }
           const filteredItems = built.data.items.filter(matches)
           payload = {
-                ...built,
-                data: {
-                  ...built.data,
+            ...built,
+            data: {
+              ...built.data,
               items: filteredItems,
               total: filteredItems.length,
             },
@@ -6474,16 +6537,16 @@ export function createPanelHandler(ctx) {
             let ccNode = null
             if (downloaded.ccNode?.bytes) {
               ccNode = replaceCcNodeBinary(cfg.paths.project, downloaded.ccNode.bytes)
-            if (!ccNode.ok) {
-              return json(res, 400, { ok: false, error: { code: ccNode.code, message: ccNode.error } })
-            }
+              if (!ccNode.ok) {
+                return json(res, 400, { ok: false, error: { code: ccNode.code, message: ccNode.error } })
+              }
             }
             let cragWritten = null
             if (downloaded.crag?.bytes) {
               cragWritten = replaceCragKernelBinary(cfg.paths.project, downloaded.crag.bytes)
-            if (!cragWritten.ok) {
-              return json(res, 400, { ok: false, error: { code: cragWritten.code, message: cragWritten.error } })
-            }
+              if (!cragWritten.ok) {
+                return json(res, 400, { ok: false, error: { code: cragWritten.code, message: cragWritten.error } })
+              }
             }
             const report = await runKernelSync(syncArgs)
             const release = {
@@ -8167,12 +8230,9 @@ export function createPanelHandler(ctx) {
               }).catch(() => null)
             }
             if (force || vm) {
-              const destroy = ctx.destroySlot || destroySlot
               gone = force
                 ? await forgetNodeSlot(vm, cfg.paths.project, ctx.cragSubscription, ctx.clusterManager)
-                : await teardownSlot(vm, cfg.paths.project, ctx.cragSubscription, (requireConfirmation) =>
-                    destroy(vm, cfg.paths.project, { requireConfirmation }),
-                  )
+                : await teardownPanelSlot(vm)
               if (!gone.ok)
                 return json(res, gone.httpStatus || 409, {
                   ok: false,
@@ -8282,8 +8342,8 @@ export function createPanelHandler(ctx) {
           await codexBrowserLogin?.cancel(id)
           await openaiApiManager?.cancel(id)
           await slotBrowserManager?.close(id)
-                const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
-          const gone = await teardownSlot(prev, mode === 'traits' ? ctx.cragSubscription : null)
+          const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
+          const gone = await teardownPanelSlot(prev, mode)
           if (!gone.ok) {
             return json(res, 500, { ok: false, error: { message: gone.error || 'destroy failed', code: gone.code } })
           }
@@ -8646,20 +8706,20 @@ export function createPanelHandler(ctx) {
         const id = p.split('/')[4]
         const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
         return await withVmLock(vmPath, async () => {
-        if (!fs.existsSync(vmPath)) {
-          return json(res, 404, { ok: false, error: { message: 'vm not found' } })
-        }
-        let vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          if (!fs.existsSync(vmPath)) {
+            return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+          let vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
           const prevPhysicalMachineId = String(vm.fingerprint?.guest_machine_id || '').trim()
-        const generated = assignComputerFingerprint(cfg.paths.project, vm, {
-          taken: takenFingerprintKeys(listVms(cfg.paths.project), { exceptId: id }),
-        })
+          const generated = assignComputerFingerprint(cfg.paths.project, vm, {
+            taken: takenFingerprintKeys(listVms(cfg.paths.project), { exceptId: id }),
+          })
           const physicalMachineId = String(generated.guest_machine_id || prevPhysicalMachineId || '').trim()
-        vm.timezone = generated.timezone
-        vm.locale = generated.locale
-        vm.fingerprint = applyGeneratedFingerprint({}, generated)
+          vm.timezone = generated.timezone
+          vm.locale = generated.locale
+          vm.fingerprint = applyGeneratedFingerprint({}, generated)
           if (physicalMachineId) vm.fingerprint.guest_machine_id = physicalMachineId
-        vm.updated_at = generated.reset_at
+          vm.updated_at = generated.reset_at
           const slotDir = path.join(cfg.paths.project, 'vms', id)
           const homeDir = path.join(slotDir, 'cli-home')
           if (!isCodexVm(vm) && (vm.claude?.account_uuid || vm.claude?.email || vm.machine_profile)) {
@@ -8726,11 +8786,11 @@ export function createPanelHandler(ctx) {
               vmEpoch: vm.slot_epoch,
             })
           }
-        atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          atomicWriteJson(vmPath, vm, { mode: 0o600 })
           if (physicalMachineId) writeGuestMachineIdFile(cfg.paths.project, id, physicalMachineId)
           applyOfficialFingerprintToVm(vmPath, homeDir)
-        try {
-          vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          try {
+            vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
             if (fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
               const tzSync = syncSlotIdentityTimezoneAndPreset(cfg.paths.project, vm, {
                 timezone: vm.timezone,
@@ -8767,8 +8827,8 @@ export function createPanelHandler(ctx) {
                 })
               }
             }
-        } catch {}
-        return json(res, 200, panel.ok({ id, fingerprint: vm.fingerprint }))
+          } catch {}
+          return json(res, 200, panel.ok({ id, fingerprint: vm.fingerprint }))
         })
       }
       // POST /api/panel/vms/:id/fingerprint/reset — Codex unified Linux physical identity reset
@@ -8937,22 +8997,22 @@ export function createPanelHandler(ctx) {
         const id = p.split('/')[4]
         const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
         return await withVmLock(vmPath, async () => {
-        if (!fs.existsSync(vmPath)) {
-          return json(res, 404, { ok: false, error: { message: 'vm not found' } })
-        }
-        const result = applyOfficialFingerprintToVm(vmPath, officialCcHome(cfg.paths.project, id))
-        const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-        return json(
-          res,
-          200,
-          panel.ok({
-            vm_id: id,
-            ...result,
-            identity_source: vm.fingerprint?.identity_source || null,
-            has_official_user: !!vm.fingerprint?.official_user_id,
-            has_official_machine: !!vm.fingerprint?.official_machine_id,
-          }),
-        )
+          if (!fs.existsSync(vmPath)) {
+            return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+          const result = applyOfficialFingerprintToVm(vmPath, officialCcHome(cfg.paths.project, id))
+          const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          return json(
+            res,
+            200,
+            panel.ok({
+              vm_id: id,
+              ...result,
+              identity_source: vm.fingerprint?.identity_source || null,
+              has_official_user: !!vm.fingerprint?.official_user_id,
+              has_official_machine: !!vm.fingerprint?.official_machine_id,
+            }),
+          )
         })
       }
 
@@ -9276,7 +9336,7 @@ export function createPanelHandler(ctx) {
             await codexBrowserLogin?.cancel(id)
             await openaiApiManager?.cancel(id)
             await slotBrowserManager?.close(id)
-            const gone = await teardownSlot(vm, cfg.paths.project, ctx.cragSubscription)
+            const gone = await teardownPanelSlot(vm)
             if (!gone.ok)
               return json(res, 500, { ok: false, error: { code: gone.code, message: gone.error || '重建新特征失败' } })
             slotBrowserRepo?.remove(id)
@@ -10368,7 +10428,7 @@ export function createPanelHandler(ctx) {
         const identity = panelIdentity(req)
         const bindSubscription =
           !req.apiKeyKind && identity.role === 'admin' && !!identity.user && sameOriginPost(req, cfg.base_url)
-        const started = await withVmLock(path.join(cfg.paths.project, 'vms', `${id}.json`), async () => {
+        const started = await withVmPowerChange(path.join(cfg.paths.project, 'vms', `${id}.json`), async () => {
           const result = await (ctx.powerOnSlot || powerOnSlot)({
             projectRoot: cfg.paths.project,
             id,
@@ -10474,7 +10534,7 @@ export function createPanelHandler(ctx) {
       // POST /api/panel/vms/:id/recover — power cycle (stop → start) plus a fresh diagnosis
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/recover$/.test(p)) {
         const id = p.split('/')[4]
-        const recovered = await withVmLock(path.join(cfg.paths.project, 'vms', `${id}.json`), async () => {
+        const recovered = await withVmPowerChange(path.join(cfg.paths.project, 'vms', `${id}.json`), async () => {
           const result = await recoverSlot({
             projectRoot: cfg.paths.project,
             id,
@@ -10518,30 +10578,17 @@ export function createPanelHandler(ctx) {
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/stop$/.test(p)) {
         const id = p.split('/')[4]
         const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
-        return await withVmLock(vmPath, async () => {
-          if (!fs.existsSync(vmPath)) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
-          const initialVm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+        return await withVmPowerChange(vmPath, async () => {
+          const initialVm = getVm(cfg.paths.project, id, { fresh: true, mergeRuntime: false })
+          if (!initialVm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           const halt = await (ctx.kernelPolicyOps?.stopSlot || stopSlot)(initialVm)
           if (!halt.ok) return json(res, 500, { ok: false, error: { message: halt.error || 'runtime stop failed' } })
-          // Re-read latest vm.json after await so hot-path cooldown/credential writes during stop are never clobbered.
-          const vm = fs.existsSync(vmPath) ? JSON.parse(fs.readFileSync(vmPath, 'utf8')) : initialVm
-          vm.status = 'stopped'
-          if ((vm.runtime && typeof vm.runtime === 'object') || (halt.runtime && typeof halt.runtime === 'object')) {
-            vm.runtime = {
-              ...(vm.runtime && typeof vm.runtime === 'object' ? vm.runtime : {}),
-              ...(halt.runtime && typeof halt.runtime === 'object' ? halt.runtime : {}),
-              stopped: true,
-              pid: null,
-              ip: null,
-            }
-          }
-          const prevPending = sanitizeAutoStop(vm.auto_stop)
-          if (prevPending?.state === 'pending') {
-            delete vm.auto_stop
-          }
-          migrateScheduleRecord(vm)
-          applyScheduleOff(vm, true, { reason: 'stopped' })
-          atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          let prevPending
+          const vm = persistStoppedVm(cfg.paths.project, id, halt.runtime, (latest) => {
+            prevPending = sanitizeAutoStop(latest.auto_stop)
+            if (prevPending?.state === 'pending') delete latest.auto_stop
+          })
+          if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           const stopActor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
           const stopProvider = isCodexVm(vm) ? 'openai' : 'anthropic'
           if (prevPending?.state === 'pending') {
@@ -12136,7 +12183,7 @@ export function createPanelHandler(ctx) {
             ok: false,
             error: { type: 'permission_error', code: 'forbidden', message: '仅管理员可查看审核用量' },
           })
-          const repo = new JevUsageRepo()
+        const repo = new JevUsageRepo()
         let page
         try {
           page = repo.list(Object.fromEntries(url.searchParams))
@@ -12544,58 +12591,16 @@ export function createPanelHandler(ctx) {
           password: body.password ?? body.pass,
           ownerUserId: ident.role === 'user' ? req.panelUserId : normalizeOwnerId(body.owner_user_id),
         })
-        let bound = null
-        let worker = null
-        let timezone = null
-        if (bindVmId && result.items?.[0]?.id) {
-          const candidate = proxyPool.bind(result.items[0].id, bindVmId, { dryRun: true })
-          const bind = candidate.ok
-            ? await applyProxyChange(
-                res,
-                candidate.connection_changed ? [bindVmId] : [],
-                () => {
-                  const applied = proxyPool.bind(result.items[0].id, bindVmId)
-                  if (applied.ok) bindVmProxy(cfg.paths.project, bindVmId, proxyPool.getProxyForVm(bindVmId))
-                  return applied
-                },
-                [candidate.proxy.id],
-              )
-            : candidate
+        const proxyId = result.items?.[0]?.id
+        if (bindVmId && proxyId) {
+          const bind = await bindProxyForSlot(res, bindVmId, proxyId)
           if (!bind) return true
           if (bind.ok) {
-            bound = bind.proxy
-            // Before the reload: the worker reads vm.timezone when it starts.
-            timezone = await syncVmTimezoneFromProxy(cfg.paths.project, proxyPool, bindVmId, {
-              proxyId: result.items[0].id,
-            })
-            await syncCodexProxyIdentityAndKernel({
-              cfg,
-              routingConfig: ctx.routingConfig,
-              proxyPool,
-              vmId: bindVmId,
-              proxyId: result.items[0].id,
-              ops: ctx.codexKernelOps,
-            })
-            const vm = getVm(cfg.paths.project, bindVmId)
-            let egress = null
-            if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
-              worker = await reloadSlotReady(getVm(cfg.paths.project, bindVmId), cfg.paths.project, {
-                routing: ctx.routingConfig,
-              })
-              egress = checkSlotEgress(bindVmId, result.items[0].id, {
-                vm: getVm(cfg.paths.project, bindVmId),
-              })
-              if (egress.ok === false) {
-                setScheduleHold(cfg.paths.project, bindVmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
-              } else if (worker.ok) {
-                restoreSchedulableIfReady(bindVmId, { by: 'proxy_rebind' })
-              }
-              probeReloadedProxy(recoveredProxyBinding(vm, worker), [bindVmId])
-            }
-            return json(res, 200, panel.ok({ ...result, bound, worker, timezone, ...(egress ? { egress } : {}) }))
+            const state = await finishProxyBinding(bindVmId, proxyId, 'import')
+            return json(res, 200, panel.ok({ ...result, bound: bind.proxy, ...state }))
           }
         }
-        return json(res, 200, panel.ok({ ...result, bound, worker, timezone }))
+        return json(res, 200, panel.ok({ ...result, bound: null, worker: null, timezone: null }))
       }
       if (req.method === 'POST' && p === '/api/panel/proxies/geo') {
         const body = await readBody(req, 8192).catch(() => ({}))
@@ -12691,14 +12696,14 @@ export function createPanelHandler(ctx) {
         }
         const candidate = proxyPool.update(id, patch, { dryRun: true })
         const result = candidate.ok
-          ? await applyProxyChange(
+          ? await changeSlotBindings(
               res,
               candidate.connection_changed ? candidate.proxy.bound_vm_ids || [] : [],
-              () => {
+              (options) => {
                 const applied = proxyPool.update(id, patch)
-                if (applied.ok && applied.connection_changed) {
-                  for (const vmId of applied.proxy.bound_vm_ids || [])
-                    bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyByIdWithAuth(id))
+                if (applied.ok && applied.connection_changed && applied.proxy.bound_vm_ids?.length) {
+                  const proxy = proxyPool.getProxyByIdWithAuth(id)
+                  for (const vmId of applied.proxy.bound_vm_ids) bindVmProxy(cfg.paths.project, vmId, proxy, options)
                 }
                 return applied
               },
@@ -12732,13 +12737,10 @@ export function createPanelHandler(ctx) {
         // A label is display-only; reloading every bound worker for it would
         // pull live slots out of scheduling for nothing.
         if (!result.connection_changed) return json(res, 200, panel.ok({ proxy: result.proxy, workers: [], egress }))
-        // The pool store is only one of three places the credentials live
-        // (pool -> vms/<id>.json -> worker.json). Without this the edit looks
-        // like it worked while every bound slot keeps dialing the old proxy.
+        // Slot files were updated under the guard. Only the running workers remain.
         const workers = []
         const reloadedVmIds = []
         for (const vmId of result.proxy.bound_vm_ids || []) {
-          bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyByIdWithAuth(id))
           await syncCodexProxyIdentityAndKernel({
             cfg,
             routingConfig: ctx.routingConfig,
@@ -12907,19 +12909,7 @@ export function createPanelHandler(ctx) {
             ok: false,
             error: { type: 'invalid_request_error', code: 'missing_field', message: 'vm_id required', param: 'vm_id' },
           })
-        const candidate = proxyPool.bind(id, vmId, { dryRun: true })
-        const result = candidate.ok
-          ? await applyProxyChange(
-              res,
-              candidate.connection_changed ? [vmId] : [],
-              () => {
-                const applied = proxyPool.bind(id, vmId)
-                if (applied.ok) bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyForVm(vmId))
-                return applied
-              },
-              [candidate.proxy.id],
-            )
-          : candidate
+        const result = await bindProxyForSlot(res, vmId, id)
         if (!result) return true
         if (!result.ok) {
           const message =
@@ -12933,74 +12923,14 @@ export function createPanelHandler(ctx) {
             error: { type: 'invalid_request_error', code: result.error, message, details: result },
           })
         }
-        bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyForVm(vmId))
-        if (egressEnabled() && !isHostCodexSlot(getVm(cfg.paths.project, vmId))) {
-          await ensureProxyEgress(
-            cfg.paths.project,
-            proxyPool.getProxyForVm(vmId) || proxyPool.getProxyByIdWithAuth(id),
-          )
-        }
-        let worker = null
-        // Runs before the reload so the worker starts with the exit node's zone.
-        const timezone = await syncVmTimezoneFromProxy(cfg.paths.project, proxyPool, vmId, { proxyId: id })
-        await syncCodexProxyIdentityAndKernel({
-          cfg,
-          routingConfig: ctx.routingConfig,
-          proxyPool,
-          vmId,
-          proxyId: id,
-          ops: ctx.codexKernelOps,
-        })
-        const vm = getVm(cfg.paths.project, vmId)
-        let egress = null
-        if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
-          worker = await reloadSlotReady(getVm(cfg.paths.project, vmId), cfg.paths.project, {
-            routing: ctx.routingConfig,
-          })
-          egress = checkSlotEgress(vmId, id, { vm: getVm(cfg.paths.project, vmId) })
-          if (egress.ok === false) {
-            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
-          } else if (worker.ok) {
-            restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
-          }
-          probeReloadedProxy(recoveredProxyBinding(vm, worker), [vmId])
-        } else {
-          egress = checkSlotEgress(vmId, id, { vm })
-        }
-        return json(res, 200, panel.ok({ proxy: result.proxy, worker, timezone, egress }))
+        const state = await finishProxyBinding(vmId, id, 'bind')
+        return json(res, 200, panel.ok({ proxy: result.proxy, ...state }))
       }
       if (req.method === 'POST' && /^\/api\/panel\/proxies\/[^/]+\/unbind$/.test(p)) {
         const id = p.split('/')[4]
         const body = await readBody(req, 64 * 1024)
         const vmId = String(body.vm_id || '').trim()
-        const snap =
-          typeof proxyPool.getById === 'function'
-            ? proxyPool.getById(id)
-            : proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
-        const targets = vmId
-          ? [vmId]
-          : snap?.bound_vm_ids?.length
-            ? snap.bound_vm_ids
-            : snap?.bound_vm_id
-              ? [snap.bound_vm_id]
-              : []
-        const affected = targets.filter((target) =>
-          (snap?.bound_vm_ids || (snap?.bound_vm_id ? [snap.bound_vm_id] : [])).includes(target),
-        )
-        const result = await applyProxyChange(
-          res,
-          affected,
-          () => {
-            const applied = proxyPool.unbind(id, vmId || null)
-            if (applied.ok)
-              for (const unboundId of applied.unbound_vm_ids || affected) {
-                bindVmProxy(cfg.paths.project, unboundId, null)
-                markUnschedulable(cfg.paths.project, unboundId, 'proxy_required')
-              }
-            return applied
-          },
-          [id],
-        )
+        const result = await detachProxy(res, id, vmId, false)
         if (!result) return true
         if (!result.ok)
           return json(res, 404, {
@@ -13033,25 +12963,7 @@ export function createPanelHandler(ctx) {
             },
           })
         }
-        const snap =
-          typeof proxyPool.getById === 'function'
-            ? proxyPool.getById(id)
-            : proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
-        const targets = snap?.bound_vm_ids?.length ? snap.bound_vm_ids : snap?.bound_vm_id ? [snap.bound_vm_id] : []
-        const result = await applyProxyChange(
-          res,
-          targets,
-          () => {
-            const applied = proxyPool.remove(id)
-            if (applied.ok)
-              for (const unboundId of targets) {
-                bindVmProxy(cfg.paths.project, unboundId, null)
-                markUnschedulable(cfg.paths.project, unboundId, 'proxy_required')
-              }
-            return applied
-          },
-          [id],
-        )
+        const result = await detachProxy(res, id, null, true)
         if (!result) return true
         if (!result.ok)
           return json(res, 404, {
@@ -13064,59 +12976,16 @@ export function createPanelHandler(ctx) {
       // Auto-allocate proxy for a VM
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/allocate-proxy$/.test(p)) {
         const vmId = p.split('/')[4]
-        const candidate = proxyPool.allocateForVm(vmId, { dryRun: true })
-        const result = candidate
-          ? await applyProxyChange(
-              res,
-              (candidate.bound_vm_ids || []).includes(vmId) ? [] : [vmId],
-              () => {
-                const applied = proxyPool.bind(candidate.id, vmId)
-                if (applied.ok) bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyForVm(vmId))
-                return { proxy: applied.ok ? applied.proxy : null }
-              },
-              [candidate.id],
-            )
-          : { proxy: null }
+        const result = await bindProxyForSlot(res, vmId)
         if (!result) return true
-        const allocated = result.proxy
+        const allocated = result.ok && result.proxy
         if (!allocated)
           return json(res, 409, {
             ok: false,
             error: { type: 'api_error', code: 'no_free_proxy', message: 'No free SOCKS5 in pool' },
           })
-        bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyForVm(vmId))
-        if (egressEnabled() && !isHostCodexSlot(getVm(cfg.paths.project, vmId))) {
-          await ensureProxyEgress(cfg.paths.project, proxyPool.getProxyForVm(vmId))
-        }
-        let worker = null
-        const timezone = await syncVmTimezoneFromProxy(cfg.paths.project, proxyPool, vmId, {
-          proxyId: allocated?.id || null,
-        })
-        await syncCodexProxyIdentityAndKernel({
-          cfg,
-          routingConfig: ctx.routingConfig,
-          proxyPool,
-          vmId,
-          proxyId: allocated?.id || null,
-          ops: ctx.codexKernelOps,
-        })
-        const vm = getVm(cfg.paths.project, vmId)
-        let egress = null
-        if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
-          worker = await reloadSlotReady(getVm(cfg.paths.project, vmId), cfg.paths.project, {
-            routing: ctx.routingConfig,
-          })
-          egress = checkSlotEgress(vmId, allocated?.id || '', { vm: getVm(cfg.paths.project, vmId) })
-          if (egress.ok === false) {
-            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
-          } else if (worker.ok) {
-            restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
-          }
-          probeReloadedProxy(recoveredProxyBinding(vm, worker), [vmId])
-        } else {
-          egress = checkSlotEgress(vmId, allocated?.id || '', { vm })
-        }
-        return json(res, 200, panel.ok({ proxy: allocated, worker, timezone, egress }))
+        const state = await finishProxyBinding(vmId, allocated.id, 'allocate')
+        return json(res, 200, panel.ok({ proxy: allocated, ...state }))
       }
 
       return json(res, 404, {

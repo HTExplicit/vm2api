@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -710,4 +711,51 @@ test('routing patch hot-reloads warmupMonitor and failed panel routing rollback 
   assert.equal(seenConfigs.length, 1)
   assert.equal(seenConfigs[0].enabled, true)
   assert.equal(seenConfigs[0].target_rpm, 45)
+})
+
+test('ecd62a364 warmup counts only qualifying completions in its own slot and time window', () => {
+  const db = fakeDb()
+  const row = fc.record({
+    slot: fc.constantFrom('vm-1', 'vm-2'),
+    offset: fc.integer({ min: -2, max: 2 }),
+    via: fc.constantFrom('codex-siwc', 'siwc-prewarm', 'codex-kernel', null),
+    state: fc.constantFrom('verified', 'started', 'cancelled', 'siwc-prewarm', null, ''),
+    status: fc.constantFrom(null, 199, 200, 201, 299, 300, 399, 429, 500),
+  })
+  try {
+    const add = db.prepare(
+      'INSERT INTO usage_logs (vm_id, created_at, via, final_state, status) VALUES (?, ?, ?, ?, ?)',
+    )
+    fc.assert(
+      fc.property(fc.array(row, { minLength: 1, maxLength: 32 }), (rows) => {
+        db.exec('DELETE FROM usage_logs')
+        const expected = new Map([
+          ['vm-1', 0],
+          ['vm-2', 0],
+        ])
+        for (const { slot, offset, via, state, status } of rows) {
+          add.run(slot, new Date(NOW_MS + offset).toISOString(), via, state, status)
+          if (offset < 0 || status == null || status >= 400 || via === 'siwc-prewarm' || state === 'siwc-prewarm')
+            continue
+          if (via === 'codex-siwc' && state && (state !== 'verified' || status < 200 || status >= 300)) continue
+          expected.set(slot, expected.get(slot) + 1)
+        }
+        for (const [id, count] of expected) assert.equal(successCountSince(db, id, NOW_ISO), count)
+      }),
+      {
+        seed: 1930202,
+        numRuns: 120,
+        examples: [
+          [
+            [
+              { slot: 'vm-1', offset: 0, via: 'codex-siwc', state: 'cancelled', status: 200 },
+              { slot: 'vm-2', offset: 0, via: 'codex-siwc', state: 'verified', status: 200 },
+            ],
+          ],
+        ],
+      },
+    )
+  } finally {
+    db.close()
+  }
 })

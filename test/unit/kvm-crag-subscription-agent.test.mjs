@@ -796,10 +796,14 @@ linuxTest('remote custom-erofs publish re-sends after the grants disappear and c
   assert.equal(ops.length, afterFirst, 'unchanged grants are not re-sent')
 
   const registration = path.join(cragLicenseDirectory(root, vm), 'registration.code')
-  const saved = fs.readFileSync(registration)
-  fs.rmSync(registration)
-  assert.equal(await publishRemoteCustomKvmCragLicense(root, vm, { agentClient }), false)
-  fs.writeFileSync(registration, saved, { mode: 0o600 })
+  // Restore the same inode and owner, including when tests run as root.
+  const saved = registration + '.held'
+  fs.renameSync(registration, saved)
+  try {
+    assert.equal(await publishRemoteCustomKvmCragLicense(root, vm, { agentClient }), false)
+  } finally {
+    fs.renameSync(saved, registration)
+  }
   assert.equal(await publishRemoteCustomKvmCragLicense(root, vm, { agentClient }), true)
   assert.ok(ops.length > afterFirst, 'a guest that lost the grants in between must get them again')
 })

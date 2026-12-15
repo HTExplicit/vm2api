@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
+import { makeTestProxyPool } from '../lib/proxy-pool.mjs'
 import { resolveSlotOAuthProxy } from '../../src/lib/vm/proxy-resolve.mjs'
 import { hostProxyUrlForVm } from '../../src/lib/vm/slot-host.mjs'
 import { prepareSlotOAuth, runGuestOAuthAuthService } from '../../src/lib/oauth/guest-oauth-helper.mjs'
@@ -26,10 +26,9 @@ function seedVm(vm) {
   return root
 }
 
-function poolWith(lines) {
-  const pool = new ProxyPool({ dataDir: tmpDir() })
+async function poolWith(t, lines) {
+  const pool = await makeTestProxyPool(t)
   pool.importLines(lines)
-  pool.stopScheduler()
   return pool
 }
 
@@ -63,8 +62,8 @@ async function exchangeVia(root, vm, proxyPool) {
   return inputs.at(-1)
 }
 
-test('a pool reallocation inside the VM record decides the exchange exit', async () => {
-  const pool = poolWith('socks5://a:pa@10.0.0.1:1080\nsocks5://b:pb@10.0.0.2:1080')
+test('a pool reallocation inside the VM record decides the exchange exit', async (t) => {
+  const pool = await poolWith(t, 'socks5://a:pa@10.0.0.1:1080\nsocks5://b:pb@10.0.0.2:1080')
   const [first, second] = pool.snapshot().proxies.map((p) => p.id)
   // The VM record keeps the proxy it was bound to when it was written.
   const vm = { id: 'vm-realloc', runtime: { type: 'docker' }, proxy: { id: first, host: '10.0.0.1', port: 1080 } }
@@ -78,8 +77,8 @@ test('a pool reallocation inside the VM record decides the exchange exit', async
   assert.equal((await exchangeVia(root, vm, pool)).proxy_url, 'socks5h://b:pb@10.0.0.2:1080')
 })
 
-test('a disabled pool row refuses the exchange before any request leaves', async () => {
-  const pool = poolWith('socks5://10.0.0.3:1080')
+test('a disabled pool row refuses the exchange before any request leaves', async (t) => {
+  const pool = await poolWith(t, 'socks5://10.0.0.3:1080')
   const id = pool.snapshot().proxies[0].id
   const vm = { id: 'vm-dead', runtime: { type: 'docker' }, proxy: { id, host: '10.0.0.3', port: 1080 } }
   const root = seedVm(vm)
@@ -132,10 +131,10 @@ test('a native node exchanges through the resolved exit, never the caller payloa
   assert.equal(inputs.at(-1).proxy_url, 'socks5h://10.0.0.9:1080')
 })
 
-test('guest execution stays on the transparent network even when an exit resolves', async () => {
+test('guest execution stays on the transparent network even when an exit resolves', async (t) => {
   const inputs = []
   const vm = { id: 'vm-guest', runtime: { type: 'docker' }, proxy: { id: 'px-g', host: '10.0.0.4', port: 1080 } }
-  const pool = poolWith('socks5://10.0.0.4:1080')
+  const pool = await poolWith(t, 'socks5://10.0.0.4:1080')
   const credential = await runGuestOAuthAuthService(
     { operation: 'exchange_code', code: 'fixture-code', code_verifier: 'fixture-verifier' },
     {
@@ -176,7 +175,7 @@ test('without a pool the resolved exit is what hostProxyUrlForVm gives', () => {
 
 test('an authorize session proxy snapshot never decides the exchange', async (t) => {
   t.after(resetAuthUrlSessions)
-  const pool = poolWith('socks5://a:pa@10.0.0.5:1080\nsocks5://b:pb@10.0.0.6:1080')
+  const pool = await poolWith(t, 'socks5://a:pa@10.0.0.5:1080\nsocks5://b:pb@10.0.0.6:1080')
   const [first, second] = pool.snapshot().proxies.map((p) => p.id)
   const vm = { id: 'vm-session', runtime: { type: 'docker' }, proxy: { id: first, host: '10.0.0.5', port: 1080 } }
   const root = seedVm(vm)
@@ -222,7 +221,7 @@ function codexCallbackFor(generated) {
 
 test('Codex exchanges on the control plane through the exit resolved now', async (t) => {
   t.after(resetCodexAuthUrlSessions)
-  const pool = poolWith('socks5://a:pa@10.0.0.7:1080\nsocks5://b:pb@10.0.0.8:1080')
+  const pool = await poolWith(t, 'socks5://a:pa@10.0.0.7:1080\nsocks5://b:pb@10.0.0.8:1080')
   const [first, second] = pool.snapshot().proxies.map((p) => p.id)
   const vm = {
     id: 'vm-codex',
@@ -254,7 +253,7 @@ test('Codex exchanges on the control plane through the exit resolved now', async
 
 test('Codex refuses the exchange when the pool row is unusable', async (t) => {
   t.after(resetCodexAuthUrlSessions)
-  const pool = poolWith('socks5://10.0.0.9:1080')
+  const pool = await poolWith(t, 'socks5://10.0.0.9:1080')
   const id = pool.snapshot().proxies[0].id
   const vm = {
     id: 'vm-codex-dead',

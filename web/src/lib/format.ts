@@ -149,3 +149,12 @@ export function fmtBytes(n: unknown): string {
   }
   return `${value.toFixed(value >= 10 || i === 0 ? 0 : 1)}${units[i]}`
 }
+
+/** Format an address for display; a port on an IPv6 literal follows the closing bracket. */
+export function formatHostPort(
+  host: string,
+  port?: number | string | null
+): string {
+  const name = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+  return port == null ? name : `${name}:${port}`
+}

@@ -1,9 +1,10 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
+import fc from 'fast-check'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { RequestResponseModelDisplay } from './log-cells'
 import { SummaryTab } from './log-detail/summary-tab'
-import { statusBadgeLabel } from './log-display'
+import { resolveModelAuditDisplay, statusBadgeLabel } from './log-display'
 
 const historicalRow: UsageLogRow = {
   id: 'old-log',
@@ -79,6 +80,162 @@ function cell(overrides: Partial<UsageLogRow> = {}) {
 }
 
 describe('requested and returned model display', () => {
+  it('only conflicting explicit tiers on the same Gemini base produce a difference, and an unnamed observation stays unknown', () => {
+    const tier = fc.constantFrom(null, 'low', 'high', 'ultra', 'xhigh')
+    fc.assert(
+      fc.property(
+        tier,
+        tier,
+        fc.boolean(),
+        fc.boolean(),
+        (left, right, pathPrefix, suffix) => {
+          const name = (effort: string | null, paren: boolean) => {
+            const base = (pathPrefix ? 'models/' : '') + 'gemini-fixture'
+            return (
+              base + (effort ? (paren ? '(' + effort + ')' : '-' + effort) : '')
+            )
+          }
+          const sent = name(left, suffix),
+            received = name(right, !suffix)
+          const canonical = (value: string) =>
+            value === 'ultra' ? 'xhigh' : value
+          const differs = Boolean(
+            left && right && canonical(left) !== canonical(right)
+          )
+          for (const missing of [null, '/', 'models/[1m]', ' ']) {
+            expect(
+              resolveModelAuditDisplay({
+                originalModel: missing,
+                model: sent,
+                sentModel: sent,
+                actualResponseModel: received,
+              })
+            ).toEqual({ hasRedirect: false, hasActualMismatch: differs })
+            expect(
+              resolveModelAuditDisplay({
+                originalModel: sent,
+                model: received,
+                sentModel: missing,
+                actualResponseModel: received,
+              })
+            ).toEqual({ hasRedirect: differs, hasActualMismatch: false })
+          }
+        }
+      ),
+      {
+        seed: 14507,
+        numRuns: 50,
+        examples: [
+          ['ultra', 'xhigh', true, true],
+          ['high', 'ultra', false, false],
+        ],
+      }
+    )
+  })
+
+  it('keeps the request label independent of the sole upstream-return observation', () => {
+    const name = fc.option(
+      fc.constantFrom(
+        'client-alias',
+        'routed',
+        'sent-only',
+        'observed',
+        '同名',
+        ''
+      ),
+      { nil: null }
+    )
+    fc.assert(
+      fc.property(
+        name,
+        name,
+        name,
+        name,
+        (originalModel, model, sentModel, actualResponseModel) => {
+          const row = {
+            ...historicalRow,
+            originalModel,
+            model,
+            sentModel,
+            actualResponseModel,
+          }
+          const text = cell(row).replace(/<[^>]+>/g, '')
+          expect(
+            text.endsWith(
+              `请求：${originalModel ?? model ?? '未知'}上游返回：${actualResponseModel ?? '未知'}`
+            )
+          ).toBe(true)
+          expect(text).not.toContain('发送：')
+          const detail = renderToStaticMarkup(
+            <SummaryTab row={row} scrollToRedirect={false} />
+          )
+            .replace(/<[^>]+>/g, '')
+            .replace(/\s+/g, '')
+          expect(detail).toContain(
+            `请求模型${originalModel ?? '未知'}发送模型${sentModel ?? '未知'}上游返回模型${actualResponseModel ?? '未知'}`
+          )
+        }
+      ),
+      {
+        seed: 14505,
+        numRuns: 48,
+        examples: [
+          [null, 'routed', 'sent-only', null],
+          ['同名', 'routed', '同名', '同名'],
+        ],
+      }
+    )
+  })
+
+  it('fork 7197e378a never substitutes a sent model for the returned observation', () => {
+    fc.assert(
+      fc.property(fc.nat(9999), fc.boolean(), (n, returned) => {
+        const actual = returned ? 'observed-' + n : null
+        const html = cell({
+          originalModel: 'asked-' + n,
+          model: 'routed-' + n,
+          sentModel: 'sent-' + n,
+          actualResponseModel: actual,
+        })
+        const text = html.replace(/<[^>]+>/g, '')
+        expect(text).not.toContain('sent-' + n)
+        expect(text).toContain(actual ?? '未知')
+      }),
+      {
+        seed: 14821,
+        numRuns: 20,
+        examples: [
+          [0, false],
+          [1, true],
+        ],
+      }
+    )
+  })
+
+  it('fork ef5fe8991 keeps the request and returned models visible as independent observations', () => {
+    fc.assert(
+      fc.property(fc.nat(9999), fc.boolean(), (n, legacy) => {
+        const row = {
+          originalModel: legacy ? null : 'asked-' + n,
+          model: 'routed-' + n,
+          sentModel: 'sent-' + n,
+          actualResponseModel: 'observed-' + n,
+        }
+        const text = cell(row).replace(/<[^>]+>/g, '')
+        expect(text).toContain('请求：' + (row.originalModel ?? row.model))
+        expect(text).toContain('上游返回：' + row.actualResponseModel)
+      }),
+      {
+        seed: 14822,
+        numRuns: 20,
+        examples: [
+          [0, false],
+          [1, true],
+        ],
+      }
+    )
+  })
+
   it.each([
     ['codex-siwc', 200, 'verified', 'SIWC'],
     ['codex-siwc', 400, 'rejected', 'SIWC'],

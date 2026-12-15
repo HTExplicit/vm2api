@@ -11,7 +11,6 @@ import { api, isApiError, panelFetch } from '@/lib/api'
 import { hasSession } from '@/lib/session'
 import { parseSseFrames } from '@/features/vm/use-pool-seat-stream'
 import {
-  defaultSessionQueueTimeoutMs,
   defaultSystemPromptModeForProvider,
   isPromptLockedProvider,
   normalizeIntraTierStrategy,
@@ -84,9 +83,10 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     session_queue_max: Number(
       raw.session_queue_max ?? POOL_LOCKED_DEFAULTS.session_queue_max
     ),
-    session_queue_timeout_ms: Number(
-      raw.session_queue_timeout_ms ?? defaultSessionQueueTimeoutMs(provider_scope)
-    ),
+    session_queue_timeout_ms:
+      raw.session_queue_timeout_ms == null
+        ? undefined
+        : Number(raw.session_queue_timeout_ms),
     queue_wait_ms: Number(
       raw.queue_wait_ms ?? POOL_LOCKED_DEFAULTS.queue_wait_ms
     ),

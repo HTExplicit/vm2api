@@ -208,17 +208,9 @@ async function main() {
       if (!report.ok || Number(report.summary?.failed || 0) > 0) process.exit(1)
       process.exit(0)
     }
-    const refreshed = await refreshFleetKernels(
-      root,
-      vms.map((vm) => ({
-        ...vm,
-        node_platform: vm.node_platform || nodes.find((node) => node.id === vm.node_id)?.platform,
-      })),
-      {
-        api: async (method, endpoint, body) =>
-          dataOf(endpoint, await call(key, method, endpoint, body, SYNC_TIMEOUT_MS)),
-      },
-    )
+    const refreshed = await refreshFleetKernels(root, vms, {
+      api: async (method, endpoint, body) => dataOf(endpoint, await call(key, method, endpoint, body, SYNC_TIMEOUT_MS)),
+    })
     const kernels = summarizeKernelSync(refreshed)
     const nativeNodes = new Set(nodes.filter((node) => node.platform === 'darwin').map((node) => node.id))
     const ids = vms.filter((vm) => vm.family === 'claude' && !nativeNodes.has(vm.node_id)).map((vm) => vm.id)

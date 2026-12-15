@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import pg from 'pg'
 import { startGateway, api } from '../harness.mjs'
 
@@ -168,26 +167,16 @@ test('deleting a tenant reclaims its assigned VM in the runtime file and SQLite 
     assert.equal(vm.owner_user_id, null)
     assert.equal(vm.origin, 'platform')
     assert.equal(vm.schedulable, true)
-    if (gw.dbEngine === 'postgres') {
-      const client = new pg.Client({ connectionString: gw.pgUrl })
-      await client.connect()
-      try {
-        const res = await client.query('SELECT owner_user_id, origin FROM vms WHERE id = $1', [vm.id])
-        const row = res.rows[0]
-        assert.equal(row.owner_user_id, null)
-        assert.equal(row.origin, 'platform')
-      } finally {
-        await client.end()
-      }
-    } else {
-      const db = new DatabaseSync(path.join(gw.project, 'data', 'kin.db'), { readOnly: true })
-      try {
-        const row = db.prepare('SELECT owner_user_id, origin FROM vms WHERE id = ?').get(vm.id)
-        assert.equal(row.owner_user_id, null)
-        assert.equal(row.origin, 'platform')
-      } finally {
-        db.close()
-      }
+    assert.equal(gw.dbEngine, 'postgres')
+    const client = new pg.Client({ connectionString: gw.pgUrl })
+    await client.connect()
+    try {
+      const res = await client.query('SELECT owner_user_id, origin FROM vms WHERE id = $1', [vm.id])
+      const row = res.rows[0]
+      assert.equal(row.owner_user_id, null)
+      assert.equal(row.origin, 'platform')
+    } finally {
+      await client.end()
     }
     assert.equal((await panel(gw, 'GET', '/api/panel/me', { cookie: session.cookie })).status, 401)
   } finally {
@@ -267,16 +256,8 @@ test('proxy DNS URLs remain admin-only in list and config responses', async () =
       assert.equal(reader.status, 200)
       for (const route of ['/api/panel/proxies', '/api/panel/proxies/config']) {
         const response = await panel(gw, 'GET', route, { cookie: reader.cookie })
-        if (role === 'super') {
-          assert.equal(response.status, 403, response.text)
-          assert.equal(response.text.includes('private-doh-token'), false)
-          continue
-        }
-        assert.equal(response.status, 200, response.text)
-        const data = response.json.data || response.json
-        const config = route.endsWith('/config') ? data : data.config
-        assert.equal(Object.hasOwn(config, 'dns_primary'), false)
-        assert.equal(config.disconnect_on_error, true)
+        assert.equal(response.status, 403, response.text)
+        assert.equal(response.json.error.code, 'forbidden')
         assert.equal(response.text.includes('private-doh-token'), false)
       }
     }

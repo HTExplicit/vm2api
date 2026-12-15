@@ -174,7 +174,7 @@ test('verifyOfficialClaudeLightManifest verifies CRAG-OFFICIAL-CLAUDE-V1 Ed25519
 })
 
 unixTest(
-  'seedInitialClaudeVersion (2.1.321) + 4-gate fail-closed shadow canary + atomic A/B + lock-protected prune + rollback',
+  'seedInitialClaudeVersion + 4-gate fail-closed shadow canary + atomic A/B + lock-protected prune + rollback',
   async (t) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-updater-e2e-'))
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
@@ -182,27 +182,28 @@ unixTest(
     const storeRoot = path.join(tmp, 'store')
     const keys = crypto.generateKeyPairSync('ed25519')
 
-    // 1. Seed initial 2.1.321
-    const bin321 = path.join(tmp, 'src-2.1.321')
-    const bytes321 = makeSyntheticElf({ tag: 'claude-2.1.321', glibcSymbols: ['GLIBC_2.26'] })
-    fs.writeFileSync(bin321, bytes321)
-    const signed321 = makeSignedLightManifest({ version: INITIAL_CLAUDE_VERSION, bytes: bytes321, keys })
+    const initialTarget = 'versions/' + INITIAL_CLAUDE_VERSION + '/claude'
+    // 1. Seed the configured version
+    const initialBin = path.join(tmp, 'initial-claude')
+    const initialBytes = makeSyntheticElf({ tag: 'claude-' + INITIAL_CLAUDE_VERSION, glibcSymbols: ['GLIBC_2.26'] })
+    fs.writeFileSync(initialBin, initialBytes)
+    const initialManifest = makeSignedLightManifest({ version: INITIAL_CLAUDE_VERSION, bytes: initialBytes, keys })
     const seeded = seedInitialClaudeVersion({
       storeRoot,
-      sourceBinaryPath: bin321,
-      manifest: signed321.manifest,
-      issuerPublicKeyPem: signed321.pubPem,
-      expectedIssuerPublicKeyId: signed321.issuerPublicKeyId,
-      wireProfile: { schema_version: 2, probe_mode: 'tui', elf_sha256: signed321.sha256 },
+      sourceBinaryPath: initialBin,
+      manifest: initialManifest.manifest,
+      issuerPublicKeyPem: initialManifest.pubPem,
+      expectedIssuerPublicKeyId: initialManifest.issuerPublicKeyId,
+      wireProfile: { schema_version: 2, probe_mode: 'tui', elf_sha256: initialManifest.sha256 },
     })
     assert.equal(seeded.ok, true)
-    assert.equal(seeded.version, '2.1.321')
-    assert.equal(seeded.currentTarget, 'versions/2.1.321/claude')
+    assert.equal(seeded.version, INITIAL_CLAUDE_VERSION)
+    assert.equal(seeded.currentTarget, initialTarget)
     assert.equal(fs.statSync(seeded.binaryPath).mode & 0o777, 0o555)
-    assert.equal(fs.readlinkSync(storePaths(storeRoot).currentLink), 'versions/2.1.321/claude')
+    assert.equal(fs.readlinkSync(storePaths(storeRoot).currentLink), initialTarget)
 
     // 2. Fail-closed shadow canary checks: each of the 4 gates (including real WireProfile v2 fields)
-    //    must block upgrade & keep 2.1.321 active
+    //    must block upgrade & keep the initial version active
     const bin220 = path.join(tmp, 'src-2.2.0')
     const bytes220 = makeSyntheticElf({ tag: 'claude-2.2.0', glibcSymbols: ['GLIBC_2.26'] })
     fs.writeFileSync(bin220, bytes220)
@@ -243,15 +244,15 @@ unixTest(
       assert.equal(failed.ok, false)
       assert.equal(failed.code, 'shadow_canary_failed')
       assert.ok(failed.failedGates.includes(expectedGate), `expected ${expectedGate}, got ${failed.failedGates}`)
-      assert.equal(fs.readlinkSync(storePaths(storeRoot).currentLink), 'versions/2.1.321/claude')
+      assert.equal(fs.readlinkSync(storePaths(storeRoot).currentLink), initialTarget)
       assert.equal(fs.readdirSync(storePaths(storeRoot).stagingDir).length, 0, 'staging must be cleaned on failure')
     }
 
-    // 3. Acquire an active process lock on 2.1.321 so pruning can never delete its in-use inode
-    const lock321 = acquireVersionLock(storeRoot, '2.1.321', { pid: 90001 })
+    // 3. Acquire an active process lock on the initial version so pruning can never delete its in-use inode
+    const initialLock = acquireVersionLock(storeRoot, INITIAL_CLAUDE_VERSION, { pid: 90001 })
     const isAlive = (pid) => pid === 90001
 
-    // 4. Successful A -> B upgrade (2.1.321 -> 2.2.0)
+    // 4. Successful A -> B upgrade to 2.2.0
     const up220 = await upgradeClaudeStore({
       storeRoot,
       sourceBinaryPath: bin220,
@@ -263,13 +264,13 @@ unixTest(
       isProcessAlive: isAlive,
     })
     assert.equal(up220.ok, true)
-    assert.equal(up220.fromVersion, '2.1.321')
+    assert.equal(up220.fromVersion, INITIAL_CLAUDE_VERSION)
     assert.equal(up220.toVersion, '2.2.0')
     assert.equal(fs.readlinkSync(storePaths(storeRoot).currentLink), 'versions/2.2.0/claude')
-    assert.equal(fs.readlinkSync(storePaths(storeRoot).previousLink), 'versions/2.1.321/claude')
+    assert.equal(fs.readlinkSync(storePaths(storeRoot).previousLink), initialTarget)
     assert.equal(fs.statSync(up220.profilePath).mode & 0o777, 0o444)
 
-    // 5. Upgrade again (2.2.0 -> 2.3.0) with retainVersions=2: 2.1.321 is locked so it MUST NOT be deleted
+    // 5. Upgrade again (2.2.0 -> 2.3.0) with retainVersions=2: the initial version is locked so it MUST NOT be deleted
     const bin230 = path.join(tmp, 'src-2.3.0')
     const bytes230 = makeSyntheticElf({ tag: 'claude-2.3.0', glibcSymbols: ['GLIBC_2.26'] })
     fs.writeFileSync(bin230, bytes230)
@@ -285,14 +286,14 @@ unixTest(
       isProcessAlive: isAlive,
     })
     assert.equal(up230.ok, true)
-    assert.equal(fs.existsSync(path.join(storePaths(storeRoot).versionsDir, '2.1.321', 'claude')), true)
-    assert.ok(up230.pruned.locked.includes('2.1.321'))
+    assert.equal(fs.existsSync(path.join(storePaths(storeRoot).versionsDir, INITIAL_CLAUDE_VERSION, 'claude')), true)
+    assert.ok(up230.pruned.locked.includes(INITIAL_CLAUDE_VERSION))
 
-    // Once the lock is released, pruning retires 2.1.321 while preserving current (2.3.0) and previous (2.2.0)
-    releaseVersionLock(lock321)
+    // Once the lock is released, pruning retires the initial version while preserving current (2.3.0) and previous (2.2.0)
+    releaseVersionLock(initialLock)
     const prunedAfterRelease = pruneUnusedVersions(storeRoot, { retainCount: 2, isProcessAlive: () => false })
-    assert.deepEqual(prunedAfterRelease.removed, ['2.1.321'])
-    assert.equal(fs.existsSync(path.join(storePaths(storeRoot).versionsDir, '2.1.321', 'claude')), false)
+    assert.deepEqual(prunedAfterRelease.removed, [INITIAL_CLAUDE_VERSION])
+    assert.equal(fs.existsSync(path.join(storePaths(storeRoot).versionsDir, INITIAL_CLAUDE_VERSION, 'claude')), false)
 
     // 6. One-click atomic rollback (2.3.0 -> 2.2.0)
     const rolled = rollbackClaudeStore(storeRoot)

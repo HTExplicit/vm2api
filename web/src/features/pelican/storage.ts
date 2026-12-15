@@ -23,56 +23,39 @@ function openDatabase(): Promise<IDBDatabase> {
   return database
 }
 
+async function transact<T>(
+  mode: IDBTransactionMode,
+  operation: (store: IDBObjectStore) => IDBRequest<T>
+): Promise<T> {
+  const db = await openDatabase()
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction('batches', mode)
+    const request = operation(transaction.objectStore('batches'))
+    transaction.oncomplete = () => resolve(request.result)
+    transaction.onabort = () => reject(transaction.error)
+  })
+}
+
 export async function loadPelicanBatches(
   scope: string
 ): Promise<PelicanBatch[]> {
-  const db = await openDatabase()
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction('batches', 'readonly')
-    const request = transaction
-      .objectStore('batches')
-      .index('scope')
-      .getAll(scope)
-    transaction.oncomplete = () => {
-      const rows = request.result as StoredBatch[]
-      resolve(
-        rows.map((row) => row.batch).sort((a, b) => b.createdAt - a.createdAt)
-      )
-    }
-    transaction.onabort = () => reject(transaction.error)
-  })
+  const rows = await transact<StoredBatch[]>('readonly', (store) =>
+    store.index('scope').getAll(scope)
+  )
+  return rows.map((row) => row.batch).sort((a, b) => b.createdAt - a.createdAt)
 }
 
 export async function savePelicanBatch(
   scope: string,
   batch: PelicanBatch
 ): Promise<void> {
-  const db = await openDatabase()
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction('batches', 'readwrite')
-    transaction
-      .objectStore('batches')
-      .put({ scope, id: batch.id, batch } satisfies StoredBatch)
-    transaction.oncomplete = () => resolve()
-    transaction.onabort = () => reject(transaction.error)
-  })
+  await transact('readwrite', (store) =>
+    store.put({ scope, id: batch.id, batch } satisfies StoredBatch)
+  )
 }
 
 export async function clearPelicanBatches(scope: string): Promise<void> {
-  const db = await openDatabase()
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction('batches', 'readwrite')
-    const request = transaction
-      .objectStore('batches')
-      .index('scope')
-      .openCursor(scope)
-    request.onsuccess = () => {
-      const cursor = request.result
-      if (!cursor) return
-      cursor.delete()
-      cursor.continue()
-    }
-    transaction.oncomplete = () => resolve()
-    transaction.onabort = () => reject(transaction.error)
-  })
+  // [scope, id] sorts after [scope] and before the next possible scope string.
+  const range = IDBKeyRange.bound([scope], [scope + '\0'], false, true)
+  await transact('readwrite', (store) => store.delete(range))
 }

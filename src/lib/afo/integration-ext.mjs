@@ -9,9 +9,8 @@
 import path from 'node:path'
 import { attachSupplierFields, parseSupplierTagInput } from './supplier-tags.mjs'
 import { canBindProxyToVm, normalizeOwnerId, assignOriginForOwner, VM_ORIGIN } from '../admin/resource-owner.mjs'
-import { isValidVmId, withVmLock } from '../vm/vm-file.mjs'
-import { getVm, listVms, patchVmRecord, persistVmOwner, summarizeVm } from '../vm/vm-registry.mjs'
-import { applyScheduleOff, migrateScheduleRecord } from '../pool/schedule-state.mjs'
+import { isValidVmId, withVmLock, withVmPowerChange } from '../vm/vm-file.mjs'
+import { getVm, listVms, patchVmRecord, persistStoppedVm, persistVmOwner, summarizeVm } from '../vm/vm-registry.mjs'
 import { stopSlot } from '../vm/slot-runtime.mjs'
 import { powerOnSlot } from '../vm/slot-recovery.mjs'
 import { releaseKernelInstallSafetyHold } from '../vm/kernel-install.mjs'
@@ -616,7 +615,7 @@ export async function handleAfoPanelRoute(
       return true
     }
     const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
-    return await withVmLock(vmPath, async () => {
+    return await withVmPowerChange(vmPath, async () => {
       const existing = getVm(cfg.paths.project, id)
       if (!existing) {
         json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
@@ -630,23 +629,10 @@ export async function handleAfoPanelRoute(
         })
         return true
       }
-      patchVmRecord(cfg.paths.project, id, (record) => {
-        record.status = 'stopped'
-        if (
-          (record.runtime && typeof record.runtime === 'object') ||
-          (halt.runtime && typeof halt.runtime === 'object')
-        ) {
-          record.runtime = {
-            ...(record.runtime && typeof record.runtime === 'object' ? record.runtime : {}),
-            ...(halt.runtime && typeof halt.runtime === 'object' ? halt.runtime : {}),
-            stopped: true,
-            pid: null,
-            ip: null,
-          }
-        }
-        migrateScheduleRecord(record)
-        applyScheduleOff(record, true, { reason: 'stopped' })
-      })
+      if (!persistStoppedVm(cfg.paths.project, id, halt.runtime)) {
+        json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
+        return true
+      }
 
       const afoCfg = backendModeStore.getConfig()
       const started = await powerOnSlotImpl({

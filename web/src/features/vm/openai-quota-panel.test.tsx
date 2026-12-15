@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import type { Vm } from '@/types/panel-vm'
+import fc from 'fast-check'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -13,6 +14,7 @@ import {
 } from './openai-credits'
 import { OpenaiQuotaActions } from './openai-quota-actions'
 import { OpenaiQuotaPanel } from './openai-quota-panel'
+import { vmWindows } from './vm-rack-model'
 
 const mocks = vi.hoisted(() => ({
   mutations: [] as Array<{
@@ -289,6 +291,55 @@ describe('OpenAI 24h window rendering (#1744)', () => {
     expect(html).toContain('24h 重置')
     expect(html).not.toContain('5 小时已用')
     expect(html).not.toContain('7 天已用')
+  })
+
+  it('uses the same observed period and reading in the rack and detail meters during a refresh', () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(45, 120, 1440),
+        fc.option(fc.integer({ min: 0, max: 100 }), { nil: null }),
+        fc.integer({ min: 0, max: 100 }),
+        fc.boolean(),
+        (minutes, current, previous, knownLayout) => {
+          const id = minutes === 45 ? '45m' : minutes === 120 ? '2h' : '24h'
+          const reset = new Date(NOW + minutes * 60_000).toISOString()
+          const row = {
+            id,
+            label: id,
+            window_minutes: minutes,
+            reset_at: reset,
+          }
+          const vm = makeVm({
+            codex_usage: {
+              pending_refresh: true,
+              windows: knownLayout ? [{ ...row, used_percent: current }] : [],
+              last_success: { windows: [{ ...row, used_percent: previous }] },
+            },
+          })
+          const original = structuredClone(vm)
+          const expected = knownLayout ? (current ?? previous) : previous
+          expect(vmWindows(vm).map((w) => [w.key, w.pct, w.reset])).toEqual([
+            [id, expected, reset],
+          ])
+          const html = renderToStaticMarkup(
+            <OpenaiQuotaPanel vm={vm} u5={0} u7={0} now={NOW} />
+          )
+          expect(html).toContain(id + ' 重置')
+          expect(html).toContain('>' + expected + '%<')
+          expect(html).not.toContain('7 天已用')
+          expect(vm).toEqual(original)
+        }
+      ),
+      {
+        seed: 1262606,
+        numRuns: 32,
+        examples: [
+          [1440, null, 73, true],
+          [120, 0, 100, true],
+          [45, null, 8, false],
+        ],
+      }
+    )
   })
 
   it('formats 24h window in refresh toast from windows payload', () => {

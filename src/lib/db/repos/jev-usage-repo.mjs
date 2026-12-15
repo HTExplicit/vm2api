@@ -1,5 +1,5 @@
 import { getDb, withTransaction } from '../database.mjs'
-import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
+import { resolveRepoPgPool, withPgTransaction } from '../pg/repo-helper.mjs'
 import { recordJevUsageDropped, recordJevUsageStorageError, shanghaiUsageDay } from '../../protocol/jev-usage.mjs'
 
 const FIELDS = [
@@ -199,18 +199,34 @@ export class JevUsageRepo {
     this._timer = null
   }
 
+  #head = 0
+
+  #countDrops(count) {
+    this.droppedEvents += count
+    recordJevUsageDropped(count)
+    recordJevUsageStorageError(count)
+  }
+
+  #orderedQueue() {
+    // At capacity, overwrite the oldest entry in place. Rotate only when a batch needs FIFO order.
+    if (this.#head) {
+      this._queue = this._queue.slice(this.#head).concat(this._queue.slice(0, this.#head))
+      this.#head = 0
+    }
+    return this._queue
+  }
+
   record(event) {
-    const pool = this._resolvePgPool()
-    if (pool) {
-      if (this._queue.length >= this._maxPending) {
-        this._queue.shift()
-        this.droppedEvents += 1
-        recordJevUsageDropped(1)
-        recordJevUsageStorageError(1)
+    if (this._resolvePgPool()) {
+      if (this._queue.length < this._maxPending) this._queue.push(event)
+      else {
+        this._queue[this.#head] = event
+        this.#head = (this.#head + 1) % this._maxPending
+        this.#countDrops(1)
       }
-      this._queue.push(event)
+      // The writer drains arrivals too. Do not retain one waiter per event while PG is stalled.
+      if (this._flushPromise) return
       if (this._queue.length >= this._batchSize) {
-        this._clearFlushTimer()
         this.flush().catch(() => {})
       } else {
         this._armFlushTimer()
@@ -259,39 +275,23 @@ export class JevUsageRepo {
       return toAggregate.length
     }
 
-    if (typeof pool.connect === 'function') {
-      const client = await pool.connect()
-      try {
-        await client.query('BEGIN')
-        const written = await runBatch(client)
-        await client.query('COMMIT')
-        return written
-      } catch (err) {
-        try {
-          await client.query('ROLLBACK')
-        } catch {}
-        throw err
-      } finally {
-        client.release?.()
-      }
-    }
-    return runBatch(pool)
+    return typeof pool.connect === 'function' ? withPgTransaction(pool, runBatch) : runBatch(pool)
   }
 
   async flush() {
+    // Another waiter may already be retrying a failed batch when this one resumes.
+    while (this._flushPromise) await this._flushPromise
     this._clearFlushTimer()
-    if (this._flushPromise) {
-      await this._flushPromise
-      if (!this._queue.length) return { flushed: 0, errors: 0 }
-    }
     const pool = this._resolvePgPool()
     if (!pool || !this._queue.length) return { flushed: 0, errors: 0 }
 
     let flushed = 0
     let errors = 0
-    const run = (async () => {
+    const writer = Promise.withResolvers()
+    this._flushPromise = writer.promise
+    try {
       while (this._queue.length > 0) {
-        const batch = this._queue.splice(0, this._batchSize)
+        const batch = this.#orderedQueue().splice(0, this._batchSize)
         try {
           const count = await this._flushBatchPg(pool, batch)
           flushed += count
@@ -300,30 +300,19 @@ export class JevUsageRepo {
           errors += 1
           this.flushErrors += 1
           recordJevUsageStorageError(1)
-          // Re-queue failed batch up to bounded capacity so transient PG errors
-          // do not silently drop events; overflow is counted as both dropped & storage error.
-          const combined = [...batch, ...this._queue]
-          const overflow = Math.max(0, combined.length - this._maxPending)
-          if (overflow > 0) {
-            this.droppedEvents += overflow
-            recordJevUsageDropped(overflow)
-            recordJevUsageStorageError(overflow)
-            this._queue = combined.slice(overflow)
-          } else {
-            this._queue = combined
-          }
+          // The failed batch predates every arrival, so any overflow comes from its prefix.
+          const waiting = this.#orderedQueue()
+          const overflow = Math.max(0, batch.length + waiting.length - this._maxPending)
+          if (overflow) this.#countDrops(overflow)
+          this._queue = batch.slice(overflow).concat(waiting)
           console.warn('[jev-usage] async batch flush failed:', err?.message || err)
           break
         }
       }
       return { flushed, errors }
-    })()
-
-    this._flushPromise = run
-    try {
-      return await run
     } finally {
-      if (this._flushPromise === run) this._flushPromise = null
+      this._flushPromise = null
+      writer.resolve()
       if (!this._closed && this._queue.length > 0) this._armFlushTimer()
     }
   }

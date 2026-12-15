@@ -1,0 +1,73 @@
+; Each task owns its abort and close listeners. Zero means no active task.
+; A task identifier models object identity. No credentials or I/O are modeled.
+; A terminal rejection is synchronous and nonthrowing. Disposing an active
+; task also drops the callback, pending-write and result references.
+(set-logic QF_AUFLIA)
+(declare-const active Int)
+(declare-const ending Int)
+(declare-const other Int)
+(declare-const callbacks Bool)
+(declare-const listeners (Array Int Bool))
+(assert (and (>= active 0) (> ending 0) (> other 0) (distinct ending other)))
+(define-fun retire ((owner Int) (job Int)) Int (ite (= owner job) 0 owner))
+(define-fun released () (Array Int Bool) (store listeners ending false))
+(define-fun after () Int (retire active ending))
+(define-fun retained () Bool (and callbacks (distinct active ending)))
+(define-fun dispose ((owner Int)) Int (ite (> owner 0) (retire owner owner) owner))
+(define-fun rejections ((owner Int)) Int (ite (> owner 0) 1 0))
+
+(echo "01 The retiring listener is detached")
+(push)
+(assert (select released ending))
+(check-sat)
+(pop)
+
+(echo "02 Unrelated listeners survive")
+(push)
+(assert (distinct (select released other) (select listeners other)))
+(check-sat)
+(pop)
+
+(echo "03 Only the current task can reset shared state")
+(push)
+(assert (and (distinct active ending) (or (distinct after active) (distinct retained callbacks))))
+(check-sat)
+(pop)
+
+(echo "04 Closing the active task clears its retained references")
+(push)
+(assert (and (= active ending) (or retained (distinct after 0))))
+(check-sat)
+(pop)
+
+(echo "05 Retirement is idempotent")
+(push)
+(assert (distinct (retire after ending) after))
+(check-sat)
+(pop)
+
+(echo "06 Disposal leaves no active task")
+(push)
+(assert (distinct (dispose active) 0))
+(check-sat)
+(pop)
+
+(echo "07 Repeated disposal rejects a pending task only once")
+(push)
+(assert (and (> active 0) (distinct (+ (rejections active) (rejections (dispose active))) 1)))
+(check-sat)
+(pop)
+
+(echo "08 Unconditional release would clear a newer task")
+(push)
+(assert (and (= active 2) (= ending 1) (distinct after 0)))
+(check-sat)
+(get-value (active ending after))
+(pop)
+
+(echo "09 A prior cleanup that leaves the callback unchanged retains a reference")
+(push)
+(assert (and (= active ending) callbacks (distinct retained callbacks)))
+(check-sat)
+(get-value (active callbacks retained))
+(pop)

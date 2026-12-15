@@ -1,25 +1,10 @@
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { chromium } from 'playwright-core'
 import { WebSocketServer } from 'ws'
-import { createServer } from '../web/node_modules/vite/dist/node/index.js'
+import { createUiServer, launchUiBrowser } from './ui-smoke-fixture.mjs'
 
 // Render the real dialog with an offline API and browser transport. No account,
 // external website, fingerprint profile, or remote browser is opened.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const web = path.join(root, 'web')
-const executablePath =
-  process.env.UI_BROWSER_EXE ||
-  [
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    '/usr/bin/chromium',
-    '/usr/bin/google-chrome',
-  ].find((candidate) => fs.existsSync(candidate))
-assert.ok(executablePath, 'set UI_BROWSER_EXE to an installed Chromium executable')
 
 const base = '/api/panel/vms/retry-smoke/browser'
 const source = `import React,{useState} from 'react';
@@ -60,10 +45,7 @@ async function until(predicate, message) {
 }
 
 try {
-  vite = await createServer({
-    root: web,
-    configFile: path.join(web, 'vite.config.ts'),
-    server: { host: '127.0.0.1', port: 0 },
+  vite = await createUiServer({
     plugins: [
       {
         name: 'offline-platform-retry-smoke',
@@ -118,7 +100,7 @@ try {
     })
   })
   await vite.listen()
-  client = await chromium.launch({ executablePath, headless: true, args: ['--no-proxy-server'] })
+  client = await launchUiBrowser()
   const page = await client.newPage({ viewport: { width: 781, height: 864 } })
   await page.route('**/*', (route) => {
     const url = new URL(route.request().url())

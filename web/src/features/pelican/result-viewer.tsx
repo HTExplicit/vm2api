@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { Code2, Copy, Download, Eye } from 'lucide-react'
 import { toast } from 'sonner'
 import { copyText } from '@/lib/clipboard'
@@ -10,7 +10,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { extractPelicanHtml } from './output'
 import { PelicanPreview } from './preview'
 import type { PelicanView } from './result-card'
 
@@ -23,7 +22,7 @@ export function PelicanResultViewer({
 }) {
   const [tab, setTab] = useState(view.tab)
   const text = view.item.result?.text || ''
-  const html = useMemo(() => extractPelicanHtml(text), [text])
+  const { html } = view
 
   function download() {
     if (!html) return
@@ -56,27 +55,24 @@ export function PelicanResultViewer({
         </DialogHeader>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <div className='flex gap-1' aria-label='结果视图'>
-            <Button
-              type='button'
-              size='sm'
-              variant={tab === 'preview' ? 'secondary' : 'ghost'}
-              aria-pressed={tab === 'preview'}
-              onClick={() => setTab('preview')}
-              disabled={!html}
-            >
-              <Eye aria-hidden />
-              动画
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant={tab === 'source' ? 'secondary' : 'ghost'}
-              aria-pressed={tab === 'source'}
-              onClick={() => setTab('source')}
-            >
-              <Code2 aria-hidden />
-              源码
-            </Button>
+            {(['preview', 'source'] as const).map((value) => (
+              <Button
+                key={value}
+                type='button'
+                size='sm'
+                variant={tab === value ? 'secondary' : 'ghost'}
+                aria-pressed={tab === value}
+                onClick={() => setTab(value)}
+                disabled={value === 'preview' && !html}
+              >
+                {value === 'preview' ? (
+                  <Eye aria-hidden />
+                ) : (
+                  <Code2 aria-hidden />
+                )}
+                {value === 'preview' ? '动画' : '源码'}
+              </Button>
+            ))}
           </div>
           <div className='flex gap-1'>
             <Button

@@ -8,6 +8,7 @@
 import { createHmac } from 'node:crypto'
 import net from 'node:net'
 import tls from 'node:tls'
+import { computeEfficiencyKpi } from '../db/repos/notify-audit-repo.mjs'
 import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
 import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { normalizeVmKind } from '../vm/vm-kind.mjs'
@@ -15,6 +16,7 @@ import { createNoiseEngine } from './notify/noise-engine.mjs'
 import { createReportScheduler, REPORT_TYPES } from './notify/report-scheduler.mjs'
 import {
   copyNotifySnapshot,
+  dayStartIsoInTz,
   detectOperationalSignals,
   formatCompactAccountLabel,
   formatPlatformDisplayLabel,
@@ -584,22 +586,6 @@ export function publicRoutingConfig(routing = {}) {
   }
 }
 
-function shanghaiDayStartMs(now = Date.now()) {
-  const day = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date(now))
-  return Date.parse(`${day}T00:00:00+08:00`)
-}
-
-function isShanghaiToday(iso, now = Date.now()) {
-  const t = Date.parse(iso || '')
-  if (!Number.isFinite(t)) return false
-  return t >= shanghaiDayStartMs(now)
-}
-
 function vmOnline(v) {
   const s = String(v?.status || '').toLowerCase()
   if (s === 'stopped' || s === 'dead' || s === 'disabled') return false
@@ -623,7 +609,7 @@ function normalizeUtilPct(value) {
   return Math.round(n <= 1.5 ? n * 100 : n)
 }
 
-function classifyAccount(v = {}, now = Date.now()) {
+function classifyAccount(v = {}, dayStart) {
   const av = v.availability || {}
   const cred = v.cred_status || {}
   const hasToken = !!v.has_token
@@ -656,6 +642,8 @@ function classifyAccount(v = {}, now = Date.now()) {
   const platform = normalizeProviderKey(v.platform || vmKind.platform)
   const plan = resolveAccountPlanLabel({ ...v, platform })
   const issueAt = revoked || invalid ? resolveAccountIssueAt(v) : null
+  const issueMs = hasToken && !usable ? Date.parse(issueAt || probedAt || '') : NaN
+  const issueToday = Number.isFinite(issueMs) && issueMs >= dayStart()
   return {
     id: v.id,
     email: v.email || null,
@@ -679,9 +667,9 @@ function classifyAccount(v = {}, now = Date.now()) {
     quota_until: quotaUntil,
     utilization_5h_pct: normalizeUtilPct(v.utilization_5h ?? v.quota?.utilization_5h),
     utilization_7d_pct: normalizeUtilPct(v.utilization_7d ?? v.quota?.utilization_7d),
-    today_revoked: revoked && isShanghaiToday(issueAt || probedAt, now),
-    today_invalid: invalid && isShanghaiToday(issueAt || probedAt, now),
-    today_unavailable: hasToken && !usable && isShanghaiToday(issueAt || probedAt, now),
+    today_revoked: revoked && issueToday,
+    today_invalid: invalid && issueToday,
+    today_unavailable: issueToday,
     status,
     key,
     reason: reason || null,
@@ -689,7 +677,9 @@ function classifyAccount(v = {}, now = Date.now()) {
 }
 
 export function summarizePoolAvailability(vms = [], now = Date.now(), extras = {}) {
-  const accounts = (vms || []).map((v) => classifyAccount(v, now))
+  let start
+  const dayStart = () => (start ??= Date.parse(dayStartIsoInTz(now, 'Asia/Shanghai')))
+  const accounts = (vms || []).map((v) => classifyAccount(v, dayStart))
   const withToken = accounts.filter((a) => a.has_token)
   const available = accounts.filter((a) => a.usable)
   const unavailable = withToken.filter((a) => !a.usable)
@@ -2122,24 +2112,7 @@ export function createNotifyMonitor(opts = {}) {
         range,
         window_start: new Date(nowFn() - 86_400_000).toISOString(),
         window_end: new Date(nowFn()).toISOString(),
-        kpi: {
-          total_evaluated: 0,
-          sent: 0,
-          failed: 0,
-          suppressed: 0,
-          suppressed_debounce: 0,
-          suppressed_dedup: 0,
-          suppressed_cooldown: 0,
-          suppressed_quiet_hours: 0,
-          merged: 0,
-          skipped_healthy: 0,
-          noise_reduced: 0,
-          noise_reduction_rate: 0,
-          delivery_success_rate: 1,
-          effective_signal_rate: 0,
-          debounce_suppression_rate: 0,
-          active_incidents: 0,
-        },
+        kpi: computeEfficiencyKpi(),
         series: [],
         by_decision: [],
         by_event_type: [],

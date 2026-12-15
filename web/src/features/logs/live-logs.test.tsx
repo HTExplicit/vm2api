@@ -6,9 +6,11 @@ import type {
   UsageLogRow,
   UsageLogsBatchResult,
 } from '@/types/panel-usage-logs'
+import fc from 'fast-check'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
+import { formatCurrency } from '@/lib/usage-format'
 import {
   ActiveSessionsList,
   conversationsFirst,
@@ -1091,6 +1093,58 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
     expect(html).toContain('↑</span>2.5K</span>')
   })
 
+  it('fork c225457932 associates each completed row with its cache-write value across markup changes', () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.option(fc.integer({ min: 0, max: 999 }), { nil: null }), {
+          minLength: 1,
+          maxLength: 5,
+        }),
+        fc.boolean(),
+        (writes, geminiFirst) => {
+          const logs = writes.map((value, i) => {
+            const gemini = (i % 2 === 0) === geminiFirst
+            return makeLogRow({
+              id: 'write-' + i,
+              requestId: 'fixture-' + i,
+              model: gemini ? 'gemini-4-neon' : 'gpt-5.4',
+              protocol: gemini ? 'google.gemini' : 'openai.responses',
+              endpoint: gemini
+                ? '/v1beta/models/gemini-4-neon:generateContent'
+                : '/v1/responses',
+              statusCode: 200,
+              inputTokens: 110 + i,
+              outputTokens: 40 + i,
+              cacheReadInputTokens: 800 + i,
+              cacheCreationInputTokens: value,
+            })
+          })
+          mockState.infiniteResult = {
+            data: { pages: [{ logs, nextCursor: null, hasMore: false }] },
+            error: null,
+            isLoading: false,
+            hasNextPage: false,
+            isFetchingNextPage: false,
+            fetchNextPage: () => {},
+          }
+          const html = renderToStaticMarkup(
+            <VirtualizedLogsTable
+              filters={{}}
+              autoRefreshEnabled={false}
+              onOpenDetail={() => {}}
+            />
+          )
+          const cells = Array.from(
+            html.matchAll(/>写<\/span>([^<]*)<\/span>/g),
+            (m) => m[1]
+          )
+          expect(cells).toEqual(writes.map((n) => String(n ?? 0)))
+        }
+      ),
+      { seed: 1251543, numRuns: 32, examples: [[[null, 0, 999], true]] }
+    )
+  })
+
   it('displays actualInputTokens in Tokens column when persona prompt tokens are hidden from billed inputTokens', () => {
     const hiddenPromptRow = makeLogRow({
       id: 'log_hidden_prompt',
@@ -1122,6 +1176,51 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
     )
     expect(html).toContain('↑</span>12.41K</span>')
     expect(html).toContain('注入提示词(不计费): 12.4K')
+  })
+
+  it('renders a classified success-status failure consistently on desktop and mobile', () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(200, 201, 206, 299),
+        fc.boolean(),
+        (statusCode, mobile) => {
+          mockState.isMobile = mobile
+          const row = makeLogRow({
+            statusCode,
+            finalState: 'verified',
+            errorClass: 'transport',
+            errorLabel: '传输中断',
+          })
+          mockState.infiniteResult = {
+            data: {
+              pages: [{ logs: [row], nextCursor: null, hasMore: false }],
+            },
+            error: null,
+            isLoading: false,
+            hasNextPage: false,
+            isFetchingNextPage: false,
+            fetchNextPage: () => {},
+          }
+          const html = renderToStaticMarkup(
+            <VirtualizedLogsTable
+              filters={{}}
+              autoRefreshEnabled={false}
+              onOpenDetail={() => {}}
+            />
+          )
+          expect(html).toMatch(/<span[^>]*bg-orange-100[^>]*>传输中断<\/span>/)
+          expect(html).toContain('HTTP ' + statusCode)
+        }
+      ),
+      {
+        seed: 14824,
+        numRuns: 12,
+        examples: [
+          [200, true],
+          [200, false],
+        ],
+      }
+    )
   })
 
   it('renders compact mobile card rows without min-w-[900px] table header when useIsMobile is true', () => {
@@ -1422,4 +1521,59 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
     expect(mobileHtml).toContain('data-cache-read-tier="t2m"')
     expect(mobileHtml).toContain(cacheReadTokenStyle(560_000).className)
   })
+})
+
+it('d1d882a10 costs and performance values keep their own truncation boundaries', () => {
+  fc.assert(
+    fc.property(
+      fc.nat(90000000),
+      fc.integer({ min: 1, max: 999 }),
+      fc.integer({ min: 1, max: 99000 }),
+      (amount, ttftMs, outputTokens) => {
+        const actualCostUsd = amount / 100
+        const row = makeLogRow({
+          actualCostUsd,
+          ttftMs,
+          outputTokens,
+          generationMs: 1000,
+        })
+        mockState.infiniteResult = {
+          data: { pages: [{ logs: [row], nextCursor: null, hasMore: false }] },
+          error: null,
+          isLoading: false,
+          hasNextPage: false,
+          isFetchingNextPage: false,
+          fetchNextPage: () => {},
+        }
+        const html = renderToStaticMarkup(
+          <VirtualizedLogsTable
+            filters={{}}
+            autoRefreshEnabled
+            onOpenDetail={() => {}}
+          />
+        )
+        const truncated = Array.from(
+          html.matchAll(
+            /<span class="[^"]*\btruncate\b[^"]*">([^<]+)<\/span>/g
+          ),
+          (m) => m[1]
+        )
+        expect(truncated).toContain(formatCurrency(actualCostUsd, 6))
+        expect(truncated.some((s) => s.includes('TTFT ' + ttftMs + 'ms'))).toBe(
+          true
+        )
+        expect(truncated.some((s) => s.includes(outputTokens + ' t/s'))).toBe(
+          true
+        )
+      }
+    ),
+    {
+      seed: 15281,
+      numRuns: 24,
+      examples: [
+        [1, 123, 1234],
+        [882210, 999, 98765],
+      ],
+    }
+  )
 })

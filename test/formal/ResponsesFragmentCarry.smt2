@@ -1,0 +1,25 @@
+; Each symbol is a text fragment. Neither the carry nor the part before the
+; first line break contains LF. The same line parser sees the same first line
+; and the same remaining text. Applying this step repeatedly covers any
+; number of chunks and complete lines; it assumes input already decoded to text.
+(set-logic QF_SLIA)
+(declare-const carry String)
+(declare-const first String)
+(declare-const rest String)
+(declare-const extra String)
+(define-fun lf () String (str.from_code 10))
+(assert (and (not (str.contains carry lf)) (not (str.contains first lf))))
+(define-fun part () String (str.++ first lf rest))
+(define-fun accumulated () String (str.++ carry part))
+(define-fun split-pos () Int (+ (str.len carry) (str.len first)))
+(echo "01 UNSAT splitting the new chunk changes the first complete line")
+(push)(assert (distinct (str.substr accumulated 0 split-pos) (str.++ carry first)))(check-sat)(pop)
+(echo "02 UNSAT forwarding the new chunk's suffix changes the remaining text")
+(push)(assert (distinct (str.substr accumulated (+ split-pos 1) (str.len accumulated)) rest))(check-sat)(pop)
+(echo "03 UNSAT joining a carry with a chunk lacking LF introduces a delimiter")
+(push)(assert (str.contains (str.++ carry first) lf))(check-sat)(pop)
+(echo "04 UNSAT regrouping text fragments changes the carry at EOF")
+(push)(assert (distinct (str.++ (str.++ carry first) extra) (str.++ carry (str.++ first extra))))(check-sat)(pop)
+(echo "05 SAT dropping the carry truncates the first complete line")
+(push)(assert (= first ""))(assert (distinct carry ""))(assert (distinct (str.++ carry first) first))
+(check-sat)(get-value (carry first))(pop)

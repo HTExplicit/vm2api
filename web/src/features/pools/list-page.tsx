@@ -110,7 +110,9 @@ export function PoolsListPage() {
   )
   const [queryText, setQueryText] = useState('')
   const [createOpen, setCreateOpen] = useState(false)
-  const [editing, setEditing] = useState<SchedulerPool | null>(null)
+  const [editId, setEditId] = useState<string | null>(null)
+  const editing =
+    editId === null ? null : (pools.find((pool) => pool.id === editId) ?? null)
   const [deleting, setDeleting] = useState<SchedulerPool | null>(null)
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false)
 
@@ -137,7 +139,7 @@ export function PoolsListPage() {
     }) => updateSchedulerPool(id, payload),
     onSuccess: async (updated) => {
       toast.success(`已更新分组池「${updated.name}」`)
-      setEditing(null)
+      setEditId(null)
       await refresh()
     },
     onError: (err: Error) => toast.error(err.message),
@@ -758,7 +760,7 @@ export function PoolsListPage() {
                         size='sm'
                         variant='ghost'
                         className='h-7 px-2 text-xs'
-                        onClick={() => setEditing(pool)}
+                        onClick={() => setEditId(pool.id)}
                       >
                         <Pencil className='size-3.5' />
                         编辑
@@ -803,9 +805,9 @@ export function PoolsListPage() {
 
       <PoolFormDialog
         mode='edit'
-        open={!!editing}
+        open={editId !== null}
         onOpenChange={(open) => {
-          if (!open) setEditing(null)
+          if (!open) setEditId(null)
         }}
         initial={editing}
         pending={editMut.isPending}

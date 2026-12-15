@@ -639,11 +639,11 @@ export function cragCustomOsDockerMountArgs(
         try {
           syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
         } catch {}
-    }
+      }
     }
     if (sharedStoreHostDir || fs.existsSync(storeDir)) {
-    args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
-  }
+      args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
+    }
   }
   const slotManagedDir =
     managedSettingsDir ||
@@ -990,6 +990,8 @@ export async function reloadSlotWorker(vm, projectRoot, { routing, startupRecove
 }
 
 async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing, startupRecoveryCheck }) {
+  const cancelled = startupRecoveryCheck?.()
+  if (cancelled) return cancelled
   const licensed = checkCragLicense(projectRoot, vm, routing)
   if (!licensed.ok) return licensed
   if (!vm?.id) return { ok: false, error: 'vm required' }
@@ -1028,7 +1030,7 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing, startupRecov
   }
   // A stopped local Docker slot with a host permit may still need the read-only entitlement bind.
   if (licensed.license?.scope === 'host' && !existing.running && !isKvmRuntime(vm)) {
-    return startVmRuntimeAdmitted(vm, projectRoot, { recreate: false, routing })
+    return startVmRuntimeAdmitted(vm, projectRoot, { recreate: false, routing, startupRecoveryCheck })
   }
   const restartPolicy = updateSlotRestartPolicy(existing, slotRestartPolicy(vm, routing), sh)
   if (!restartPolicy.ok) return { ok: false, error: restartPolicy.stderr || 'slot restart policy update failed' }
@@ -1738,17 +1740,17 @@ export function buildKvmRunArgs({
           })
         } catch {}
         if (fs.existsSync(storeHost)) {
-        try {
-          syncSharedStoreGuestBins(projectRoot, {
-            sharedStoreHostDir: storeHost,
-            ...(workerBin ? { workerBin } : {}),
-          })
-        } catch {}
-      }
+          try {
+            syncSharedStoreGuestBins(projectRoot, {
+              sharedStoreHostDir: storeHost,
+              ...(workerBin ? { workerBin } : {}),
+            })
+          } catch {}
+        }
       }
       if (sharedStoreHostDir || fs.existsSync(storeHost)) {
-      customMounts.push('-v', `${hostOf(storeHost)}:${CUSTOM_OS_STORE_GUEST_DIR}:ro`)
-    }
+        customMounts.push('-v', `${hostOf(storeHost)}:${CUSTOM_OS_STORE_GUEST_DIR}:ro`)
+      }
     }
     const osAssetsHost = resolveHostCragDebian13OsDir(projectRoot, { osAssetsHostDir })
     const explicitOsAssets = Boolean(String(osAssetsHostDir || '').trim())
@@ -1960,6 +1962,8 @@ async function startVmRuntimeAdmitted(
   projectRoot,
   { recreate, routing: resolvedRouting, accel, useInstalledCrag, startupRecoveryCheck },
 ) {
+  const cancelled = startupRecoveryCheck?.()
+  if (cancelled) return cancelled
   const dataplane = resolveKernelDataplane(vm, resolvedRouting)
   const preserveCrag = dataplane === 'crag' && (useInstalledCrag === true || vm.kernel_installation?.kernel === 'crag')
   if (preserveCrag) {
@@ -2139,6 +2143,8 @@ async function startVmRuntimeAdmitted(
       replaceContainer = true
     }
   }
+  const beforeContainerChange = startupRecoveryCheck?.()
+  if (beforeContainerChange) return beforeContainerChange
   if (replaceContainer) {
     // Container only. Host bind mounts (cli-home, run, kvm/, machine-id) stay.
     sh(['docker', 'rm', '-f', name])

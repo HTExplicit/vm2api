@@ -17,28 +17,12 @@ import { getVm, listVms } from './vm-registry.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { isCustomOsSlot, resolveHostSharedStoreDir } from './custom-os-runtime.mjs'
 import { cragSubscriptionPublicDirectory } from './crag-subscription-paths.mjs'
-import { ensureGuestMachineIdFile } from '../identity/workstation-fingerprint.mjs'
+import { ensureGuestMachineIdFile, guestMachineIdPath } from '../identity/workstation-fingerprint.mjs'
+import { writeJsonNoHook } from './vm-file.mjs'
 
-const MESSAGES = {
-  license_required: 'Activate a CRAG registration code for this VM before using CRAG.',
-  license_expired: 'The CRAG license has expired. Activate a renewed registration code.',
-  license_not_yet_valid: 'The CRAG license is not yet valid. Check the UTC clock and activation date.',
-  license_invalid: 'The CRAG registration code or device data is invalid.',
-  license_binding_mismatch: 'This CRAG registration code belongs to a different VM or device.',
-  license_crag_host_over_quota: 'This VM exceeds the CRAG host subscription seat limit.',
-  license_payload_key_mismatch:
-    'The signed registration is for a different CRAG package. Request a grant for this package.',
-  license_unconfigured: 'CRAG requires a configured encrypted native package and private Linux runtime storage.',
-  license_redeem_unavailable: 'This online device voucher cannot be redeemed.',
-  license_redeem_conflict: 'This voucher has already been bound to another device or payload.',
-  payload_key_conflict: 'This voucher or slot conflicts with a different CRAG package key.',
-  issuer_mismatch: 'CRAG Authority does not recognize the target package issuer.',
-  payload_key_unknown: 'CRAG Authority does not have the target package payload key.',
-  license_redeem_target_changed: 'The target slot, package or license changed. Restore the original target and retry.',
-  license_redeem_subscription:
-    'This slot uses a host subscription. Its permit cannot be replaced by device redemption.',
-  license_redeem_service: 'CRAG Authority is unavailable. Retry the same voucher on this slot.',
-}
+import { CragLicenseError, decodeLicenseBytes, fail, MESSAGES } from './crag-license-format.mjs'
+export { CragLicenseError, decodeLicenseBytes }
+
 const STATES = {
   license_required: 'unlicensed',
   license_expired: 'expired',
@@ -64,24 +48,6 @@ const packageTrustCache = new Map()
 const MAX_TRUST_ROOTS = 512
 const redeemingSlots = new Set()
 const DEVICE_ACTIVATION_URL = 'https://www.vm2api.org/v1/device-activation'
-
-export class CragLicenseError extends Error {
-  constructor(code, status = 403) {
-    super(MESSAGES[code] || MESSAGES.license_invalid)
-    this.code = MESSAGES[code] ? code : 'license_invalid'
-    this.status = status
-  }
-}
-const fail = (code = 'license_invalid') => {
-  throw new CragLicenseError(code)
-}
-
-export function decodeLicenseBytes(value, length) {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) fail()
-  const bytes = Buffer.from(value, 'base64url')
-  if ((length != null && bytes.length !== length) || bytes.toString('base64url') !== value) fail()
-  return bytes
-}
 
 function xPrivate(raw) {
   return crypto.createPrivateKey({
@@ -778,16 +744,25 @@ export function prepareCragSubscriptionBinding(projectRoot, vm, { preferInstalle
   try {
     subscriptionSlot(vm)
     slotAuthority(projectRoot, vm, preferInstalled)
-    if (isKvmRuntime(vm) && !vm.node_id) {
-      kvmSubscriptionMachineId(vm)
-      const machineFile = path.join(projectRoot, 'vms', vm.id, 'machine-id')
-      const stat = fs.lstatSync(machineFile, { throwIfNoEntry: false })
-      if (stat && !stat.isFile()) fail('license_unconfigured')
+    const kvm = isKvmRuntime(vm)
+    if (kvm && !vm.node_id) {
+      // Initialization must not repair or replace an existing identity.
+      // deviceContext validates the actual file, including a concurrent winner.
+      const machine = kvmSubscriptionMachineId(vm)
+      const file = guestMachineIdPath(projectRoot, vm.id)
+      const current = fs.lstatSync(file, { throwIfNoEntry: false })
+      if (current && !current.isFile()) fail('license_unconfigured')
+      if (!current) {
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        try {
+          writeJsonNoHook(file, machine + '\n', { mode: 0o644, exclusive: true })
+        } catch (error) {
+          if (error.code !== 'EEXIST') throw error
+        }
+      }
+    } else {
+      ensureGuestMachineIdFile(projectRoot, kvm ? { ...vm, fingerprint: { guest_machine_id: kvmGuestId(vm) } } : vm)
     }
-    ensureGuestMachineIdFile(
-      projectRoot,
-      isKvmRuntime(vm) && vm.node_id ? { ...vm, fingerprint: { guest_machine_id: kvmGuestId(vm) } } : vm,
-    )
     const ctx = deviceContext(projectRoot, vm, true, true)
     return subscriptionStorage(ctx.dir, vm, (storage) => {
       subscriptionDevice(storage, ctx)

@@ -4,6 +4,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import fc from 'fast-check'
 import { codexKernelHealth } from '../../src/lib/transport/codex-kernel-client.mjs'
 import {
   ensureCodexKernel,
@@ -22,8 +23,9 @@ import {
   startSlotReady,
   stopSlot,
 } from '../../src/lib/vm/slot-runtime.mjs'
+import { getVm, patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
 import { renameVmId } from '../../src/lib/vm/vm-rename.mjs'
-import { runtimePatch } from '../../src/lib/vm/vm-runtime.mjs'
+import { reloadSlotWorker, runtimePatch, startVmRuntime } from '../../src/lib/vm/vm-runtime.mjs'
 import { codexKernelPaths } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { slotExecContainer } from '../../src/lib/vm/slot-exec.mjs'
 import { slotNetworkForVm } from '../../src/lib/vm/egress.mjs'
@@ -193,6 +195,186 @@ test('startup recovery rejects failed egress and rechecks stop or proxy changes 
   assert.deepEqual(f.calls, [])
 })
 
+test('fresh reads bypass metadata, invalidate stale hits and distinguish deletion from malformed JSON', (t) => {
+  const f = startupFixture(t)
+  const read = () => getVm(f.root, f.vm.id, { fresh: true })
+  const stat = fs.statSync
+  const signature = stat(f.file, { bigint: true })
+  let metadataReads = 0
+  t.mock.method(fs, 'statSync', (file, options) => {
+    if (file !== f.file || !options?.bigint) return stat(file, options)
+    metadataReads++
+    return signature
+  })
+  assert.equal(getVm(f.root, f.vm.id).status, 'running')
+  f.vm.status = 'stopped'
+  f.save()
+  const before = metadataReads
+  assert.equal(read().status, 'stopped')
+  assert.equal(metadataReads, before)
+  assert.equal(getVm(f.root, f.vm.id).status, 'stopped')
+  fs.writeFileSync(f.file, '{')
+  assert.throws(read, SyntaxError)
+  assert.throws(() => patchVmRecord(f.root, f.vm.id, { status: 'running' }), SyntaxError)
+  assert.equal(fs.readFileSync(f.file, 'utf8'), '{')
+  fs.unlinkSync(f.file)
+  assert.equal(read(), null)
+  assert.equal(patchVmRecord(f.root, f.vm.id, { status: 'running' }), null)
+  assert.equal(fs.existsSync(f.file), false)
+})
+
+test('startup checks observe a same-size in-place stop even when filesystem stat metadata has not advanced', async (t) => {
+  const f = startupFixture(t)
+  const stat = fs.statSync
+  const unchanged = stat(f.file, { bigint: true })
+  t.mock.method(fs, 'statSync', (file, options) =>
+    file === f.file && options?.bigint ? unchanged : stat(file, options),
+  )
+  const result = await restoreCodexSlotReady(f.vm, f.root, {
+    ops: {
+      ...f.ops,
+      ensureProxyEgress: async () => {
+        f.vm.status = 'stopped'
+        f.save()
+        return { ok: true }
+      },
+    },
+  })
+  assert.equal(result.skipped, true)
+  assert.equal(result.action, 'skipped')
+  assert.deepEqual(f.calls, [])
+})
+
+test('a late stop or rebind preserves the new record and prevents further startup recovery work', async (t) => {
+  const f = startupFixture(t)
+  const mutations = {
+    stop: { status: 'stopped' },
+    schedule: { schedule_off: false },
+    disabled: { enabled: false },
+    node: { node_id: 'other' },
+    runtime: { runtime: { type: 'host' } },
+    network: { runtime: { type: 'docker', egress_mode: 'shared' } },
+    proxy: { proxy: { ...f.vm.proxy, id: 'other' } },
+    endpoint: { proxy: { ...f.vm.proxy, url: 'socks5h://127.0.0.1:2080' } },
+    id: { id: 'another-slot' },
+  }
+  const stages = ['egress', 'inspect', 'reload', 'stop', 'kernel']
+  const changes = Object.keys(mutations)
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom(...stages),
+      fc.constantFrom(...changes),
+      fc.nat(300),
+      fc.boolean(),
+      async (stage, mutation, generation, reuse) => {
+        const original = structuredClone(f.vm)
+        const replacement = { ...original, ...mutations[mutation], generation }
+        const bytes = JSON.stringify(replacement, null, 2)
+        f.save()
+        const steps = []
+        const step = (name, value) => {
+          steps.push(name)
+          if (stage === name) fs.writeFileSync(f.file, bytes)
+          return value
+        }
+        const matching = reuse && !['reload', 'stop'].includes(stage)
+        const result = await restoreCodexSlotReady(original, f.root, {
+          ops: {
+            ensureProxyEgress: async () => step('egress', { ok: true }),
+            inspectContainer: () => step('inspect', matching ? f.container : null),
+            reloadSlot: async () => step('reload', { ok: true, runtime: { type: 'docker', from: 'old restore' } }),
+            stopCodexKernelAndWait: async () => step('stop', { ok: true }),
+            writeCodexKernelConfig: () => step('config'),
+            ensureCodexKernel: async () => step('kernel', { ok: true, reused: true }),
+          },
+        })
+        const trace = ['egress', 'inspect', ...(matching ? [] : ['reload', 'stop']), 'config', 'kernel']
+        assert.deepEqual(steps, trace.slice(0, trace.indexOf(stage) + 1))
+        assert.equal(fs.readFileSync(f.file, 'utf8'), bytes)
+        if (mutation === 'stop') {
+          assert.equal(result.skipped, true)
+          assert.equal(result.action, 'skipped')
+        } else {
+          assert.equal(result.ok, false)
+          assert.equal(result.code, 'slot_intent_changed')
+        }
+      },
+    ),
+    {
+      seed: 12514,
+      numRuns: 120,
+      examples: stages.flatMap((stage) => changes.map((change) => [stage, change, 1, true])),
+    },
+  )
+})
+
+test('startup validates the same record used by the runtime patch and leaves a concurrent stop byte-identical', async (t) => {
+  const f = startupFixture(t)
+  const bytes = JSON.stringify({ ...f.vm, status: 'stopped', revision: 'newer' }, null, 2)
+  const result = await restoreCodexSlotReady(f.vm, f.root, {
+    ops: {
+      ...f.ops,
+      // Even if an earlier read still sees the running record, the actual patch input wins.
+      getVm: () => structuredClone(f.vm),
+      inspectContainer: () => null,
+      reloadSlot: async () => {
+        fs.writeFileSync(f.file, bytes)
+        return { ok: true, runtime: { type: 'docker', revision: 'stale' } }
+      },
+    },
+  })
+  assert.equal(fs.readFileSync(f.file, 'utf8'), bytes)
+  assert.deepEqual(f.calls, [])
+  assert.equal(result.action, 'skipped')
+})
+
+test('cancelled worker reload and start never prepare the guest files', async (t) => {
+  const f = startupFixture(t)
+  const stopped = { ok: true, skipped: true, reason: 'slot_intent_changed', action: 'skipped' }
+  f.vm.proxy_cli_enabled = true
+  const made = []
+  t.mock.method(fs, 'mkdirSync', (dir) => {
+    made.push(dir)
+    throw new Error('cancelled startup reached guest preparation')
+  })
+  for (const run of [reloadSlotWorker, startVmRuntime]) {
+    const result = await run(f.vm, f.root, { routing: {}, startupRecoveryCheck: () => stopped })
+    assert.deepEqual(made, [])
+    assert.deepEqual(result, stopped)
+  }
+})
+
+test('a successful health reply cannot claim reuse after a simultaneous stop', async (t) => {
+  const f = startupFixture(t)
+  const socketPath =
+    process.platform === 'win32' ? '\\\\.\\pipe\\ck-intent-' + process.pid : path.join(f.root, 'ready.sock')
+  f.vm.runtime.codex_kernel_socket = socketPath
+  f.save()
+  const server = http.createServer((_req, res) => {
+    f.vm.status = 'stopped'
+    f.save()
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  const oldBin = process.env.KIN_CODEX_KERNEL_BIN
+  process.env.KIN_CODEX_KERNEL_BIN = process.execPath
+  t.after(async () => {
+    if (oldBin === undefined) delete process.env.KIN_CODEX_KERNEL_BIN
+    else process.env.KIN_CODEX_KERNEL_BIN = oldBin
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  })
+  const result = await ensureCodexKernel(slotExec(f.root, f.vm), {
+    mode: 'per-slot',
+    reuseHealthy: true,
+    startupRecoveryCheck: () => (f.vm.status === 'running' ? null : { ok: true, skipped: true, action: 'skipped' }),
+  })
+  assert.equal(f.vm.status, 'stopped')
+  assert.equal(result.action, 'skipped')
+  assert.equal(result.reused, undefined)
+})
+
 test('startup recovery does not start an inference kernel after a stop during full reload', async (t) => {
   const f = startupFixture(t)
   const result = await restoreCodexSlotReady(f.vm, f.root, {
@@ -208,6 +390,42 @@ test('startup recovery does not start an inference kernel after a stop during fu
   })
   assert.equal(result.skipped, true)
   assert.deepEqual(f.calls, ['reload'])
+})
+
+test('a stopped startup attempt keeps the existing Unix socket pathname before spawn', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-stop-'))
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  const oldBin = process.env.KIN_CODEX_KERNEL_BIN
+  process.env.KIN_CODEX_KERNEL_BIN = process.execPath
+  t.after(() => {
+    if (oldBin === undefined) delete process.env.KIN_CODEX_KERNEL_BIN
+    else process.env.KIN_CODEX_KERNEL_BIN = oldBin
+  })
+  const exec = {
+    vmId: 'stopped-fixture',
+    socketPath: path.join(root, 'socket'),
+    configPath: path.join(root, 'config.json'),
+  }
+  fs.writeFileSync(exec.configPath, '{}')
+  fs.writeFileSync(exec.socketPath, 'owned pathname')
+  const stopped = { ok: true, skipped: true, action: 'skipped', reason: 'slot_intent_changed' }
+  const stat = fs.statSync
+  let inspected = false
+  t.mock.method(fs, 'statSync', (file, ...args) => {
+    if (file === process.execPath) inspected = true
+    return stat(file, ...args)
+  })
+  const result = await ensureCodexKernel(exec, {
+    mode: 'per-slot',
+    reuseHealthy: true,
+    timeoutMs: 200,
+    startupRecoveryCheck: () => (inspected ? stopped : null),
+  })
+  assert.deepEqual(result, stopped)
+  assert.equal(inspected, true)
+  assert.equal(fs.readFileSync(exec.socketPath, 'utf8'), 'owned pathname')
 })
 
 test('startup recovery reuses a healthy kernel, restores a missing one and honors the final spawn check', async (t) => {

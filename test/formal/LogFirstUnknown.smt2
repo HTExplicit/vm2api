@@ -1,0 +1,81 @@
+; n sorted rows remain in the bounded sample. Exactly the first k match
+; complete, previously rejected tuples. No assumptions after the first gap.
+; The input charges the preceding read to the 2000-observation budget.
+(set-logic QF_LIA)
+(declare-const spent Int)
+(declare-const n Int)
+(declare-const k Int)
+(declare-const i Int)
+(declare-const later Bool)
+(assert (and (<= 1 spent) (<= spent 500) (<= 0 n) (<= n (- 2000 spent))
+             (<= 0 k) (<= k n) (<= 1 i) (<= i n)))
+; LEAD defaults to false at the end. At i=k the successor is the first
+; unknown. If k=0 the head is unknown independently of all later values.
+(define-fun following () Bool (and (< i n) (or (< i k) (and (> i k) later))))
+(define-fun head () Bool (or (> i 1) (> k 0)))
+(define-fun eligible () Bool (or (not head) (not following)))
+(define-fun winner () Int (ite (= k 0) 1 k))
+(define-fun charged () Int (ite head i 0))
+
+(echo "01 No row before the proposed winner can satisfy the edge predicate")
+(push)
+(assert (and (< i winner) eligible))
+(check-sat)
+(pop)
+
+(echo "02 The proposed winner always satisfies the edge predicate")
+(push)
+(assert (and (= i winner) (not eligible)))
+(check-sat)
+(pop)
+
+(echo "03 The earliest eligible row represents exactly the known prefix")
+(push)
+(assert (and (= i winner) (distinct charged k)))
+(check-sat)
+(pop)
+
+(echo "04 An unknown head produces no returned cursor even when followed by matches")
+(push)
+(assert (and (= k 0) (= i winner) head))
+(check-sat)
+(pop)
+
+(echo "05 A nonempty prefix ends before the first unknown and preserves its own key")
+(push)
+(assert (and (> k 0) (= i winner) (or (not head) (distinct i k))))
+(check-sat)
+(pop)
+
+(echo "06 The running budget is bounded for every winning rank")
+(push)
+(assert (and (= i winner) (> (+ spent charged) 2000)))
+(check-sat)
+(pop)
+
+(echo "07 An empty sample has no candidate rank")
+(push)
+(assert (= n 0))
+(check-sat)
+(pop)
+
+(echo "08 Without the head check a later run can jump over the first row")
+(push)
+(assert (and (= k 0) (= i 1) following))
+(check-sat)
+(get-value (n k i head following eligible))
+(pop)
+
+(echo "09 Choosing the last eligible row could also jump over a visible gap")
+(push)
+(assert (and (> k 0) (= i (+ k 2)) eligible))
+(check-sat)
+(get-value (n k i winner eligible))
+(pop)
+
+(echo "10 At the cap a single returned boundary covers the entire remainder")
+(push)
+(assert (and (= spent 11) (= k n) (= i winner) (= (+ spent charged) 2000)))
+(check-sat)
+(get-value (spent n k i charged))
+(pop)

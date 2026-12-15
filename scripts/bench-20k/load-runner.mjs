@@ -243,6 +243,7 @@ async function executeProxyEngine({
   routing = 'sticky',
   runId = crypto.randomBytes(4).toString('hex'),
   workerId = 0,
+  workerCount = 1,
   extraHeaders = {},
 }) {
   const normTemplates = normalizeTemplates(templates)
@@ -424,21 +425,18 @@ async function executeProxyEngine({
     req.end(tmpl.bodyBuffer)
   }
 
-  const startWallIso = new Date().toISOString()
   const startPerf = performance.now()
   const endPerf = startPerf + durationMs
   let nextSeq = 0
+  const nextOffsetMs = () => (workerId + nextSeq * workerCount) * intervalMs
 
   await new Promise((resolveSchedule) => {
     const tick = () => {
       const now = performance.now()
       while (true) {
-        const dueAt = startPerf + nextSeq * intervalMs
-        if (dueAt >= endPerf) {
-          resolveSchedule()
-          return
-        }
-        if (dueAt > now) break
+        const offset = nextOffsetMs()
+        const dueAt = startPerf + offset
+        if (offset >= durationMs || dueAt > now) break
 
         const lag = now - dueAt
         if (lag > maxScheduleLagMs) maxScheduleLagMs = lag
@@ -453,8 +451,9 @@ async function executeProxyEngine({
         dispatchOne(seq)
       }
 
-      const nextDue = startPerf + nextSeq * intervalMs
-      const remaining = Math.min(nextDue, endPerf) - performance.now()
+      if (now >= endPerf) return resolveSchedule()
+      const deadline = startPerf + Math.min(nextOffsetMs(), durationMs)
+      const remaining = deadline - performance.now()
       if (remaining <= 1.5) {
         setImmediate(tick)
       } else {
@@ -490,14 +489,12 @@ async function executeProxyEngine({
   }
 
   const endPerfActual = performance.now()
-  const endWallIso = new Date().toISOString()
   agents.destroy()
 
   return {
-    startWallIso,
-    endWallIso,
-    dispatchDurationSec: Math.max(0.001, (dispatchEndPerf - startPerf) / 1000),
-    totalDurationSec: Math.max(0.001, (endPerfActual - startPerf) / 1000),
+    startTimeMs: performance.timeOrigin + startPerf,
+    dispatchEndTimeMs: performance.timeOrigin + dispatchEndPerf,
+    endTimeMs: performance.timeOrigin + endPerfActual,
     scheduledCount,
     dispatchedCount,
     completedCount,
@@ -546,8 +543,11 @@ function mergeCountMaps(maps) {
 }
 
 function summarizeWorkerResults(results, { targetRpm, durationSec, maxInflight, workers }) {
-  const dispatchDurationSec = Math.max(0.001, ...results.map((r) => r.dispatchDurationSec))
-  const totalDurationSec = Math.max(0.001, ...results.map((r) => r.totalDurationSec))
+  const startTimeMs = Math.min(...results.map((r) => r.startTimeMs))
+  const dispatchEndTimeMs = Math.max(...results.map((r) => r.dispatchEndTimeMs))
+  const endTimeMs = Math.max(...results.map((r) => r.endTimeMs))
+  const dispatchDurationSec = Math.max(0.001, (dispatchEndTimeMs - startTimeMs) / 1000)
+  const totalDurationSec = Math.max(0.001, (endTimeMs - startTimeMs) / 1000)
   const scheduledCount = results.reduce((s, r) => s + r.scheduledCount, 0)
   const dispatchedCount = results.reduce((s, r) => s + r.dispatchedCount, 0)
   const completedCount = results.reduce((s, r) => s + r.completedCount, 0)
@@ -580,8 +580,8 @@ function summarizeWorkerResults(results, { targetRpm, durationSec, maxInflight, 
   const throughputInMBps = roundMs(bytesIn / (1024 * 1024) / totalDurationSec)
 
   return {
-    startWallIso: results[0]?.startWallIso || new Date().toISOString(),
-    endWallIso: results[results.length - 1]?.endWallIso || new Date().toISOString(),
+    startWallIso: new Date(startTimeMs).toISOString(),
+    endWallIso: new Date(endTimeMs).toISOString(),
     targetRpm,
     durationSec,
     maxInflight,
@@ -597,7 +597,7 @@ function summarizeWorkerResults(results, { targetRpm, durationSec, maxInflight, 
     transportErrors,
     injectedFaultHeaderCount,
     nonInjectedErrors,
-    nonInjectedErrorRate: Number(nonInjectedErrorRate.toFixed(6)),
+    nonInjectedErrorRate,
     achievedRpm,
     dispatchedRpm,
     achievedRatio: targetRpm > 0 ? Number((achievedRpm / targetRpm).toFixed(4)) : 0,
@@ -833,7 +833,10 @@ export function startPanelLoaders({
 
 async function runWorkerEngines(opts) {
   const { workers = 1, corpusPath, templates, targetRpm, maxInflight } = opts
-  const numWorkers = Math.max(1, Number(workers) || 1)
+  const requestedWorkers = Math.max(1, Math.trunc(Number(workers)) || 1)
+  if (!Number.isSafeInteger(requestedWorkers)) throw new Error('workers must be finite')
+  const capacity = Math.ceil(maxInflight)
+  const numWorkers = Math.min(requestedWorkers, Math.max(1, capacity || 1))
   if (numWorkers === 1) {
     const loadedTemplates = templates || (await loadCorpusTemplates(corpusPath))
     const single = await executeProxyEngine({ ...opts, templates: loadedTemplates, workerId: 0 })
@@ -842,8 +845,7 @@ async function runWorkerEngines(opts) {
 
   // Spawn worker_threads running this same module so 20K RPM never saturates a single event loop.
   const workerFile = fileURLToPath(import.meta.url)
-  const workerRpm = targetRpm / numWorkers
-  const workerMaxInflight = Math.max(1, Math.floor(maxInflight / numWorkers))
+  const workerMaxInflight = Math.floor(capacity / numWorkers)
 
   // If caller passed in-memory templates without corpusPath, serialize lightweight Uint8Arrays once.
   const serializableTemplates = corpusPath
@@ -871,9 +873,10 @@ async function runWorkerEngines(opts) {
             sutUrls: opts.sutUrls,
             apiKeys: opts.apiKeys,
             proxyPath: opts.proxyPath,
-            targetRpm: workerRpm,
+            targetRpm,
+            workerCount: numWorkers,
             durationSec: opts.durationSec,
-            maxInflight: workerMaxInflight,
+            maxInflight: workerMaxInflight + Number(w < capacity % numWorkers),
             requestTimeoutMs: opts.requestTimeoutMs,
             drainGraceMs: opts.drainGraceMs,
             routing: opts.routing,
@@ -983,7 +986,7 @@ export async function runLoadStep(options = {}) {
     targetRpm,
     durationSec,
     maxInflight,
-    workers: Math.max(1, Number(workers) || 1),
+    workers: workerResults.length,
   })
 
   return {

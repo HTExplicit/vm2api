@@ -7,106 +7,43 @@
  */
 import { getDb, withTransaction } from '../database.mjs'
 
-const SELECT_ALL_SQL = `SELECT
-  vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type,
-  subscription_active_until, extra_json, credits_json, reset_credits_json,
-  window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at,
-  limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason,
-  refresh_error, refresh_error_at, usage_updated_at, updated_at
-FROM codex_slot_runtime
-ORDER BY vm_id`
-
-const SELECT_ONE_SQL = `SELECT
-  vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type,
-  subscription_active_until, extra_json, credits_json, reset_credits_json,
-  window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at,
-  limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason,
-  refresh_error, refresh_error_at, usage_updated_at, updated_at
-FROM codex_slot_runtime
-WHERE vm_id = ?`
-
-const SQLITE_UPSERT_SQL = `INSERT INTO codex_slot_runtime (
-  vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type,
-  subscription_active_until, extra_json, credits_json, reset_credits_json,
-  window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at,
-  limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason,
-  refresh_error, refresh_error_at, usage_updated_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(vm_id) DO UPDATE SET
-  chatgpt_account_id = excluded.chatgpt_account_id,
-  email = excluded.email,
-  plan_type = excluded.plan_type,
-  chatgpt_plan_type = excluded.chatgpt_plan_type,
-  subscription_active_until = excluded.subscription_active_until,
-  extra_json = excluded.extra_json,
-  credits_json = excluded.credits_json,
-  reset_credits_json = excluded.reset_credits_json,
-  window_history_json = excluded.window_history_json,
-  used_5h_pct = excluded.used_5h_pct,
-  used_7d_pct = excluded.used_7d_pct,
-  reset_5h_at = excluded.reset_5h_at,
-  reset_7d_at = excluded.reset_7d_at,
-  limited_until_ms = excluded.limited_until_ms,
-  temp_unschedulable_until_ms = excluded.temp_unschedulable_until_ms,
-  temp_unschedulable_reason = excluded.temp_unschedulable_reason,
-  refresh_error = excluded.refresh_error,
-  refresh_error_at = excluded.refresh_error_at,
-  usage_updated_at = excluded.usage_updated_at,
-  updated_at = excluded.updated_at
-WHERE codex_slot_runtime.updated_at <= excluded.updated_at`
-
-const PG_UNNEST_UPSERT_SQL = `INSERT INTO codex_slot_runtime (
-  vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type,
-  subscription_active_until, extra_json, credits_json, reset_credits_json,
-  window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at,
-  limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason,
-  refresh_error, refresh_error_at, usage_updated_at, updated_at
-)
-SELECT * FROM UNNEST(
-  $1::text[],
-  $2::text[],
-  $3::text[],
-  $4::text[],
-  $5::text[],
-  $6::text[],
-  $7::text[],
-  $8::text[],
-  $9::text[],
-  $10::text[],
-  $11::double precision[],
-  $12::double precision[],
-  $13::text[],
-  $14::text[],
-  $15::bigint[],
-  $16::bigint[],
-  $17::text[],
-  $18::text[],
-  $19::text[],
-  $20::text[],
-  $21::text[]
-)
-ON CONFLICT (vm_id) DO UPDATE SET
-  chatgpt_account_id = EXCLUDED.chatgpt_account_id,
-  email = EXCLUDED.email,
-  plan_type = EXCLUDED.plan_type,
-  chatgpt_plan_type = EXCLUDED.chatgpt_plan_type,
-  subscription_active_until = EXCLUDED.subscription_active_until,
-  extra_json = EXCLUDED.extra_json,
-  credits_json = EXCLUDED.credits_json,
-  reset_credits_json = EXCLUDED.reset_credits_json,
-  window_history_json = EXCLUDED.window_history_json,
-  used_5h_pct = EXCLUDED.used_5h_pct,
-  used_7d_pct = EXCLUDED.used_7d_pct,
-  reset_5h_at = EXCLUDED.reset_5h_at,
-  reset_7d_at = EXCLUDED.reset_7d_at,
-  limited_until_ms = EXCLUDED.limited_until_ms,
-  temp_unschedulable_until_ms = EXCLUDED.temp_unschedulable_until_ms,
-  temp_unschedulable_reason = EXCLUDED.temp_unschedulable_reason,
-  refresh_error = EXCLUDED.refresh_error,
-  refresh_error_at = EXCLUDED.refresh_error_at,
-  usage_updated_at = EXCLUDED.usage_updated_at,
-  updated_at = EXCLUDED.updated_at
-WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at`
+// Keep sync and batch writes in the same column order as the read projection.
+const columnTypes = {
+  vm_id: 'text',
+  chatgpt_account_id: 'text',
+  email: 'text',
+  plan_type: 'text',
+  chatgpt_plan_type: 'text',
+  subscription_active_until: 'text',
+  extra_json: 'text',
+  credits_json: 'text',
+  reset_credits_json: 'text',
+  window_history_json: 'text',
+  used_5h_pct: 'double precision',
+  used_7d_pct: 'double precision',
+  reset_5h_at: 'text',
+  reset_7d_at: 'text',
+  limited_until_ms: 'bigint',
+  temp_unschedulable_until_ms: 'bigint',
+  temp_unschedulable_reason: 'text',
+  refresh_error: 'text',
+  refresh_error_at: 'text',
+  usage_updated_at: 'text',
+  updated_at: 'text',
+  quota_sample_json: 'text',
+}
+const columns = Object.keys(columnTypes)
+const columnList = columns.join(', ')
+const select = `SELECT ${columnList} FROM codex_slot_runtime`
+const insert = `INSERT INTO codex_slot_runtime (${columnList})`
+const updates = columns.filter((column) => column !== 'vm_id').map((column) => `${column} = excluded.${column}`)
+const onConflict = `ON CONFLICT (vm_id) DO UPDATE SET ${updates.join(', ')}
+  WHERE codex_slot_runtime.updated_at <= excluded.updated_at`
+const SELECT_ALL_SQL = `${select} ORDER BY vm_id`
+const SELECT_ONE_SQL = `${select} WHERE vm_id = ?`
+const UPSERT_SQL = `${insert} VALUES (${columns.map(() => '?').join(', ')}) ${onConflict}`
+const arrayParameters = columns.map((column, i) => `$${i + 1}::${columnTypes[column]}[]`)
+const PG_UNNEST_UPSERT_SQL = `${insert} SELECT * FROM UNNEST(${arrayParameters.join(', ')}) ${onConflict}`
 
 const SECRET_KEYS = new Set(['access_token', 'refresh_token', 'id_token', 'accessToken', 'refreshToken', 'idToken'])
 
@@ -183,6 +120,9 @@ function parseJson(raw, fallback = null) {
 
 export function decodeCodexRuntimeRow(row) {
   if (!row?.vm_id) return null
+  // SQL NULL identifies a legacy row. JSON null records that the current
+  // windows reconstruct the last sample, including after a pending flag clears.
+  const sample = Object.hasOwn(row, 'quota_sample') ? row.quota_sample : (row.quota_sample_json ?? undefined)
   return {
     vm_id: String(row.vm_id),
     chatgpt_account_id: cleanStr(row.chatgpt_account_id),
@@ -190,7 +130,8 @@ export function decodeCodexRuntimeRow(row) {
     plan_type: cleanStr(row.plan_type),
     chatgpt_plan_type: cleanStr(row.chatgpt_plan_type),
     subscription_active_until: cleanStr(row.subscription_active_until),
-    extra: parseJson(row.extra_json ?? row.extra, {}) || {},
+    extra: parseJson(row.extra_json ?? row.extra, {}),
+    ...(sample !== undefined && { quota_sample: parseJson(sample) }),
     credits: parseJson(row.credits_json ?? row.credits, null),
     reset_credits: parseJson(row.reset_credits_json ?? row.reset_credits, null),
     window_history: parseJson(row.window_history_json ?? row.window_history, null),
@@ -217,48 +158,26 @@ export function normalizeCodexRuntimeRecord(record, nowIso = new Date().toISOStr
   if (!decoded) return null
   return {
     ...decoded,
-    extra_json: JSON.stringify(decoded.extra || {}),
+    extra_json: JSON.stringify(decoded.extra),
+    quota_sample_json: Object.hasOwn(decoded, 'quota_sample') ? JSON.stringify(decoded.quota_sample) : null,
     credits_json: decoded.credits ? JSON.stringify(decoded.credits) : null,
     reset_credits_json: decoded.reset_credits ? JSON.stringify(decoded.reset_credits) : null,
     window_history_json: decoded.window_history ? JSON.stringify(decoded.window_history) : null,
   }
 }
 
-function rowToOrderedParams(norm) {
-  return [
-    norm.vm_id,
-    norm.chatgpt_account_id,
-    norm.email,
-    norm.plan_type,
-    norm.chatgpt_plan_type,
-    norm.subscription_active_until,
-    norm.extra_json,
-    norm.credits_json,
-    norm.reset_credits_json,
-    norm.window_history_json,
-    norm.used_5h_pct,
-    norm.used_7d_pct,
-    norm.reset_5h_at,
-    norm.reset_7d_at,
-    norm.limited_until_ms,
-    norm.temp_unschedulable_until_ms,
-    norm.temp_unschedulable_reason,
-    norm.refresh_error,
-    norm.refresh_error_at,
-    norm.usage_updated_at,
-    norm.updated_at,
-  ]
-}
-
 /**
- * Async PostgreSQL loader for all Codex slot runtime records (`0 Atomics.wait`).
+ * Async PostgreSQL loader for Codex runtime records (`0 Atomics.wait`).
  * @param {import('pg').Pool|null} pgPool
+ * @param {string[]|null} [ids] limit a conflict readback to the submitted batch
  * @returns {Promise<Map<string, object>>}
  */
-export async function listAllCodexRuntimeAsync(pgPool) {
+export async function listAllCodexRuntimeAsync(pgPool, ids = null) {
   const map = new Map()
   if (!pgPool || typeof pgPool.query !== 'function') return map
-  const res = await pgPool.query(SELECT_ALL_SQL)
+  const res = ids
+    ? await pgPool.query(`${select} WHERE vm_id = ANY($1::text[])`, [ids])
+    : await pgPool.query(SELECT_ALL_SQL)
   for (const row of res?.rows || []) {
     const decoded = decodeCodexRuntimeRow(row)
     if (decoded?.vm_id) map.set(decoded.vm_id, decoded)
@@ -286,13 +205,11 @@ export async function upsertCodexRuntimeBatchPgAsync(pgPool, records = []) {
     }
   }
   if (!byId.size) return 0
-  const cols = Array.from({ length: 21 }, () => [])
-  for (const norm of byId.values()) {
-    const ordered = rowToOrderedParams(norm)
-    for (let i = 0; i < 21; i += 1) cols[i].push(ordered[i])
-  }
-  await pgPool.query(PG_UNNEST_UPSERT_SQL, cols)
-  return byId.size
+  const cols = columns.map((column) => Array.from(byId.values(), (row) => row[column]))
+  const result = await pgPool.query(PG_UNNEST_UPSERT_SQL, cols)
+  // PostgreSQL excludes rows skipped by ON CONFLICT ... WHERE. Some pool
+  // adapters omit the command tag, so keep their previous submitted count.
+  return result?.rowCount ?? byId.size
 }
 
 export async function deleteCodexRuntimePgAsync(pgPool, vmId) {
@@ -306,7 +223,7 @@ export class CodexRuntimeRepo {
     this.db = db
     this._all = db.prepare(SELECT_ALL_SQL)
     this._one = db.prepare(SELECT_ONE_SQL)
-    this._upsert = db.prepare(SQLITE_UPSERT_SQL)
+    this._upsert = db.prepare(UPSERT_SQL)
     this._delete = db.prepare('DELETE FROM codex_slot_runtime WHERE vm_id = ?')
   }
 
@@ -329,8 +246,8 @@ export class CodexRuntimeRepo {
   upsert(record) {
     const norm = normalizeCodexRuntimeRecord(record)
     if (!norm) return null
-    this._upsert.run(...rowToOrderedParams(norm))
-    return decodeCodexRuntimeRow(norm)
+    const result = this._upsert.run(...columns.map((column) => norm[column]))
+    return Number(result.changes) === 0 ? this.get(norm.vm_id) : decodeCodexRuntimeRow(norm)
   }
 
   upsertBatch(records = []) {
@@ -343,7 +260,7 @@ export class CodexRuntimeRepo {
     if (!list.length) return 0
     withTransaction(this.db, () => {
       for (const norm of list) {
-        this._upsert.run(...rowToOrderedParams(norm))
+        this._upsert.run(...columns.map((column) => norm[column]))
       }
     })
     return list.length

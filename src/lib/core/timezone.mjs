@@ -56,6 +56,7 @@ export function zonedParts(ms, timeZone) {
       minute: 'numeric',
       second: 'numeric',
     })
+    if (partsFormatters.size >= 512) partsFormatters.clear()
     partsFormatters.set(timeZone, fmt)
   }
   const out = {}
@@ -63,58 +64,64 @@ export function zonedParts(ms, timeZone) {
   return out
 }
 
-function seenWallMs(ms, timeZone) {
-  const seen = zonedParts(ms, timeZone)
-  return Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute, seen.second)
+function utcOffsetMs(ms, timeZone) {
+  const local = zonedParts(ms, timeZone)
+  const utc = new Date(ms)
+  // The local date is the same day or an adjacent one, including across months.
+  const delta = local.day - utc.getUTCDate()
+  const days = delta < -1 ? 1 : delta > 1 ? -1 : delta
+  const hours = days * 24 + local.hour - utc.getUTCHours()
+  const minutes = hours * 60 + local.minute - utc.getUTCMinutes()
+  return (minutes * 60 + local.second - utc.getUTCSeconds()) * 1000
 }
 
-/**
- * Epoch ms for a wall-clock time in `timeZone` (DST-safe, including skipped-midnight
- * spring-forward transitions such as America/Santiago 2026-09-06). Out-of-range days roll over.
- */
-export function zonedWallToMs({ year, month, day, hour = 0, minute = 0 }, timeZone) {
-  const target = Date.UTC(year, month - 1, day, hour, minute)
-  let ms = target
-  let matched = null
-  for (let i = 0; i < 3; i++) {
-    const seen = seenWallMs(ms, timeZone)
-    if (seen === target) {
-      matched = ms
-      break
-    }
-    ms += target - seen
-  }
-  if (matched !== null) {
-    let best = matched
-    // Ambiguous fall-back wall time: return the earliest matching instant.
-    for (const shift of [3_600_000, 1_800_000, 7_200_000]) {
-      const earlier = best - shift
-      if (seenWallMs(earlier, timeZone) === target) {
-        best = earlier
-        break
-      }
-    }
-    return best
-  }
+const DAY_MS = 86_400_000
+const MAX_DATE_MS = 8_640_000_000_000_000
 
-  // Non-existent wall time inside a spring-forward DST gap (e.g. skipped midnight):
-  // find the exact first valid instant at or after `target`.
-  let lo = ms
-  let hi = ms
-  const stepMs = 3_600_000
-  for (let i = 0; i < 6 && seenWallMs(lo, timeZone) >= target; i++) lo -= stepMs
-  for (let i = 0; i < 6 && seenWallMs(hi, timeZone) < target; i++) hi += stepMs
-  if (seenWallMs(lo, timeZone) < target && seenWallMs(hi, timeZone) >= target) {
-    let loSec = Math.floor(lo / 1_000)
-    let hiSec = Math.ceil(hi / 1_000)
-    while (loSec + 1 < hiSec) {
-      const midSec = Math.floor((loSec + hiSec) / 2)
-      if (seenWallMs(midSec * 1_000, timeZone) >= target) hiSec = midSec
-      else loSec = midSec
-    }
-    return hiSec * 1_000
+// The two probes enclose every possible instant for this wall time. IANA
+// offsets change at most once in this interval. A fold gives two exact
+// candidates. A gap brackets its transition between the two candidates.
+function resolveWallMs(target, timeZone, last = false) {
+  if (timeZone === 'UTC' && Number.isFinite(target)) return target
+  const before = utcOffsetMs(Math.max(-MAX_DATE_MS, target - DAY_MS), timeZone)
+  const after = utcOffsetMs(Math.min(MAX_DATE_MS, target + DAY_MS), timeZone)
+  if (before === after) return target - before
+  const early = target - Math.max(before, after)
+  const late = target - Math.min(before, after)
+  const first = last ? late : early
+  const second = last ? early : late
+  if (first + utcOffsetMs(first, timeZone) === target) return first
+  if (second + utcOffsetMs(second, timeZone) === target) return second
+
+  let lo = Math.floor(early / 1000)
+  let hi = Math.ceil(late / 1000)
+  while (lo + 1 < hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    if (utcOffsetMs(mid * 1000, timeZone) === before) lo = mid
+    else hi = mid
   }
-  return ms
+  return hi * 1000 - (last ? 1 : 0)
+}
+
+/** Earliest matching instant, or the first real instant after a skipped wall time. */
+export function zonedWallToMs({ year, month, day, hour = 0, minute = 0 }, timeZone) {
+  return resolveWallMs(Date.UTC(year, month - 1, day, hour, minute), timeZone)
+}
+
+/** Last real millisecond of a civil date. A skipped or impossible date has none. */
+export function zonedDayEndMs(year, month, day, timeZone) {
+  const target = Date.UTC(year, month - 1, day, 23, 59, 59, 999)
+  const date = new Date(target)
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null
+  let end
+  try {
+    end = resolveWallMs(target, timeZone, true)
+    const actual = zonedParts(end, timeZone)
+    return actual.year === year && actual.month === month && actual.day === day ? end : null
+  } catch {
+    // Invalid configuration historically interprets date-only expiry in UTC.
+    return target
+  }
 }
 
 /** Local midnight `dayOffset` days from the day containing `ms`. */

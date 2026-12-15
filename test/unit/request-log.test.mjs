@@ -1,5 +1,4 @@
 import test, { afterEach } from 'node:test'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
@@ -21,6 +20,7 @@ import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { createRespond } from '../../src/lib/http/respond.mjs'
 import { gateVerdict } from '../../src/lib/protocol/intercept-stats.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
@@ -1422,7 +1422,7 @@ test('cleanup removes rows older than retainDays', async () => {
   })
   store.repo.insertDebug('rid-old', new Date(Date.now() - 30 * 86400_000).toISOString(), { old: true })
   assert.equal(store.repo.count(), 2)
-  store.cleanup()
+  await store.cleanup()
   assert.equal(store.repo.count(), 1)
   assert.equal(store.getDebug('rid-old'), null)
 })
@@ -1553,7 +1553,7 @@ test('cleanup keeps 7-day summaries and drops 3-day-old debug', async () => {
     ts: fiveDaysAgo,
   })
   store.repo.insertDebug('rid-mid', fiveDaysAgo, { old: true })
-  store.cleanup()
+  await store.cleanup()
   assert.equal(store.repo.count(), 1)
   assert.equal(store.repo.getDebug('rid-mid'), null)
 })
@@ -1566,7 +1566,7 @@ test('cleanup trims oldest debug rows when over max_mb', async () => {
     store.repo.insertDebug(`rid-${i}`, new Date(Date.now() - (4 - i) * 1000).toISOString(), { blob })
   }
   assert.ok(store.repo.debugBytes() > 1024 * 1024)
-  store.cleanup()
+  await store.cleanup()
   assert.ok(store.repo.debugBytes() <= 1024 * 1024)
   assert.equal(store.getDebug('rid-0'), null)
   assert.ok(store.getDebug('rid-3'))
@@ -1772,6 +1772,8 @@ test('tenant log scope follows the slot owner at write time, not the current own
   `)
   logOne(store, { user_id: 'bob', vm_id: 'vm-a', error_code: 'upstream_error', status: 500 })
   store.db.exec(`UPDATE vms SET owner_user_id = 'alice', origin = 'admin_assigned' WHERE id = 'vm-a'`)
+  // The real assignment route invalidates the owner cached before reassignment.
+  await store._getCache()?.entity?.invalidateVmOwner('vm-a')
   const testChat = logOne(store, { api_key_kind: 'master', vm_id: 'vm-a', error_code: 'upstream_error', status: 500 })
 
   const mine = store.queryNormal({ owner_user_id: 'alice' })

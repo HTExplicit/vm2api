@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { refreshFleetKernels } from '../../scripts/fleet-services.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
@@ -1516,4 +1517,70 @@ test('fleet sync uses the existing selection once without downloading or install
   assert.deepEqual(calls, [
     { method: 'POST', endpoint: '/api/panel/wrap-cli/sync', body: { ids: vms.map((vm) => vm.id), restart: true } },
   ])
+})
+
+test('bc8bc7c1e fleet finalization targets only applicable slots and never posts an empty all-slot selection', async () => {
+  const local = { node: null, family: 'claude' }
+  const remote = { node: 1, family: 'claude' }
+  const gpt = { node: null, family: 'codex' }
+  const slot = fc.record({
+    node: fc.option(fc.integer({ min: 0, max: 5 })),
+    family: fc.constantFrom('codex', 'claude'),
+  })
+  await fc.assert(
+    fc.asyncProperty(fc.array(slot, { maxLength: 25 }), fc.boolean(), async (specs, wrapped) => {
+      const vms = specs.map(({ node, family }, i) => ({
+        id: 'slot-' + i,
+        family,
+        node_id: node == null ? null : 'n' + node,
+      }))
+      const nodes = Array.from({ length: 6 }, (_, id) => ({
+        id: 'n' + id,
+        platform: id % 2 ? 'darwin' : 'linux',
+        link: { state: 'ready' },
+      }))
+      const ids = specs.flatMap(({ family, node }, i) =>
+        family === 'claude' && (node == null || node % 2 === 0) ? ['slot-' + i] : [],
+      )
+      const sync = specs.some(({ family, node }) => family === 'claude' || node != null)
+      const expected = vms.map(({ id }) => ({ id, ok: true }))
+      await withServer(
+        {
+          '/health': () => ({ status: 'ok' }),
+          '/api/panel/vms': () => ({ ok: true, data: wrapped ? { items: vms } : vms }),
+          '/api/panel/cluster/nodes': () => ({ ok: true, data: { items: nodes } }),
+          '/api/panel/wrap-cli/sync': () => kernelSync(expected),
+          '/api/panel/vms/fleet-update': () => telemetry(ids.map((id) => ({ id, ok: true }))),
+        },
+        async (base, requests) => {
+          const result = await runFleet({
+            KIN_AUTO_SYNC_BASE: base,
+            VM2API_API_KEY: 'test-key',
+            KIN_FLEET_LINK_WAIT_MS: '50',
+          })
+          assert.equal(result.code, 0, result.stderr)
+          const posted = requests.filter((r) => r.method === 'POST').map((r) => [r.url, JSON.parse(r.body)])
+          assert.deepEqual(posted, [
+            ...(sync ? [['/api/panel/wrap-cli/sync', { ids: vms.map((v) => v.id), restart: true }]] : []),
+            ...(ids.length ? [['/api/panel/vms/fleet-update', { action: 'telemetry', concurrency: 4, ids }]] : []),
+          ])
+          const report = JSON.parse(result.stdout)
+          assert.equal(report.total, ids.length)
+          assert.equal(report.skipped_not_applicable, vms.length - ids.length)
+          assert.equal(report.kernel_sync.total, sync ? vms.length : 0)
+        },
+      )
+    }),
+    {
+      seed: 462118,
+      numRuns: 20,
+      examples: [
+        [[], true],
+        [[gpt], false],
+        [[remote], true],
+        [[{ ...gpt, node: 0 }], true],
+        [[local, remote, gpt, { ...remote, node: 0 }, remote], false],
+      ],
+    },
+  )
 })

@@ -509,12 +509,38 @@ export function evaluateRawSseFastPathParity({
   }
 }
 
+// First token includes admission and setup. The first upstream byte can be
+// hidden reasoning, so measure it independently of generated content.
+function recordHopTimings(logBag, logCtx, result) {
+  logBag.first_token_ms = Number.isFinite(result?.firstTokenAt)
+    ? Math.max(0, result.firstTokenAt - logCtx.t0)
+    : (result?.ttftMs ?? null)
+  logBag.first_byte_ms = Number.isFinite(result?.firstByteAt)
+    ? Math.max(0, result.firstByteAt - logCtx.t0)
+    : (result?.firstByteMs ?? null)
+  logBag.generation_ms = result?.generationMs ?? null
+}
+
 export function createHandleProtocol(deps) {
   const issuedTools = createIssuedToolReplay({ store: deps.issuedToolReplayStore || null })
   const siwcOverloadRetries = new Map()
   const toolIdOwners = createToolIdOwnerTracker()
   const json = (...args) => deps.json(...args)
   const writeSSEHeaders = (...args) => deps.writeSSEHeaders(...args)
+  function apiConverters(converted) {
+    return {
+      createClaudeMessageAssembler,
+      applyClaudeSSELineToMessage,
+      createOpenAIChatStreamState,
+      claudeSSELineToOpenAIChatChunks,
+      createOpenAICompletionStreamState,
+      claudeSSELineToOpenAICompletionChunks,
+      createResponsesStreamState: (model, id) => createResponsesStreamState(model, id, converted.responseTools),
+      claudeSSELineToResponsesEvents,
+      hidePersonaUsageInSseLine,
+      writeSSEHeaders,
+    }
+  }
   const readBody = (...args) => deps.readBody(...args)
   const requireAuth = (...args) => deps.requireAuth(...args)
   const authenticateRequest = async (req, res) =>
@@ -597,9 +623,9 @@ export function createHandleProtocol(deps) {
   const registeredReplayHooks = new WeakSet()
   const getSchedulerRuntime = (req = null) => {
     const rt =
-    (typeof deps.getSchedulerRuntime === 'function' ? deps.getSchedulerRuntime() : deps.schedulerRuntime) ||
-    req?._schedulerRuntime ||
-    null
+      (typeof deps.getSchedulerRuntime === 'function' ? deps.getSchedulerRuntime() : deps.schedulerRuntime) ||
+      req?._schedulerRuntime ||
+      null
     if (rt && typeof rt.registerStickyCleanupHook === 'function' && !registeredReplayHooks.has(rt)) {
       registeredReplayHooks.add(rt)
       rt.registerStickyCleanupHook(({ filter = {}, sessionIds = [] } = {}) => {
@@ -801,16 +827,16 @@ export function createHandleProtocol(deps) {
       })
       return rewriteClient503To429(
         {
-        status: 503,
-        retryAfterSec: 1,
-        body: {
-          type: 'error',
-          error: {
-            type: 'api_error',
-            code: 'scheduler_unavailable',
-            message: logBag.error_message,
+          status: 503,
+          retryAfterSec: 1,
+          body: {
+            type: 'error',
+            error: {
+              type: 'api_error',
+              code: 'scheduler_unavailable',
+              message: logBag.error_message,
+            },
           },
-        },
         },
         { panelDiagnostics },
       )
@@ -1519,18 +1545,7 @@ export function createHandleProtocol(deps) {
           logBag.sent_model = sentModel
           logBag.upstream_response_model = upstreamResponseModel
         },
-        converters: {
-          createClaudeMessageAssembler,
-          applyClaudeSSELineToMessage,
-          createOpenAIChatStreamState,
-          claudeSSELineToOpenAIChatChunks,
-          createOpenAICompletionStreamState,
-          claudeSSELineToOpenAICompletionChunks,
-          createResponsesStreamState: (model, id) => createResponsesStreamState(model, id, converted.responseTools),
-          claudeSSELineToResponsesEvents,
-          hidePersonaUsageInSseLine,
-          writeSSEHeaders,
-        },
+        converters: apiConverters(converted),
       })
     } finally {
       clientAbort.settle()
@@ -1555,14 +1570,7 @@ export function createHandleProtocol(deps) {
     if (result?.stopReason) logBag.stop_reason = result.stopReason
     logBag.sent_model = result?.sentModel || null
     logBag.upstream_response_model = result?.upstreamResponseModel || null
-    // TTFT is generated content; the upstream window also includes hidden reasoning.
-    logBag.first_token_ms = Number.isFinite(result?.firstTokenAt)
-      ? Math.max(0, result.firstTokenAt - logCtx.t0)
-      : (result?.ttftMs ?? null)
-    logBag.first_byte_ms = Number.isFinite(result?.firstByteAt)
-      ? Math.max(0, result.firstByteAt - logCtx.t0)
-      : (result?.firstByteMs ?? null)
-    logBag.generation_ms = result?.generationMs ?? null
+    recordHopTimings(logBag, logCtx, result)
     logBag.final_state = result?.terminalState || null
     if (result?.upstreamStatus != null) afterHop?.(result)
     attachPricing(logBag, {
@@ -1624,6 +1632,68 @@ export function createHandleProtocol(deps) {
     return sent
   }
 
+  function releaseRequestBody(req) {
+    if (!req || typeof req !== 'object') return
+    if ('rawBodyBytes' in req) req.rawBodyBytes = null
+    if ('rawBody' in req) req.rawBody = null
+  }
+
+  async function authenticateLoggedRequest(req, res, logCtx, logBag, { beforeFinish, onAbort } = {}) {
+    let authPending = true
+    let finishedDuringAuth = false
+    const releasePayload = () => {
+      logBag.inbound_body = logBag.outbound_body = null
+      logBag.inbound_summary = logBag.outbound_summary = null
+      logBag.cache_prefix = logBag.cache_continuity = null
+      releaseRequestBody(req)
+    }
+    function finish() {
+      // Authentication can end the response before returning its rejection details.
+      if (authPending) {
+        finishedDuringAuth = true
+        return
+      }
+      try {
+        beforeFinish?.()
+      } catch {}
+      try {
+        const groupId = req.apiKeyRecord?.group_id ?? 1
+        requestLog.finish(logCtx, {
+          status: res.statusCode || 0,
+          api_key_kind: req.apiKeyKind || null,
+          api_key_id: req.apiKeyRecord?.id || null,
+          user_id: req.apiKeyRecord?.user_id ?? null,
+          group_id: groupId,
+          rate_multiplier: resolveGroupRate(req),
+          ...logBag,
+        })
+      } catch {
+        requestLog.abort?.(logCtx)
+      } finally {
+        releasePayload()
+      }
+    }
+    logCtx._logPersister = bindResponseLogPersistence(res, finish, {
+      requestLog, logCtx,
+      onAbort() {
+        releasePayload()
+        onAbort?.()
+      },
+    })
+    try {
+      const ok = await authenticateRequest(req, res)
+      if (!ok) {
+        logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
+        logBag.error_message = req.authError?.message || 'Invalid credentials'
+        logBag.api_key_presented = presentedApiKeyForLog(req.presentedApiKey)
+      }
+      return ok
+    } finally {
+      authPending = false
+      if (finishedDuringAuth) finish()
+    }
+  }
+
   function settleProtocolLogOnExit(res, logCtx, threw = false) {
     if (logCtx?._logPersister) {
       logCtx._logPersister.settleOnExit({ threw })
@@ -1645,10 +1715,7 @@ export function createHandleProtocol(deps) {
       threw = true
       throw err
     } finally {
-      if (req && typeof req === 'object') {
-        if ('rawBodyBytes' in req) req.rawBodyBytes = null
-        if ('rawBody' in req) req.rawBody = null
-      }
+      releaseRequestBody(req)
       settleProtocolLogOnExit(res, logCtx, threw)
     }
   }
@@ -1701,11 +1768,18 @@ export function createHandleProtocol(deps) {
       toolPruneClosed = true
       toolPruneAttempt?.rollback()
     }
-    res.once('close', discardToolPrune)
-    req.once('aborted', discardToolPrune)
-    logCtx._logPersister = bindResponseLogPersistence(
-      res,
-      () => {
+    const detachToolPrune = () => {
+      const offRequest = req.off || req.removeListener
+      const offResponse = res.off || res.removeListener
+      offRequest?.call(req, 'aborted', discardToolPrune)
+      offResponse?.call(res, 'close', discardToolPrune)
+    }
+    const onAbort = () => {
+      detachToolPrune()
+      discardToolPrune()
+    }
+    const beforeFinish = () => {
+      toolPruneClosed = true
       try {
         const usage = logBag.usage || {}
         toolPruneAttempt?.commit({
@@ -1717,43 +1791,13 @@ export function createHandleProtocol(deps) {
             Number(usage.cache_creation_tokens ?? usage.cache_creation_input_tokens ?? 0),
           outputTokens: Number(usage.output_tokens || 0),
         })
-      } catch {}
-      try {
-        const groupId = req.apiKeyRecord?.group_id ?? 1
-        requestLog.finish(logCtx, {
-          status: res.statusCode || 0,
-          api_key_kind: req.apiKeyKind || null,
-          api_key_id: req.apiKeyRecord?.id || null,
-          user_id: req.apiKeyRecord?.user_id ?? null,
-          group_id: groupId,
-          rate_multiplier: resolveGroupRate(req),
-          ...logBag,
-        })
-      } catch {
-        requestLog.abort?.(logCtx)
       } finally {
-        // Release large payload references immediately once log entry is enqueued
-        // so 100K-context requests do not pin V8 old-space memory under high concurrency.
-        logBag.inbound_body = null
-        logBag.outbound_body = null
-        logBag.inbound_summary = null
-        logBag.outbound_summary = null
-        logBag.cache_prefix = null
-        logBag.cache_continuity = null
-        if (req && typeof req === 'object') {
-          if ('rawBodyBytes' in req) req.rawBodyBytes = null
-          if ('rawBody' in req) req.rawBody = null
-        }
+        detachToolPrune()
       }
-      },
-      { requestLog, logCtx },
-    )
-    if (!(await authenticateRequest(req, res))) {
-      logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
-      logBag.error_message = req.authError?.message || 'Invalid credentials'
-      logBag.api_key_presented = presentedApiKeyForLog(req.presentedApiKey)
-      return
     }
+    res.once('close', discardToolPrune)
+    req.once('aborted', discardToolPrune)
+    if (!(await authenticateLoggedRequest(req, res, logCtx, logBag, { beforeFinish, onAbort }))) return
 
     let inbound
     try {
@@ -2472,8 +2516,8 @@ export function createHandleProtocol(deps) {
         res,
         apiPicked.code === 'model_not_found' ? 404 : 503,
         {
-        type: 'error',
-        error: { type: 'api_error', code: apiPicked.code, message: apiPicked.message },
+          type: 'error',
+          error: { type: 'api_error', code: apiPicked.code, message: apiPicked.message },
         },
         { panelDiagnostics },
       )
@@ -3285,13 +3329,13 @@ export function createHandleProtocol(deps) {
         : resolveSeatIdentity({ inbound, body: ctx.body, headers: req.headers, clientIp: clientIp(req) }).key
     const sessionKeys =
       summarySession || !stickyEnabled
-      ? { stickyKey: null, stickyKeys: [] }
+        ? { stickyKey: null, stickyKeys: [] }
         : canonicalSession
           ? { stickyKey: canonicalSession, stickyKeys: [canonicalSession] }
-        : {
-            stickyKey: stickyRouter?.extractPoolKey?.(req, inbound, { platform: 'anthropic' }) || null,
-            stickyKeys: stickyRouter?.collectPoolKeys?.(req, inbound, { platform: 'anthropic' }) || [],
-          }
+          : {
+              stickyKey: stickyRouter?.extractPoolKey?.(req, inbound, { platform: 'anthropic' }) || null,
+              stickyKeys: stickyRouter?.collectPoolKeys?.(req, inbound, { platform: 'anthropic' }) || [],
+            }
     // Sessionless batch traffic: stick (key, workload) to a small elastic group
     // of accounts instead of fanning out over the pool. See pool/batch-group.mjs.
     let batchPick = null
@@ -3331,7 +3375,7 @@ export function createHandleProtocol(deps) {
       !!parentSession || (!!inboundIdentity.sessionId && familySession === inboundIdentity.sessionId)
     const familyKey =
       !familySession || !stickyEnabled
-      ? null
+        ? null
         : (familyTrusted ? stickyRouter?.canonicalFamilyKey?.(familySession) : null) ||
           stickyRouter?.familyKey?.(req, familySession, 'anthropic') ||
           null
@@ -3624,7 +3668,7 @@ export function createHandleProtocol(deps) {
             sessionId: outboundSessionId,
             model: attemptBody?.model || personaIn?.model || '',
             entrypoint: ccEntrypointFromRouting(getRouting()),
-            })
+          })
         : { hideTokens: 0, responseMask: null }
       return { attemptBody, hideTokens, responseMask }
     }
@@ -3706,12 +3750,12 @@ export function createHandleProtocol(deps) {
             res,
             503,
             {
-            type: 'error',
-            error: {
-              type: 'api_error',
-              code: 'scheduler_unavailable',
-              message: logBag.error_message,
-            },
+              type: 'error',
+              error: {
+                type: 'api_error',
+                code: 'scheduler_unavailable',
+                message: logBag.error_message,
+              },
             },
             { panelDiagnostics, retryAfterSec: 1 },
           )
@@ -3775,8 +3819,8 @@ export function createHandleProtocol(deps) {
             res,
             activeApiSelection?.code === 'model_not_found' ? 404 : 503,
             {
-            type: 'error',
-            error: { type: 'api_error', code: logBag.error_code, message: logBag.error_message },
+              type: 'error',
+              error: { type: 'api_error', code: logBag.error_code, message: logBag.error_message },
             },
             { panelDiagnostics },
           )
@@ -3849,18 +3893,7 @@ export function createHandleProtocol(deps) {
             routing: getRouting(),
             redactionPrincipal: req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : ''),
             redactionSession: String(req.headers?.['x-claude-code-session-id'] || ''),
-            converters: {
-              createClaudeMessageAssembler,
-              applyClaudeSSELineToMessage,
-              createOpenAIChatStreamState,
-              claudeSSELineToOpenAIChatChunks,
-              createOpenAICompletionStreamState,
-              claudeSSELineToOpenAICompletionChunks,
-              createResponsesStreamState: (model, id) => createResponsesStreamState(model, id, converted.responseTools),
-              claudeSSELineToResponsesEvents,
-              hidePersonaUsageInSseLine,
-              writeSSEHeaders,
-            },
+            converters: apiConverters(converted),
           })
 
           if (result?.ok) {
@@ -4025,14 +4058,7 @@ export function createHandleProtocol(deps) {
       if (personaHideTokens && rawApiUsage) logBag.raw_usage = rawApiUsage
       logBag.usage = usageForLog(billedApiUsage, { cacheTtl })
       logBag.upstream_model = result?.model || null
-      // TTFT is generated content; the upstream window also includes hidden reasoning.
-      logBag.first_token_ms = Number.isFinite(result?.firstTokenAt)
-        ? Math.max(0, result.firstTokenAt - logCtx.t0)
-        : (result?.ttftMs ?? null)
-      logBag.first_byte_ms = Number.isFinite(result?.firstByteAt)
-        ? Math.max(0, result.firstByteAt - logCtx.t0)
-        : (result?.firstByteMs ?? null)
-      logBag.generation_ms = result?.generationMs ?? null
+      recordHopTimings(logBag, logCtx, result)
       logBag.final_state = result?.terminalState || null
       logBag.attempt_count = apiAttempts || (result?.endpointId ? 1 : 0)
       if (result?.upstreamStatus != null || (result && !result.ok && result.upstreamError)) afterHop(result)
@@ -5328,8 +5354,8 @@ export function createHandleProtocol(deps) {
               slotSwitched,
               sessionPurified: true,
               targetAccountId: selected.accountId,
-                  })
-            }
+            })
+          }
           const httpSlotForward = applySlotForwardPipeline(hopBody, {
             profile: slotProfile,
             callerCwd: detectedInboundCwd,
@@ -5810,14 +5836,7 @@ export function createHandleProtocol(deps) {
     })
     logBag.upstream_model = result?.body?.model || result?.model || null
     logBag.upstream_response_model = result?.upstreamResponseModel || null
-    // Kernel stream firstTokenAt is generated content; include admission/setup via t0.
-    logBag.first_token_ms = Number.isFinite(result?.firstTokenAt)
-      ? Math.max(0, result.firstTokenAt - logCtx.t0)
-      : (result?.ttftMs ?? null)
-    logBag.first_byte_ms = Number.isFinite(result?.firstByteAt)
-      ? Math.max(0, result.firstByteAt - logCtx.t0)
-      : (result?.firstByteMs ?? null)
-    logBag.generation_ms = result?.generationMs ?? null
+    recordHopTimings(logBag, logCtx, result)
     logBag.stop_reason = result?.body?.stop_reason || result?.stopReason || null
     logBag.via = result?.via || 'go-worker-pool'
     if (result?.finalState === 'content_filter' || logBag.stop_reason === 'refusal') {
@@ -6040,6 +6059,7 @@ export function createHandleProtocol(deps) {
       threw = true
       throw err
     } finally {
+      releaseRequestBody(req)
       settleProtocolLogOnExit(res, logCtx, threw)
     }
   }
@@ -6064,45 +6084,7 @@ export function createHandleProtocol(deps) {
       attempt_count: null,
       final_state: null,
     }
-    logCtx._logPersister = bindResponseLogPersistence(
-      res,
-      () => {
-      try {
-        const groupId = req.apiKeyRecord?.group_id ?? 1
-        requestLog.finish(logCtx, {
-          status: res.statusCode || 0,
-          api_key_kind: req.apiKeyKind || null,
-          api_key_id: req.apiKeyRecord?.id || null,
-          user_id: req.apiKeyRecord?.user_id ?? null,
-          group_id: groupId,
-          rate_multiplier: resolveGroupRate(req),
-          ...logBag,
-        })
-      } catch {
-        requestLog.abort?.(logCtx)
-      } finally {
-        // Release large payload references immediately once log entry is enqueued
-        // so 100K-context requests do not pin V8 old-space memory under high concurrency.
-        logBag.inbound_body = null
-        logBag.outbound_body = null
-        logBag.inbound_summary = null
-        logBag.outbound_summary = null
-        logBag.cache_prefix = null
-        logBag.cache_continuity = null
-        if (req && typeof req === 'object') {
-          if ('rawBodyBytes' in req) req.rawBodyBytes = null
-          if ('rawBody' in req) req.rawBody = null
-        }
-      }
-      },
-      { requestLog, logCtx },
-    )
-    if (!(await authenticateRequest(req, res))) {
-      logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
-      logBag.error_message = req.authError?.message || 'Invalid credentials'
-      logBag.api_key_presented = presentedApiKeyForLog(req.presentedApiKey)
-      return
-    }
+    if (!(await authenticateLoggedRequest(req, res, logCtx, logBag))) return
     let body
     try {
       body = await readBody(req, inboundBodyLimit(getRouting(), cfg.limits.max_body_bytes))
@@ -6339,6 +6321,7 @@ export function createHandleProtocol(deps) {
       threw = true
       throw err
     } finally {
+      releaseRequestBody(req)
       settleProtocolLogOnExit(res, logCtx, threw)
     }
   }
@@ -6363,45 +6346,7 @@ export function createHandleProtocol(deps) {
       attempt_count: null,
       final_state: null,
     }
-    logCtx._logPersister = bindResponseLogPersistence(
-      res,
-      () => {
-      try {
-        const groupId = req.apiKeyRecord?.group_id ?? 1
-        requestLog.finish(logCtx, {
-          status: res.statusCode || 0,
-          api_key_kind: req.apiKeyKind || null,
-          api_key_id: req.apiKeyRecord?.id || null,
-          user_id: req.apiKeyRecord?.user_id ?? null,
-          group_id: groupId,
-          rate_multiplier: resolveGroupRate(req),
-          ...logBag,
-        })
-      } catch {
-        requestLog.abort?.(logCtx)
-      } finally {
-        // Release large payload references immediately once log entry is enqueued
-        // so 100K-context requests do not pin V8 old-space memory under high concurrency.
-        logBag.inbound_body = null
-        logBag.outbound_body = null
-        logBag.inbound_summary = null
-        logBag.outbound_summary = null
-        logBag.cache_prefix = null
-        logBag.cache_continuity = null
-        if (req && typeof req === 'object') {
-          if ('rawBodyBytes' in req) req.rawBodyBytes = null
-          if ('rawBody' in req) req.rawBody = null
-        }
-      }
-      },
-      { requestLog, logCtx },
-    )
-    if (!(await authenticateRequest(req, res))) {
-      logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
-      logBag.error_message = req.authError?.message || 'Invalid credentials'
-      logBag.api_key_presented = presentedApiKeyForLog(req.presentedApiKey)
-      return
-    }
+    if (!(await authenticateLoggedRequest(req, res, logCtx, logBag))) return
     let body
     let parsedFromMultipart = false
     try {

@@ -193,13 +193,8 @@ export const FAILED_REQUEST_STATES = ['incomplete', 'transport_error', 'error', 
  * Client ingress auth (missing / unknown / disabled / expired sk-kin).
  * Log these rejections without counting them as operational or SLA failures.
  */
-export const INGRESS_AUTH_ERROR_CODES = new Set([
-  'auth_failed',
-  'invalid_api_key',
-  'missing_api_key',
-  'api_key_disabled',
-  'api_key_expired',
-])
+export const INGRESS_AUTH_ERROR_CODES = new Set(Object.keys(CODE_MAP).filter(code => CODE_MAP[code] === 'auth'))
+const INGRESS_CODES_SQL = [...INGRESS_AUTH_ERROR_CODES].map(code => `'${code}'`).join(', ')
 
 /** 5h/7d/限流仍算账号可用，SLA 也不把这些请求当失败。入口坏钥匙同口径。 */
 export const SLA_OK_ERROR_CODES = new Set([
@@ -258,44 +253,37 @@ export function resolveMutedErrorClasses(raw) {
 }
 
 export function ingressAuthSql() {
-  const codes = [...INGRESS_AUTH_ERROR_CODES].map((code) => `'${code}'`).join(', ')
   const cred = "'upstream_auth_error','oauth_need_reimport','oauth_refresh_failed'"
   return `(
-    IFNULL(error_code, '') IN (${codes})
+    IFNULL(error_code, '') IN (${INGRESS_CODES_SQL})
     OR (
-      status IN (401, 403)
+      IFNULL(status, 0) IN (401, 403)
       AND IFNULL(vm_id, '') = ''
       AND IFNULL(error_code, '') NOT IN (${cred})
     )
   )`
 }
 
-/**
- * The muted `auth` class, matching `classifyRequestError`: a slotless 401/403 is ingress auth
- * unless its code already names another class. Policy refusals (claude_code_only,
- * key_group_mismatch, distill_blocked…) are 403s too and must stay visible.
- */
-function mutedAuthSql() {
-  const classified = Object.keys(CODE_MAP)
-    .filter((code) => CODE_MAP[code] !== 'auth')
-    .map((code) => `'${code}'`)
-    .join(',')
-  const ingressCodes = [...INGRESS_AUTH_ERROR_CODES].map((code) => `'${code}'`).join(', ')
-  return `(${ingressAuthSql()} AND IFNULL(error_code, '') NOT IN (${classified}) AND (IFNULL(error_code, '') = '' OR IFNULL(error_code, '') IN (${ingressCodes})))`
-}
+// The generic filter is also used with the historical three-column schema.
+// An explicit non-ingress code always wins over a bare 401 or 403.
+const AUTH_FILTER_SQL = `(NOT (${ingressAuthSql()} AND IFNULL(error_code, '') IN ('', ${INGRESS_CODES_SQL})))`
 
-export function excludeErrorClassSql(classes) {
-  const list = Array.isArray(classes)
-    ? classes
-    : String(classes || '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-  const parts = []
-  for (const id of list) {
-    if (id === 'auth') parts.push(`NOT ${mutedAuthSql()}`)
-  }
-  return parts.length ? `(${parts.join(' AND ')})` : ''
+// A stored receipt has additional routing and cancellation context. Keep
+// upstream credentials and client cancellations visible, as in the live view.
+// CASE also makes an absent status a definite non-match for the 401/403 arm.
+const USAGE_AUTH_FILTER_SQL = `(NOT CASE
+  WHEN status IN (401, 403) THEN COALESCE(vm_id, '') = '' AND COALESCE(via, '') <> 'api-kernel'
+    AND COALESCE(error_code, '') IN ('', ${INGRESS_CODES_SQL})
+  WHEN error_code IS NULL OR (final_state = 'cancelled' AND (status IS NULL OR status < 400 OR status = 499)) THEN FALSE
+  ELSE error_code IN (${INGRESS_CODES_SQL})
+END)`
+
+export function excludeErrorClassSql(classes, { usageLog = false } = {}) {
+  const muted = Array.isArray(classes)
+    ? classes.includes('auth')
+    : String(classes || '').split(',').some(s => s.trim() === 'auth')
+  if (!muted) return ''
+  return usageLog ? USAGE_AUTH_FILTER_SQL : AUTH_FILTER_SQL
 }
 
 /**
@@ -339,9 +327,7 @@ export function isIgnoredClientCancel(row = {}) {
   const status = Number(row?.status) || 0
   const code = String(row?.error_code || '').trim()
   if (status >= 400 && status !== 499) return false
-  if (row.final_state === 'cancelled') return true
-  if (IGNORED_ERROR_CODES.has(code)) return true
-  return false
+  return row.final_state === 'cancelled' || IGNORED_ERROR_CODES.has(code)
 }
 
 export function isErrorRow(row) {
@@ -365,36 +351,36 @@ export function classifyRequestError(row = {}) {
 
   if (!isLocalOrLicense) {
     if (THINKING_SIGNATURE_RE.test(text)) id = 'signature'
-  else if ((id === 'upstream' || (!id && status === 503)) && /overload|负载过高/.test(text)) id = 'overloaded'
+    else if ((id === 'upstream' || (!id && status === 503)) && /overload|负载过高/.test(text)) id = 'overloaded'
     else if (!id && /负载过高/.test(text)) id = 'overloaded'
-  else if (!id && /no eligible|无可用账号|没有可用账号/.test(text)) id = 'unavailable'
-  // Kernel labels an AUP refusal HTTP 400 upstream_invalid_request. The audit
-  // feed only reads the refusal class, so the sentence wins over that code.
-  // Auth stays credential even when the body quotes the Usage Policy.
-  if (
-    id !== 'auth' &&
-    id !== 'credential' &&
+    else if (!id && /no eligible|无可用账号|没有可用账号/.test(text)) id = 'unavailable'
+    // Kernel labels an AUP refusal HTTP 400 upstream_invalid_request. The audit
+    // feed only reads the refusal class, so the sentence wins over that code.
+    // Auth stays credential even when the body quotes the Usage Policy.
+    if (
+      id !== 'auth' &&
+      id !== 'credential' &&
       isUsagePolicyErrorMessage(row?.error_message) &&
-    !isOauthCredentialFailure(row, text, code)
-  ) {
-    id = 'refusal'
-  }
-  // Kernel / gateway protocol mismatches (e.g. stripped advisor beta or
-  // kernel-injected input_schema on a typed server tool) are platform bugs,
-  // not client request-format errors.
-  if (
-    code === 'gateway_protocol_error' ||
-    (id === 'request' &&
-      status === 400 &&
-      /(?:tools\.\d+\.advisor_\w+\.input_schema:\s*extra inputs are not permitted|input tag 'advisor_\w+' found using 'type' does not match)/i.test(
-        text,
-      ))
-  ) {
-    id = 'gateway_protocol'
-  }
-  // "Third-party apps now draw from your extra usage": the caller is not
-  // Claude Code. Older rows logged it as refusal_guard; it is a client error.
-  if (id !== 'auth' && id !== 'credential' && isThirdPartyClientMessage(row?.error_message)) id = 'request'
+      !isOauthCredentialFailure(row, text, code)
+    ) {
+      id = 'refusal'
+    }
+    // Kernel / gateway protocol mismatches (e.g. stripped advisor beta or
+    // kernel-injected input_schema on a typed server tool) are platform bugs,
+    // not client request-format errors.
+    if (
+      code === 'gateway_protocol_error' ||
+      (id === 'request' &&
+        status === 400 &&
+        /(?:tools\.\d+\.advisor_\w+\.input_schema:\s*extra inputs are not permitted|input tag 'advisor_\w+' found using 'type' does not match)/i.test(
+          text,
+        ))
+    ) {
+      id = 'gateway_protocol'
+    }
+    // "Third-party apps now draw from your extra usage": the caller is not
+    // Claude Code. Older rows logged it as refusal_guard; it is a client error.
+    if (id !== 'auth' && id !== 'credential' && isThirdPartyClientMessage(row?.error_message)) id = 'request'
     if (
       (id === 'auth' || id === 'upstream') &&
       (status === 401 || status === 403) &&
@@ -403,30 +389,28 @@ export function classifyRequestError(row = {}) {
     ) {
       id = 'credential'
     }
-  if (!id) {
+    if (!id) {
       if (/poison request aborted/.test(text)) id = 'request'
       else if (/extra usage|entitlement|quota|5h|7d/.test(text) && (status === 429 || /quota|usage/.test(text)))
         id = 'quota'
-    else if (/socks|proxy|cloudflare|just a moment/.test(text)) id = 'proxy'
-    else if (/timeout|timed out|deadline/.test(text) || status === 408 || status === 504) id = 'timeout'
-    else if (/aborted|connection reset|socket hang up|premature.*close/.test(text)) id = 'transport'
-    else if (/incomplete/.test(text)) id = 'incomplete'
-    else if (
-      INGRESS_AUTH_ERROR_CODES.has(code) ||
-      /missing_api|invalid_api|api[_-]?key|missing credentials|invalid credentials/.test(text)
-    ) {
-      id = isOauthCredentialFailure(row, text, code) ? 'credential' : 'auth'
-    } else if (status === 401 || status === 403 || /oauth|reimport|revoked/.test(text)) {
-      id = isOauthCredentialFailure(row, text, code) ? 'credential' : 'auth'
-    } else if (status === 429) id = 'rate_limit'
-    else if (status === 529 || /overload|负载过高/.test(text)) id = 'overloaded'
-    else if (status === 503 || /no eligible/.test(text)) id = 'unavailable'
-    else if (status === 400 || status === 422) id = 'request'
-    else if (row.final_state === 'transport_error') id = 'transport'
-    else if (row.final_state === 'incomplete') id = 'incomplete'
-    else if (status >= 500) id = 'upstream'
-    else id = 'other'
-  }
+      else if (/socks|proxy|cloudflare|just a moment/.test(text)) id = 'proxy'
+      else if (status === 408 || status === 504) id = 'timeout'
+      else if (/aborted|connection reset|socket hang up|premature.*close/.test(text)) id = 'transport'
+      else if (/incomplete/.test(text)) id = 'incomplete'
+      else if (
+        status === 401 || status === 403 || INGRESS_AUTH_ERROR_CODES.has(code) ||
+        /missing_api|invalid_api|api[_-]?key|missing credentials|invalid credentials|oauth|reimport|revoked/.test(text)
+      ) {
+        id = isOauthCredentialFailure(row, text, code) ? 'credential' : 'auth'
+      } else if (status === 429) id = 'rate_limit'
+      else if (status === 529 || /overload|负载过高/.test(text)) id = 'overloaded'
+      else if (status === 503 || /no eligible/.test(text)) id = 'unavailable'
+      else if (status === 400 || status === 422) id = 'request'
+      else if (row.final_state === 'transport_error') id = 'transport'
+      else if (row.final_state === 'incomplete') id = 'incomplete'
+      else if (status >= 500) id = 'upstream'
+      else id = 'other'
+    }
   }
 
   const meta = ERROR_CLASSES[id] || ERROR_CLASSES.other
@@ -442,13 +426,9 @@ export function enrichLogRow(row) {
   if (!row) return row
   const cls = classifyRequestError(row)
   if (!cls) {
-    return {
-      ...row,
-      error_class: null,
-      error_owner: null,
-      error_label: null,
-      ...(isIgnoredClientCancel(row) && !row.final_state ? { final_state: 'cancelled' } : {}),
-    }
+    const clean = { ...row, error_class: null, error_owner: null, error_label: null }
+    if (!row.final_state && row.error_code && isIgnoredClientCancel(row)) clean.final_state = 'cancelled'
+    return clean
   }
   const committedFailure = !row.final_state && Number(row.status) >= 200 && Number(row.status) < 300
   return { ...row, ...cls, ...(committedFailure ? { final_state: 'incomplete' } : {}) }

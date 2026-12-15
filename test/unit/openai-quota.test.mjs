@@ -20,7 +20,8 @@ import {
 } from '../../src/lib/oauth/openai-quota.mjs'
 import { persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import fc from 'fast-check'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { CodexRuntimeStore, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { buildCodexUsageView, CODEX_CREDITS_TTL_MS, extraToCodexSnapshot } from '../../src/lib/protocol/codex-usage.mjs'
@@ -188,18 +189,25 @@ function seedMeasuredQuota(root) {
   }).codex
 }
 
-test('a successful weekly quota refresh updates the SQLite park read by the scheduler', async (t) => {
+async function weeklyStore(t, root) {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'weekly_quota_park' })
+  const store = new CodexRuntimeStore({ db, pgPool })
+  setActiveCodexRuntimeStore(store)
+  t.after(async () => {
+    setActiveCodexRuntimeStore(null)
+    try { await store.close() } finally {
+      await close()
+      fs.rmSync(root, { recursive: true })
+    }
+  })
+  return { db, store }
+}
+
+test('a successful weekly quota refresh updates the PostgreSQL park read by the scheduler', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-weekly-park-'))
   const vmId = 'vm-codex-01'
   writeGptSlot(root, vmId)
-  const db = createDatabase({ dbPath: path.join(root, 'test.db') })
-  const store = new CodexRuntimeStore({ db })
-  setActiveCodexRuntimeStore(store)
-  t.after(async () => {
-    await store.close()
-    db.close()
-    fs.rmSync(root, { recursive: true })
-  })
+  const { db, store } = await weeklyStore(t, root)
 
   const now = Date.now()
   const reset = Math.floor(now / 1000) + 3600
@@ -233,27 +241,37 @@ test('a successful weekly quota refresh updates the SQLite park read by the sche
       return { status: 200, json: async () => ({ credits: [] }) }
     },
   })
-  assert.equal(telemetry().unschedulable_reason, 'quota_7d_header')
+  // This scheduler sends soft quota limits to Rust independently of hard availability.
+  assert.equal(telemetry().codex_quota_limited, true)
+  assert.equal(telemetry().unschedulable_reason, null)
   assert.equal(getVm(root, vmId, { mergeRuntime: false }).temp_unschedulable_reason, undefined)
 
   assert.equal((await refresh(0, now)).ok, true)
+  await store.flush()
   assert.equal(getVm(root, vmId).codex.usage.limits.used_7d_percent, 0)
   assert.deepEqual({ ...park.get(vmId) }, { temp_unschedulable_reason: null, temp_unschedulable_until_ms: null })
   assert.equal(telemetry().schedulable, true)
   assert.equal(telemetry().temp_unschedulable_until_ms, 0)
+  assert.equal(telemetry().codex_quota_limited, false)
 
   assert.equal((await refresh(100, now + 1)).ok, true)
+  await store.flush()
   assert.equal(park.get(vmId).temp_unschedulable_reason, 'quota_7d_header')
-  assert.equal(getVm(root, vmId, { mergeRuntime: false }).temp_unschedulable_reason, 'quota_7d_header')
-  assert.equal(telemetry().schedulable, false)
+  assert.equal(getVm(root, vmId, { mergeRuntime: false }).temp_unschedulable_reason, undefined)
+  assert.equal(getVm(root, vmId).temp_unschedulable_reason, 'quota_7d_header')
+  assert.equal(telemetry().schedulable, true)
+  assert.equal(telemetry().codex_quota_limited, true)
 
   // Inventory reconciliation also repairs stores already carrying the newer
   // usage sample and the older park.
   persistCodexQuotaSnapshot(root, vmId, { extra: extraFromRateLimit(payload(0), now + 2), now: now + 2 })
+  await store.flush()
   assert.equal(park.get(vmId).temp_unschedulable_reason, 'quota_7d_header')
   const [slot] = listVms(root, {}, { reconcileCodexQuota: true })
+  await store.flush()
   assert.equal(slot.temp_unschedulable_reason, null)
   assert.equal(park.get(vmId).temp_unschedulable_reason, null)
+  assert.equal(telemetry().codex_quota_limited, false)
   assert.equal(telemetry().schedulable, true)
 })
 
@@ -349,25 +367,51 @@ test('a partial WHAM measurement keeps the other window and omitted fields in th
   assert.equal(saved.codex.credits, undefined, 'a successful balance check does not invent a missing credit sample')
 })
 
-test('quota refresh and reset return business errors for upstream 401 while retaining the authentication block', async (t) => {
+test('fork 7427dc545, cb893f19e: rejected quota reads preserve both measured windows and the panel session', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-quota-auth-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  writeGptSlot(root)
-  for (const operation of [queryOpenaiQuota, resetOpenaiQuota]) {
-    const result = await operation({
-      projectRoot: root,
-      vmId: 'vm-codex-01',
-      rotate: false,
-      fetchImpl: async () => ({ status: 401, json: async () => ({ error: 'unauthorized' }) }),
-    })
-    assert.equal(result.ok, false)
-    assert.equal(result.error, 'upstream_auth')
-    assert.equal(result.status, 502, 'the panel must not interpret upstream 401 as an expired login')
-    assert.equal(result.upstream_status, 401)
-    const vm = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-codex-01.json'), 'utf8'))
-    assert.equal(vm.codex.auth_block.status, 401)
-    assert.equal(vm.codex.auth_block.source, 'quota')
-  }
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  let serial = 0
+  await fc.assert(
+    fc.asyncProperty(
+      fc.nat(100),
+      fc.nat(100),
+      fc.array(fc.boolean(), { minLength: 1, maxLength: 3 }),
+      async (primary, secondary, attempts) => {
+        const vmId = 'vm-quota-' + ++serial
+        writeGptSlot(root, vmId)
+        const extra = extraFromRateLimit({
+          primary_window: { used_percent: primary, limit_window_seconds: 18000 },
+          secondary_window: { used_percent: secondary, limit_window_seconds: 604800 },
+        })
+        const saved = persistCodexQuotaSnapshot(root, vmId, { extra, sampledAt: extra.codex_usage_updated_at })
+        for (const reset of attempts) {
+          const operation = reset ? resetOpenaiQuota : queryOpenaiQuota
+          const result = await operation({
+            projectRoot: root,
+            vmId,
+            rotate: false,
+            fetchImpl: async () => ({ status: 401, json: async () => ({ error: 'unauthorized' }) }),
+          })
+          assert.deepEqual(
+            [result.ok, result.error, result.status, result.upstream_status],
+            [false, 'upstream_auth', 502, 401],
+          )
+          const vm = JSON.parse(fs.readFileSync(path.join(root, 'vms', vmId + '.json'), 'utf8'))
+          assert.equal(vm.codex.auth_block.status, 401)
+          assert.equal(vm.codex.auth_block.source, 'quota')
+          assert.deepEqual(vm.codex.extra, saved.codex.extra)
+        }
+      },
+    ),
+    {
+      seed: 1250107,
+      numRuns: 18,
+      examples: [
+        [0, 100, [false, true]],
+        [100, 0, [true, false]],
+      ],
+    },
+  )
 })
 
 test('queryOpenaiQuota persists 5h/7d extra and reset credits', async () => {
@@ -953,15 +997,14 @@ test('persistCodexQuotaSnapshot backfills email and markCodexGrantDead ends acti
   const { markCodexGrantDead, readCodexAccounts, setCodexSlotTrackers } = await import(
     '../../src/lib/vm/codex-slot.mjs'
   )
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-email-lc-'))
-  const db = createDatabase({ dbPath: path.join(root, 'test.db') })
-  t.after(() => {
+  const { db, close } = await openTestDatabase({ prefix: 'codex_quota_identity' })
+  t.after(async () => {
     setCodexSlotTrackers({})
-    db.close()
-    fs.rmSync(root, { recursive: true, force: true })
+    await close()
+    fs.rmSync(root, { recursive: true })
   })
   fs.mkdirSync(path.join(root, 'vms', 'vm-31'), { recursive: true })
   fs.writeFileSync(
@@ -1137,4 +1180,69 @@ test('queryOpenaiQuota and resetOpenaiQuota route via ABI 2 shared kernel ops, r
     credBefore,
     'single-writer: credentials file untouched on reauth_required',
   )
+})
+
+test('1423e493a unreadable measurements preserve the last real credits check and quota sample', async t => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-clock-'))
+  t.after(() => fs.rmSync(parent, { recursive: true }))
+  const absent = fc.constantFrom('array', 'arrayOfRecords', 'invalid', 'missing', 'null', 'string', 'number', 'boolean')
+  await fc.assert(fc.asyncProperty(fc.nat(86400), fc.array(absent, { minLength: 1, maxLength: 5 }), async (delay, steps) => {
+    const root = fs.mkdtempSync(path.join(parent, 'sample-'))
+    const vmId = 'vm-codex-01'
+    writeGptSlot(root, vmId)
+    const previous = seedMeasuredQuota(root)
+    const checkedAt = new Date(Date.UTC(2026, 0, 1) + delay * 1000).toISOString()
+    const credits = { has_credits: false, balance: '0', unlimited: false, fetched_at: checkedAt }
+    persistCodexQuotaSnapshot(root, vmId, { credits, checkedAt })
+    for (const [i, step] of steps.entries()) {
+      let calls = 0
+      const result = await queryOpenaiQuota({
+        projectRoot: root, vmId, rotate: false, now: Date.parse(checkedAt) + 1 + i,
+        fetchImpl: async () => {
+          calls++
+          if (step === 'missing') return { status: 204 }
+          if (step === 'invalid') return { status: 200, text: async () => '{' }
+          const body = { null: null, string: 'unknown', number: 42, boolean: true, array: [], arrayOfRecords: [{}] }[step]
+          return { status: 200, json: async () => body }
+        },
+      })
+      assert.equal(calls, 1)
+      assert.equal(result.error, 'quota_sample_missing')
+      const { codex } = JSON.parse(fs.readFileSync(path.join(root, 'vms', vmId + '.json'), 'utf8'))
+      assert.equal(codex.credits_checked_at, checkedAt)
+      assert.deepEqual(codex.credits, credits)
+      assert.deepEqual(codex.extra, previous.extra)
+      assert.deepEqual(codex.usage.last_success.quota, previous.usage.quota)
+      assert.equal(codex.usage.last_success_at, previous.usage.last_success_at)
+      assert.equal(codex.usage.pending_refresh, true)
+    }
+  }), { seed: 479330, numRuns: 48, examples: [[0, ['invalid', 'null', 'missing']], [1, ['array', 'arrayOfRecords']]] })
+})
+
+test('7a3ad7b6a every valid weekly sample and its runtime hold remain in sync after a flush', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-park-'))
+  const vmId = 'vm-codex-01'
+  writeGptSlot(root, vmId)
+  const { db, store } = await weeklyStore(t, root)
+  const read = db.prepare('SELECT temp_unschedulable_reason, temp_unschedulable_until_ms FROM codex_slot_runtime WHERE vm_id = ?')
+  let now = Date.now()
+  const reset = Math.floor(now / 1000) + 3600
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: 79 }), fc.boolean(), async (used, repeat) => {
+    for (const percent of repeat ? [100, 100, used, used] : [100, used]) {
+      const rate_limit = { primary_window: { used_percent: percent, limit_window_seconds: 604800, reset_at: reset } }
+      const result = await queryOpenaiQuota({
+        projectRoot: root, vmId, now: ++now, rotate: false,
+        fetchImpl: async url => ({
+          status: 200,
+          json: async () => String(url) === CHATGPT_USAGE_URL ? { rate_limit, plan_type: 'promax' } : { credits: [] },
+        }),
+      })
+      assert.equal(result.ok, true)
+      await store.flush()
+      const current = read.get(vmId)
+      assert.equal(current.temp_unschedulable_reason, percent === 100 ? 'quota_7d_header' : null)
+      assert.equal(Number(current.temp_unschedulable_until_ms), percent === 100 ? reset * 1000 : 0)
+      assert.equal(getVm(root, vmId).temp_unschedulable_reason ?? null, current.temp_unschedulable_reason)
+    }
+  }), { seed: 754616, numRuns: 16, examples: [[0, false], [31, true]] })
 })

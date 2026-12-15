@@ -1176,16 +1176,16 @@ export function resolveGlobalPromptPolicy(routingConfig = {}) {
     .toLowerCase()
 
   const passthroughPolicy = () => ({
-      mode: 'passthrough',
+    mode: 'passthrough',
     preset: '',
-      text: '',
-      client_system_policy: 'prepend_pool',
+    text: '',
+    client_system_policy: 'prepend_pool',
   })
 
   if (rawPersonaPreset) {
     if (GLOBAL_PASSTHROUGH_MODES.has(rawPersonaPreset)) return passthroughPolicy()
     return globalPromptPolicyFromPreset(normalizeUnifiedPreset(rawPersonaPreset, 'official_full'))
-    }
+  }
   if (inject) {
     if (GLOBAL_PASSTHROUGH_MODES.has(inject)) return passthroughPolicy()
     const direct = normalizeUnifiedPreset(inject, null)
@@ -2005,6 +2005,7 @@ export class SchedulerRuntime {
   #ownsClient
   #getDb
   #getVms
+  #getVmForExit
   #getRoutingConfig
   #settings
   #apiKeyStore
@@ -2086,6 +2087,7 @@ export class SchedulerRuntime {
     })
     this.#getDb =
       typeof options.getDb === 'function' ? options.getDb : () => (isDbOpen() ? getDb() : options.apiKeyStore?.db)
+    this.#getVmForExit = typeof options.getVmForExit === 'function' ? options.getVmForExit : null
     this.#getVms =
       typeof options.getVms === 'function'
         ? options.getVms
@@ -3604,18 +3606,18 @@ export class SchedulerRuntime {
 
     let riskAuditPolicy = explicitRiskAuditPolicy === undefined ? null : explicitRiskAuditPolicy
     if (explicitRiskAuditPolicy === undefined) {
-    try {
-      const settingsObj = typeof this.#settings === 'function' ? this.#settings() : this.#settings
-      if (settingsObj && typeof settingsObj.get === 'function') {
-        riskAuditPolicy = settingsObj.get('risk_audit_policy', null)
-      } else if (settingsObj && typeof settingsObj === 'object') {
-        riskAuditPolicy = settingsObj.risk_audit_policy ?? settingsObj.risk_audit ?? null
-      } else if (db) {
-        riskAuditPolicy = new SettingsRepo(db).get('risk_audit_policy', null)
+      try {
+        const settingsObj = typeof this.#settings === 'function' ? this.#settings() : this.#settings
+        if (settingsObj && typeof settingsObj.get === 'function') {
+          riskAuditPolicy = settingsObj.get('risk_audit_policy', null)
+        } else if (settingsObj && typeof settingsObj === 'object') {
+          riskAuditPolicy = settingsObj.risk_audit_policy ?? settingsObj.risk_audit ?? null
+        } else if (db) {
+          riskAuditPolicy = new SettingsRepo(db).get('risk_audit_policy', null)
+        }
+      } catch {
+        riskAuditPolicy = null
       }
-    } catch {
-      riskAuditPolicy = null
-    }
     }
     const configuredDowngradeIds = [
       routing?.jev?.downgrade_pool_id,
@@ -5348,7 +5350,7 @@ export class SchedulerRuntime {
     extraStatuses = [],
     now = Date.now(),
     dsgExcludedNodeKeys = null,
-    ) {
+  ) {
     const dailyGate = this.#resolveDailySessionGate()
     if (!dailyGate) return []
     if (req?.is_admin_diagnostic) {
@@ -5481,8 +5483,8 @@ export class SchedulerRuntime {
   #rethrowGated(err, req, dailyRejectedStatuses = [], dsgExcludedNodeKeys = null) {
     if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
       if (fableRequiresMaxFromExhausted(err.explain, req?.[JS_GATE])) {
-      throw fableRequiresMaxError(err.explain)
-    }
+        throw fableRequiresMaxError(err.explain)
+      }
       if (quotaGuardTooLargeFromExhausted(err.explain, req?.[JS_GATE])) {
         throw quotaGuardTooLargeError(err.explain)
       }
@@ -5597,7 +5599,7 @@ export class SchedulerRuntime {
     return geminiUnschedulableReason(env) || (env?.proxy_ready === false ? 'proxy_not_ready' : entry.reason)
   }
 
-  #resolveExitIdForSelectedNode(selected) {
+  async #resolveExitIdForSelectedNode(selected) {
     if (!selected?.node_id) return null
     const nodeId = String(selected.node_id)
     const nodeType = String(selected.node_type || '')
@@ -5622,18 +5624,17 @@ export class SchedulerRuntime {
         proxyUrl: env.proxy_url || env.proxyUrl || null,
       })
     }
-    const vm = (this.#getVms() || []).find((v) => String(v?.id || '') === nodeId) || null
+    const slot = await this.#getVmForExit?.(nodeId, { batch: true })
+    const vm = slot?.id === nodeId ? slot : (this.#getVms() || []).find((v) => String(v?.id || '') === nodeId)
     return vm ? resolveExitId({ vm, proxyPool }) : null
   }
 
-  #trackLeaseExitId(res) {
+  async #trackLeaseExitId(res) {
     const leaseId = String(res?.lease_id || '').trim()
     if (!leaseId) return
-    const exitId = this.#resolveExitIdForSelectedNode(res?.selected_node)
-    if (!exitId) {
-      this.#leaseExitIds.delete(leaseId)
-      return
-    }
+    const exitId = await this.#resolveExitIdForSelectedNode(res?.selected_node)
+    this.#leaseExitIds.delete(leaseId)
+    if (!exitId) return
     if (this.#leaseExitIds.size >= 16384) {
       const oldest = this.#leaseExitIds.keys().next().value
       if (oldest !== undefined) this.#leaseExitIds.delete(oldest)
@@ -5641,11 +5642,32 @@ export class SchedulerRuntime {
     this.#leaseExitIds.set(leaseId, exitId)
   }
 
-  #takeLeaseExitId(leaseId) {
-    if (!leaseId) return null
-    const hit = this.#leaseExitIds.get(leaseId) ?? null
-    if (hit !== null) this.#leaseExitIds.delete(leaseId)
-    return hit
+  #takeLeaseExitId(leaseId, raw, includeTracked) {
+    const saved = this.#leaseExitIds.get(leaseId)
+    this.#leaseExitIds.delete(leaseId)
+    const id = raw.exit_id ?? raw.exitId ?? (includeTracked ? saved : null)
+    return typeof id === 'string' ? id.trim() || null : null
+  }
+
+  async #acceptLease(res, req) {
+    this.invalidateLiveSnapshot()
+    try {
+      this.#trackDailySessionLease(res, req)
+      await this.#trackLeaseExitId(res)
+      return { ...this.#annotateSessionMove(res, req), _request: req }
+    } catch (error) {
+      // The scheduler already reserved capacity. No caller has the ticket yet.
+      if (res?.lease_id) {
+        try {
+          await this.releaseLease(String(res.lease_id), 'aborted')
+        } catch (cause) {
+          try {
+            this.#onError?.(cause, { phase: 'abort_unclaimed_lease' })
+          } catch {}
+        }
+      }
+      throw error
+    }
   }
 
   async acquireNode(params = {}, opts = {}) {
@@ -5660,10 +5682,7 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, req)
     }
-    this.invalidateLiveSnapshot()
-    this.#trackDailySessionLease(res, req)
-    this.#trackLeaseExitId(res)
-    return { ...this.#annotateSessionMove(res, req), _request: req }
+    return this.#acceptLease(res, req)
   }
 
   async switchNode(params = {}, opts = {}) {
@@ -5685,9 +5704,7 @@ export class SchedulerRuntime {
     const rawCooldownScope = rawFailure.cooldown_scope ?? rawFailure.cooldownScope
     const cooldownScope =
       typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
-    const trackedExitId = this.#takeLeaseExitId(release_lease_id)
-    const rawExitId = rawFailure.exit_id ?? rawFailure.exitId ?? trackedExitId
-    const exitId = typeof rawExitId === 'string' && rawExitId.trim() ? rawExitId.trim() : null
+    const exitId = this.#takeLeaseExitId(release_lease_id, rawFailure, true)
     const failure = {
       http_status,
       error_class,
@@ -5718,10 +5735,7 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, next_attempt)
     }
-    this.invalidateLiveSnapshot()
-    this.#trackDailySessionLease(res, next_attempt)
-    this.#trackLeaseExitId(res)
-    return { ...this.#annotateSessionMove(res, next_attempt), _request: next_attempt }
+    return this.#acceptLease(res, next_attempt)
   }
 
   switchLease(params = {}, opts = {}) {
@@ -5820,9 +5834,7 @@ export class SchedulerRuntime {
     const rawCooldownScope = raw.cooldown_scope ?? raw.cooldownScope
     const cooldownScope =
       typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
-    const trackedExitId = this.#takeLeaseExitId(leaseIdToRelease)
-    const rawExitId = raw.exit_id ?? raw.exitId ?? (outcome === 'error' || outcome === 'timeout' ? trackedExitId : null)
-    const exitId = typeof rawExitId === 'string' && rawExitId.trim() ? rawExitId.trim() : null
+    const exitId = this.#takeLeaseExitId(leaseIdToRelease, raw, outcome === 'error' || outcome === 'timeout')
     const payload = {
       lease_id: leaseIdToRelease,
       outcome,
@@ -5860,8 +5872,8 @@ export class SchedulerRuntime {
     }
     if (res && res.ok === false && res.error_code === 'pool_exhausted') {
       if (fableRequiresMaxFromExhausted(res.explain, req[JS_GATE])) {
-      return { ...res, error_code: 'fable_requires_max' }
-    }
+        return { ...res, error_code: 'fable_requires_max' }
+      }
       if (quotaGuardTooLargeFromExhausted(res.explain, req[JS_GATE])) {
         return { ...res, error_code: 'quota_guard_request_too_large' }
       }
@@ -6261,17 +6273,17 @@ export class SchedulerRuntime {
     if (opts.clearDb !== false && !this.isStandby && !isEmbeddedRustGateway()) {
       const db = this.#resolveDb()
       const pgPool = this.#resolvePgPool(db)
-          const parsedNode = nodeKey ? parseNodeKey(nodeKey) : null
+      const parsedNode = nodeKey ? parseNodeKey(nodeKey) : null
       const deleteParams = {
-            pool_id: filter.pool_id || null,
-            scope_kind: filter.scope_kind || null,
-            model_family: filter.model_family || null,
-            identity_id: filter.identity_id || null,
-            machine_id: filter.machine_id || null,
-            session_id: filter.session_id || null,
-            node_type: filter.node_type || parsedNode?.node_type || null,
-            node_id: filter.node_id || parsedNode?.node_id || null,
-            allowAll: Boolean(filter.allowAll || filter.all),
+        pool_id: filter.pool_id || null,
+        scope_kind: filter.scope_kind || null,
+        model_family: filter.model_family || null,
+        identity_id: filter.identity_id || null,
+        machine_id: filter.machine_id || null,
+        session_id: filter.session_id || null,
+        node_type: filter.node_type || parsedNode?.node_type || null,
+        node_id: filter.node_id || parsedNode?.node_id || null,
+        allowAll: Boolean(filter.allowAll || filter.all),
       }
       if (pgPool && typeof pgPool.query === 'function') {
         try {

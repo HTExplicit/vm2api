@@ -233,7 +233,22 @@ export async function createPgTestDatabase({ baseUrl = getTestPgUrl(), prefix = 
 export async function dropPgTestDatabase(database, { baseUrl = getTestPgUrl() } = {}) {
   if (!baseUrl || !database) return
   if (!/^t_[0-9a-f]{8}_[a-zA-Z0-9_]+$/.test(database)) throw new Error(`unsafe test database name: ${database}`)
-  await withAdmin(baseUrl, (admin) => admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`))
+  await withAdmin(baseUrl, async (admin) => {
+    const sql = `DROP DATABASE IF EXISTS "${database}"`
+    try {
+      await admin.query(sql)
+    } catch (error) {
+      if (error.code !== '55006') throw error
+      await admin.query(sql + ' WITH (FORCE)')
+    }
+  })
+}
+
+// PgSyncDb.close() requests termination and clears its worker reference.
+// Register before close, including when a later fixture replaces the singleton.
+function workerExit(db) {
+  const worker = db?._worker
+  return worker?.threadId > 0 ? new Promise((resolve) => worker.once('exit', resolve)) : null
 }
 
 /**
@@ -261,6 +276,29 @@ export async function openTestDatabase({
   // A cloned database goes with DROP DATABASE; a schema in the shared database with DROP SCHEMA.
   const dropStore = () =>
     cloned ? dropPgTestDatabase(cloned.database, { baseUrl }) : dropPgTestSchema(schema, { baseUrl })
+  function opened(db, pgPool) {
+    const stopped = workerExit(db)
+    let closing
+    async function shutdown() {
+      if (global) {
+        if (getPgPool() === pgPool) await closeDatabaseAsync()
+      } else {
+        db.close()
+        await pgPool.end()
+      }
+      await stopped
+      await dropStore()
+    }
+    return {
+      db,
+      pgPool,
+      engine: 'postgres',
+      schema,
+      schemaUrl,
+      close: () => (closing ??= shutdown()),
+    }
+  }
+
   if (global) {
     await closeDatabaseAsync().catch(() => {})
     try {
@@ -271,21 +309,7 @@ export async function openTestDatabase({
         // The store is this test's alone: no reason to queue behind every other test's migrations.
         migrationLockScope: 'schema',
       })
-      const pgPool = getPgPool()
-      let closed = false
-      return {
-        db,
-        pgPool,
-        engine: 'postgres',
-        schema,
-        schemaUrl,
-        async close() {
-          if (closed) return
-          closed = true
-          await closeDatabaseAsync().catch(() => {})
-          await dropStore().catch(() => {})
-        },
-      }
+      return opened(db, getPgPool())
     } catch (err) {
       await closeDatabaseAsync().catch(() => {})
       await dropStore().catch(() => {})
@@ -302,28 +326,30 @@ export async function openTestDatabase({
     db.engine = 'postgres'
     db[DB_INSTANCE_ID] = `postgres:${cloned ? cloned.database : schema}`
   } catch (err) {
-    try {
-      await db?.close?.()
-    } catch {}
+    const stopped = workerExit(db)
+    db?.close()
     await pgPool.end().catch(() => {})
+    await stopped
     await dropStore().catch(() => {})
     throw err
   }
-  let closed = false
-  return {
-    db,
-    pgPool,
-    engine: 'postgres',
-    schema,
-    schemaUrl,
-    async close() {
-      if (closed) return
-      closed = true
-      try {
-        await db.close()
-      } catch {}
-      await pgPool.end().catch(() => {})
-      await dropStore().catch(() => {})
-    },
-  }
+  return opened(db, pgPool)
+}
+
+// Close secondary writers before dropping the shared test database. Register a
+// single cleanup before opening the writer so partial setup failures are safe.
+export async function openTestConnections(t, prefix, { withWriter = false } = {}) {
+  const fixture = await openTestDatabase({ prefix })
+  let writer
+  t.after(async () => {
+    try {
+      const stopped = workerExit(writer)
+      writer?.close()
+      await stopped
+    } finally {
+      await fixture.close()
+    }
+  })
+  if (withWriter) writer = await createPgSyncDb(resolvePgConfig({ connectionString: fixture.schemaUrl }))
+  return { ...fixture, writer }
 }

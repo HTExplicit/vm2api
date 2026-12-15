@@ -82,8 +82,8 @@ export async function withPersistentCatalogs(slots, root, siwc, configuredVersio
   }))
 }
 
-export function slotPersistentCatalog(slot, model) {
+export function slotPersistentCatalog(slot, model, indexes) {
   const binding = slot.codex_siwc
   if (slot.persistentUnknown || (binding?.enabled && binding.bound === false)) return null
-  return persistentCatalogEntry(binding?.enabled ? binding.models : slot.nativePersistentModels, model)
+  return persistentCatalogEntry(binding?.enabled ? binding.models : slot.nativePersistentModels, model, indexes)
 }

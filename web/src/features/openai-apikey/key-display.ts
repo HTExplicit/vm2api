@@ -5,6 +5,7 @@ import type {
   OpenaiApiKeyTarget,
 } from '@/types/panel-openai-apikey'
 import { formatBalanceAmount } from '@/lib/decimal-display'
+import { formatHostPort } from '@/lib/format'
 
 export const CALL_STATUS_LABELS: Record<OpenaiApiCallStatus, string> = {
   ready: '可调度',
@@ -43,7 +44,7 @@ export function maskedKey(prefix?: string | null): string {
 }
 
 export function proxyAddress(proxy: OpenaiApiKeyEntry['proxy']): string {
-  return proxy?.host && proxy.port ? `${proxy.host}:${proxy.port}` : ''
+  return proxy?.host && proxy.port ? formatHostPort(proxy.host, proxy.port) : ''
 }
 
 export function proxyName(proxy: OpenaiApiKeyEntry['proxy']): string {

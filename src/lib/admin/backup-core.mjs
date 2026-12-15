@@ -10,11 +10,15 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { readFileDigest } from '../core/file-content.mjs'
 import readline from 'node:readline'
+import { pipeline } from 'node:stream/promises'
 import zlib from 'node:zlib'
 import { spawnSync } from 'node:child_process'
+import { escapeIdentifier } from 'pg'
 import { getDb, getPgConfig, getPgPool } from '../db/database.mjs'
 import { buildPgConnectionString } from '../db/pg/config.mjs'
+import { withPgTransaction } from '../db/pg/repo-helper.mjs'
 import { BackupRepo } from '../db/repos/backup-repo.mjs'
 import { isValidVmId } from '../vm/vm-file.mjs'
 import { SIWC_CREDENTIAL_FILE } from '../vm/codex-siwc-store.mjs'
@@ -22,6 +26,10 @@ import { SIWC_CREDENTIAL_FILE } from '../vm/codex-siwc-store.mjs'
 // Deliberately bounded: guest disks, sockets, caches and binaries are not part
 // of this archive. Codex OAuth is not mirrored into the database.
 export const SLOT_BACKUP_FILES = ['codex-credentials.json', SIWC_CREDENTIAL_FILE]
+
+export function corruptBackup(message) {
+  return Object.assign(new Error(message), { code: 'backup_corrupt' })
+}
 
 /**
  * Strip embedded password from a PostgreSQL URI and pass it via `PGPASSWORD`
@@ -52,19 +60,8 @@ export function stamp(d = new Date()) {
   return d.toISOString().replace(/[:.]/g, '-')
 }
 
-export function sha256File(file) {
-  const h = crypto.createHash('sha256')
-  const fd = fs.openSync(file, 'r')
-  try {
-    const buf = Buffer.allocUnsafe(4 * 1024 * 1024)
-    let read = 0
-    while ((read = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-      h.update(read === buf.length ? buf : buf.subarray(0, read))
-    }
-  } finally {
-    fs.closeSync(fd)
-  }
-  return h.digest('hex')
+export function sha256File(file, scratch) {
+  return readFileDigest(file, { scratch }).digest
 }
 
 export function tarAvailable() {
@@ -270,31 +267,20 @@ function mkdtempOnDataVolume({ tmpDir }) {
   return fs.mkdtempSync(path.join(base, 'kin-backup-'))
 }
 
-function applyRetention(repo, retention) {
-  const drop = [...repo.beyondRetention(retention), ...repo.preRestoreBeyond(3)]
+async function applyRetentionAsync(repo, retention, publishedId) {
+  const drop = await repo.retentionCandidatesAsync(retention, publishedId)
   for (const rec of drop) {
-    try {
-      if (rec.file_path && fs.existsSync(rec.file_path)) fs.rmSync(rec.file_path, { force: true })
-    } catch {}
-    try {
-      repo.remove(rec.id)
-    } catch {}
-  }
-  return drop.length
-}
-
-async function applyRetentionAsync(repo, retention) {
-  const [beyond, preBeyond] = await Promise.all([repo.beyondRetentionAsync(retention), repo.preRestoreBeyondAsync(3)])
-  const drop = [...beyond, ...preBeyond]
-  for (const rec of drop) {
-    try {
-      if (rec.file_path && fs.existsSync(rec.file_path)) await fs.promises.rm(rec.file_path, { force: true })
-    } catch {}
+    if (rec.file_path) {
+      try {
+        await fs.promises.unlink(rec.file_path)
+      } catch (error) {
+        if (error.code !== 'ENOENT') continue
+      }
+    }
     try {
       await repo.removeAsync(rec.id)
     } catch {}
   }
-  return drop.length
 }
 
 function stageVmsAndConfig(ctx, tmp, includes, sha256s) {
@@ -345,43 +331,36 @@ function stageVmsAndConfig(ctx, tmp, includes, sha256s) {
 
 /** Sort PostgreSQL tables in FK parent-before-child topological order. */
 async function orderTablesByFk(client, tables) {
-  const fkRes = await client.query(`
-    SELECT DISTINCT
-      tc.table_name AS child_table,
-      ccu.table_name AS parent_table
-    FROM information_schema.table_constraints tc
-    JOIN information_schema.constraint_column_usage ccu
-      ON tc.constraint_name = ccu.constraint_name
-     AND tc.table_schema = ccu.table_schema
-    WHERE tc.constraint_type = 'FOREIGN KEY'
-      AND tc.table_schema = current_schema()
-  `)
-  const tableSet = new Set(tables)
-  const deps = new Map(tables.map((t) => [t, new Set()]))
-  const children = new Map(tables.map((t) => [t, new Set()]))
+  if (tables.length < 2) return tables
+  const fkRes = await client.query(
+    `
+    SELECT DISTINCT child.relname AS child_table, parent.relname AS parent_table
+    FROM pg_catalog.pg_constraint fk
+    JOIN pg_catalog.pg_class child ON child.oid = fk.conrelid
+    JOIN pg_catalog.pg_class parent ON parent.oid = fk.confrelid
+    WHERE fk.contype = 'f' AND child.oid <> parent.oid
+      AND child.relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = current_schema())
+      AND parent.relnamespace = child.relnamespace
+      AND child.relname = ANY($1::text[]) AND parent.relname = ANY($1::text[])
+    ORDER BY child.relname, parent.relname
+  `,
+    [tables],
+  )
+  const deps = new Map(tables.map((t) => [t, 0]))
+  const children = new Map(tables.map((t) => [t, []]))
   for (const { child_table: child, parent_table: parent } of fkRes.rows) {
-    if (child === parent || !tableSet.has(child) || !tableSet.has(parent)) continue
-    deps.get(child).add(parent)
-    children.get(parent).add(child)
+    deps.set(child, deps.get(child) + 1)
+    children.get(parent).push(child)
   }
-  const ordered = []
-  const queue = tables.filter((t) => deps.get(t).size === 0)
-  const seen = new Set(queue)
-  while (queue.length) {
-    const cur = queue.shift()
-    ordered.push(cur)
+  const ordered = tables.filter((t) => deps.get(t) === 0)
+  for (const cur of ordered) {
     for (const ch of children.get(cur)) {
-      deps.get(ch).delete(cur)
-      if (deps.get(ch).size === 0 && !seen.has(ch)) {
-        seen.add(ch)
-        queue.push(ch)
-      }
+      const remaining = deps.get(ch) - 1
+      deps.set(ch, remaining)
+      if (!remaining) ordered.push(ch)
     }
   }
-  for (const t of tables) {
-    if (!seen.has(t)) ordered.push(t)
-  }
-  return ordered
+  return ordered.concat(tables.filter((t) => deps.get(t) > 0))
 }
 
 function coercePgRestoreValue(val, dataType) {
@@ -398,13 +377,19 @@ function coercePgRestoreValue(val, dataType) {
   return val
 }
 
-async function insertPgRestoreRows(client, table, cols, rows, deferredJump, liveTableCols = null) {
-  const liveColMap = liveTableCols ? liveTableCols.get(table) : null
-  if (liveTableCols && !liveColMap) return
-  const activeCols = (cols || []).filter((c) => !liveColMap || liveColMap.has(c))
-  if (!rows.length || !activeCols.length) return
+async function insertPgRestoreRows(client, table, cols, rows, deferredJump, liveColMap) {
+  if (!rows.length) return
+  const activeCols = cols.filter((c) => liveColMap.has(c))
+  if (!activeCols.length) {
+    if (!cols.length && !liveColMap.size) {
+      await client.query(`INSERT INTO ${escapeIdentifier(table)} SELECT FROM generate_series(1, $1::integer)`, [
+        rows.length,
+      ])
+    }
+    return
+  }
   const MAX_PG_PARAMS = 30_000
-  const colList = activeCols.map((c) => `"${c}"`).join(', ')
+  const colList = activeCols.map(escapeIdentifier).join(', ')
   const batchSize = Math.max(1, Math.min(200, Math.floor(MAX_PG_PARAMS / Math.max(1, activeCols.length))))
   const isClusterNodes = table === 'cluster_nodes' && activeCols.includes('jump_node_id') && activeCols.includes('id')
 
@@ -421,7 +406,7 @@ async function insertPgRestoreRows(client, table, cols, rows, deferredJump, live
       for (const c of activeCols) {
         ph.push(`$${pIdx++}`)
         const rawVal = isClusterNodes && c === 'jump_node_id' ? null : (row[c] ?? null)
-        values.push(coercePgRestoreValue(rawVal, liveColMap?.get(c)))
+        values.push(coercePgRestoreValue(rawVal, liveColMap.get(c)))
       }
       tuples.push(`(${ph.join(', ')})`)
     }
@@ -429,80 +414,72 @@ async function insertPgRestoreRows(client, table, cols, rows, deferredJump, live
   }
 }
 
-/** Pure-JS streaming logical dump fallback when `pg_dump` binary is not installed. */
-export async function dumpPgLogicalNdjsonGz(pool, outFile) {
-  fs.mkdirSync(path.dirname(outFile), { recursive: true })
-  const gzip = zlib.createGzip({ level: 6 })
-  const ws = fs.createWriteStream(outFile, { mode: 0o600 })
-  gzip.pipe(ws)
-
-  const writeLine = (obj) =>
-    new Promise((resolve, reject) => {
-      const ok = gzip.write(JSON.stringify(obj) + '\n')
-      if (ok) return resolve()
-      gzip.once('drain', resolve)
-      gzip.once('error', reject)
-    })
-
-  const client = await pool.connect()
-  try {
-    await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-    const tablesRes = await client.query(`
-      SELECT table_name
-      FROM information_schema.tables
-      WHERE table_schema = current_schema()
-        AND table_type = 'BASE TABLE'
-        AND table_name <> 'schema_migrations'
-      ORDER BY table_name
-    `)
-    const validTables = tablesRes.rows.map((r) => r.table_name).filter((t) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t))
-    const orderedTables = await orderTablesByFk(client, validTables)
-    await writeLine({
-      type: 'meta',
-      engine: 'postgres',
-      format: 'pg_logical_ndjson_gz',
-      fk_ordered: true,
-      tables: orderedTables,
-      created_at: new Date().toISOString(),
-    })
-
-    for (const table of orderedTables) {
-      const colRes = await client.query(
-        `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position`,
-        [table],
-      )
-      const cols = colRes.rows.map((r) => r.column_name)
-      await writeLine({ type: 'table', name: table, columns: cols })
-      const chunkSize = 1000
-      // Server-side cursor inside REPEATABLE READ streams every table in O(N) without OFFSET drift.
-      await client.query(`DECLARE "vm2api_dump_cur" NO SCROLL CURSOR FOR SELECT * FROM "${table}"`)
-      try {
-        for (;;) {
-          const res = await client.query(`FETCH ${chunkSize} FROM "vm2api_dump_cur"`)
-          if (!res.rows.length) break
-          await writeLine({ type: 'rows', table, rows: res.rows })
-          if (res.rows.length < chunkSize) break
-        }
-      } finally {
-        await client.query('CLOSE "vm2api_dump_cur"')
-      }
+async function pgTableColumns(client) {
+  // The ordinal-zero row identifies a visible base table, even when it has no columns.
+  const { rows } = await client.query(`
+    SELECT table_name, NULL::text AS column_name, NULL::text AS data_type, 0 AS ordinal_position
+    FROM information_schema.tables
+    WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' AND table_name <> 'schema_migrations'
+    UNION ALL
+    SELECT table_name, column_name, data_type, ordinal_position
+    FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name <> 'schema_migrations'
+    ORDER BY table_name, ordinal_position
+  `)
+  const columns = new Map()
+  for (const { table_name: name, column_name: column, data_type: type } of rows) {
+    if (column === null) {
+      if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) columns.set(name, new Map())
+    } else {
+      columns.get(name)?.set(column, type)
     }
-    await client.query('COMMIT')
-  } catch (err) {
-    try {
-      await client.query('ROLLBACK')
-    } catch {}
-    throw err
-  } finally {
-    client.release()
   }
+  return columns
+}
 
-  await new Promise((resolve, reject) => {
-    ws.once('finish', resolve)
-    ws.once('error', reject)
-    gzip.once('error', reject)
-    gzip.end()
+/** Pure-JS streaming logical dump fallback when `pg_dump` binary is not installed. */
+async function* pgDumpLines(client) {
+  const columns = await pgTableColumns(client)
+  const tables = await orderTablesByFk(client, [...columns.keys()])
+  const line = (record) => JSON.stringify(record) + '\n'
+  yield line({
+    type: 'meta',
+    engine: 'postgres',
+    format: 'pg_logical_ndjson_gz',
+    fk_ordered: true,
+    tables,
+    created_at: new Date().toISOString(),
   })
+  const chunkSize = 1000
+  for (const table of tables) {
+    yield line({ type: 'table', name: table, columns: [...columns.get(table).keys()] })
+    await client.query(`DECLARE "vm2api_dump_cur" NO SCROLL CURSOR FOR SELECT * FROM "${table}"`)
+    for (;;) {
+      const chunk = await client.query(`FETCH ${chunkSize} FROM "vm2api_dump_cur"`)
+      if (chunk.rows.length) yield line({ type: 'rows', table, rows: chunk.rows })
+      if (chunk.rows.length < chunkSize) break
+    }
+    await client.query('CLOSE "vm2api_dump_cur"')
+  }
+}
+
+/** Publish only after both the gzip stream and its database snapshot have completed. */
+export async function dumpPgLogicalNdjsonGz(pool, outFile) {
+  const parent = path.dirname(outFile)
+  fs.mkdirSync(parent, { recursive: true })
+  const stage = fs.mkdtempSync(path.join(parent, '.pg-dump-'))
+  const file = path.join(stage, 'snapshot.gz')
+  try {
+    await withPgTransaction(
+      pool,
+      (client) =>
+        pipeline(pgDumpLines(client), zlib.createGzip({ level: 6 }), fs.createWriteStream(file, { mode: 0o600 })),
+      { readOnlySnapshot: true },
+    )
+    await fs.promises.rename(file, outFile)
+  } finally {
+    await fs.promises.rm(stage, { recursive: true }).catch(() => {})
+  }
 }
 
 /**
@@ -555,43 +532,12 @@ export async function restorePgSnapshotJob({
   }
 
   if (!pool) throw new Error('PostgreSQL pool unavailable for restore')
-  const client = await pool.connect()
-  try {
-    await client.query('BEGIN')
+  await withPgTransaction(pool, async (client) => {
     await client.query("SET LOCAL lock_timeout = '30s'")
     await client.query('SET LOCAL synchronous_commit = off')
 
-    const liveTablesRes = await client.query(`
-      SELECT table_name
-      FROM information_schema.tables
-      WHERE table_schema = current_schema()
-        AND table_type = 'BASE TABLE'
-        AND table_name <> 'schema_migrations'
-      ORDER BY table_name
-    `)
-    const liveTables = liveTablesRes.rows
-      .map((r) => r.table_name)
-      .filter((t) => typeof t === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t))
-    const liveTableSet = new Set(liveTables)
-
-    const liveColsRes = await client.query(`
-      SELECT table_name, column_name, data_type
-      FROM information_schema.columns
-      WHERE table_schema = current_schema()
-        AND table_name <> 'schema_migrations'
-      ORDER BY table_name, ordinal_position
-    `)
-    const liveTableCols = new Map()
-    for (const { table_name: t, column_name: c, data_type: dt } of liveColsRes.rows) {
-      if (!liveTableSet.has(t) || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(c)) continue
-      let colMap = liveTableCols.get(t)
-      if (!colMap) {
-        colMap = new Map()
-        liveTableCols.set(t, colMap)
-      }
-      colMap.set(c, dt)
-    }
-
+    const liveTableCols = await pgTableColumns(client)
+    const liveTables = [...liveTableCols.keys()]
     if (liveTables.length) {
       await client.query(`TRUNCATE TABLE ${liveTables.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY CASCADE`)
     }
@@ -599,32 +545,65 @@ export async function restorePgSnapshotJob({
     const tableCols = new Map()
     const tableRows = new Map()
     const deferredJump = []
+    let remainingHeaders = null
     let streamingOrdered = false
-    const gunzip = zlib.createGunzip()
-    const stream = fs.createReadStream(dbFile).pipe(gunzip)
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
-
-    for await (const line of rl) {
-      if (!line) continue
-      const rec = JSON.parse(line)
-      if (rec.type === 'meta' && rec.fk_ordered === true && Array.isArray(rec.tables)) {
-        streamingOrdered = true
-      } else if (rec.type === 'table' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(rec.name)) {
-        tableCols.set(rec.name, rec.columns)
-        if (!streamingOrdered && !tableRows.has(rec.name)) tableRows.set(rec.name, [])
-      } else if (rec.type === 'rows' && Array.isArray(rec.rows) && rec.rows.length) {
-        if (rec.table === 'schema_migrations' || !liveTableSet.has(rec.table)) continue
-        if (streamingOrdered) {
-          await insertPgRestoreRows(client, rec.table, tableCols.get(rec.table), rec.rows, deferredJump, liveTableCols)
-        } else {
-          if (!tableRows.has(rec.table)) tableRows.set(rec.table, [])
-          tableRows.get(rec.table).push(...rec.rows)
+    await pipeline(fs.createReadStream(dbFile), zlib.createGunzip(), async (source) => {
+      const lines = readline.createInterface({ input: source, crlfDelay: Infinity })
+      try {
+        for await (const line of lines) {
+          if (!line) continue
+          const rec = JSON.parse(line)
+          if (rec.type === 'meta' && (rec.fk_ordered === true || Array.isArray(rec.tables))) {
+            if (remainingHeaders || tableCols.size || tableRows.size || !Array.isArray(rec.tables)) {
+              throw corruptBackup('invalid logical backup table inventory')
+            }
+            remainingHeaders = new Set(rec.tables)
+            if (remainingHeaders.size !== rec.tables.length)
+              throw corruptBackup('duplicate table in logical backup inventory')
+            streamingOrdered = rec.fk_ordered === true
+          } else if (rec.type === 'table') {
+            if (typeof rec.name !== 'string' || !rec.name || !Array.isArray(rec.columns) || tableCols.has(rec.name)) {
+              throw corruptBackup('invalid or duplicate logical backup table header')
+            }
+            remainingHeaders?.delete(rec.name)
+            tableCols.set(rec.name, rec.columns)
+          } else if (rec.type === 'rows' && liveTableCols.has(rec.table)) {
+            if (!Array.isArray(rec.rows) || (streamingOrdered && !tableCols.has(rec.table))) {
+              throw corruptBackup('invalid logical backup row block')
+            }
+            if (streamingOrdered) {
+              await insertPgRestoreRows(
+                client,
+                rec.table,
+                tableCols.get(rec.table),
+                rec.rows,
+                deferredJump,
+                liveTableCols.get(rec.table),
+              )
+            } else {
+              const buffered = tableRows.get(rec.table)
+              if (buffered) {
+                for (const row of rec.rows) buffered.push(row)
+              } else {
+                tableRows.set(rec.table, rec.rows)
+              }
+            }
+          }
         }
+      } finally {
+        lines.close()
       }
+    })
+    if (
+      remainingHeaders?.size ||
+      (!remainingHeaders && !tableCols.size) ||
+      [...tableRows.keys()].some((table) => !tableCols.has(table))
+    ) {
+      throw corruptBackup('logical backup is missing a table header')
     }
 
     if (!streamingOrdered) {
-      const tables = [...tableCols.keys()].filter((t) => t !== 'schema_migrations' && liveTableSet.has(t))
+      const tables = [...tableCols.keys()].filter((t) => liveTableCols.has(t))
       const ordered = await orderTablesByFk(client, tables)
       for (const table of ordered) {
         await insertPgRestoreRows(
@@ -633,12 +612,12 @@ export async function restorePgSnapshotJob({
           tableCols.get(table),
           tableRows.get(table) || [],
           deferredJump,
-          liveTableCols,
+          liveTableCols.get(table),
         )
       }
     }
 
-    if (liveTableSet.has('cluster_nodes')) {
+    if (liveTableCols.has('cluster_nodes')) {
       for (const [jumpId, nodeId] of deferredJump) {
         await client.query('UPDATE "cluster_nodes" SET "jump_node_id" = $1 WHERE "id" = $2', [jumpId, nodeId])
       }
@@ -655,25 +634,41 @@ export async function restorePgSnapshotJob({
         AND column_default LIKE 'nextval(%'
     `)
     for (const { table_name: t, column_name: c, seq_name: seq } of seqRes.rows) {
-      if (!seq || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t) || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(c)) continue
-      const maxRes = await client.query(`SELECT MAX("${c}") AS max_id, COUNT(*) AS cnt FROM "${t}"`)
-      const cnt = Number(maxRes.rows[0]?.cnt || 0)
-      const maxId = Number(maxRes.rows[0]?.max_id || 1)
-      if (cnt > 0) {
-        await client.query('SELECT setval($1::regclass, $2, true)', [seq, Math.max(1, maxId)])
-      } else {
-        await client.query('SELECT setval($1::regclass, 1, false)', [seq])
-      }
+      if (!seq || !liveTableCols.get(t)?.has(c)) continue
+      const table = escapeIdentifier(t)
+      await client.query(
+        `SELECT setval($1::regclass, GREATEST(COALESCE(MAX(${escapeIdentifier(c)}), 1), 1),
+                       EXISTS (SELECT 1 FROM ${table})) FROM ${table}`,
+        [seq],
+      )
     }
+  })
+}
 
-    await client.query('COMMIT')
-  } catch (err) {
+/** Retain the completed file under another name without overwriting an existing destination. */
+function linkOrCopyExclusive(source, dest) {
+  try {
+    fs.linkSync(source, dest)
+  } catch (error) {
+    if (!['EXDEV', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EMLINK'].includes(error.code)) throw error
+    fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+  }
+}
+
+// Keep fully written archives discoverable under their historical filename.
+// Exclusive publication protects another job that happened in the same millisecond.
+function publishBackupFile(source, backupDir, createdAt, extension) {
+  const stem = 'kin-backup-' + stamp(new Date(createdAt))
+  let name = stem + '.' + extension
+  for (;;) {
+    const dest = path.join(backupDir, name)
     try {
-      await client.query('ROLLBACK')
-    } catch {}
-    throw err
-  } finally {
-    client.release()
+      linkOrCopyExclusive(source, dest)
+      return { file_path: dest, file_name: name }
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      name = stem + '-' + crypto.randomBytes(6).toString('hex') + '.' + extension
+    }
   }
 }
 
@@ -691,7 +686,8 @@ export async function runPgBackupJob(ctx, { id, createdAt, kind = 'manual', note
       fs.chmodSync(ctx.backupDir, 0o700)
     } catch {}
     tmp = mkdtempOnDataVolume(ctx)
-    const dbDir = path.join(tmp, 'db')
+    const content = path.join(tmp, 'content')
+    const dbDir = path.join(content, 'db')
     fs.mkdirSync(dbDir, { recursive: true })
 
     let dbSnap
@@ -744,40 +740,34 @@ export async function runPgBackupJob(ctx, { id, createdAt, kind = 'manual', note
 
     const dbBytes = fs.statSync(dbSnap).size
     const includes = { db: true, engine: 'postgres', format: pgFormat, vms: 0, config: 0 }
-    const sha256s = { [dbRelPath]: sha256File(dbSnap) }
-    stageVmsAndConfig(ctx, tmp, includes, sha256s)
-
-    const manifest = {
-      version: 2,
-      engine: 'postgres',
-      format: pgFormat,
-      tool: 'kin-gateway',
-      created_at: createdAt,
-      kind,
-      includes,
-      sha256s,
-    }
-    fs.writeFileSync(path.join(tmp, 'manifest.json'), JSON.stringify(manifest, null, 2))
-
-    let filePath
-    let fileName
+    let archive = dbSnap
+    let extension = pgFormat === 'pg_dump_custom' ? 'pgdump' : 'pg.ndjson.gz'
     let noteOut = note
     if (tarAvailable()) {
-      fileName = `kin-backup-${stamp(new Date(createdAt))}.tar.gz`
-      filePath = path.join(ctx.backupDir, fileName)
-      const r = spawnSync('tar', ['-czf', filePath, '-C', tmp, '.'], { stdio: 'pipe' })
-      if (r.status !== 0) {
-        throw new Error(`tar failed: ${String(r.stderr || '').slice(0, 300)}`)
+      const sha256s = { [dbRelPath]: sha256File(dbSnap) }
+      stageVmsAndConfig(ctx, content, includes, sha256s)
+      const manifest = {
+        version: 2,
+        engine: 'postgres',
+        format: pgFormat,
+        tool: 'kin-gateway',
+        created_at: createdAt,
+        kind,
+        includes,
+        sha256s,
       }
+      fs.writeFileSync(path.join(content, 'manifest.json'), JSON.stringify(manifest, null, 2))
+      extension = 'tar.gz'
+      archive = path.join(tmp, 'archive.tar.gz')
+      const r = spawnSync('tar', ['-czf', archive, '-C', content, '.'], { stdio: 'pipe' })
+      if (r.status !== 0) throw new Error(`tar failed: ${String(r.stderr || '').slice(0, 300)}`)
     } else {
-      fileName = `kin-backup-${stamp(new Date(createdAt))}.${pgFormat === 'pg_dump_custom' ? 'pgdump' : 'pg.ndjson.gz'}`
-      filePath = path.join(ctx.backupDir, fileName)
-      fs.copyFileSync(dbSnap, filePath)
       noteOut = [note, 'tar unavailable — db-only PostgreSQL snapshot'].filter(Boolean).join(' | ')
     }
     try {
-      fs.chmodSync(filePath, 0o600)
+      fs.chmodSync(archive, 0o600)
     } catch {}
+    const { file_path: filePath, file_name: fileName } = publishBackupFile(archive, ctx.backupDir, createdAt, extension)
 
     const rec = await repo.insertAsync({
       id,
@@ -793,7 +783,7 @@ export async function runPgBackupJob(ctx, { id, createdAt, kind = 'manual', note
       error: null,
       note: noteOut,
     })
-    await applyRetentionAsync(repo, retention)
+    await applyRetentionAsync(repo, retention, id)
     return rec
   } catch (e) {
     try {

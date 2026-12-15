@@ -1,0 +1,66 @@
+; Each sample is a subset and might come from an earlier statement.
+; A hint chooses only the first plan. It cannot certify completeness.
+; A sealed missed failure entails both a count gap and a raw failure in
+; the exact reader's snapshot. Classification and retention assumptions
+; are specified by SealedOutcomeCounts and SealedOutcomeProbe.
+(set-logic QF_LIA)
+(declare-const gapSample Bool)
+(declare-const errorSample Bool)
+(declare-const recentPreference Bool)
+(declare-const missed Int)
+(declare-const gap Int)
+(declare-const failures Int)
+(declare-const ambiguous Bool)
+(declare-const failed Bool)
+(assert (and (>= missed 0) (>= gap missed) (>= failures missed)))
+(define-fun firstFull () Bool (or recentPreference (and gapSample errorSample)))
+(define-fun suspect () Bool (or ambiguous (and (> gap 0) (> failures 0))))
+(define-fun retry () Bool (and (not firstFull) suspect))
+(define-fun full () Bool (or firstFull retry))
+(define-fun sent () Bool (not (and full failed)))
+(define-fun calls () Int (ite retry 2 1))
+
+(echo "01 no hint can suppress a necessary repair")
+(push)
+(assert (and (> missed 0) (not full)))
+(check-sat)
+(pop)
+
+(echo "02 a positive sample can avoid a second query")
+(push)
+(assert (and gapSample errorSample (> calls 1)))
+(check-sat)
+(pop)
+
+(echo "03 a required failed query never returns a partial answer")
+(push)
+(assert (and (> missed 0) failed sent))
+(check-sat)
+(pop)
+
+(echo "04 the algorithm cannot issue a third billing query")
+(push)
+(assert (or (< calls 1) (> calls 2)))
+(check-sat)
+(pop)
+
+(echo "05 a negative sample is not a proof of absence")
+(push)
+(assert (and (not gapSample) (not errorSample) (> missed 0) retry))
+(check-sat)
+(get-value (missed gap failures firstFull retry))
+(pop)
+
+(echo "06 unrelated sample rows can select a more expensive valid plan")
+(push)
+(assert (and gapSample errorSample (= missed 0) (= gap 0) (not recentPreference)))
+(check-sat)
+(get-value (firstFull gap missed))
+(pop)
+
+(echo "07 both samples can miss a concurrent write")
+(push)
+(assert (and (not gapSample) (not errorSample) ambiguous retry sent))
+(check-sat)
+(get-value (missed ambiguous calls sent))
+(pop)

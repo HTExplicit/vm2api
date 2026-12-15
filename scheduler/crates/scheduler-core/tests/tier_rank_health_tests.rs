@@ -124,7 +124,27 @@ fn boot_pool(
     telemetry: Vec<NodeTelemetryUpdate>,
 ) -> Arc<SchedulerEngine> {
     let eng = Arc::new(SchedulerEngine::new(opts));
-    eng.bootstrap(BootstrapRequest {
+    eng.bootstrap(pool_bootstrap(pool, nodes, telemetry));
+    eng
+}
+
+fn boot_timed_pool(
+    opts: EngineOptions,
+    pool: PoolConfig,
+    nodes: Vec<BackendNodeConfig>,
+) -> (Arc<SchedulerEngine>, Arc<scheduler_core::ManualClock>) {
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
+    let eng = Arc::new(SchedulerEngine::with_clock(opts, clock.clone()));
+    eng.bootstrap(pool_bootstrap(pool, nodes, vec![]));
+    (eng, clock)
+}
+
+fn pool_bootstrap(
+    pool: PoolConfig,
+    nodes: Vec<BackendNodeConfig>,
+    telemetry: Vec<NodeTelemetryUpdate>,
+) -> BootstrapRequest {
+    BootstrapRequest {
         controller_epoch: CompactString::const_new("ep1"),
         role: Role::Leader,
         config_version: Some(1),
@@ -140,8 +160,7 @@ fn boot_pool(
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
         ..Default::default()
-    });
-    eng
+    }
 }
 
 #[tokio::test]
@@ -1615,18 +1634,19 @@ async fn idempotency_cache_rejects_expired_lease_before_reaping() {
         members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
         ..Default::default()
     };
-    let eng = boot_pool(
+    let (eng, clock) = boot_timed_pool(
         EngineOptions {
             lease_ttl_ms: 1,
             ..Default::default()
         },
         pool,
         vec![node_cfg("claude_vm:n1", "n1", 8, 10, 1, 1)],
-        vec![],
     );
     let request = req("expired", "p1", "m", "s1");
     let lease = eng.acquire(request.clone()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    let replay = eng.acquire(request.clone()).await.unwrap();
+    assert_eq!(lease.lease_id, replay.lease_id);
+    clock.advance_ms(1);
     assert_eq!(
         eng.acquire(request).await.unwrap_err().code(),
         ErrorCode::LeaseNotFound
@@ -1666,18 +1686,17 @@ async fn lease_ttl_expiration_releases_slot_and_session_gate_while_heartbeat_ren
         members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
         ..Default::default()
     };
-    let eng = boot_pool(
+    let (eng, clock) = boot_timed_pool(
         EngineOptions {
             lease_ttl_ms: 80,
             ..Default::default()
         },
         pool,
         vec![node_cfg("claude_vm:n1", "n1", 8, 10, 1, 1)],
-        vec![],
     );
 
     let r1 = eng.acquire(req("r1", "p1", "m", "s_exp")).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    clock.advance_ms(50);
     // Heartbeat extends TTL so reap does NOT kill it yet!
     let hb = eng.heartbeat(HeartbeatRequest {
         controller_epoch: CompactString::const_new("ep1"),
@@ -1691,12 +1710,23 @@ async fn lease_ttl_expiration_releases_slot_and_session_gate_while_heartbeat_ren
     let eng2 = Arc::clone(&eng);
     let h2 = tokio::spawn(async move { eng2.acquire(req("r2", "p1", "m", "s_exp")).await });
     let gk = ScopedSessionKey::new("p1", ModelFamily::Claude, "s_exp");
-    while eng.session_gates.peek(&gk).1 < 1 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while eng.session_gates.peek(&gk).1 < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("R2 must reach the session gate");
 
     // Let lease expire without heartbeat -> reap releases BOTH slot & SessionGate, waking R2!
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    clock.advance_ms(79);
+    assert_eq!(
+        eng.reap_expired(),
+        0,
+        "renewal must keep R1 alive past its original TTL"
+    );
+    assert!(!h2.is_finished());
+    clock.advance_ms(1);
     assert_eq!(eng.reap_expired(), 1);
 
     let r2 = tokio::time::timeout(Duration::from_secs(1), h2)
@@ -2497,9 +2527,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
     }
 }
 
-#[tokio::test]
-async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_clearing_active_cooldown()
-{
+fn timed_gemini_pair() -> (Arc<SchedulerEngine>, Arc<scheduler_core::ManualClock>) {
     let mut n1 = node_cfg("gemini_env:n1", "n1", 9, 10, 16, 16);
     n1.node_type = NodeType::GeminiEnv;
     n1.provider = Provider::Google;
@@ -2518,7 +2546,13 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         members: vec![m1, m2],
         ..Default::default()
     };
-    let eng = boot_pool(EngineOptions::default(), pool, vec![n1, n2], vec![]);
+    boot_timed_pool(EngineOptions::default(), pool, vec![n1, n2])
+}
+
+#[tokio::test]
+async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_clearing_active_cooldown()
+{
+    let (eng, clock) = timed_gemini_pair();
 
     let gem_req = |rid: &str, sid: &str| {
         let mut r = req(rid, "p1", "gemini-2.5-pro", sid);
@@ -2549,7 +2583,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         ..Default::default()
     });
     let active_cd = eng.node_health_snapshot("gemini_env:n1").0;
-    assert!(active_cd > scheduler_core::now_ms() + 100_000);
+    assert!(active_cd > clock.current_ms() + 100_000);
     eng.commit(CommitRequest {
         lease_id: inflight.lease_id.clone(),
     });
@@ -2586,7 +2620,9 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
             ..Default::default()
         });
     }
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    let deadline = eng.node_health_snapshot("gemini_env:n2").0;
+    assert_eq!(deadline, clock.current_ms() + 1_000);
+    clock.set(deadline);
 
     // Normal healthy request (`TierRanked`, NOT `ProbeOne`) succeeds on `n2`
     let ok_req = eng.acquire(gem_req("norm_ok", "s_norm")).await.unwrap();
@@ -2621,9 +2657,9 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
     let rem_ms = eng
         .node_health_snapshot("gemini_env:n2")
         .0
-        .saturating_sub(scheduler_core::now_ms());
+        .saturating_sub(clock.current_ms());
     assert!(
-        rem_ms <= 31_000,
+        rem_ms == 30_000,
         "node_cooldown_step must reset to 0 after normal healthy traffic (got rem_ms={rem_ms})"
     );
 }
@@ -2845,25 +2881,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
 #[tokio::test]
 async fn upstream_503_no_capacity_applies_short_model_overload_without_node_cooldown_or_ladder_ratchet()
  {
-    let mut n1 = node_cfg("gemini_env:n1", "n1", 9, 10, 16, 16);
-    n1.node_type = NodeType::GeminiEnv;
-    n1.provider = Provider::Google;
-    let mut n2 = node_cfg("gemini_env:n2", "n2", 7, 10, 16, 16);
-    n2.node_type = NodeType::GeminiEnv;
-    n2.provider = Provider::Google;
-
-    let mut m1 = member("gemini_env:n1", "n1", MemberRole::Active, 1);
-    m1.node_type = NodeType::GeminiEnv;
-    let mut m2 = member("gemini_env:n2", "n2", MemberRole::Active, 2);
-    m2.node_type = NodeType::GeminiEnv;
-
-    let pool = PoolConfig {
-        id: CompactString::const_new("p1"),
-        queue_wait_ms: 0,
-        members: vec![m1, m2],
-        ..Default::default()
-    };
-    let eng = boot_pool(EngineOptions::default(), pool, vec![n1, n2], vec![]);
+    let (eng, clock) = timed_gemini_pair();
 
     let gem_req = |rid: &str, model: &str, sid: &str| {
         let mut r = req(rid, "p1", model, sid);
@@ -2917,7 +2935,25 @@ async fn upstream_503_no_capacity_applies_short_model_overload_without_node_cool
 
     // Let the 1s explicit retry_after_sec model cooldown expire, then verify an un-hinted 503
     // uses ladder_step 0 (10s < 60s persistence threshold), NOT ratcheted step 3 (120s > 60s)!
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    let start = clock.current_ms();
+    for delta in -1_100_i64..=1_100 {
+        clock.set(start.checked_add_signed(delta).unwrap());
+        let dry = eng
+            .explain(gem_req("cap_window", "gemini-2.5-pro", "s_window"))
+            .await
+            .unwrap();
+        let expected = if delta < 1_000 {
+            "gemini_env:n2"
+        } else {
+            "gemini_env:n1"
+        };
+        assert_eq!(
+            dry.selected_node.unwrap().node_key,
+            expected,
+            "model cooldown at {delta}ms"
+        );
+    }
+    clock.set(start + 1_000);
     let unhinted = eng
         .acquire(gem_req("cap_unhinted", "gemini-2.5-pro", "sc_unhinted"))
         .await
@@ -4044,8 +4080,12 @@ async fn probe_one_throttles_serial_retries_within_1s_and_allows_after_interval_
         ],
         ..Default::default()
     };
-    let now = scheduler_core::now_ms();
-    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let now = 1_800_000_000_000;
+    let clock = Arc::new(scheduler_core::ManualClock::new(now));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
     eng.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep1"),
         role: Role::Leader,
@@ -4130,21 +4170,42 @@ async fn probe_one_throttles_serial_retries_within_1s_and_allows_after_interval_
         explain2.excluded
     );
 
-    // 3. Dry-run explain within <1000ms also reports throttled without mutating probe state
-    let dry = eng
-        .explain(req("pr-dry", "p_probe_throttle", "claude-sonnet-4-6", "s3"))
-        .await
-        .unwrap();
-    assert!(!dry.ok);
-    assert!(
-        dry.explain
-            .excluded
-            .iter()
-            .any(|e| e.detail.contains("probe_one_throttled"))
-    );
+    // 3. Dry runs must leave the window intact, including after a wall-clock rewind.
+    for delta in -1_100_i64..=1_100 {
+        clock.set(now.checked_add_signed(delta).unwrap());
+        let dry = eng
+            .explain(req("pr-dry", "p_probe_throttle", "claude-sonnet-4-6", "s3"))
+            .await
+            .unwrap();
+        assert_eq!(dry.ok, delta >= 1_000, "clock delta {delta}ms");
+        if !dry.ok {
+            let wait = 1_000 - delta.max(0);
+            let detail = format!("probe_one_throttled(wait_ms={wait})");
+            assert!(
+                dry.explain
+                    .excluded
+                    .iter()
+                    .any(|e| e.detail.contains(&detail)),
+                "clock delta {delta}ms: {:?}",
+                dry.explain.excluded
+            );
+        }
+        if matches!(delta, -555 | 999) {
+            let err = eng
+                .acquire(req(
+                    "pr-early",
+                    "p_probe_throttle",
+                    "claude-sonnet-4-6",
+                    "s3",
+                ))
+                .await
+                .expect_err("the interval has not elapsed");
+            assert_eq!(err.code(), ErrorCode::PoolExhausted);
+        }
+    }
 
-    // 4. After >= 1000ms elapses, next probeOne is admitted again (and strictly 1 probe wins)
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    // 4. At exactly 1000ms a single probe may acquire the pool.
+    clock.set(now + 1_000);
     let p3 = eng
         .acquire(req("pr-3", "p_probe_throttle", "claude-sonnet-4-6", "s4"))
         .await
