@@ -532,6 +532,18 @@ function KeyLimitsEditor({
               </Field>
             </div>
           ))}
+        {hasPools ? (
+          <label className='flex items-center gap-2 text-sm sm:col-span-2'>
+            <input
+              type='checkbox'
+              checked={draft.device_id_trust === 'untrusted'}
+              onChange={(e) =>
+                changeField('device_id_trust', e.target.checked ? 'untrusted' : 'trusted')
+              }
+            />
+            中转 Key 使用共享设备标识，按会话独立处理
+          </label>
+        ) : null}
         <div className='sm:col-span-2'>
           <Field label='允许的模型' htmlFor={`${fieldId}-models`}>
             <Input

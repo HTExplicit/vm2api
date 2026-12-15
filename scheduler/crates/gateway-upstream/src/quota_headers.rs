@@ -322,7 +322,10 @@ pub fn parse_body_retry_and_reset_ms(
 
     let mut retry_ms: Option<u64> = None;
     let mut resets_at_ms: Option<u64> = None;
-    let mut failoverable: Option<bool> = err_obj.get("failoverable").and_then(|v| v.as_bool());
+    let mut failoverable: Option<bool> = err_obj
+        .get("failoverable")
+        .and_then(|v| v.as_bool())
+        .or_else(|| val.get("failoverable").and_then(|v| v.as_bool()));
 
     let mut consider_retry_ms = |ms: u64| {
         if ms > 0 {
@@ -1107,6 +1110,15 @@ pub fn classify_upstream_http_response(
     }
 
     match code {
+        400 if gateway_proto::wire::error_localize::is_context_length_exceeded_message(raw) => {
+            UpstreamHttpClassification {
+                error_class: ErrorClass::ContextTooLong,
+                reason: CompactString::const_new("context_length_exceeded"),
+                retryable: false,
+                retry_same_account: false,
+                ..Default::default()
+            }
+        }
         400 => UpstreamHttpClassification {
             error_class: if text_lower.contains("prompt is too long")
                 || text_lower.contains("context length")
@@ -1291,6 +1303,16 @@ pub fn classify_upstream_http_response(
             retry_after_sec: None,
             ..Default::default()
         },
+        409 | 410 => UpstreamHttpClassification {
+            error_class: ErrorClass::Client4xx,
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("upstream_error"),
+            retry_after_sec: signals.retry_after_sec,
+            ..Default::default()
+        },
         404 | 405 | 413 | 415 | 422 => UpstreamHttpClassification {
             error_class: ErrorClass::Client4xx,
             retryable: false,
@@ -1385,8 +1407,14 @@ fn is_gemini_context_overflow_text(text_lower: &str) -> bool {
         || text_lower.contains("context length")
         || text_lower.contains("too many tokens")
         || text_lower.contains("input token count exceeds")
+        || text_lower.contains("token count exceeds")
         || text_lower.contains("exceeds the maximum number of tokens")
         || text_lower.contains("request payload size exceeds")
+        || text_lower.contains("prompt_part_too_long")
+        || text_lower.contains("maxmessagetokens must be positive")
+        || text_lower.contains("max_message_tokens must be positive")
+        || text_lower.contains("acp systemprompt.append length")
+        || text_lower.contains("compiled acp prompt length")
 }
 
 fn is_gemini_refusal_text(text_lower: &str) -> bool {
@@ -1448,9 +1476,16 @@ fn is_gemini_auth_switch_text(text_lower: &str) -> bool {
         || text_lower.contains("unauthenticated")
 }
 
+fn is_gemini_maintenance_draining_text(text_lower: &str) -> bool {
+    text_lower.contains("gemini_maintenance_draining")
+        || text_lower.contains("acp_worker_draining")
+        || text_lower.contains("kernel_stopping")
+}
+
 fn is_gemini_busy_or_conflict_text(text_lower: &str) -> bool {
     text_lower.contains("gemini_operation_busy")
         || text_lower.contains("gemini_session_conflict")
+        || is_gemini_maintenance_draining_text(text_lower)
         || is_runtime_queue_full_text(text_lower)
 }
 
@@ -1587,6 +1622,19 @@ pub fn classify_gemini_upstream_response(
             auth_dead: false,
             refusal: false,
             reason: CompactString::const_new("gemini_model_unavailable"),
+            retry_after_sec: None,
+            ..Default::default()
+        };
+    }
+
+    if is_gemini_maintenance_draining_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::KernelBusy,
+            retryable: true,
+            retry_same_account: true,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("gemini_maintenance_draining"),
             retry_after_sec: None,
             ..Default::default()
         };
@@ -2060,6 +2108,38 @@ mod tests {
     }
 
     #[test]
+    fn http_context_overflow_matches_stream_code_without_retry() {
+        for message in [
+            "Your input exceeds the context window of this model.",
+            "context_length_exceeded",
+            "maximum context length",
+        ] {
+            let result = classify_upstream_http_response(
+                StatusCode::BAD_REQUEST,
+                &HeaderMap::new(),
+                Some(message),
+                0,
+            );
+            assert_eq!(result.reason.as_str(), "context_length_exceeded");
+            assert_eq!(result.error_class, ErrorClass::ContextTooLong);
+            assert!(!result.retryable && !result.retry_same_account);
+        }
+        for message in [
+            "invalid context window setting",
+            "uploaded file exceeds the maximum file size of 20 MB",
+            "unsupported image format",
+        ] {
+            let invalid = classify_upstream_http_response(
+                StatusCode::BAD_REQUEST,
+                &HeaderMap::new(),
+                Some(message),
+                0,
+            );
+            assert_eq!(invalid.reason.as_str(), "upstream_400");
+        }
+    }
+
+    #[test]
     fn classify_upstream_http_response_fails_over_on_409_principal_identity_drift() {
         let headers = HeaderMap::new();
         let drift = classify_upstream_http_response(
@@ -2392,5 +2472,31 @@ mod tests {
             passive_verify.auth_dead_reason.as_deref(),
             Some("verification_required")
         );
+
+        // CRAGGemini ACP `prompt_part_too_long` and `maxMessageTokens must be positive` classify as ContextTooLong
+        for body in [
+            r#"{"error":{"code":"prompt_part_too_long","message":"ACP systemPrompt.append length (4200000 bytes) exceeds limit"}}"#,
+            r#"{"error":{"code":400,"message":"serializing trajectory: maxMessageTokens must be positive, got 0"}}"#,
+        ] {
+            let cls =
+                classify_gemini_upstream_response(StatusCode::BAD_REQUEST, &headers, Some(body), 0);
+            assert_eq!(cls.error_class, ErrorClass::ContextTooLong);
+            assert_eq!(cls.reason.as_str(), "context_length_exceeded");
+            assert!(!cls.retryable);
+        }
+
+        // Host maintenance draining MUST classify as KernelBusy (zero health/circuit/cooldown penalty).
+        let maint = classify_gemini_upstream_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &headers,
+            Some(r#"{"code":"gemini_maintenance_draining","message":"draining"}"#),
+            0,
+        );
+        assert_eq!(maint.error_class, ErrorClass::KernelBusy);
+        assert_eq!(maint.reason.as_str(), "gemini_maintenance_draining");
+        assert!(maint.retryable);
+        assert!(maint.retry_same_account);
+        assert!(!maint.auth_dead);
+        assert!(!maint.refusal);
     }
 }

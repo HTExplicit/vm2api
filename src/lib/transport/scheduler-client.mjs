@@ -743,7 +743,7 @@ export class SchedulerClient {
           this.#resolvedHost = host
           this.#resolvedPort = port
         }
-        if (!this.#token && cap.token) {
+        if (port && !this.#token && cap.token) {
           this.#token = String(cap.token).trim()
         }
       }
@@ -760,7 +760,6 @@ export class SchedulerClient {
     if (signal?.aborted) {
       return Promise.reject(makeAbortError(signal))
     }
-    const token = tokenOverride !== undefined ? String(tokenOverride || '') : this.#resolveToken()
     const hasBody = bodyObj !== undefined && bodyObj !== null
     const payload = !hasBody
       ? null
@@ -768,7 +767,6 @@ export class SchedulerClient {
         ? bodyObj.bytes
         : Buffer.from(JSON.stringify(bodyObj))
     const headers = {}
-    if (token) headers['x-kin-internal-token'] = token
     if (hasBody) {
       headers['content-type'] = 'application/json'
       headers['content-length'] = String(payload.length)
@@ -776,7 +774,10 @@ export class SchedulerClient {
 
     let reqOpts
     try {
+      // A dynamically assigned TCP endpoint supplies its token in the same capability file.
       reqOpts = this.#buildConnectionOptions(endpointPath, method, headers, { useAgent: true, signal })
+      const token = tokenOverride !== undefined ? String(tokenOverride || '') : this.#resolveToken()
+      if (token) headers['x-kin-internal-token'] = token
     } catch (err) {
       return Promise.reject(err)
     }
@@ -1617,12 +1618,10 @@ export class SchedulerClient {
   subscribeEvents({ after, signal, onEvent, onError, onOpen, connectTimeoutMs = DEFAULT_TIMEOUTS.eventsConnect } = {}) {
     const qs = buildQueryString(after ? { after } : {})
     const endpointPath = `/internal/v1/events${qs}`
-    const token = this.#resolveToken()
     const headers = {
       accept: 'text/event-stream',
       'cache-control': 'no-cache',
     }
-    if (token) headers['x-kin-internal-token'] = token
 
     let closed = false
     let req = null
@@ -1715,6 +1714,8 @@ export class SchedulerClient {
       let reqOpts
       try {
         reqOpts = this.#buildConnectionOptions(endpointPath, 'GET', headers, { useAgent: false })
+        const token = this.#resolveToken()
+        if (token) headers['x-kin-internal-token'] = token
       } catch (err) {
         fail(err)
       }

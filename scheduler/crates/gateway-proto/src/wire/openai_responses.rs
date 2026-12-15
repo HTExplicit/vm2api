@@ -39,11 +39,12 @@ use gateway_ir::{
     FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef,
     FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, RoutingFacts, SealedBlob,
     SystemDirective, ThinkingMode, ToolChoice, VendorProto, WireProtocol,
+    extract_custom_tool_raw_input,
 };
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{LazyLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1331,7 +1332,7 @@ fn parse_responses_input_items(
             }
             "function_call" | "custom_tool_call" => {
                 seen_assistant = true;
-                let call_id = iobj
+                let mut call_id = iobj
                     .get("call_id")
                     .or_else(|| iobj.get("id"))
                     .and_then(Value::as_str)
@@ -1342,6 +1343,15 @@ fn parse_responses_input_items(
                 let name = qualify_namespaced_tool(ns, raw_name);
 
                 let args_json = if itype == "custom_tool_call" {
+                    if call_id.trim().is_empty() && !name.is_empty() {
+                        call_id = format!("call_custom_{idx}");
+                    }
+                    if !call_id.trim().is_empty() {
+                        req.passthrough.custom_tool_call_ids.insert(call_id.clone());
+                    }
+                    if !name.is_empty() {
+                        req.passthrough.custom_tool_names.insert(name.clone());
+                    }
                     let raw_input = iobj.get("input").and_then(Value::as_str).unwrap_or("");
                     serde_json::to_string(&json!({ "input": raw_input }))
                         .unwrap_or_else(|_| "{}".to_owned())
@@ -1375,6 +1385,9 @@ fn parse_responses_input_items(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                if itype == "custom_tool_call_output" && !call_id.trim().is_empty() {
+                    req.passthrough.custom_tool_call_ids.insert(call_id.clone());
+                }
                 let tool_name = call_names.get(call_id.as_str()).cloned();
                 let (output_text, attachments) = extract_responses_tool_output(iobj.get("output"))?;
 
@@ -1912,6 +1925,7 @@ fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                     eager_input_streaming: None,
                     cache_ttl: None,
                     cache_scope: None,
+                    custom_tool: false,
                     server_tool_type: Some(CompactString::from(ty)),
                     raw_server_spec: Some(tool_val.clone()),
                 });
@@ -1932,7 +1946,9 @@ fn build_responses_single_tool(
         .and_then(Value::as_str)
         .map(str::to_owned);
     if ty == "custom" {
-        // Freeform custom tool (`apply_patch`): canonical cross-protocol schema per parity spec §2.1 #3
+        // Freeform custom tool (`apply_patch` / `exec`): preserve `custom_tool = true` +
+        // `raw_server_spec` for native Responses upstreams while keeping canonical `{"input": string}`
+        // fallback schema for cross-protocol upstreams (parity spec §2.1 #3).
         return FlatToolDef {
             name,
             description,
@@ -1948,6 +1964,7 @@ fn build_responses_single_tool(
             eager_input_streaming: None,
             cache_ttl: None,
             cache_scope: None,
+            custom_tool: true,
             server_tool_type: None,
             raw_server_spec: Some(raw_val.clone()),
         };
@@ -1968,6 +1985,7 @@ fn build_responses_single_tool(
         eager_input_streaming: None,
         cache_ttl: None,
         cache_scope: None,
+        custom_tool: false,
         server_tool_type: None,
         raw_server_spec: None,
     }
@@ -2007,6 +2025,7 @@ fn parse_responses_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> 
     let raw_name = obj
         .get("name")
         .or_else(|| obj.get("function").and_then(|f| f.get("name")))
+        .or_else(|| obj.get("custom").and_then(|c| c.get("name")))
         .and_then(Value::as_str)
         .unwrap_or("");
     let ns = obj.get("namespace").and_then(Value::as_str);
@@ -2026,6 +2045,13 @@ fn parse_responses_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> 
 // OpenAI Responses Stream Encoder (HTTP SSE & WebSocket Bare JSON, #22 Iron Law 1 & 6)
 // ============================================================================
 
+fn is_response_annotation(value: &Value) -> bool {
+    matches!(
+        value["type"].as_str(),
+        Some("url_citation" | "file_citation" | "container_file_citation" | "file_path")
+    )
+}
+
 #[derive(Debug)]
 enum ActiveResponsesItem {
     Reasoning {
@@ -2042,7 +2068,219 @@ enum ActiveResponsesItem {
         output_index: usize,
         item_id: String,
         text_buf: String,
+        annotations: Vec<Value>,
     },
+}
+
+#[derive(Debug, Default)]
+enum CustomInputStreamMode {
+    #[default]
+    SeekingPrefix,
+    StreamingString,
+    DoneStreaming,
+    FallbackAtClose,
+}
+
+/// Incremental unescaper turning streamed JSON `{"input":"<escaped>"}` chunks back into live
+/// `response.custom_tool_call_input.delta` pieces regardless of SSE/redaction chunk boundaries.
+#[derive(Debug, Default)]
+struct CustomInputStreamState {
+    mode: CustomInputStreamMode,
+    pending: String,
+    emitted_input: String,
+}
+
+impl CustomInputStreamState {
+    fn push_json_chunk(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        match self.mode {
+            CustomInputStreamMode::DoneStreaming | CustomInputStreamMode::FallbackAtClose => {
+                String::new()
+            }
+            CustomInputStreamMode::StreamingString => self.feed_string_chars(chunk),
+            CustomInputStreamMode::SeekingPrefix => {
+                self.pending.push_str(chunk);
+                let s = self
+                    .pending
+                    .trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if s.is_empty() {
+                    return String::new();
+                }
+                let Some(s) = s.strip_prefix('{') else {
+                    self.mode = CustomInputStreamMode::FallbackAtClose;
+                    self.pending.clear();
+                    return String::new();
+                };
+                let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if s.is_empty() {
+                    return String::new();
+                }
+                const KEY_LIT: &str = "\"input\"";
+                if s.len() < KEY_LIT.len() {
+                    if !KEY_LIT.starts_with(s) {
+                        self.mode = CustomInputStreamMode::FallbackAtClose;
+                        self.pending.clear();
+                    }
+                    return String::new();
+                }
+                let Some(s) = s.strip_prefix(KEY_LIT) else {
+                    self.mode = CustomInputStreamMode::FallbackAtClose;
+                    self.pending.clear();
+                    return String::new();
+                };
+                let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if s.is_empty() {
+                    return String::new();
+                }
+                let Some(s) = s.strip_prefix(':') else {
+                    self.mode = CustomInputStreamMode::FallbackAtClose;
+                    self.pending.clear();
+                    return String::new();
+                };
+                let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if s.is_empty() {
+                    return String::new();
+                }
+                let Some(rem) = s.strip_prefix('"') else {
+                    self.mode = CustomInputStreamMode::FallbackAtClose;
+                    self.pending.clear();
+                    return String::new();
+                };
+                let remainder = rem.to_owned();
+                self.pending.clear();
+                self.mode = CustomInputStreamMode::StreamingString;
+                self.feed_string_chars(&remainder)
+            }
+        }
+    }
+
+    fn feed_string_chars(&mut self, chars_in: &str) -> String {
+        let mut delta = String::new();
+        for ch in chars_in.chars() {
+            if !matches!(self.mode, CustomInputStreamMode::StreamingString) {
+                break;
+            }
+            if self.pending.is_empty() {
+                match ch {
+                    '"' => {
+                        self.mode = CustomInputStreamMode::DoneStreaming;
+                        break;
+                    }
+                    '\\' => self.pending.push('\\'),
+                    _ => delta.push(ch),
+                }
+                continue;
+            }
+
+            self.pending.push(ch);
+            match self.pending.len() {
+                2 => match ch {
+                    '"' => {
+                        delta.push('"');
+                        self.pending.clear();
+                    }
+                    '\\' => {
+                        delta.push('\\');
+                        self.pending.clear();
+                    }
+                    '/' => {
+                        delta.push('/');
+                        self.pending.clear();
+                    }
+                    'b' => {
+                        delta.push('\u{0008}');
+                        self.pending.clear();
+                    }
+                    'f' => {
+                        delta.push('\u{000c}');
+                        self.pending.clear();
+                    }
+                    'n' => {
+                        delta.push('\n');
+                        self.pending.clear();
+                    }
+                    'r' => {
+                        delta.push('\r');
+                        self.pending.clear();
+                    }
+                    't' => {
+                        delta.push('\t');
+                        self.pending.clear();
+                    }
+                    'u' => {}
+                    _ => {
+                        delta.push(ch);
+                        self.pending.clear();
+                    }
+                },
+                3..=5 => {}
+                6 => {
+                    if let Ok(code) = u16::from_str_radix(&self.pending[2..6], 16) {
+                        if !(0xD800..=0xDBFF).contains(&code) {
+                            delta.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
+                            self.pending.clear();
+                        }
+                    } else {
+                        self.mode = CustomInputStreamMode::FallbackAtClose;
+                        self.pending.clear();
+                        break;
+                    }
+                }
+                7 => {
+                    if ch != '\\' {
+                        delta.push('\u{FFFD}');
+                        self.pending.clear();
+                        if ch == '"' {
+                            self.mode = CustomInputStreamMode::DoneStreaming;
+                            break;
+                        }
+                        delta.push(ch);
+                    }
+                }
+                8 => {
+                    if ch != 'u' {
+                        delta.push('\u{FFFD}');
+                        self.pending.clear();
+                        match ch {
+                            '"' => delta.push('"'),
+                            '\\' => delta.push('\\'),
+                            '/' => delta.push('/'),
+                            'b' => delta.push('\u{0008}'),
+                            'f' => delta.push('\u{000c}'),
+                            'n' => delta.push('\n'),
+                            'r' => delta.push('\r'),
+                            't' => delta.push('\t'),
+                            _ => delta.push(ch),
+                        }
+                    }
+                }
+                9..=11 => {}
+                12 => {
+                    let hi = u16::from_str_radix(&self.pending[2..6], 16).unwrap_or(0);
+                    if let Ok(lo) = u16::from_str_radix(&self.pending[8..12], 16) {
+                        if (0xDC00..=0xDFFF).contains(&lo) {
+                            let cp =
+                                0x10000 + (u32::from(hi - 0xD800) << 10) + u32::from(lo - 0xDC00);
+                            delta.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                        } else {
+                            delta.push('\u{FFFD}');
+                            delta.push(char::from_u32(u32::from(lo)).unwrap_or('\u{FFFD}'));
+                        }
+                    } else {
+                        delta.push('\u{FFFD}');
+                    }
+                    self.pending.clear();
+                }
+                _ => self.pending.clear(),
+            }
+        }
+        if !delta.is_empty() {
+            self.emitted_input.push_str(&delta);
+        }
+        delta
+    }
 }
 
 #[derive(Debug)]
@@ -2051,7 +2289,9 @@ struct ActiveToolCallItem {
     item_id: String,
     call_id: String,
     name: String,
+    is_custom: bool,
     args_buf: String,
+    custom_stream: CustomInputStreamState,
     closed: bool,
 }
 
@@ -2061,6 +2301,7 @@ pub struct OpenAiResponsesStreamEncoder {
     /// without `event:` / `data:` SSE wrappers.
     ws_bare_json: bool,
     codex_keepalive: bool,
+    custom_tool_names: HashSet<String>,
     response_id: String,
     model: String,
     created_at: u64,
@@ -2090,6 +2331,20 @@ impl OpenAiResponsesStreamEncoder {
 
     pub fn with_user_agent(mut self, user_agent: &str) -> Self {
         self.codex_keepalive = crate::should_use_codex_responses_keepalive(user_agent);
+        self
+    }
+
+    pub fn with_custom_tools<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for name in names {
+            let s = name.into();
+            if !s.trim().is_empty() {
+                self.custom_tool_names.insert(s);
+            }
+        }
         self
     }
 
@@ -2258,6 +2513,7 @@ impl OpenAiResponsesStreamEncoder {
                 output_index,
                 item_id,
                 text_buf,
+                annotations,
                 ..
             } => {
                 let mut done_txt = Map::new();
@@ -2273,7 +2529,7 @@ impl OpenAiResponsesStreamEncoder {
                 let part_val = json!({
                     "type": "output_text",
                     "text": text_buf,
-                    "annotations": [],
+                    "annotations": annotations,
                 });
                 let mut done_part = Map::new();
                 done_part.insert("item_id".to_owned(), Value::String(item_id.clone()));
@@ -2316,10 +2572,68 @@ impl OpenAiResponsesStreamEncoder {
         let item_id = slot.item_id.clone();
         let call_id = slot.call_id.clone();
         let name = slot.name.clone();
-        let args = if slot.args_buf.trim().is_empty() {
+        let is_custom = slot.is_custom;
+        let args_buf = slot.args_buf.clone();
+        let emitted_input = slot.custom_stream.emitted_input.clone();
+
+        if is_custom {
+            let final_input = extract_custom_tool_raw_input(&args_buf);
+            if emitted_input.is_empty() {
+                if !final_input.is_empty() {
+                    let mut delta = Map::new();
+                    delta.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                    delta.insert(
+                        "output_index".to_owned(),
+                        Value::Number(output_index.into()),
+                    );
+                    delta.insert("delta".to_owned(), Value::String(final_input.clone()));
+                    self.emit_event(out, "response.custom_tool_call_input.delta", delta);
+                }
+            } else if let Some(rem) = final_input.strip_prefix(&emitted_input) {
+                if !rem.is_empty() {
+                    let mut delta = Map::new();
+                    delta.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                    delta.insert(
+                        "output_index".to_owned(),
+                        Value::Number(output_index.into()),
+                    );
+                    delta.insert("delta".to_owned(), Value::String(rem.to_owned()));
+                    self.emit_event(out, "response.custom_tool_call_input.delta", delta);
+                }
+            }
+
+            let mut input_done = Map::new();
+            input_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
+            input_done.insert(
+                "output_index".to_owned(),
+                Value::Number(output_index.into()),
+            );
+            input_done.insert("input".to_owned(), Value::String(final_input.clone()));
+            self.emit_event(out, "response.custom_tool_call_input.done", input_done);
+
+            let completed_item = json!({
+                "type": "custom_tool_call",
+                "id": item_id,
+                "call_id": call_id,
+                "name": name,
+                "input": final_input,
+                "status": "completed",
+            });
+            let mut item_done = Map::new();
+            item_done.insert(
+                "output_index".to_owned(),
+                Value::Number(output_index.into()),
+            );
+            item_done.insert("item".to_owned(), completed_item.clone());
+            self.emit_event(out, "response.output_item.done", item_done);
+            self.completed_output.push((output_index, completed_item));
+            return;
+        }
+
+        let args = if args_buf.trim().is_empty() {
             "{}".to_owned()
         } else {
-            slot.args_buf.clone()
+            args_buf
         };
 
         let mut args_done = Map::new();
@@ -2379,10 +2693,81 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.model = model;
                 }
             }
-            FlatStreamEvent::ThinkingStart { .. }
-            | FlatStreamEvent::TextCitation { .. }
-            | FlatStreamEvent::SearchResult { .. }
-            | FlatStreamEvent::MediaOutput { .. } => {}
+            FlatStreamEvent::ThinkingStart { .. } => {}
+            FlatStreamEvent::TextCitation { index, citation } => {
+                if let Some(ActiveResponsesItem::Message {
+                    upstream_index,
+                    output_index,
+                    item_id,
+                    annotations,
+                    ..
+                }) = self.active_item.as_mut()
+                {
+                    if *upstream_index == index && is_response_annotation(&citation) {
+                        let mut added = Map::new();
+                        added.insert("output_index".into(), Value::from(*output_index));
+                        added.insert("item_id".into(), Value::String(item_id.clone()));
+                        added.insert("content_index".into(), Value::from(0));
+                        added.insert("annotation_index".into(), Value::from(annotations.len()));
+                        added.insert("annotation".into(), citation.clone());
+                        annotations.push(citation);
+                        self.emit_event(out, "response.output_text.annotation.added", added);
+                    }
+                }
+            }
+            FlatStreamEvent::SearchResult { .. } => {}
+
+            FlatStreamEvent::MediaOutput { media, .. } => {
+                if let MediaSource::Base64 { data } = media.source {
+                    let trimmed = data.trim();
+                    if !trimmed.is_empty() {
+                        self.ensure_preamble(out);
+                        self.close_active_item(out);
+
+                        let output_index = self.next_output_index;
+                        self.next_output_index += 1;
+                        let item_id = synth_prefixed_id("ig_", &self.model, output_index as u64);
+
+                        let mut added = Map::new();
+                        added.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        added.insert(
+                            "item".to_owned(),
+                            json!({
+                                "id": item_id,
+                                "type": "image_generation_call",
+                                "status": "in_progress",
+                            }),
+                        );
+                        self.emit_event(out, "response.output_item.added", added);
+
+                        let mut ig_done = Map::new();
+                        ig_done.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        ig_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                        self.emit_event(out, "response.image_generation_call.completed", ig_done);
+
+                        let done_item_val = json!({
+                            "id": item_id,
+                            "type": "image_generation_call",
+                            "status": "completed",
+                            "result": trimmed,
+                        });
+                        let mut done_item = Map::new();
+                        done_item.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        done_item.insert("item".to_owned(), done_item_val.clone());
+                        self.emit_event(out, "response.output_item.done", done_item);
+                        self.completed_output.push((output_index, done_item_val));
+                    }
+                }
+            }
             FlatStreamEvent::ThinkingSignature { index, signature } => {
                 if signature.proto != VendorProto::Gemini
                     || signature.raw_signature.is_empty()
@@ -2702,6 +3087,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         output_index,
                         item_id,
                         text_buf: String::new(),
+                        annotations: Vec::new(),
                     });
                 }
 
@@ -2732,6 +3118,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 index,
                 call_id,
                 name,
+                is_custom,
                 ..
             } => {
                 if name.trim().is_empty() {
@@ -2741,6 +3128,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.ensure_preamble(out);
                 self.close_active_item(out);
 
+                let effective_custom = is_custom || self.custom_tool_names.contains(name.as_str());
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
                 let resolved_call_id = if call_id.trim().is_empty() {
@@ -2748,15 +3136,27 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 } else {
                     call_id
                 };
-                let item_id = synth_prefixed_id("fc_", &resolved_call_id, output_index as u64);
+                let item_id = if effective_custom {
+                    synth_prefixed_id("ctc_", &resolved_call_id, output_index as u64)
+                } else {
+                    synth_prefixed_id("fc_", &resolved_call_id, output_index as u64)
+                };
 
                 let mut added = Map::new();
                 added.insert(
                     "output_index".to_owned(),
                     Value::Number(output_index.into()),
                 );
-                added.insert(
-                    "item".to_owned(),
+                let added_item = if effective_custom {
+                    json!({
+                        "type": "custom_tool_call",
+                        "id": item_id,
+                        "call_id": resolved_call_id,
+                        "name": name,
+                        "input": "",
+                        "status": "in_progress",
+                    })
+                } else {
                     json!({
                         "type": "function_call",
                         "id": item_id,
@@ -2764,8 +3164,9 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         "name": name,
                         "arguments": "",
                         "status": "in_progress",
-                    }),
-                );
+                    })
+                };
+                added.insert("item".to_owned(), added_item);
                 self.emit_event(out, "response.output_item.added", added);
 
                 self.tool_items.insert(
@@ -2775,7 +3176,9 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         item_id,
                         call_id: resolved_call_id,
                         name,
+                        is_custom: effective_custom,
                         args_buf: String::new(),
+                        custom_stream: CustomInputStreamState::default(),
                         closed: false,
                     },
                 );
@@ -2788,25 +3191,71 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 if self.ignored_indices.contains(&index) || partial_json.is_empty() {
                     return Ok(());
                 }
-                let maybe_meta = if let Some(slot) = self.tool_items.get_mut(&index) {
+                enum PendingToolDelta {
+                    Function {
+                        item_id: String,
+                        output_index: usize,
+                        delta: String,
+                    },
+                    Custom {
+                        item_id: String,
+                        output_index: usize,
+                        delta: String,
+                    },
+                }
+                let maybe_delta = if let Some(slot) = self.tool_items.get_mut(&index) {
                     if !slot.closed {
                         slot.args_buf.push_str(&partial_json);
-                        Some((slot.item_id.clone(), slot.output_index))
+                        if slot.is_custom {
+                            let piece = slot.custom_stream.push_json_chunk(&partial_json);
+                            (!piece.is_empty()).then(|| PendingToolDelta::Custom {
+                                item_id: slot.item_id.clone(),
+                                output_index: slot.output_index,
+                                delta: piece,
+                            })
+                        } else {
+                            Some(PendingToolDelta::Function {
+                                item_id: slot.item_id.clone(),
+                                output_index: slot.output_index,
+                                delta: partial_json,
+                            })
+                        }
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                if let Some((item_id, output_index)) = maybe_meta {
-                    let mut delta = Map::new();
-                    delta.insert("item_id".to_owned(), Value::String(item_id));
-                    delta.insert(
-                        "output_index".to_owned(),
-                        Value::Number(output_index.into()),
-                    );
-                    delta.insert("delta".to_owned(), Value::String(partial_json));
-                    self.emit_event(out, "response.function_call_arguments.delta", delta);
+                match maybe_delta {
+                    Some(PendingToolDelta::Function {
+                        item_id,
+                        output_index,
+                        delta: piece,
+                    }) => {
+                        let mut delta = Map::new();
+                        delta.insert("item_id".to_owned(), Value::String(item_id));
+                        delta.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        delta.insert("delta".to_owned(), Value::String(piece));
+                        self.emit_event(out, "response.function_call_arguments.delta", delta);
+                    }
+                    Some(PendingToolDelta::Custom {
+                        item_id,
+                        output_index,
+                        delta: piece,
+                    }) => {
+                        let mut delta = Map::new();
+                        delta.insert("item_id".to_owned(), Value::String(item_id));
+                        delta.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        delta.insert("delta".to_owned(), Value::String(piece));
+                        self.emit_event(out, "response.custom_tool_call_input.delta", delta);
+                    }
+                    None => {}
                 }
             }
             FlatStreamEvent::ToolCallEnd { index, .. } => {
@@ -2920,6 +3369,13 @@ fn responses_terminal_status(reason: &FlatStopReason) -> (&'static str, Option<&
         FlatStopReason::ContentFilter | FlatStopReason::Refusal => {
             ("incomplete", Some("content_filter"))
         }
+        FlatStopReason::PauseTurn => ("incomplete", Some("pause_turn")),
+        FlatStopReason::Other(s) if s.eq_ignore_ascii_case("model_context_window_exceeded") => {
+            ("incomplete", Some("max_output_tokens"))
+        }
+        FlatStopReason::Other(s) if s.eq_ignore_ascii_case("compaction") => {
+            ("incomplete", Some("compaction"))
+        }
         _ => ("completed", None),
     }
 }
@@ -2980,6 +3436,16 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
         &self,
         response: &CollectedFlatResponse,
     ) -> Result<RenderedClientResponse, WireError> {
+        self.render_with_custom_tools(response, &BTreeSet::new())
+    }
+}
+
+impl OpenAiResponsesResponseRenderer {
+    pub fn render_with_custom_tools(
+        &self,
+        response: &CollectedFlatResponse,
+        custom_tool_names: &BTreeSet<String>,
+    ) -> Result<RenderedClientResponse, WireError> {
         let created_at = unix_timestamp_secs();
         let id = ensure_resp_prefix(&response.message_id, &response.model, created_at);
 
@@ -2987,8 +3453,10 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
         let mut pending_text = String::new();
         let mut text_open = false;
 
+        let mut pending_annotations = Vec::<Value>::new();
         let flush_text = |text_open: &mut bool,
                           pending_text: &mut String,
+                          pending_annotations: &mut Vec<Value>,
                           output_items: &mut Vec<Value>,
                           model: &str| {
             if !*text_open {
@@ -3005,7 +3473,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                 "content": [{
                     "type": "output_text",
                     "text": txt,
-                    "annotations": [],
+                    "annotations": std::mem::take(pending_annotations),
                 }]
             }));
         };
@@ -3027,6 +3495,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                         flush_text(
                             &mut text_open,
                             &mut pending_text,
+                            &mut pending_annotations,
                             &mut output_items,
                             &response.model,
                         );
@@ -3062,6 +3531,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                     flush_text(
                         &mut text_open,
                         &mut pending_text,
+                        &mut pending_annotations,
                         &mut output_items,
                         &response.model,
                     );
@@ -3094,6 +3564,18 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                         fallback_gemini_sig = Some(sig.raw_signature.clone());
                     }
                     if !text.is_empty() {
+                        if let Some(citations) = response.text_citations.get(&idx) {
+                            let offset = pending_text.chars().count() as u64;
+                            for value in citations.iter().filter(|v| is_response_annotation(v)) {
+                                let mut annotation = value.clone();
+                                for key in ["start_index", "end_index", "index"] {
+                                    if let Some(n) = annotation[key].as_u64() {
+                                        annotation[key] = Value::from(n.saturating_add(offset));
+                                    }
+                                }
+                                pending_annotations.push(annotation);
+                            }
+                        }
                         pending_text.push_str(text);
                         text_open = true;
                     }
@@ -3117,6 +3599,7 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                     flush_text(
                         &mut text_open,
                         &mut pending_text,
+                        &mut pending_annotations,
                         &mut output_items,
                         &response.model,
                     );
@@ -3125,28 +3608,68 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
                     } else {
                         call_id.clone()
                     };
-                    let fc_id = synth_prefixed_id("fc_", &cid, idx as u64);
-                    let args = if args_json.trim().is_empty() {
-                        "{}"
+                    let is_custom = response.custom_tool_blocks.contains(&idx)
+                        || custom_tool_names.contains(name.as_str());
+                    if is_custom {
+                        let ctc_id = synth_prefixed_id("ctc_", &cid, idx as u64);
+                        let raw_input = extract_custom_tool_raw_input(args_json);
+                        output_items.push(json!({
+                            "type": "custom_tool_call",
+                            "id": ctc_id,
+                            "call_id": cid,
+                            "name": name,
+                            "input": raw_input,
+                            "status": "completed",
+                        }));
                     } else {
-                        args_json.as_str()
-                    };
-                    output_items.push(json!({
-                        "type": "function_call",
-                        "id": fc_id,
-                        "call_id": cid,
-                        "name": name,
-                        "arguments": args,
-                        "status": "completed",
-                    }));
+                        let fc_id = synth_prefixed_id("fc_", &cid, idx as u64);
+                        let args = if args_json.trim().is_empty() {
+                            "{}"
+                        } else {
+                            args_json.as_str()
+                        };
+                        output_items.push(json!({
+                            "type": "function_call",
+                            "id": fc_id,
+                            "call_id": cid,
+                            "name": name,
+                            "arguments": args,
+                            "status": "completed",
+                        }));
+                    }
                 }
-                FlatBlock::Media(_) | FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {
+                FlatBlock::Media(media) => {
+                    if let MediaSource::Base64 { data } = &media.source {
+                        let trimmed = data.trim();
+                        if !trimmed.is_empty() {
+                            flush_text(
+                                &mut text_open,
+                                &mut pending_text,
+                                &mut pending_annotations,
+                                &mut output_items,
+                                &response.model,
+                            );
+                            let ig_id = synth_prefixed_id(
+                                "ig_",
+                                &response.model,
+                                output_items.len() as u64,
+                            );
+                            output_items.push(json!({
+                                "id": ig_id,
+                                "type": "image_generation_call",
+                                "status": "completed",
+                                "result": trimmed,
+                            }));
+                        }
+                    }
                 }
+                FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {}
             }
         }
         flush_text(
             &mut text_open,
             &mut pending_text,
+            &mut pending_annotations,
             &mut output_items,
             &response.model,
         );
@@ -3224,6 +3747,92 @@ pub const DEFAULT_RESPONSES_COMPACT_PROMPT: &str = concat!(
 );
 
 const OPENCODE_COMPACTION_NUDGE: &str = "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.";
+
+// OpenCode v1.2.0 defaultPrompt and v2.2.7 buildPrompt(false)/(true)/(true,true) exact SHA-256 digests.
+const OPENCODE_STOCK_COMPACT_SHA256: [&str; 4] = [
+    "34ea7e10c83556231782fcf33999582681dc397cb9d49e83ba2ac4d52477001d",
+    "9816134b00ca0aea915930daa68289403ab951c8c7334d3ff01fc4818b32135e",
+    "7432c94c498ce37a5a0c049393d04e8fbf9a6ae4e1f321c0d842a217efbe1684",
+    "6c4096c2b2cf8dbce360bf0248054337ef1f1dc21b4633d247c56e1bcaa24e81",
+];
+
+fn compact_sha256_lower_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let rem = (input.len() + 1) % 64;
+    let pad_zeros = if rem <= 56 { 56 - rem } else { 120 - rem };
+    let mut padded = Vec::with_capacity(input.len() + 1 + pad_zeros + 8);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    padded.resize(input.len() + 1 + pad_zeros, 0);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word =
+                u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    hex
+}
 
 pub fn is_compaction_block_type(kind: &str) -> bool {
     matches!(
@@ -3354,13 +3963,16 @@ fn is_compact_system_directive_text(raw: &str) -> bool {
         .strip_prefix(IDENTITY)
         .unwrap_or(text.trim())
         .trim();
-    if stripped == SUMMARIZER {
+    if stripped == SUMMARIZER || stripped.contains(SUMMARIZER) {
         return true;
     }
     let lower = stripped.to_ascii_lowercase();
     lower.starts_with("you are performing a context checkpoint compaction")
         || lower.contains("create a handoff summary for another llm that will resume the task")
         || lower.contains("context summarization assistant")
+        || lower.contains("tasked with summarizing conversations")
+        || lower.contains("conversation summarization assistant")
+        || lower.contains("context compaction assistant")
         || (lower.contains("component that summarizes internal chat history")
             && lower.contains("<state_snapshot>"))
 }
@@ -3378,11 +3990,26 @@ fn matches_compact_user_prompt(raw: &str, has_compact_sys: bool) -> bool {
     if normalized == OPENCODE_COMPACTION_NUDGE {
         return true;
     }
+    if normalized.len() <= 8192 {
+        let hash = compact_sha256_lower_hex(normalized.as_bytes());
+        if OPENCODE_STOCK_COMPACT_SHA256.contains(&hash.as_str()) {
+            return true;
+        }
+    }
     let lower = normalized.to_ascii_lowercase();
     if lower.starts_with("you are performing a context checkpoint compaction")
         || lower.starts_with("create a handoff summary for another llm that will resume the task")
         || lower.starts_with("summarize the conversation above to continue in a new context window")
+        || lower.starts_with("provide a detailed but concise summary of our conversation above")
+        || lower.starts_with("provide a detailed prompt for continuing our conversation above")
+        || lower.starts_with("create a continuation summary")
+        || lower.starts_with("generate a continuation summary")
+        || lower.contains("summarize this coding conversation")
         || (lower.contains("context checkpoint compaction") && lower.contains("handoff summary"))
+        || (lower.contains("conversation history will be replaced") && lower.contains("summary"))
+        || ((lower.contains("wrap your summary in <summary>")
+            || lower.contains("summary inside <summary>"))
+            && (lower.contains("conversation") || lower.contains("session")))
     {
         return true;
     }
@@ -3391,9 +4018,9 @@ fn matches_compact_user_prompt(raw: &str, has_compact_sys: bool) -> bool {
         && lower.contains("## next steps")
         && lower.contains("## critical context"))
         || (has_compact_sys
-            && lower.contains("<conversation>")
             && (lower.contains("summarize")
                 || lower.contains("summary")
+                || lower.contains("compact")
                 || lower.contains("checkpoint")))
     {
         return true;
@@ -3413,45 +4040,16 @@ fn matches_compact_user_prompt(raw: &str, has_compact_sys: bool) -> bool {
         .any(|prefix| s.starts_with(prefix))
     };
     if is_cc_summary(&normalized) {
-        return has_compact_sys;
+        return true;
     }
-    let Some(rest) = normalized.strip_prefix(concat!(
-        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
-        "- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n",
-        "- You already have all the context you need in the conversation above.\n",
-        "- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n",
-        "- Your entire response must be plain text: ",
-    )) else {
-        return false;
-    };
-    let Some((format, rest)) = rest.split_once(".\n\n") else {
-        return false;
-    };
-    if !matches!(
-        format,
-        "an <analysis> block followed by a <summary> block" | "a <summary> block"
-    ) {
-        return false;
+    if normalized.starts_with("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.")
+        && (normalized.contains("<summary>")
+            || normalized.contains("Your task is to create a detailed summary of")
+            || lower.contains("reminder: do not call any tools"))
+    {
+        return true;
     }
-    let Some((ask, trailer)) =
-        rest.rsplit_once("\n\nREMINDER: Do NOT call any tools. Respond with plain text only — ")
-    else {
-        return false;
-    };
-    let Some(appendix) = trailer
-        .strip_prefix(format)
-        .and_then(|s| s.strip_prefix(". Tool calls will be rejected and you will fail the task."))
-    else {
-        return false;
-    };
-    (is_cc_summary(ask) || ask.contains("<summary>"))
-        && (appendix.is_empty()
-            || appendix.starts_with(
-                "\n\nSome tool results above were left out whole because they did not fit,",
-            )
-            || appendix.starts_with(
-                "\n\nFor this reply only: write what the instructions above ask for, with the summary inside <summary></summary> tags.",
-            ))
+    false
 }
 
 /// Detects Claude Code, Codex CLI, OMP (`oh-my-pi`), OpenCode nudge, and Gemini CLI `/compress`
@@ -3779,6 +4377,7 @@ mod tests {
                 call_id: "call_1".to_owned(),
                 name: "Bash".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 2,
@@ -4198,5 +4797,452 @@ mod tests {
         let body2: Value = serde_json::from_slice(&rendered2.body).unwrap();
         assert_eq!(body2["output"][0]["type"], "reasoning");
         assert_eq!(body2["output"][0]["encrypted_content"], text_sig);
+    }
+
+    #[test]
+    fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation_call() {
+        let img_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/";
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_img_1".to_owned(),
+                model: "gemini-nano-banana-3".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::MediaOutput {
+                index: 0,
+                media: FlatMedia {
+                    kind: MediaKind::Image,
+                    media_type: CompactString::const_new("image/jpeg"),
+                    source: MediaSource::Base64 {
+                        data: img_b64.to_owned(),
+                    },
+                    detail: None,
+                    filename: None,
+                    context: None,
+                    citations: None,
+                },
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc = OpenAiResponsesStreamEncoder::new_sse();
+        let mut sse_buf = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+
+        let sse = std::str::from_utf8(&sse_buf).unwrap();
+        let frames: Vec<(String, Value)> = sse
+            .split("\n\n")
+            .filter(|blk| !blk.trim().is_empty())
+            .map(|blk| {
+                let mut ev_name = String::new();
+                let mut data_val = Value::Null;
+                for line in blk.lines() {
+                    if let Some(rest) = line.strip_prefix("event:") {
+                        ev_name = rest.trim().to_owned();
+                    } else if let Some(rest) = line.strip_prefix("data:") {
+                        data_val = serde_json::from_str(rest.trim()).unwrap();
+                    }
+                }
+                (ev_name, data_val)
+            })
+            .collect();
+
+        let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.image_generation_call.completed",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        // `output_item.added` must have `status: "in_progress"` and NO redundant base64 `result`.
+        assert_eq!(frames[2].1["item"]["type"], "image_generation_call");
+        assert_eq!(frames[2].1["item"]["status"], "in_progress");
+        assert!(frames[2].1["item"].get("result").is_none());
+        // `image_generation_call.completed` references the same item_id & output_index.
+        assert_eq!(frames[3].1["item_id"], frames[2].1["item"]["id"]);
+        assert_eq!(frames[3].1["output_index"], 0);
+        // `output_item.done` carries `status: "completed"` and the image base64 `result`.
+        assert_eq!(frames[4].1["item"]["type"], "image_generation_call");
+        assert_eq!(frames[4].1["item"]["status"], "completed");
+        assert_eq!(frames[4].1["item"]["result"], img_b64);
+        // `response.completed` includes the `image_generation_call` item.
+        assert_eq!(
+            frames[5].1["response"]["output"][0]["type"],
+            "image_generation_call"
+        );
+        assert_eq!(frames[5].1["response"]["output"][0]["result"], img_b64);
+
+        // Non-streaming renderer produces the exact same `image_generation_call` output item.
+        let rendered = OpenAiResponsesResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["output"][0]["type"], "image_generation_call");
+        assert_eq!(body["output"][0]["status"], "completed");
+        assert_eq!(body["output"][0]["result"], img_b64);
+    }
+
+    #[test]
+    fn is_compact_flat_request_matches_widened_prompts_without_normal_chat_false_positives() {
+        let user_item = |text: &str| FlatItem::user_text(0, text.to_owned());
+
+        // Custom /compact appendix & wrapped summarizer system prompt
+        let cc_custom = concat!(
+            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
+            "Your task is to create a detailed summary of the conversation so far, paying close attention to auth.rs.\n\n",
+            "REMINDER: Do NOT call any tools.\n\n",
+            "Additional Instructions: Focus on migrations."
+        );
+        assert!(is_compact_flat_request(&[], &[user_item(cc_custom)]));
+        assert!(is_compact_flat_request(
+            &[],
+            &[user_item(
+                "Your task is to create a detailed summary of the conversation so far, keeping file paths."
+            )]
+        ));
+        assert!(is_compact_flat_request(
+            &[],
+            &[user_item(
+                "Provide a detailed but concise summary of our conversation above."
+            )]
+        ));
+        let wrapped_sys = vec![SystemDirective::custom_leading(
+            "Prefix.\nYou are a helpful AI assistant tasked with summarizing conversations.\nSuffix."
+                .to_owned(),
+        )];
+        assert!(is_compact_flat_request(
+            &wrapped_sys,
+            &[user_item("Please compact this session now.")]
+        ));
+
+        // Negatives: regular chat mentioning compact/summary must stay false
+        for normal in [
+            "How does /compact work in Claude Code?",
+            "Write a short summary of Rust lifetimes.",
+            "Debug why context_length_exceeded happened.",
+        ] {
+            assert!(
+                !is_compact_flat_request(&[], &[user_item(normal)]),
+                "unexpected compact detection for: {normal}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_terminal_status_preserves_incomplete_for_pause_compaction_and_context_window() {
+        assert_eq!(
+            responses_terminal_status(&FlatStopReason::PauseTurn),
+            ("incomplete", Some("pause_turn"))
+        );
+        assert_eq!(
+            responses_terminal_status(&FlatStopReason::Other(CompactString::const_new(
+                "model_context_window_exceeded"
+            ))),
+            ("incomplete", Some("max_output_tokens"))
+        );
+        assert_eq!(
+            responses_terminal_status(&FlatStopReason::Other(CompactString::const_new(
+                "compaction"
+            ))),
+            ("incomplete", Some("compaction"))
+        );
+        assert_eq!(
+            responses_terminal_status(&FlatStopReason::EndTurn),
+            ("completed", None)
+        );
+    }
+
+    #[test]
+    fn openai_responses_custom_tool_roundtrip_native_and_cross_protocol_sse_ws_and_json() {
+        let req_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "tools": [
+                { "type": "custom", "name": "exec" },
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Apply V4A patch",
+                    "format": { "type": "grammar", "syntax": "lark", "definition": "start: /.+/" }
+                },
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                }
+            ],
+            "input": [
+                { "type": "message", "role": "user", "content": "Run JS REPL" },
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_prev_1",
+                    "call_id": "call_prev_1",
+                    "name": "exec",
+                    "input": "console.log(1)\n"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_prev_1",
+                    "output": "1\n"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let norm = OpenAiResponsesWireParser
+            .parse_normalized(&req_raw, &HeaderMap::new())
+            .unwrap();
+        assert!(norm.tools[0].custom_tool);
+        assert!(norm.tools[1].custom_tool);
+        assert!(!norm.tools[2].custom_tool);
+        let custom_names = norm.effective_custom_tool_names();
+        assert!(custom_names.contains("exec"));
+        assert!(custom_names.contains("apply_patch"));
+        assert!(!custom_names.contains("read_file"));
+        assert!(
+            norm.passthrough
+                .custom_tool_call_ids
+                .contains("call_prev_1")
+        );
+
+        // Case A: Native Responses upstream (`is_custom: true`) with split escapes & UTF-16 surrogate pair.
+        // Even without `.with_custom_tools(...)` (e.g. stateful Turn 2 omitting `tools`), `is_custom: true`
+        // must preserve `custom_tool_call` and live `response.custom_tool_call_input.delta` frames.
+        let expected_raw_js = "const msg = \"hi\\n🚀\";\nconsole.log(msg);";
+        let native_events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_native_ctc".to_owned(),
+                model: "gpt-5.4".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 0,
+                call_id: "call_exec_1".to_owned(),
+                name: "exec".to_owned(),
+                signature: None,
+                is_custom: true,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: Some("call_exec_1".to_owned()),
+                partial_json: "{\"inp".to_owned(),
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: Some("call_exec_1".to_owned()),
+                partial_json: "ut\":\"const msg = \\\"hi\\\\n".to_owned(),
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: Some("call_exec_1".to_owned()),
+                partial_json: "\\uD83D".to_owned(),
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: Some("call_exec_1".to_owned()),
+                partial_json: "\\uDE80\\\";\\nconsole.log(msg);\"}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 0,
+                call_id: Some("call_exec_1".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut sse_enc = OpenAiResponsesStreamEncoder::new_sse();
+        let mut ws_enc = OpenAiResponsesStreamEncoder::new_websocket();
+        let mut sse_buf = BytesMut::new();
+        let mut ws_frames: Vec<Value> = Vec::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in native_events {
+            collector.push(ev.clone());
+            sse_enc.encode(ev.clone(), &mut sse_buf).unwrap();
+            for frame in ws_enc.encode_ws_frames(ev).unwrap() {
+                ws_frames.push(serde_json::from_str(&frame).unwrap());
+            }
+        }
+        sse_enc.finish(&mut sse_buf).unwrap();
+        let sse_text = std::str::from_utf8(&sse_buf).unwrap();
+        assert!(
+            !sse_text.contains("function_call"),
+            "custom tool stream must never degrade to function_call: {sse_text}"
+        );
+        assert!(sse_text.contains("event: response.custom_tool_call_input.delta"));
+        assert!(sse_text.contains("event: response.custom_tool_call_input.done"));
+
+        let added_frame = ws_frames
+            .iter()
+            .find(|f| f["type"] == "response.output_item.added")
+            .unwrap();
+        assert_eq!(added_frame["item"]["type"], "custom_tool_call");
+        assert!(
+            added_frame["item"]["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("ctc_")
+        );
+        assert_eq!(added_frame["item"]["input"], "");
+        assert!(added_frame["item"].get("arguments").is_none());
+
+        let streamed_deltas: String = ws_frames
+            .iter()
+            .filter(|f| f["type"] == "response.custom_tool_call_input.delta")
+            .map(|f| f["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(streamed_deltas, expected_raw_js);
+        assert!(
+            streamed_deltas.len() > 1,
+            "deltas must stream live across chunks"
+        );
+
+        let done_input_frame = ws_frames
+            .iter()
+            .find(|f| f["type"] == "response.custom_tool_call_input.done")
+            .unwrap();
+        assert_eq!(done_input_frame["input"], expected_raw_js);
+
+        let completed_frame = ws_frames
+            .iter()
+            .find(|f| f["type"] == "response.completed")
+            .unwrap();
+        assert_eq!(
+            completed_frame["response"]["output"][0]["type"],
+            "custom_tool_call"
+        );
+        assert_eq!(
+            completed_frame["response"]["output"][0]["input"],
+            expected_raw_js
+        );
+
+        let collected = collector.finish().unwrap();
+        assert!(collected.custom_tool_blocks.contains(&0));
+        let rendered = OpenAiResponsesResponseRenderer.render(&collected).unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["output"][0]["type"], "custom_tool_call");
+        assert!(
+            body["output"][0]["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("ctc_")
+        );
+        assert_eq!(body["output"][0]["input"], expected_raw_js);
+
+        // Case B: Cross-protocol upstream (`is_custom: false` emitting synthesized `{"input": ...}` JSON)
+        // alongside a regular `function_call` on the same turn.
+        let cross_events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_claude_cross".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 0,
+                call_id: "call_cross_1".to_owned(),
+                name: "exec".to_owned(),
+                signature: None,
+                is_custom: false,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: None,
+                partial_json: "{ \"input\" : \"ls -la\" }".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 0,
+                call_id: None,
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "call_cross_2".to_owned(),
+                name: "apply_patch".to_owned(),
+                signature: None,
+                is_custom: false,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: None,
+                partial_json: "{\"extra\":1,\"input\":\"*** Begin Patch\\n*** End Patch\"}"
+                    .to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: None,
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 2,
+                call_id: "call_fn_3".to_owned(),
+                name: "read_file".to_owned(),
+                signature: None,
+                is_custom: false,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 2,
+                call_id: None,
+                partial_json: "{\"path\":\"Cargo.toml\"}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 2,
+                call_id: None,
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut cross_ws =
+            OpenAiResponsesStreamEncoder::new_websocket().with_custom_tools(custom_names.clone());
+        let mut cross_frames: Vec<Value> = Vec::new();
+        let mut cross_col = FlatResultCollector::new();
+        for ev in cross_events {
+            cross_col.push(ev.clone());
+            for frame in cross_ws.encode_ws_frames(ev).unwrap() {
+                cross_frames.push(serde_json::from_str(&frame).unwrap());
+            }
+        }
+        let cross_completed = cross_frames
+            .iter()
+            .find(|f| f["type"] == "response.completed")
+            .unwrap();
+        let out_arr = cross_completed["response"]["output"].as_array().unwrap();
+        assert_eq!(out_arr.len(), 3);
+        assert_eq!(out_arr[0]["type"], "custom_tool_call");
+        assert_eq!(out_arr[0]["input"], "ls -la");
+        assert_eq!(out_arr[1]["type"], "custom_tool_call");
+        assert_eq!(out_arr[1]["input"], "*** Begin Patch\n*** End Patch");
+        assert_eq!(out_arr[2]["type"], "function_call");
+        assert_eq!(out_arr[2]["arguments"], "{\"path\":\"Cargo.toml\"}");
+
+        let cross_rendered = OpenAiResponsesResponseRenderer
+            .render_with_custom_tools(&cross_col.finish().unwrap(), &custom_names)
+            .unwrap();
+        let cross_body: Value = serde_json::from_slice(&cross_rendered.body).unwrap();
+        assert_eq!(cross_body["output"][0]["type"], "custom_tool_call");
+        assert_eq!(cross_body["output"][0]["input"], "ls -la");
+        assert_eq!(cross_body["output"][1]["type"], "custom_tool_call");
+        assert_eq!(
+            cross_body["output"][1]["input"],
+            "*** Begin Patch\n*** End Patch"
+        );
+        assert_eq!(cross_body["output"][2]["type"], "function_call");
+        assert_eq!(
+            cross_body["output"][2]["arguments"],
+            "{\"path\":\"Cargo.toml\"}"
+        );
     }
 }

@@ -52,7 +52,11 @@
   ],
   "rust_infra_crates": [
    "proxy-core",
-   "proxy-daemon"
+   "proxy-daemon",
+   "vm2-jscompat",
+   "vm2-core",
+   "vm2-jobs",
+   "vm2-store"
   ],
   "retained_python_runtime": [
    "scripts/claude-setup-token-pty.py",
@@ -200,7 +204,11 @@
     "gateway-platform",
     "gateway-risk",
     "gateway-upstream",
-    "gateway-bin"
+    "gateway-bin",
+    "vm2-admission",
+    "vm2-review",
+    "vm2-risk",
+    "vm2-gate"
    ],
    "web_features": []
   },
@@ -237,7 +245,9 @@
     "credential-health",
     "scheduler-daemon",
     "gateway-store",
-    "gateway-bin"
+    "gateway-bin",
+    "vm2-sched-helpers",
+    "vm2-schedcfg"
    ],
    "web_features": ["pools"]
   },
@@ -255,7 +265,7 @@
     "src/lib/core/totp.mjs",
     "src/lib/http/web-dist.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-panel"],
    "rust_planned_crates": ["cp-common", "cp-core"],
    "web_features": ["auth", "welcome", "overview", "account"]
   },
@@ -274,7 +284,7 @@
     "src/lib/core/intercept.mjs",
     "src/lib/db/repos/settings-repo.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-catalog"],
    "rust_planned_crates": ["cp-config"],
    "web_features": ["settings", "specs", "models"]
   },
@@ -289,6 +299,7 @@
     "evidence_files",
     "jev_usage_events",
     "jev_usage_totals",
+    "policy_device_cooldowns",
     "refusal_device_blocks",
     "refusal_evidence_logs",
     "refusal_guards",
@@ -308,6 +319,7 @@
     "src/lib/admin/evidence-store.mjs",
     "src/lib/admin/request-log.mjs",
     "src/lib/admin/window-estimate.mjs",
+    "src/lib/core/device-id-trust.mjs",
     "src/lib/core/refusal-guard.mjs",
     "src/lib/core/refusal-similarity.mjs",
     "src/lib/cache/dashboard-cache.mjs",
@@ -397,7 +409,7 @@
     "src/lib/db/repos/api-endpoints-repo.mjs",
     "src/lib/db/repos/proxies-repo.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-monitors", "vm2-proxyprobe"],
    "rust_planned_crates": ["cp-accounts"],
    "web_features": ["proxies", "api-endpoints", "anthropic", "openai-apikey"]
   },
@@ -416,6 +428,8 @@
     "src/lib/admin/backup-core.mjs",
     "src/lib/admin/backup-service.mjs",
     "src/lib/admin/backup-worker.mjs",
+    "src/lib/admin/codex-kernel-maintenance.mjs",
+    "src/lib/admin/codex-kernel-updates.json",
     "src/lib/admin/kernel-catalog.mjs",
     "src/lib/admin/notify.mjs",
     "src/lib/admin/notify/",
@@ -425,7 +439,7 @@
     "src/lib/db/repos/backup-repo.mjs",
     "src/lib/db/repos/notify-audit-repo.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-notify"],
    "rust_planned_crates": ["cp-ops"],
    "web_features": ["database", "system", "wrap"]
   },
@@ -452,7 +466,7 @@
     "src/lib/db/repos/codex-runtime-repo.mjs",
     "src/lib/db/repos/credential-lifecycles-repo.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-oauth"],
    "rust_planned_crates": ["cp-oauth"],
    "web_features": ["import", "lifecycles"]
   },
@@ -467,7 +481,7 @@
     "src/lib/gemini/",
     "src/lib/db/repos/gemini-owners-repo.mjs"
    ],
-   "rust_crates": ["gateway-bin"],
+   "rust_crates": ["gateway-bin", "vm2-gemini-admin"],
    "rust_planned_crates": ["cp-gemini"],
    "web_features": []
   },
@@ -492,7 +506,7 @@
     "src/lib/admin/pricing.mjs",
     "src/lib/db/repos/redeem-codes-repo.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": ["vm2-crag"],
    "rust_planned_crates": ["cp-billing"],
    "web_features": ["billing"]
   },
@@ -523,6 +537,7 @@
     "src/lib/admin/vm-test-chat.mjs",
     "src/lib/admin/vm-test-preheat-window.mjs",
     "src/lib/admin/vm-test-schedule.mjs",
+    "src/lib/transport/codex-kernel-selection.mjs",
     "src/lib/transport/codex-kernel-supervisor.mjs",
     "src/lib/transport/kernel-health-thread.mjs",
     "src/lib/transport/kernel-health-worker.mjs",
@@ -533,7 +548,14 @@
     "src/lib/db/repos/vm-pools-repo.mjs",
     "src/lib/db/repos/vms-repo.mjs"
    ],
-   "rust_crates": [],
+   "rust_crates": [
+    "vm2-slot",
+    "vm2-slotjobs",
+    "vm2-cluster",
+    "vm2-kernelops",
+    "vm2-hostports",
+    "vm2-jobports"
+   ],
    "rust_planned_crates": ["cp-vm", "cp-cluster"],
    "web_features": ["vm", "fleet", "cluster", "afo", "pelican"]
   }

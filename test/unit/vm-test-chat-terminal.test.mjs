@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { consumeResponsesResponse, runVmTestChat } from '../../src/lib/admin/vm-test-chat.mjs'
-import { VmTestScheduleRunner, VM_TEST_SCHEDULE_PREFIX } from '../../src/lib/admin/vm-test-schedule.mjs'
+import { VmTestScheduleRunner, VM_TEST_SCHEDULE_PREFIX, renewClaimKey } from '../../src/lib/admin/vm-test-schedule.mjs'
 
 function jsonResponse(status, body, headers = {}) {
   return new Response(JSON.stringify(body), {
@@ -326,4 +326,53 @@ test('VmTestScheduleRunner passes requireCodexTerminal for preheat only', async 
   schedule.save('vm-p', { ...preheat, mode: 'test' })
   await schedule._run('vm-p')
   assert.deepEqual(seen, [{ preheat: true }, { preheat: false }])
+})
+
+test('an auto-renew sweep skips busy slots and rechecks plans after awaiting another slot', async () => {
+  const values = new Map()
+  const settings = {
+    get: (key) => values.get(key),
+    set: (key, value) => values.set(key, value),
+    all: () => Object.fromEntries(values),
+    remove: (key) => values.delete(key),
+  }
+  const plan = {
+    enabled: true, mode: 'preheat', auto_renew: true, frequency: 'daily', time: '09:00',
+    timezone: 'UTC', model: 'gpt-5.4', prompt: 'stub', reasoning_effort: 'medium',
+  }
+  const ids = ['vm-active', 'busy', 'disabled', 'replaced', 'deleted']
+  const calls = []
+  const pending = Promise.withResolvers()
+  const busySlot = Promise.withResolvers()
+  const runner = new VmTestScheduleRunner({
+    settings, list: () => ids.map((id) => ({ id, platform: 'openai', family: 'codex' })),
+    runTest: async (id) => {
+      calls.push(id)
+      await (id === 'busy' ? busySlot : pending).promise
+      return { ok: true }
+    },
+    nextWindowEnd: () => 1,
+    renewEpisodeKey: () => ({ key: 'window-1' }),
+    windowState: () => ({ hasCredential: true, schedulable: true, windowLive: false }),
+  })
+  for (const id of ids) runner.save(id, plan)
+  runner.started = true
+  try {
+    const busy = runner._run('busy')
+    const sweep = runner._sweepElapsedWindows()
+    runner.save('disabled', { ...plan, auto_renew: false, mode: 'test' })
+    runner.save('replaced', { ...plan, prompt: 'replaced' })
+    runner.remove('deleted')
+    pending.resolve()
+    await sweep
+    busySlot.resolve()
+    await busy
+    assert.deepEqual(calls, ['busy', 'vm-active'])
+    for (const id of ids.slice(1)) assert.equal(values.has(renewClaimKey(id)), false)
+    await runner._sweepElapsedWindows()
+    await runner._sweepElapsedWindows()
+    assert.deepEqual(calls, ['busy', 'vm-active', 'busy', 'replaced'])
+  } finally {
+    runner.stop()
+  }
 })

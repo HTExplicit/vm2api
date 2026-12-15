@@ -354,7 +354,7 @@ test('computeAcquireTimeoutMs and computeSwitchTimeoutMs enforce dynamic queuein
 })
 
 test('Dockerfiles, entrypoint, and CI workflow wire native kin-scheduler build and run the Rust workspace', () => {
-  const pinnedDigest = 'rust:1.86-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081'
+  const pinnedDigest = 'rust:1.98-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e'
   const amd64Dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'Dockerfile'), 'utf8')
   assert.match(amd64Dockerfile, new RegExp(pinnedDigest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   assert.match(amd64Dockerfile, /FROM --platform=linux\/amd64 \$\{RUST_IMAGE\} AS scheduler/)
@@ -372,8 +372,8 @@ test('Dockerfiles, entrypoint, and CI workflow wire native kin-scheduler build a
   assert.match(entrypoint, /KIN_SCHEDULER_BIN/)
 
   const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
-  assert.match(ciYml, /dtolnay\/rust-toolchain@1\.86\.0/)
-  assert.match(ciYml, /RUSTUP_TOOLCHAIN:\s*'1\.86\.0'/)
+  assert.match(ciYml, /dtolnay\/rust-toolchain@1\.98\.0/)
+  assert.match(ciYml, /RUSTUP_TOOLCHAIN:\s*'1\.98\.0'/)
   assert.match(ciYml, /working-directory: scheduler[\s\S]+cargo test --workspace --locked/)
   assert.match(ciYml, /cargo build --release --locked --bin kin-scheduler --bin kin-gateway/)
 })
@@ -863,12 +863,14 @@ test('mock TCP + cap-file discovery, AbortSignal immediate cancel, transient rec
   const token = 'tcp-token-abcdef0123456789'
   let serverAborted = false
   let acquireHits = 0
+  let receivedToken
 
   const tcpMock = await startMockServer({
     host: '127.0.0.1',
     port: 0,
     handler: async (req, res) => {
       if (req.url === '/internal/v1/schedule/acquire') {
+        receivedToken = req.headers['x-kin-internal-token']
         acquireHits += 1
         const body = await readJsonBody(req)
         if (body.request_id === 'hang_forever') {
@@ -914,6 +916,7 @@ test('mock TCP + cap-file discovery, AbortSignal immediate cancel, transient rec
     transport: 'tcp',
     listenAddr: '127.0.0.1:0',
     capFile,
+    tokenPath: path.join(tmpDir, 'scheduler.token'),
     manageProcess: false,
   })
 
@@ -926,6 +929,8 @@ test('mock TCP + cap-file discovery, AbortSignal immediate cancel, transient rec
   // Discovers port + token from cap-file and succeeds
   const res = await tcpClient.acquire(makeAcquireRequest({ request_id: 'tcp_ok' }))
   assert.equal(res.lease_id, 'tcp_lease_1')
+  assert.equal(receivedToken, token)
+  assert.equal(fs.existsSync(tcpClient.paths.tokenPath), false)
 
   // AbortSignal immediately aborts in-flight acquire without retrying
   const ac = new AbortController()

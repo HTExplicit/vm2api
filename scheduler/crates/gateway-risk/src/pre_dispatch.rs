@@ -10,6 +10,10 @@ use crate::rules::{
 use crate::text_prepare::{
     PrepareOptions, normalize_text, prepare_intercept_text, slice_jev_state,
 };
+use crate::vm2_engine::{
+    ClaudeAdmissionCheck, ClaudeAdmissionOutcome, PreDispatchBodyContext,
+    UpstreamRefusalRememberInput, Vm2RiskEngine,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use compact_str::CompactString;
@@ -25,6 +29,17 @@ const BAN_CACHE_MAX_ITEMS: usize = 4_096;
 const POLICY_BLOCK_MESSAGE: &str = "请求被协议拦截";
 const REFUSAL_GUARD_MESSAGE: &str =
     "Request blocked by the refusal guard. Anthropic's API previously refused this pattern.";
+const OPENAI_REFUSAL_GUARD_MESSAGE: &str =
+    "Request blocked by the refusal guard. OpenAI's API previously refused this pattern.";
+const UPSTREAM_REFUSAL_GUARD_MESSAGE: &str =
+    "Request blocked by the refusal guard. The upstream API previously refused this pattern.";
+
+pub fn refusal_copy_for_protocol(message: String, protocol: &str, model: &str) -> String {
+    if protocol.starts_with("openai") || is_openai_platform_model(model) {
+        return message.replace("Anthropic", "OpenAI");
+    }
+    message
+}
 const DEFAULT_ROUTE_MARGIN: f64 = 0.15;
 const DEFAULT_MAX_STATE_CHARS: usize = 16_000;
 pub const DEFAULT_SESSION_BLOCK_MINUTES: u64 = 10;
@@ -420,12 +435,27 @@ pub fn classify_upstream_400_error(
     // Matches `intercept-gate.mjs:746` skipping `context_length_exceeded` so clients can compact.
     if matches!(
         code.as_str(),
-        "context_length_exceeded" | "prompt_too_long" | "request_too_large" | "max_tokens_exceeded"
+        "context_length_exceeded"
+            | "prompt_too_long"
+            | "prompt_part_too_long"
+            | "request_too_large"
+            | "max_tokens_exceeded"
     ) || combined.contains("prompt is too long")
         || combined.contains("input is too long")
         || combined.contains("context_length_exceeded")
+        || combined.contains("prompt_part_too_long")
         || combined.contains("maximum context length")
         || combined.contains("exceeds the context window")
+        || combined.contains("exceeds the maximum number of tokens")
+        || combined.contains("input token count")
+        || combined.contains("token count exceeds")
+        || combined.contains("too many tokens")
+        || combined.contains("maxmessagetokens must be positive")
+        || combined.contains("max_message_tokens must be positive")
+        || combined.contains("acp systemprompt.append length")
+        || combined.contains("compiled acp prompt length")
+        || combined.contains("exceeds acp oom safety limit")
+        || combined.contains("exceeds acp single-part limit")
         || combined.contains("reduce the size of the prompt or conversation history")
     {
         return Some(Upstream400Verdict {
@@ -510,6 +540,7 @@ pub struct PreDispatchInput<'a> {
     pub client_ip: Option<CompactString>,
     pub headers: BTreeMap<String, String>,
     pub messages_tail_text: String,
+    pub refusal_text: Option<String>,
     pub is_auto_mode_classifier: bool,
 }
 
@@ -533,6 +564,66 @@ pub trait PreDispatchGate: Send + Sync {
         &self,
         input: &PreDispatchInput<'_>,
     ) -> Result<PreDispatchDecision, RiskError>;
+
+    /// Whether the fused `vm2-admission`/`vm2-review`/`vm2-gate`/`vm2-risk` engine is active.
+    fn has_vm2_engine(&self) -> bool {
+        false
+    }
+
+    /// Evaluate with optional full-body, raw-bytes, and `gateway-ir` context for multi-protocol
+    /// review (`vm2-review`/`vm2-gate`), `replay400`, and `policy_device_cooldowns`.
+    async fn evaluate_with_context(
+        &self,
+        input: &PreDispatchInput<'_>,
+        _context: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Result<PreDispatchDecision, RiskError> {
+        self.evaluate(input).await
+    }
+
+    /// Evaluate inbound Claude client admission (`vm2-admission`: Sub2 HMAC+nonce relay,
+    /// global + per-pool `claude_client_policy`, official client recognition, blocked clients).
+    fn evaluate_claude_admission(
+        &self,
+        _check: &ClaudeAdmissionCheck<'_>,
+    ) -> ClaudeAdmissionOutcome {
+        ClaudeAdmissionOutcome::NotApplicable
+    }
+
+    /// Check exact-resend upstream 400 replay guard (`vm2-risk::replay400`).
+    fn check_upstream_400_replay(
+        &self,
+        _api_key_id: Option<&str>,
+        _protocol: &str,
+        _path: &str,
+        _raw_body: &[u8],
+    ) -> Option<PreDispatchDecision> {
+        None
+    }
+
+    /// Record a blockable non-refusal upstream HTTP 400 into `vm2-risk::replay400`.
+    #[allow(clippy::too_many_arguments)]
+    fn remember_upstream_400_replay(
+        &self,
+        _api_key_id: Option<&str>,
+        _protocol: &str,
+        _path: &str,
+        _raw_body: &[u8],
+        _http_status: u16,
+        _error_code: Option<&str>,
+        _error_message: &str,
+        _stop_reason: Option<&str>,
+        _request_id: &str,
+    ) {
+    }
+
+    /// Persist an upstream content refusal into `vm2-risk` (`refusal_guards` +
+    /// `policy_device_cooldowns`), returning the cooldown expiry ISO timestamp if started.
+    async fn remember_upstream_refusal_body(
+        &self,
+        _input: &UpstreamRefusalRememberInput<'_>,
+    ) -> Result<Option<String>, RiskError> {
+        Ok(None)
+    }
 
     /// Whether Google/Gemini upstream 429 stop-loss & 10-minute session ban is active.
     /// Defaults to `false` so Google traffic is not intercepted unless explicitly opted in.
@@ -888,6 +979,7 @@ fn is_outside_pre_dispatch_scope(
 pub struct UnifiedPreDispatchGate {
     store: Arc<dyn RiskDataStore>,
     classifier: Arc<dyn JevClassifier>,
+    vm2_engine: Option<Arc<Vm2RiskEngine>>,
     regex_cache: CompiledRegexCache,
     ban_cache: RwLock<BanCache>,
     gemini_429_session_bans: RwLock<HashMap<String, BanRecord>>,
@@ -906,11 +998,18 @@ impl UnifiedPreDispatchGate {
         Self {
             store,
             classifier,
+            vm2_engine: None,
             regex_cache: CompiledRegexCache::new(),
             ban_cache: RwLock::new(BanCache::default()),
             gemini_429_session_bans: RwLock::new(HashMap::new()),
             guard_index_cache: RwLock::new(None),
         }
+    }
+
+    /// Attach the fused `vm2-admission` + `vm2-review` + `vm2-gate` + `vm2-risk` runtime.
+    pub fn with_vm2_engine(mut self, engine: Arc<Vm2RiskEngine>) -> Self {
+        self.vm2_engine = Some(engine);
+        self
     }
 
     pub fn clear_ban_cache(&self) {
@@ -1216,6 +1315,7 @@ fn build_risk_principal(input: &PreDispatchInput<'_>) -> RiskPrincipal {
         .find_map(|name| header_ci(&input.headers, name))
         .map(CompactString::new)
     });
+    // Relay keys (`device_id_trust = 'untrusted'`) drop this in `RiskPrincipal::for_api_key`.
     let device_id = input.device_id.clone().or_else(|| {
         ["x-kin-device-id", "x-kin-machine-id", "x-machine-id"]
             .iter()
@@ -1236,13 +1336,12 @@ fn build_risk_principal(input: &PreDispatchInput<'_>) -> RiskPrincipal {
         session_id =
             derive_gemini_fingerprint_session_id(scope, &input.model, seed).map(CompactString::new);
     }
-    RiskPrincipal {
-        api_key_id,
-        owner_id: input.api_key.owner_id.clone(),
+    RiskPrincipal::for_api_key(
+        input.api_key,
         session_id,
         device_id,
-        client_ip: input.client_ip.clone(),
-    }
+        input.client_ip.clone(),
+    )
 }
 
 pub const GEMINI_429_REFUSAL_REASON: &str = "upstream:gemini_429_refusal";
@@ -2313,15 +2412,47 @@ fn should_escalate_jev_ban(verdict: &JevClassification, jev_config: &serde_json:
     }
 }
 
-#[async_trait]
-impl PreDispatchGate for UnifiedPreDispatchGate {
-    async fn evaluate(
+impl UnifiedPreDispatchGate {
+    async fn evaluate_inner(
         &self,
         input: &PreDispatchInput<'_>,
+        body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> Result<PreDispatchDecision, RiskError> {
+        let refusal_guard_message = match input.protocol.as_str() {
+            _ if is_openai_platform_model(&input.model) => OPENAI_REFUSAL_GUARD_MESSAGE,
+            "anthropic" | "anthropic.messages" => REFUSAL_GUARD_MESSAGE,
+            protocol if protocol.starts_with("openai") => OPENAI_REFUSAL_GUARD_MESSAGE,
+            _ => UPSTREAM_REFUSAL_GUARD_MESSAGE,
+        };
         let snapshot = self.store.refusal_policy_snapshot();
         let now_ms = Utc::now().timestamp_millis();
         let risk_audit = snapshot.settings.get("risk_audit_policy");
+        let is_master_key =
+            input.api_key.role.eq_ignore_ascii_case("master") || input.api_key.id == "__master__";
+
+        // =========================================================================
+        // Stage 0: Exact-resend upstream 400 guard (`vm2-risk::replay400`)
+        // =========================================================================
+        if let (Some(vm2), Some(ctx)) = (self.vm2_engine.as_ref(), body_ctx) {
+            let upstream_400_on =
+                setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true);
+            if upstream_400_on && !is_master_key {
+                if let Some(raw_body) = ctx.raw_body {
+                    if let Some((http_status, code, message)) = vm2.check_upstream_400_replay(
+                        Some(input.api_key.id.as_str()),
+                        input.protocol.as_str(),
+                        ctx.path,
+                        raw_body,
+                    ) {
+                        return Ok(PreDispatchDecision::Block {
+                            http_status,
+                            code,
+                            message,
+                        });
+                    }
+                }
+            }
+        }
 
         // =========================================================================
         // Stage 1: Hard policy / blocked model / blocked client checks (pure CPU)
@@ -2389,9 +2520,18 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         }
 
         // Security invariant: `jev_profile` comes ONLY from trusted server-side pool/key state,
-        // NEVER from client `input.headers`. Matches Node `resolvePreDispatchOutside` +
-        // `const hardEnabled = !mandatoryOnly && !outside` (`intercept-gate.mjs:1300-1326, 1526`).
-        let jev_profile = JevProfile::from_trusted_input(input);
+        // NEVER from client `input.headers`. `x-vm2-review-force` (HMAC-SHA256 with the raw
+        // managed API key) may only strip `bypass_trusted` to tighten review, never grant trust.
+        let mut jev_profile = JevProfile::from_trusted_input(input);
+        let review_forced = !is_master_key
+            && !input.api_key.id.is_empty()
+            && vm2_admission::review_force::review_forced_from_map(
+                &input.headers,
+                input.request_id.as_str(),
+            );
+        if review_forced && jev_profile == JevProfile::BypassTrusted {
+            jev_profile = JevProfile::Enforce;
+        }
         let outside = is_outside_pre_dispatch_scope(
             jev_profile,
             &input.model,
@@ -2400,13 +2540,18 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
             input.api_key,
         );
 
-        let bypass_api_key = snapshot
-            .jev_config
-            .get("bypass_api_key_id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|id| !id.is_empty() && id == input.api_key.id.as_str());
+        let bypass_api_key = !review_forced
+            && snapshot
+                .jev_config
+                .get("bypass_api_key_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| !id.is_empty() && id == input.api_key.id.as_str());
 
-        if !outside && !input.is_auto_mode_classifier && !bypass_api_key {
+        if self.vm2_engine.is_none()
+            && !outside
+            && !input.is_auto_mode_classifier
+            && !bypass_api_key
+        {
             if let Some(hit) = match_hard_policy(
                 &input.messages_tail_text,
                 &snapshot.jev_config,
@@ -2599,19 +2744,20 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                         {
                             "此会话已封禁，请开启新会话。".to_owned()
                         } else {
-                            resolve_session_block_copy(
+                            let message = resolve_session_block_copy(
                                 &ban.reason,
                                 ban.expires_at_ms,
                                 &copy_policy,
                                 true,
                                 false,
-                            )
+                            );
+                            refusal_copy_for_protocol(message, &input.protocol, &input.model)
                         }
                     } else if ban.reason.is_empty() {
-                        format!("{REFUSAL_GUARD_MESSAGE} 该设备此前已被封禁。")
+                        format!("{refusal_guard_message} 该设备此前已被封禁。")
                     } else {
                         format!(
-                            "{REFUSAL_GUARD_MESSAGE} 该设备此前已被封禁（{}）。",
+                            "{refusal_guard_message} 该设备此前已被封禁（{}）。",
                             ban.reason
                         )
                     };
@@ -2624,6 +2770,66 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
             }
         }
 
+        // =========================================================================
+        // Stage 3c: Fused `vm2-review` + `vm2-gate` + `vm2-risk` evaluation
+        // (off-tokio rayon CPU pool + V8 regex step budget -> 529 `policy_judge_busy`,
+        //  `policy_device_cooldowns`, `RiskIndex` refusal guards, multi-protocol IR bridge).
+        // Native `gemini-*` models bypass JEV review; `anti-*` / `ag-*` models are reviewed.
+        // =========================================================================
+        if let Some(ref vm2) = self.vm2_engine {
+            if vm2_gate::gemini_skips_review(&input.model) {
+                return Ok(PreDispatchDecision::Allow);
+            }
+            let device_trusted = input.api_key.trusts_inbound_device_id();
+            let trusted_pool = jev_profile == JevProfile::BypassTrusted
+                || bypass_api_key
+                || body_ctx.is_some_and(|c| c.panel_diagnostics);
+            let scope_matched = review_forced
+                || (jev_profile == JevProfile::Enforce)
+                || (jev_profile == JevProfile::DowngradeOnly && !outside);
+            let outcome = vm2
+                .run_gate(
+                    input.request_id.as_str(),
+                    input.protocol.as_str(),
+                    input.model.as_str(),
+                    &input.headers,
+                    device_trusted,
+                    &input.messages_tail_text,
+                    input.is_auto_mode_classifier,
+                    trusted_pool,
+                    scope_matched,
+                    body_ctx,
+                )
+                .await;
+            if outcome.is_block() {
+                let downgrade_pool = risk_audit
+                    .and_then(|v| v.get("downgrade_pool"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if jev_profile == JevProfile::DowngradeOnly
+                    && outcome.decision.kind.as_deref() == Some("jev")
+                    && !outcome.decision.is_unavailable_block()
+                {
+                    if let Some(pool) = downgrade_pool {
+                        let cat = outcome.decision.category.as_deref().unwrap_or("safety");
+                        return Ok(PreDispatchDecision::Downgrade {
+                            pool_id: TrustedDowngradePoolId::new(PoolId::from(pool)),
+                            reason: CompactString::new(format!("jev:{cat}")),
+                        });
+                    }
+                }
+                let (http_status, code, message) =
+                    Vm2RiskEngine::extract_block_parts(&outcome.decision);
+                return Ok(PreDispatchDecision::Block {
+                    http_status,
+                    code,
+                    message,
+                });
+            }
+            return Ok(PreDispatchDecision::Allow);
+        }
+
         // Stage 3b: Claude Code's built-in `auto_mode_classifier` security-monitor side-request
         // enforces pre-existing session/device bans above (Stage 3), then skips MinHash & JEV
         // (`src/lib/protocol/intercept-gate.mjs:1442-1446`).
@@ -2634,13 +2840,15 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         // =========================================================================
         // Stage 4: Refusal guards exact + MinHash check offloaded to spawn_blocking
         // =========================================================================
-        if refusal_enabled && !snapshot.refusal_guards.is_empty() {
+        if let Some(text) = input.refusal_text.as_ref().filter(|text| {
+            refusal_enabled && !snapshot.refusal_guards.is_empty() && !text.trim().is_empty()
+        }) {
             let similarity_enabled =
                 setting_flag(&snapshot.settings, "refusal_similarity_enabled", true);
             let threshold = similarity_threshold(&snapshot.settings);
             let index = self.guard_index_for(snapshot.loaded_at_ms, &snapshot.refusal_guards);
             let model_owned = input.model.to_string();
-            let text_owned = input.messages_tail_text.clone();
+            let text_owned = text.clone();
             let guard_match = tokio::task::spawn_blocking(move || {
                 find_refusal_guard_match(
                     &index,
@@ -2657,12 +2865,12 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
             if let Some(matched) = guard_match {
                 let message = match matched {
                     RefusalGuardMatch::Exact { .. } => {
-                        format!("{REFUSAL_GUARD_MESSAGE} 当前提示词与曾被拒答的内容完全一致。")
+                        format!("{refusal_guard_message} 当前提示词与曾被拒答的内容完全一致。")
                     }
                     RefusalGuardMatch::Similar { score, .. } => {
                         let pct = (score * 100.0).round() as u32;
                         format!(
-                            "{REFUSAL_GUARD_MESSAGE} 当前提示词与曾被拒答的内容相似（相似度 {pct}%）。"
+                            "{refusal_guard_message} 当前提示词与曾被拒答的内容相似（相似度 {pct}%）。"
                         )
                     }
                 };
@@ -2863,6 +3071,100 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
 
         Ok(PreDispatchDecision::Allow)
     }
+}
+
+#[async_trait]
+impl PreDispatchGate for UnifiedPreDispatchGate {
+    async fn evaluate(
+        &self,
+        input: &PreDispatchInput<'_>,
+    ) -> Result<PreDispatchDecision, RiskError> {
+        self.evaluate_inner(input, None).await
+    }
+
+    fn has_vm2_engine(&self) -> bool {
+        self.vm2_engine.is_some()
+    }
+
+    async fn evaluate_with_context(
+        &self,
+        input: &PreDispatchInput<'_>,
+        context: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Result<PreDispatchDecision, RiskError> {
+        self.evaluate_inner(input, context).await
+    }
+
+    fn evaluate_claude_admission(
+        &self,
+        check: &ClaudeAdmissionCheck<'_>,
+    ) -> ClaudeAdmissionOutcome {
+        match self.vm2_engine.as_ref() {
+            Some(vm2) => vm2.evaluate_claude_admission(check),
+            None => ClaudeAdmissionOutcome::NotApplicable,
+        }
+    }
+
+    fn check_upstream_400_replay(
+        &self,
+        api_key_id: Option<&str>,
+        protocol: &str,
+        path: &str,
+        raw_body: &[u8],
+    ) -> Option<PreDispatchDecision> {
+        let vm2 = self.vm2_engine.as_ref()?;
+        let snapshot = self.store.refusal_policy_snapshot();
+        if !setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true) {
+            return None;
+        }
+        vm2.check_upstream_400_replay(api_key_id, protocol, path, raw_body)
+            .map(|(http_status, code, message)| PreDispatchDecision::Block {
+                http_status,
+                code,
+                message,
+            })
+    }
+
+    fn remember_upstream_400_replay(
+        &self,
+        api_key_id: Option<&str>,
+        protocol: &str,
+        path: &str,
+        raw_body: &[u8],
+        http_status: u16,
+        error_code: Option<&str>,
+        error_message: &str,
+        stop_reason: Option<&str>,
+        request_id: &str,
+    ) {
+        let Some(vm2) = self.vm2_engine.as_ref() else {
+            return;
+        };
+        let snapshot = self.store.refusal_policy_snapshot();
+        if !setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true) {
+            return;
+        }
+        vm2.remember_upstream_400_replay(
+            api_key_id,
+            protocol,
+            path,
+            raw_body,
+            http_status,
+            error_code,
+            error_message,
+            stop_reason,
+            request_id,
+        );
+    }
+
+    async fn remember_upstream_refusal_body(
+        &self,
+        input: &UpstreamRefusalRememberInput<'_>,
+    ) -> Result<Option<String>, RiskError> {
+        let Some(vm2) = self.vm2_engine.as_ref() else {
+            return Ok(None);
+        };
+        Ok(vm2.remember_upstream_refusal(input).await)
+    }
 
     fn gemini_429_block_enabled(&self) -> bool {
         UnifiedPreDispatchGate::gemini_429_block_enabled(self)
@@ -3020,8 +3322,86 @@ mod tests {
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             headers: BTreeMap::new(),
             messages_tail_text: text.to_owned(),
+            refusal_text: Some(text.to_owned()),
             is_auto_mode_classifier: false,
         }
+    }
+
+    /// Relay keys (`device_id_trust = 'untrusted'`) must not use the inbound device id as
+    /// risk identity: neither the body/metadata device id nor the machine-id header
+    /// fallback reaches the device-ban lookup, while the session id still does.
+    #[tokio::test]
+    async fn relay_key_drops_inbound_device_from_risk_principal() {
+        struct CapturingStore {
+            snapshot: Arc<RefusalPolicySnapshot>,
+            seen: std::sync::Mutex<Vec<RiskPrincipal>>,
+        }
+        #[async_trait]
+        impl RiskDataStore for CapturingStore {
+            fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
+                Arc::clone(&self.snapshot)
+            }
+            async fn find_device_or_session_ban(
+                &self,
+                principal: &RiskPrincipal,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                self.seen.lock().unwrap().push(principal.clone());
+                Ok(None)
+            }
+            async fn record_violation(
+                &self,
+                event: ViolationEvent,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                self.seen.lock().unwrap().push(event.principal);
+                Ok(None)
+            }
+        }
+
+        let store = Arc::new(CapturingStore {
+            snapshot: Arc::new(RefusalPolicySnapshot::default()),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let gate = UnifiedPreDispatchGate::new(Arc::clone(&store) as Arc<dyn RiskDataStore>);
+
+        let trusted = base_api_key();
+        let mut relay = base_api_key();
+        relay.id = CompactString::const_new("ak-relay");
+        relay.tier_policy = Some(serde_json::json!({ "device_id_trust": "untrusted" }));
+
+        // Trusted (default) key: body device id is the risk device, as before.
+        let input = base_input(&trusted, "hello world");
+        assert_eq!(
+            gate.evaluate(&input).await.unwrap(),
+            PreDispatchDecision::Allow
+        );
+        // Relay key: same request, device dropped, session kept.
+        let input = base_input(&relay, "hello world");
+        assert_eq!(
+            gate.evaluate(&input).await.unwrap(),
+            PreDispatchDecision::Allow
+        );
+        // Relay key with the device only in the machine-id header fallback.
+        let mut input = base_input(&relay, "hello again");
+        input.device_id = None;
+        // Distinct session so the ban lookup is not served from the per-principal cache.
+        input.session_id = Some(CompactString::const_new("sess-87654321"));
+        input.headers.insert(
+            "x-kin-machine-id".to_owned(),
+            "shared-relay-machine".to_owned(),
+        );
+        assert_eq!(
+            gate.evaluate(&input).await.unwrap(),
+            PreDispatchDecision::Allow
+        );
+
+        let seen = store.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "each request checks bans once");
+        assert_eq!(seen[0].device_id.as_deref(), Some("dev-12345678"));
+        assert_eq!(seen[1].device_id, None);
+        assert_eq!(seen[1].session_id.as_deref(), Some("sess-12345678"));
+        assert_eq!(seen[1].api_key_id.as_deref(), Some("ak-relay"));
+        assert_eq!(seen[2].device_id, None);
+        assert_eq!(seen[2].session_id.as_deref(), Some("sess-87654321"));
     }
 
     #[test]
@@ -3372,6 +3752,44 @@ mod tests {
             if code == "refusal_guard" && message.contains("相似")
         ));
         assert_eq!(jev_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stage4_uses_user_text_instead_of_the_shared_truncated_tail() {
+        let shared = "a".repeat(8192);
+        let refused = "explain modular arithmetic";
+        let model = "gpt-5-codex";
+        let snapshot = RefusalPolicySnapshot {
+            refusal_guards: vec![
+                serde_json::json!({ "fingerprint": prompt_fingerprint(model, &shared) }),
+                serde_json::json!({ "fingerprint": prompt_fingerprint(model, refused) }),
+                serde_json::json!({ "fingerprint": prompt_fingerprint(model, "") }),
+            ],
+            ..RefusalPolicySnapshot::default()
+        };
+        let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snapshot)));
+        let key = base_api_key();
+        let mut input = base_input(&key, &shared);
+        input.protocol = CompactString::const_new("openai_responses");
+        input.model = CompactString::new(model);
+
+        for ask in ["describe cloud formation", refused, ""] {
+            let body = serde_json::json!({ "input": [
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": ask }] },
+                { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": &shared }] }
+            ] });
+            input.refusal_text = crate::minhash::refusal_user_text(&body);
+            let decision = gate.evaluate(&input).await.unwrap();
+            if ask == refused {
+                assert!(matches!(
+                    decision,
+                    PreDispatchDecision::Block { code, message, http_status: 400 }
+                        if code == "refusal_guard" && message.contains("OpenAI")
+                ));
+            } else {
+                assert_eq!(decision, PreDispatchDecision::Allow, "ask: {ask:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -4934,6 +5352,30 @@ mod tests {
                 assert_ne!(message, "此会话已封禁，请开启新会话。");
             }
             other => panic!("expected Block, got {other:?}"),
+        }
+
+        // 6) ACP prompt_part_too_long / maxMessageTokens / token overflow 400s must NEVER ban session
+        for (err_code, err_msg) in [
+            (
+                Some("prompt_part_too_long"),
+                "ACP systemPrompt.append length (4200000 bytes) exceeds limit (4194304 bytes)",
+            ),
+            (
+                Some("gemini_invalid_request"),
+                "serializing trajectory: maxMessageTokens must be positive, got 0",
+            ),
+            (
+                Some("gemini_invalid_request"),
+                "The input token count (1200000) exceeds the maximum number of tokens allowed",
+            ),
+        ] {
+            let verdict = classify_upstream_400_error(400, err_code, err_msg, None)
+                .expect("expected 400 verdict");
+            assert_eq!(verdict.category, "context_too_long");
+            assert!(
+                !verdict.block_session,
+                "overflow 400 must not ban session (code={err_code:?}, msg={err_msg})"
+            );
         }
     }
 }

@@ -5,6 +5,7 @@ import type {
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as switchModule from '@/components/ui/switch'
 import {
   GEMINI_DEFAULTS,
   GeminiConfigPane,
@@ -21,6 +22,8 @@ import {
   resolveOAuthPollOutcome,
 } from './google-ai-plan-section'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
+import { updatePanelRouting } from './queries'
+import { buildRoutingSavePayload } from './routing-draft'
 
 const slotFixture = vi.hoisted(() => ({
   unknown: false,
@@ -551,6 +554,10 @@ it('renders Rust Google AI Plan standalone section, endpoints, and per-account t
   expect(paneHtml).toContain('/v1/google-ai-plan/v1/messages')
   expect(paneHtml).toContain('/v1/google-ai-plan/v1/chat/completions')
   expect(paneHtml).toContain('新增独立账号')
+  expect(paneHtml).toContain('仅参与内置虚拟池调度')
+  expect(paneHtml).toContain('暂不支持加入自建分组池')
+  expect(paneHtml).toContain('strict_pool')
+  expect(paneHtml).toContain('legacy_scope')
 
   const accountCardHtml = renderToStaticMarkup(
     <GoogleAiPlanAccountCard envId='gem-oauth-1' />
@@ -585,5 +592,71 @@ it('renders Rust Google AI Plan standalone section, endpoints, and per-account t
   expect(resolveOAuthPollOutcome({ state: 'expired' })).toEqual({
     kind: 'expired',
     message: 'Google AI Plan 授权会话已超时，请重新发起',
+  })
+})
+
+describe('GeminiConfigPane native side-request controls', () => {
+  it('renders the simplified native side-request card without legacy interception controls and preserves backend fields on save', async () => {
+    expect(GEMINI_DEFAULTS.attach_native_side_requests).toBe(true)
+    const switches = vi.spyOn(switchModule, 'Switch')
+    const onChange = vi.fn()
+    const put = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () =>
+        Response.json({ gemini_sync: { ok: true } })
+      )
+    vi.stubGlobal('location', { hostname: 'localhost' })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) =>
+        key.includes('token') ? 'test-panel-token' : null,
+    })
+    const legacyFields = {
+      intercept_side_requests: true,
+      side_request_block_list: ['/v1internal:customSide'],
+    }
+    let value: Record<string, unknown> = legacyFields
+
+    for (const checked of [true, false]) {
+      switches.mockClear()
+      const html = renderToStaticMarkup(
+        <GeminiConfigPane value={value} onChange={onChange} />
+      )
+      const card = html
+        .split('data-slot="card"')
+        .find((part) => part.includes('原生旁路请求'))
+      expect(card).toBeDefined()
+      expect(card).toContain('附加完整原生旁路请求')
+      expect(card).toContain(
+        'data-testid="gemini-attach-native-side-requests-switch"'
+      )
+      expect(card).toContain(checked ? '已开启' : '已关闭')
+      expect(card).toContain('查看原生会话激活顺序（9 步）')
+      expect(card).toContain('fetchConfig')
+      expect(html).not.toContain('旁路请求拦截')
+      expect(html).not.toContain('aria-label="拦截旁路请求"')
+      expect(html).not.toContain('拦截路径列表')
+      expect(html).not.toContain('添加路径')
+      const toggle = switches.mock.calls.find(
+        ([props]) => props['aria-label'] === '附加完整原生旁路请求'
+      )?.[0]
+      expect(toggle?.checked).toBe(checked)
+      toggle?.onCheckedChange?.(!checked)
+      const next = onChange.mock.lastCall?.[0]
+      const { body } = buildRoutingSavePayload(
+        { gemini: next },
+        { gemini: value }
+      )
+      await updatePanelRouting(body)
+      expect(put).toHaveBeenLastCalledWith(
+        '/api/panel/routing',
+        expect.objectContaining({
+          method: 'PUT',
+          body: JSON.stringify({
+            gemini: { ...legacyFields, attach_native_side_requests: !checked },
+          }),
+        })
+      )
+      value = next
+    }
   })
 })
