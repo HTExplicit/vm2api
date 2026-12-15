@@ -337,6 +337,7 @@ export async function startRealChain({
         writeSettings()
       },
       health: () => unixRequest(socketPath, token, '/internal/health'),
+      workerRunning: () => kernel.exitCode === null && kernel.signalCode === null,
       logs,
       close,
     }
