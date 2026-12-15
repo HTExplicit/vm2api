@@ -15,6 +15,7 @@ const refreshStages = {
   proxy_selection: '检查代理出口',
   proxy_connect: '代理建连',
   connect: '连接授权服务',
+  tls_handshake: '与授权服务建立 TLS 连接',
   token_exchange: '请求换票',
   token_response: '处理换票响应',
   interrupted: '恢复未完成的续期',

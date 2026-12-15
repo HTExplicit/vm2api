@@ -100,6 +100,7 @@ export function siwcBindingLabel(state: Vm['codex_siwc']): string {
   if (state?.status === 'refresh_pending') return '正在续期'
   if (state?.status === 'refresh_backoff') {
     if (failure?.stage === 'proxy_connect') return '代理建连失败，等待重试'
+    if (failure?.stage === 'tls_handshake') return 'TLS 握手失败，等待重试'
     if (failure?.stage === 'proxy_selection') return '代理出口不可用，等待重试'
     return '等待重试续期'
   }
