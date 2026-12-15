@@ -81,6 +81,15 @@ class EgressInspectionTests(unittest.TestCase):
         self.write_binary(self.app_egress, b"corrupted")
         self.assertFalse(self.inspect())
 
+    def test_selected_binary_requires_execute_bits_and_no_shared_write(self):
+        for selected in (self.app_egress, self.runtime_egress):
+            self.write_binary(selected)
+            self.m.unit.write_text(self.template.replace(str(self.app_egress), str(selected)))
+            for mode in range(0o600, 0o1000):
+                selected.chmod(mode)
+                expected = bool(mode & 0o111) and not (mode & 0o022)
+                self.assertEqual(self.inspect(), expected, (selected.name, oct(mode)))
+
     def test_missing_nonexecutable_writable_and_symlink_targets_fail(self):
         for kind in ("missing", "nonexec", "writable", "symlink"):
             with self.subTest(kind=kind):
