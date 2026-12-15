@@ -72,7 +72,7 @@ export function siwcRefreshDue(record) {
 }
 
 export function siwcCanRenew(record) {
-  return !!(record?.client_id && record.refresh_token && ['ready', 'refresh_pending'].includes(record.state))
+  return !!(record?.client_id && record.refresh_token && ['ready', 'refresh_pending', 'save_pending'].includes(record.state))
 }
 
 export function siwcHasAccess(record, now) {
@@ -87,8 +87,12 @@ export function summarizeCodexSiwc(record, owner, now = Date.now()) {
   const bound = ownerMatches && !!record.client_id && record.state !== 'unbound'
   const access = bound && siwcHasAccess(record, now)
   const renewable = bound && siwcCanRenew(record)
+  const due = renewable ? siwcRefreshDue(record) : null
+  const canWait = renewable && due <= now
+  const dispatch = access || canWait
   let status = bound ? record.state : 'unbound'
   if (status === 'ready' && renewable && record.retry_at > now) status = 'refresh_backoff'
+  if (status === 'ready' && !access && renewable && !canWait) status = 'waiting_refresh'
   if (record.enabled && (!bound || (!access && !renewable))) status = 'reauth_required'
   const failure = record.last_refresh_error
   const unknown = record.state === 'refresh_outcome_unknown'
@@ -100,7 +104,13 @@ export function summarizeCodexSiwc(record, owner, now = Date.now()) {
       bound && Number.isFinite(record.expires_at) && record.expires_at > 0 && record.expires_at <= 8.64e15
         ? record.expires_at
         : null,
-    next_refresh_at: renewable ? siwcRefreshDue(record) : null,
+    next_refresh_at: due,
+    access_valid: access,
+    renewable,
+    dispatch_ready: dispatch,
+    renewal_verified: bound && Number.isFinite(record.last_refresh_success_at),
+    last_refresh_success_at: bound ? record.last_refresh_success_at ?? null : null,
+    recovery_state: unknown ? 'refresh_outcome_unknown' : status,
     has_token: access || renewable,
     has_refresh: renewable,
     ...(ownerMatches && (failure || unknown) && {

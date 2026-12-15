@@ -141,6 +141,7 @@ function fixture(t, extra, { catalogModel = model } = {}) {
   const vm = slot(root, 'a-siwc', extra)
   let now = Date.now()
   let authorize
+  let issued = 0
   let catalog = () => jsonResponse({ models: [listedModel(catalogModel)] })
   let refresh = () =>
     jsonResponse({
@@ -182,7 +183,7 @@ function fixture(t, extra, { catalogModel = model } = {}) {
         }[code]
         return jsonResponse({
           access_token: 'mock-access',
-          refresh_token: 'mock-refresh',
+          refresh_token: issued++ === 0 ? 'mock-refresh' : 'mock-refresh-' + issued,
           scope,
           expires_in: 3600,
           earliest_refresh_at: new Date(now + 58 * 60_000).toISOString(),
@@ -723,7 +724,8 @@ test('lost renewal and an interrupted process do not replay a possibly used gran
   await f.siwc.renew(f.vm.id)
   assert.equal(f.siwc.view(f.vm.id).status, 'refresh_outcome_unknown')
   assert.equal((await f.siwc.access(f.vm.id)).access_token, 'mock-access')
-  writeCodexSiwc(f.root, f.vm.id, { ...f.siwc.read(f.vm.id), state: 'refresh_pending' })
+  // A legacy interrupted exchange has no saved result.
+  writeCodexSiwc(f.root, f.vm.id, { ...f.siwc.read(f.vm.id), state: 'refresh_pending', refresh_token: 'legacy-pending' })
   const restarted = new CodexSiwcService(f.options)
   f.addTime(3 * 60_000)
   await assert.rejects(restarted.access(f.vm.id), { code: 'siwc_reauth_required' })
@@ -772,6 +774,193 @@ test('legacy unknown renewals expose only the known outcome and a rebind clears 
   assert.deepEqual(JSON.parse(JSON.stringify(view.last_refresh_error)), { outcome_unknown: true })
   await f.bind()
   assert.equal(f.siwc.view(f.vm.id).last_refresh_error, undefined)
+})
+
+test('SIWC handover waits for the owner and adopts the completed rotation', async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  await f.bind()
+  const started = Promise.withResolvers()
+  const answer = Promise.withResolvers()
+  f.setRefresh(() => { started.resolve(); return answer.promise })
+  f.addTime(58 * 60_000)
+  const rotation = f.siwc.renew(id)
+  await started.promise
+  f.siwc.stopMaintenance()
+  const successor = new CodexSiwcService(f.options)
+  let drained = false
+  const drain = f.siwc.drainRenewals().then(() => { drained = true })
+  const waiting = successor.renew(id)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(drained, false)
+  assert.equal(successor.view(id).status, 'refresh_pending')
+  answer.resolve(jsonResponse({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600 }))
+  await Promise.all([rotation, drain, waiting])
+  assert.equal(renewalHits(f).length, 1)
+  assert.equal(successor.view(id).renewal_verified, true)
+  assert.equal(successor.view(id).last_refresh_success_at, f.options.now())
+  assert.equal(successor.read(id).refresh_token, 'new-refresh')
+})
+
+test('SIWC journal retries only local writes and protects duplicate slots and old snapshots', async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  await f.bind()
+  const original = f.siwc.read(id)
+  const clone = slot(f.root, 'clone')
+  writeCodexAccounts(f.root, clone.id, readCodexAccounts(f.root, id))
+  writeCodexSiwc(f.root, clone.id, { ...original, revision: 'copy' })
+  f.addTime(58 * 60_000)
+  const write = f.siwc.write.bind(f.siwc)
+  let failures = 0
+  f.siwc.write = (key, r) => {
+    if (r.state === 'ready' && failures++ === 0) throw Object.assign(new Error('disk error'), { code: 'EIO' })
+    return write(key, r)
+  }
+  await Promise.all([f.siwc.renew(id), f.siwc.renew(clone.id)])
+  assert.equal(renewalHits(f).length, 1)
+  assert.equal(f.siwc.read(id).refresh_token, 'new-refresh')
+  assert.equal(f.siwc.read(clone.id).refresh_token, 'new-refresh')
+  const dir = path.join(f.root, 'vms', '.siwc-renewals')
+  const entries = fs.readdirSync(dir)
+  assert.equal(entries.length, 1)
+  assert.match(entries[0], /^[a-f0-9]{64}\.json$/)
+  const file = path.join(dir, entries[0])
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /mock-|new-access|new-refresh|oaiapp_mock/)
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  f.addTime(58 * 60_000)
+  f.setRefresh(() => jsonResponse({ access_token: 'third', refresh_token: 'third-rt', expires_in: 3600 }))
+  await f.siwc.renew(id)
+  writeCodexSiwc(f.root, clone.id, { ...original, state: 'refresh_pending', revision: 'copy' })
+  const restarted = new CodexSiwcService(f.options)
+  await restarted.renew(clone.id)
+  assert.equal(restarted.read(clone.id).access_token, 'third')
+  assert.equal(renewalHits(f).length, 2)
+  writeCodexSiwc(f.root, id, { ...original, revision: 'new-binding' })
+  await restarted.renew(id)
+  assert.equal(restarted.view(id).status, 'reauth_required')
+  assert.equal(renewalHits(f).length, 2)
+})
+
+test('SIWC journal recovers a successful exchange after persistent slot write failure and restart', async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  await f.bind()
+  f.addTime(58 * 60_000)
+  const write = f.siwc.write.bind(f.siwc)
+  f.siwc.write = (key, r) => {
+    if (r.state === 'ready') throw new Error('injected write failure')
+    return write(key, r)
+  }
+  await f.siwc.renew(id)
+  assert.equal(f.siwc.view(id).status, 'save_pending')
+  assert.equal(f.siwc.view(id).last_refresh_error.stage, 'persistence')
+  f.addTime(180_000)
+  const restarted = new CodexSiwcService(f.options)
+  assert.equal((await restarted.access(id)).access_token, 'new-access')
+  assert.equal(renewalHits(f).length, 1)
+})
+
+test('SIWC rejected access is held until the allowed refresh window and notifies the scheduler', async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  await f.bind()
+  const notifications = []
+  f.siwc.onBindingChanged = (_, view) => notifications.push(view.dispatch_ready)
+  await f.siwc.rejectAccess(id, f.siwc.read(id))
+  const state = f.siwc.view(id)
+  assert.equal(state.access_valid, false)
+  assert.equal(state.renewable, true)
+  assert.equal(state.status, 'waiting_refresh')
+  assert.equal(state.dispatch_ready, false)
+  const pinned = await infer(f, 'openai.responses', { input: 'test', stream: false })
+  assert.equal(pinned.status, 503)
+  assert.equal(pinned.payload.error.code, 'siwc_refresh_pending')
+  assert.equal(renewalHits(f).length, 0)
+  f.addTime(58 * 60_000)
+  await f.siwc.renew(id)
+  assert.deepEqual(notifications, [false, true])
+})
+
+test('SIWC catalog proxy 401 cannot reject an access token or start an early renewal', async (t) => {
+  const proxy = http.createServer()
+  proxy.on('connect', (_req, socket) => socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n'))
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  t.after(() => proxy.close())
+  const f = fixture(t, { proxy: { id: 'px-bound', url: 'http://127.0.0.1:' + proxy.address().port } })
+  await f.bind()
+  const service = new CodexSiwcService({ ...f.options, fetchImpl: nodeFetch })
+  await assert.rejects(service.refreshModels(f.vm.id), { code: 'proxy_connect_failed' })
+  assert.equal(service.view(f.vm.id).access_valid, true)
+  assert.equal((await service.access(f.vm.id)).access_token, 'mock-access')
+})
+
+test('SIWC maintenance skips stopped and disabled slots but renews a saved inactive binding', async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  await f.bind()
+  await f.siwc.setEnabled(id, false)
+  f.addTime(58 * 60_000)
+  const current = () => ({ id, codex_siwc: f.siwc.view(id) })
+  for (const patch of [{ status: 'stopped' }, { runtime: { stopped: true } }, { status: 'disabled' }]) {
+    const service = new CodexSiwcService(f.options)
+    service.startMaintenance(() => [{ ...current(), ...patch }])
+    await new Promise((resolve) => setImmediate(resolve))
+    service.stopMaintenance()
+    assert.equal(renewalHits(f).length, 0)
+  }
+  f.siwc.startMaintenance(() => [{ ...current(), status: 'running' }])
+  await f.siwc.drainRenewals()
+  f.siwc.stopMaintenance()
+  assert.equal(renewalHits(f).length, 1)
+  assert.equal(f.siwc.view(id).enabled, false)
+})
+
+test('SIWC two controller processes serialize one shared credential in PostgreSQL', {
+  skip: !process.env.VM2API_TEST_PG_URL, timeout: 20_000,
+}, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const original = f.siwc.read(f.vm.id)
+  const clone = slot(f.root, 'independent')
+  writeCodexAccounts(f.root, clone.id, readCodexAccounts(f.root, f.vm.id))
+  writeCodexSiwc(f.root, clone.id, { ...original, revision: 'standby' })
+  f.addTime(58 * 60_000)
+  const worker = async (id) => {
+    const script = `
+      import pg from 'pg'
+      import { setTimeout as delay } from 'node:timers/promises'
+      import { CodexSiwcService } from './src/lib/oauth/codex-siwc.mjs'
+      const [projectRoot, id, now] = process.argv.slice(1)
+      const pool = new pg.Pool({ connectionString: process.env.VM2API_TEST_PG_URL, max: 1 })
+      const siwc = new CodexSiwcService({
+        projectRoot, getPool: () => pool, now: () => Number(now),
+        getVm: () => ({ id, family: 'codex', platform: 'openai', status: 'running', proxy: { id: 'px-local' } }),
+        fetchImpl: async () => {
+          console.log('exchange')
+          await delay(350)
+          return new Response(JSON.stringify({ access_token: 'rotated', refresh_token: 'fresh-rt', expires_in: 3600 }))
+        },
+      })
+      try {
+        await siwc.renew(id)
+        if (!siwc.view(id).renewal_verified) throw new Error('missing receipt')
+      } finally { await pool.end() }
+    `
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, f.root, id, String(f.options.now())],
+      { cwd: new URL('../../', import.meta.url), stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', (b) => { stdout += b })
+    child.stderr.on('data', (b) => { stderr += b })
+    const [code] = await once(child, 'close')
+    assert.equal(code, 0, stderr)
+    return stdout
+  }
+  const logs = await Promise.all([worker(f.vm.id), worker(clone.id)])
+  assert.equal(logs.join('').match(/exchange/g)?.length, 1)
+  assert.equal(f.siwc.read(f.vm.id).access_token, 'rotated')
+  assert.equal(f.siwc.read(clone.id).access_token, 'rotated')
 })
 
 const routing = {

@@ -21,6 +21,7 @@ import { buildPgConnectionString } from '../db/pg/config.mjs'
 import { withPgTransaction } from '../db/pg/repo-helper.mjs'
 import { BackupRepo } from '../db/repos/backup-repo.mjs'
 import { isValidVmId } from '../vm/vm-file.mjs'
+import { JOURNAL_DIR, JOURNAL_NAME } from '../oauth/siwc-journal.mjs'
 import { SIWC_CREDENTIAL_FILE } from '../vm/codex-siwc-store.mjs'
 
 // Deliberately bounded: guest disks, sockets, caches and binaries are not part
@@ -310,6 +311,16 @@ function stageVmsAndConfig(ctx, tmp, includes, sha256s) {
         }
       } else if (isValidVmId(f) && fs.lstatSync(src).isSymbolicLink()) {
         throw new Error(`backup refuses a linked slot directory: vms/${f}`)
+      }
+    }
+    // Copy receipts after credentials so a captured in-flight slot can be
+    // matched against the most recent durable result. Never archive staging files.
+    const journal = path.join(vmsDir, JOURNAL_DIR)
+    const stat = fs.lstatSync(journal, { throwIfNoEntry: false })
+    if (stat) {
+      if (!stat.isDirectory()) throw new Error('Invalid SIWC journal directory')
+      for (const name of fs.readdirSync(journal)) {
+        if (JOURNAL_NAME.test(name)) copyVmFile(path.join(JOURNAL_DIR, name))
       }
     }
   }

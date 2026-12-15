@@ -97,6 +97,8 @@ export function siwcBindingLabel(state: Vm['codex_siwc']): string {
   }
   if (state?.status === 'refresh_outcome_unknown')
     return state.has_token ? '续期结果未确认' : '续期结果未确认，需重新绑定'
+  if (state?.status === 'save_pending') return '换票结果等待保存'
+  if (state?.status === 'waiting_refresh') return '访问令牌不可用，等待续期'
   if (state?.status === 'refresh_pending') return '正在续期'
   if (state?.status === 'refresh_backoff') {
     if (failure?.stage === 'proxy_connect') return '代理建连失败，等待重试'

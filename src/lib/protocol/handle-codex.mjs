@@ -2372,6 +2372,8 @@ function rejectCodexAdmission({ res, json, stats, logBag, picked, model }) {
   switch (error) {
     case 'credential_blocked':
       return json(res, 503, blockedCodexResult().body)
+    case 'siwc_refresh_pending':
+      return reply(503, 'api_error', error, 'SIWC 等待可续期的时间。')
     case 'vm_stopped':
       return reply(409, 'api_error', error, '槽位已停止。')
     case 'siwc_unsupported_capability':

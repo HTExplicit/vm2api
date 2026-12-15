@@ -38,7 +38,7 @@ export function isCodexSlotReady(vm, now = Date.now()) {
   if (openaiAuthBlock(vm) || (vm.codex_siwc?.enabled && (vm.runtime?.stopped || vm.status === 'stopped'))) return false
   if (proxyBlockedReason(vm.proxy)) return false
   if (vm.schedulable === false && !isLeftoverQuotaScheduleOff(vm)) return false
-  if (!vm.has_token) return false
+  if (!vm.has_token || (vm.codex_siwc?.enabled && vm.codex_siwc.dispatch_ready === false)) return false
   // An expired access token with no refresh token can never succeed: the
   // kernel has nothing to rotate and every hop answers 401.
   const expMs = expiresAtToMs(vm.expires_at || vm.codex?.expires_at)
@@ -146,6 +146,9 @@ function parkUntil(vm, now) {
 export function codexAdmissionBlock(vm, now = Date.now(), policy = null) {
   if (vm?.codex_siwc?.enabled && vm.codex_siwc.status === 'reauth_required') {
     return { error: 'siwc_reauth_required', reason: 'siwc_reauth_required', retryAt: null }
+  }
+  if (vm?.codex_siwc?.enabled && vm.codex_siwc.dispatch_ready === false) {
+    return { error: 'siwc_refresh_pending', reason: 'siwc_refresh_pending', retryAt: vm.codex_siwc.next_refresh_at }
   }
   if (vm?.codex_siwc?.enabled && (vm.runtime?.stopped || vm.status === 'stopped')) {
     return { error: 'vm_stopped', reason: 'vm_stopped', retryAt: null }

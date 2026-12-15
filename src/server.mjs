@@ -1066,6 +1066,8 @@ proxyPool = new ProxyPool({
   repairEgress: (proxy, shouldStart) => ensureProxyEgress(cfg.paths.project, proxy, { shouldStart }),
 })
 const codexSiwc = new CodexSiwcService({
+  getPool: getPgPool,
+  isRestoring: () => backupService.isRestoring,
   onBindingChanged: (id, binding) => schedulerRuntime?.updateSiwcBinding(id, binding),
   projectRoot: cfg.paths.project,
   getVm: (id) => getVm(cfg.paths.project, id),
@@ -1412,6 +1414,7 @@ notifyMonitor = createNotifyMonitor({
 
 // --- Local backup service (auto schedule default ON; no S3 by design) ---
 const backupService = new BackupService({
+  drainRenewals: () => codexSiwc.drainRenewals(),
   dataDir,
   projectRoot: cfg.paths.project,
   configDir: path.dirname(routingConfigPath),
@@ -2724,7 +2727,7 @@ async function handoverLeadership() {
   // Logged before anything that can wait: from here on this controller runs no leader jobs, so if the
   // release below comes late, bg-deploy.sh must restart it as leader, not just remove the standby.
   console.log(JSON.stringify({ event: 'handover-jobs-stopped' }))
-  await openaiApiManager.stop()
+  await Promise.all([openaiApiManager.stop(), codexSiwc.drainRenewals()])
   // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock. Not bounded:
   // demoting with a drain still running would drop the rest of its batches. A flush slower than the
   // script's wait costs a restart of this controller instead.
@@ -2790,6 +2793,7 @@ const gracefulShutdown = createGracefulShutdown({
     endPanelStreams()
     geminiTerminalDrain = geminiTerminal.close()
     stopLeaderJobs()
+    await codexSiwc.drainRenewals()
   },
   afterDrain: async () => {
     stopRiskGcTimer()

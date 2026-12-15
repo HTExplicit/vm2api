@@ -15,6 +15,7 @@ const refreshStages = {
   proxy_selection: '检查代理出口',
   proxy_connect: '代理建连',
   connect: '连接授权服务',
+  persistence: '保存换票结果',
   tls_handshake: '与授权服务建立 TLS 连接',
   token_exchange: '请求换票',
   token_response: '处理换票响应',
@@ -94,6 +95,14 @@ export function CodexSiwcPanel({
           {siwcBindingLabel(state)}
         </span>
       </div>
+      {state?.bound && state.renewal_verified != null && (
+        <p className='text-xs text-muted-foreground'>
+          {state.renewal_verified && state.last_refresh_success_at
+            ? `自动续期已验证 · 最近成功于 ${fmtExpiresAt(state.last_refresh_success_at)}`
+            : '尚无自动续期成功记录'}
+          {state.enabled && state.dispatch_ready === false && ' · 暂停接单'}
+        </p>
+      )}
       {failure?.stage ? (
         <p className='text-xs text-muted-foreground'>
           上次续期 · {refreshStages[failure.stage]}

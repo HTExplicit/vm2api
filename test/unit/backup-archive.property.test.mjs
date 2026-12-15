@@ -49,6 +49,29 @@ function restoreService(root, file, postgres) {
   return service
 }
 
+test('SIWC receipt backups validate checksums, journal paths and format before restoration', async (t) => {
+  const root = temporaryRoot(t)
+  const member = 'db/kin.pg.ndjson.gz'
+  const journal = 'vms/.siwc-renewals/' + 'a'.repeat(64) + '.json'
+  const good = JSON.stringify({ version: 1, state: 'pending', at: 1 })
+  for (const [key, value, valid] of [
+    [journal, good, true],
+    [journal, good + ' ', false],
+    ['vms/.siwc-renewals/unknown.json', good, false],
+    [journal, '{}', false],
+  ]) {
+    const hashes = { [member]: digest('pg'), [key]: digest(value === '{}' ? value : good) }
+    const archive = writeTar(root, {
+      [member]: 'pg', [key]: value, 'manifest.json': JSON.stringify({ version: 2, sha256s: hashes }),
+    })
+    const service = restoreService(root, archive, true)
+    const tmp = fs.mkdtempSync(path.join(root, 'staging-'))
+    const checked = service._prepareRestoreArchive(service._repo().get(), tmp)
+    if (valid) assert.equal((await checked).vmFiles.get(key).state, 'pending')
+    else await assert.rejects(checked, { code: 'backup_corrupt' })
+  }
+})
+
 test('fork 00eaf71a8 an incomplete manifest is rejected before creating the safety backup', async (t) => {
   const root = temporaryRoot(t)
   const postgres = Number(fs.readFileSync(new URL('../../VERSION', import.meta.url), 'utf8').split('.')[0]) >= 2
