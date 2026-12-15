@@ -82,7 +82,9 @@ function followReceipts(root, original, vmId, entry) {
     const id = fingerprint(record)
     if (seen.has(id) || seen.size >= 1024) throw new Error('Invalid SIWC rotation chain')
     seen.add(id)
-    fields = open(record, vmId, entry.data)
+    // Receipts are patches. An uncertain result changes renewal state only,
+    // so replay it on top of the last access grant just as a live slot would.
+    fields = { ...fields, ...open(record, vmId, entry.data) }
     if (!fields.refresh_token || fields.state !== 'ready') return fields
     record = { ...record, ...fields }
     const next = fingerprint(record)

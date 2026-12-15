@@ -14,14 +14,18 @@ export function codexReasoning(body) {
   function apply(value, field) {
     if (value == null || (typeof value === 'string' && !value.trim())) return
     const level = typeof value === 'string' ? value.trim().toLowerCase() : ''
-    if (!CODEX_EFFORTS.includes(level) && level !== 'disabled' && level !== 'off') {
+    const persistent = level === 'disabled' && field !== 'reasoning_effort'
+    if (!CODEX_EFFORTS.includes(level) && !persistent && level !== 'off') {
       invalid ??= field
       if (!level) return
     }
     effort = level === 'off' ? 'none' : level
     param = field
   }
-  apply(body?.reasoning?.effort, param)
+  // The legacy alias can select an ordinary level only. A nonempty native
+  // setting takes precedence, matching the outbound Responses conversion.
+  apply(body?.reasoning_effort, 'reasoning_effort')
+  apply(body?.reasoning?.effort, 'reasoning.effort')
   if (body?.reasoning != null && (typeof body.reasoning !== 'object' || Array.isArray(body.reasoning))) invalid = 'reasoning'
   const input = body?.input
   if (Array.isArray(input)) {

@@ -281,33 +281,45 @@ fn last_message_output_config_effort(messages: &[Value]) -> Option<&'static str>
 }
 
 pub(crate) fn invalid_codex_effort(body: &Value) -> Option<String> {
-    fn invalid(item: &Value) -> bool {
-        let Some(value) = item.pointer("/reasoning/effort").filter(|v| !v.is_null()) else {
+    fn invalid(value: &Value, native: bool) -> bool {
+        if value.is_null() {
             return false;
-        };
+        }
         let Some(level) = value.as_str() else {
             return true;
         };
         let level = level.trim().to_ascii_lowercase();
-        !matches!(level.as_str(), "" | "disabled" | "off" | "none")
-            && !gateway_platform::codex_oauth::CODEX_ACTIVE_REASONING_EFFORTS
-                .contains(&level.as_str())
+        match level.as_str() {
+            "" | "off" | "none" => false,
+            "disabled" => !native,
+            other => {
+                !gateway_platform::codex_oauth::CODEX_ACTIVE_REASONING_EFFORTS.contains(&other)
+            }
+        }
+    }
+    fn invalid_field(item: &Value) -> Option<&'static str> {
+        let reasoning = &item["reasoning"];
+        if !reasoning.is_null() && !reasoning.is_object() {
+            return Some("reasoning");
+        }
+        invalid(&reasoning["effort"], true).then_some("reasoning.effort")
     }
     let body = body
         .get("response")
         .filter(|_| body["type"] == "response.create")
         .unwrap_or(body);
-    if invalid(body) {
-        return Some("reasoning.effort".into());
+    if invalid(&body["reasoning_effort"], false) {
+        return Some("reasoning_effort".into());
+    }
+    if let Some(field) = invalid_field(body) {
+        return Some(field.into());
     }
     body["input"]
         .as_array()?
         .iter()
         .enumerate()
-        .find_map(|(i, item)| {
-            (item["type"] == "configuration_update" && invalid(item))
-                .then(|| format!("input[{i}].reasoning.effort"))
-        })
+        .filter(|(_, item)| item["type"] == "configuration_update")
+        .find_map(|(i, item)| invalid_field(item).map(|field| format!("input[{i}].{field}")))
 }
 
 pub(crate) fn responses_effort(body: &Value) -> Option<&str> {
@@ -964,6 +976,21 @@ mod tests {
 
     #[test]
     fn codex_updates_are_validated_in_timeline_order() {
+        for value in [json!("disabled"), json!("bad"), json!(42)] {
+            assert_eq!(
+                invalid_codex_effort(&json!({"reasoning_effort":value})).as_deref(),
+                Some("reasoning_effort")
+            );
+        }
+        let malformed = json!({"input":[{"type":"configuration_update","reasoning":[]}]});
+        assert_eq!(
+            invalid_codex_effort(&malformed).as_deref(),
+            Some("input[0].reasoning")
+        );
+        assert_eq!(
+            invalid_codex_effort(&json!({"reasoning_effort":"high"})),
+            None
+        );
         let raw = json!({"input":[{"type":"configuration_update","reasoning":{"effort":"persistent"}},
             {"type":"configuration_update","reasoning":{"effort":"high"}}]});
         assert_eq!(

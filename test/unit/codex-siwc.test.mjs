@@ -842,6 +842,29 @@ test('SIWC journal retries only local writes and protects duplicate slots and ol
   assert.equal(renewalHits(f).length, 2)
 })
 
+test('SIWC receipt replay retains the newest valid access when a later rotation is uncertain', async (t) => {
+  const f = fixture(t)
+  const { id } = f.vm
+  await f.bind()
+  const original = f.siwc.read(id)
+  const clone = slot(f.root, 'lagging')
+  writeCodexAccounts(f.root, clone.id, readCodexAccounts(f.root, id))
+  writeCodexSiwc(f.root, clone.id, { ...original, revision: 'copy' })
+  f.addTime(58 * 60_000)
+  await f.siwc.renew(id)
+  const success = f.options.now()
+  f.setRefresh(() => { throw new Error('connection lost after submission') })
+  f.addTime(58 * 60_000)
+  await f.siwc.renew(id)
+  const restarted = new CodexSiwcService(f.options)
+  assert.equal((await restarted.access(clone.id)).access_token, 'new-access')
+  assert.equal(restarted.view(clone.id).last_refresh_success_at, success)
+  assert.equal(restarted.view(clone.id).status, 'refresh_outcome_unknown')
+  f.addTime(3 * 60_000)
+  await assert.rejects(restarted.access(clone.id), { code: 'siwc_reauth_required' })
+  assert.equal(renewalHits(f).length, 2)
+})
+
 test('SIWC journal recovers a successful exchange after persistent slot write failure and restart', async (t) => {
   const f = fixture(t)
   const { id } = f.vm
@@ -3960,6 +3983,11 @@ test('SIWC preserves context across effort changes and rejects unrepresentable u
   const denied = await call(base, [{ reasoning: { effort: 'ultra' } }])
   assert.equal(denied.status, 400)
   assert.equal(denied.payload.error.param, 'input[0].reasoning.effort')
+  for (const reasoning_effort of ['invalid', 'disabled', 123, 'ultra']) {
+    const alias = await infer(f, 'openai.responses', { input: 'next', reasoning_effort, stream: false })
+    assert.equal(alias.status, 400)
+    assert.equal(alias.payload.error.param, 'reasoning_effort')
+  }
   assert.equal(requests().length, 6)
 })
 
