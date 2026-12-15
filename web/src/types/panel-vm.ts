@@ -567,6 +567,7 @@ export type CodexSiwcState = {
       | 'proxy_selection'
       | 'proxy_connect'
       | 'connect'
+      | 'tls_handshake'
       | 'token_exchange'
       | 'token_response'
       | 'interrupted'
