@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location(
@@ -16,7 +17,9 @@ spec.loader.exec_module(host)
 with tempfile.TemporaryDirectory(prefix="gemini-admission-", dir="/opt") as temporary:
     state = Path(temporary)
     runtime = host.Host.__new__(host.Host)
+    runtime.lock = threading.RLock()
     runtime.directory = state
+    runtime.active_infers = {}
     runtime.pending = {}
     runtime.terminals = {}
     runtime.runs = {}
@@ -25,6 +28,9 @@ with tempfile.TemporaryDirectory(prefix="gemini-admission-", dir="/opt") as temp
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert runtime.request("maintenance-status", {}) == {"busy": False}
+        for active in (0, 1, 2, 8, 0):
+            runtime.active_infers["fixture"] = {n: object() for n in range(active)}
+            assert runtime.request("maintenance-status", {}) == {"busy": bool(active)}
         try:
             runtime.request("create", {})
         except host.Failure as error:

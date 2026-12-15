@@ -57,7 +57,7 @@ def openssl(*args):
     )
 
 
-def make_source(root, name, version, cli, native, *, bad_signature=False):
+def make_source(root, name, version, cli, native, *, bad_signature=False, declare_cli=True):
     path = root / name
     path.mkdir(mode=0o700)
     private = path / "test-only.key"
@@ -75,7 +75,7 @@ def make_source(root, name, version, cli, native, *, bad_signature=False):
             "schema": 1,
             "platform": "linux-amd64",
             "version": version,
-            "cli_version": cli,
+            **({"cli_version": cli} if declare_cli else {}),
             "files": [
                 {"name": file, "sha256": sha(data), "size": len(data)}
                 for file, data in members.items()
@@ -487,6 +487,16 @@ def smoke(root, broker, *, direct=False):
     else:
         raise AssertionError("unexpected config keys accepted")
     old_daemon = fixture.daemon(old_bundle)
+    # A separately signed legacy manifest can omit cli_version even though
+    # the CLI itself is byte-identical to the helper pinned by this bundle.
+    custom = make_source(root, "legacy", PINNED, "1.5.8", b"legacy ABI", declare_cli=False)
+    legacy_daemon = fixture.daemon(old_bundle)
+    legacy_daemon.public_key = custom / "gemini-ed25519.pub"
+    verified = legacy_daemon.verify_existing(custom, None)
+    assert verified["digest"] != old_daemon.pins["manifest.json"]["sha256"]
+    assert verified["cli_version"] == "1.5.8"
+    legacy_daemon.known_cli = None
+    assert legacy_daemon.verify_existing(custom, None)["cli_version"] is None
     assert not old_daemon.can_update(OLDER, None)
     assert not old_daemon.can_update(OLDER, "99.0.0")
     assert old_daemon.can_update(OLDER, "1.5.8")
@@ -516,6 +526,19 @@ def smoke(root, broker, *, direct=False):
     assert old_daemon.can_update(*declared(crag))
     # An agy the release does not pin leaves the CLI unknown rather than assumed.
     assert declared({**crag, "sha256": {"agy": "0" * 64}}) == (OLDER, None)
+    pin = old_daemon.known_cli
+    assert pin and len(pin) == 64
+    for index, value in enumerate(pin):
+        changed = pin[:index] + ("0" if value != "0" else "1") + pin[index + 1 :]
+        assert declared({**crag, "sha256": {"agy": changed}}) == (OLDER, None)
+    for missing in (None, {}, {"agy": None}, {"agy": []}):
+        assert declared({**crag, "sha256": missing}) == (OLDER, None)
+    old_daemon.known_cli = None
+    try:
+        assert declared({**crag, "sha256": {}}) == (OLDER, None)
+        assert declared(crag) == (OLDER, None)
+    finally:
+        old_daemon.known_cli = pin
     # An explicit cli_version is taken as declared.
     assert declared({**crag, "cli_version": "1.5.8", "sha256": {}}) == (OLDER, "1.5.8")
     # Nothing usable stays None instead of guessing.

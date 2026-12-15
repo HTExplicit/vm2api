@@ -331,9 +331,13 @@ def copy_file(source, target, mode, *, pin=None, trusted=True):
         Path(name).unlink(missing_ok=True)
 
 
-def hash_pin(path, pin, *, trusted=True):
+def hash_pin(path, pin, *, trusted=True, executable=False):
     digest = hashlib.sha256()
     with open_regular(path, pin["size"], trusted=trusted) as source:
+        if executable:
+            mode = os.fstat(source.fileno()).st_mode
+            if not mode & 0o111 or mode & 0o022:
+                return False
         remaining = pin["size"]
         while remaining:
             chunk = source.read(min(remaining, 1024 * 1024))
@@ -876,6 +880,7 @@ class Maintenance:
             with self.guard:
                 self.last_inspection = 0.0
                 if action != "diagnose":
+                    self._cli_version_cache = None
                     self.sandbox_status = None
                     self.sandbox_checked_at = 0.0
                 self.job.update(
@@ -1745,6 +1750,12 @@ class Maintenance:
         self._cli_version_cache = (stat_key, detected)
         return detected
 
+    def pinned_cli_version(self, digest):
+        # A missing pin and a missing member must never match by accident.
+        if self.release is not None and self.known_cli is not None and digest == self.known_cli:
+            return self.release["cli_version"]
+        return None
+
     def verify_existing(self, payload, unit, runtime=None):
         runtime = runtime or self.runtime
         fingerprint, raw, digest, key, verifier = self.verification_key(
@@ -1792,12 +1803,8 @@ class Maintenance:
             declared = manifest.get("cli_version")
             if isinstance(declared, str) and SAFE_VERSION.fullmatch(declared):
                 cli = declared
-            elif (
-                self.release is not None
-                and self.known_cli_digests
-                and members.get("agy", (None, None))[1] in self.known_cli_digests
-            ):
-                cli = self.release["cli_version"]
+            else:
+                cli = self.pinned_cli_version(members.get("agy", (None, None))[1])
         result = {
             "version": version,
             "digest": digest,
@@ -1854,13 +1861,13 @@ class Maintenance:
 
         version = field("software_version")
         cli = self.detect_installed_cli_version(payload) or field("cli_version")
-        if version is not None and cli is None and self.release is not None and self.known_cli_digests:
+        if version is not None and cli is None:
             # A schema-1 or crag manifest carries no CLI version field. Order against
             # the pinned CLI only when the payload records the agy this release pins,
             # read from the same manifest map the verified crag path uses for members.
             digests = manifest.get("sha256")
-            if isinstance(digests, dict) and digests.get("agy") == self.known_cli:
-                cli = self.release["cli_version"]
+            if isinstance(digests, dict):
+                cli = self.pinned_cli_version(digests.get("agy"))
         return version, cli
 
     def payload_status(self, pending):
@@ -1920,9 +1927,9 @@ class Maintenance:
             # Bootstrap uses the app helper; the first repair installs the private runtime copy.
             installed, private = self.install / "bin/kin-egress", self.runtime / "bin/kin-egress"
             selected = self.unit_args(self.unit_bytes()).get("--egress")
-            egress = Path(selected) if selected else private
+            egress = Path(selected) if selected else None
             egress_ok = egress in (installed, private) and hash_pin(
-                egress, self.egress_pin, trusted=egress == private
+                egress, self.egress_pin, trusted=egress == private, executable=True
             ) and os.access(egress, os.X_OK)
         except (Failure, OSError, ValueError):
             egress_ok = False

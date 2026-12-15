@@ -212,32 +212,22 @@ def test_quiesce_idle_pools_allows_slow_multi_shard_shutdown():
 
 def test_agy_snapshot_checks_and_stat_cache():
     gm = load_module("gemini_maintenance", "scripts/gemini-maintenance.py")
-    pins = {
-        version: {
-            f"{state}_sha256": hashlib.sha256(f"{version} {state}".encode()).hexdigest()
-            for state in ("unpatched", "patched")
-        }
-        for version in ("1.5.27", "1.5.20")
-    }
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         daemon = gm.Maintenance.__new__(gm.Maintenance)
         daemon.install, daemon.unit, daemon.current = root, root / "unit", root / "current"
-        daemon.pending, daemon.backup = root / "pending", root / "backup"
-        daemon.release, daemon.job, daemon.agy_patch_status = None, None, None
-        daemon.agy_version_cache = None
+        daemon.pending, daemon.backup, daemon.bundle = root / "pending", root / "backup", root
+        daemon.release, daemon.job = None, None
         daemon.crag_bundle, daemon.egress_ok = True, True
         daemon.guard = threading.Lock()
         daemon.inspect_later = lambda: None
         daemon.service = SimpleNamespace(info=lambda: {})
-        daemon.bundle_version = daemon.control_plane_version = lambda: None
         daemon.assess_sandbox = lambda *args, **kwargs: ("pass", None)
         daemon.payload_status = lambda pending: {
             "state": "installed" if daemon.current.exists() else "not_configured",
-            "version": "0.6.0", "cli_version": "99.0.0", "issue": None,
-            "activation_required": False,
+            "version": "0.6.0", "cli_version": daemon.detect_installed_cli_version(daemon.current),
+            "issue": None, "activation_required": False,
         }
-        semantic = gm.classify_agy.__globals__
         agy = daemon.current / "agy"
 
         def expect(label, check_state, code):
@@ -246,30 +236,44 @@ def test_agy_snapshot_checks_and_stat_cache():
             assert (check["state"], check["code"]) == (check_state, code), (label, check)
             assert len(json.dumps(status).encode("ascii")) < gm.SNAPSHOT_LIMIT
 
+        # The daemon now probes an executable's version and caches by file
+        # identity. Keep both the executable and its output synthetic.
         with (
             patch.object(gm, "require_root", side_effect=lambda path, kind: path.lstat()),
-            patch.dict(semantic, {"AGY_SUPPORTED": pins, "file_sha256": Mock(wraps=gm.file_sha256)}),
+            patch.object(gm.subprocess, "run") as probe,
         ):
             expect("uninstalled", "warning", "gemini_payload_not_installed")
             daemon.current.mkdir()
-            missing = "gemini_maintenance_agy_missing"
-            expect("missing", "fail", missing)
+            unknown = "gemini_maintenance_agy_version_unknown"
+            expect("missing", "warning", unknown)
             agy.write_bytes(b"unknown executable")
             agy.chmod(0o755)
-            expect("unsupported", "warning", "gemini_maintenance_agy_unsupported")
-            agy.write_bytes(b"1.5.20 patched")
-            expect("fallback", "pass", None)
-            agy.write_bytes(b"1.5.27 unpatched")
-            expect("unpatched default", "pass", None)
-            agy.write_bytes(b"1.5.27 patched")
-            expect("default", "pass", None)
-            expect("cache hit", "pass", None)
-            assert semantic["file_sha256"].call_count == 4, "cache hit rehashed agy"
+            expect("non-ELF", "warning", unknown)
+            probe.assert_not_called()
+            for index, (version, state, issue) in enumerate((
+                ("not a version!", "warning", unknown),
+                ("1.5.19", "warning", "gemini_maintenance_agy_below_min"),
+                ("1.5.20", "pass", None),
+                ("1.5.27", "pass", None),
+            ), start=1):
+                staged = root / "incoming"
+                staged.write_bytes(b"\x7fELFfixture")
+                staged.chmod(0o755)
+                staged.replace(agy)
+                probe.return_value = SimpleNamespace(returncode=0, stdout=version + "\n")
+                expect(version, state, issue)
+                expect("cache hit", state, issue)
+                assert probe.call_count == index
+                assert probe.call_args.args[0] == [str(agy), "--version"]
+                assert probe.call_args.kwargs["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
             agy.chmod(0o644)
-            expect("not executable", "fail", missing)
-            assert semantic["file_sha256"].call_count == 5, "mode change did not invalidate cache"
+            expect("not executable", "warning", unknown)
+            assert probe.call_count == 4
+            agy.chmod(0o755)
+            expect("mode changed", "pass", None)
+            assert probe.call_count == 5
             agy.unlink()
-            expect("removed", "fail", missing)
+            expect("removed", "warning", unknown)
 
 
 def test_agy_cache_lifetime():
@@ -282,18 +286,18 @@ def test_agy_cache_lifetime():
     daemon.service = Mock()
     daemon.operate = Mock()
     daemon.inspect = Mock()
-    daemon.agy_version_cache = ("stat", "classification")
+    daemon._cli_version_cache = ("stat", "1.5.20")
     with patch.object(gm.threading, "Thread") as thread:
         daemon.start_job("update_cli", None)
         worker = thread.call_args.kwargs
     worker["target"](*worker["args"])
     daemon.operate.assert_called_once_with("update_cli", None, daemon.service.info.return_value)
     assert daemon.job["status"] == "completed"
-    assert daemon.agy_version_cache is None, "update did not clear the classification cache"
-    cached = daemon.agy_version_cache = ("stat", "classification")
+    assert daemon._cli_version_cache is None, "update did not clear the version cache"
+    cached = daemon._cli_version_cache = ("stat", "1.5.27")
     daemon.run_job("diagnose", None)
     daemon.inspect.assert_called_once_with(force_sandbox=True)
-    assert daemon.agy_version_cache is cached, "diagnose cleared the classification cache"
+    assert daemon._cli_version_cache is cached, "diagnose cleared the version cache"
 
 
 if __name__ == "__main__":
