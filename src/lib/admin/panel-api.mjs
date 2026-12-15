@@ -20,7 +20,9 @@ import { normalizeCredentialHealthPolicy } from '../scheduler/scheduler-runtime.
 import {
   CRAGGEMINI_PERSONA_PRESETS,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  normalizeCragGeminiCustomAgentProfile,
   normalizeCragGeminiSystemPlacement,
+  normalizeCragGeminiSystemPromptTag,
   validateCragGeminiInboundSystemConfig,
 } from '../gemini/system-prompt.mjs'
 import { readSlotProcessStatus } from '../vm/slot-process-status.mjs'
@@ -2241,6 +2243,8 @@ function presentCompatibility(compat) {
   out.preserve_thinking_signatures = out.preserve_thinking_signatures === true
   out.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(out.tool_result_prune_cache_mib)
   out.craggemini_system_placement = normalizeCragGeminiSystemPlacement(out.craggemini_system_placement)
+  out.craggemini_system_prompt_tag = normalizeCragGeminiSystemPromptTag(out.craggemini_system_prompt_tag)
+  out.craggemini_custom_agent_profile = normalizeCragGeminiCustomAgentProfile(out.craggemini_custom_agent_profile)
   out.craggemini_preserve_thought_signatures = out.craggemini_preserve_thought_signatures === true
   return out
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.21101 — 2026-12-16
+
+- Integrate upstream v2.0.211 and update the Debian runtime packages. Preserve the signed Gemini assets, SIWC session handling and independent prompt settings.
+- Embed the fork’s existing PostgreSQL migrations through 044 in the Rust control plane. Keep the existing migration names and checksums.
+
 ## 2.0.20801 — 2026-12-15
 
 - 合入上游 v2.0.208，更新 Rust 工具链至 1.98.0。支持 Responses 自定义工具、单槽配额与 Gemini 流式错误处理。保留现有控制面默认模式、SIWC 续接和账号权限。

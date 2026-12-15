@@ -34,6 +34,8 @@ RUN apt-get update \
 WORKDIR /src/scheduler
 COPY scheduler/ ./
 COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
+COPY src/lib/db/pg/pg-migrations/ /src/src/lib/db/pg/pg-migrations/
+COPY src/lib/admin/codex-kernel-updates.json /src/src/lib/admin/codex-kernel-updates.json
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
@@ -59,7 +61,8 @@ RUN node scripts/build-shard-helper.mjs
 
 FROM node:24-bookworm-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client \
+  && apt-get upgrade -y --no-install-recommends \
+  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client tzdata \
     libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 \
     libdbus-1-3 libdrm2 libexpat1 libgbm1 libglib2.0-0 libnspr4 libnss3 \
     libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \

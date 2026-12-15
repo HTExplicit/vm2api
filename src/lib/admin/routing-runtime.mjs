@@ -57,7 +57,13 @@ import {
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
-import { normalizeCragGeminiSystemPlacement, validateCragGeminiInboundSystemConfig } from '../gemini/system-prompt.mjs'
+import {
+  normalizeCragGeminiCustomAgentProfile,
+  normalizeCragGeminiPersonaPreset,
+  normalizeCragGeminiSystemPlacement,
+  normalizeCragGeminiSystemPromptTag,
+  validateCragGeminiInboundSystemConfig,
+} from '../gemini/system-prompt.mjs'
 import {
   mergeAnthropicRouting,
   normalizeAnthropicRouting,
@@ -776,6 +782,17 @@ export function createRoutingRuntime(ctx) {
     const prevAuditRetention = telemetryAuditRetentionDays(currentRouting)
     const prevDefaultEnabled = telemetryDefaultEnabled(currentRouting)
     const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
+    const prevPersonaPreset = String(
+      currentRouting?.compatibility?.persona_preset || currentRouting?.compatibility?.crag_persona_preset || '',
+    )
+      .trim()
+      .toLowerCase()
+    const prevCragGeminiPreset = normalizeCragGeminiPersonaPreset(
+      currentRouting?.compatibility?.craggemini_persona_preset,
+    )
+    const prevCragGeminiAgentProfile = normalizeCragGeminiCustomAgentProfile(
+      currentRouting?.compatibility?.craggemini_custom_agent_profile,
+    )
 
     if (body.sticky) {
       const patchSticky = body.sticky && typeof body.sticky === 'object' ? body.sticky : {}
@@ -849,6 +866,18 @@ export function createRoutingRuntime(ctx) {
         draft.compatibility.persona_preset = body.compatibility.crag_persona_preset
         delete draft.compatibility.crag_persona_preset
       }
+      // Global zero linkage: transitioning global `persona_preset` into `zero` also turns
+      // `craggemini_persona_preset` to `zero` unless the patch explicitly sets it.
+      const nextPersonaPreset = String(draft.compatibility.persona_preset || '')
+        .trim()
+        .toLowerCase()
+      if (
+        nextPersonaPreset === 'zero' &&
+        prevPersonaPreset !== 'zero' &&
+        !Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_persona_preset')
+      ) {
+        draft.compatibility.craggemini_persona_preset = 'zero'
+      }
       if (
         Object.prototype.hasOwnProperty.call(body.compatibility, 'cch_enabled') ||
         draft.compatibility.cch_enabled == null
@@ -876,6 +905,24 @@ export function createRoutingRuntime(ctx) {
       ) {
         draft.compatibility.craggemini_system_placement = normalizeCragGeminiSystemPlacement(
           draft.compatibility.craggemini_system_placement,
+        )
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_system_prompt_tag') ||
+        draft.compatibility.craggemini_system_prompt_tag == null ||
+        String(draft.compatibility.craggemini_system_prompt_tag).trim() === ''
+      ) {
+        draft.compatibility.craggemini_system_prompt_tag = normalizeCragGeminiSystemPromptTag(
+          draft.compatibility.craggemini_system_prompt_tag,
+        )
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_custom_agent_profile') ||
+        draft.compatibility.craggemini_custom_agent_profile == null ||
+        String(draft.compatibility.craggemini_custom_agent_profile).trim() === ''
+      ) {
+        draft.compatibility.craggemini_custom_agent_profile = normalizeCragGeminiCustomAgentProfile(
+          draft.compatibility.craggemini_custom_agent_profile,
         )
       }
     }
@@ -1060,6 +1107,19 @@ export function createRoutingRuntime(ctx) {
     if (body.failover) ctx.failoverRunner?.reloadConfig?.(routingConfig.failover || {})
     const kernelReload = await reloadNeeded
     let geminiSync = null
+    const nextCragGeminiPreset = normalizeCragGeminiPersonaPreset(
+      routingConfig?.compatibility?.craggemini_persona_preset,
+    )
+    const nextCragGeminiAgentProfile = normalizeCragGeminiCustomAgentProfile(
+      routingConfig?.compatibility?.craggemini_custom_agent_profile,
+    )
+    const cragGeminiPresetChanged =
+      nextCragGeminiPreset !== prevCragGeminiPreset || nextCragGeminiAgentProfile !== prevCragGeminiAgentProfile
+    const geminiHostPolicy = {
+      ...(routingConfig.gemini && typeof routingConfig.gemini === 'object' ? routingConfig.gemini : {}),
+      default_system_prompt_mode: nextCragGeminiPreset,
+      default_custom_agent_profile: nextCragGeminiAgentProfile,
+    }
     const geminiTouchesHost =
       body.gemini && typeof body.gemini === 'object' && Object.keys(body.gemini).some((key) => key !== 'waf_sanitizer')
     if (geminiTouchesHost) {
@@ -1070,7 +1130,7 @@ export function createRoutingRuntime(ctx) {
       }
       const hostCaller = ctx.callGeminiHost || callGeminiHost
       try {
-        const res = await hostCaller('apply-policy', { policy: routingConfig.gemini })
+        const res = await hostCaller('apply-policy', { policy: geminiHostPolicy })
         geminiSync = {
           ok: true,
           shards_updated: Number(res?.shards_updated || 0),
@@ -1082,6 +1142,20 @@ export function createRoutingRuntime(ctx) {
           code: error?.code || 'gemini_host_unavailable',
         }
       }
+    } else if (cragGeminiPresetChanged) {
+      // Broadcast default_system_prompt_mode / default_custom_agent_profile asynchronously to all
+      // online Gemini slots so craggemini rolling-prewarms the configured zero-inject agent (or
+      // reverts to official_full) without blocking save.
+      const hostCaller = ctx.callGeminiHost || callGeminiHost
+      Promise.resolve()
+        .then(() => hostCaller('apply-policy', { policy: geminiHostPolicy }))
+        .catch((error) => {
+          console.warn(
+            '[gemini-policy-broadcast] apply-policy failed for default_system_prompt_mode=%s: %s',
+            nextCragGeminiPreset,
+            error?.code || error?.message || error,
+          )
+        })
     }
     // A save that does not carry a tier field must not push that field to the slots:
     // editing only `max_rpm` (or a patch with no `tiers` at all, as the usage-profile and
@@ -1157,13 +1231,33 @@ export function createRoutingRuntime(ctx) {
         doc.compatibility &&
         typeof doc.compatibility === 'object' &&
         !Array.isArray(doc.compatibility) &&
-        Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement')
+        (Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement') ||
+          Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_prompt_tag') ||
+          Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_custom_agent_profile'))
       ) {
         doc.compatibility = {
           ...doc.compatibility,
-          craggemini_system_placement: normalizeCragGeminiSystemPlacement(
-            doc.compatibility.craggemini_system_placement,
-          ),
+          ...(Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement')
+            ? {
+                craggemini_system_placement: normalizeCragGeminiSystemPlacement(
+                  doc.compatibility.craggemini_system_placement,
+                ),
+              }
+            : {}),
+          ...(Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_prompt_tag')
+            ? {
+                craggemini_system_prompt_tag: normalizeCragGeminiSystemPromptTag(
+                  doc.compatibility.craggemini_system_prompt_tag,
+                ),
+              }
+            : {}),
+          ...(Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_custom_agent_profile')
+            ? {
+                craggemini_custom_agent_profile: normalizeCragGeminiCustomAgentProfile(
+                  doc.compatibility.craggemini_custom_agent_profile,
+                ),
+              }
+            : {}),
         }
       }
       return doc
