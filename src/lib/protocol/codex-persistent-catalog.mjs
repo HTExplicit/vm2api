@@ -21,8 +21,19 @@ function fingerprint(token) {
 export function saveNativePersistentCatalog(root, id, token, rows) {
   const binding = fingerprint(token)
   if (!binding || binding !== fingerprint(readCodexAccounts(root, id)[0]?.access_token)) return null
-  const models = rows.filter((row) => row.catalog?.supported_reasoning_levels?.includes('persistent'))
-    .map(({ id, catalog }) => ({ id, visible: catalog.visibility === 'list', catalog }))
+  // A model can support per-turn changes without offering Persistent. Keep
+  // only the capability bits for those models in the credential-bound cache.
+  const models = []
+  for (const { id, catalog } of rows) {
+    if (!catalog) continue
+    const visible = catalog.visibility === 'list'
+    if (catalog.supported_reasoning_levels?.includes('persistent')) {
+      models.push({ id, visible, catalog })
+    } else if (typeof catalog.supports_reasoning_effort_updates === 'boolean') {
+      const { supported_in_api, supports_reasoning_effort_updates } = catalog
+      models.push({ id, visible, catalog: { supported_in_api, supports_reasoning_effort_updates } })
+    }
+  }
   const snapshot = { binding, models, fetched_at: Date.now() }
   atomicWriteJson(file(root, id), snapshot, { mode: 0o600 })
   return models

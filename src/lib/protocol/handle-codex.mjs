@@ -730,12 +730,18 @@ function respondCodexSchedulerError({ res, json, stats, logBag, err }) {
   logBag.error_code = formatted.code
   logBag.error_message = formatted.body?.error?.message || null
   if (formatted.explain) logBag.scheduler_explain = formatted.explain
-  if (formatted.code === 'pool_exhausted' && formatted.explain?.excluded?.length) {
+  if (formatted.code === 'pool_exhausted') {
     const schedulerExcluded = {}
-    for (const { reason } of formatted.explain.excluded) {
+    for (const { reason } of formatted.explain?.excluded || []) {
       schedulerExcluded[reason] = (schedulerExcluded[reason] || 0) + 1
     }
-    logBag.failure_diagnostics = { ...logBag.failure_diagnostics, schedulerExcluded }
+    // Rust computes the earliest retry across all restricted candidates.
+    // Keep its hint with the aggregate counts; never expose node details.
+    logBag.failure_diagnostics = {
+      ...logBag.failure_diagnostics,
+      schedulerExcluded,
+      ...(formatted.retryAfterSec != null && { schedulerRetryAfterSec: formatted.retryAfterSec }),
+    }
   }
   logBag.final_state = formatted.status === 422 ? 'poison_abort' : 'failed'
   if (formatted.retryAfterSec != null && !res.headersSent) {

@@ -123,6 +123,16 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
   for (const { row, id, codex, tier: aliasTier, apiRoute, candidates } of entries) {
     if (codex && !candidates.length && !apiRoute) continue
     const base = codex ? policy[id]?.catalog || {} : {}
+    // The client may send an update on any subsequent turn, including ordinary
+    // efforts. Check every eligible binding before collapsing native routes.
+    const supportsUpdates = codex && !apiRoute && candidates.length > 0 && candidates.every((vm) => {
+      const binding = vm.codex_siwc
+      if (binding?.enabled && binding.bound === false) return false
+      const models = binding?.enabled ? binding.models : vm.nativePersistentModels
+      const entry = catalogModel(models, id, indexes)
+      return entry?.visible === true && entry.catalog?.supported_in_api === true &&
+        entry.catalog.supports_reasoning_effort_updates === true
+    })
     const hasSiwc = candidates.some((vm) => vm.codex_siwc?.enabled)
     const allowsSpeed = (speed) => candidates.some((vm) => codexSlotAllowsModel(vm, id, speed, null, indexes))
     // Native routes share the policy catalog. Only collapse an all-native
@@ -192,6 +202,7 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
       default_reasoning_level: normal.includes(meta.default_reasoning_level)
         ? meta.default_reasoning_level
         : (normal[0] ?? null),
+      ...(codex && { supports_reasoning_effort_updates: supportsUpdates }),
       support_verbosity: routes.every((r) => r.support_verbosity === true),
       apply_patch_tool_type: codex && routes.every((r) => r.apply_patch_tool_type !== null) ? 'freeform' : null,
       truncation_policy: meta.truncation_policy || { mode: 'tokens', limit: 10000 },

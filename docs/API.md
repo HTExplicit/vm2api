@@ -54,13 +54,15 @@ x-api-key: sk-vm-…
 
 Codex 0.177.0 起可通过带 `client_version` 的模型目录发现 `persistent`。只有调用者可访问的账号明确声明该模式并提供有效的 `model_messages.persistent_instructions` 和 `persistent_turn_budget` 时才显示。普通档位仍为默认值。客户端生成持续指令、时间预算和工具上下文，网关保留原生 Responses 的 `reasoning.effort=disabled`。旧客户端使用本地目录时，已构造好的原生请求同样按账号能力校验。
 
+带 `client_version` 的 Codex 模型目录通过 `supports_reasoning_effort_updates` 声明会话内切换推理档位的能力。仅当该模型或速度别名的所有候选账号都明确支持，且没有同名 API 路由时才为真。账号目录缺失或凭据已更换时，需等当前绑定的目录同步后再判断。支持动态更新的模型仍须单独满足「持续」的能力要求。
+
 HTTP 和 WebSocket 使用最后一条非空 `configuration_update.reasoning.effort` 确定本轮模式。SIWC 将更新折叠到顶层，OAuth 保留原始更新顺序。持续模式只选支持该模型和所请求速度的账号，重试沿用同一限制。已知不支持时返回 400 `model_persistent_unavailable`，目录暂时无法确认时返回 503 `persistent_catalog_unavailable`。日志中请求模式为 `persistent`，实际出站值为 `disabled`。此兼容仅适用于 Codex 原生 Responses，不将公开 API 的实验性参数自动转换成客户端指令。
 
 ### Codex 速度档位
 
 原生 Codex OAuth 的速度别名由模型页配置。SIWC 的 `<model>-fast` 和 `<model>-ultrafast` 按调用者可访问的账号目录自动公开。账号目录中可见、支持 API 的基础模型列出 `priority` 时可接 Fast，列出 `ultrafast` 时可接 Ultrafast。别名请求和显式 `service_tier` 共用同一选槽规则，Fast 发往上游时统一为 `priority`。GPT-6.2 Astra Ultrafast 仅使用 SIWC。所有可访问账号都缺少所请求的档位时，返回 HTTP 400 `model_fast_unavailable` 或 `model_ultrafast_unavailable`。首次查询账号目录失败且没有已确认可接单的账号时，返回 HTTP 503 `siwc_catalog_unavailable`。
 
-SIWC 在绑定、重新启用和运行中每十分钟刷新账号目录，查询失败时使用同一绑定上次成功的结果。
+SIWC 在绑定、重新启用和运行中每十分钟刷新账号目录，查询失败时使用同一绑定上次成功的结果。仅同一绑定的并发续期共享一次换票。重新绑定后，旧续期结果不会覆盖新凭据，同一账号仍遵守已有的限流等待时间。
 
 SIWC 和原生 Codex OAuth 按请求档位折算订阅费用。速度别名等价于在基础模型上指定 `service_tier`。GPT-6.2 Sol 和 Astra 的 Fast 为 2×、Ultrafast 为 6×。GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra、GPT-6 Sol 和 GPT-6 Luna 的 Fast 为 2.5×，其中 GPT-6.1 Sol 和 GPT-6 Astra 的 Ultrafast 为 8×。其他可用的 Fast 档采用 Pro 通用倍率 2.5×。标准档为 1×。[逐模型套餐倍率](https://learn.chatgpt.com/docs/pricing) · [Pro 套餐说明](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers)
 

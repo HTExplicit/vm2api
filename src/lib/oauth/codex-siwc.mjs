@@ -401,8 +401,9 @@ export class CodexSiwcService {
       await this.locked(vmId, async () => {
         assertCurrent()
         this.assertAttempt(vmId, sessionId)
+        const previous = this.read(vmId)
         this.write(vmId, {
-          host_id: this.read(vmId).host_id,
+          host_id: previous.host_id,
           enabled: true,
           owner: attempt.owner,
           client_id: clientId,
@@ -411,7 +412,8 @@ export class CodexSiwcService {
           revision: randomUUID(),
           ...fields,
         })
-        this.clearSiwcHold(vmId)
+        // A fresh grant for the same account does not reset its upstream 429.
+        if (!sameSiwcOwner(previous.owner, attempt.owner)) this.clearSiwcHold(vmId)
         await this.onBindingChanged?.(vmId, this.view(vmId))
       })
     } finally {
@@ -483,7 +485,7 @@ export class CodexSiwcService {
     }
     const canRefresh = siwcCanRenew(record)
     if (canRefresh && (record.state === 'refresh_pending' || siwcRefreshDue(record) <= this.now())) {
-      const renewal = this.renew(vmId)
+      const renewal = this.renew(vmId, record.revision)
       if (!siwcHasAccess(record, this.now())) {
         await renewal
         record = this.read(vmId)
@@ -501,29 +503,36 @@ export class CodexSiwcService {
     throw issue('siwc_refresh_pending', 'SIWC 正在等待可续期的时间。', 503)
   }
 
-  renew(vmId) {
+  renew(vmId, revision = this.read(vmId)?.revision) {
     const existing = this.refreshes.get(vmId)
-    if (existing) return existing
-    const renewal = this.performRenewal(vmId).finally(() => this.refreshes.delete(vmId))
-    this.refreshes.set(vmId, renewal)
+    if (existing && existing.revision === revision) return existing.renewal
+    // A replacement grant may need its own renewal before the old exchange
+    // finishes. Only the current flight can remove itself from the slot.
+    const renewal = this.performRenewal(vmId, revision).finally(() => {
+      if (this.refreshes.get(vmId)?.renewal === renewal) this.refreshes.delete(vmId)
+    })
+    this.refreshes.set(vmId, { revision, renewal })
     return renewal
   }
 
-  async performRenewal(vmId) {
+  async performRenewal(vmId, revision) {
+    const publish = async (record) => {
+      this.write(vmId, record)
+      await this.onBindingChanged?.(vmId, this.view(vmId))
+    }
     const claim = await this.locked(vmId, () => {
       const record = this.read(vmId)
-      if (!record) return null
+      if (!record || record.revision !== revision) return null
       const { vm, owner } = this.slot(vmId)
       if (!sameSiwcOwner(record.owner, owner)) return null
       if (record.state === 'refresh_pending') {
         // A pending record without a live flight may have already spent its refresh token.
-        this.write(vmId, {
+        return publish({
           ...record,
           state: 'refresh_outcome_unknown',
           retry_at: null,
           last_refresh_error: { at: this.now(), stage: 'interrupted', code: 'refresh_interrupted' },
         })
-        return null
       }
       if (!siwcCanRenew(record) || siwcRefreshDue(record) > this.now()) return null
       const attempt = { startedAt: this.now(), stage: 'proxy_selection' }
@@ -532,12 +541,11 @@ export class CodexSiwcService {
         exit = this.slotExit(vm, { trackSocksHandshake: true })
       } catch (error) {
         const now = this.now()
-        this.write(vmId, {
+        return publish({
           ...record,
           ...renewalBackoff(record, now),
           last_refresh_error: refreshFailure(attempt, error, now),
         })
-        return null
       }
       attempt.stage = 'token_exchange'
       return { record: this.write(vmId, { ...record, state: 'refresh_pending' }), exit, attempt }
@@ -591,7 +599,7 @@ export class CodexSiwcService {
       if (!stillClaimed(current)) return
       const vm = this.getVm(vmId)
       if (!vm || !isCodexVm(vm) || !sameSiwcOwner(current.owner, this.slot(vmId).owner)) return
-      this.write(vmId, { ...current, ...patch })
+      return publish({ ...current, ...patch })
     })
   }
 
