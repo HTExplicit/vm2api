@@ -3,6 +3,7 @@
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
 import crypto, { createHash } from 'node:crypto'
+import { recordCodexOverloadAttempt } from './codex-overload-attempt.mjs'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
@@ -730,12 +731,18 @@ function respondCodexSchedulerError({ res, json, stats, logBag, err }) {
   logBag.error_code = formatted.code
   logBag.error_message = formatted.body?.error?.message || null
   if (formatted.explain) logBag.scheduler_explain = formatted.explain
-  if (formatted.code === 'pool_exhausted' && formatted.explain?.excluded?.length) {
+  if (formatted.code === 'pool_exhausted') {
     const schedulerExcluded = {}
-    for (const { reason } of formatted.explain.excluded) {
+    for (const { reason } of formatted.explain?.excluded || []) {
       schedulerExcluded[reason] = (schedulerExcluded[reason] || 0) + 1
     }
-    logBag.failure_diagnostics = { ...logBag.failure_diagnostics, schedulerExcluded }
+    // Rust computes the earliest retry across all restricted candidates.
+    // Keep its hint with the aggregate counts; never expose node details.
+    logBag.failure_diagnostics = {
+      ...logBag.failure_diagnostics,
+      schedulerExcluded,
+      ...(formatted.retryAfterSec != null && { schedulerRetryAfterSec: formatted.retryAfterSec }),
+    }
   }
   logBag.final_state = formatted.status === 422 ? 'poison_abort' : 'failed'
   if (formatted.retryAfterSec != null && !res.headersSent) {
@@ -862,8 +869,9 @@ export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFa
     if (onEvent) await onEvent(line)
   }
   const invoke = async (hopArgs) => {
+    const startedAt = Date.now()
     const res = await hop({ ...hopArgs, onEvent: wrapped })
-    if (onAttempt) onAttempt(res)
+    if (onAttempt) onAttempt(res, startedAt)
     return res
   }
   let result = await invoke(args)
@@ -922,6 +930,7 @@ export async function handleCodexProtocol({
   cfg = null,
   siwc = null,
   siwcOverloadRetries = null,
+  attemptsRepo = null,
 }) {
   const codex = normalizeCodexRouting(routing.codex)
   const allowed = isCodexProtocolAllowed(protocol, { codex })
@@ -1748,7 +1757,19 @@ export async function handleCodexProtocol({
         : undefined
       const wsReplay =
         !useSiwc && typeof req?._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
-      const recordTimingAttempt = (attemptResult) => {
+      const recordTimingAttempt = (attemptResult, startedAt) => {
+        if (routing.notify?.enabled === true && routing.notify.events?.account_upstream_error_burst === true) {
+          recordCodexOverloadAttempt(attemptsRepo, attemptResult, {
+            requestId: res?._kinRequestId,
+            attemptNo: codexTimingAttempts.length + 1,
+            startedAt,
+            ownerId: vm.owner_user_id || preCheck.owner?.userId,
+            usageAccountId: logBag.usage_account_id,
+            slotId: vm.id,
+            slotLabel: vm.name || vm.slot_code,
+            model: outboundBody.model,
+          })
+        }
         const firstTextMs = Number.isFinite(attemptResult?.firstTokenAt)
           ? Math.max(0, attemptResult.firstTokenAt - requestStartedAt)
           : (attemptResult?.ttftMs ?? null)
@@ -2200,7 +2221,14 @@ export async function handleCodexProtocol({
         if (!gone.signal.aborted) recordFinal400?.(result)
         await releaseActiveLeaseNow({ outcome: 'ok', http_status: Number(result?.status) || 400 })
         stats.errors++
-        const error = upstreamRiskClientError(policyRefusal, res._kinRequestId)
+        const error = upstreamRiskClientError(
+          policyRefusal,
+          res._kinRequestId,
+          logBag._riskPolicy || null,
+          logBag._riskPunishment,
+          { provider: 'OpenAI' },
+        )
+        logBag.final_state = 'refusal_guard'
         logBag.error_code = error.body.error.code
         logBag.error_message = error.body.error.message
         logBag.final_state = 'refusal_guard'

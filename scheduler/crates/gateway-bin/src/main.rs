@@ -1,12 +1,12 @@
 #[cfg(unix)]
 use gateway_bin::start_embedded_scheduler_uds_with_all_services;
 use gateway_bin::{
-    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter, GatewayRole,
-    GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, NodeSupervisor, RouteOwnership,
-    SpecReloadCoordinator, WiredGatewayRuntime, build_gateway_router,
+    ControlPlaneRuntime, DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter,
+    GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, NodeSupervisor,
+    RouteOwnership, SpecReloadCoordinator, WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
-use scheduler_core::{EngineOptions, SchedulerEngine};
+use scheduler_core::SchedulerEngine;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -40,7 +40,7 @@ async fn run_gateway(
     cfg: GatewayConfig,
     route_ownership: Arc<RouteOwnership>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let engine = Arc::new(SchedulerEngine::new(cfg.engine_options()));
     if cfg.standby_start {
         engine.set_role(scheduler_proto::Role::Standby);
     }
@@ -124,7 +124,7 @@ async fn run_gateway(
         Some(stats_collector.clone()),
         Some(spec_reload.clone()),
         Some(Arc::clone(&restoring_flag)),
-        5_000,
+        cfg.scheduler_reap_interval_ms,
     )
     .await
     .map_err(std::io::Error::other)?;
@@ -163,9 +163,25 @@ async fn run_gateway(
         None
     };
 
+    // 3b. Mount in-process Rust control plane ONLY when at least one control-plane or `other`
+    //     route group is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
+    let control_plane = if route_ownership.any_rust_mounted() {
+        if let Some(w) = wired.as_ref() {
+            Some(
+                ControlPlaneRuntime::start(&cfg, Arc::clone(&engine), w, Arc::clone(&handover))
+                    .await,
+            )
+        } else {
+            warn!("control-plane route group assigned to rust but gateway-store is unavailable");
+            None
+        }
+    } else {
+        None
+    };
+
     // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
     let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
-    let http_state = GatewayHttpState::new(
+    let mut http_state = GatewayHttpState::new(
         Arc::clone(&handover),
         cfg.dataplane_mode,
         node_addr,
@@ -183,6 +199,9 @@ async fn run_gateway(
     .with_restoring(restoring_flag)
     .with_runtime_meta(GatewayRuntimeMeta::from_config(&cfg))
     .with_route_ownership(Arc::clone(&route_ownership));
+    if let Some(cp) = control_plane.as_ref() {
+        http_state = http_state.with_control_plane(Arc::clone(cp));
+    }
     let router = build_gateway_router(http_state);
 
     let addr: SocketAddr = format!("{}:{}", cfg.listen_host, cfg.listen_port).parse()?;
@@ -191,6 +210,10 @@ async fn run_gateway(
         listen = %addr,
         node_port = cfg.node_port,
         dataplane_mode = cfg.dataplane_mode.as_str(),
+        topology_owner = cfg.topology_owner.as_str(),
+        lease_ttl_ms = cfg.scheduler_lease_ttl_ms,
+        config_barrier_timeout_ms = cfg.scheduler_config_barrier_timeout_ms,
+        reap_interval_ms = cfg.scheduler_reap_interval_ms,
         role = ?initial_role,
         worker_threads = cfg.worker_threads,
         db_driver = ?cfg.db_driver,
@@ -210,11 +233,14 @@ async fn run_gateway(
 
     let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = http_shutdown_rx.await;
-            })
-            .await
+        if let Err(e) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = http_shutdown_rx.await;
+        })
+        .await
         {
             warn!(error = %e, "kin-gateway HTTP server exited with error");
         }
@@ -227,6 +253,9 @@ async fn run_gateway(
             tokio::select! {
                 _ = sigusr1.recv() => {
                     if handover.can_accept_sigusr1() {
+                        if let Some(cp) = control_plane.as_ref() {
+                            cp.begin_handover_demote(Duration::from_secs(3)).await;
+                        }
                         if let Some(w) = wired.as_mut() {
                             w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
                         }
@@ -243,13 +272,26 @@ async fn run_gateway(
                         .await;
                 }
                 _ = sigusr2.recv() => {
-                    handover
+                    if handover.role() == GatewayRole::Standby {
+                        if let Some(w) = wired.as_ref() {
+                            w.sync_topology_now("sigusr2_pre_hydrate").await;
+                        }
+                    }
+                    let promoted = handover
                         .handle_sigusr2_with_persistence(
                             node_supervisor.as_ref(),
                             Some(&engine),
                             scheduler_store.as_ref(),
                         )
                         .await;
+                    if promoted {
+                        if let Some(cp) = control_plane.as_ref() {
+                            cp.promote_to_leader().await;
+                        }
+                        if let Some(w) = wired.as_ref() {
+                            w.notify_topology_resync();
+                        }
+                    }
                 }
                 _ = sighup.recv() => {
                     handover.handle_sighup(node_supervisor.as_ref()).await;
@@ -276,6 +318,9 @@ async fn run_gateway(
         remaining = handover.in_flight_count(),
         "gateway in-flight drain complete"
     );
+    if let Some(cp) = control_plane.as_ref() {
+        cp.shutdown().await;
+    }
     if let Some(w) = wired.as_mut() {
         w.stop_background_jobs_graceful(Duration::from_secs(3))
             .await;

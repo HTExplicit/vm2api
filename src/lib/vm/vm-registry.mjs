@@ -47,6 +47,7 @@ import {
   isUnschedulableReason,
   migrateScheduleRecord,
 } from '../pool/schedule-state.mjs'
+import { codexWindowOverride } from '../pool/openai-quota-policy.mjs'
 import { isCredentialRefreshFailed, isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { manualScheduleLevelOf, parseScheduleLevelInput } from '../pool/credential-weight.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
@@ -514,7 +515,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
             session_slots: null,
           }
         : null,
-    quota_override: kind.kind === 'codex' ? null : vmQuotaOverrideOf(vm),
+    quota_override: kind.kind === 'codex' ? codexWindowOverride(vm) : vmQuotaOverrideOf(vm),
     allowed_models:
       Array.isArray(vm.policy?.allowed_models) && vm.policy.allowed_models.length
         ? vm.policy.allowed_models.map((id) => String(id || '').trim()).filter(Boolean)
@@ -579,7 +580,6 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     subscription: kind.kind === 'codex' ? codex?.subscription || null : null,
     auth_block: siwc ? null : codex?.auth_block || null,
     ...(codex?.siwc ? { codex_siwc: codex.siwc } : {}),
-    claude_reset_credits: kind.kind === 'codex' ? null : vm.claude_reset_credits || null,
     claude_reset_credits:
       kind.kind === 'codex'
         ? null

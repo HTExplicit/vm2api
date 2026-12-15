@@ -16,6 +16,14 @@ git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share
 5. 核对附件与镜像，并确认 GHCR 匿名可读取后，工作流才移动 `latest` 并公开 Release。当前不构建 ARM64 helper、ARM64 控制面镜像或多架构 manifest；不另附 `payload.json` 或 `SHA256SUMS`。
 6. 发布后按目标版本部署并核验控制面与运行中进程。包下载和出厂文件更新不代表槽内进程已更新；安装、升级与恢复保持现有启停、人工调度及内核选择。CRAG 原生交接只按运行中内核声明的能力启用。
 
+## Codex 共享内核独立维护
+
+管理员可在「内核管理」检查、安装或回退本机 Linux x64 共享内核。检查时读取上游 main 的 `src/lib/admin/codex-kernel-updates.json`，目录尚未发布（404）时使用随包清单。维护者验证目标组合后，按控制器 VERSION、随包二进制 SHA-256、平台和 ABI 添加条目。无需修改应用代码。下载只使用本仓库 Release 的 `kin-codex-kernel`，安装时重新核对目录、大小、摘要，并在独立 Unix socket 上验证健康状态与 ABI 2 多账号能力。
+
+候选文件保存在数据目录的 `codex-kernels/`。验证失败不改变当前选择。切换和回退在没有其他在途请求时按需生效，持续繁忙时可能需要等待。运行异常可离线回退上一版，再回到随包版。控制器版本或随包摘要变化时自动使用随包版。蓝绿交接期间暂停维护。逐槽模式、远端槽镜像和自定义路径继续使用原配置。
+
+推理 UA 为 auto 时由实际运行内核决定。独立升级不会修改手填 UA、模型目录、价格或账号权限。需要配套控制面变更时仍须升级完整应用。
+
 ## Codex 组件版本与历史资产
 
 Codex kernel `0.4.10` 是组件版本（对应 `payload-2026.11.29-codex-kernel-0.4.10`），不是应用版本；随完整应用清单、Release 和镜像交付。私有源码不进入公开 git；早期历史 `codex-kernel-v0.1.1` / `codex-kernel-v0.1.2`（见 [0.1.2 构建记录](releases/codex-kernel-v0.1.2.json)）资产保持不变，作为历史可校验记录，不作为完整应用升级替代方案。正常升级使用应用 `v*` Release；不要把只替换 `bin/kin-codex-kernel` 当作完整部署。VM Analytics 的槽内身份采集、开关和出口边界见 [OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
@@ -76,21 +84,21 @@ install -m 755 kin-kernel kin-egress kin-worker kin-codex-kernel kin-oauth-auth 
 
 ## 本机构建
 
-依赖：Node 22、Go 1.25、Rust / Cargo 1.86+（控制面调度器）、pnpm 10、python3（官方 CLI PTY 脚本）。OAuth 换票使用固定的 `bin/kin-oauth-auth`：内核具备能力且遥测就绪时在槽内执行，否则由控制面经槽当前绑定出口执行。`auth.js` 只保留在本地构建目录，不上传到控制面。kernel / wrap CLI 用 payload ELF，不要在本机 cargo / 重编 Claude Code。
+依赖：Node 24、Go 1.26、Rust / Cargo 1.98+（控制面调度器）、pnpm 10、python3（官方 CLI PTY 脚本）。OAuth 换票使用固定的 `bin/kin-oauth-auth`：内核具备能力且遥测就绪时在槽内执行，否则由控制面经槽当前绑定出口执行。`auth.js` 只保留在本地构建目录，不上传到控制面。kernel / wrap CLI 用 payload ELF，不要在本机 cargo / 重编 Claude Code。
 
 ```bash
 npm ci
 pnpm -C web install --frozen-lockfile
 
 npm run fetch:payload     # bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}、share/wrap-cli、share/crag（传 --skip-os 可跳过 share/os/crag-debian13；传 --crag-debian13 仅拉 OS 资产）
-npm run build:scheduler   # bin/kin-scheduler（Rust 1.86.0，等价于 cd scheduler && cargo +1.86.0 build --release --locked --bin kin-scheduler）
+npm run build:scheduler   # bin/kin-scheduler（Rust 1.98.0，等价于 cd scheduler && cargo +1.98.0 build --release --locked --bin kin-scheduler）
 npm run build:gateway     # bin/kin-gateway（可选实验 Rust 网关，默认关闭）
 CGO_ENABLED=0 go build -trimpath -o bin/kin-api-kernel ./api-kernel/cmd/kin-api-kernel
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/kin-redact ./redact/cmd/kin-redact
 npm run build:web         # web/dist
 ```
 
-> **本地 Rust 共享编译缓存（推荐）**：安装 `mise`（`>= 2026.9.2`）并执行 `mise use --global --tool-option mr_boxington=true rust mr-boxington` 后，进入 `scheduler/` 会自动读取 [`scheduler/mise.toml`](../scheduler/mise.toml)（锁定 Rust `1.86.0` 并启用 `mr-boxington`/`mbx` 共享缓存与托管 `target` 软链接，跨 worktree 复用产物并按预算自动 GC）。请勿手动设置 `CARGO_TARGET_DIR` 覆盖托管目录；需要手动清理当前工作区可执行 `mbx clean`，单次绕过用 `MBX_DISABLE=1 cargo ...`；在 `mise` 下手动切换工具链请用 `cargo +1.86.0`（或 `MISE_RUST_VERSION=1.86.0`），不要依赖 `RUSTUP_TOOLCHAIN`。未安装 `mise` 时直接使用 `rustup` 的 `cargo +1.86.0` 即可。
+> **本地 Rust 共享编译缓存（推荐）**：安装 `mise`（`>= 2026.9.2`）并执行 `mise use --global --tool-option mr_boxington=true rust mr-boxington` 后，进入 `scheduler/` 会自动读取 [`scheduler/mise.toml`](../scheduler/mise.toml)（锁定 Rust `1.98.0` 并启用 `mr-boxington`/`mbx` 共享缓存与托管 `target` 软链接，跨 worktree 复用产物并按预算自动 GC）。请勿手动设置 `CARGO_TARGET_DIR` 覆盖托管目录；需要手动清理当前工作区可执行 `mbx clean`，单次绕过用 `MBX_DISABLE=1 cargo ...`；在 `mise` 下手动切换工具链请用 `cargo +1.98.0`（或 `MISE_RUST_VERSION=1.98.0`），不要依赖 `RUSTUP_TOOLCHAIN`。未安装 `mise` 时直接使用 `rustup` 的 `cargo +1.98.0` 即可。
 
 `bin/kin-scheduler`（及可选 `bin/kin-gateway`）、`bin/kin-api-kernel` 与 `bin/kin-redact` 为开源自编控制面二进制，不随 `deploy/payload.json` 或 GitHub Release 附件分发：Docker 部署由镜像多阶段构建自动编入并在启动时同步到 `bin/`；本机 Node / systemd 部署必须先按上文自编（也可用 `KIN_SCHEDULER_BIN`、`KIN_GATEWAY_BIN`、`KIN_API_KERNEL_BIN`、`KIN_REDACT_BIN` 指定绝对路径）。早期 Legacy 实验 `protofront/`（`kin-proto-front`）已从仓库移除；Node 旧调度残余、协议转换/整流链、旧风控前置及本地缓存业务代码亦已归为 Legacy，计划在 `1.5.15`（`v1.5.150` 系列）版本之后全面下线。缺少可执行 `kin-scheduler` 时，全部推理数据面按 fail-closed 返回 `503`（`/health` 仍返回 `200`）。
 

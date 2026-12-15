@@ -5,6 +5,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { preheatWindowStateForVm } from '../../src/lib/admin/vm-test-preheat-window.mjs'
+import { evaluateOpenAIQuotaGate } from '../../src/lib/pool/openai-quota-policy.mjs'
+import { persistVmQuotaOverride } from '../../src/lib/vm/vm-registry.mjs'
 
 function tmpProject() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pool-policy-'))
@@ -93,6 +96,85 @@ test('Claude family PATCH validates both fields before writing and independently
   routingConfig.pool.max_subagents_per_session = null
   assert.equal((await patch({ max_subagents_per_session: null })).body.data.vm.max_subagents_per_session, null)
   assert.equal(policyOf(root, 'vm-01').maxSubagentsPerSessionOverride, false)
+})
+
+test('Codex PATCH applies only window ratios, rejects mixed overrides atomically and clears to live defaults', async (t) => {
+  const root = tmpProject()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const id = 'vm-codex'
+  fs.mkdirSync(path.join(root, 'vms'))
+  fs.writeFileSync(
+    path.join(root, 'vms', id + '.json'),
+    JSON.stringify({ id, platform: 'openai', family: 'codex', codex: {}, status: 'stopped', policy: {} }),
+  )
+  const quota = { limit_5h: 0.95, limit_7d: 0.9 }
+  async function patch(override) {
+    const { handlePanel, response } = handler(
+      root,
+      { quota_override: override },
+      {
+        routingConfig: { codex: { quota } },
+        applyVmQuotaOverride: (vmId, value) => persistVmQuotaOverride(root, vmId, value),
+      },
+    )
+    await patchVm(handlePanel, id)
+    return response
+  }
+  const pinned = await patch({ limit_5h: 0.8 })
+  assert.equal(pinned.status, 200)
+  const vm = pinned.body.data.vm
+  assert.deepEqual(vm.quota_override, { limit_5h: 0.8 })
+  assert.deepEqual(vm.openai_quota_inherited, quota)
+  assert.equal(vm.openai_quota_policy.limit_5h, 0.8)
+  assert.equal(vm.openai_quota_policy.limit_7d, 0.9)
+  for (const forbidden of [{ daily_session_limit: 5 }, { block_on_7d: false }, { weekly_split: true }]) {
+    const rejected = await patch({ limit_7d: 0.7, ...forbidden })
+    assert.equal(rejected.status, 400)
+    assert.equal(rejected.body.error.code, 'gpt_quota_override_forbidden')
+    assert.deepEqual(policyOf(root, id).quota, { limit_5h: 0.8 })
+  }
+  quota.limit_5h = 0.85
+  const cleared = await patch(null)
+  assert.equal(cleared.status, 200)
+  assert.equal(cleared.body.data.vm.quota_override, null)
+  assert.equal(cleared.body.data.vm.openai_quota_policy.limit_5h, 0.85)
+})
+
+test('Codex quota checks use each slot window independently and ignore invalid stored limits', () => {
+  const quota = { limit_5h: 0.95, limit_7d: 0.9 }
+  const vm = { utilization_5h: 0.8, utilization_7d: 0.85 }
+  assert.equal(evaluateOpenAIQuotaGate(vm, quota).limited, false)
+  vm.policy = { quota: { limit_5h: 0.8 } }
+  assert.equal(evaluateOpenAIQuotaGate(vm, quota).window, '5h')
+  vm.policy.quota = { limit_7d: 0.7, block_on_7d: false }
+  assert.equal(evaluateOpenAIQuotaGate(vm, quota).window, '7d')
+  vm.policy.quota = null
+  assert.equal(evaluateOpenAIQuotaGate(vm, quota).limited, false)
+  assert.equal(evaluateOpenAIQuotaGate({ ...vm, quota_override: { limit_5h: 0.2 } }, quota).limited, false)
+})
+
+test('Codex preheat honors a weekly slot limit after the five-hour window expires', () => {
+  const now = Date.UTC(2026, 0, 1)
+  const vm = {
+    id: 'vm-codex',
+    platform: 'openai',
+    policy: { quota: { limit_7d: 0.5 } },
+    codex: {
+      has_access: true,
+      extra: {
+        codex_primary_window_minutes: 10080,
+        codex_primary_used_percent: 60,
+        codex_primary_reset_at: new Date(now + 86400000).toISOString(),
+        codex_secondary_window_minutes: 300,
+        codex_secondary_used_percent: 100,
+        codex_secondary_reset_at: new Date(now - 1000).toISOString(),
+      },
+    },
+  }
+  const opts = { now, routingConfig: { codex: { quota: { limit_7d: 0.9 } } } }
+  assert.equal(preheatWindowStateForVm(vm, opts).reason, 'quota_7d_local')
+  delete vm.policy.quota
+  assert.equal(preheatWindowStateForVm(vm, opts).windowLive, false)
 })
 
 test('PATCH weight pins the Codex slot weight', async () => {

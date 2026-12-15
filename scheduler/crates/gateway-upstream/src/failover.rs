@@ -830,6 +830,7 @@ impl FailoverRunner {
             client_ip: ctx.client_ip.clone(),
             headers: flat_headers.clone(),
             messages_tail_text,
+            refusal_text: gateway_risk::refusal_user_text(&req.body_json),
             is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
                 &req.body_json,
                 ctx.official_verdict.as_ref().is_some_and(|v| v.official),
@@ -925,8 +926,16 @@ impl FailoverRunner {
         let account_cap = eff_cfg.effective_account_cap();
         let max_total_attempts = eff_cfg.max_total_attempts.max(1);
 
-        let base_acquire =
-            self.build_acquire_request(&ctx, &req, jev_downgrade_pool_id.clone(), 1, vec![]);
+        let base_acquire = self.build_acquire_request_with_context(
+            &ctx,
+            &req,
+            jev_downgrade_pool_id.clone(),
+            1,
+            vec![],
+            &[],
+            &self.fleet_store.routing().raw,
+            deadline,
+        );
         let keep_home_eligible = eff_cfg.keep_session_home
             && !base_acquire.is_admin_diagnostic
             && !base_acquire.is_ephemeral_probe
@@ -1919,6 +1928,8 @@ impl FailoverRunner {
                     non_empty(&req.session_id),
                     Some(&routing_snap.raw),
                 );
+                let keepalive_ms =
+                    gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
                 drop(routing_snap);
                 let pump_meta = PumpMetadata {
                     request_id: ctx.request_id.clone(),
@@ -1984,6 +1995,7 @@ impl FailoverRunner {
                         processor,
                         tx_watch,
                         upstream_body,
+                        keepalive_ms,
                         pump_meta,
                     )
                     .await;
@@ -2263,6 +2275,9 @@ impl FailoverRunner {
         exclude_nodes: Vec<NodeKey>,
     ) -> AcquireRequest {
         let routing_snap = self.fleet_store.routing();
+        let eff_cfg = self.config.resolve_with_routing(&routing_snap.raw);
+        let deadline =
+            Instant::now() + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
         self.build_acquire_request_with_context(
             ctx,
             req,
@@ -2271,6 +2286,7 @@ impl FailoverRunner {
             exclude_nodes,
             &[],
             &routing_snap.raw,
+            deadline,
         )
     }
 
@@ -2284,6 +2300,7 @@ impl FailoverRunner {
         mut exclude_nodes: Vec<NodeKey>,
         attempt_model_gated: &[NodeKey],
         routing_raw: &serde_json::Value,
+        deadline: Instant,
     ) -> AcquireRequest {
         let (pool_binding_mode, default_pool_id, allowed_pool_ids) = ctx
             .api_key
@@ -2401,7 +2418,24 @@ impl FailoverRunner {
             is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
             model_group: None,
             bypass_model_group_quota: false,
-            ..Default::default()
+            // This legacy entry hard-excludes every failed node through `exclude_nodes` (a strict
+            // superset of `execute_unified`'s transient set), so no node is left to re-try only
+            // after a recovery wait: the transient set is empty by construction.
+            transient_tried_nodes: Vec::new(),
+            // Same rule as `execute_unified` for the Claude family: trailing tool results are only
+            // extracted for Gemini there, so a turn is a tool continuation only when it carries a
+            // stateful `previous_response_id`.
+            is_tool_continuation: req
+                .body_json
+                .get("previous_response_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()),
+            max_wait_ms: Some(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            ),
         }
     }
 
@@ -3011,6 +3045,7 @@ impl FailoverRunner {
             next_exclude.clone(),
             attempt_model_gated,
             &routing_raw,
+            deadline,
         );
 
         match guard.switch_to(failure, next_acquire).await {
@@ -3047,6 +3082,7 @@ impl FailoverRunner {
                         excluded_nodes.clone(),
                         attempt_model_gated,
                         &routing_raw,
+                        deadline,
                     );
                     if let Ok(reacquired) = self.engine.acquire(reacquire_req).await {
                         let new_guard = LeaseGuard::with_node(
@@ -3541,8 +3577,10 @@ async fn run_committed_stream_pump(
     mut processor: SseStreamProcessor,
     tx_watch: mpsc::Sender<Bytes>,
     mut upstream_body: UpstreamBody,
+    keepalive_ms: u64,
     meta: PumpMetadata,
 ) {
+    let mut keepalive = crate::unified::StreamKeepalive::new(keepalive_ms);
     let mut downstream_aborted = false;
     let mut stream_err: Option<UpstreamStreamError> = None;
     let mut lease_heartbeat = tokio::time::interval(
@@ -3552,43 +3590,48 @@ async fn run_committed_stream_pump(
     let _ = lease_heartbeat.tick().await;
 
     loop {
-        tokio::select! {
-            biased;
-            _ = tx_watch.closed() => {
-                downstream_aborted = true;
+        let next = keepalive
+            .wait_for_chunk(
+                upstream_body.next_chunk(),
+                &tx_watch,
+                &mut lease_heartbeat,
+                || {
+                    let _ = engine.heartbeat(HeartbeatRequest {
+                        controller_epoch: CompactString::default(),
+                        lease_ids: vec![guard.lease_id().clone()],
+                    });
+                },
+                crate::unified::KeepaliveTarget::Raw(
+                    &mut processor,
+                    "anthropic.messages",
+                    meta.user_agent.as_deref().unwrap_or_default(),
+                ),
+            )
+            .await;
+        let Ok(next) = next else {
+            downstream_aborted = true;
+            break;
+        };
+        match next {
+            Some(Ok(chunk)) => match keepalive.push_raw(&mut processor, &chunk).await {
+                Ok(()) => {}
+                Err(ProtoError::DownstreamClosed) => {
+                    downstream_aborted = true;
+                    break;
+                }
+                Err(err) => {
+                    stream_err = Some(UpstreamStreamError::new(
+                        crate::error::UpstreamTransportKind::Protocol,
+                        err.to_string(),
+                    ));
+                    break;
+                }
+            },
+            Some(Err(err)) => {
+                stream_err = Some(err);
                 break;
             }
-            _ = lease_heartbeat.tick() => {
-                let _ = engine.heartbeat(HeartbeatRequest {
-                    controller_epoch: CompactString::default(),
-                    lease_ids: vec![guard.lease_id().clone()],
-                });
-            }
-            next = upstream_body.next_chunk() => {
-                match next {
-                    Some(Ok(chunk)) => {
-                        match processor.push_chunk(&chunk).await {
-                            Ok(()) => {}
-                            Err(ProtoError::DownstreamClosed) => {
-                                downstream_aborted = true;
-                                break;
-                            }
-                            Err(err) => {
-                                stream_err = Some(UpstreamStreamError::new(
-                                    crate::error::UpstreamTransportKind::Protocol,
-                                    err.to_string(),
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                    Some(Err(err)) => {
-                        stream_err = Some(err);
-                        break;
-                    }
-                    None => break,
-                }
-            }
+            None => break,
         }
     }
 

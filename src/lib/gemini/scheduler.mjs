@@ -90,6 +90,7 @@ import {
   targetSupportsProviderResult,
   targetSupportsWireProtocol,
 } from './direct-client.mjs'
+import { TRANSIENT_HOST_CONNECT_CODES } from './host-client.mjs'
 import { projectGeminiQuotaAccount } from './quota-admission.mjs'
 import { callGeminiHost, callGeminiHostStream } from './routes.mjs'
 import { DEFAULT_GEMINI_ROUTING, normalizeGeminiRouting, resolveMaterializeRemoteImages } from './routing-config.mjs'
@@ -115,6 +116,7 @@ import {
   buildGeminiFailureReport,
   classifyGeminiFailure,
   isGeminiContextOverflowFailure,
+  isGeminiMaintenanceRecoveryFailure,
   isIndividualQuotaReachedFailure,
   isLocalBridgeDisconnectFailure,
   isLocalGeminiFailure,
@@ -192,6 +194,34 @@ function isThinkingDisabledInput(rawBody, parsedIr = null, explicitThinkingDisab
     if (budget === 0) return true
     const level = tc.thinkingLevel ?? tc.thinking_level
     if (typeof level === 'string' && EFFORT_NONE_VALUES.has(level.trim().toLowerCase())) return true
+  }
+  return false
+}
+
+export function shouldUseGeminiWireForImageOutput({
+  target,
+  supportsGeminiWire,
+  inboundProtocol,
+  passthroughInput,
+  resolved,
+  parsedIr,
+}) {
+  if (target !== 'antigravity' || !supportsGeminiWire) return false
+  if (inboundProtocol !== 'openai-responses' && inboundProtocol !== 'openai-chat') return false
+  if (isGeminiDedicatedImageModel(resolved?.upstreamModel) || isGeminiDedicatedImageModel(resolved?.publicId)) {
+    return true
+  }
+  if (
+    Array.isArray(passthroughInput?.tools) &&
+    passthroughInput.tools.some((t) => t && typeof t === 'object' && t.type === 'image_generation')
+  ) {
+    return true
+  }
+  if (
+    Array.isArray(parsedIr?.generationConfig?.responseModalities) &&
+    parsedIr.generationConfig.responseModalities.some((m) => String(m || '').toUpperCase() === 'IMAGE')
+  ) {
+    return true
   }
   return false
 }
@@ -435,6 +465,7 @@ const FAILURES = {
   gemini_proxy_unavailable: [503, 'The selected Gemini account has no usable proxy.'],
   gemini_proxy_calibration_mismatch: [409, 'Bound Gemini proxy calibration digest mismatch.'],
   gemini_operation_busy: [503, 'Gemini accounts are busy. Retry shortly.'],
+  gemini_maintenance_draining: [503, 'Gemini host is restarting for maintenance; retry shortly.'],
   gemini_turn_state_unavailable: [503, 'Shared turn ownership could not be confirmed.'],
   gemini_cancellation_unconfirmed: [503, 'The previous turn cancellation could not be confirmed.'],
   gemini_waf_required: [503, 'Antigravity requests require prompt sanitization.'],
@@ -542,6 +573,23 @@ export function localSocketResetFailure(error) {
 const DEFAULT_RETRY_DEADLINE_MS = 120_000
 const DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS = 500
 const DEFAULT_SAME_ACCOUNT_RETRY_MAX_HOP_MS = 10_000
+const DEFAULT_MAINTENANCE_RETRY_WINDOW_MS = 18_000
+const DEFAULT_MAINTENANCE_RETRY_DELAYS_MS = Object.freeze([300, 500, 800, 1200, 1500])
+const MAX_MAINTENANCE_RETRIES = 30
+
+function resolveMaintenanceRetryWindowMs(explicitValue) {
+  if (typeof explicitValue === 'number' && Number.isFinite(explicitValue)) {
+    return Math.max(0, Math.min(30_000, Math.round(explicitValue)))
+  }
+  const raw = String(process.env.KIN_GEMINI_MAINTENANCE_RETRY_WINDOW_MS ?? '').trim()
+  if (raw) {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.max(0, Math.min(30_000, Math.round(parsed)))
+    }
+  }
+  return DEFAULT_MAINTENANCE_RETRY_WINDOW_MS
+}
 
 function resolveInferFailureCode(errBody, statusCode) {
   const extracted = extractCragErrorFields(errBody)
@@ -600,6 +648,7 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   if (typeof mapped.retryable === 'boolean') err.retryable = mapped.retryable
   if (typeof mapped.failoverable === 'boolean') err.failoverable = mapped.failoverable
   if (mapped.tripCircuit === false) err.tripCircuit = false
+  if (mapped.maintenanceDraining === true) err.maintenanceDraining = true
   if (mapped.proxyEdgeForbidden || (errCode === 'gemini_proxy_error' && effectiveErrStatus === 403)) {
     err.proxyEdgeForbidden = true
   }
@@ -2038,6 +2087,9 @@ async function consumePassthroughStreamResponse(
           }
           return { kind: 'reasoning', item }
         }
+        if (type === 'image_generation_call') {
+          return { kind: 'image', item }
+        }
         let toolName = ''
         if (type === 'function_call' || type === 'custom_tool_call') {
           toolName = typeof item.name === 'string' ? item.name : ''
@@ -2277,6 +2329,15 @@ async function consumePassthroughStreamResponse(
           pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
+        if (res.kind === 'image') {
+          const hasResult = typeof res.item?.result === 'string' && res.item.result.trim().length > 0
+          if (hasResult) {
+            sawImage = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+          pushDownstreamFrame(frameToSend, { substantive: hasResult })
+          return
+        }
         pushDownstreamFrame(frameToSend)
         return
       }
@@ -2330,6 +2391,15 @@ async function consumePassthroughStreamResponse(
           pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
+        if (res.kind === 'image') {
+          const hasResult = typeof item?.result === 'string' && item.result.trim().length > 0
+          if (hasResult) {
+            sawImage = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+          pushDownstreamFrame(frameToSend, { substantive: hasResult })
+          return
+        }
         let itemHasText = false
         if (item?.type === 'message' && Array.isArray(item.content)) {
           for (const part of item.content) {
@@ -2379,6 +2449,9 @@ async function consumePassthroughStreamResponse(
               }
               let it = res.item
               if (it !== rawIt) respChanged = true
+              if (it?.type === 'image_generation_call' && typeof it.result === 'string' && it.result.trim()) {
+                sawImage = true
+              }
               if (it?.type === 'message' && Array.isArray(it.content)) {
                 if (contentTruncated) {
                   it = {
@@ -3764,6 +3837,8 @@ export function createGeminiScheduler({
   deadSlotReaper = null,
   rateLimitRetryDelayMs = 250,
   sameAccountRetryDelayMs = DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS,
+  maintenanceRetryWindowMs = undefined,
+  maintenanceRetryDelaysMs = DEFAULT_MAINTENANCE_RETRY_DELAYS_MS,
   retryDeadlineMs = DEFAULT_RETRY_DEADLINE_MS,
   streamSilenceGraceMs = STREAM_SILENCE_GRACE_MS,
   thinkingCommitGraceMs: defaultThinkingCommitGraceMs = undefined,
@@ -3777,6 +3852,12 @@ export function createGeminiScheduler({
   let boundLifecycleTracker = lifecycleTracker || null
   let boundSlotRegistry = slotRegistry || null
   let boundDeadSlotReaper = deadSlotReaper || null
+  let maintenanceObservedUntil = 0
+  const effectiveMaintenanceRetryWindowMs = () => resolveMaintenanceRetryWindowMs(maintenanceRetryWindowMs)
+  const effectiveMaintenanceRetryDelaysMs =
+    Array.isArray(maintenanceRetryDelaysMs) && maintenanceRetryDelaysMs.length > 0
+      ? maintenanceRetryDelaysMs
+      : DEFAULT_MAINTENANCE_RETRY_DELAYS_MS
   const resolveSchedulerRuntime = (override = null) =>
     override ||
     boundSchedulerRuntime ||
@@ -5234,6 +5315,9 @@ export function createGeminiScheduler({
       let accountSwitches = 0
       let localBridgeDisconnects = 0
       let localSocketResetRetries = 0
+      let maintenanceWindowStartedAt = null
+      let maintenanceRetries = 0
+      let sawMaintenanceSignal = false
       let activeInfer = null
       let activeLeaseId = null
       let activeCommitted = false
@@ -6006,29 +6090,29 @@ export function createGeminiScheduler({
             lastAuthMethod = authMethod
             const target = authMethod === 'api_key' ? 'gemini' : 'antigravity'
             if (target === 'antigravity') {
-              const keys = [`env:${id}`, `proxy:${proxyId}`]
-              if (turnSessionKey) keys.push(turnSessionKey)
-              if (boundRequestIp) keys.push(`ip:${boundRequestIp}`)
-              const principal = typeof account.email === 'string' ? account.email.trim().toLowerCase() : ''
-              if (principal) keys.push(`principal:${crypto.createHash('sha256').update(principal).digest('hex')}`)
               const wafDisabled =
                 policy.waf_sanitizer.enabled === false ||
                 (promptPolicy?.wafSanitizer ?? promptPolicy?.waf_sanitizer)?.enabled === false
-              if (!wafDisabled) turnLease = await acquireTurn(keys)
-              if (!turnLease) {
+              if (wafDisabled) {
                 admissionDenied = true
-                const code = wafDisabled
-                  ? 'gemini_waf_required'
-                  : turnLease === false
-                    ? 'gemini_operation_busy'
-                    : 'gemini_turn_state_unavailable'
-                const denied = fail(503, code)
+                const denied = fail(503, 'gemini_waf_required')
                 denied.localError = true
-                denied.retryable = !wafDisabled
                 denied.failoverable = false
                 throw denied
               }
-              if (turnLease.signal) {
+              if (turnSessionKey) {
+                turnLease = await acquireTurn([turnSessionKey])
+                if (!turnLease) {
+                  admissionDenied = true
+                  const code = turnLease === false ? 'gemini_operation_busy' : 'gemini_turn_state_unavailable'
+                  const denied = fail(503, code)
+                  denied.localError = true
+                  denied.retryable = true
+                  denied.failoverable = false
+                  throw denied
+                }
+              }
+              if (turnLease?.signal) {
                 turnSignal = signal ? AbortSignal.any([signal, turnLease.signal]) : turnLease.signal
               }
               turnSignal?.throwIfAborted()
@@ -6297,6 +6381,14 @@ export function createGeminiScheduler({
             let outboundBody = null
             let outboundBodyMeta = null
             const passthroughInput = canonicalized?.body || effectiveRawInboundBody
+            const requiresGeminiWireForImageOutput = shouldUseGeminiWireForImageOutput({
+              target,
+              supportsGeminiWire,
+              inboundProtocol,
+              passthroughInput,
+              resolved,
+              parsedIr,
+            })
 
             if (
               target === 'antigravity' &&
@@ -6330,6 +6422,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-responses' &&
               supportsOpenAIResponsesWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
@@ -6359,6 +6452,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-chat' &&
               supportsOpenAIChatWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
@@ -7035,6 +7129,119 @@ export function createGeminiScheduler({
               throw attachAttemptMeta(failure)
             }
 
+            const maintenanceWindowMs = effectiveMaintenanceRetryWindowMs()
+            const explicitMaintenanceFailure = isGeminiMaintenanceRecoveryFailure(failure, failureCode, {
+              allowRestartDisconnect: false,
+            })
+            if (explicitMaintenanceFailure && maintenanceWindowMs > 0) {
+              sawMaintenanceSignal = true
+              maintenanceObservedUntil = Math.max(maintenanceObservedUntil, failedAt + maintenanceWindowMs)
+            }
+            const isTransientSocketRestart =
+              TRANSIENT_HOST_CONNECT_CODES.has(failure?.rawSocketCode) ||
+              failureCode === 'gemini_host_socket_missing' ||
+              failureCode === 'gemini_host_socket_refused'
+            const isMaintenanceFailure =
+              explicitMaintenanceFailure ||
+              (isTransientSocketRestart && maintenanceWindowMs > 0) ||
+              ((sawMaintenanceSignal || maintenanceObservedUntil > failedAt) &&
+                isGeminiMaintenanceRecoveryFailure(failure, failureCode, { allowRestartDisconnect: true }))
+
+            if (isMaintenanceFailure) {
+              effectiveDirectClient?.invalidate?.(id)
+              cancellationUnconfirmed = false
+              if (emittedOutput) {
+                try {
+                  attemptsRepoRef?.complete?.(requestId, attempts, {
+                    upstreamStatus: attemptUpstreamStatus,
+                    errorScope: 'stream',
+                    action: 'stop',
+                    cooldownUntil: null,
+                    downstreamCommitted: true,
+                    terminalState: 'failed',
+                    usage: error?.usage || null,
+                    ttftMs: error?.timing?.ttftMs ?? null,
+                    latencyMs: attemptLatencyMs,
+                  })
+                } catch {}
+                attemptRecords.push({
+                  attempt_no: attempts,
+                  account_id: id,
+                  vm_id: vmId,
+                  upstream_model: resolved.upstreamModel,
+                  ...(attemptConversationId ? { conversation_id: attemptConversationId } : {}),
+                  selection_reason: selectionReason,
+                  upstream_status: attemptUpstreamStatus,
+                  error_code: failureCode || 'gemini_maintenance_draining',
+                  action: 'stop',
+                  latency_ms: attemptLatencyMs,
+                })
+                if (activeCommitted && activeLeaseId) {
+                  await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
+                }
+                await releaseActiveLeaseNow({ outcome: 'aborted' })
+                throw attachAttemptMeta(failure)
+              }
+
+              if (maintenanceWindowStartedAt === null) {
+                maintenanceWindowStartedAt = failedAt
+              }
+              const maintenanceDeadline = Math.min(budget.deadline, maintenanceWindowStartedAt + maintenanceWindowMs)
+              const canMaintenanceRetry =
+                maintenanceWindowMs > 0 &&
+                !signal?.aborted &&
+                maintenanceRetries < MAX_MAINTENANCE_RETRIES &&
+                failedAt < maintenanceDeadline
+              const maintenanceAction = canMaintenanceRetry ? 'maintenance_wait_retry' : 'stop'
+              try {
+                attemptsRepoRef?.complete?.(requestId, attempts, {
+                  upstreamStatus: attemptUpstreamStatus ?? 503,
+                  errorScope: 'maintenance',
+                  action: maintenanceAction,
+                  cooldownUntil: null,
+                  downstreamCommitted: false,
+                  terminalState: canMaintenanceRetry ? 'failed_retryable' : 'failed',
+                  usage: error?.usage || null,
+                  ttftMs: error?.timing?.ttftMs ?? null,
+                  latencyMs: attemptLatencyMs,
+                })
+              } catch {}
+              attemptRecords.push({
+                attempt_no: attempts,
+                account_id: id,
+                vm_id: vmId,
+                upstream_model: resolved.upstreamModel,
+                ...(attemptConversationId ? { conversation_id: attemptConversationId } : {}),
+                selection_reason: selectionReason,
+                upstream_status: attemptUpstreamStatus ?? 503,
+                error_code: failureCode || 'gemini_maintenance_draining',
+                action: maintenanceAction,
+                latency_ms: attemptLatencyMs,
+              })
+              lastError = attachAttemptMeta(failure)
+
+              if (!canMaintenanceRetry) {
+                await releaseActiveLeaseNow({ outcome: 'aborted' })
+                throw lastError
+              }
+
+              const delayIdx = Math.min(maintenanceRetries, effectiveMaintenanceRetryDelaysMs.length - 1)
+              const rawDelay = Math.max(0, Math.round(Number(effectiveMaintenanceRetryDelaysMs[delayIdx]) || 0))
+              const waitMs = Math.max(0, Math.min(rawDelay, maintenanceDeadline - now()))
+              maintenanceRetries += 1
+              if (waitMs > 0) {
+                try {
+                  await sleep(waitMs, undefined, signal ? { signal } : undefined)
+                } catch (sleepErr) {
+                  await releaseActiveLeaseNow({ outcome: 'aborted' })
+                  throw attachAttemptMeta(sleepErr)
+                }
+              }
+              attempts = Math.max(0, attempts - 1)
+              await reacquireForSameAccountRetry()
+              continue
+            }
+
             const isLocalToolFailure = isLocalToolContractFailure(failure)
             const isLocalBridgeDisconnect = isLocalBridgeDisconnectFailure(failure, failureCode, attemptUpstreamStatus)
             if (isLocalBridgeDisconnect) localBridgeDisconnects += 1
@@ -7693,7 +7900,7 @@ export function createGeminiScheduler({
     async images({
       kind = 'generations',
       body,
-      model = 'gemini-3.1-flash-image',
+      model = DEFAULT_GEMINI_IMAGE_MODEL,
       requestId = `gem_img_${crypto.randomBytes(12).toString('hex')}`,
       ownerScope = PLATFORM_SCOPE,
       allowedEnvIds = null,
@@ -7758,7 +7965,9 @@ export function createGeminiScheduler({
         const dedicatedImageModel = isGeminiDedicatedImageModel(canonicalImageModel)
         const policyAllowsImageModel =
           isGeminiModelEnabled(activeModelPolicy, effectiveModel) ||
-          (dedicatedImageModel && isGeminiModelEnabled(activeModelPolicy, DEFAULT_GEMINI_IMAGE_MODEL))
+          (dedicatedImageModel &&
+            (isGeminiModelEnabled(activeModelPolicy, DEFAULT_GEMINI_IMAGE_MODEL) ||
+              isGeminiModelEnabled(activeModelPolicy, 'gemini-3.1-flash-image')))
         if (isBlockedUpstreamGeminiModel(effectiveModel) || !policyAllowsImageModel) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${effectiveModel}' is disabled by model policy.`)
         }
@@ -7838,11 +8047,17 @@ export function createGeminiScheduler({
             aliasMap: policyAliasMap,
           })
           if (!resolved && dedicatedImageModel && enabledModels.length > 0) {
-            const baseImgResolved = resolveUpstreamModel(DEFAULT_GEMINI_IMAGE_MODEL, enabledModels, {
-              allowUnprefixedNonGemini: true,
-              catalogIndex: account.catalogIndex,
-              aliasMap: policyAliasMap,
-            })
+            const baseImgResolved =
+              resolveUpstreamModel(DEFAULT_GEMINI_IMAGE_MODEL, enabledModels, {
+                allowUnprefixedNonGemini: true,
+                catalogIndex: account.catalogIndex,
+                aliasMap: policyAliasMap,
+              }) ||
+              resolveUpstreamModel('gemini-3.1-flash-image', enabledModels, {
+                allowUnprefixedNonGemini: true,
+                catalogIndex: account.catalogIndex,
+                aliasMap: policyAliasMap,
+              })
             if (baseImgResolved) {
               resolved = {
                 ...baseImgResolved,
@@ -7977,6 +8192,25 @@ export function createGeminiScheduler({
               signal,
             })
             if (outcome.ok) {
+              const hasImageData =
+                Array.isArray(outcome.body?.data) &&
+                outcome.body.data.some(
+                  (row) =>
+                    row &&
+                    typeof row === 'object' &&
+                    ((typeof row.b64_json === 'string' && row.b64_json.trim().length > 0) ||
+                      (typeof row.url === 'string' && row.url.trim().length > 0)),
+                )
+              if (!hasImageData) {
+                const emptyErr = fail(
+                  502,
+                  'gemini_inference_invalid_output',
+                  'Gemini image upstream returned empty data.',
+                )
+                emptyErr.failoverable = true
+                lastUpstreamStatus = 502
+                throw emptyErr
+              }
               lastUpstreamStatus = outcome.status || 200
               await releaseLeaseSafe({ outcome: 'ok' })
               recordAccountUsage(apiKeyRecord, resolved.upstreamModel || effectiveModel, outcome.body?.usage || {}, {
@@ -8001,17 +8235,19 @@ export function createGeminiScheduler({
           } catch (err) {
             lastError = err
             const aborted = Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+            let attemptStatus = null
+            let classifiedPolicy = null
             if (aborted) {
               await releaseLeaseSafe({ outcome: 'aborted' })
             } else {
-              const attemptStatus = Number.isInteger(err?.upstreamStatus)
+              attemptStatus = Number.isInteger(err?.upstreamStatus)
                 ? err.upstreamStatus
                 : Number.isInteger(lastUpstreamStatus)
                   ? lastUpstreamStatus
                   : Number.isInteger(err?.status)
                     ? err.status
                     : null
-              const classifiedPolicy = classifyGeminiFailure(err, {
+              classifiedPolicy = classifyGeminiFailure(err, {
                 attemptUpstreamStatus: attemptStatus,
                 committed: false,
                 model: resolved.publicId,
@@ -8034,12 +8270,28 @@ export function createGeminiScheduler({
                 ...(failureReport.cooldown_scope ? { cooldown_scope: failureReport.cooldown_scope } : {}),
               })
             }
+            const failureCode = String(err?.code || 'gemini_inference_failed')
+            const isIndividualQuota429 = isIndividualQuotaReachedFailure(err)
+            const isUpstream429FailoverBlocked =
+              !err?.localError &&
+              !isIndividualQuota429 &&
+              (attemptStatus === 429 || failureCode === 'gemini_quota_exhausted')
+            const explicitFailoverAllowed =
+              !isUpstream429FailoverBlocked && (err?.failoverable === true || isIndividualQuota429)
+            const explicitFailoverBlocked =
+              isUpstream429FailoverBlocked ||
+              err?.failoverable === false ||
+              classifiedPolicy?.failoverable === false ||
+              isGeminiContextOverflowFailure(err) ||
+              err?.workerCode === 'acp_builtin_tool_denied' ||
+              err?.workerCode === 'partial_output_nonretryable' ||
+              (!explicitFailoverAllowed && (attemptStatus === 400 || attemptStatus === 413 || attemptStatus === 422))
             const canFailover =
-              !signal?.aborted &&
-              err?.failoverable !== false &&
-              err?.localError !== true &&
-              !NON_RETRYABLE_GEMINI_CODES.has(err?.code) &&
-              (err?.status >= 500 || err?.failoverable === true)
+              !aborted &&
+              !explicitFailoverBlocked &&
+              err?.contentRejected !== true &&
+              (explicitFailoverAllowed || shouldContinue(classifiedPolicy) || FAILOVER_ERRORS.has(failureCode)) &&
+              (explicitFailoverAllowed || !NON_RETRYABLE_GEMINI_CODES.has(failureCode))
             if (canFailover && attempts < maxTries) {
               excludedNodeKeys.add(formatNodeKey('gemini_env', id))
               continue

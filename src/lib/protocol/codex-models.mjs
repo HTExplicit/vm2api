@@ -30,7 +30,7 @@ export const CODEX_OAUTH_SCOPE = 'openid profile email offline_access api.connec
 export const CODEX_OAUTH_ORIGINATOR = 'Codex Desktop'
 // This is the version embedded in the shipped kernel. Catalog discovery uses
 // the separately resolved official Codex client version below.
-export const CODEX_APP_VERSION = '0.177.3'
+export const CODEX_APP_VERSION = '0.180.0'
 // The model endpoint validates that Originator matches the User-Agent prefix.
 // OAuth still uses CODEX_OAUTH_ORIGINATOR (the desktop login surface), while
 // catalog requests use the resolved catalog client identity below.
@@ -39,7 +39,7 @@ export const CODEX_USER_AGENT = `${CODEX_CATALOG_ORIGINATOR}/${CODEX_APP_VERSION
 export const CODEX_CATALOG_VERSION_URL = 'https://registry.npmjs.org/@openai%2fcodex/latest'
 export const CODEX_CATALOG_VERSION_TTL_MS = 6 * 60 * 60 * 1000
 export const CODEX_CATALOG_VERSION_CACHE_FILE = 'codex-catalog-client.json'
-export const CODEX_CATALOG_DEFAULT_VERSION = '0.177.3'
+export const CODEX_CATALOG_DEFAULT_VERSION = '0.180.0'
 
 const SEMVER_RE = /^\d+\.\d+\.\d+$/
 
@@ -188,7 +188,10 @@ export function sanitizeCodexCatalogMetadata(row = {}, { siwc = false } = {}) {
   if (['tokens', 'bytes'].includes(row.truncation_policy?.mode) && positiveInt(row.truncation_policy.limit)) {
     out.truncation_policy = { mode: row.truncation_policy.mode, limit: row.truncation_policy.limit }
   }
-  for (const key of ['supports_search_tool', 'supports_parallel_tool_calls', 'supported_in_api', 'support_verbosity']) {
+  for (const key of [
+    'supports_search_tool', 'supports_parallel_tool_calls', 'supports_reasoning_effort_updates',
+    'supported_in_api', 'support_verbosity',
+  ]) {
     put(key, typeof row[key] === 'boolean' ? row[key] : undefined)
   }
   return out

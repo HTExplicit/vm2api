@@ -223,3 +223,59 @@ test('Persistent is a version-gated mode with account-scoped instructions and a 
   }
   assert.equal(format([other]).model_messages, undefined)
 })
+
+test('effort updates require explicit support from every eligible binding, including aliases', async (t) => {
+  const { sanitizeCodexCatalogMetadata } = await import('../../src/lib/protocol/codex-models.mjs')
+  t.after(resetGptModelPolicy)
+  const flag = 'supports_reasoning_effort_updates'
+  const native = (value) => ({ ...ordinary, nativePersistentModels: [entry(base, [ultra], { [flag]: value })] })
+  const bound = (value) => ({
+    ...siwc,
+    codex_siwc: { enabled: true, models: [entry(base, [ultra], sanitizeCodexCatalogMetadata({ [flag]: value }, { siwc: true }))] },
+  })
+  syncGptIdsIntoPolicy([{ id: base, catalog: { [flag]: true, service_tiers: [ultra] } }])
+  const menu = { data: [{ id: base, family: 'codex' }, ...list.data] }
+  const render = (slots, apiModelIds) => codexClientCatalog(menu, { slots, apiModelIds, clientVersion: '0.177.3' }).models
+  for (const value of [true, false, 'true', 1, null, undefined]) {
+    const clean = sanitizeCodexCatalogMetadata({ [flag]: value })
+    assert.deepEqual(clean, typeof value === 'boolean' ? { [flag]: value } : {})
+    assert.equal(render([bound(value)])[0][flag], value === true)
+  }
+  assert.deepEqual(render([native(true), bound(true)]).map((row) => row[flag]), [true, true])
+  assert.deepEqual(render([bound(true)], new Set([base])).map((row) => row[flag]), [false, true])
+  for (const slots of [[native(true), native(false)], [bound(true), native(false)], [native(true), bound(null)]]) {
+    assert.equal(render(slots)[0][flag], false)
+    assert.equal(render(slots.reverse())[0][flag], false)
+  }
+  const limited = bound(false)
+  limited.codex_siwc.models[0].catalog.service_tiers = []
+  assert.deepEqual(render([limited, bound(true)]).map((row) => row[flag]), [false, true])
+  assert.equal(render([ordinary])[0][flag], false)
+  assert.equal(render([bound(true)])[0].supported_reasoning_levels.some((l) => l.effort === 'persistent'), false)
+})
+
+test('large catalogs omit duplicated upstream instruction templates while preserving Persistent budgets', async () => {
+  const { sanitizeCodexCatalogMetadata } = await import('../../src/lib/protocol/codex-models.mjs')
+  const template = 'abc '.repeat(8192)
+  const messages = {
+    persistent_instructions: 'continue',
+    persistent_turn_budget: { budget_seconds: 86400, deadline_template: '{{ deadline }}', instructions: 'clock' },
+  }
+  const raw = {
+    base_instructions: template, model_messages: { ...messages, instructions_template: template },
+    default_reasoning_level: 'persistent', supports_reasoning_effort_updates: true,
+    supported_reasoning_levels: ['persistent', 'ultra', 'high'].map((effort) => ({ effort })),
+  }
+  const data = Array.from({ length: 32 }, (_, i) => ({ id: 'gpt-6.' + i + '-astra', family: 'codex' }))
+  const models = data.map(({ id }) => entry(id, [], sanitizeCodexCatalogMetadata(raw)))
+  const slot = { ...siwc, codex_siwc: { enabled: true, models } }
+  assert.ok(Buffer.byteLength(JSON.stringify(data.map(() => raw))) > 1024 * 1024)
+  const payload = codexClientCatalog({ data }, { slots: [slot], clientVersion: '0.177.0' })
+  assert.equal(payload.models.length, data.length)
+  assert.ok(Buffer.byteLength(JSON.stringify(payload)) < 1024 * 1024)
+  for (const row of payload.models) {
+    assert.equal(row.default_reasoning_level, 'high')
+    assert.deepEqual(row.model_messages, messages)
+    assert.equal(row.supports_reasoning_effort_updates, true)
+  }
+})

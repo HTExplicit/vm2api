@@ -49,10 +49,10 @@ test('migration prefixes stay distinct across released, local and future numeric
   assert.throws(() => listPgMigrationFiles(dir), /duplicate pg migration version prefix/)
 })
 
-test('apply once from empty, 041 or 041p06, preserve existing data and checksums, reject tampering', async (t) => {
+test('apply once from empty, 041, 041p06 or 041p07, preserve existing data and checksums, reject tampering', async (t) => {
   const prior = [...released, ...branch.slice(0, -1)]
   const expected = files.map((name) => ({ version: version(name), name, checksum: checksums(name) }))
-  for (const installed of [[], released, prior]) {
+  for (const installed of [[], released, prior, [...released, ...branch]]) {
     await withPgTestSchema(
       async (schemaUrl) => {
         const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
@@ -71,6 +71,10 @@ test('apply once from empty, 041 or 041p06, preserve existing data and checksums
           }
           assert.deepEqual(await applyPgMigrations(pool), files.slice(installed.length))
           const after = await ledger()
+          assert.deepEqual(after.slice(-3).map((r) => r.version), ['042', '043', '044'])
+          const overload = await pool.query(`SELECT indisvalid, indisready FROM pg_index
+            WHERE indexrelid = to_regclass('idx_request_attempt_codex_overload_end')`)
+          assert.deepEqual(overload.rows, [{ indisvalid: true, indisready: true }])
           const index = await pool.query(`SELECT indisvalid, indisready, pg_get_expr(indpred, indrelid) AS predicate
           FROM pg_index WHERE indexrelid = to_regclass('idx_usage_logs_preheader_created')`)
           assert.equal(index.rowCount, 1)

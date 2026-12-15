@@ -166,12 +166,12 @@ jobs:
         with:
           go-version: '1.26.x'
           cache-dependency-path: worker/go.sum
-      - uses: dtolnay/rust-toolchain@1.86.0
+      - uses: dtolnay/rust-toolchain@1.98.0
         if: needs.changes.outputs.backend == 'true'
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.backend == 'true'
         env:
-          RUSTUP_TOOLCHAIN: '1.86.0'
+          RUSTUP_TOOLCHAIN: '1.98.0'
         with:
           workspaces: scheduler
       - name: pinned payload
@@ -223,9 +223,9 @@ jobs:
             (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
           fi
           # Fork session-home regression always spawns the real scheduler.
-          (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --locked --bin kin-scheduler && mkdir -p ../bin && cp target/debug/kin-scheduler ../bin/kin-scheduler)
+          (cd scheduler && RUSTUP_TOOLCHAIN=1.98.0 cargo build --locked --bin kin-scheduler && mkdir -p ../bin && cp target/debug/kin-scheduler ../bin/kin-scheduler)
           if [ "$FULL" = true ] || jq -e 'any(.[]; . == "test/unit/scheduler-client.test.mjs" or . == "test/unit/rust-kernel-health.test.mjs")' <<< "$CHANGED_TESTS" >/dev/null; then
-            (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --locked --bin kin-gateway && cp target/debug/kin-gateway ../bin/kin-gateway)
+            (cd scheduler && RUSTUP_TOOLCHAIN=1.98.0 cargo build --locked --bin kin-gateway && cp target/debug/kin-gateway ../bin/kin-gateway)
           fi
           if [ "$FULL" = true ]; then
             # Four workers for the four vCPUs a standard runner has. The suite is
@@ -254,7 +254,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -266,18 +266,18 @@ jobs:
         run: |
           git fetch --no-tags origin "$BASE_REF"
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@1.86.0
+      - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         env:
-          RUSTUP_TOOLCHAIN: '1.86.0'
+          RUSTUP_TOOLCHAIN: '1.98.0'
         with:
           workspaces: scheduler
       - name: Rust workspace checks & build
         working-directory: scheduler
         env:
-          RUSTUP_TOOLCHAIN: '1.86.0'
+          RUSTUP_TOOLCHAIN: '1.98.0'
           FULL: ${{ inputs.full }}
         run: |
           cargo fmt --check

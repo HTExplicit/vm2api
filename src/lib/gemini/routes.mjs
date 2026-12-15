@@ -1,6 +1,7 @@
 import { GEMINI_HOST_MAX_RESPONSE_BYTES, TRANSIENT_HOST_CONNECT_CODES, withHostConnectRetry } from './host-client.mjs'
 import { summarizeGeminiQuota } from './quota-admission.mjs'
 import { resolveThinkingCommitGraceMs } from './scheduler.mjs'
+import { attributeGeminiSaturation } from '../pool/saturation.mjs'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -32,6 +33,7 @@ import {
   buildGeminiRequest,
   buildThinkingConfig,
   createGeminiProtocolStreamEncoder,
+  detectGeminiInboundBodyProtocol,
   formatGeminiProtocolError,
   formatGeminiProtocolStreamError,
   hasCompactHeader,
@@ -150,6 +152,7 @@ import {
   isGeminiNonBan429Code,
   refusalPreview,
   refusalSessionId,
+  requestTrustsInboundDevice,
   resolveAuditSessionIdentity,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
@@ -281,6 +284,7 @@ const RUN_ERRORS = {
     503,
     'CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 → Gemini 维护」检查载荷与宿主服务',
   ],
+  gemini_maintenance_draining: [503, 'Gemini 宿主服务正在维护重启，请稍后重试'],
   gemini_native_config_invalid: [
     503,
     'CRAGGemini 拒绝了当前运行配置（版本或字段不兼容），请前往「设置 → Gemini 维护」对齐宿主脚本与签名载荷版本后重试',
@@ -351,7 +355,7 @@ const HOST_ERRORS = {
   gemini_computer_create_failed: [503, '原生电脑指纹创建失败，请检查 kin-computer 依赖与目录权限'],
   gemini_invalid_concurrency: [400, '并发数必须为 1 到 64 的整数'],
   gemini_proxy_calibration_mismatch: [409, '绑定代理校验摘要不匹配，请重新校准代理'],
-  gemini_proxy_seat_taken: [409, '这条代理的 Gemini 席位已满，请换一条有空位的代理'],
+  gemini_proxy_seat_taken: [409, '这条代理的 Gemini 环境名额已满，请换一条有空位的代理'],
   gemini_run_not_found: [404, '测试会话不存在或已过期'],
   gemini_loopback_unavailable: [503, '网关回环测试通道未就绪，禁止绕过系统直连宿主测试'],
   gemini_proxy_probe_failed: [502, '无法通过绑定代理连接 Gemini'],
@@ -1223,7 +1227,6 @@ function resolveEffectiveMaxConcurrency(value, liveNode) {
   const liveRaw = Number(liveNode?.max_concurrency)
   const liveMax = Number.isSafeInteger(liveRaw) && liveRaw > 0 ? liveRaw : null
   if (configured == null && liveMax == null) return null
-  if (value?.auth_method !== 'api_key') return 1
   return liveMax ?? configured
 }
 
@@ -1593,10 +1596,11 @@ function environmentView(
     null
   const restrictReasons = new Set()
   if (availabilityState === 'available') {
-    if (Array.isArray(liveNode?.restrict_reasons)) {
-      for (const r of liveNode.restrict_reasons) {
-        if (r) restrictReasons.add(String(r))
-      }
+    for (const r of attributeGeminiSaturation(liveNode?.restrict_reasons, {
+      inflight: resolvedInflight,
+      maxConcurrency: effectiveMaxConc,
+    })) {
+      if (r) restrictReasons.add(String(r))
     }
     if (quotaStatus.state === 'exhausted') {
       restrictReasons.add('quota_gate_reached')
@@ -1604,9 +1608,6 @@ function environmentView(
     if (restriction && !restriction.permanent) {
       const r = String(restriction.reason || '').toLowerCase()
       restrictReasons.add(r.includes('quota') ? 'quota_gate_reached' : 'rate_limited_429')
-    }
-    if (effectiveMaxConc != null && resolvedInflight != null && resolvedInflight >= effectiveMaxConc) {
-      restrictReasons.add('seats_full')
     }
   }
   const restricted = availabilityState === 'available' && (Boolean(liveNode?.restricted) || restrictReasons.size > 0)
@@ -2230,7 +2231,7 @@ async function recoverGeminiEligibility(env, check, observation, runtime, slotPr
   const { id, proxyId, proxyUrl, egressOptions, callHost, checkStartedAtMs, pool, ownerUserId } = check
   const proof = confirmedGeminiEligibility(env, checkStartedAtMs)
   if (!proof || !env.inference_binding || !Array.isArray(env.models)) return false
-  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image'))
+  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image') && !m.includes('nano-banana'))
   if (!model) return false
   const report = await observation
   const verdict = report?.verdict
@@ -4510,6 +4511,11 @@ export function createGeminiPanelHandler({
     const fail = (status, code, message = code, extra = null) =>
       json(res, status, { ok: false, error: { code, message, ...(extra || {}) } })
     res.setHeader('Cache-Control', 'no-store')
+    // kin-gateway serves Google AI Plan panel routes before they reach Node. Without the gateway
+    // (default install), report the transport as unsupported so the panel hides it instead of 404ing.
+    if (req.method === 'GET' && pathname === `${PANEL_PATH}/google-ai-plan/status`) {
+      return ok({ runtime: 'node', supported: false })
+    }
     if (pathname === `${PANEL_PATH}/maintenance` || pathname.startsWith(`${PANEL_PATH}/maintenance/`)) {
       return maintenance(req, res, pathname)
     }
@@ -8702,7 +8708,7 @@ export function createGeminiPublicHandler({
         return respondJson(status, protocolErrorBody(protocol, status, code, msg, error?.details))
       }
     } else {
-      requested = geminiTurnFromBody(body, protocol, modelFromPath)
+      requested = geminiTurnFromBody(body, detectGeminiInboundBodyProtocol(protocol, body), modelFromPath)
       if (!requested) {
         const status = 400
         logBag.error_code = 'gemini_unsupported_turn'
@@ -8891,6 +8897,7 @@ export function createGeminiPublicHandler({
       body,
       headers: req.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     })
     const explicitGeminiIdentity =
       !baseGeminiIdentity.sessionId && stickyHeader
@@ -9392,7 +9399,7 @@ export function createGeminiPublicHandler({
       headers: req.headers,
       poolId: poolAccess.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
-      requestedModel: requested?.model || '',
+      requestedModel: targetModel || requested?.model || '',
     })
     // Requests rejected before dispatch keep the inbound identity; dispatch replaces it
     // when a tool continuation resumes another scheduler session.
@@ -9680,19 +9687,28 @@ export function createGeminiPublicHandler({
       }
     }
     const codexStyleKey = stickyRouter?.extractPoolKey?.(req, body, { platform: 'gemini' }) || null
+    const isExplicitCodexStyleKey = Boolean(codexStyleKey && !/:ch:/.test(codexStyleKey))
     const previousResponseId =
       !isCompactTurn && typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()
         ? body.previous_response_id.trim()
         : null
     const passthroughHeaders = extractCodexPassthroughHeaders(req.headers)
-    const stickySeed = stickyHeader || previousResponseId || deriveFirstUserFingerprint() || ''
+    const derivedIdentitySeed =
+      inboundIdentity?.sessionId &&
+      typeof inboundIdentity?.sessionSource === 'string' &&
+      inboundIdentity.sessionSource !== 'generated_random' &&
+      !inboundIdentity.isEphemeralProbe
+        ? `sid:${inboundIdentity.sessionId}`
+        : ''
+    const stickySeed = stickyHeader || previousResponseId || derivedIdentitySeed || deriveFirstUserFingerprint() || ''
     const stickyKey =
-      codexStyleKey || (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
+      (isExplicitCodexStyleKey ? codexStyleKey : null) ||
+      (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
     const hasExplicitSessionSeed = Boolean(
       stickyHeader ||
         previousResponseId ||
         parsed?.conversationId ||
-        codexStyleKey ||
+        isExplicitCodexStyleKey ||
         (typeof body?.prompt_cache_key === 'string' && body.prompt_cache_key.trim()),
     )
     const hasClientTools = Boolean(
@@ -9717,12 +9733,25 @@ export function createGeminiPublicHandler({
       )
       const builtTargetBodies = new Map()
       let lastIrPrefixCommit = null
+      const schedulerInboundProtocol = detectGeminiInboundBodyProtocol(protocol, effectiveRawBody)
+      const schedulerRawBody =
+        schedulerInboundProtocol !== protocol &&
+        effectiveRawBody &&
+        typeof effectiveRawBody === 'object' &&
+        !Array.isArray(effectiveRawBody)
+          ? (() => {
+              const cloned = { ...effectiveRawBody }
+              delete cloned.contents
+              if (!cloned.model && parsed?.model) cloned.model = parsed.model
+              return cloned
+            })()
+          : effectiveRawBody
       const turn = await scheduler.stream({
         model: parsed.model,
         requestedEffort,
         thinkingDisabled,
-        inboundProtocol: protocol,
-        rawInboundBody: effectiveRawBody,
+        inboundProtocol: schedulerInboundProtocol,
+        rawInboundBody: schedulerRawBody,
         parsedIr: parsed,
         inboundHeaders: req.headers,
         sessionEphemeral,

@@ -786,7 +786,11 @@ export class VmTestScheduleRunner {
       const vmId = key.slice(VM_TEST_SCHEDULE_PREFIX.length)
       const raw = all[key]
       if (!raw || raw.enabled !== true || raw.auto_renew !== true) continue
-      if (!this._vm(vmId)) continue
+      // A previous slot may have awaited I/O while this plan was edited or disabled.
+      if (!this.started) return
+      if (this.running.has(vmId)) continue
+      const plan = this._stored(vmId)
+      if (!plan?.enabled || plan.mode !== 'preheat' || !plan.auto_renew || plan.revision !== String(raw.revision || '')) continue
       const episode = this._renewEpisodeKey(vmId)
       if (!episode?.key) continue
       if (this._isRenewEpisodeClaimed(vmId, episode.key)) continue
@@ -797,8 +801,7 @@ export class VmTestScheduleRunner {
         this._maybeRecordRenewGateSkip(vmId, gate.reason || 'gate_blocked')
         continue
       }
-      if (!this._tryClaimRenew(vmId, episode.key)) continue
-      await this._run(vmId, { autoRenew: true, preheatGateChecked: true })
+      await this._run(vmId, { autoRenew: true, preheatGateChecked: true, episodeKey: episode.key, revision: plan.revision })
     }
   }
 
@@ -829,7 +832,7 @@ export class VmTestScheduleRunner {
     this.jobs.set(vmId, job)
   }
 
-  async _run(vmId, { autoRenew = false, preheatGateChecked = false } = {}) {
+  async _run(vmId, { autoRenew = false, preheatGateChecked = false, episodeKey, revision } = {}) {
     if (!this.started || this.running.has(vmId)) return
     if (!this._vm(vmId)) {
       this.remove(vmId)
@@ -847,6 +850,8 @@ export class VmTestScheduleRunner {
         return
       }
     }
+    if (autoRenew && (schedule.mode !== 'preheat' || !schedule.auto_renew || schedule.revision !== revision ||
+      !episodeKey || !this._tryClaimRenew(vmId, episodeKey))) return
     this.running.add(vmId)
     let result
     try {

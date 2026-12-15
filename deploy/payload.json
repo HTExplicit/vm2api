@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.12-codex-kernel-0.5.9",
-  "crag_release": "payload-2026.12.13-crag-6.0.23",
+  "crag_release": "payload-2026.12.14-crag-6.0.24",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -127,77 +127,77 @@
       "asset": "kin-kernel-crag",
       "size": 9734168,
       "sha256": "5764a186e3778278a8733ecaf924211070968def7c6648c6f6ecf3b76120a537",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/kernels/v2/amd64/LICENSES.txt",
       "asset": "crag-v2-amd64-LICENSES.txt",
       "size": 534,
       "sha256": "eb012881d440f58c9c970b3b9ed07ff4824c25b79d76d68708a02f63cfa8148b",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/kernels/v2/amd64/claude-code-2.1.337/LICENSE.md",
       "asset": "crag-v2-amd64-claude-code-2.1.337-LICENSE.md",
       "size": 147,
       "sha256": "8ce94b9478bb9868f9641f818e06cd722fbe55d4c22e2d2ed11971b20146173a",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/kernels/v2/amd64/claude-code-2.1.337/claude",
       "asset": "crag-v2-amd64-claude-code-2.1.337-claude",
       "size": 428306920,
       "sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-license-public.pem",
       "asset": "crag-v2-amd64-crag-license-public.pem",
       "size": 113,
       "sha256": "a38372fb87af66678f7823538f2cf8b9fa7e0f3cbefcd612a4d5c47ebef10126",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.23-crag-v2",
-      "size": 824496,
-      "sha256": "dc6bf43c62fb01e32769e44f03225617e2fee53ecf0986433b22d53a1f2d9d2e",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "asset": "crag-v2-amd64-v6.0.24-crag-v2",
+      "size": 824512,
+      "sha256": "376a7d445fe6540b36b3d91fd7950101b9f84b473c1c61c3d8bbb88c2e09348a",
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.23-crag-v2.payload.enc",
-      "size": 9633468,
-      "sha256": "5f1aaa22fa123a3015a44d7f5e4826272224bece0e3f0a227197eb5922c66dfc",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "asset": "crag-v2-amd64-v6.0.24-crag-v2.payload.enc",
+      "size": 9635964,
+      "sha256": "723519d5fed5bb4c81d9b9e426f7b52d546fda2dff500d9167b2372c60af68f4",
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
       "asset": "crag-v2-amd64-kernel.json.example",
       "size": 1255,
       "sha256": "e9c27b490d4e06a6b340ade96ae2fea2bb57ed14fa6f9c7e7601f446d005bc13",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.23-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.24-manifest.json",
       "size": 3311,
-      "sha256": "b91e4ace59b1e77f08d724157ef99a9f1bb67bfabb864689e95b79c06d9a325b",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "sha256": "a3b21b1aeffc57d249ef750908721705e4022a2bb70e4e4110790d0d3adbbf25",
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
       "asset": "crag-v2-amd64-unpack-note.md",
       "size": 78,
       "sha256": "a1abd6a9affcecf3e53b0a1d5678bfc5f26f8e4d1e89afb9f47c5f80de86805b",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "release": "payload-2026.12.14-crag-6.0.24"
     },
     {
       "path": "share/crag/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204047981,
-      "sha256": "9b9f001bf1b559867c45021156b4b16dbe06fe468e57af7203d375134c193386",
-      "release": "payload-2026.12.13-crag-6.0.23"
+      "size": 204050447,
+      "sha256": "e53161c62e9748df438c1a20394689698929186b93382fb7f29c198d158bdaca",
+      "release": "payload-2026.12.14-crag-6.0.24"
     }
   ]
 }

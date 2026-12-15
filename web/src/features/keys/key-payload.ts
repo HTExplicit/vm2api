@@ -17,6 +17,8 @@ export type KeyLimitsDraft = {
   owner_id?: string | null
   allowed_endpoints?: string[]
   allowed_gemini_envs?: string[]
+  /** 入站 device_id 信任边界：untrusted = 中转 Key，不参与设备封禁（仅管理员可配）。 */
+  device_id_trust?: 'trusted' | 'untrusted'
   pool_binding_mode?: PoolBindingMode
   default_pool_id?: string
   allowed_pool_ids?: string[]
@@ -83,6 +85,7 @@ export function keyDraft(
     ...(initial
       ? { permission_tier: initial.permission_tier, owner_id: initial.owner_id }
       : {}),
+    ...(hasPools ? { device_id_trust: initial?.device_id_trust ?? 'trusted' } : {}),
     max_concurrency: Number(initial?.max_concurrency ?? 20),
     quota_requests: Number(initial?.quota_requests ?? 0),
     quota_usd: Number(initial?.quota_usd ?? 0),
@@ -189,6 +192,10 @@ export function keyLimitsPayload(
   }
   if (isAdmin && draft.allowed_gemini_envs !== undefined) {
     body.allowed_gemini_envs = dedupeIds(draft.allowed_gemini_envs)
+  }
+  if (isAdmin && draft.device_id_trust !== undefined) {
+    body.device_id_trust =
+      draft.device_id_trust === 'untrusted' ? 'untrusted' : 'trusted'
   }
 
   if (
