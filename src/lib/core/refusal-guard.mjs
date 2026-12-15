@@ -1719,10 +1719,10 @@ function refusalBlockSuffix(match, policy = null) {
     if (session || expiresAt || (match.row?.identity_value && match.row.identity_value !== match.row.device_id)) {
       if (session) {
         const resolved = resolveSessionBlockCopy({ reason: ban, expiresAt, policy })
-      return {
+        return {
           message: resolved.message,
-        standalone: true,
-        details: {
+          standalone: true,
+          details: {
             reason: 'session',
             ban_reason: ban,
             session_block_scenario: resolved.scenario,

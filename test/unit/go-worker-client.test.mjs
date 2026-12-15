@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -1753,56 +1754,68 @@ unixTest('connection failure is observed before kernel headers', async () => {
   assert.equal(result.failureDiagnostics.lastEventType, null)
 })
 
-unixTest('a reset after empty Responses items uses the existing same-account retry', async () => {
+unixTest('8bccee807 af2268ac2 a reset after empty Responses items uses the existing same-account retry', async () => {
   const largeInput = '你好🧪'.repeat(40_000)
-  for (const [item, input] of [
-    [{ type: 'message', content: [] }, 'hi'],
-    [{ type: 'reasoning', summary: [] }, 'hi'],
-    [{ type: 'reasoning', summary: [] }, largeInput],
-  ]) {
-    let requests = 0
-    const fx = await fixture(async (req, res) => {
-      res.shouldKeepAlive = false
-      const chunks = []
-      for await (const chunk of req) chunks.push(chunk)
-      assert.equal(JSON.parse(Buffer.concat(chunks)).body.input, input)
-      requests++
-      res.setHeader('content-type', 'text/event-stream')
-      if (requests === 1) {
-        writeData(res, { type: 'response.created', response: { id: 'resp_failed' } })
-        writeData(res, { type: 'response.output_item.added', item })
-        setTimeout(() => res.destroy(), 20)
-      } else {
-        writeData(res, { type: 'response.output_text.delta', delta: 'recovered' })
-        writeData(res, { type: 'response.completed', response: { id: 'resp_recovered', status: 'completed' } })
-        res.end()
-      }
-    })
-    try {
-      const lines = []
-      let commits = 0
-      const result = await runCodexKernelHop({
-        hop: streamGoWorker,
-        args: {
-          exec: fx.exec,
-          envelope: { body: { model: 'gpt-5.4', input }, stream: true },
-          requestPath: '/internal/v1/codex/responses',
-          onCommit: () => commits++,
-        },
-        onEvent: (line) => lines.push(line),
+  const message = { type: 'message', content: [] },
+    reasoning = { type: 'reasoning', summary: [] }
+  const check = fc.asyncProperty(
+    fc.constantFrom(message, reasoning),
+    fc.string({ minLength: 1, maxLength: 180 }),
+    async (item, input) => {
+      let requests = 0
+      const fx = await fixture(async (req, res) => {
+        res.shouldKeepAlive = false
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        assert.equal(JSON.parse(Buffer.concat(chunks)).body.input, input)
+        assert.equal(req.url, '/internal/v1/codex/responses')
+        requests++
+        res.setHeader('content-type', 'text/event-stream')
+        if (requests === 1) {
+          writeData(res, { type: 'response.created', response: { id: 'resp_failed' } })
+          writeData(res, { type: 'response.output_item.added', item })
+          setTimeout(() => res.destroy(), 20)
+        } else {
+          writeData(res, { type: 'response.output_text.delta', delta: 'recovered' })
+          writeData(res, { type: 'response.completed', response: { id: 'resp_recovered', status: 'completed' } })
+          res.end()
+        }
       })
-      assert.equal(requests, 2)
-      assert.equal(commits, 1)
-      assert.equal(result.ok, true)
-      assert.equal(result.transport_retried, true)
-      if (input === largeInput) assert.ok(inferenceCodec.slots.size > 0)
-      assert.equal(lines.filter((line) => line.includes('response.output_text.delta')).length, 1)
-      assert.match(lines.join('\n'), /recovered/)
-      assert.doesNotMatch(lines.join('\n'), /resp_failed/)
-    } finally {
-      await fx.close()
-    }
-  }
+      try {
+        const lines = []
+        let commits = 0
+        const result = await runCodexKernelHop({
+          hop: streamGoWorker,
+          args: {
+            exec: fx.exec,
+            envelope: { body: { model: 'gpt-5.4', input }, stream: true },
+            requestPath: '/internal/v1/codex/responses',
+            onCommit: () => commits++,
+          },
+          onEvent: (line) => lines.push(line),
+        })
+        assert.equal(requests, 2)
+        assert.equal(commits, 1)
+        assert.equal(result.ok, true)
+        assert.equal(result.transport_retried, true)
+        if (input === largeInput) assert.ok(inferenceCodec.slots.size > 0)
+        assert.equal(lines.filter((line) => line.includes('response.output_text.delta')).length, 1)
+        assert.match(lines.join('\n'), /recovered/)
+        assert.doesNotMatch(lines.join('\n'), /resp_failed/)
+      } finally {
+        await fx.close()
+      }
+    },
+  )
+  await fc.assert(check, {
+    seed: 8902155,
+    numRuns: 14,
+    examples: [
+      [message, 'hi'],
+      [reasoning, 'hi'],
+      [reasoning, largeInput],
+    ],
+  })
 })
 
 for (const [type, terminal] of [

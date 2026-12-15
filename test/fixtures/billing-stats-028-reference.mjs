@@ -1,5 +1,6 @@
 /**
- * Fixed billing read path from upstream 028 (77b72613c90f2eda0f90165d524d7a247b9d1974).
+ * Independent full-scan billing reference derived from upstream 028 (77b72613).
+ * The PG report canonicalizes slot identities and includes rolling SLA counts.
  * Keep this reference independent of UsageLogsRepo so regression tests need no
  * network or Git history. Only billing helpers and read methods are retained;
  * billingStats always computes a fresh snapshot for cache comparisons.
@@ -10,6 +11,8 @@ import { extraWindowSince, WINDOW_5H_MS, WINDOW_7D_MS } from '../../src/lib/pool
 import { SLA_SUCCESS_PRED, SLA_ERROR_PRED, PROMPT_TOKENS_SQL, TOTAL_TOKENS_SQL, totalTokens } from '../../src/lib/db/repos/usage-log-preds.mjs'
 
 const PRUNED_THROUGH_KEY = 'usage_logs_pruned_through'
+const vmIdentity = `CASE WHEN lower(via) IN ('craggemini', 'gemini_api_key', 'gemini-images')
+  AND vm_id <> '' AND vm_id NOT LIKE 'gemini:%' THEN 'gemini:' || vm_id ELSE NULLIF(vm_id, '') END`
 
 function sumCostBuckets(rows) {
   return {
@@ -105,6 +108,8 @@ export class ReferenceBillingRepo {
       .prepare(`
       SELECT
         COUNT(*) AS requests,
+        COUNT(*) FILTER (WHERE ${SLA_SUCCESS_PRED}) AS success,
+        COUNT(*) FILTER (WHERE ${SLA_ERROR_PRED}) AS errors,
         COALESCE(SUM(input_tokens), 0) AS input_tokens,
         COALESCE(SUM(output_tokens), 0) AS output_tokens,
         COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
@@ -121,6 +126,8 @@ export class ReferenceBillingRepo {
       .get(...params)
     const out = {
       requests: Number(row?.requests || 0),
+      success: Number(row?.success || 0),
+      errors: Number(row?.errors || 0),
       input_tokens: Number(row?.input_tokens || 0),
       output_tokens: Number(row?.output_tokens || 0),
       cache_read_tokens: Number(row?.cache_read_tokens || 0),
@@ -142,7 +149,7 @@ export class ReferenceBillingRepo {
       .prepare(`
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-        vm_id,
+        ${vmIdentity} AS vm_id,
         COUNT(*) AS requests,
         SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END) AS success,
         SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
@@ -158,7 +165,7 @@ export class ReferenceBillingRepo {
         COALESCE(SUM(total_cost), 0) AS total_cost,
         COALESCE(SUM(CASE WHEN pricing_model = '${UNPRICED_MODEL}' AND (${TOTAL_TOKENS_SQL}) > 0 THEN 1 ELSE 0 END), 0) AS unpriced
       FROM usage_logs ${cond}
-      GROUP BY 1, vm_id
+      GROUP BY 1, 2
       ORDER BY total_cost DESC
     `)
       .all(...params)
@@ -215,8 +222,12 @@ export class ReferenceBillingRepo {
       eventsSince = new Date(earliest).toISOString()
     }
     const events = aligned ? this._costEventsSince(eventsSince) : null
-    const fiveById = aligned ? null : new Map(this.costByAccount({ since: fiveHStart }).map((a) => [keyOf(a), a]))
-    const sevenById = aligned ? null : new Map(this.costByAccount({ since: sevenDStart }).map((a) => [keyOf(a), a]))
+    const rollingById = (since) => new Map(this.costByAccount({ since }).map((row) => {
+      const { account_id, vm_id, ...bucket } = row
+      return [keyOf({ account_id, vm_id }), bucket]
+    }))
+    const fiveById = aligned ? null : rollingById(fiveHStart)
+    const sevenById = aligned ? null : rollingById(sevenDStart)
     const eventsByKey = aligned ? groupCostEvents(events) : null
     const accounts = accountsTotal.map((a) => {
       const t = todayById.get(keyOf(a)) || emptyCostBucket()
@@ -225,10 +236,10 @@ export class ReferenceBillingRepo {
       const since7 = aligned ? (extraWindowSince(win?.reset_7d, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)) : null
       const w = aligned
         ? bucketEventsSince(eventsByKey.get(keyOf(a)) || [], since5)
-        : fiveById.get(keyOf(a)) || emptyCostBucket()
+        : fiveById.get(keyOf(a)) || { ...emptyCostBucket(), prompt_tokens: 0, unpriced: 0 }
       const w7 = aligned
         ? bucketEventsSince(eventsByKey.get(keyOf(a)) || [], since7)
-        : sevenById.get(keyOf(a)) || emptyCostBucket()
+        : sevenById.get(keyOf(a)) || { ...emptyCostBucket(), prompt_tokens: 0, unpriced: 0 }
       let window_fable = null
       if (aligned && win?.reset_7d_oi) {
         const sinceFable = extraWindowSince(win.reset_7d_oi, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)
@@ -339,7 +350,7 @@ export class ReferenceBillingRepo {
         `
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-        vm_id,
+        ${vmIdentity} AS vm_id,
         created_at,
         model,
         upstream_model,

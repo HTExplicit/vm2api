@@ -983,6 +983,12 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     req.on('end', () => {
       const rawText = Buffer.concat(chunks).toString('utf8')
       const envelope = rawText ? JSON.parse(rawText) : {}
+      if (req.url.endsWith('/cancel')) {
+        assert.equal(typeof envelope.request_id, 'string')
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ cancelled: true }))
+        return
+      }
       const bodyObj = envelope?.body && typeof envelope.body === 'object' ? envelope.body : envelope
       const wire = String(req.headers['x-craggemini-wire-protocol'] || 'raw')
       udsRequests.push({ headers: { ...req.headers }, wire, envelope, bodyObj })

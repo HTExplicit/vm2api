@@ -1,27 +1,12 @@
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { chromium } from 'playwright-core'
 import { WebSocketServer } from 'ws'
-import { createServer } from '../web/node_modules/vite/dist/node/index.js'
 import { BrowserStream } from '../src/lib/browser/browser-stream.mjs'
 import { createBrowserFixture } from './browser-fixture.mjs'
+import { createUiServer, launchUiBrowser, executablePath } from './ui-smoke-fixture.mjs'
 
 // Exercise the real React dialog, binary frames, WebSocket input and stock Chromium
 // against an offline ordinary form. No account, website or usable proxy.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const executablePath =
-  process.env.UI_BROWSER_EXE ||
-  [
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    '/usr/bin/chromium',
-    '/usr/bin/google-chrome',
-  ].find((candidate) => fs.existsSync(candidate))
-assert.ok(executablePath, 'set UI_BROWSER_EXE to an installed Chromium executable')
-const web = path.join(root, 'web')
 const base = '/api/panel/vms/input-smoke/browser'
 const source = `import React from 'react';
 import {createRoot} from 'react-dom/client';
@@ -39,10 +24,7 @@ try {
   remote = await createBrowserFixture({ executablePath, viewport: { width: 1920, height: 1080 } })
   await remote.page.goto('data:text/html,' + encodeURIComponent(html))
   stream = new BrowserStream({ page: remote.page })
-  vite = await createServer({
-    root: web,
-    configFile: path.join(web, 'vite.config.ts'),
-    server: { host: '127.0.0.1', port: 0 },
+  vite = await createUiServer({
     plugins: [
       {
         name: 'offline-browser-input-smoke',
@@ -82,7 +64,7 @@ try {
     })
   })
   await vite.listen()
-  client = await chromium.launch({ executablePath, headless: true, args: ['--no-proxy-server'] })
+  client = await launchUiBrowser()
   const page = await client.newPage({ viewport: { width: 1440, height: 1000 } })
   await page.addInitScript(() => localStorage.setItem('kin_console_token', 'offline-input-smoke'))
   page.on('pageerror', (error) => {

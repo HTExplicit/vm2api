@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import fc from 'fast-check'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
@@ -1792,29 +1793,46 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   const { db: auditDb, pgPool: auditPgPool, close: closeAudit } = await openTestDatabase({ prefix: 'notify_cursor' })
   try {
     const repo = new NotifyAuditRepo(auditDb, { pgPool: auditPgPool })
+    // Fork 2cfdf3195 repaired the audit schema used by this regression.
     const sameTs = '2026-12-03T10:00:00.000Z'
-    for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
-      await repo.recordDeliveryAsync({
-        id,
-        created_at: sameTs,
-        category: 'incident',
-        event_type: 'platform_pool_low',
-        severity: 'p1',
-        platform: 'anthropic',
-        fingerprint: `fp:${id}`,
-        decision: 'suppressed_debounce',
-        channel: 'all',
-      })
-    }
-    const collectedIds = []
-    let cursor = ''
-    while (true) {
-      const page = await repo.listDeliveriesAsync({ limit: 2, cursor })
-      collectedIds.push(...page.items.map((x) => x.id))
-      if (!page.has_more) break
-      cursor = page.next_cursor
-    }
-    assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
+    const writeDelivery = (entry) =>
+      repo.recordDeliveryAsync ? repo.recordDeliveryAsync(entry) : repo.recordDelivery(entry)
+    const readPage = (opts) => (repo.listDeliveriesAsync ? repo.listDeliveriesAsync(opts) : repo.listDeliveries(opts))
+    let sample = 0
+    await fc.assert(
+      fc.asyncProperty(
+        fc.uniqueArray(fc.integer({ min: 0, max: 99 }), { minLength: 1, maxLength: 14 }),
+        fc.integer({ min: 1, max: 6 }),
+        async (numbers, limit) => {
+          const category = 'fixture-' + ++sample
+          const ids = numbers.map((n) => category + '-' + String(n).padStart(2, '0'))
+          for (const id of ids) {
+            await writeDelivery({
+              id,
+              category,
+              created_at: sameTs,
+              event_type: 'platform_pool_low',
+              severity: 'p1',
+              platform: 'anthropic',
+              fingerprint: 'fp:' + id,
+              decision: 'suppressed_debounce',
+              channel: 'all',
+            })
+          }
+          const seen = []
+          let cursor = ''
+          for (let i = 0; i <= ids.length; i++) {
+            const page = await readPage({ category, limit, cursor })
+            seen.push(...page.items.map((row) => row.id))
+            if (!page.has_more) break
+            assert.ok(page.next_cursor && page.next_cursor !== cursor)
+            cursor = page.next_cursor
+          }
+          assert.deepEqual(seen, ids.toSorted().reverse())
+        },
+      ),
+      { seed: 35134, numRuns: 18, examples: [[[1, 2, 3, 4, 5], 2]] },
+    )
   } finally {
     await closeAudit()
   }

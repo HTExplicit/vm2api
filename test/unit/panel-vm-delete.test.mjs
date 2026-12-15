@@ -3,15 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { bindPlacement, unbindPlacement } from '../../src/lib/cluster/placement.mjs'
-import { ClusterError } from '../../src/lib/cluster/ssh-link.mjs'
-import { reloadActiveVm } from '../../src/lib/core/config.mjs'
-import { getVm } from '../../src/lib/vm/vm-registry.mjs'
-import { readCodexAccounts, writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
-import { destroySlot } from '../../src/lib/vm/slot-runtime.mjs'
-import { invalidateReadCache } from '../../src/lib/vm/vm-file.mjs'
-import { destroyVmRuntime } from '../../src/lib/vm/vm-runtime.mjs'
+import fc from 'fast-check'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   flushVmDbSyncAsync,
@@ -20,6 +12,15 @@ import {
   resetVmDbSyncState,
   stopVmWatch,
 } from '../../src/lib/vm/vm-db-sync.mjs'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { bindPlacement, unbindPlacement } from '../../src/lib/cluster/placement.mjs'
+import { ClusterError } from '../../src/lib/cluster/ssh-link.mjs'
+import { reloadActiveVm } from '../../src/lib/core/config.mjs'
+import { getVm } from '../../src/lib/vm/vm-registry.mjs'
+import { readCodexAccounts, writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
+import { destroySlot } from '../../src/lib/vm/slot-runtime.mjs'
+import { invalidateReadCache, setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
+import { destroyVmRuntime } from '../../src/lib/vm/vm-runtime.mjs'
 
 function seed(root, id, { active = false, ...extra } = {}) {
   const dir = path.join(root, 'vms')
@@ -58,7 +59,6 @@ function handler(project, { role = 'admin', ...extra } = {}) {
 test('failed container destruction preserves slot files, database and proxy binding', async (context) => {
   const database = await openTestDatabase({ global: true })
   context.after(() => database.close())
-  const { setVmWriteHook } = await import('../../src/lib/vm/vm-file.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-del-failed-'))
   try {
     seed(root, 'vm-01')
@@ -97,8 +97,95 @@ test('failed container destruction preserves slot files, database and proxy bind
     stopVmWatch()
     setVmWriteHook(null)
     resetVmDbSyncState()
-    fs.rmSync(root, { recursive: true, force: true })
+    fs.rmSync(root, { recursive: true })
   }
+})
+
+async function openVmMirror() {
+  const { db, close } = await openTestDatabase({ prefix: 'vm_delete', global: true })
+  async function closeMirror() {
+    stopVmWatch()
+    setVmWriteHook(null)
+    try {
+      await flushVmDbSyncAsync()
+    } finally {
+      resetVmDbSyncState()
+      await close()
+    }
+  }
+  return { db, close: closeMirror }
+}
+
+test('fork adbfe6a45: unconfirmed container removal preserves the slot, its files, database row and binding', async () => {
+  const phases = fc.constantFrom('inspect failed', 'still present', 'confirmation failed')
+  const errors = fc.constantFrom(
+    'Cannot connect to the Docker daemon',
+    'permission denied',
+    'context deadline exceeded',
+  )
+  const check = fc.asyncProperty(phases, errors, fc.uint8Array({ maxLength: 128 }), async (stage, error, bytes) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-del-failed-'))
+    let mirror
+    try {
+      mirror = await openVmMirror()
+      const { db } = mirror
+      seed(root, 'vm-01')
+      const dir = path.join(root, 'vms', 'vm-01')
+      fs.mkdirSync(dir, { recursive: true })
+      writeCodexAccounts(root, 'vm-01', [{ access_token: 'fixture-secret' }])
+      const note = path.join(dir, 'operator-note.bin')
+      fs.writeFileSync(note, bytes)
+      initVmDbSync(root, { watch: false })
+      await flushVmDbSyncAsync()
+      const record = path.join(root, 'vms', 'vm-01.json')
+      const credentials = path.join(dir, 'codex-credentials.json')
+      const recordBefore = fs.readFileSync(record)
+      const credentialsBefore = fs.readFileSync(credentials)
+      const row = db.prepare('SELECT * FROM vms WHERE id = ?')
+      const rowBefore = row.get('vm-01')
+      assert.ok(rowBefore, 'the slot must exist in the database before the failed removal')
+      const bound = new Set(['vm-01'])
+      const found = { ok: true, stdout: 'true|12345|bridge||||||false' }
+      const failed = { ok: false, stderr: error }
+      const replies =
+        stage === 'inspect failed' ? [failed] : [found, failed, stage === 'still present' ? found : failed]
+      const { handlePanel, response } = handler(root, {
+        destroySlot: (vm) =>
+          destroyVmRuntime(vm, {
+            run: () => {
+              assert.ok(replies.length, 'unexpected additional Docker command')
+              return replies.shift()
+            },
+          }),
+        proxyPool: { unbindVm: (id) => bound.delete(id) },
+      })
+      await handlePanel({ method: 'DELETE' }, {}, new URL('http://localhost/api/panel/vms/vm-01'))
+      await flushVmDbSyncAsync()
+      assert.equal(response.status, 409)
+      assert.equal(response.body?.error?.code, 'slot_destroy_failed')
+      assert.equal(replies.length, 0)
+      assert.deepEqual(fs.readFileSync(note), Buffer.from(bytes))
+      assert.deepEqual(fs.readFileSync(record), recordBefore)
+      assert.deepEqual(fs.readFileSync(credentials), credentialsBefore)
+      assert.deepEqual(row.get('vm-01'), rowBefore)
+      assert.equal(bound.has('vm-01'), true)
+    } finally {
+      try {
+        await mirror?.close()
+      } finally {
+        fs.rmSync(root, { recursive: true })
+      }
+    }
+  })
+  await fc.assert(check, {
+    seed: 1250106,
+    numRuns: 18,
+    examples: [
+      ['inspect failed', 'Cannot connect to the Docker daemon', new Uint8Array()],
+      ['still present', 'permission denied', Uint8Array.of(0, 255)],
+      ['confirmation failed', 'context deadline exceeded', Uint8Array.of(7)],
+    ],
+  })
 })
 
 test('fresh deploy can delete its only active VM', async () => {
@@ -150,14 +237,14 @@ test('non-active VM deletes while the active pointer stays', async () => {
   }
 })
 
-test('startup reconcile does not resurrect a deleted sole active VM', async (context) => {
-  const database = await openTestDatabase({ global: true })
-  context.after(() => database.close())
-  const { setVmWriteHook } = await import('../../src/lib/vm/vm-file.mjs')
+test('startup reconcile does not resurrect a deleted sole active VM', async (t) => {
+  const { close } = await openVmMirror()
+  t.after(close)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-del-db-'))
   try {
     seed(root, 'vm-01', { active: true })
     initVmDbSync(root, { watch: false })
+    await flushVmDbSyncAsync()
     const { handlePanel, response } = handler(root)
     await handlePanel({ method: 'DELETE' }, {}, new URL('http://localhost/api/panel/vms/vm-01'))
     assert.equal(response.status, 200, JSON.stringify(response.body))
@@ -168,36 +255,29 @@ test('startup reconcile does not resurrect a deleted sole active VM', async (con
     assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-01.json')), false)
     assert.equal(fs.existsSync(path.join(root, 'vms', 'active.json')), false)
   } finally {
-    stopVmWatch()
-    setVmWriteHook(null)
-    resetVmDbSyncState()
-    fs.rmSync(root, { recursive: true, force: true })
+    fs.rmSync(root, { recursive: true })
   }
 })
 
-test('deleting a slot removes its account-pool membership', async (context) => {
-  const database = await openTestDatabase({ global: true })
-  context.after(() => database.close())
-  const { setVmWriteHook } = await import('../../src/lib/vm/vm-file.mjs')
+test('deleting a slot removes its account-pool membership', async (t) => {
+  const { db, close } = await openVmMirror()
+  t.after(close)
   const { VmPoolsRepo } = await import('../../src/lib/db/repos/vm-pools-repo.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-del-pool-'))
   try {
     seed(root, 'vm-01')
     seed(root, 'vm-02')
     initVmDbSync(root, { watch: false })
-    const pools = new VmPoolsRepo(database.db)
+    await flushVmDbSyncAsync()
+    const pools = new VmPoolsRepo(db)
     const pool = pools.insert({ name: 'shared' })
     pools.setMembers(pool.id, ['vm-01', 'vm-02'])
     const { handlePanel, response } = handler(root)
     await handlePanel({ method: 'DELETE' }, {}, new URL('http://localhost/api/panel/vms/vm-01'))
     assert.equal(response.status, 200, JSON.stringify(response.body))
-    await flushVmDbSyncAsync()
     assert.deepEqual(pools.get(pool.id).vm_ids, ['vm-02'])
   } finally {
-    stopVmWatch()
-    setVmWriteHook(null)
-    resetVmDbSyncState()
-    fs.rmSync(root, { recursive: true, force: true })
+    fs.rmSync(root, { recursive: true })
   }
 })
 
@@ -412,4 +492,81 @@ test('force delete still releases the CRAG host-subscription permit the slot hel
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('4d35f665a reset passes the root and mode to teardown and preserves every file on an unconfirmed stop', async (t) => {
+  const dir = fs.realpathSync(os.tmpdir())
+  const root = fs.mkdtempSync(path.join(dir, 'reset-confirm-'))
+  t.after(() => {
+    invalidateReadCache()
+    assert.equal(fs.realpathSync(root), root)
+    assert.equal(path.dirname(root), dir)
+    fs.rmSync(root, { recursive: true })
+  })
+  const id = 'slot-a'
+  const home = path.join(root, 'vms', id)
+  const record = path.join(root, 'vms', id + '.json')
+  const note = path.join(home, 'operator-note.bin')
+  fs.mkdirSync(home, { recursive: true })
+  const modes = ['keep', 'traits', 'unspecified']
+  const reasons = ['stop', 'subscription', 'rejected']
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom(...modes),
+      fc.constantFrom(...reasons),
+      fc.uint8Array({ maxLength: 100 }),
+      async (mode, reason, bytes) => {
+        const events = []
+        const keep = mode === 'keep'
+        seed(root, id, { proxy: { id: 'saved' }, owner_user_id: 'owner', runtime: { type: 'docker' } })
+        fs.writeFileSync(note, bytes)
+        const before = fs.readFileSync(record)
+        const { handlePanel, response } = handler(root, {
+          readBody: async () => (mode === 'unspecified' ? {} : { mode }),
+          slotBrowserRepo: { remove: () => events.push('remove') },
+          proxyPool: { unbindVm: () => events.push('unbind'), allocateForVm: () => events.push('allocate') },
+          slotBrowserManager: { close: async (id) => events.push(['close', id]) },
+          cragSubscription: {
+            async teardown(vm, destroy) {
+              events.push(['subscription', vm.id])
+              if (reason === 'subscription') return { ok: false, code: 'permit_pending' }
+              return destroy(true)
+            },
+          },
+          destroySlot(vm, project, options) {
+            events.push(['destroy', vm.id, project, options])
+            if (reason === 'rejected') throw Object.assign(new Error('fixture only'), { code: 'unconfirmed' })
+            return { ok: false, code: 'not_stopped' }
+          },
+        })
+        await handlePanel(
+          { method: 'POST', headers: {} },
+          {},
+          new URL('http://localhost/api/panel/vms/' + id + '/reset'),
+        )
+        const expected = [['close', id]]
+        if (!keep) expected.push(['subscription', id])
+        if (keep || reason !== 'subscription') expected.push(['destroy', id, root, { requireConfirmation: !keep }])
+        assert.deepEqual(events, expected)
+        assert.equal(response.status, 500)
+        assert.equal(
+          response.body.error.code,
+          !keep && reason === 'subscription'
+            ? 'permit_pending'
+            : reason === 'rejected'
+              ? 'vm_teardown_unconfirmed'
+              : 'not_stopped',
+        )
+        assert.deepEqual(fs.readFileSync(record), before)
+        assert.deepEqual(fs.readFileSync(note), Buffer.from(bytes))
+        assert.deepEqual(fs.readdirSync(home), ['operator-note.bin'])
+      },
+    ),
+    {
+      seed: 842610,
+      numRuns: 30,
+      examples: modes.flatMap((mode) => reasons.map((reason) => [mode, reason, new Uint8Array([0, 31, 255])])),
+      includeErrorInReport: true,
+    },
+  )
 })

@@ -4,6 +4,7 @@
  * probe and geo are per machine; these helpers attach the node's display name
  * for admins and redact it for tenants.
  */
+import { firstMatchLookup } from '../core/first-match.mjs'
 import { isLocalEgressProxy, localEgressNodeId } from './egress.mjs'
 
 export function canRevealClusterNodes(role) {
@@ -18,10 +19,14 @@ export function clusterNodeDisplayName(node) {
   return label || null
 }
 
+export function indexClusterNodes(nodes) {
+  return firstMatchLookup(nodes || [], (node) => [String(node.id)])
+}
+
 export function nodeNameOf(nodes, nodeId) {
   if (!nodeId) return null
   const id = String(nodeId)
-  const node = (nodes || []).find((item) => item && String(item.id) === id)
+  const node = typeof nodes === 'function' ? nodes(id) : (nodes || []).find((item) => item && String(item.id) === id)
   return clusterNodeDisplayName(node)
 }
 

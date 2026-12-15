@@ -20,13 +20,7 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { Label } from '@/components/ui/label'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
+import { OptionSelect } from '@/components/ui/select'
 import { useSidebar } from '@/components/ui/sidebar'
 import { PageHeader } from '@/components/page-header'
 import { errorMessage } from '@/components/query-gate'
@@ -35,26 +29,22 @@ import { vmsListQueryOptions } from '@/features/vm/queries'
 import { PelicanAccountPicker } from './account-picker'
 import { PelicanResultCard, type PelicanView } from './result-card'
 import { PelicanResultViewer } from './result-viewer'
-import { PELICAN_PROMPT, type PelicanBatch } from './types'
+import { batchSummary, PELICAN_PROMPT } from './types'
 import { usePelicanRuns } from './use-pelican-runs'
 
 const DEFAULT_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
 
 export function PelicanPage() {
   const me = useQuery(meQueryOptions())
-  if (!me.data) {
+  if (me.data?.role !== 'admin') {
+    const message = me.data
+      ? '此功能仅供管理员使用。'
+      : me.error
+        ? errorMessage(me.error)
+        : '正在读取账号权限…'
     return (
       <PageHeader title='鹈鹕测试' fluid>
-        <p className='text-sm text-muted-foreground'>
-          {me.error ? errorMessage(me.error) : '正在读取账号权限…'}
-        </p>
-      </PageHeader>
-    )
-  }
-  if (me.data.role !== 'admin') {
-    return (
-      <PageHeader title='鹈鹕测试' fluid>
-        <p className='text-sm text-muted-foreground'>此功能仅供管理员使用。</p>
+        <p className='text-sm text-muted-foreground'>{message}</p>
       </PageHeader>
     )
   }
@@ -63,29 +53,6 @@ export function PelicanPage() {
     me.data.user || storedUser(),
   ])
   return <PelicanWorkspace key={scope} scope={scope} />
-}
-
-function batchSummary(batch: PelicanBatch) {
-  const counts = {
-    success: 0,
-    error: 0,
-    running: 0,
-    queued: 0,
-    cancelled: 0,
-    interrupted: 0,
-  }
-  for (const item of batch.results) counts[item.status]++
-  return [
-    `${counts.success} / ${batch.results.length} 已完成`,
-    counts.running ? `${counts.running} 生成中` : '',
-    counts.error ? `${counts.error} 失败` : '',
-    counts.queued + counts.cancelled
-      ? `${counts.queued + counts.cancelled} 未发送`
-      : '',
-    counts.interrupted ? `${counts.interrupted} 结果未知` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ')
 }
 
 function PelicanWorkspace({ scope }: { scope: string }) {
@@ -106,7 +73,15 @@ function PelicanWorkspace({ scope }: { scope: string }) {
     [vms.data?.items]
   )
   const [selectedIds, setSelectedIds] = useState<string[]>([])
-  const selectedAccounts = accounts.filter((vm) => selectedIds.includes(vm.id))
+  const selectedAccounts = useMemo(() => {
+    if (!selectedIds.length) return []
+    const ids = new Set(selectedIds)
+    return accounts.filter((vm) => ids.has(vm.id))
+  }, [accounts, selectedIds])
+  const liveSelectedIds = useMemo(
+    () => selectedAccounts.map((vm) => vm.id),
+    [selectedAccounts]
+  )
   const models = modelsQuery.data?.items || modelsQuery.data?.models || []
   const [pickedModel, setPickedModel] = useState('')
   const model = models.find((item) => item.id === pickedModel) || models[0]
@@ -185,27 +160,22 @@ function PelicanWorkspace({ scope }: { scope: string }) {
             className='mr-1 flex items-center rounded-md border p-0.5'
             aria-label='结果卡片密度'
           >
-            <Button
-              type='button'
-              size='sm'
-              variant={density === 'compact' ? 'secondary' : 'ghost'}
-              className='h-7 px-2 text-xs'
-              aria-pressed={density === 'compact'}
-              onClick={() => setDensity('compact')}
-            >
-              <LayoutGrid className='size-3.5' aria-hidden />
-              紧凑
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant={density === 'standard' ? 'secondary' : 'ghost'}
-              className='h-7 px-2 text-xs'
-              aria-pressed={density === 'standard'}
-              onClick={() => setDensity('standard')}
-            >
-              标准
-            </Button>
+            {(['compact', 'standard'] as const).map((value) => (
+              <Button
+                key={value}
+                type='button'
+                size='sm'
+                variant={density === value ? 'secondary' : 'ghost'}
+                className='h-7 px-2 text-xs'
+                aria-pressed={density === value}
+                onClick={() => setDensity(value)}
+              >
+                {value === 'compact' && (
+                  <LayoutGrid className='size-3.5' aria-hidden />
+                )}
+                {value === 'compact' ? '紧凑' : '标准'}
+              </Button>
+            ))}
           </div>
           <Button
             type='button'
@@ -253,7 +223,7 @@ function PelicanWorkspace({ scope }: { scope: string }) {
                 </p>
                 <PelicanAccountPicker
                   accounts={accounts}
-                  selectedIds={selectedAccounts.map((vm) => vm.id)}
+                  selectedIds={liveSelectedIds}
                   onChange={setSelectedIds}
                   disabled={runs.running}
                   loading={vms.isPending}
@@ -266,7 +236,8 @@ function PelicanWorkspace({ scope }: { scope: string }) {
                 >
                   统一模型
                 </Label>
-                <Select
+                <OptionSelect
+                  triggerProps={{ id: 'pelican-model', className: 'w-full' }}
                   value={model?.id || ''}
                   onValueChange={(id) => {
                     setPickedModel(id)
@@ -275,22 +246,11 @@ function PelicanWorkspace({ scope }: { scope: string }) {
                   disabled={
                     runs.running || modelsQuery.isPending || !models.length
                   }
-                >
-                  <SelectTrigger id='pelican-model' className='w-full'>
-                    <SelectValue
-                      placeholder={
-                        modelsQuery.isPending ? '正在读取模型…' : '暂无可用模型'
-                      }
-                    />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {models.map((item) => (
-                      <SelectItem key={item.id} value={item.id}>
-                        {item.label || item.id}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  placeholder={
+                    modelsQuery.isPending ? '正在读取模型…' : '暂无可用模型'
+                  }
+                  options={models.map(({ id, label }) => [id, label || id])}
+                />
               </div>
               <div className='w-40 space-y-1.5'>
                 <Label
@@ -299,22 +259,13 @@ function PelicanWorkspace({ scope }: { scope: string }) {
                 >
                   推理强度
                 </Label>
-                <Select
+                <OptionSelect
+                  triggerProps={{ id: 'pelican-effort', className: 'w-full' }}
                   value={effort}
                   onValueChange={setPickedEffort}
                   disabled={runs.running || !model}
-                >
-                  <SelectTrigger id='pelican-effort' className='w-full'>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {efforts.map((level) => (
-                      <SelectItem key={level} value={level}>
-                        {level}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  options={efforts}
+                />
               </div>
               <div className='flex items-center gap-2'>
                 <Button type='button' onClick={start} disabled={!readyToStart}>

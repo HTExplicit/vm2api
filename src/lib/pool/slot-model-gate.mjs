@@ -14,43 +14,51 @@ export function normalizeAllowedModels(raw) {
   return ids.length ? ids : null
 }
 
-function modelKeys(model) {
+function modelKeys(model, indexes) {
   const raw = String(model || '').trim()
   if (!raw) return []
+  const cached = indexes?.keys.get(raw)
+  if (cached) return cached
   const resolved = resolvePolicyModelId(raw) || raw
   const entry = getModelEntry(raw)
-  return [
-    ...new Set(
-      [
-        raw.toLowerCase(),
-        resolved.toLowerCase(),
-        String(entry?.id || '').toLowerCase(),
-        ...(entry?.aliases || []).map((alias) => String(alias).toLowerCase()),
-      ].filter(Boolean),
-    ),
-  ]
+  const aliases = (entry?.aliases || []).map((alias) => String(alias).toLowerCase())
+  const names = [raw.toLowerCase(), resolved.toLowerCase(), String(entry?.id || '').toLowerCase(), ...aliases]
+  const keys = [...new Set(names.filter(Boolean))].map((value) => ({
+    value,
+    canonical: canonicalizePoolModelId(value),
+    prefix: value + '-',
+  }))
+  indexes?.keys.set(raw, keys)
+  return keys
 }
 
 function keysIntersect(left, right) {
   for (const a of left) {
     for (const b of right) {
-      if (a === b || canonicalizePoolModelId(a) === canonicalizePoolModelId(b)) return true
-      if (sameClaudeFamilyVersion(a, b) === false) continue
-      if (a.startsWith(`${b}-`) || b.startsWith(`${a}-`)) return true
+      if (a.canonical === b.canonical) return true
+      if (
+        (a.value.startsWith(b.prefix) || b.value.startsWith(a.prefix)) &&
+        sameClaudeFamilyVersion(a.value, b.value) !== false
+      )
+        return true
     }
   }
   return false
 }
 
-export function modelMatchesAllowlist(model, allowed) {
+export function modelMatchesAllowlist(model, allowed, indexes) {
+  if (!Array.isArray(allowed) || !allowed.length) return true
+  const cached = indexes?.allowlists.get(allowed)
+  if (cached) return keysIntersect(modelKeys(model, indexes), cached)
   const list = normalizeAllowedModels(allowed)
   if (!list) return true
-  const requestKeys = modelKeys(model)
-  if (!requestKeys.length) return false
-  for (const item of list) {
-    if (keysIntersect(requestKeys, modelKeys(item))) return true
-  }
-  return false
+  const request = modelKeys(model, indexes)
+  if (!request.length) return false
+  if (!indexes) return list.some((item) => keysIntersect(request, modelKeys(item)))
+  // The list permits any of its keys. Keep the family/version check on each pair.
+  const keys = list.flatMap((item) => modelKeys(item, indexes))
+  indexes.allowlists.set(allowed, keys)
+  return keysIntersect(request, keys)
 }
 
 export function parseAllowedModelsPatch(raw, opts = {}) {

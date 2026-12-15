@@ -1,0 +1,96 @@
+; A duration is a signed BIGINT in milliseconds. Timestamps have already
+; been parsed. Elapsed time is represented in microseconds so PostgreSQL
+; sub-millisecond inputs also satisfy the comparison. SQLite rounds first.
+(set-logic QF_LIA)
+(declare-const d Int)
+(declare-const us Int)
+(declare-const known Bool)
+(define-fun high () Int 9223372036854775807)
+(define-fun low () Int (- 9223372036854775808))
+(assert (and (<= low d) (<= d high) (<= low us) (<= us high)))
+(define-fun reference () Bool (or (not known) (<= us (+ (* d 1000) 1000000))))
+(define-fun bounded () Bool (or (not known) (<= (- us 1000000) (* d 1000))))
+; The int32 fast path adds tolerance in BIGINT, then scales by the
+; 1000-microsecond interval. Both integer factors and the product are
+; exactly representable in binary64, and the interval fits int64.
+(define-fun small () Bool (and (<= (- 2147483648) d) (<= d 2147483647)))
+(define-fun amount () Int (+ d 1000))
+(define-fun micros () Int (* amount 1000))
+(define-fun guarded () Bool (ite small (or (not known) (<= us micros)) bounded))
+(define-fun activity () Bool (and (>= us 0) guarded))
+(define-fun selector () Bool (and (>= us (- 1000000)) bounded))
+
+(echo "01 The guarded comparison agrees with the unbounded specification")
+(push)
+(assert (distinct guarded reference))
+(check-sat)
+(pop)
+
+(echo "02 Tolerance never overflows BIGINT on the interval branch")
+(push)
+(assert (and small (or (< amount low) (> amount high))))
+(check-sat)
+(pop)
+
+(echo "03 The interval and its factors fit the exact integer range of binary64")
+(push)
+(assert (and small (or (<= micros (- 9007199254740992)) (>= micros 9007199254740992) (<= amount (- 9007199254740992)) (>= amount 9007199254740992))))
+(check-sat)
+(pop)
+
+(echo "04 One microsecond past the upper fast-path boundary is excluded")
+(push)
+(assert (and known (= d 2147483647) (= us (+ micros 1)) guarded))
+(check-sat)
+(pop)
+
+(echo "05 Moving the tolerance preserves the exact inclusive upper bound")
+(push)
+(assert (distinct reference bounded))
+(check-sat)
+(pop)
+
+(echo "06 An unknown duration does not exclude a nonfuture attempt")
+(push)
+(assert (and (not known) (>= us 0) (not activity)))
+(check-sat)
+(pop)
+
+(echo "07 Every activity match is eligible for the selector")
+(push)
+(assert (and activity (not selector)))
+(check-sat)
+(pop)
+
+(echo "08 A start more than one second after the receipt cannot match")
+(push)
+(assert (and (< us (- 1000000)) selector))
+(check-sat)
+(pop)
+
+(echo "09 The shifted elapsed value in milliseconds fits a signed 64 bit range")
+(push)
+(assert (or (< (- us 1000000) (* low 1000)) (> (- us 1000000) (* high 1000))))
+(check-sat)
+(pop)
+
+(echo "10 The first overflowing duration plus tolerance is a valid match")
+(push)
+(assert (and known (= d 9223372036854774808) (= us 0) (> (+ d 1000) high) activity))
+(check-sat)
+(get-value (d us (+ d 1000)))
+(pop)
+
+(echo "11 Converting a large duration to interval microseconds can overflow even before adding tolerance")
+(push)
+(assert (and known (= d 9223372036854774807) (= us 0) (> (* d 1000) high) activity))
+(check-sat)
+(get-value (d us (* d 1000)))
+(pop)
+
+(echo "12 A permitted selector clock skew need not be an activity match")
+(push)
+(assert (and known (= d 0) (= us (- 1000000)) selector (not activity)))
+(check-sat)
+(get-value (d us activity selector))
+(pop)

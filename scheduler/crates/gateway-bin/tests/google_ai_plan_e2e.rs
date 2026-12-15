@@ -2490,7 +2490,11 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
         }
     };
 
-    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let clock = Arc::new(scheduler_core::ManualClock::new(scheduler_core::now_ms()));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
     engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-audit"),
@@ -2816,6 +2820,25 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
             crag_hits_before,
             "auto_fallback MUST NOT invoke CRAGGemini when model is only from Google AI Plan overlay"
         );
+        // The injected 503 bans the same account used by the pinning check below.
+        // Exercise both sides of expiry without racing the gateway's 30s deadline.
+        let target = "gemini_env:env-pin-target";
+        let ban = engine.transient_ban_snapshot(target);
+        assert_eq!(
+            ban,
+            (
+                clock.current_ms() + 30_000,
+                Some(scheduler_proto::TransientBanCause::Server5xx),
+                None
+            )
+        );
+        clock.set(ban.0 - 1);
+        engine.process_due_cooldown_wakeups();
+        assert_eq!(engine.transient_ban_snapshot(target), ban);
+        clock.set(ban.0);
+        engine.process_due_cooldown_wakeups();
+        assert_eq!(engine.transient_ban_snapshot(target), (0, None, None));
+
         gap_store
             .set_transport_mode("env-pin-target", GoogleAiPlanTransportMode::Inherit)
             .await

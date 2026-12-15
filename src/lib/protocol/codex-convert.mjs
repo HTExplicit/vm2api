@@ -539,49 +539,87 @@ function chatChunk(id, delta, finish, extra = {}) {
   })}\n\n`
 }
 
-function bindTool(state, keys, fields = {}) {
-  const names = keys.filter((key) => key != null && key !== '').map(String)
-  const existing = names.map((key) => state.tools.get(key)).find(Boolean)
-  const slot = existing || { index: state.seq++, id: '', name: '', header: false, args: '' }
-  if (fields.id) slot.id = fields.id
-  if (fields.name) slot.name = fields.name
-  if (fields.custom && state.nativeCustomTools) slot.chatCustom = true
-  for (const key of names) state.tools.set(key, slot)
+// A terminal snapshot may include leading items not numbered by the live tool
+// stream. Prefer an explicit ID; a position alone may only fill missing identity.
+function bindTool(state, type, index, envelopeId, item) {
+  const toolKey = (field, id) => (id != null && id !== '' ? type + ':' + field + ':' + id : undefined)
+  const itemId = item?.id || envelopeId
+  const callId = item?.call_id
+  const itemKey = toolKey('item', itemId)
+  const outerKey = toolKey('item', envelopeId)
+  const callKey = toolKey('call', callId)
+  const position = toolKey('index', index)
+  const aliases = state.tools
+  let slot = aliases.get(callKey) || aliases.get(itemKey) || aliases.get(outerKey)
+  if (!slot) {
+    // Older streams can use one ID for both roles when only one was supplied.
+    const compatible = (candidate) =>
+      candidate &&
+      (!callId || !candidate.callId || candidate.callId === callId) &&
+      (!itemId || !candidate.itemId || candidate.itemId === itemId)
+    const legacy =
+      (!callId && aliases.get(toolKey('call', itemId))) || (!itemId && aliases.get(toolKey('item', callId)))
+    const positional = aliases.get(position)
+    if (compatible(legacy)) slot = legacy
+    else if (compatible(positional)) slot = positional
+  }
+  slot ??= { index: state.seq++, type, id: '', name: '', args: '', header: false }
+  if (callId) slot.callId = callId
+  if (itemId) slot.itemId = itemId
+  slot.id = slot.callId || slot.itemId || ''
+  if (Number.isInteger(index)) slot.outputIndex = index
+  if (item?.namespace !== undefined) slot.namespace = item.namespace
+  for (const key of [callKey, itemKey, outerKey, position]) if (key !== undefined) aliases.set(key, slot)
   state.sawTool = true
   return slot
 }
 
-function toolHeaderDelta(slot) {
-  if (slot.header) return null
+function applyToolEvent(state, event) {
+  const action = event.type
+  const item = action === 'response.output_item.added' || action === 'response.output_item.done' ? event.item : null
+  let type
+  if (isResponseTool(item)) type = item.type
+  else if (action === 'response.function_call_arguments.delta' || action === 'response.function_call_arguments.done')
+    type = 'function_call'
+  else if (action === 'response.custom_tool_call_input.delta' || action === 'response.custom_tool_call_input.done')
+    type = 'custom_tool_call'
+  else return null
+  const slot = bindTool(state, type, event.output_index, event.item_id, item)
+  const source = item || event
+  if (source.name) slot.name = source.name
+  let piece = ''
+  if (action.endsWith('.delta')) {
+    if (typeof event.delta === 'string') piece = event.delta
+    slot.args += piece
+  } else {
+    const full = source.arguments ?? source.input
+    if (typeof full === 'string' && full !== slot.args) {
+      if (!full.startsWith(slot.args))
+        throw Object.assign(new Error('Upstream tool arguments disagree with the streamed prefix'), {
+          code: 'tool_arguments_mismatch',
+        })
+      piece = full.slice(slot.args.length)
+      slot.args = full
+    }
+  }
+  const start = !slot.header
   slot.header = true
-  const type = slot.chatCustom ? 'custom' : 'function'
-  return {
-    index: slot.index,
-    id: slot.id,
-    type,
-    [type]: { name: slot.name, [slot.chatCustom ? 'input' : 'arguments']: '' },
+  return { slot, start, piece, done: action.endsWith('.done') }
+}
+
+function finishTools(state, output, emit) {
+  for (const [output_index, item] of (output || []).entries()) {
+    const tool = applyToolEvent(state, { type: 'response.output_item.done', output_index, item })
+    if (tool) emit(tool)
   }
 }
 
-function chatToolInputDelta(slot, value) {
-  return slot.chatCustom
-    ? { index: slot.index, custom: { input: value } }
-    : { index: slot.index, function: { arguments: value } }
-}
-
-function toolDoneDeltas(slot, full) {
+function chatToolDeltas({ slot, start, piece }, nativeCustom) {
+  const type = nativeCustom && slot.type === 'custom_tool_call' ? 'custom' : 'function'
+  const field = type === 'custom' ? 'input' : 'arguments'
   const calls = []
-  const header = toolHeaderDelta(slot)
-  if (header) calls.push(header)
-  if (typeof full !== 'string' || full === slot.args) return calls
-  if (!full.startsWith(slot.args)) {
-    const error = new Error('Upstream tool arguments disagree with the streamed prefix')
-    error.code = 'tool_arguments_mismatch'
-    throw error
-  }
-  const piece = full.slice(slot.args.length)
-  slot.args = full
-  if (piece) calls.push(chatToolInputDelta(slot, piece))
+  if (start) calls.push({ index: slot.index, id: slot.id, type, [type]: { name: slot.name, [field]: '' } })
+  if (piece) calls.push({ index: slot.index, [type]: { [field]: piece } })
   return calls
 }
 
@@ -607,10 +645,10 @@ function responsesSseError(event) {
   )
 }
 
-export function responsesSseToChatChunk(line, id = 'codex', state = null) {
+export function responsesSseToChatChunk(line, id = 'codex', state = null, parsed) {
   const session = state || createChatSseState(id)
   if (session.finished) return null
-  const parsed = parseSseData(line)
+  parsed ??= parseResponsesSseLine(line)
   if (parsed.skip) return null
   if (parsed.done) {
     session.finished = true
@@ -623,38 +661,9 @@ export function responsesSseToChatChunk(line, id = 'codex', state = null) {
     session.finished = true
     return `data: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`
   }
-  if (
-    (type === 'response.output_item.added' || type === 'response.output_item.done') &&
-    (event.item?.type === 'function_call' || event.item?.type === 'custom_tool_call')
-  ) {
-    const item = event.item
-    const slot = bindTool(session, [event.output_index, event.item_id, item.call_id, item.id], {
-      id: item.call_id || item.id,
-      name: item.name,
-      custom: item.type === 'custom_tool_call',
-    })
-    const calls = toolDoneDeltas(slot, item.arguments ?? item.input)
-    return calls.length ? chatChunk(session.id, { tool_calls: calls }) : null
-  }
-  if (type === 'response.function_call_arguments.delta' || type === 'response.custom_tool_call_input.delta') {
-    const slot = bindTool(session, [event.output_index, event.item_id], {
-      custom: type === 'response.custom_tool_call_input.delta',
-    })
-    const calls = []
-    const header = toolHeaderDelta(slot)
-    if (header) calls.push(header)
-    if (typeof event.delta === 'string' && event.delta) {
-      slot.args += event.delta
-      calls.push(chatToolInputDelta(slot, event.delta))
-    }
-    return calls.length ? chatChunk(session.id, { tool_calls: calls }) : null
-  }
-  if (type === 'response.function_call_arguments.done' || type === 'response.custom_tool_call_input.done') {
-    const slot = bindTool(session, [event.output_index, event.item_id], {
-      name: event.name,
-      custom: type === 'response.custom_tool_call_input.done',
-    })
-    const calls = toolDoneDeltas(slot, event.arguments ?? event.input)
+  const tool = applyToolEvent(session, event)
+  if (tool) {
+    const calls = chatToolDeltas(tool, session.nativeCustomTools)
     return calls.length ? chatChunk(session.id, { tool_calls: calls }) : null
   }
   if (type.startsWith('response.reasoning_') && typeof event.delta === 'string' && event.delta) {
@@ -668,15 +677,9 @@ export function responsesSseToChatChunk(line, id = 'codex', state = null) {
   }
   if (type === 'response.completed' || type === 'response.done' || type === 'response.incomplete') {
     const calls = []
-    for (const [index, item] of (event.response?.output || []).entries()) {
-      if (item?.type !== 'function_call' && item?.type !== 'custom_tool_call') continue
-      const slot = bindTool(session, [index, item.call_id, item.id], {
-        id: item.call_id || item.id,
-        name: item.name,
-        custom: item.type === 'custom_tool_call',
-      })
-      calls.push(...toolDoneDeltas(slot, item.arguments ?? item.input))
-    }
+    finishTools(session, event.response?.output, (tool) =>
+      calls.push(...chatToolDeltas(tool, session.nativeCustomTools)),
+    )
     const usage = openaiChatUsageFromExtract(extractOpenaiUsage(event.response?.usage || event.usage))
     const repaired = calls.length ? chatChunk(session.id, { tool_calls: calls }) : ''
     const stop = incompleteStopReason(event.response)
@@ -687,11 +690,12 @@ export function responsesSseToChatChunk(line, id = 'codex', state = null) {
   return null
 }
 
-function parseSseData(line) {
+export function parseResponsesSseLine(line) {
   const trimmed = String(line || '').trim()
   if (!trimmed.startsWith('data:')) return { skip: true }
   const data = trimmed.slice(5).trim()
-  if (!data || data === '[DONE]') return { done: true }
+  if (!data) return { skip: true }
+  if (data === '[DONE]') return { done: true }
   try {
     return { event: JSON.parse(data) }
   } catch {
@@ -709,14 +713,14 @@ function parseSseData(line) {
  */
 export function createResponsesSseEventNamer() {
   let held = null
-  return (line) => {
+  return (line, eventType) => {
     const raw = String(line ?? '')
     if (raw.startsWith('event:')) {
       held = raw
       return ''
     }
     if (!raw.startsWith('data:')) return `${raw}\n`
-    const type = parseSseData(raw).event?.type
+    const type = typeof eventType === 'string' ? eventType : parseResponsesSseLine(raw).event?.type
     const name = typeof type === 'string' && type ? `event: ${type}` : held
     held = null
     return name ? `${name}\n${raw}\n` : `${raw}\n`
@@ -763,8 +767,11 @@ function anthropicEvent(type, payload) {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`
 }
 
-export function responsesSseToAnthropicEvents(line, state = createAnthropicSseState()) {
-  const parsed = parseSseData(line)
+export function responsesSseToAnthropicEvents(
+  line,
+  state = createAnthropicSseState(),
+  parsed = parseResponsesSseLine(line),
+) {
   if (parsed.skip || state.finished) return null
   const event = parsed.event || {}
   const type = event.type || ''
@@ -793,85 +800,32 @@ export function responsesSseToAnthropicEvents(line, state = createAnthropicSseSt
       }),
     )
   }
-  const emitTool = (slot, calls) => {
-    ensureStart()
-    for (const call of calls) {
-      if (call.type === 'function') {
-        frames.push(
-          anthropicEvent('content_block_start', {
-            index: slot.index,
-            content_block: { type: 'tool_use', id: slot.id, name: slot.name, input: {} },
-          }),
-        )
-        if (slot.custom)
-          frames.push(
-            anthropicEvent('content_block_delta', {
-              index: slot.index,
-              delta: { type: 'input_json_delta', partial_json: '{"input":"' },
-            }),
-          )
-      } else {
-        const piece = call.function.arguments
-        frames.push(
-          anthropicEvent('content_block_delta', {
-            index: slot.index,
-            delta: { type: 'input_json_delta', partial_json: slot.custom ? JSON.stringify(piece).slice(1, -1) : piece },
-          }),
-        )
-      }
-    }
-  }
+  const toolInput = (index, partial_json) =>
+    frames.push(anthropicEvent('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json } }))
   const closeTool = (slot) => {
     if (slot.closed) return
-    if (slot.custom)
-      frames.push(
-        anthropicEvent('content_block_delta', {
-          index: slot.index,
-          delta: { type: 'input_json_delta', partial_json: '"}' },
-        }),
-      )
+    if (slot.type === 'custom_tool_call') toolInput(slot.index, '"}')
     frames.push(anthropicEvent('content_block_stop', { index: slot.index }))
     slot.closed = true
   }
-  const fullItem = (item, index) => {
-    if (item?.type !== 'function_call' && item?.type !== 'custom_tool_call') return
-    const slot = bindTool(state, [index, item.call_id, item.id], { id: item.call_id || item.id, name: item.name })
-    slot.custom = item.type === 'custom_tool_call'
-    emitTool(slot, toolDoneDeltas(slot, item.arguments ?? item.input))
-    closeTool(slot)
-  }
-  if (
-    (type === 'response.output_item.added' || type === 'response.output_item.done') &&
-    (event.item?.type === 'function_call' || event.item?.type === 'custom_tool_call')
-  ) {
-    const item = event.item
-    const slot = bindTool(state, [event.output_index, event.item_id, item.call_id, item.id], {
-      id: item.call_id || item.id,
-      name: item.name,
-    })
-    slot.custom = item.type === 'custom_tool_call'
-    emitTool(slot, toolDoneDeltas(slot, item.arguments ?? item.input))
-    if (type === 'response.output_item.done') closeTool(slot)
-    return frames.join('') || null
-  }
-  if (type === 'response.function_call_arguments.delta' || type === 'response.custom_tool_call_input.delta') {
-    const slot = bindTool(state, [event.output_index, event.item_id])
-    slot.custom = type === 'response.custom_tool_call_input.delta'
-    const calls = []
-    const header = toolHeaderDelta(slot)
-    if (header) calls.push(header)
-    if (typeof event.delta === 'string' && event.delta) {
-      slot.args += event.delta
-      calls.push({ index: slot.index, function: { arguments: event.delta } })
+  const emitTool = ({ slot, start, piece, done }) => {
+    ensureStart()
+    const custom = slot.type === 'custom_tool_call'
+    if (start) {
+      frames.push(
+        anthropicEvent('content_block_start', {
+          index: slot.index,
+          content_block: { type: 'tool_use', id: slot.id, name: slot.name, input: {} },
+        }),
+      )
+      if (custom) toolInput(slot.index, '{"input":"')
     }
-    emitTool(slot, calls)
-    return frames.join('') || null
+    if (piece) toolInput(slot.index, custom ? JSON.stringify(piece).slice(1, -1) : piece)
+    if (done) closeTool(slot)
   }
-  if (type === 'response.function_call_arguments.done' || type === 'response.custom_tool_call_input.done') {
-    const slot = bindTool(state, [event.output_index, event.item_id], { name: event.name })
-    slot.custom = type === 'response.custom_tool_call_input.done'
-    emitTool(slot, toolDoneDeltas(slot, event.arguments ?? event.input))
-    closeTool(slot)
+  const tool = applyToolEvent(state, event)
+  if (tool) {
+    emitTool(tool)
     return frames.join('') || null
   }
   if (type === 'response.output_text.delta' || (type.startsWith('response.reasoning_') && event.delta)) {
@@ -892,7 +846,7 @@ export function responsesSseToAnthropicEvents(line, state = createAnthropicSseSt
   }
   if (type === 'response.completed' || type === 'response.done' || type === 'response.incomplete' || parsed.done) {
     ensureStart()
-    for (const [index, item] of (event.response?.output || []).entries()) fullItem(item, index)
+    finishTools(state, event.response?.output, emitTool)
     for (const slot of new Set(state.tools.values())) closeTool(slot)
     if (state.textIndex != null) frames.push(anthropicEvent('content_block_stop', { index: state.textIndex }))
     frames.push(
@@ -908,86 +862,265 @@ export function responsesSseToAnthropicEvents(line, state = createAnthropicSseSt
   return null
 }
 
+export function recordCompletedResponseItem(items, event) {
+  if (event.type === 'response.output_item.done' && Number.isInteger(event.output_index) && event.item)
+    items.set(event.output_index, event.item)
+}
+
 // Lite terminal frames can omit items delivered earlier in response.output_item.done.
-export function mergeCompletedResponseItems(output, completedItems) {
-  const merged = Array.isArray(output) ? [...output] : []
-  const callKey = (item) => item?.call_id && item.type + ':' + item.call_id
-  const ids = new Set(merged.map((item) => item?.id).filter(Boolean))
-  const calls = new Set(merged.map(callKey).filter(Boolean))
-  for (const [index, item] of [...completedItems].sort(([a], [b]) => a - b)) {
-    const call = callKey(item)
-    if (ids.has(item?.id) || calls.has(call)) continue
-    if (!item?.id && !call && isDeepStrictEqual(merged[index], item)) continue
-    merged.splice(Math.min(index, merged.length), 0, item)
-    if (item?.id) ids.add(item.id)
-    if (call) calls.add(call)
+export function mergeCompletedResponseItems(output, completedItems, relativeToolIndices = false) {
+  const terminal = Array.isArray(output) ? output : []
+  // Maps and arrays can be scanned twice. A generator may reuse its pair on every yield.
+  let entries = completedItems
+  if (!(entries instanceof Map) && !Array.isArray(entries))
+    entries = Array.from(entries, ([index, item]) => [index, item])
+  let last = -Infinity
+  let matched = true
+  for (const [index, item] of entries) {
+    if (!Number.isInteger(index) || index < last) {
+      entries = [...entries].sort(([a], [b]) => a - b)
+      matched = false
+      break
+    }
+    last = index
+    if (!matched) continue
+    const final = index >= 0 && index < terminal.length ? terminal[index] : undefined
+    matched =
+      (item?.id && item.id === final?.id) ||
+      (item?.call_id && item.type === final?.type && item.call_id === final?.call_id)
   }
-  return merged
+  if (matched) return terminal.slice()
+
+  // Some streams number only tools after a terminal-only message prefix.
+  const relative =
+    relativeToolIndices &&
+    !isResponseTool(terminal[0]) &&
+    Iterator.from(entries).every(([index, item], i) => index === i && isResponseTool(item))
+  const first = relative ? terminal.findIndex(isResponseTool) : 0
+  const offset = first < 0 ? terminal.length : first
+
+  const ids = new Set()
+  // Keep the type and call ID as separate keys. Both can contain colons.
+  const calls = new Map()
+  function accept(item, initial = false) {
+    const id = item?.id
+    const call = item?.call_id
+    const group = call && calls.get(item.type)
+    // A discarded call must not reserve its item ID, and vice versa.
+    if (!initial && group && group.has(call)) return false
+    const size = ids.size
+    if (id) ids.add(id)
+    if (!initial && id && ids.size === size) return false
+    if (group) group.add(call)
+    else if (call) calls.set(item.type, new Set([call]))
+    return true
+  }
+  for (const item of terminal) accept(item, true)
+
+  // The untouched tail stays in input order until the gap needs to move.
+  const prefix = []
+  let suffix = terminal
+  function move(from, to) {
+    if (from.length - 1 in from) to.push(from.pop())
+    else {
+      from.length--
+      to.length++ // Preserve a hole as distinct from an explicit undefined.
+    }
+  }
+  for (const [position, item] of entries) {
+    if (!accept(item)) continue
+    const index = offset ? position + offset : position
+    if (index !== prefix.length && suffix === terminal) suffix = terminal.slice().reverse()
+    const n = Math.trunc(index) || 0
+    const length = prefix.length + suffix.length
+    const cut = n < 0 ? Math.max(0, length + n) : n
+    while (prefix.length > cut) move(prefix, suffix)
+    while (prefix.length < cut && suffix.length) move(suffix, prefix)
+    if (!item?.id && !item?.call_id) {
+      const head = suffix === terminal ? terminal[0] : suffix.at(-1)
+      const atIndex = n >= 0 && (index === n || String(index) === String(n))
+      const current = atIndex ? head : index === 'length' ? length : prefix[index]
+      if (isDeepStrictEqual(current, item)) continue
+    }
+    prefix.push(item)
+  }
+  if (!suffix.length) return prefix
+  return prefix.concat(suffix === terminal ? terminal : suffix.reverse())
 }
 
 export function assembleCodexBodyFromSse(chunks = [], fallback = {}) {
-  let response = fallback.response || fallback
-  let usage = response.usage || {}
+  return assembleCodexBodyFromEvents(
+    Iterator.from(chunks).map((line) => parseResponsesSseLine(line).event),
+    fallback,
+  )
+}
+
+// A lite stream may finalize a message without repeating all its text parts.
+// Overlay deltas only on missing text. An explicit terminal message remains authoritative.
+function responseHasMessage(items) {
+  return items.some((item) => item?.type === 'message' || item?.content?.length)
+}
+
+function isResponseTool(item) {
+  return item?.type === 'function_call' || item?.type === 'custom_tool_call'
+}
+
+function recoverMissingMessageParts(completed, deltas, terminal) {
+  const messages = [...completed].filter(([, item]) => item?.type === 'message')
+  const terminalHasMessage = responseHasMessage(terminal)
+  if (!messages.length) return terminalHasMessage ? '' : deltas.map((event) => event.delta || '').join('')
+  const terminalIds = new Set(terminal.map((item) => item?.id).filter(Boolean))
+  const byId = new Map(messages.filter(([, item]) => item.id).map(([index, item]) => [item.id, index]))
+  const soleIndex = messages.length === 1 ? messages[0][0] : undefined
+  const repairs = new Map()
+  const unattributed = []
+  for (const event of deltas) {
+    if (!event.delta) continue
+    const index = Number.isInteger(event.output_index)
+      ? event.output_index
+      : event.item_id
+        ? byId.get(event.item_id)
+        : soleIndex
+    const item = completed.get(index)
+    if (terminalIds.size && terminalIds.has(item?.id || event.item_id)) continue
+    if (terminalHasMessage && !item?.id && !event.item_id && terminal[index]?.type === 'message') continue
+    if (index === undefined || (item && item.type !== 'message')) {
+      if (!terminalHasMessage) unattributed.push(event.delta)
+      continue
+    }
+    const part = Number.isInteger(event.content_index) && event.content_index >= 0 ? event.content_index : 0
+    let repair = repairs.get(index)
+    const block = repair?.parts.get(part)
+    if (block) {
+      block.text += event.delta
+      continue
+    }
+    if (item?.content?.[part]?.type === 'output_text' && item.content[part].text) continue
+    if (!repair) {
+      const message = item || { type: 'message', role: 'assistant', ...(event.item_id && { id: event.item_id }) }
+      repair = { item: message, parts: new Map() }
+      repairs.set(index, repair)
+    }
+    repair.parts.set(part, { type: 'output_text', text: String(event.delta) })
+  }
+  for (const [index, { item, parts }] of repairs) {
+    // Empty placeholders own their original index and annotations. Insertions
+    // use wire positions in the growing output and must never overwrite a shifted part.
+    const original = Array.isArray(item.content) ? item.content : []
+    const content = []
+    let cursor = 0
+    for (const part of [...parts.keys()].sort((a, b) => a - b)) {
+      const block = parts.get(part)
+      if (original[part]?.type === 'output_text') {
+        while (cursor < part) content.push(original[cursor++])
+        content.push({ ...original[cursor++], text: block.text })
+      } else {
+        while (content.length < part && cursor < original.length) content.push(original[cursor++])
+        content.push(block)
+      }
+    }
+    while (cursor < original.length) content.push(original[cursor++])
+    completed.set(index, { ...item, content })
+  }
+  const remainder = unattributed.join('')
+  if (remainder) {
+    const ordered = messages.sort(([a], [b]) => a - b).map(([index]) => completed.get(index))
+    if (outputTextFromCodex({ output: ordered }) === remainder) return ''
+  }
+  return remainder
+}
+
+export function assembleCodexBodyFromEvents(events, fallback = {}) {
+  const assembler = createCodexResponseAssembler()
+  for (const event of events) if (!assembler.push(event)) break
+  return assembler.finish(fallback)
+}
+
+// Streaming callers can discard each decoded event as soon as it is observed.
+// Some kernel transports provide the fallback response only after the stream ends.
+export function createCodexResponseAssembler() {
+  const observed = Object.create(null)
   const state = createChatSseState()
   const deltas = []
-  let output = response.output || []
-  for (const line of chunks) {
-    const event = parseSseData(line).event
-    if (!event) continue
-    if (event.response) response = { ...response, ...event.response }
-    if (event.response?.usage || event.usage) usage = event.response?.usage || event.usage
-    if (event.type === 'response.output_text.delta') deltas.push(event.delta || '')
-    const item = event.item
-    if (
-      (event.type === 'response.output_item.added' || event.type === 'response.output_item.done') &&
-      (item?.type === 'function_call' || item?.type === 'custom_tool_call')
-    ) {
-      const slot = bindTool(state, [event.output_index, event.item_id, item.call_id, item.id], {
-        id: item.call_id || item.id,
-        name: item.name,
-      })
-      slot.type = item.type
-      slot.itemId = item.id || event.item_id || slot.itemId
-      if (item.namespace !== undefined) slot.namespace = item.namespace
-      toolDoneDeltas(slot, item.arguments ?? item.input)
-    } else if (
-      event.type === 'response.function_call_arguments.delta' ||
-      event.type === 'response.custom_tool_call_input.delta'
-    ) {
-      const slot = bindTool(state, [event.output_index, event.item_id])
-      slot.type = event.type === 'response.custom_tool_call_input.delta' ? 'custom_tool_call' : 'function_call'
-      slot.args += event.delta || ''
-    } else if (
-      event.type === 'response.function_call_arguments.done' ||
-      event.type === 'response.custom_tool_call_input.done'
-    ) {
-      const slot = bindTool(state, [event.output_index, event.item_id], { name: event.name })
-      slot.type = event.type === 'response.custom_tool_call_input.done' ? 'custom_tool_call' : 'function_call'
-      toolDoneDeltas(slot, event.arguments ?? event.input)
+  const received = new Map()
+  let observedUsage, observedOutput, failure
+
+  function push(event) {
+    if (failure) return false
+    if (!event) return true
+    if (event.response) Object.assign(observed, event.response)
+    if (event.response?.usage || event.usage) observedUsage = event.response?.usage || event.usage
+    if (event.response?.output) observedOutput = event.response.output
+    if (event.type === 'response.output_text.delta') {
+      // A decoder may reuse its event. Retain only the text and its routing fields.
+      const { output_index, item_id, content_index, delta } = event
+      const last = deltas[deltas.length - 1]
+      if (
+        last &&
+        last.output_index === output_index &&
+        last.item_id === item_id &&
+        last.content_index === content_index &&
+        typeof delta === 'string' &&
+        typeof last.delta === 'string'
+      ) {
+        last.delta += delta
+      } else {
+        deltas.push({ output_index, item_id, content_index, delta })
+      }
+      return true
     }
-    if (event.response?.output) output = event.response.output
+    recordCompletedResponseItem(received, event)
+    try {
+      applyToolEvent(state, event)
+      return true
+    } catch (error) {
+      // Continue draining the transport: an explicit upstream failure still takes precedence.
+      failure = error
+      return false
+    }
   }
-  const tools = [...new Set(state.tools.values())].map((slot) => ({
-    type: slot.type,
-    ...(slot.itemId ? { id: slot.itemId } : {}),
-    ...(slot.namespace !== undefined ? { namespace: slot.namespace } : {}),
-    call_id: slot.id,
-    name: slot.name,
-    [slot.type === 'custom_tool_call' ? 'input' : 'arguments']: slot.args,
-  }))
-  // Complete output is authoritative; only repair tools absent from it.
-  const known = new Set(
-    output
-      .filter((item) => item?.type === 'function_call' || item?.type === 'custom_tool_call')
-      .map((item) => item.call_id || item.id),
-  )
-  output = [...output, ...tools.filter((item) => !known.has(item.call_id || item.id))]
-  if (!output.some((item) => item?.type === 'message' || item?.content?.length)) {
-    const text = deltas.length ? deltas.join('') : outputTextFromCodex(response)
-    if (text || !output.length)
-      output.unshift({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] })
+
+  function finish(fallback = {}) {
+    if (failure) throw failure
+    const base = fallback.response || fallback
+    const response = { ...base, ...observed }
+    const usage = observedUsage || base.usage || {}
+    let output = observedOutput || base.output || []
+    const completed = state.sawTool || deltas.length ? new Map(received) : received
+    const unindexed = []
+    if (state.sawTool) {
+      const supplied = { function_call: new Map(), custom_tool_call: new Map() }
+      for (const item of output) {
+        if (isResponseTool(item)) supplied[item.type].set(item.call_id || item.id, item)
+      }
+      for (const slot of new Set(state.tools.values())) {
+        const done = completed.get(slot.outputIndex)
+        const authoritative = supplied[slot.type].get(slot.id || slot.itemId)
+        const tool = authoritative || {
+          type: slot.type,
+          ...(slot.itemId ? { id: slot.itemId } : {}),
+          ...(slot.namespace !== undefined ? { namespace: slot.namespace } : {}),
+          call_id: slot.id,
+          name: slot.name,
+          [slot.type === 'custom_tool_call' ? 'input' : 'arguments']: slot.args,
+        }
+        if (slot.outputIndex !== undefined && (!done || done.type === slot.type))
+          completed.set(slot.outputIndex, done && !authoritative ? { ...tool, ...done } : tool)
+        else if (!authoritative) unindexed.push(tool)
+      }
+    }
+    const missingText = deltas.length ? recoverMissingMessageParts(completed, deltas, output) : ''
+    output = completed.size ? mergeCompletedResponseItems(output, completed, true) : [...output]
+    for (const item of unindexed) output.push(item)
+    if (missingText || !responseHasMessage(output)) {
+      const text = missingText || (!deltas.length ? outputTextFromCodex(response) : '')
+      if (text || !output.length)
+        output.unshift({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] })
+    }
+    return { ...response, output, usage }
   }
-  return { ...response, output, usage }
+
+  return { push, finish }
 }
 
 /** Conversion errors a client should see as a structured 502, not a crash. */

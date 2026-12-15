@@ -1,0 +1,105 @@
+; A and B denote disjoint parts of the full classifier tuple. Equality of
+; ordered pairs is equality of all seven NULL-aware stored inputs. Unused
+; templates may repeat a rejected template. The same filter is held fixed.
+(set-logic QF_UFLIA)
+(declare-fun visible (Int Int) Bool)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(declare-const d Int)
+(declare-const e Int)
+(declare-const f Int)
+(declare-const g Int)
+(declare-const h Int)
+(declare-const x Int)
+(declare-const y Int)
+(assert (not (or (visible a b) (visible c d) (visible e f) (visible g h))))
+(define-fun known () Bool
+  (or (and (= x a) (= y b)) (and (= x c) (= y d))
+      (and (= x e) (= y f)) (and (= x g) (= y h))))
+; Inductive step. After rank k an open prefix ends at k. A closed
+; prefix has already stopped strictly before k. The empty prefix has
+; rank zero and open=true. The probe may cover at most the unspent budget.
+(declare-const first Int)
+(declare-const k Int)
+(declare-const open Bool)
+(declare-const boundary Int)
+(assert (and (<= 1 first) (<= first 500) (<= 0 k) (< k (- 2000 first))
+             (<= 0 boundary) (<= boundary k) (= open (= boundary k))))
+(define-fun next-open () Bool (and open known))
+(define-fun rank () Int (+ k 1))
+(define-fun next-boundary () Int (ite next-open rank boundary))
+(define-fun spent () Int (+ first next-boundary))
+(define-fun eligible () Bool (and known open))
+; Taking the greatest eligible rank is equivalent to retaining the last
+; item of the ordered prefix. Rank zero means that the probe returns no row.
+(define-fun top-one () Int (ite (and eligible (> rank boundary)) rank boundary))
+
+(echo "01 Every stored tuple that matches a rejected template is invisible")
+(push)
+(assert (and known (visible x y)))
+(check-sat)
+(pop)
+
+(echo "02 Base case at rank zero is open and represents no skipped row")
+(push)
+(assert (and (= k 0) (or (not open) (distinct boundary 0))))
+(check-sat)
+(pop)
+
+(echo "03 The prefix invariant survives one more input")
+(push)
+(assert (or (< next-boundary 0) (> next-boundary rank) (distinct next-open (= next-boundary rank))))
+(check-sat)
+(pop)
+
+(echo "04 A visible receipt closes the prefix before its own key")
+(push)
+(assert (and (visible x y) (or next-open (>= next-boundary rank))))
+(check-sat)
+(pop)
+
+(echo "05 A closed prefix cannot grow again")
+(push)
+(assert (and (not open) (distinct boundary next-boundary)))
+(check-sat)
+(pop)
+
+(echo "06 The greatest eligible rank gives the same cursor as the ordered list")
+(push)
+(assert (distinct top-one next-boundary))
+(check-sat)
+(pop)
+
+(echo "07 Cursor advancement never overspends the 2000-row budget")
+(push)
+(assert (or (< spent first) (> spent 2000)))
+(check-sat)
+(pop)
+
+(echo "08 A zero-row probe leaves the previous cursor rank intact")
+(push)
+(assert (and (= next-boundary 0) (distinct spent first)))
+(check-sat)
+(pop)
+
+(echo "09 Combining independent sets of column values can hide a visible receipt")
+(push)
+(assert (and (= x a) (= y d) (visible x y) (not known)))
+(check-sat)
+(get-value (a b c d x y known (visible x y)))
+(pop)
+
+(echo "10 Counting every known tuple after an intervening gap would lose a row")
+(push)
+(assert (and known (not open) (= boundary 2) (= k 3)))
+(check-sat)
+(get-value (k rank known open boundary next-boundary))
+(pop)
+
+(echo "11 One physical row can summarize the entire remaining logical budget")
+(push)
+(assert (and (= first 11) (= spent 2000)))
+(check-sat)
+(get-value (first rank top-one spent))
+(pop)

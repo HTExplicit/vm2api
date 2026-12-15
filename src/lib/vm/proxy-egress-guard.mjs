@@ -122,7 +122,10 @@ export async function reconcileRebindEgressStaleHolds(
           tag: REBIND_EGRESS_STALE_TAG,
           at: hold.at,
           guard: (current) => {
-            matched = current.proxy?.id === proxy.id && expectedNetwork(current, proxy.id) === network
+            matched =
+              current.schedule_hold.revision === hold.revision &&
+              current.proxy?.id === proxy.id &&
+              expectedNetwork(current, proxy.id) === network
             return matched
           },
         })

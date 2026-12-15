@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { observeSlotFiles } from '../../scripts/benchmark-helpers.mjs'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -709,12 +710,12 @@ test('readWorkerProxyEndpoint and readWorkerEgressMode cache unchanged worker.js
   fs.mkdirSync(runDir, { recursive: true })
   fs.writeFileSync(cfgPath, JSON.stringify({ proxy_url: 'socks5h://u:p@10.0.0.7:1080', egress_mode: 'socks' }))
 
-  const origReadFileSync = fs.readFileSync
   let workerReads = 0
-  t.mock.method(fs, 'readFileSync', (...args) => {
-    if (args[0] === cfgPath) workerReads += 1
-    return origReadFileSync.apply(fs, args)
-  })
+  t.after(
+    observeSlotFiles(path.dirname(cfgPath), (op, file) => {
+      if (op === 'readFileSync' && file === cfgPath) workerReads++
+    }),
+  )
 
   assert.equal(readWorkerProxyEndpoint(root, 'vm-77'), '10.0.0.7:1080')
   assert.equal(readWorkerEgressMode(root, 'vm-77'), 'socks')

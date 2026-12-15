@@ -5,7 +5,7 @@
  * All OpenAI/Codex slot selection, tier ranking, SWRR, sticky routing, and
  * session serialization are delegated solely to Rust `kin-scheduler`.
  */
-import { codexSpeedTier, isAstraUltrafast } from '../protocol/gpt-ids.mjs'
+import { codexSpeedTier, isAstraUltrafast, modelSlug } from '../protocol/gpt-ids.mjs'
 import { isGptModelEnabled } from '../protocol/gpt-model-policy.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { siwcCatalogSupportsTier, siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
@@ -217,22 +217,22 @@ export function codexAccountStatus(vm, now = Date.now(), policy = null) {
   return 'normal'
 }
 
-export function siwcAllowsServiceTier(vm, model, serviceTier) {
+export function siwcAllowsServiceTier(vm, model, serviceTier, indexes) {
   const tier = codexSpeedTier(serviceTier)
   if (!tier) return true
   if (!vm?.codex_siwc?.enabled) return !isAstraUltrafast(model, tier)
-  return isGptModelEnabled(String(model).split('/').at(-1)) && siwcCatalogSupportsTier(vm.codex_siwc, model, tier) === true
+  return isGptModelEnabled(modelSlug(model)) && siwcCatalogSupportsTier(vm.codex_siwc, model, tier, indexes) === true
 }
 
 /** Panel allowlist, account catalog and subscription speed entitlement. */
-export function codexSlotAllowsModel(vm, model, serviceTier, protocol) {
+export function codexSlotAllowsModel(vm, model, serviceTier, protocol, indexes) {
   if (!model) return true
-  if (!modelMatchesAllowlist(model, vm?.allowed_models ?? vm?.policy?.allowed_models)) return false
+  if (!modelMatchesAllowlist(model, vm?.allowed_models ?? vm?.policy?.allowed_models, indexes)) return false
   // Standalone search and Images use the slot's OAuth grant, outside the SIWC model catalog.
   if (protocol === 'openai.search' || protocol === 'openai.images') return true
   return (
-    siwcAllowsServiceTier(vm, model, serviceTier) &&
-    (!vm?.codex_siwc?.enabled || siwcModelAvailable(vm.codex_siwc.models, model))
+    siwcAllowsServiceTier(vm, model, serviceTier, indexes) &&
+    (!vm?.codex_siwc?.enabled || siwcModelAvailable(vm.codex_siwc.models, model, indexes))
   )
 }
 

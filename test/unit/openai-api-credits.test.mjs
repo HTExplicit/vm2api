@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { OpenaiApiRepo } from '../../src/lib/db/repos/openai-api-repo.mjs'
 import { OpenaiApiCreditsService } from '../../src/lib/oauth/openai-api-credits.mjs'
 import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
@@ -30,13 +30,11 @@ function jwt(payload) {
   return `header.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.signature`
 }
 
-function fixture(t, { plan = 'prolite', proxy = { url: 'socks5h://127.0.0.1:1080' } } = {}) {
+async function fixture(t, { plan = 'prolite', proxy = { url: 'socks5h://127.0.0.1:1080' } } = {}) {
+  const { db, close } = await openTestDatabase({ prefix: 'account_credits' })
+  t.after(close)
   const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-api-credits-'))
-  const db = createDatabase({ dataDir: path.join(projectRoot, 'data') })
-  t.after(() => {
-    db.close()
-    fs.rmSync(projectRoot, { recursive: true, force: true })
-  })
+  t.after(() => fs.rmSync(projectRoot, { recursive: true }))
   const vmId = 'vm-api-promo'
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
   fs.mkdirSync(path.join(projectRoot, 'vms', vmId), { recursive: true })
@@ -64,6 +62,7 @@ function fixture(t, { plan = 'prolite', proxy = { url: 'socks5h://127.0.0.1:1080
   return {
     projectRoot,
     vmId,
+    close,
     repo,
     account,
     vm: () => JSON.parse(fs.readFileSync(file, 'utf8')),
@@ -138,8 +137,8 @@ function linked(outcome = 'pending') {
   }
 }
 
-test('account summaries derive a twelve-character key prefix without revealing short secrets', (t) => {
-  const slot = fixture(t)
+test('account summaries derive a twelve-character key prefix without revealing short secrets', async (t) => {
+  const slot = await fixture(t)
   const store = new ApiEndpointStore({ db: slot.repo.db })
   const endpoint = store.create({ kind: 'openai' })
   const service = slot.service(() => assert.fail('summary must not make official requests'))
@@ -169,7 +168,7 @@ test('account summaries derive a twelve-character key prefix without revealing s
 
 test('only the six normalized Pro plan values can query promo eligibility', async (t) => {
   for (const plan of ['prolite', 'chatgptprolite', 'pro', 'chatgptpro', 'promax', 'chatgptpromax']) {
-    const slot = fixture(t, { plan })
+    const slot = await fixture(t, { plan })
     const mock = mcpMock()
     const view = await slot.service(mock.fetch).preview(slot.vmId)
     assert.equal(view.pro_eligible, true, plan)
@@ -177,7 +176,7 @@ test('only the six normalized Pro plan values can query promo eligibility', asyn
     assert.equal(mock.tools().length, 2)
   }
   for (const plan of ['free', 'plus', 'team', 'business', 'edu']) {
-    const slot = fixture(t, { plan })
+    const slot = await fixture(t, { plan })
     let requests = 0
     const service = slot.service(async () => {
       requests += 1
@@ -190,24 +189,22 @@ test('only the six normalized Pro plan values can query promo eligibility', asyn
   }
 })
 
-test('repository rebind reads the restored database instead of its closed previous connection', (t) => {
-  const slot = fixture(t)
-  const restored = createDatabase({ dataDir: path.join(slot.projectRoot, 'restored') })
-  try {
-    new OpenaiApiRepo(restored).upsertAccount(ACCOUNT_ID, { vm_id: slot.vmId, claim_status: 'claimed' })
-    slot.repo.upsertAccount(ACCOUNT_ID, { claim_status: 'eligible' })
-    const sameRepo = slot.repo.rebind(restored)
-    assert.equal(sameRepo, slot.repo)
-    assert.equal(slot.repo.getAccount(ACCOUNT_ID).claim_status, 'claimed')
-    slot.repo.upsertOrg(ORG_ID, { balance: '21.30', endpoint_id: 'ep-restored' })
-    assert.equal(new OpenaiApiRepo(restored).getOrg(ORG_ID).endpoint_id, 'ep-restored')
-  } finally {
-    restored.close()
-  }
+test('repository rebind reads the restored database instead of its closed previous connection', async (t) => {
+  const slot = await fixture(t)
+  const { db: restored, close } = await openTestDatabase({ prefix: 'restored_credits' })
+  t.after(close)
+  new OpenaiApiRepo(restored).upsertAccount(ACCOUNT_ID, { vm_id: slot.vmId, claim_status: 'claimed' })
+  slot.repo.upsertAccount(ACCOUNT_ID, { claim_status: 'eligible' })
+  await slot.close()
+  const sameRepo = slot.repo.rebind(restored)
+  assert.equal(sameRepo, slot.repo)
+  assert.equal(slot.repo.getAccount(ACCOUNT_ID).claim_status, 'claimed')
+  slot.repo.upsertOrg(ORG_ID, { balance: '21.30', endpoint_id: 'ep-restored' })
+  assert.equal(new OpenaiApiRepo(restored).getOrg(ORG_ID).endpoint_id, 'ep-restored')
 })
 
 test('preview persists the offer and destinations without modifying OAuth credentials or runtime intent', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   const before = readCodexAccounts(slot.projectRoot, slot.vmId)
   const mock = mcpMock({ sse: true })
   const view = await slot.service(mock.fetch).preview(slot.vmId)
@@ -227,7 +224,7 @@ test('preview persists the offer and destinations without modifying OAuth creden
 })
 
 test('an expired eligibility sample is refreshed before a new claim and an external link stays locked', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   let time = Date.parse('2026-11-01T00:00:00Z')
   const preview = { eligible: true, offer: OFFER }
   const mock = mcpMock({ preview, link: () => assert.fail('an external link must not be submitted again') })
@@ -245,7 +242,7 @@ test('an expired eligibility sample is refreshed before a new claim and an exter
 })
 
 test('balance updates expose organization details without making old promo eligibility fresh', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   let time = Date.parse('2026-11-01T00:00:00Z')
   const service = slot.service(mcpMock().fetch, { now: () => time })
   const first = await service.preview(slot.vmId)
@@ -269,7 +266,7 @@ test('balance updates expose organization details without making old promo eligi
 })
 
 test('claim selects the sole organization and persists its operation before linking, then blocks duplicate claims', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   let linkCalls = 0
   const mock = mcpMock({
     link: (args) => {
@@ -295,7 +292,7 @@ test('claim selects the sole organization and persists its operation before link
 })
 
 test('multiple organizations require a deliberate selection before issuing link_api_org', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   const mock = mcpMock({
     destinations: [DESTINATION, { ...DESTINATION, destination_account_id: 'org-other', display_name: 'Other' }],
     link: () => assert.fail('selection is required'),
@@ -307,7 +304,7 @@ test('multiple organizations require a deliberate selection before issuing link_
 })
 
 test('pending delivery survives service recreation and rechecks the same operation and destination', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   const linkArguments = []
   const mock = mcpMock({
     link: (args) => {
@@ -328,7 +325,7 @@ test('pending delivery survives service recreation and rechecks the same operati
 })
 
 test('an uncertain link failure keeps the operation so the next attempt cannot issue a second claim', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   const attempts = []
   const mock = mcpMock({
     link: (args) => {
@@ -350,7 +347,7 @@ test('an uncertain link failure keeps the operation so the next attempt cannot i
 })
 
 test('external already_linked previews lock the claim action without issuing a new link', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   const benefit = { currency: 'USD', cadence: 'monthly', period_credit_amount_usd: '100', expires_at: EXPIRES }
   const mock = mcpMock({
     preview: { eligible: false, ineligibility_reason: 'already_linked', offer: null, benefit },
@@ -365,7 +362,7 @@ test('external already_linked previews lock the claim action without issuing a n
 })
 
 test('missing proxy rejects before a promo request and does not fall back to direct transport', async (t) => {
-  const slot = fixture(t, { proxy: null })
+  const slot = await fixture(t, { proxy: null })
   let requests = 0
   await assert.rejects(
     slot
@@ -379,7 +376,7 @@ test('missing proxy rejects before a promo request and does not fall back to dir
 })
 
 test('same-action calls join while a concurrent claim cannot return an in-flight preview as success', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   let resumeInitialize
   let markStarted
   const started = new Promise((resolve) => {
@@ -410,7 +407,7 @@ test('same-action calls join while a concurrent claim cannot return an in-flight
 })
 
 test('proxy rebind after MCP initialize stops the claim before another RPC is sent', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   slot.repo.upsertAccount(ACCOUNT_ID, {
     vm_id: slot.vmId,
     claim_status: 'eligible',
@@ -442,7 +439,7 @@ test('proxy rebind after MCP initialize stops the claim before another RPC is se
 })
 
 test('proxy rebind before preview persistence discards the old proxy result', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   const mock = mcpMock()
   const service = slot.service(async (url, init) => {
     const response = await mock.fetch(url, init)
@@ -462,7 +459,7 @@ test('proxy rebind before preview persistence discards the old proxy result', as
 })
 
 test('proxy rebind during link response leaves only the persisted operation for recovery', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   slot.repo.upsertAccount(ACCOUNT_ID, {
     vm_id: slot.vmId,
     claim_status: 'eligible',
@@ -489,7 +486,7 @@ test('proxy rebind during link response leaves only the persisted operation for 
 })
 
 test('replacing the OAuth account does not inherit the previous account claim, key or balance', async (t) => {
-  const slot = fixture(t)
+  const slot = await fixture(t)
   slot.repo.upsertOrg(ORG_ID, { display_name: 'Personal', balance: '37.00' })
   slot.repo.upsertAccount(ACCOUNT_ID, {
     vm_id: slot.vmId,
@@ -520,8 +517,8 @@ test('replacing the OAuth account does not inherit the previous account claim, k
   assert.equal(slot.repo.getAccount(ACCOUNT_ID).key_id, 'ek-previous', 'old account data remains preserved')
 })
 
-test('account patches preserve independent key and claim state while balances stay organization-owned', (t) => {
-  const slot = fixture(t)
+test('account patches preserve independent key and claim state while balances stay organization-owned', async (t) => {
+  const slot = await fixture(t)
   slot.repo.upsertOrg(ORG_ID, {
     display_name: 'Shared organization',
     project_id: 'proj-vm2api',
@@ -550,8 +547,8 @@ test('account patches preserve independent key and claim state while balances st
   assert.equal(saved.balance, undefined, 'organization balances are not copied to every account row')
 })
 
-test('legacy account web fields are no longer read or written by account operations', (t) => {
-  const slot = fixture(t)
+test('legacy account web fields are no longer read or written by account operations', async (t) => {
+  const slot = await fixture(t)
   const state = { cookies: [{ name: 'session', value: 'never-plain-in-db' }], origins: [] }
   slot.repo.upsertAccount(ACCOUNT_ID, { vm_id: slot.vmId, storage_state: state, fingerprint: { legacy: true } })
   const raw = slot.repo.db

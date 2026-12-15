@@ -1,0 +1,61 @@
+; Exact, nonnegative integer token buckets after numeric coercion.
+; OpenAI inclusive input excludes cache reads and writes exactly once.
+; The second pass sees disjoint names if any cache amount was present.
+; The formula for no cache is also a fixed point. No IEEE rounding claims.
+(set-logic QF_LIA)
+(declare-const input Int)
+(declare-const reads Int)
+(declare-const writes Int)
+(declare-const long Int)
+(declare-const wire Bool)
+(assert (and (>= input 0) (>= reads 0) (>= writes 0) (<= 0 long writes)))
+(define-fun deduct ((n Int)) Int (ite (>= n (+ reads writes)) (- n reads writes) 0))
+(define-fun once () Int (ite wire (deduct input) input))
+(define-fun wireAgain () Bool (and wire (= reads 0) (= writes 0)))
+(define-fun twice () Int (ite wireAgain (deduct once) once))
+(define-fun short () Int (- writes long))
+(define-fun prompt () Int (+ once reads short long))
+
+(echo "01 Removing a second pass leaves input unchanged")
+(push)
+(assert (distinct once twice))
+(check-sat)
+(pop)
+
+(echo "02 An inclusive input with valid parts conserves tokens")
+(push)
+(assert (and wire (>= input (+ reads writes)) (distinct prompt input)))
+(check-sat)
+(pop)
+
+(echo "03 A disjoint input is never reduced")
+(push)
+(assert (and (not wire) (distinct once input)))
+(check-sat)
+(pop)
+
+(echo "04 Overspecified cache amounts clamp uncached inclusive input to zero")
+(push)
+(assert (and wire (< input (+ reads writes)) (distinct once 0)))
+(check-sat)
+(pop)
+
+(echo "05 Valid write splits preserve both total and nonnegativity")
+(push)
+(assert (or (< short 0) (distinct (+ short long) writes)))
+(check-sat)
+(pop)
+
+(echo "06 Subtracting cached input twice can erase an uncached token")
+(push)
+(assert (and wire (= input 2) (= reads 1) (= writes 0) (distinct once (deduct once))))
+(check-sat)
+(get-value (input reads writes once (deduct once)))
+(pop)
+
+(echo "07 Conservation requires the inclusive total to cover the cache")
+(push)
+(assert (and wire (= input 1) (= reads 2) (= writes 0) (distinct prompt input)))
+(check-sat)
+(get-value (input reads writes once prompt))
+(pop)

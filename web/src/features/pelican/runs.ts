@@ -1,3 +1,4 @@
+import { createStore } from 'zustand/vanilla'
 import type {
   PelicanAccount,
   PelicanBatch,
@@ -24,15 +25,22 @@ type Request = (
   effort: string
 ) => Promise<PelicanResult>
 
+type EditBatch = (batch: PelicanBatch) => PelicanBatch
+type PendingSave = {
+  first: PelicanBatch
+  latest: PelicanBatch
+  edits: EditBatch[]
+}
+
 /** A page-local batch runner. Only the history, never requests, survives reload. */
 export class PelicanRuns {
-  private state: RunState = {
+  private store = createStore<RunState>(() => ({
     batches: [],
     ready: false,
     running: false,
     storageError: null,
-  }
-  private listeners = new Set<() => void>()
+  }))
+  private pending?: PendingSave
   private loading?: Promise<void>
   private writes: Promise<void> = Promise.resolve()
 
@@ -41,21 +49,11 @@ export class PelicanRuns {
     private history: History
   ) {}
 
-  snapshot = () => this.state
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener)
-    return () => {
-      this.listeners.delete(listener)
-    }
-  }
-
-  private publish(patch: Partial<RunState>) {
-    this.state = { ...this.state, ...patch }
-    this.listeners.forEach((listener) => listener())
-  }
+  snapshot = this.store.getState
+  subscribe = this.store.subscribe
 
   private storageFailure(error: unknown) {
-    this.publish({
+    this.store.setState({
       storageError: `本地历史保存不可用：${error instanceof Error ? error.message : String(error)}。当前结果仍可查看和下载。`,
     })
   }
@@ -72,41 +70,71 @@ export class PelicanRuns {
               : item
           ),
         }))
-        this.publish({ batches, ready: true })
+        this.store.setState({ batches, ready: true })
       })
       .catch((error: unknown) => {
         this.storageFailure(error)
-        this.publish({ ready: true })
+        this.store.setState({ ready: true })
       })
     return this.loading
   }
 
-  private save(batch: PelicanBatch) {
-    this.writes = this.writes
-      .then(() => this.history.save(batch))
-      .catch((error: unknown) => {
-        this.storageFailure(error)
-      })
+  private write(operation: () => Promise<void>) {
+    this.writes = this.writes.then(operation).catch((error: unknown) => {
+      this.storageFailure(error)
+    })
+    return this.writes
+  }
+
+  private async persist(batch: PelicanBatch) {
+    try {
+      await this.history.save(batch)
+      return true
+    } catch (error) {
+      this.storageFailure(error)
+      return false
+    }
+  }
+
+  private save(batch: PelicanBatch, edit?: EditBatch) {
+    if (edit && this.pending?.latest.id === batch.id) {
+      this.pending.latest = batch
+      this.pending.edits.push(edit)
+      return
+    }
+    const group: PendingSave = { first: batch, latest: batch, edits: [] }
+    this.pending = group
+    this.write(async () => {
+      if (this.pending === group) this.pending = undefined
+      if ((await this.persist(group.latest)) || !group.edits.length) return
+      // Replay in order: an earlier snapshot may fit, or a transient error may
+      // clear by the final retry. Keep edits rather than every full result array.
+      let snapshot = group.first
+      await this.persist(snapshot)
+      for (const apply of group.edits) {
+        snapshot = apply(snapshot)
+        await this.persist(snapshot)
+      }
+    })
   }
 
   private update(batchId: string, itemId: string, patch: Partial<PelicanItem>) {
-    const batches = this.state.batches.map((batch) =>
-      batch.id === batchId
-        ? {
-            ...batch,
-            results: batch.results.map((item) =>
-              item.id === itemId ? { ...item, ...patch } : item
-            ),
-          }
-        : batch
-    )
-    this.publish({ batches })
-    this.save(batches.find((batch) => batch.id === batchId)!)
+    const edit: EditBatch = (batch) => ({
+      ...batch,
+      results: batch.results.map((item) =>
+        item.id === itemId ? { ...item, ...patch } : item
+      ),
+    })
+    const batches = this.snapshot().batches.slice()
+    const index = batches.findIndex((batch) => batch.id === batchId)
+    batches[index] = edit(batches[index])
+    this.save(batches[index], edit)
+    this.store.setState({ batches, running: true })
   }
 
   start = (accounts: PelicanAccount[], model: string, effort: string) => {
-    if (!this.state.ready || this.state.running || !accounts.length || !model)
-      return
+    const { ready, running } = this.snapshot()
+    if (!ready || running || !accounts.length || !model) return
     const batch: PelicanBatch = {
       id: crypto.randomUUID(),
       createdAt: Date.now(),
@@ -118,8 +146,11 @@ export class PelicanRuns {
         status: 'running',
       })),
     }
-    this.publish({ batches: [batch, ...this.state.batches], running: true })
     this.save(batch)
+    this.store.setState({
+      batches: [batch, ...this.snapshot().batches],
+      running: true,
+    })
     void this.execute(batch, batch.results)
   }
 
@@ -153,12 +184,12 @@ export class PelicanRuns {
         })
       })
     )
-    this.publish({ running: false })
+    this.store.setState({ running: false })
   }
 
   retry = (batchId: string, itemId: string) => {
-    if (this.state.running) return
-    const batch = this.state.batches.find(
+    if (this.snapshot().running) return
+    const batch = this.snapshot().batches.find(
       (candidate) => candidate.id === batchId
     )
     const item = batch?.results.find((candidate) => candidate.id === itemId)
@@ -168,19 +199,25 @@ export class PelicanRuns {
       !['error', 'cancelled', 'interrupted'].includes(item.status)
     )
       return
-    this.publish({ running: true })
     this.update(batchId, itemId, { status: 'running', result: undefined })
     void this.execute(batch, [item])
   }
 
   clear = async () => {
-    if (this.state.running) return
-    await this.writes
-    try {
+    if (!this.snapshot().ready) await this.load()
+    if (this.snapshot().running) return
+    // A retry replaces the batch object while retaining its id.
+    const before = this.snapshot().batches
+    this.pending = undefined
+    return this.write(async () => {
       await this.history.clear()
-      this.publish({ batches: [], storageError: null })
-    } catch (error) {
-      this.storageFailure(error)
-    }
+      let batches = this.snapshot().batches
+      if (batches === before) batches = []
+      else {
+        const cleared = new Set(before)
+        batches = batches.filter((batch) => !cleared.has(batch))
+      }
+      this.store.setState({ batches, storageError: null })
+    })
   }
 }

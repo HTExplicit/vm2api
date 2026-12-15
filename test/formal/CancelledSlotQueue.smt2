@@ -1,0 +1,65 @@
+; One transition of a FIFO of distinct waiters. Inspect the relative
+; indices of any two surviving waiters to show order preservation by
+; deletion. A callback has left the critical section before owner removal.
+; Resolving a promise wakes its waiter at most once. Liveness is conditional
+; on the owner eventually returning and the event loop running its callbacks.
+(set-logic QF_LIA)
+(declare-const len Int)
+(declare-const removed Int)
+(declare-const i Int)
+(declare-const j Int)
+(declare-const cancelled Bool)
+(declare-const ownerExited Bool)
+(declare-const completedPower Int)
+(declare-const latestPower Int)
+(assert (and (> len 0) (<= 0 removed) (< removed len) (<= 0 i) (< i len) (<= 0 j) (< j len)))
+(assert (and (> completedPower 0) (>= latestPower completedPower)))
+(assert (or (not (= removed 0)) ownerExited cancelled))
+(define-fun position ((k Int)) Int (ite (< removed k) (- k 1) k))
+(define-fun grant () Bool (and (= removed 0) (> len 1)))
+(define-fun pending () Bool (> len 1))
+(define-fun clearPower () Bool (= completedPower latestPower))
+
+(echo "01 Relative order of all other queued operations is preserved")
+(push)
+(assert (and (< i j) (distinct removed i) (distinct removed j) (>= (position i) (position j))))
+(check-sat)
+(pop)
+
+(echo "02 Cancelling an interior waiter never wakes a second owner")
+(push)
+(assert (and cancelled (> removed 0) grant))
+(check-sat)
+(pop)
+
+(echo "03 Removing the last owner evicts the queue and resolves no waiter")
+(push)
+(assert (and (= len 1) (or pending grant)))
+(check-sat)
+(pop)
+
+(echo "04 Exactly the next position is promoted on a head removal")
+(push)
+(assert (and grant (distinct i removed) (= (position i) 0) (distinct i 1)))
+(check-sat)
+(pop)
+
+(echo "05 A stale power completion cannot delete a later marker")
+(push)
+(assert (and (< completedPower latestPower) clearPower))
+(check-sat)
+(pop)
+
+(echo "06 An unconditional wake on cancellation could overlap the current owner")
+(push)
+(assert (and (> removed 0) (> len 2) (not ownerExited) cancelled))
+(check-sat)
+(get-value (len removed cancelled ownerExited grant))
+(pop)
+
+(echo "07 Removing a power marker unconditionally loses a later operation")
+(push)
+(assert (and (< completedPower latestPower) (not clearPower)))
+(check-sat)
+(get-value (completedPower latestPower clearPower))
+(pop)

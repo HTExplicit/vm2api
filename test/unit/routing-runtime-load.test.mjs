@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import net from 'node:net'
+import fc from 'fast-check'
+import { DEFAULT_MAX_ACCOUNTS_PER_REQUEST, MAX_ACCOUNTS_PER_REQUEST } from '../../src/lib/core/config.mjs'
 import { buildRouting, buildVmDetail } from '../../src/lib/admin/panel-api.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
@@ -19,7 +21,7 @@ function runtimeFor(file) {
   return createRoutingRuntime({ routingConfigPath: file })
 }
 
-test('panel account cap persists, reloads and rejects values outside the three-account ceiling', async (t) => {
+test('panel account cap persists all supported values and rejects invalid patches atomically', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-account-cap-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const file = path.join(root, 'routing.json')
@@ -32,24 +34,44 @@ test('panel account cap persists, reloads and rejects values outside the three-a
     stickyRouter: { reloadConfig() {} },
     accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
   })
-  for (const cap of [1, 2, 3]) {
+  assert.equal(MAX_ACCOUNTS_PER_REQUEST, 16)
+  assert.equal(DEFAULT_MAX_ACCOUNTS_PER_REQUEST, 4)
+  for (let cap = 1; cap <= MAX_ACCOUNTS_PER_REQUEST; cap++) {
     await runtime.persistRoutingPatch({ failover: { max_accounts_per_request: cap } })
     assert.equal(routingConfig.failover.max_accounts_per_request, cap)
     assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, cap)
     assert.equal(routingConfig.failover.max_total_attempts, 12)
   }
-  for (const cap of [0, 4, -1, 1.5, '2', null]) {
-    const before = fs.readFileSync(file, 'utf8')
-    await assert.rejects(runtime.persistRoutingPatch({ failover: { max_accounts_per_request: cap } }), {
-      code: 'invalid_failover_account_cap',
-      status: 400,
-    })
-    assert.equal(fs.readFileSync(file, 'utf8'), before)
-    assert.equal(routingConfig.failover.max_accounts_per_request, 3)
-  }
-  for (const cap of [undefined, 0, 4, -1, 'invalid', null]) {
+  const invalid = fc.oneof(
+    fc.integer({ max: 0 }),
+    fc.integer({ min: 17 }),
+    fc.string(),
+    fc.boolean(),
+    fc.constant(null),
+  )
+  const before = fs.readFileSync(file, 'utf8')
+  await fc.assert(
+    fc.asyncProperty(invalid, async (cap) => {
+      await assert.rejects(runtime.persistRoutingPatch({ failover: { max_accounts_per_request: cap } }), {
+        code: 'invalid_failover_account_cap',
+        status: 400,
+      })
+      assert.equal(fs.readFileSync(file, 'utf8'), before)
+      assert.equal(routingConfig.failover.max_accounts_per_request, MAX_ACCOUNTS_PER_REQUEST)
+    }),
+    { seed: 1930223, numRuns: 48, examples: [[0], [17], [-1], [1.5], ['2'], [null]] },
+  )
+  for (const [cap, expected] of [
+    [undefined, 4],
+    [0, 4],
+    [4, 4],
+    [-1, 4],
+    ['invalid', 4],
+    [null, 4],
+    [17, 16],
+  ]) {
     fs.writeFileSync(file, JSON.stringify({ codex: { quota: {} }, failover: { max_accounts_per_request: cap } }))
-    assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, 3)
+    assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, expected)
   }
 })
 

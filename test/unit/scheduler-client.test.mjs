@@ -5,6 +5,8 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { text } from 'node:stream/consumers'
+import fc from 'fast-check'
 import { fileURLToPath } from 'node:url'
 
 import { buildVmList } from '../../src/lib/admin/panel-api.mjs'
@@ -1643,12 +1645,15 @@ test('real kin-scheduler: long queue wait (>2.1s), transient request timeout pre
       session_id: 'aaaaaaaa-1111-4111-8111-111111111111',
     }),
   )
+  // A wall-clock correction must not shorten elapsed queue or FIFO time.
+  let firstReleaseStarted = false
   const releaseTimer = setTimeout(() => {
+    firstReleaseStarted = true
     void client.release({ lease_id: blocker.lease_id, outcome: 'ok' }).catch(() => {})
   }, 2_200)
   t.after(() => clearTimeout(releaseTimer))
 
-  const queuedStart = Date.now()
+  const queuedStart = performance.now()
   const queuedLease = await client.acquire(
     makeAcquireRequest({
       request_id: 'req_long_wait',
@@ -1656,7 +1661,8 @@ test('real kin-scheduler: long queue wait (>2.1s), transient request timeout pre
     }),
     { queueWaitMs: 5_000 },
   )
-  const waitedMs = Date.now() - queuedStart
+  const waitedMs = performance.now() - queuedStart
+  assert.ok(firstReleaseStarted, 'waiting request was admitted before its blocker released')
   assert.ok(waitedMs >= 2_050, `expected >2.05s queue wait, got ${waitedMs}ms`)
   assert.equal(queuedLease.selected_node.node_key, 'claude_vm:vm-1')
   assert.equal(client.pid, initialPid)
@@ -1665,7 +1671,7 @@ test('real kin-scheduler: long queue wait (>2.1s), transient request timeout pre
   // (a2) no_queue:true still waits in SessionGate FIFO (>2.1s, exceeding acquireHeadroomMs=2s)
   // while skipping pool capacity wait for other sessions.
   const sameSessionId = 'bbbbbbbb-2222-4222-8222-222222222222'
-  const otherStart = Date.now()
+  const otherStart = performance.now()
   await assert.rejects(
     () =>
       client.acquire(
@@ -1678,14 +1684,16 @@ test('real kin-scheduler: long queue wait (>2.1s), transient request timeout pre
       ),
     (err) => err instanceof SchedulerApiError && err.code === 'pool_exhausted',
   )
-  assert.ok(Date.now() - otherStart < 1_000, 'no_queue:true must skip pool queueWaitMs for other sessions')
+  assert.ok(performance.now() - otherStart < 1_000, 'no_queue:true must skip pool queueWaitMs for other sessions')
 
+  let secondReleaseStarted = false
   const releaseSameTimer = setTimeout(() => {
+    secondReleaseStarted = true
     void client.release({ lease_id: queuedLease.lease_id, outcome: 'ok' }).catch(() => {})
   }, 2_200)
   t.after(() => clearTimeout(releaseSameTimer))
 
-  const sameStart = Date.now()
+  const sameStart = performance.now()
   const sameLease = await client.acquire(
     makeAcquireRequest({
       request_id: 'req_no_queue_same_session_wait',
@@ -1694,7 +1702,8 @@ test('real kin-scheduler: long queue wait (>2.1s), transient request timeout pre
     }),
     { sessionQueueTimeoutMs: 5_000, queueWaitMs: 5_000 },
   )
-  const sameWaitedMs = Date.now() - sameStart
+  const sameWaitedMs = performance.now() - sameStart
+  assert.ok(secondReleaseStarted, 'same-session FIFO was admitted before its blocker released')
   assert.ok(sameWaitedMs >= 2_050, `expected >2.05s same-session FIFO wait with no_queue:true, got ${sameWaitedMs}ms`)
   assert.equal(sameLease.selected_node.node_key, 'claude_vm:vm-1')
   assert.equal(client.pid, initialPid)
@@ -1722,8 +1731,8 @@ test('real kin-scheduler: long queue wait (>2.1s), transient request timeout pre
 
   // (c) Genuine child exit (SIGKILL with autoRestart: false) flips isCompletelyUnavailable() -> true and fails closed
   process.kill(initialPid, 'SIGKILL')
-  const deadline = Date.now() + 2_000
-  while (!client.isCompletelyUnavailable() && Date.now() < deadline) {
+  const deadline = performance.now() + 2_000
+  while (!client.isCompletelyUnavailable() && performance.now() < deadline) {
     await new Promise((r) => setTimeout(r, 20))
   }
   assert.equal(client.isCompletelyUnavailable(), true)
@@ -1808,4 +1817,558 @@ test('onBootstrap payload.onCommitted fires once with the sidecar reply, and not
   )
   await badClient.shutdown({ drain: false, stopProcess: false })
   assert.equal(rejected.length, 0, 'a rejected bootstrap must not commit the config version')
+})
+
+async function leaseFixture(t, handler, options = {}) {
+  const mock = await startMockServer({ handler })
+  const client = createSchedulerClient({
+    listenAddr: '127.0.0.1:' + mock.port,
+    token: 'test',
+    manageProcess: false,
+    ...options,
+  })
+  t.after(async () => {
+    await client.shutdown({ drain: false, stopProcess: false })
+    await mock.close()
+  })
+  return client
+}
+
+test('deferred release replays the original JSON and never releases a reused payload target', async (t) => {
+  const sent = []
+  let failures
+  const client = await leaseFixture(t, async (req, res) => {
+    const raw = await text(req)
+    if (req.url.endsWith('/release')) {
+      sent.push(raw)
+      if (failures-- > 0) res.writeHead(503)
+    }
+    res.end('{}')
+  })
+  await fc.assert(
+    fc.asyncProperty(
+      fc.boolean(),
+      fc.integer({ min: 1, max: 4 }),
+      fc.nat(1000),
+      fc.string({ maxLength: 32 }),
+      async (byId, unavailable, tokens, quota) => {
+        client.clearTrackedLeases()
+        sent.length = 0
+        failures = unavailable
+        client.trackLease('done')
+        client.trackLease('live')
+        const data = { outcome: 'ok', tokens_used: tokens, quota_headers: { quota } }
+        const payload = { lease_id: 'done', ...data }
+        const original = JSON.stringify(payload)
+        await assert.rejects(byId ? client.release('done', data) : client.release(payload), { status: 503 })
+        payload.lease_id = 'live'
+        payload.outcome = 'error'
+        data.quota_headers.quota += ' changed'
+        for (let i = 0; i <= unavailable; i++) await client.flushHeartbeat()
+        assert.deepEqual(sent, Array(unavailable + 1).fill(original))
+        assert.equal(client.activeLeaseCount, 1)
+      },
+    ),
+    { seed: 1251702, numRuns: 32 },
+  )
+})
+
+test('heartbeat excludes a completed lease even before the release reply arrives', { timeout: 5000 }, async (t) => {
+  const seen = Promise.withResolvers()
+  const gate = Promise.withResolvers()
+  const heartbeats = []
+  const client = await leaseFixture(t, async (req, res) => {
+    const body = await readJsonBody(req)
+    if (req.url.endsWith('/release')) {
+      seen.resolve()
+      await gate.promise
+    } else heartbeats.push(body.lease_ids)
+    res.end('{}')
+  })
+  client.trackLease('done', { node_type: 'codex_vm', node_id: 'slot' })
+  client.trackLease('live')
+  const release = client.release('done', 'ok', { timeoutMs: 2000 })
+  try {
+    await seen.promise
+    await client.flushHeartbeat()
+    assert.deepEqual(heartbeats, [['live']])
+    assert.equal(client.codexInflight('slot'), 0)
+  } finally {
+    gate.resolve()
+    await release
+  }
+})
+
+test('lease retries respect their first deadline, the terminal response and explicit tracking resets', async (t) => {
+  const start = Date.now()
+  let now = start
+  t.mock.method(Date, 'now', () => now)
+  let status, attempts, seen, gate
+  const client = await leaseFixture(
+    t,
+    async (req, res) => {
+      await readJsonBody(req)
+      attempts++
+      seen?.resolve()
+      if (gate) await gate.promise
+      res.writeHead(status).end('{}')
+    },
+    { leaseTtlMs: 1000 },
+  )
+  for (const stop of ['expired', 'success', 'invalid', 'clear', 'during']) {
+    client.clearTrackedLeases()
+    now = start
+    attempts = 0
+    status = 503
+    client.trackLease(stop)
+    await assert.rejects(client.release(stop, 'ok'), { status })
+    now += 999
+    status = stop === 'invalid' ? 400 : stop === 'success' ? 200 : 503
+    if (stop === 'clear') client.clearTrackedLeases()
+    if (stop === 'during') {
+      seen = Promise.withResolvers()
+      gate = Promise.withResolvers()
+      const pending = client.flushHeartbeat()
+      await seen.promise
+      client.clearTrackedLeases()
+      gate.resolve()
+      await pending
+    } else await client.flushHeartbeat()
+    if (stop === 'expired') now++
+    await client.flushHeartbeat()
+    assert.equal(attempts, stop === 'clear' ? 1 : 2, stop)
+  }
+})
+
+test('per-slot activity matches a full scan across duplicate IDs, probes, resets and clock changes', async (t) => {
+  const client = createSchedulerClient({ manageProcess: false, token: 'test' })
+  t.after(() => client.shutdown({ drain: false, stopProcess: false }))
+  let now
+  t.mock.method(Date, 'now', () => now)
+  const vmIds = ['a', 'b', '__proto__', 'constructor']
+  const step = fc.record({
+    op: fc.constantFrom('track', 'track', 'probe', 'untrack', 'clear'),
+    id: fc.integer({ min: 0, max: 6 }).map((n) => 'lease-' + n),
+    slot: fc.constantFrom(...vmIds, null),
+    elapsed: fc.constantFrom(-1000, 0, 1, 200, 59_999, 60_000),
+  })
+  fc.assert(
+    fc.property(fc.array(step, { minLength: 1, maxLength: 50 }), (steps) => {
+      client.clearTrackedLeases()
+      const active = new Map()
+      let starts = []
+      now = 100_000
+      for (const { op, id, slot, elapsed } of steps) {
+        now += elapsed
+        starts = starts.filter((s) => now - s.time < 60_000)
+        if (op === 'clear') {
+          client.clearTrackedLeases()
+          active.clear()
+          starts = []
+        } else if (op === 'untrack') {
+          client.untrackLease(id)
+          active.delete(id)
+        } else {
+          client.trackLease(id, slot && { node_type: 'codex_vm', node_id: slot }, op === 'probe')
+          if (!active.has(id)) {
+            active.set(id, slot)
+            if (slot && op !== 'probe' && !starts.some((s) => s.id === id)) starts.push({ id, slot, time: now })
+          }
+        }
+        const pairs = [...active]
+        assert.equal(client.activeLeaseCount, pairs.length)
+        for (const vm of vmIds) {
+          const count = pairs.filter(([key, value]) => value === vm && key !== id).length
+          assert.equal(client.codexInflight(vm, id), count)
+        }
+        const checkSnapshot = (snapshot, slots) => {
+          const firstSeen = [...new Set(slots.filter(Boolean))]
+          assert.deepEqual(Object.keys(snapshot), firstSeen)
+          for (const vm of firstSeen) assert.equal(snapshot[vm], slots.filter((v) => v === vm).length)
+        }
+        checkSnapshot(client.codexInflightByVm(), [...active.values()])
+        const rpm = client.codexRpmByVm()
+        checkSnapshot(
+          rpm,
+          starts.map((s) => s.slot),
+        )
+        rpm.extra = true
+        assert.equal(client.codexRpmByVm().extra, undefined)
+      }
+    }),
+    { seed: 1251703, numRuns: 250 },
+  )
+})
+
+test('a clock rollback cannot hide an expired start behind a more recent one', async (t) => {
+  const client = createSchedulerClient({ manageProcess: false, token: 'test' })
+  t.after(() => client.shutdown({ drain: false, stopProcess: false }))
+  let now = 10_000
+  t.mock.method(Date, 'now', () => now)
+  const node = { node_type: 'codex_vm', node_id: 'slot' }
+  client.trackLease('first', node)
+  now -= 1000
+  client.trackLease('second', node)
+  assert.deepEqual(client.codexRpmByVm(now + 59_999), { slot: 2 })
+  assert.deepEqual(client.codexRpmByVm(now + 60_000), { slot: 1 })
+  assert.deepEqual(client.codexRpmByVm(now + 61_000), {})
+})
+
+test('release snapshots survive timeout and reconnect before the original promise settles', {
+  timeout: 5000,
+}, async (t) => {
+  const traces = new Map()
+  const client = await leaseFixture(t, async (req, res) => {
+    const raw = await text(req)
+    const { lease_id } = JSON.parse(raw)
+    const sent = traces.get(lease_id)
+    sent.push(raw)
+    if (sent.length === 1) {
+      if (lease_id === 'reset') req.socket.destroy()
+      return
+    }
+    res.end('{"ok":true}')
+  })
+  for (const id of ['timeout', 'reset']) {
+    traces.set(id, [])
+    const data = { lease_id: id, outcome: 'ok', quota_headers: { label: '初值' } }
+    const original = JSON.stringify(data)
+    client.trackLease(id)
+    const pending = client.release(data, { timeoutMs: 200 })
+    data.quota_headers.label = 'changed'
+    assert.equal((await pending).ok, true)
+    assert.deepEqual(traces.get(id), [original, original])
+  }
+})
+
+test('aborted, invalid and manually tracked releases never enter deferred cleanup', async (t) => {
+  let hits = 0
+  const handler = async (req, res) => {
+    await readJsonBody(req)
+    hits++
+    res.writeHead(503).end('{}')
+  }
+  const client = await leaseFixture(t, handler)
+  const manual = await leaseFixture(t, handler, { autoTrackLeases: false })
+  for (const id of ['abort', 'circular']) {
+    client.trackLease(id)
+    const payload = { lease_id: id, outcome: 'ok' }
+    payload.nested = payload
+    const aborted = id === 'abort'
+    const options = aborted ? { signal: AbortSignal.abort() } : {}
+    await assert.rejects(
+      client.release(payload, options),
+      aborted ? { name: 'AbortError' } : { reason: 'transport_error' },
+    )
+    assert.equal(client.activeLeaseCount, 0)
+    await client.flushHeartbeat()
+    assert.equal(hits, 0)
+  }
+  manual.trackLease('manual')
+  await assert.rejects(manual.release('manual', 'ok'), { status: 503 })
+  assert.equal(manual.activeLeaseCount, 1)
+  manual.untrackLease('manual')
+  await manual.flushHeartbeat()
+  assert.equal(hits, 1)
+})
+
+test('a late release reply cannot erase a new retry after resetting the tracker', { timeout: 5000 }, async (t) => {
+  const seen = Promise.withResolvers()
+  const gate = Promise.withResolvers()
+  const sent = []
+  const client = await leaseFixture(t, async (req, res) => {
+    const { outcome } = await readJsonBody(req)
+    sent.push(outcome)
+    if (sent.length === 1) {
+      seen.resolve()
+      await gate.promise
+    } else if (sent.length === 2) res.writeHead(503)
+    res.end('{}')
+  })
+  const first = client.release('same', 'aborted', { timeoutMs: 2000 })
+  try {
+    await seen.promise
+    client.clearTrackedLeases()
+    await assert.rejects(client.release('same', 'ok'), { status: 503 })
+  } finally {
+    gate.resolve()
+    await first
+  }
+  await client.flushHeartbeat()
+  await client.flushHeartbeat()
+  assert.deepEqual(sent, ['aborted', 'ok', 'ok'])
+})
+
+test('bdedf3e223 retries only unacknowledged releases and excludes them from renewal', async (t) => {
+  const attempts = []
+  const renewals = []
+  let status
+  const client = await leaseFixture(t, async (req, res) => {
+    const body = await readJsonBody(req)
+    if (req.url.endsWith('/release')) {
+      attempts.push(body)
+      res.writeHead(status)
+    } else renewals.push(body.lease_ids)
+    res.end('{}')
+  })
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom(200, 400, 409, 422, 500, 502, 503),
+      fc.boolean(),
+      fc.nat(4096),
+      async (first, sibling, tokens) => {
+        client.clearTrackedLeases()
+        attempts.length = renewals.length = 0
+        status = first
+        client.trackLease('done')
+        if (sibling) client.trackLease('live')
+        const data = { lease_id: 'done', outcome: 'ok', tokens_used: tokens }
+        const result = client.release(data)
+        if (first < 400) await result
+        else await assert.rejects(result, { status: first })
+        status = 200
+        await client.flushHeartbeat()
+        await client.flushHeartbeat()
+        assert.deepEqual(attempts, first >= 500 ? [data, data] : [data])
+        assert.deepEqual(renewals, sibling ? [['live'], ['live']] : [])
+      },
+    ),
+    {
+      seed: 1251706,
+      numRuns: 28,
+      examples: [
+        [503, true, 0],
+        [500, false, 1],
+      ],
+    },
+  )
+})
+
+test('d2e3e71f2f slot activity snapshots are detached and update exactly once per changed lease', async (t) => {
+  let signals = 0
+  const client = createSchedulerClient({ manageProcess: false, token: 'test', onCodexInflightChange: () => signals++ })
+  t.after(() => client.shutdown({ drain: false, stopProcess: false }))
+  fc.assert(
+    fc.property(fc.array(fc.nat(15), { minLength: 1, maxLength: 30 }), (ids) => {
+      client.clearTrackedLeases()
+      signals = 0
+      const node = { node_type: 'codex_vm', node_id: 'slot' }
+      for (const id of ids) client.trackLease(String(id), node)
+      const n = new Set(ids).size
+      const first = client.codexInflightByVm()
+      assert.deepEqual(first, { slot: n })
+      first.slot++
+      assert.deepEqual(client.codexInflightByVm(), { slot: n })
+      assert.equal(signals, n)
+      for (const id of ids) client.untrackLease(String(id))
+      assert.deepEqual(client.codexInflightByVm(), {})
+      assert.equal(signals, 2 * n)
+    }),
+    { seed: 1251707, numRuns: 64 },
+  )
+})
+
+test('a late duplicate admission does not renew a completed lease awaiting cleanup', async (t) => {
+  const calls = []
+  const client = await leaseFixture(t, async (req, res) => {
+    await readJsonBody(req)
+    calls.push(req.url.split('/').pop())
+    if (calls.length === 1) res.writeHead(503)
+    res.end('{}')
+  })
+  client.trackLease('ended')
+  await assert.rejects(client.release('ended', 'ok'), { status: 503 })
+  client.trackLease('ended')
+  await client.flushHeartbeat()
+  assert.deepEqual(calls, ['release', 'release'])
+  assert.equal(client.activeLeaseCount, 0)
+})
+
+test('an inflight observer failure cannot prevent sending the release', async (t) => {
+  const releases = []
+  let fail = false
+  const client = await leaseFixture(
+    t,
+    async (req, res) => {
+      releases.push(await readJsonBody(req))
+      res.end('{}')
+    },
+    {
+      onCodexInflightChange() {
+        if (fail) throw new Error('observer failed')
+      },
+    },
+  )
+  client.trackLease('done', { node_type: 'codex_vm', node_id: 'slot' })
+  fail = true
+  await assert.rejects(client.release('done', 'ok'), /observer failed/)
+  await client.flushHeartbeat()
+  assert.deepEqual(releases, [{ lease_id: 'done', outcome: 'ok' }])
+})
+
+test('cancelling a duplicate does not discard an earlier failed release', { timeout: 5000 }, async (t) => {
+  const seen = Promise.withResolvers()
+  const sent = []
+  const client = await leaseFixture(t, async (req, res) => {
+    sent.push(await readJsonBody(req))
+    if (sent.length === 2) {
+      seen.resolve()
+      return
+    }
+    res.writeHead(sent.length === 1 ? 503 : 200).end('{}')
+  })
+  await assert.rejects(client.release('queued', 'ok'), { status: 503 })
+  const cancel = new AbortController()
+  const aborted = client.release('queued', 'aborted', { signal: cancel.signal, timeoutMs: 2000 })
+  await seen.promise
+  cancel.abort()
+  await assert.rejects(aborted, { name: 'AbortError' })
+  await client.flushHeartbeat()
+  await client.flushHeartbeat()
+  assert.deepEqual(
+    sent.map((entry) => entry.outcome),
+    ['ok', 'aborted', 'ok'],
+  )
+})
+
+test('sparse and dense activity snapshots retain order and do not share mutable results', async (t) => {
+  const client = createSchedulerClient({ token: 'test', manageProcess: false })
+  t.after(() => client.shutdown({ drain: false, stopProcess: false }))
+  t.mock.method(Date, 'now', () => 1_700_000_000_000)
+  for (const n of [1, 16, 2047, 2048, 2049, 4096]) {
+    client.clearTrackedLeases()
+    const keys = Array.from({ length: n }, (_, i) => 'slot-' + i)
+    for (const node_id of keys) client.trackLease(node_id, { node_type: 'codex_vm', node_id })
+    const extra = { node_type: 'codex_vm', node_id: keys[0] }
+    for (const read of [() => client.codexInflightByVm(), () => client.codexRpmByVm()]) {
+      const first = read()
+      assert.deepEqual(Object.keys(first), keys)
+      assert.ok(Object.values(first).every((v) => v === 1))
+      first[keys[0]] = 0
+      assert.equal(read()[keys[0]], 1)
+    }
+    client.trackLease('other', extra)
+    client.untrackLease(keys[0])
+    assert.deepEqual(Object.keys(client.codexInflightByVm()), [...keys.slice(1), keys[0]])
+    assert.equal(client.codexRpmByVm()[keys[0]], 2)
+  }
+})
+
+test('the first activity lookup after a burst agrees with a full scan even after delayed expirations', async (t) => {
+  const client = createSchedulerClient({ token: 'test', manageProcess: false })
+  t.after(() => client.shutdown({ drain: false, stopProcess: false }))
+  let now
+  t.mock.method(Date, 'now', () => now)
+  const step = fc.record({
+    elapsed: fc.constantFrom(-65_000, -500, 0, 1, 100, 59_999, 60_000),
+    slot: fc.constantFrom('a', 'b', 'c'),
+    finish: fc.boolean(),
+    probe: fc.boolean(),
+    read: fc.boolean(),
+  })
+  fc.assert(
+    fc.property(fc.array(step, { minLength: 2, maxLength: 80 }), (steps) => {
+      now = 1_700_000_000_000
+      client.clearTrackedLeases()
+      let recent = []
+      const active = []
+      const check = () => {
+        for (const key of ['a', 'b', 'c']) {
+          assert.equal(client.codexInflight(key), active.filter((vm) => vm === key).length)
+          assert.equal(client.codexRpmByVm()[key] ?? 0, recent.filter((e) => e.slot === key).length)
+        }
+      }
+      for (const [i, { elapsed, slot, finish, probe, read }] of steps.entries()) {
+        now += elapsed
+        const id = 'request-' + i
+        client.trackLease(id, { node_type: 'codex_vm', node_id: slot }, probe)
+        if (!probe || read) recent = recent.filter((e) => now - e.time < 60_000)
+        if (!probe) recent.push({ slot, time: now })
+        if (finish) client.untrackLease(id)
+        else active.push(slot)
+        if (read) check()
+      }
+      recent = recent.filter((e) => now - e.time < 60_000)
+      check()
+      now += 1_000_000_000
+      assert.deepEqual(client.codexRpmByVm(), {})
+    }),
+    { seed: 1251711, numRuns: 160 },
+  )
+})
+
+test('clock corrections do not consume the scheduler startup budget', async (t) => {
+  const actual = Date.now
+  let shift = 0,
+    jump = 0,
+    checks = 0
+  t.mock.method(Date, 'now', () => actual() + shift)
+  const client = await leaseFixture(t, (req, res) => {
+    assert.equal(req.url, '/internal/v1/health')
+    if (++checks === 1) shift += jump
+    res.end(JSON.stringify({ ok: checks > 1, bootstrapped: true }))
+  })
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: 6000, max: 86400000 }), fc.boolean(), async (ms, back) => {
+      jump = back ? -ms : ms
+      checks = 0
+      await assert.doesNotReject(client.start({ waitMs: 5000 }))
+      assert.equal(checks, 2)
+    }),
+    {
+      seed: 1930229,
+      numRuns: 12,
+      examples: [
+        [6000, false],
+        [6000, true],
+      ],
+    },
+  )
+})
+
+test('clock corrections do not consume the scheduler reconnect budget', async (t) => {
+  const actual = Date.now
+  let shift = 0,
+    jump = 0,
+    attempts = 0,
+    bootstraps = 0
+  t.mock.method(Date, 'now', () => actual() + shift)
+  const client = await leaseFixture(
+    t,
+    async (req, res) => {
+      await readJsonBody(req)
+      if (++attempts === 1) {
+        res.writeHead(503, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'scheduler_not_bootstrapped', message: 'restart' } }))
+      } else res.end(JSON.stringify({ lease_id: 'recovered' }))
+    },
+    {
+      autoTrackLeases: false,
+      onBootstrap() {
+        bootstraps++
+        shift += jump
+        return { handled: true }
+      },
+    },
+  )
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: 1000, max: 86400000 }), fc.boolean(), async (ms, back) => {
+      jump = back ? -ms : ms
+      attempts = bootstraps = 0
+      await assert.doesNotReject(async () => {
+        const lease = await client.acquire(makeAcquireRequest())
+        assert.equal(lease.lease_id, 'recovered')
+      })
+      assert.equal(attempts, 2)
+      assert.equal(bootstraps, 1)
+    }),
+    {
+      seed: 1930230,
+      numRuns: 12,
+      examples: [
+        [1000, false],
+        [1000, true],
+      ],
+    },
+  )
 })

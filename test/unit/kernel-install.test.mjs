@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
@@ -1752,35 +1753,45 @@ test('KVM preflight requires the CRAG preload before stopping even for a free-ke
   assert.equal(getVm(root, vm.id).status, 'running')
 })
 
-test('legacy KVM without a CRAG version migrates stale config and missing payload through reinstall', async (t) => {
-  const built = fixture(t, { dataplane: 'crag', runtime_type: 'kvm' })
-  delete built.vm.runtime.type
-  fs.writeFileSync(path.join(built.root, 'vms', `${built.vm.id}.json`), JSON.stringify(built.vm))
-  activateCragLicense(built.root, built.vm, issueUniversalCode(built.root).code)
-  fs.mkdirSync(built.run, { recursive: true })
-  fs.writeFileSync(
-    path.join(built.run, 'kernel.json'),
-    JSON.stringify({
-      dataplane: 'crag',
-      claude_bin: '/opt/kin/cc-node',
-      socket_path: '/run/kin/kernel.sock',
-    }),
+test('5070101cf legacy KVM without a CRAG version migrates stale config and missing payload through reinstall', async (t) => {
+  const check = fc.asyncProperty(
+    fc.nat(4095),
+    fc.uint8Array({ minLength: 1, maxLength: 130 }),
+    async (version, workspace) => {
+      const built = fixture(t, { dataplane: 'crag', runtime_type: 'kvm' })
+      const file = path.join(built.home, 'workspace.txt')
+      fs.writeFileSync(file, workspace)
+      delete built.vm.runtime.type
+      fs.writeFileSync(path.join(built.root, 'vms', `${built.vm.id}.json`), JSON.stringify(built.vm))
+      activateCragLicense(built.root, built.vm, issueUniversalCode(built.root).code)
+      fs.mkdirSync(built.run, { recursive: true })
+      fs.writeFileSync(
+        path.join(built.run, 'kernel.json'),
+        JSON.stringify({
+          dataplane: 'crag',
+          claude_bin: version ? '/opt/kin/cli-node-' + version : '/opt/kin/cc-node',
+          socket_path: '/run/kin/kernel.sock',
+        }),
+      )
+      const life = lifecycle(built.root)
+      const result = await installKernelTargets({ projectRoot: built.root, targets: target(), ops: life.ops })
+      assert.equal(result.ok, true, JSON.stringify(result))
+      const saved = getVm(built.root, built.vm.id)
+      assert.equal(saved.crag_kernel_version, 'v2')
+      assert.equal(saved.kernel_installation.kernel, 'crag')
+      assert.ok(saved.kernel_installation.version)
+      const config = JSON.parse(fs.readFileSync(path.join(built.run, 'kernel.json')))
+      assert.equal(config.runtime_kind, 'kvm')
+      assert.equal(config.socket_path, '/run/kin-guest/kernel.sock')
+      assert.equal(config.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+      assert.ok(fs.existsSync(path.join(built.home, '.kin/crag-v2/claude-code-2.1.321/claude')))
+      assert.equal(result.items[0].restarted, true)
+      assert.equal(saved.schedulable, true)
+      assert.equal(fs.readFileSync(path.join(built.home, '.claude/credentials.json'), 'utf8'), 'protected-credential')
+      assert.deepEqual(fs.readFileSync(file), Buffer.from(workspace))
+    },
   )
-  const life = lifecycle(built.root)
-  const result = await installKernelTargets({ projectRoot: built.root, targets: target(), ops: life.ops })
-  assert.equal(result.ok, true, JSON.stringify(result))
-  const saved = getVm(built.root, built.vm.id)
-  assert.equal(saved.crag_kernel_version, 'v2')
-  assert.equal(saved.kernel_installation.kernel, 'crag')
-  assert.ok(saved.kernel_installation.version)
-  const config = JSON.parse(fs.readFileSync(path.join(built.run, 'kernel.json')))
-  assert.equal(config.runtime_kind, 'kvm')
-  assert.equal(config.socket_path, '/run/kin-guest/kernel.sock')
-  assert.equal(config.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
-  assert.ok(fs.existsSync(path.join(built.home, '.kin/crag-v2/claude-code-2.1.321/claude')))
-  assert.equal(result.items[0].restarted, true)
-  assert.equal(saved.schedulable, true)
-  assert.equal(fs.readFileSync(path.join(built.home, '.claude/credentials.json'), 'utf8'), 'protected-credential')
+  await fc.assert(check, { seed: 8902167, numRuns: 6, examples: [[0, Buffer.from('protected-workspace')]] })
 })
 
 test('payload publish replaces only changed files and the kvm selector execs the live entry', () => {
@@ -2664,4 +2675,58 @@ test('unpersisted-stop installer safety hold on real kernelWatchdog survives ove
 
   assert.equal(releaseKernelInstallSafetyHold(root, vm.id, wd), true)
   assert.equal(wd.isHeld(vm.id), false)
+})
+
+test('7deabff0c af2268ac2 a failed restart stays stopped and later installs preserve health until a verified start', async (t) => {
+  const check = fc.asyncProperty(
+    fc.integer({ min: 1, max: 4 }),
+    fc.uint8Array({ maxLength: 128 }),
+    async (retries, bytes) => {
+      const { root, vm, home } = fixture(t)
+      const keep = path.join(home, 'workspace.txt')
+      fs.writeFileSync(keep, bytes)
+      const recovered = []
+      const poolScheduler = {
+        healthCache: new Map([[vm.id, { ok: false }]]),
+        unrestVmNode(id) {
+          recovered.push(id)
+          return true
+        },
+      }
+      const result = await installKernelTargets({
+        projectRoot: root,
+        targets: target('cli-node'),
+        poolScheduler,
+        ops: lifecycle(root, { startSlotReady: () => ({ ok: true, rust_ok: false }) }).ops,
+      })
+      assert.equal(result.ok, false)
+      assert.equal(getVm(root, vm.id).status, 'stopped')
+      assert.equal(getVm(root, vm.id).kernel_operation.phase, 'failed')
+      for (let i = 0; i < retries; i++) {
+        const parked = await installKernelTargets({
+          projectRoot: root,
+          targets: target('cli-node'),
+          poolScheduler,
+          ops: lifecycle(root, {
+            stopSlot: () => ({ ok: true }),
+            startSlotReady: () => assert.fail('install must not start a parked slot'),
+          }).ops,
+        })
+        assert.equal(parked.ok, true, JSON.stringify(parked))
+        assert.equal(parked.items[0].restarted, false)
+        assert.equal(getVm(root, vm.id).status, 'stopped')
+        assert.deepEqual(fs.readFileSync(keep), Buffer.from(bytes))
+        assert.equal(poolScheduler.healthCache.has(vm.id), true)
+        assert.deepEqual(recovered, [])
+      }
+    },
+  )
+  await fc.assert(check, {
+    seed: 8902162,
+    numRuns: 8,
+    examples: [
+      [1, new Uint8Array()],
+      [4, new Uint8Array([0, 255])],
+    ],
+  })
 })

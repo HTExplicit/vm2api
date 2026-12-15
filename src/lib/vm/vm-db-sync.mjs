@@ -22,18 +22,18 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDbOpen, getDb, getPgPool } from '../db/database.mjs'
 import { notifyDbTablesMutated } from '../cache/index.mjs'
-import { VmsRepo, buildSafeVmRowParams } from '../db/repos/vms-repo.mjs'
+import { VmsRepo, vmMirrorBatch } from '../db/repos/vms-repo.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import { deleteCodexRuntimePgAsync } from '../db/repos/codex-runtime-repo.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
-import { setVmWriteHook, atomicWriteJson, isVmRecordFile } from './vm-file.mjs'
+import { setVmWriteHook, atomicWriteJson, invalidateReadCache, isVmRecordFile } from './vm-file.mjs'
 import { migrateScheduleFields, reclaimAssignedVms, repairSlotSmbios, repairVmProxyCliEnabled } from './vm-registry.mjs'
 
 const ACTIVE_VM_KEY = 'active_vm'
 const WATCH_DEBOUNCE_MS = 500
 const PG_UPSERT_BATCH_CHUNK = 100
-const PG_DELETE_RETRY_BASE_MS = 1_000
-const PG_DELETE_RETRY_MAX_MS = 30_000
+const PG_RETRY_BASE_MS = 1_000
+const PG_RETRY_MAX_MS = 30_000
 const DB_SYNC_WARN_THROTTLE_MS = 30_000
 const DB_SYNC_WARN_CACHE_MAX = 1024
 
@@ -44,19 +44,17 @@ let _projectRoot = null
 let _explicitPgPool = null
 let _watchFullScan = false
 let _lastActiveVmId = null
-let _pgPendingActive = undefined
+// undefined = no queued operation, null = clear. Keep the latest request visible until acknowledged.
+let _pgPendingActive
 let _pgFlushScheduled = false
-let _pgFlushSeq = 0
-let _pgScheduledSeq = 0
 let _pgFlushChain = Promise.resolve()
-let _pgDeleteRetryTimer = null
-let _pgDeleteRetryAttempts = 0
+let _pgRetryTimer = null
+let _pgRetryAttempts = 0
 let _mirrorFailureCount = 0
 
 const _lastSyncedMtime = new Map() // filePath -> Math.floor(mtimeMs)
 const _watchDirtyFiles = new Set() // base filenames changed inside vms/
-const _pgPendingVms = new Map() // vmId -> { vm, mtimeMs }
-const _pgPendingDeletes = new Set() // vmId currently queued for PG DELETE
+const _pgPendingVms = new Map() // vmId -> latest snapshot, or null for a pending DELETE
 const _lastWarnAtByKey = new Map() // `${op}:${id}` -> timestamp ms
 
 export function getVmDbSyncFailureCount() {
@@ -99,102 +97,17 @@ function resolvePgPool() {
 /** Optional test/runtime seam to bind or clear an explicit async pgPool. */
 export function setVmDbSyncPgPool(pgPool = null) {
   _explicitPgPool = pgPool || null
-  if (!_explicitPgPool) {
-    clearPgDeleteRetryTimer()
-    _pgDeleteRetryAttempts = 0
-  }
+  if (!_explicitPgPool) clearPgRetryTimer()
 }
 
-async function upsertVmsPgAsync(pgPool, entries) {
-  if (!entries.length) return 0
-  const now = new Date().toISOString()
-  let written = 0
-  for (let i = 0; i < entries.length; i += PG_UPSERT_BATCH_CHUNK) {
-    const chunk = entries.slice(i, i + PG_UPSERT_BATCH_CHUNK)
-    const cols = {
-      id: [],
-      name: [],
-      status: [],
-      schedulable: [],
-      email: [],
-      account_uuid: [],
-      org_uuid: [],
-      oauth_expires_at: [],
-      oauth_source: [],
-      proxy_id: [],
-      claude_code_version: [],
-      timezone: [],
-      locale: [],
-      owner_user_id: [],
-      origin: [],
-      vm_json: [],
-      encrypted: [],
-      file_mtime_ms: [],
-      synced_at: [],
-      created_at: [],
-      updated_at: [],
-      prompt_mask_override: [],
-    }
-    for (const item of chunk) {
-      const p = buildSafeVmRowParams(item.vm, item.mtimeMs, now)
-      for (const k of Object.keys(cols)) cols[k].push(p[k])
-    }
-    await pgPool.query(
-      `INSERT INTO vms (
-        id, name, status, schedulable, email, account_uuid, org_uuid,
-        oauth_expires_at, oauth_source,
-        proxy_id, claude_code_version, timezone, locale,
-        owner_user_id, origin,
-        vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at, prompt_mask_override
-      )
-      SELECT * FROM UNNEST(
-        $1::text[], $2::text[], $3::text[], $4::integer[], $5::text[], $6::text[], $7::text[],
-        $8::text[], $9::text[],
-        $10::text[], $11::text[], $12::text[], $13::text[],
-        $14::text[], $15::text[],
-        $16::text[], $17::integer[], $18::bigint[], $19::text[], $20::text[], $21::text[], $22::text[]
-      )
-      ON CONFLICT (id) DO UPDATE SET
-        name = EXCLUDED.name, status = EXCLUDED.status, schedulable = EXCLUDED.schedulable,
-        email = EXCLUDED.email, account_uuid = EXCLUDED.account_uuid, org_uuid = EXCLUDED.org_uuid,
-        oauth_expires_at = EXCLUDED.oauth_expires_at,
-        oauth_source = EXCLUDED.oauth_source, proxy_id = EXCLUDED.proxy_id,
-        claude_code_version = EXCLUDED.claude_code_version, timezone = EXCLUDED.timezone,
-        locale = EXCLUDED.locale, owner_user_id = EXCLUDED.owner_user_id, origin = EXCLUDED.origin,
-        vm_json = EXCLUDED.vm_json, encrypted = EXCLUDED.encrypted,
-        file_mtime_ms = EXCLUDED.file_mtime_ms, synced_at = EXCLUDED.synced_at,
-        updated_at = EXCLUDED.updated_at, prompt_mask_override = EXCLUDED.prompt_mask_override`,
-      [
-        cols.id,
-        cols.name,
-        cols.status,
-        cols.schedulable,
-        cols.email,
-        cols.account_uuid,
-        cols.org_uuid,
-        cols.oauth_expires_at,
-        cols.oauth_source,
-        cols.proxy_id,
-        cols.claude_code_version,
-        cols.timezone,
-        cols.locale,
-        cols.owner_user_id,
-        cols.origin,
-        cols.vm_json,
-        cols.encrypted,
-        cols.file_mtime_ms,
-        cols.synced_at,
-        cols.created_at,
-        cols.updated_at,
-        cols.prompt_mask_override,
-      ],
-    )
-    written += chunk.length
-  }
-  return written
+function queueActiveVm(id) {
+  if (id === _pgPendingActive || (id !== null && _pgPendingActive === undefined && id === _lastActiveVmId)) return
+  _pgPendingActive = id
+  schedulePgFlush()
 }
 
-async function upsertActiveVmPgAsync(pgPool, activeVmId) {
+async function writeActiveVmPg(pgPool, activeVmId) {
+  if (activeVmId === null) return pgPool.query('DELETE FROM settings WHERE key = $1', [ACTIVE_VM_KEY])
   await pgPool.query(
     `INSERT INTO settings (key, value, updated_at)
     VALUES ($1, $2, $3)
@@ -203,172 +116,207 @@ async function upsertActiveVmPgAsync(pgPool, activeVmId) {
   )
 }
 
-function clearPgDeleteRetryTimer() {
-  if (_pgDeleteRetryTimer) {
-    clearTimeout(_pgDeleteRetryTimer)
-    _pgDeleteRetryTimer = null
-  }
+function clearPgRetryTimer() {
+  if (_pgRetryTimer) clearTimeout(_pgRetryTimer)
+  _pgRetryTimer = null
+  _pgRetryAttempts = 0
 }
 
-function schedulePgDeleteRetry() {
-  if (_pgPendingDeletes.size === 0 || _pgDeleteRetryTimer) return
-  const delay = Math.min(PG_DELETE_RETRY_BASE_MS * 2 ** Math.min(_pgDeleteRetryAttempts, 5), PG_DELETE_RETRY_MAX_MS)
-  _pgDeleteRetryAttempts += 1
-  _pgDeleteRetryTimer = setTimeout(() => {
-    _pgDeleteRetryTimer = null
-    if (_pgPendingDeletes.size === 0) return
-    void flushVmDbSyncAsync().catch((err) => {
-      recordVmDbSyncFailure('pg-delete-retry', 'flush', err)
-    })
+function hasPendingPgWrites() {
+  return _pgPendingVms.size > 0 || _pgPendingActive !== undefined
+}
+
+function schedulePgRetry() {
+  if (!hasPendingPgWrites() || _pgRetryTimer) return
+  const delay = Math.min(PG_RETRY_BASE_MS * 2 ** Math.min(_pgRetryAttempts, 5), PG_RETRY_MAX_MS)
+  _pgRetryAttempts += 1
+  _pgRetryTimer = setTimeout(() => {
+    _pgRetryTimer = null
+    if (hasPendingPgWrites()) flushInBackground('pg-retry')
   }, delay)
-  if (typeof _pgDeleteRetryTimer.unref === 'function') _pgDeleteRetryTimer.unref()
+  if (typeof _pgRetryTimer.unref === 'function') _pgRetryTimer.unref()
+}
+
+function flushInBackground(label) {
+  void flushVmDbSyncAsync().catch((err) => recordVmDbSyncFailure(label, 'flush', err))
 }
 
 function schedulePgFlush() {
-  _pgScheduledSeq = _pgFlushSeq
   if (_pgFlushScheduled) return
   _pgFlushScheduled = true
   queueMicrotask(() => {
-    _pgFlushScheduled = false
-    if (_pgFlushSeq > _pgScheduledSeq) return
-    void flushVmDbSyncAsync().catch((err) => {
-      recordVmDbSyncFailure('pg-flush', 'flush', err)
-    })
+    // An explicit drain may already have taken responsibility for this turn.
+    if (_pgFlushScheduled) flushInBackground('pg-flush')
   })
 }
 
-/** Drain all pending async PostgreSQL VM mirror upserts and deletes (no-op in SQLite mode). */
+// A snapshot stays queued until its database statement succeeds. An update that
+// arrived during the await owns a different entry and cannot be acknowledged here.
+async function writeVmBatch(pgPool, entries, result, now) {
+  const current = entries.filter(([id, item]) => _pgPendingVms.get(id) === item)
+  if (!current.length) return
+  const item = current[0][1]
+  let encoding = item !== null
+  try {
+    if (item === null) {
+      const ids = current.map(([id]) => id)
+      if (ids.length === 1) await pgPool.query('DELETE FROM vms WHERE id = $1', ids)
+      else await pgPool.query('DELETE FROM vms WHERE id = ANY($1::text[])', [ids])
+      result.deleted += ids.length
+    } else {
+      const { sql, params } = vmMirrorBatch(
+        current.map(([, row]) => row),
+        now,
+        item.watch,
+      )
+      encoding = false
+      const res = await pgPool.query(sql, params)
+      result.upserted += res?.rowCount ?? current.length
+    }
+    for (const [id, sent] of current) {
+      if (_pgPendingVms.get(id) === sent) _pgPendingVms.delete(id)
+    }
+  } catch (error) {
+    // Split only data/constraint failures. Retrying every row on a connection
+    // outage would amplify the outage and discard the benefit of batching.
+    const isolated = encoding || /^(22|23)/.test(error?.code)
+    if (current.length > 1 && isolated) {
+      const half = current.length >> 1
+      const first = await writeVmBatch(pgPool, current.slice(0, half), result, now)
+      const second = await writeVmBatch(pgPool, current.slice(half), result, now)
+      return first || second
+    }
+    if (item === null) recordVmDbSyncFailure(current[0][0], 'pg-delete', error)
+    if (!isolated) throw error
+    return error
+  }
+}
+
+async function writeVmBatches(pgPool, entries, result, now) {
+  let failure
+  for (let i = 0; i < entries.length; i += PG_UPSERT_BATCH_CHUNK) {
+    const error = await writeVmBatch(pgPool, entries.slice(i, i + PG_UPSERT_BATCH_CHUNK), result, now)
+    failure ??= error
+  }
+  return failure
+}
+
+/** Ordered drain shared by direct writes, watch notifications and explicit deletions. */
 export function flushVmDbSyncAsync() {
-  _pgFlushSeq += 1
+  _pgFlushScheduled = false
   const run = async () => {
     const pgPool = resolvePgPool()
+    const result = { upserted: 0, deleted: 0, activeUpdated: false }
     if (!pgPool) {
       _pgPendingVms.clear()
-      _pgPendingDeletes.clear()
       _pgPendingActive = undefined
-      clearPgDeleteRetryTimer()
-      _pgDeleteRetryAttempts = 0
-      return { upserted: 0, deleted: 0, activeUpdated: false }
     }
-    let upserted = 0
-    let deleted = 0
-    let activeUpdated = false
-    for (let round = 0; round < 8; round += 1) {
-      if (_pgPendingVms.size === 0 && _pgPendingDeletes.size === 0 && _pgPendingActive === undefined) break
-      const vmEntries = [..._pgPendingVms.entries()]
-      _pgPendingVms.clear()
-      const deleteIds = [..._pgPendingDeletes]
-      _pgPendingDeletes.clear()
-      const pendingActive = _pgPendingActive
-      _pgPendingActive = undefined
-      const mutated = []
-      try {
-        if (vmEntries.length > 0) {
-          upserted += await upsertVmsPgAsync(
-            pgPool,
-            vmEntries.map(([, item]) => item),
-          )
-          mutated.push('vms')
+    try {
+      for (let round = 0; round < 8 && hasPendingPgWrites(); round++) {
+        const writes = []
+        const watches = []
+        const deletes = []
+        for (const pair of _pgPendingVms) {
+          const item = pair[1]
+          if (item === null) deletes.push(pair)
+          else if (item.watch) watches.push(pair)
+          else writes.push(pair)
         }
-        if (pendingActive !== undefined) {
-          await upsertActiveVmPgAsync(pgPool, pendingActive)
-          _lastActiveVmId = pendingActive
-          activeUpdated = true
-          mutated.push('settings')
+        const now = writes.length || watches.length ? new Date().toISOString() : null
+        const writeError = writes.length ? await writeVmBatches(pgPool, writes, result, now) : null
+        const watchError = watches.length ? await writeVmBatches(pgPool, watches, result, now) : null
+        const active = _pgPendingActive
+        // Do not publish a selection before its own queued insert is acknowledged.
+        if (active !== undefined && (active === null || !_pgPendingVms.get(String(active)))) {
+          if (active === null || active !== _lastActiveVmId) {
+            // A lost reply can follow a commit. Until acknowledgement no earlier value is safe to reuse.
+            _lastActiveVmId = undefined
+            await writeActiveVmPg(pgPool, active)
+            _lastActiveVmId = active
+            result.activeUpdated = true
+          }
+          if (_pgPendingActive === active) _pgPendingActive = undefined
         }
-      } catch (err) {
-        for (const id of deleteIds) {
-          if (!_pgPendingVms.has(id)) _pgPendingDeletes.add(id)
-        }
-        for (const [id, item] of vmEntries) {
-          if (!_pgPendingVms.has(id) && !_pgPendingDeletes.has(id)) _pgPendingVms.set(id, item)
-        }
-        if (pendingActive !== undefined && _pgPendingActive === undefined) {
-          _pgPendingActive = pendingActive
-        }
-        if (_pgPendingDeletes.size > 0) schedulePgDeleteRetry()
-        throw err
+        // Delete failures are counted and retried. Existing callers receive the acknowledged count.
+        const deleteError = deletes.length
+          ? await writeVmBatches(pgPool, deletes, result, now).catch((error) => error)
+          : null
+        if (writeError || watchError) throw writeError || watchError
+        if (deleteError) break
       }
-      let deleteFailed = false
-      for (const id of deleteIds) {
-        try {
-          await pgPool.query('DELETE FROM vms WHERE id = $1', [id])
-          deleted += 1
-          if (!mutated.includes('vms')) mutated.push('vms')
-        } catch (err) {
-          recordVmDbSyncFailure(id, 'pg-delete', err)
-          if (!_pgPendingVms.has(id)) _pgPendingDeletes.add(id)
-          deleteFailed = true
-        }
-      }
-      if (mutated.length > 0) {
-        notifyDbTablesMutated(mutated)
-      }
-      if (deleteFailed) {
-        if (_pgPendingDeletes.size > 0) schedulePgDeleteRetry()
-        break
-      }
-      if (_pgPendingDeletes.size === 0) {
-        clearPgDeleteRetryTimer()
-        _pgDeleteRetryAttempts = 0
-      }
+      return result
+    } finally {
+      if (hasPendingPgWrites()) schedulePgRetry()
+      else clearPgRetryTimer()
+      const changed = []
+      if (result.upserted || result.deleted) changed.push('vms')
+      if (result.activeUpdated) changed.push('settings')
+      if (changed.length) notifyDbTablesMutated(changed)
     }
-    return { upserted, deleted, activeUpdated }
   }
-  const next = _pgFlushChain.then(run, run)
+  const next = _pgFlushChain.then(run)
   _pgFlushChain = next.catch(() => {})
   return next
 }
 
 function isVmJsonPath(filePath) {
-  const base = path.basename(String(filePath || ''))
-  const dir = path.basename(path.dirname(String(filePath || '')))
-  if (dir !== 'vms') return false
+  if (path.basename(path.dirname(filePath)) !== 'vms') return false
+  const base = path.basename(filePath)
   return isVmRecordFile(base) || base === 'active.json'
 }
 
-/** Mirror one vms/*.json file into the DB (safe no-op without DB; async pgPool in PG mode). */
+// A legacy filename can be the only copy of a slot. Once its canonical file
+// exists, even an unreadable one, a copy must not replace the recovery row.
+function shadowsCanonicalSlot(file, id, inventory) {
+  const name = id + '.json'
+  if (path.basename(file) === name) return false
+  return inventory ? inventory.has(name) : fs.readdirSync(path.dirname(file)).includes(name)
+}
+
+// Direct writes own the value. Watch observations use the same queue, with
+// a freshness predicate in the SQL statement instead of an asynchronous pre-read.
+function mirrorVmFile(file, data, pgPool, r, watch, inventory) {
+  const name = path.basename(file)
+  const active = name === 'active.json'
+  const parsed = data && typeof data === 'object'
+  const supplied = parsed || typeof data === 'string'
+  // Active pointers can change twice in one millisecond. Compare their values.
+  if (active && supplied) fs.accessSync(file)
+  const mtimeMs = active ? null : fs.statSync(file).mtimeMs
+  if (watch && !active && Math.floor(mtimeMs) <= (_lastSyncedMtime.get(file) ?? -Infinity)) return true
+  const vm = parsed ? data : JSON.parse(supplied ? data : fs.readFileSync(file, 'utf8'))
+  if (active) {
+    const id = vm?.active_vm
+    if (!id) return true
+    if (pgPool) queueActiveVm(id)
+    else if (!watch || id !== r.getActiveVmId()) {
+      r.setActiveVmId(id)
+      _lastActiveVmId = id
+    }
+    return true
+  }
+  if (!vm?.id) return false
+  const id = String(vm.id)
+  if (shadowsCanonicalSlot(file, id, inventory)) return false
+  if (pgPool) {
+    // A different file with a copied ID cannot cancel this path's deletion.
+    if (watch && _pgPendingVms.get(id) === null && name !== id + '.json') return false
+    _pgPendingVms.set(id, { vm: parsed ? structuredClone(vm) : vm, mtimeMs, watch })
+    schedulePgFlush()
+  } else {
+    const row = watch && r.get(id)
+    if (!row || (row.file_mtime_ms ?? 0) < Math.floor(mtimeMs)) r.upsertFromVmJson(vm, { mtimeMs, returning: false })
+  }
+  _lastSyncedMtime.set(file, Math.floor(mtimeMs))
+  return true
+}
+
 export function syncVmFile(filePath, parsedOrData = undefined) {
   const pgPool = resolvePgPool()
   const r = pgPool ? null : repo()
   if (!pgPool && !r) return false
   try {
-    const base = path.basename(filePath)
-    const st = fs.statSync(filePath)
-    const mtimeFloor = Math.floor(st.mtimeMs)
-    const resolvePayload = () => {
-      if (parsedOrData && typeof parsedOrData === 'object') return parsedOrData
-      if (typeof parsedOrData === 'string') return JSON.parse(parsedOrData)
-      return JSON.parse(fs.readFileSync(filePath, 'utf8'))
-    }
-    if (base === 'active.json') {
-      const a = resolvePayload()
-      _lastSyncedMtime.set(filePath, mtimeFloor)
-      if (!a?.active_vm) return true
-      if (pgPool) {
-        if (a.active_vm !== _lastActiveVmId) {
-          _pgPendingActive = a.active_vm
-          schedulePgFlush()
-        }
-      } else {
-        r.setActiveVmId(a.active_vm)
-        _lastActiveVmId = a.active_vm
-      }
-      return true
-    }
-    const vm = resolvePayload()
-    if (!vm?.id) return false
-    _lastSyncedMtime.set(filePath, mtimeFloor)
-    if (pgPool) {
-      const key = String(vm.id)
-      const snapshot = parsedOrData && typeof parsedOrData === 'object' ? structuredClone(vm) : vm
-      _pgPendingDeletes.delete(key)
-      _pgPendingVms.set(key, { vm: snapshot, mtimeMs: st.mtimeMs })
-      schedulePgFlush()
-    } else {
-      r.upsertFromVmJson(vm, { mtimeMs: st.mtimeMs })
-    }
-    return true
+    return mirrorVmFile(filePath, parsedOrData, pgPool, r, false)
   } catch (err) {
     recordVmDbSyncFailure(path.basename(String(filePath || '')), 'sync', err)
     return false
@@ -379,8 +327,7 @@ export function syncVmFile(filePath, parsedOrData = undefined) {
 export function removeVmFromDb(id) {
   if (!id) return false
   const key = String(id)
-  _pgPendingVms.delete(key)
-  if (_projectRoot) {
+  if (_projectRoot != null) {
     _lastSyncedMtime.delete(path.join(_projectRoot, 'vms', `${key}.json`))
   }
   const pgPool = resolvePgPool()
@@ -388,7 +335,7 @@ export function removeVmFromDb(id) {
   if (!pgPool && !r) return false
   let removed = false
   if (pgPool) {
-    _pgPendingDeletes.add(key)
+    _pgPendingVms.set(key, null)
     schedulePgFlush()
     removed = true
   } else {
@@ -427,21 +374,12 @@ function pruneVmPools(knownIds) {
 
 /** Forget settings.active_vm so startup reconcile does not rewrite active.json. */
 export function clearActiveVmFromDb() {
-  _lastActiveVmId = null
-  _pgPendingActive = undefined
-  const pgPool = resolvePgPool()
-  if (pgPool) {
-    const del = _pgFlushChain.then(async () => {
-      try {
-        await pgPool.query('DELETE FROM settings WHERE key = $1', [ACTIVE_VM_KEY])
-        notifyDbTablesMutated(['settings'])
-      } catch (err) {
-        recordVmDbSyncFailure('active.json', 'pg-clear-active', err)
-      }
-    })
-    _pgFlushChain = del.catch(() => {})
+  if (resolvePgPool()) {
+    queueActiveVm(null)
     return true
   }
+  _lastActiveVmId = null
+  _pgPendingActive = undefined
   const r = repo()
   if (!r) return false
   r.clearActiveVmId()
@@ -460,6 +398,28 @@ export function reconcileVms(projectRoot) {
   const dir = path.join(projectRoot, 'vms')
   const out = { upserted: 0, rebuilt: 0, active: null }
   const seen = new Set()
+  const changes = []
+  function publishChanges() {
+    const rows = changes.splice(0)
+    if (rows.length > 1 && r.db.engine === 'postgres') {
+      try {
+        const { sql, params } = vmMirrorBatch(rows)
+        r.db.prepare(sql).run(...params)
+        out.upserted += rows.length
+        return
+      } catch {
+        // Duplicate IDs or one invalid row must not prevent other slots from being mirrored.
+      }
+    }
+    for (const { vm, mtimeMs, name } of rows) {
+      try {
+        r.upsertFromVmJson(vm, { mtimeMs, returning: false })
+        out.upserted++
+      } catch (error) {
+        recordVmDbSyncFailure(name, 'reconcile-file', error)
+      }
+    }
+  }
 
   // Fetch existing mtimes in one query instead of N per-file r.get() round trips.
   const dbMtimes = new Map()
@@ -468,21 +428,26 @@ export function reconcileVms(projectRoot) {
   }
 
   if (fs.existsSync(dir)) {
-    for (const f of fs.readdirSync(dir)) {
+    const inventory = new Set(fs.readdirSync(dir))
+    for (const f of inventory) {
       if (!isVmRecordFile(f)) continue
+      // An unreadable or mismatched file is still evidence of a local slot.
+      // Do not drop its pool membership or try to replace the file.
+      seen.add(f.slice(0, -5))
       const file = path.join(dir, f)
       try {
         const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
         if (!vm?.id) continue
         const id = String(vm.id)
         seen.add(id)
+        if (shadowsCanonicalSlot(file, id, inventory)) continue
         const st = fs.statSync(file)
         const mtimeFloor = Math.floor(st.mtimeMs)
         _lastSyncedMtime.set(file, mtimeFloor)
         const prevMtime = dbMtimes.has(id) ? dbMtimes.get(id) : null
         if (prevMtime === null || prevMtime < mtimeFloor) {
-          r.upsertFromVmJson(vm, { mtimeMs: st.mtimeMs })
-          out.upserted += 1
+          changes.push({ vm, mtimeMs: st.mtimeMs, name: f })
+          if (changes.length === PG_UPSERT_BATCH_CHUNK) publishChanges()
         }
       } catch (err) {
         recordVmDbSyncFailure(f, 'reconcile-file', err)
@@ -490,44 +455,45 @@ export function reconcileVms(projectRoot) {
     }
   }
 
-  // Single r.list() pass: rebuild missing files and collect known ids for pool pruning.
-  const rows = r.list()
-  const known = new Set(seen)
-  for (const row of rows) {
-    if (!row?.id || !row.vm) continue
-    known.add(row.id)
-    if (seen.has(row.id)) continue
+  if (changes.length) publishChanges()
+
+  // Filter before transferring and decoding blobs. A stale inventory must
+  // never grant permission to overwrite an unreadable or newly created file.
+  for (const { id, vm } of r.missingFiles(seen)) {
+    // A row still exists while its DELETE is queued, running or waiting for retry.
+    if (!id || _pgPendingVms.get(id) === null) continue
+    seen.add(id)
+    if (!vm) continue
+    const name = `${id}.json`
+    if (!isVmRecordFile(name) || /[\\/]/.test(name) || vm.id !== id) continue
     try {
       fs.mkdirSync(dir, { recursive: true })
-      const file = path.join(dir, `${row.id}.json`)
-      atomicWriteJson(file, row.vm, { mode: 0o600 })
+      atomicWriteJson(path.join(dir, name), vm, { mode: 0o600, exclusive: true })
       out.rebuilt += 1
     } catch (err) {
-      recordVmDbSyncFailure(row.id, 'reconcile-rebuild', err)
+      if (err.code !== 'EEXIST') recordVmDbSyncFailure(id, 'reconcile-rebuild', err)
     }
   }
 
   // Pool memberships for slots that exist nowhere any more (file deleted outside
   // the panel, or DB row gone). Rebuilt rows above count as alive.
-  out.pruned_pool_members = pruneVmPools(known)
+  out.pruned_pool_members = pruneVmPools(seen)
 
   // active.json ↔ settings.active_vm
   const activeFile = path.join(dir, 'active.json')
   try {
     if (fs.existsSync(activeFile)) {
-      const st = fs.statSync(activeFile)
-      _lastSyncedMtime.set(activeFile, Math.floor(st.mtimeMs))
       const a = JSON.parse(fs.readFileSync(activeFile, 'utf8'))
       if (a?.active_vm) {
         r.setActiveVmId(a.active_vm)
         _lastActiveVmId = a.active_vm
         out.active = a.active_vm
       }
-    } else {
+    } else if (_pgPendingActive === undefined) {
       const dbActive = r.getActiveVmId()
       if (dbActive) {
         fs.mkdirSync(dir, { recursive: true })
-        atomicWriteJson(activeFile, { active_vm: dbActive, updated_at: new Date().toISOString() })
+        atomicWriteJson(activeFile, { active_vm: dbActive, updated_at: new Date().toISOString() }, { exclusive: true })
         _lastActiveVmId = dbActive
         out.active = dbActive
       }
@@ -606,7 +572,9 @@ function seedWatchBaseline(dir) {
   for (const base of names) {
     if (!isVmRecordFile(base) && base !== 'active.json') continue
     const file = path.join(dir, base)
-    if (_lastSyncedMtime.has(file)) continue
+    // A restart while a deletion is outstanding must not treat a
+    // replacement as an untouched file from the previous lifetime.
+    if (_lastSyncedMtime.has(file) || _pgPendingVms.get(base.slice(0, -5)) === null) continue
     try {
       _lastSyncedMtime.set(file, Math.floor(fs.statSync(file).mtimeMs))
     } catch {}
@@ -616,6 +584,7 @@ function seedWatchBaseline(dir) {
 /** Debounced fs.watch on vms/ — catches external edits/manual fixes incrementally. */
 export function startVmWatch(projectRoot) {
   stopVmWatch()
+  schedulePgRetry()
   const dir = path.join(projectRoot, 'vms')
   if (!fs.existsSync(dir)) return false
   seedWatchBaseline(dir)
@@ -624,23 +593,29 @@ export function startVmWatch(projectRoot) {
       if (typeof filename === 'string' && filename) {
         const base = path.basename(filename)
         if (isVmRecordFile(base) || base === 'active.json') {
+          // Routing cannot wait for the debounced database mirror.
+          invalidateReadCache(path.join(dir, base))
           _watchDirtyFiles.add(base)
         } else {
           // Ignore temp files (.tmp) and unrelated files to prevent 200-VM watch storms
           return
         }
       } else {
+        invalidateReadCache()
         _watchFullScan = true
       }
       if (_watchTimer) clearTimeout(_watchTimer)
       _watchTimer = setTimeout(() => {
         _watchTimer = null
         try {
-          reconcileDeletionsAndChanges(projectRoot)
+          mirrorWatchedFiles(dir)
         } catch {}
       }, WATCH_DEBOUNCE_MS)
       if (typeof _watchTimer.unref === 'function') _watchTimer.unref()
     })
+    // Standalone watches and root switches must evict the right baseline
+    // on removeVmFromDb, including a recreation with an identical mtime.
+    _projectRoot = projectRoot
     return true
   } catch {
     // non-fatal: write-through hook still covers the primary path
@@ -649,100 +624,23 @@ export function startVmWatch(projectRoot) {
   }
 }
 
-function syncChangedVmFilesPgAsync(pgPool, dir, candidates) {
-  if (!candidates.length) return
-  void (async () => {
-    try {
-      const ids = candidates.map((c) => String(c.vm.id))
-      const res = await pgPool.query('SELECT id, file_mtime_ms FROM vms WHERE id = ANY($1::text[])', [ids])
-      const existingMtime = new Map()
-      for (const row of res?.rows || []) {
-        if (row?.id) existingMtime.set(String(row.id), Number(row.file_mtime_ms) || 0)
-      }
-      let queued = false
-      for (const c of candidates) {
-        const prevMtime = existingMtime.get(String(c.vm.id)) ?? -1
-        if (prevMtime < c.mtimeFloor) {
-          _pgPendingVms.set(String(c.vm.id), { vm: c.vm, mtimeMs: c.mtimeMs })
-          queued = true
-        }
-        _lastSyncedMtime.set(c.file, c.mtimeFloor)
-      }
-      if (queued) await flushVmDbSyncAsync()
-    } catch (err) {
-      recordVmDbSyncFailure('watch-pg-sync', 'watch-sync', err)
-    }
-  })()
-}
-
-function reconcileDeletionsAndChanges(projectRoot) {
+// A watch pass must never rebuild deleted files.
+function mirrorWatchedFiles(dir) {
   const pgPool = resolvePgPool()
   const r = pgPool ? null : repo()
   if (!pgPool && !r) return
-  const dirtyFiles = [..._watchDirtyFiles]
-  const fullScan = _watchFullScan
+  const inventory = _watchFullScan ? new Set(fs.readdirSync(dir)) : null
+  const targets = inventory || [..._watchDirtyFiles]
   _watchDirtyFiles.clear()
   _watchFullScan = false
-  reconcileVmsChangesOnly(projectRoot, { r, pgPool, dirtyFiles, fullScan })
-}
-
-/**
- * Watch-triggered pass: upsert only changed files; DO NOT rebuild deleted files
- * (a panel-initiated VM delete must stay deleted — server removes the row).
- * In PG mode, never loops synchronous `r.get(vm.id)` across all VMs.
- */
-function reconcileVmsChangesOnly(projectRoot, { r, pgPool, dirtyFiles = [], fullScan = false }) {
-  const dir = path.join(projectRoot, 'vms')
-  if (!fs.existsSync(dir)) return
-  const targets = fullScan ? fs.readdirSync(dir) : dirtyFiles
-  const pgCandidates = []
-
-  for (const base of targets) {
-    if (base === 'active.json') {
-      const activeFile = path.join(dir, 'active.json')
-      try {
-        if (!fs.existsSync(activeFile)) continue
-        const st = fs.statSync(activeFile)
-        const mtimeFloor = Math.floor(st.mtimeMs)
-        if (mtimeFloor <= (_lastSyncedMtime.get(activeFile) || 0)) continue
-        _lastSyncedMtime.set(activeFile, mtimeFloor)
-        const a = JSON.parse(fs.readFileSync(activeFile, 'utf8'))
-        if (a?.active_vm && a.active_vm !== _lastActiveVmId) {
-          if (pgPool) {
-            _pgPendingActive = a.active_vm
-            schedulePgFlush()
-          } else if (a.active_vm !== r.getActiveVmId()) {
-            r.setActiveVmId(a.active_vm)
-            _lastActiveVmId = a.active_vm
-          }
-        }
-      } catch {}
-      continue
-    }
-    if (!isVmRecordFile(base)) continue
-    const file = path.join(dir, base)
+  for (const name of targets) {
+    if (!isVmRecordFile(name) && name !== 'active.json') continue
+    const file = path.join(dir, name)
     try {
-      const st = fs.statSync(file)
-      const mtimeFloor = Math.floor(st.mtimeMs)
-      if (mtimeFloor <= (_lastSyncedMtime.get(file) || 0)) continue
-      const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-      if (!vm?.id) continue
-      if (pgPool) {
-        pgCandidates.push({ file, vm, mtimeMs: st.mtimeMs, mtimeFloor })
-      } else {
-        _lastSyncedMtime.set(file, mtimeFloor)
-        const row = r.get(vm.id)
-        if (!row || (row.file_mtime_ms || 0) < mtimeFloor) {
-          r.upsertFromVmJson(vm, { mtimeMs: st.mtimeMs })
-        }
-      }
+      mirrorVmFile(file, undefined, pgPool, r, true, inventory)
     } catch {
       _lastSyncedMtime.delete(file)
     }
-  }
-
-  if (pgPool && pgCandidates.length > 0) {
-    syncChangedVmFilesPgAsync(pgPool, dir, pgCandidates)
   }
 }
 
@@ -751,8 +649,7 @@ export function stopVmWatch() {
     clearTimeout(_watchTimer)
     _watchTimer = null
   }
-  clearPgDeleteRetryTimer()
-  _pgDeleteRetryAttempts = 0
+  clearPgRetryTimer()
   _watchDirtyFiles.clear()
   _watchFullScan = false
   if (_watcher) {
@@ -765,18 +662,14 @@ export function stopVmWatch() {
 
 /** Test helper: inspect/clear in-process mtime cache. */
 export function resetVmDbSyncState() {
-  clearPgDeleteRetryTimer()
-  _pgDeleteRetryAttempts = 0
+  clearPgRetryTimer()
   _lastSyncedMtime.clear()
   _watchDirtyFiles.clear()
   _watchFullScan = false
   _lastActiveVmId = null
   _pgPendingVms.clear()
-  _pgPendingDeletes.clear()
   _pgPendingActive = undefined
   _pgFlushScheduled = false
-  _pgFlushSeq = 0
-  _pgScheduledSeq = 0
   _mirrorFailureCount = 0
   _lastWarnAtByKey.clear()
 }

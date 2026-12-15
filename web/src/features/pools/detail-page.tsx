@@ -41,7 +41,7 @@ import {
   ProviderScopeBadge,
 } from './pool-badges'
 import { PoolFormDialog } from './pool-form-dialog'
-import { poolSummaryMetrics } from './pool-rules'
+import { isPromptLockedProvider, poolSummaryMetrics } from './pool-rules'
 import { PoolPromptTab } from './prompt-tab'
 import {
   SCHEDULER_POOLS_KEY,
@@ -245,10 +245,13 @@ export function PoolDetailPage() {
                 <PoolMembersTab pool={pool} allPools={allPools} />
               </TabsContent>
               <TabsContent value='sticky'>
-                <PoolStickyTab pool={pool} allPools={allPools} />
+                <PoolStickyTab key={pool.id} pool={pool} allPools={allPools} />
               </TabsContent>
               <TabsContent value='prompt'>
-                <PoolPromptTab pool={pool} />
+                <PoolPromptTab
+                  key={`${pool.id}:${isPromptLockedProvider(pool.provider_scope)}`}
+                  pool={pool}
+                />
               </TabsContent>
               <TabsContent value='keys'>
                 <PoolKeysTab pool={pool} />

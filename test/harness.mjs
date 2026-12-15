@@ -5,30 +5,43 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
+import { setTimeout as delay } from 'node:timers/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
+import { closeDatabaseAsync, openDatabaseAsync } from '../src/lib/db/database.mjs'
 import { createPgTestSchema, dropPgTestSchema, getTestPgUrl, getTestRedisUrl } from './lib/pg-test-db.mjs'
 
 const _projectPgSchemas = new Map()
 let _schemaCleanupArmed = false
 
-function armProjectSchemaCleanup() {
-  if (_schemaCleanupArmed) return
-  _schemaCleanupArmed = true
-  process.on('beforeExit', () => {
-    if (_projectPgSchemas.size === 0) return
-    const pending = [..._projectPgSchemas.values()]
-    _projectPgSchemas.clear()
-    Promise.all(pending.map((s) => dropPgTestSchema(s.schema, { baseUrl: s.baseUrl }).catch(() => {}))).catch(() => {})
+// The project owns the schema, including while another process is starting.
+// A rejected contender must never drop the live gateway's tables.
+function projectSchema(project) {
+  let pending = _projectPgSchemas.get(project)
+  if (pending) return pending
+  if (!_schemaCleanupArmed) {
+    _schemaCleanupArmed = true
+    process.on('beforeExit', dropGatewayPgSchemas)
+  }
+  pending = createPgTestSchema({ prefix: 'e2e' }).catch((error) => {
+    if (_projectPgSchemas.get(project) === pending) _projectPgSchemas.delete(project)
+    throw error
   })
+  _projectPgSchemas.set(project, pending)
+  return pending
 }
 
 export async function dropGatewayPgSchemas() {
   const pending = [..._projectPgSchemas.values()]
   _projectPgSchemas.clear()
-  await Promise.all(pending.map((s) => dropPgTestSchema(s.schema, { baseUrl: s.baseUrl }).catch(() => {})))
+  await Promise.allSettled(
+    pending.map(async (store) => {
+      const { schema, baseUrl } = await store
+      await dropPgTestSchema(schema, { baseUrl })
+    }),
+  )
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -86,6 +99,22 @@ export function seedVm({ project, id = 'vm-sim-01', oauth = true } = {}) {
   return rec
 }
 
+// Seed the same isolated store that the gateway process will open.
+export async function seedGatewayDatabase(project, seed) {
+  const { schemaUrl } = await projectSchema(project)
+  const db = await openDatabaseAsync({
+    driver: 'postgres',
+    connectionString: schemaUrl,
+    migrationLockScope: 'schema',
+    enableAggregator: false,
+  })
+  try {
+    await seed(db)
+  } finally {
+    await closeDatabaseAsync()
+  }
+}
+
 export async function startGateway(opts = {}) {
   const project = opts.project || fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sim-'))
   const captures = path.join(project, 'captures')
@@ -107,15 +136,8 @@ export async function startGateway(opts = {}) {
     opts.env?.VM2API_DB_DRIVER !== 'sqlite' &&
     !opts.env?.DATABASE_URL &&
     !opts.env?.VM2API_DATABASE_URL
-  let pgTest = null
-  if (wantPg) {
-    pgTest = _projectPgSchemas.get(project) || null
-    if (!pgTest) {
-      pgTest = await createPgTestSchema({ prefix: 'e2e' })
-      _projectPgSchemas.set(project, pgTest)
-      armProjectSchemaCleanup()
-    }
-  }
+  const store = wantPg ? projectSchema(project) : null
+  const pgTest = store ? await store : null
   const testRedisUrl = getTestRedisUrl()
   const env = {
     ...process.env,
@@ -155,6 +177,11 @@ export async function startGateway(opts = {}) {
       : {}),
   }
   if (opts.env) Object.assign(env, opts.env)
+  // The slot router needs a configured transport path before it reaches
+  // workerHealth and streamGoWorker. In mock mode both run in process.
+  if (env.KIN_CRS_MOCK === '1' && !env.KIN_KERNEL_BIN) {
+    env.KIN_KERNEL_BIN = path.join(GATEWAY_ROOT, 'lib/transport/crs-mock.mjs')
+  }
 
   const child = spawn(process.execPath, [path.join(GATEWAY_ROOT, 'server.mjs')], {
     env,
@@ -188,7 +215,6 @@ export async function startGateway(opts = {}) {
     try {
       child.kill('SIGKILL')
     } catch {}
-    if (pgTest) await dropPgTestSchema(pgTest.schema).catch(() => {})
     throw new Error(`gateway failed to start\nstdout:\n${stdout}\nstderr:\n${stderr}`)
   }
 
@@ -213,7 +239,7 @@ export async function startGateway(opts = {}) {
         await new Promise((r) => setTimeout(r, 150))
         if (child.exitCode == null) child.kill('SIGKILL')
       }
-      if (dropSchema && pgTest) {
+      if (dropSchema && pgTest && _projectPgSchemas.get(project) === store) {
         _projectPgSchemas.delete(project)
         await dropPgTestSchema(pgTest.schema, { baseUrl: pgTest.baseUrl }).catch(() => {})
       }
@@ -238,6 +264,25 @@ export async function api(gw, method, urlPath, { body, headers, stream } = {}) {
     json = JSON.parse(text)
   } catch {}
   return { status: res.status, headers: res.headers, text, json }
+}
+
+// The HTTP finish hook queues log writes. Poll for this request, not
+// an unrelated summary or a particular write-behind timer interval.
+export async function requestLog(gw, requestId, { debug = false } = {}) {
+  if (!requestId) throw new Error('missing X-Request-ID')
+  const target = '/api/panel/request-logs'
+  const route = debug
+    ? target + '/' + encodeURIComponent(requestId)
+    : target + '?mode=normal&limit=20&q=' + encodeURIComponent(requestId)
+  const deadline = performance.now() + 5000
+  do {
+    const { json, status } = await api(gw, 'GET', route)
+    if (status !== 200 && !(debug && status === 404)) throw new Error('request log lookup returned ' + status)
+    const item = debug ? json?.item : json?.items?.find((row) => row.request_id === requestId)
+    if (item?.request_id === requestId) return item
+    await delay(50)
+  } while (performance.now() < deadline)
+  throw new Error('log was not persisted for ' + requestId)
 }
 
 export function readTrace(gw) {

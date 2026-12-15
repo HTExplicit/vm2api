@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { decodeJwtPayload } from '../oauth/openai-jwt.mjs'
-import { codexSpeedTier } from '../protocol/gpt-ids.mjs'
+import { modelSlug, catalogModel, codexSpeedTier } from '../protocol/gpt-ids.mjs'
 import { atomicWriteJson, readJsonCached } from './vm-file.mjs'
 
 export const SIWC_CREDENTIAL_FILE = 'codex-siwc.json'
@@ -37,14 +37,16 @@ export function sameSiwcOwner(left, right) {
   return !!left?.subject && left.subject === right?.subject && left.workspace === right.workspace
 }
 
-export function siwcModelAvailable(models, model) {
-  return !models || !model || models.some((entry) => entry.id === String(model).split('/').at(-1))
+export function siwcModelAvailable(models, model, indexes) {
+  if (!models || !model) return true
+  const id = modelSlug(model)
+  return indexes ? !!catalogModel(models, id, indexes) : models.some((entry) => entry.id === id)
 }
 
 // null means a legacy or missing catalog still needs its first successful refresh.
-export function siwcCatalogSupportsTier(binding, model, tier) {
+export function siwcCatalogSupportsTier(binding, model, tier, indexes) {
   if (!binding || binding.bound === false) return false
-  const entry = binding.models?.find((row) => row.id === String(model).split('/').at(-1))
+  const entry = catalogModel(binding.models, modelSlug(model), indexes)
   const catalog = entry?.catalog
   if (binding.models_fetched_at == null && (!Array.isArray(catalog?.service_tiers) || catalog.supported_in_api == null)) {
     return null

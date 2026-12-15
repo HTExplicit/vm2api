@@ -1235,9 +1235,9 @@ export function createRoutingRuntime(ctx) {
     // On PostgreSQL, `request_attempts` retention runs periodically off-main-thread
     // inside `runRetentionCleanupAsync` (`ctid` batches) instead of a blocking boot DELETE.
     if (attemptsRepo.db?.engine !== 'postgres') {
-    try {
-      attemptsRepo.cleanup(routingConfig?.logging?.retain_days || 7)
-    } catch {}
+      try {
+        attemptsRepo.cleanup(routingConfig?.logging?.retain_days || 7)
+      } catch {}
     }
     const poolScheduler = new PoolScheduler({
       projectRoot: ctx.cfg.paths.project,

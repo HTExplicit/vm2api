@@ -10,7 +10,7 @@ import { test } from 'node:test'
 import { WebSocket } from 'ws'
 import { createSlotShell } from '../../src/lib/vm/slot-shell.mjs'
 import { writeWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
-import { LOCAL_CRAG_CLAUDE } from '../../src/lib/vm/slot-engine.mjs'
+import { CRAG_CLAUDE_VERSION, LOCAL_CRAG_CLAUDE } from '../../src/lib/vm/slot-engine.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 
 for (const runtime of ['kvm', 'docker']) {
@@ -45,7 +45,7 @@ for (const runtime of ['kvm', 'docker']) {
     // asset and never in the checkout. Seed the fixture tree under this test's
     // own project root so the manual full sweep does not need a staged payload.
     delete process.env.KIN_CRAG_V2_ROOT
-    seedEncryptedPackage(root)
+    seedEncryptedPackage(root, { claudeVersion: CRAG_CLAUDE_VERSION })
     const shell = createSlotShell({ projectRoot: root, logger: { warn() {} } })
     const sockets = new Set()
     const shellId = 'a'.repeat(64)

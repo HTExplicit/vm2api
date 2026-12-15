@@ -1,0 +1,70 @@
+; One receipt and its arbitrary set of attempts, for one requested source.
+; n counts in-day attempts for this source. covered checks every source
+; across the entire window, including the previous day. Cost is in exact
+; units, with the NULL state tracked separately. Each group adds its own
+; contribution to prior totals, so the step applies to any finite ledger.
+(set-logic QF_LIA)
+(declare-const n Int)
+(declare-const receipt Bool)
+(declare-const covered Bool)
+(declare-const priced Bool)
+(declare-const used Bool)
+(declare-const cost Int)
+(declare-const prior-calls Int)
+(declare-const prior-cost Int)
+(declare-const prior-unknown Int)
+(assert (and (>= n 0) (>= prior-calls 0) (>= prior-unknown 0)))
+(define-fun legacy () Int (ite (and receipt (not covered)) 1 0))
+(define-fun calls () Int (+ prior-calls n legacy))
+(define-fun billed () Int (+ prior-cost (ite (and receipt priced) cost 0)))
+(define-fun unknown () Int (+ prior-unknown (ite (and receipt (not priced) used) 1 0)))
+
+(echo "01 No matched receipt adds an extra call")
+(push)
+(assert (and covered (distinct calls (+ prior-calls n))))
+(check-sat)
+(pop)
+
+(echo "02 A legacy receipt contributes exactly one call")
+(push)
+(assert (and receipt (not covered) (distinct calls (+ prior-calls n 1))))
+(check-sat)
+(pop)
+
+(echo "03 Each priced receipt adds its cost once even when retries exist")
+(push)
+(assert (and receipt priced (> n 1) (distinct (- billed prior-cost) cost)))
+(check-sat)
+(pop)
+
+(echo "04 Absent receipts cannot contribute money or missing prices")
+(push)
+(assert (and (not receipt) (or (distinct billed prior-cost) (distinct unknown prior-unknown))))
+(check-sat)
+(pop)
+
+(echo "05 Unknown price and paid amount never increase together")
+(push)
+(assert (and (> unknown prior-unknown) (distinct billed prior-cost)))
+(check-sat)
+(pop)
+
+(echo "06 Unpriced usage adds one missing price regardless of retry count")
+(push)
+(assert (and receipt used (not priced) (distinct unknown (+ prior-unknown 1))))
+(check-sat)
+(pop)
+
+(echo "07 A billed source can have zero new calls")
+(push)
+(assert (and receipt covered priced (= n 0) (= cost 1) (= calls prior-calls) (> billed prior-cost)))
+(check-sat)
+(get-value (n cost covered calls prior-calls))
+(pop)
+
+(echo "08 UNION of equal group rows loses one call when timestamps coincide")
+(push)
+(assert (and (= n 1) (= legacy 1) (distinct calls (+ prior-calls n))))
+(check-sat)
+(get-value (n legacy calls prior-calls))
+(pop)

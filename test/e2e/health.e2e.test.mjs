@@ -3,12 +3,11 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { seedGptPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { writeCodexSiwc } from '../../src/lib/vm/codex-siwc-store.mjs'
 import { writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
-import { startGateway, seedVm, api } from '../harness.mjs'
+import { startGateway, seedGatewayDatabase, seedVm, api } from '../harness.mjs'
 
 test('harness /health 200 and honest capabilities', async () => {
   const gw = await startGateway()
@@ -66,12 +65,7 @@ test('GET /v1/models advertises the SIWC speed alias to Codex on both public pat
     const policy = seedGptPolicy()
     policy.models[base].expose_ultrafast = true
     policy.models[base].catalog = { supports_search_tool: true, input_modalities: ['text', 'image'] }
-    const db = createDatabase({ dataDir: path.join(project, 'data') })
-    try {
-      new SettingsRepo(db).set('gpt_model_policy', policy)
-    } finally {
-      db.close()
-    }
+    await seedGatewayDatabase(project, (db) => new SettingsRepo(db).set('gpt_model_policy', policy))
 
     for (const [id, plan] of [['vm-catalog-siwc', 'pro'], ['vm-catalog-pro100', 'prolite'], ['vm-catalog-oauth', 'plus']]) {
       const dir = path.join(project, 'vms')

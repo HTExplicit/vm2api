@@ -2462,6 +2462,8 @@ test('deferred Gemini seat reclamation persists before delete and flushes via st
   }
 
   const sub = createGeminiCragSubscription({
+    // Exercise both attempts without waiting on the production unref'ed timer.
+    transientRetryDelayMs: 0,
     projectRoot: root,
     dataDir,
     resolveAuthority: () => ({
@@ -2696,6 +2698,8 @@ test('deferred Gemini seat reclamation handles package_unready, already-released
   }
 
   const sub = createGeminiCragSubscription({
+    // Exercise both attempts without waiting on the production unref'ed timer.
+    transientRetryDelayMs: 0,
     projectRoot: root,
     dataDir,
     resolveAuthority: () => {
@@ -3063,8 +3067,17 @@ test('createGeminiCragSubscription retries transient 503 once, supports known_re
   await sub.redeem(voucher)
 
   // 1. status({ sync: true }) retries once on 503 and succeeds on 2nd chance.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   failOnce503 = true
-  const synced = await sub.status({ sync: true })
+  const pending = sub.status({ sync: true })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(statusBodies.length, 1)
+  // Five milliseconds with 20% jitter: no retry before four, due by six.
+  t.mock.timers.tick(3)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(statusBodies.length, 1)
+  t.mock.timers.tick(3)
+  const synced = await pending
   assert.equal(synced.revision, 1)
   assert.equal(statusBodies.length, 2)
 
@@ -3080,12 +3093,12 @@ test('createGeminiCragSubscription retries transient 503 once, supports known_re
   assert.equal(statusBodies.length, 1)
 
   // After 45ms -> 2nd failure escalates to 110ms.
-  await new Promise((r) => setTimeout(r, 45))
+  t.mock.timers.tick(45)
   await assert.rejects(() => sub.refreshExpiredEntitlement(), { code: 'gemini_subscription_authority_unavailable' })
   assert.equal(statusBodies.length, 2)
 
   // After 45ms (< 110ms) -> suppressed.
-  await new Promise((r) => setTimeout(r, 45))
+  t.mock.timers.tick(45)
   await sub.refreshExpiredEntitlement()
   assert.equal(statusBodies.length, 2)
 
@@ -3094,7 +3107,7 @@ test('createGeminiCragSubscription retries transient 503 once, supports known_re
   statusMode = 'reject-kr'
   remoteRevision = 2
   remoteExpiresAt = now + 86400
-  await new Promise((r) => setTimeout(r, 80))
+  t.mock.timers.tick(80)
   const refreshed = await sub.refreshExpiredEntitlement()
   assert.equal(refreshed.refreshed, true)
   assert.equal(refreshed.status.active, true)
@@ -3102,4 +3115,37 @@ test('createGeminiCragSubscription retries transient 503 once, supports known_re
   assert.equal(statusBodies.length, 2)
   assert.equal(statusBodies[0].known_revision, 1)
   assert.equal(statusBodies[1].known_revision, undefined)
+})
+
+test('ea6f4959d each one-byte corruption of an ordinary signed member is rejected', async (t) => {
+  const fc = (await import('fast-check')).default
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-integrity-'))
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  const authority = makeAuthority()
+  const { dir } = seedCragGeminiPayloadDir(root, authority)
+  const files = ['craggemini', 'craggemini.payload.enc', 'libagy_bridge.so']
+  await verifyCragGeminiPayload(dir, authority.publicPem)
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom(...files),
+      fc.nat(4095),
+      fc.integer({ min: 1, max: 255 }),
+      async (name, offset, delta) => {
+        const file = path.join(dir, name)
+        const original = fs.readFileSync(file)
+        const changed = Buffer.from(original)
+        changed[offset % changed.length] ^= delta
+        try {
+          fs.writeFileSync(file, changed)
+          await assert.rejects(verifyCragGeminiPayload(dir, authority.publicPem), {
+            code: 'gemini_payload_member_mismatch',
+          })
+        } finally {
+          fs.writeFileSync(file, original)
+        }
+      },
+    ),
+    { seed: 955033, numRuns: 16 },
+  )
+  await verifyCragGeminiPayload(dir, authority.publicPem)
 })

@@ -135,52 +135,35 @@ export function buildSafeVmRowParams(vm, mtimeMs = null, now = new Date().toISOS
   }
 }
 
-const PG_UPSERT_SQL = `
-  INSERT INTO vms (
-    id, name, status, schedulable, email, account_uuid, org_uuid,
-    oauth_expires_at, oauth_source,
-    proxy_id, claude_code_version, timezone, locale,
-    owner_user_id, origin,
-    vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at, prompt_mask_override
-  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
-  ON CONFLICT (id) DO UPDATE SET
-    name = EXCLUDED.name, status = EXCLUDED.status, schedulable = EXCLUDED.schedulable,
-    email = EXCLUDED.email, account_uuid = EXCLUDED.account_uuid, org_uuid = EXCLUDED.org_uuid,
-    oauth_expires_at = EXCLUDED.oauth_expires_at,
-    oauth_source = EXCLUDED.oauth_source, proxy_id = EXCLUDED.proxy_id,
-    claude_code_version = EXCLUDED.claude_code_version, timezone = EXCLUDED.timezone,
-    locale = EXCLUDED.locale, owner_user_id = EXCLUDED.owner_user_id, origin = EXCLUDED.origin,
-    vm_json = EXCLUDED.vm_json, encrypted = EXCLUDED.encrypted,
-    file_mtime_ms = EXCLUDED.file_mtime_ms, synced_at = EXCLUDED.synced_at,
-    updated_at = EXCLUDED.updated_at, prompt_mask_override = EXCLUDED.prompt_mask_override
-  RETURNING ${LIVE_VM_COLUMNS}
-`
+// A single column order for synchronous, asynchronous and batched writes.
+// Creation time belongs to the first successful insert.
+const columns = LIVE_VM_COLUMNS.split(/,\s*/)
+const insert = `INSERT INTO vms (${LIVE_VM_COLUMNS})`
+const updates = columns.filter((key) => key !== 'id' && key !== 'created_at').map((key) => `${key} = EXCLUDED.${key}`)
+const conflict = `ON CONFLICT (id) DO UPDATE SET ${updates.join(', ')}`
+const one = `${insert} VALUES (${columns.map(() => '?').join(', ')}) ${conflict}`
+const types = { schedulable: 'integer', encrypted: 'integer', file_mtime_ms: 'bigint' }
+const arrays = columns.map((key, i) => `$${i + 1}::${types[key] || 'text'}[]`)
+const batch = `${insert} SELECT * FROM UNNEST(${arrays.join(', ')}) ${conflict}`
 
-function vmParamArray(p) {
-  return [
-    p.id,
-    p.name,
-    p.status,
-    p.schedulable,
-    p.email,
-    p.account_uuid,
-    p.org_uuid,
-    p.oauth_expires_at,
-    p.oauth_source,
-    p.proxy_id,
-    p.claude_code_version,
-    p.timezone,
-    p.locale,
-    p.owner_user_id,
-    p.origin,
-    p.vm_json,
-    p.encrypted,
-    p.file_mtime_ms,
-    p.synced_at,
-    p.created_at,
-    p.updated_at,
-    p.prompt_mask_override,
-  ]
+// A watch event is advisory. Check freshness while holding PostgreSQL's row
+// lock, so a newer committed row cannot be overwritten by an older observation.
+const watchBatch = batch + ' WHERE COALESCE(vms.file_mtime_ms, 0) < EXCLUDED.file_mtime_ms'
+
+export function vmMirrorBatch(entries, now = new Date().toISOString(), onlyNewer = false) {
+  const rows = entries.map(({ vm, mtimeMs }) => buildSafeVmRowParams(vm, mtimeMs, now))
+  return { sql: onlyNewer ? watchBatch : batch, params: columns.map((key) => rows.map((row) => row[key])) }
+}
+
+const pgOne = `${insert} VALUES (${columns.map((_, i) => '$' + (i + 1)).join(', ')}) ${conflict} RETURNING ${LIVE_VM_COLUMNS}`
+
+// A caller that owns a transaction can publish its cache notification after COMMIT.
+export function upsertPgVmMirror(client, vm, mtimeMs, now) {
+  const row = buildSafeVmRowParams(vm, mtimeMs, now)
+  return client.query(
+    pgOne,
+    columns.map((key) => row[key]),
+  )
 }
 
 export class VmsRepo {
@@ -191,25 +174,7 @@ export class VmsRepo {
     this._get = db.prepare(`SELECT ${LIVE_VM_COLUMNS} FROM vms WHERE id = ?`)
     this._list = db.prepare(`SELECT ${LIVE_VM_COLUMNS} FROM vms ORDER BY id`)
     this._remove = db.prepare('DELETE FROM vms WHERE id = ?')
-    this._upsert = db.prepare(`
-      INSERT INTO vms (
-        id, name, status, schedulable, email, account_uuid, org_uuid,
-        oauth_expires_at, oauth_source,
-        proxy_id, claude_code_version, timezone, locale,
-        owner_user_id, origin,
-        vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at, prompt_mask_override
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        name = excluded.name, status = excluded.status, schedulable = excluded.schedulable,
-        email = excluded.email, account_uuid = excluded.account_uuid, org_uuid = excluded.org_uuid,
-        oauth_expires_at = excluded.oauth_expires_at,
-        oauth_source = excluded.oauth_source, proxy_id = excluded.proxy_id,
-        claude_code_version = excluded.claude_code_version, timezone = excluded.timezone,
-        locale = excluded.locale, owner_user_id = excluded.owner_user_id, origin = excluded.origin,
-        vm_json = excluded.vm_json, encrypted = excluded.encrypted,
-        file_mtime_ms = excluded.file_mtime_ms, synced_at = excluded.synced_at,
-        updated_at = excluded.updated_at, prompt_mask_override = excluded.prompt_mask_override
-    `)
+    this._upsert = db.prepare(one)
   }
 
   _resolvePgPool() {
@@ -217,19 +182,18 @@ export class VmsRepo {
   }
 
   /** Mirror a parsed vm.json object into the table. */
-  upsertFromVmJson(vm, { mtimeMs = null } = {}) {
+  upsertFromVmJson(vm, { mtimeMs = null, returning = true } = {}) {
     if (!vm?.id) return null
     const p = buildSafeVmRowParams(vm, mtimeMs, new Date().toISOString())
-    this._upsert.run(...vmParamArray(p))
-    return this.get(vm.id)
+    this._upsert.run(...columns.map((key) => p[key]))
+    return returning ? this.get(vm.id) : null
   }
 
   async upsertFromVmJsonAsync(vm, { mtimeMs = null } = {}) {
     if (!vm?.id) return null
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.upsertFromVmJson(vm, { mtimeMs })
-    const p = buildSafeVmRowParams(vm, mtimeMs, new Date().toISOString())
-    const res = await pgPool.query(PG_UPSERT_SQL, vmParamArray(p))
+    const res = await upsertPgVmMirror(pgPool, vm, mtimeMs)
     notifyPrimaryTablesMutated(this.db, ['vms'])
     return this._decode(res?.rows?.[0] || null)
   }
@@ -248,6 +212,14 @@ export class VmsRepo {
 
   list() {
     return this._list.all().map((r) => this._decode(r))
+  }
+
+  /** Recovery needs a document only for IDs absent from the file inventory. */
+  missingFiles(seen) {
+    return this.db
+      .prepare('SELECT id, vm_json FROM vms WHERE id NOT IN (SELECT value FROM json_each(?)) ORDER BY id')
+      .all(JSON.stringify([...seen]))
+      .map((row) => this._decode(row))
   }
 
   async listAsync() {

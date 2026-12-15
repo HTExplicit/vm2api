@@ -37,28 +37,40 @@ export const DROPPED_IMAGE_TEXT = '[image omitted: provider image limit]'
 const IMAGE_ONLY_TEXTS = new Set(['(see attached image)', DROPPED_IMAGE_TEXT])
 const HOISTED_IMAGES_TEXT = 'Attached image(s) from the tool result(s) above:'
 
-function digest(value) {
-  return createHash('sha256')
-    .update(JSON.stringify(value ?? null))
-    .digest('hex')
-    .slice(0, 16)
+function digestJson(json) {
+  return createHash('sha256').update(json).digest('hex').slice(0, 16)
 }
 
-function firstDivergence(previous, current) {
+function digest(value) {
+  return digestJson(JSON.stringify(value ?? null))
+}
+
+function contentDigest(value) {
+  return digest(withoutCacheControl(value))
+}
+
+function firstDivergence(previous, current, equal) {
+  if (previous === current) return -1
   const shared = Math.min(previous.length, current.length)
   for (let i = 0; i < shared; i++) {
-    if (previous[i] !== current[i]) return i
+    const a = previous[i]
+    const b = current[i]
+    if ((a === undefined || b === undefined) && i in previous !== i in current) return i
+    if (a !== b && !equal(a, b)) return i
   }
   return previous.length > current.length ? shared : -1
 }
 
-function withoutCacheControl(value) {
+function withoutCacheControl(value, normalizeCounters = false) {
+  if (normalizeCounters && typeof value === 'string') {
+    return value.replace(VOLATILE_CONTEXT_BUDGET, CONTEXT_BUDGET_PLACEHOLDER)
+  }
   if (!value || typeof value !== 'object') return value
-  if (Array.isArray(value)) return value.map(withoutCacheControl)
-  const out = {}
+  if (Array.isArray(value)) return value.map((item) => withoutCacheControl(item, normalizeCounters))
+  const out = Object.create(null)
   for (const [key, nested] of Object.entries(value)) {
     if (key === 'cache_control') continue
-    out[key] = withoutCacheControl(nested)
+    out[key] = withoutCacheControl(nested, normalizeCounters)
   }
   return out
 }
@@ -75,17 +87,6 @@ function imageMeta(block) {
   }
 }
 
-function partKind(block) {
-  if (typeof block === 'string') return { kind: 'text', digest: digest(block) }
-  if (!block || typeof block !== 'object') return { kind: 'structure', digest: digest(block) }
-  const type = block.type
-  if (IMAGE_TYPES.has(type) || block.source || block.image_url) {
-    return { kind: 'image', digest: digest(imageMeta(block)) }
-  }
-  if (type === 'text' || type === 'input_text') return { kind: 'text', digest: digest(block.text || '') }
-  return { kind: 'structure', digest: digest(withoutCacheControl(block)) }
-}
-
 // Same official reminder as outbound-attempt.mjs. Detector only: a tool result
 // may legally contain this string, so nothing here rewrites it.
 const VOLATILE_CONTEXT_BUDGET = /<total_tokens>\d+ tokens left<\/total_tokens>/g
@@ -95,45 +96,33 @@ function stringStamp(text) {
   const stamp = { t: 's', n: text.length, d: digest(text) }
   if (!text.includes('<total_tokens>')) return stamp
   stamp.total_tokens = true
-  stamp.norm = digest(text.replace(VOLATILE_CONTEXT_BUDGET, CONTEXT_BUDGET_PLACEHOLDER))
+  const normalized = text.replace(VOLATILE_CONTEXT_BUDGET, CONTEXT_BUDGET_PLACEHOLDER)
+  stamp.norm = normalized === text ? stamp.d : digest(normalized)
   return stamp
-}
-
-function normalizeCounters(value) {
-  if (typeof value === 'string') {
-    return value.includes('<total_tokens>') ? value.replace(VOLATILE_CONTEXT_BUDGET, CONTEXT_BUDGET_PLACEHOLDER) : value
-  }
-  if (Array.isArray(value)) return value.map(normalizeCounters)
-  if (value && typeof value === 'object') {
-    const out = {}
-    for (const key of Object.keys(value)) {
-      if (key === 'cache_control') continue
-      out[key] = normalizeCounters(value[key])
-    }
-    return out
-  }
-  return value
 }
 
 function valueStamp(value, depth = 0) {
   if (typeof value === 'string') return stringStamp(value)
   if (typeof value === 'number' || typeof value === 'boolean') return { t: typeof value, v: value, d: digest(value) }
   if (value == null) return { t: 'null', d: digest(null) }
+  if (typeof value !== 'object') return { t: typeof value }
+  const json = JSON.stringify(value)
+  const d = digestJson(json)
+  // The counter tag is ASCII and JSON writes it literally. A key may also contain it;
+  // normalize values structurally on a hit so a key name is never rewritten.
+  const norm = json.includes('<total_tokens>') ? digest(withoutCacheControl(value, true)) : d
   if (Array.isArray(value)) {
-    const stamp = { t: 'a', n: value.length, d: digest(value), norm: digest(normalizeCounters(value)) }
+    const stamp = { t: 'a', n: value.length, d, norm }
     if (depth < 3) stamp.items = value.slice(0, 6).map((item) => valueStamp(item, depth + 1))
     return stamp
   }
-  if (typeof value === 'object') {
-    const keys = Object.keys(value).filter((key) => key !== 'cache_control')
-    const stamp = { t: 'o', keys, d: digest(value), norm: digest(normalizeCounters(value)) }
-    if (depth < 3) {
-      stamp.fields = {}
-      for (const key of keys) stamp.fields[key] = valueStamp(value[key], depth + 1)
-    }
-    return stamp
+  const keys = Object.keys(value)
+  const stamp = { t: 'o', keys, d, norm }
+  if (depth < 3) {
+    stamp.fields = Object.create(null)
+    for (const key of keys) stamp.fields[key] = valueStamp(value[key], depth + 1)
   }
-  return { t: typeof value }
+  return stamp
 }
 
 function stampDelta(prev, next) {
@@ -144,9 +133,6 @@ function stampDelta(prev, next) {
   }
   if (prev.t !== next.t) return { change: 'type', prev_t: prev.t, next_t: next.t }
   if (prev.t === 's') {
-    if (prev.norm && next.norm && prev.norm === next.norm) {
-      return { change: 'counter_only', prev_n: prev.n, next_n: next.n }
-    }
     return {
       change: prev.n === next.n ? 'value' : 'length',
       prev_n: prev.n,
@@ -179,43 +165,43 @@ function stampDelta(prev, next) {
   }
   if (prev.t === 'o') {
     if (!prev.fields || !next.fields) return { change: 'unknown', capped: true }
-    const added = next.keys.filter((key) => !prev.keys.includes(key))
-    const removed = prev.keys.filter((key) => !next.keys.includes(key))
-    const keyOrder = !added.length && !removed.length && prev.keys.join('\0') !== next.keys.join('\0')
+    const keys = keyDelta(prev.keys, next.keys)
     const changed = []
     for (const key of prev.keys) {
       if (!Object.prototype.hasOwnProperty.call(next.fields, key)) continue
       const delta = stampDelta(prev.fields[key], next.fields[key])
       if (delta) changed.push({ key, ...delta })
     }
-    if (!added.length && !removed.length && !keyOrder && !changed.length) {
+    if (!keys && !changed.length) {
       return { change: 'unknown', capped: false }
     }
     const out = {}
-    if (added.length) out.added = added
-    if (removed.length) out.removed = removed
-    if (keyOrder) out.key_order = true
+    if (keys?.added) out.added = keys.added
+    if (keys?.removed) out.removed = keys.removed
+    if (keys?.key_order) out.key_order = true
     if (changed.length) out.changed = changed.slice(0, 8)
     return out
   }
   return { change: 'value' }
 }
 
-function partRecord(block) {
-  const classified = partKind(block)
-  const clean = typeof block === 'string' ? block : withoutCacheControl(block)
-  return {
-    kind: classified.kind,
-    digest: classified.digest,
-    type: typeof block === 'string' ? 'string' : block?.type || null,
-    stamp: valueStamp(clean),
+function partRecord(block, clean) {
+  const stamp = valueStamp(clean)
+  if (typeof block === 'string') return { kind: 'text', digest: stamp.d, type: 'string', stamp }
+  const type = block?.type || null
+  if (IMAGE_TYPES.has(type) || block?.source || block?.image_url) {
+    return { kind: 'image', digest: digest(imageMeta(block)), type, stamp }
   }
+  if (type === 'text' || type === 'input_text') {
+    const d = typeof block.text === 'string' ? (stamp.fields?.text?.d ?? digest(block.text)) : digest(block.text || '')
+    return { kind: 'text', digest: d, type, stamp }
+  }
+  return { kind: 'structure', digest: stamp.d ?? digest(block), type, stamp }
 }
 
-function contentParts(content) {
-  if (typeof content === 'string') return [partRecord(content)]
-  if (!Array.isArray(content)) return [partRecord(content)]
-  return content.map(partRecord)
+function contentParts(content, clean) {
+  if (!Array.isArray(content)) return [partRecord(content, clean)]
+  return content.map((block, i) => partRecord(block, clean[i]))
 }
 
 function isImagePart(block) {
@@ -289,20 +275,13 @@ export function stripMessageImages(message) {
   return { ...message, content: kept }
 }
 
-/**
- * What survives a client-side image drop and marker stamping: no images, no
- * cache_control, and string content as the one text block a marker turns it into.
- * `clean` is already free of cache_control; `hash` is its digest when known.
- */
-function identityOf(clean, hash = null) {
-  const blocks =
-    typeof clean?.content === 'string' ? { ...clean, content: [{ type: 'text', text: clean.content }] } : clean
-  const bare = stripMessageImages(blocks)
-  return bare === clean && hash ? hash : digest(bare)
+// Stamping a cache marker turns string content into one text block.
+function canonicalMessage(clean) {
+  return typeof clean?.content === 'string' ? { ...clean, content: [{ type: 'text', text: clean.content }] } : clean
 }
 
 export function computeMessageIdentity(message) {
-  return identityOf(withoutCacheControl(message))
+  return digest(stripMessageImages(canonicalMessage(withoutCacheControl(message))))
 }
 
 function messageIdentity(message, ctx = null) {
@@ -310,27 +289,36 @@ function messageIdentity(message, ctx = null) {
   return contextMessageIdentity(ctx, message, computeMessageIdentity)
 }
 
-function messageRecord(message, ctx = null) {
-  const clean = withoutCacheControl(message)
-  const images = messageImageCount(message)
-  const hash = ctx ? contextValueDigest(ctx, clean, () => digest(clean)) : digest(clean)
-  const record = {
-    hash,
+function messageDetails(message, clean = withoutCacheControl(message)) {
+  return {
     role: message?.role || null,
     keys: clean && typeof clean === 'object' && !Array.isArray(clean) ? Object.keys(clean) : [],
-    parts: contentParts(message?.content),
-    id: identityOf(clean, hash),
+    parts: contentParts(message?.content, clean?.content),
   }
-  return images ? { ...record, images } : record
+}
+
+function messageRecord(message, previous) {
+  const clean = withoutCacheControl(message)
+  const canonical = canonicalMessage(clean)
+  // Compare the retained payload, including image bytes and literal captions.
+  // The identity used to recognize image drops is stored separately.
+  const hash = digest(canonical)
+  const images = messageImageCount(message)
+  if (previous?.hash === hash && previous.role === (message?.role || null) && (previous.images || 0) === images) {
+    return previous
+  }
+  const bare = stripMessageImages(canonical)
+  const id = bare === canonical ? hash : digest(bare)
+  return { ...messageDetails(message, clean), hash, id, ...(images ? { images } : {}) }
 }
 
 function keyDelta(previous, next) {
-  const prevKeys = previous || []
-  const nextKeys = next || []
-  const added = nextKeys.filter((key) => !prevKeys.includes(key))
-  const removed = prevKeys.filter((key) => !nextKeys.includes(key))
-  const keyOrder = !added.length && !removed.length && prevKeys.join('\0') !== nextKeys.join('\0')
-  if (!added.length && !removed.length && !keyOrder) return null
+  if (previous.length === next.length && previous.every((key, i) => key === next[i])) return null
+  const prevSet = new Set(previous)
+  const nextSet = new Set(next)
+  const added = next.filter((key) => !prevSet.has(key))
+  const removed = previous.filter((key) => !nextSet.has(key))
+  const keyOrder = !added.length && !removed.length
   return {
     reason: keyOrder ? 'key_order' : 'message_fields',
     ...(added.length ? { added } : {}),
@@ -377,25 +365,23 @@ function messageDiff(previous, current) {
   return keyDelta(previous.keys, current.keys) || { reason: 'digest' }
 }
 
-function snapshotBody(body, { previous = null, ctx = null } = {}) {
-  const messages = Array.isArray(body?.messages) ? body.messages : []
-  const tools = Array.isArray(body?.tools) ? body.tools : []
-  const prevMessages = previous?.messages
-  const digestTools = () => digest(withoutCacheControl(body?.tools))
-  const digestSystem = () => digest(withoutCacheControl(body?.system))
+function snapshotHeaders(body, ctx, other) {
+  const { tools, system } = body
+  const sharedTools = other && tools === other.tools
+  const headerDigest = (value) => (ctx ? contextValueDigest(ctx, value, contentDigest) : contentDigest(value))
+  // A pairwise diagnostic can omit a shared input on both sides. Session snapshots always hash it.
   return {
-    tools: ctx ? contextValueDigest(ctx, body?.tools, digestTools) : digestTools(),
-    tool_names: tools.map((tool) => tool?.name || null),
-    system: ctx ? contextValueDigest(ctx, body?.system, digestSystem) : digestSystem(),
-    messages: messages.map((message, index) => {
-      const prev = prevMessages?.[index]
-      if (prev) {
-        const id = messageIdentity(message, ctx)
-        const images = messageImageCount(message)
-        if (prev.id === id && prev.role === (message?.role || null) && (prev.images || 0) === images) return prev
-      }
-      return messageRecord(message, ctx)
-    }),
+    tools: sharedTools ? null : headerDigest(tools),
+    tool_names: !sharedTools && Array.isArray(tools) ? tools.map((tool) => tool?.name || null) : [],
+    system: other && system === other.system ? null : headerDigest(system),
+  }
+}
+
+function snapshotBody(body, { previous, ctx }) {
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  return {
+    ...snapshotHeaders(body, ctx),
+    messages: messages.map((message, i) => messageRecord(message, previous?.messages[i])),
   }
 }
 
@@ -413,26 +399,22 @@ function toolsDiff(previous, current) {
   }
 }
 
-function messageBreak(previous, current) {
-  const prevHashes = previous.messages.map((message) => message.hash)
-  const currHashes = current.messages.map((message) => message.hash)
-  const index = firstDivergence(prevHashes, currHashes)
-  if (index < 0) return null
+function messageBreak(index, previous, current) {
+  const diff = messageDiff(previous, current)
   return {
     section: 'messages',
     index,
-    kind: classifyParts(previous.messages[index], current.messages[index]),
-    diff: messageDiff(previous.messages[index], current.messages[index]),
+    kind: diff.reason === 'part' ? previous.parts[diff.part].kind : 'structure',
+    diff,
   }
 }
 
-function sectionDiffs(previous, current) {
+function sectionDiffs(previous, current, messages) {
   const sections = []
   if (previous.tools !== current.tools) {
     sections.push({ section: 'tools', index: null, kind: 'structure', diff: toolsDiff(previous, current) })
   }
   if (previous.system !== current.system) sections.push({ section: 'system', index: null, kind: 'text' })
-  const messages = messageBreak(previous, current)
   if (messages) sections.push(messages)
   return sections
 }
@@ -440,44 +422,40 @@ function sectionDiffs(previous, current) {
 function comparePrefix(previous, current) {
   if (!previous) return { turn: 1, break: null }
   const turn = (previous.turn || 0) + 1
-  const sections = sectionDiffs(previous, current)
+  const index = firstDivergence(previous.messages, current.messages, (a, b) => a?.hash === b?.hash)
+  const messages = index < 0 ? null : messageBreak(index, previous.messages[index], current.messages[index])
+  const sections = sectionDiffs(previous, current, messages)
   if (!sections.length) return { turn, break: null }
   return { turn, break: sections.length > 1 ? { ...sections[0], sections } : sections[0] }
 }
 
-function classifyParts(previous, current) {
-  if (!previous || !current) return 'structure'
-  if (previous.role !== current.role || previous.parts.length !== current.parts.length) return 'structure'
-  for (let i = 0; i < previous.parts.length; i++) {
-    const left = previous.parts[i]
-    const right = current.parts[i]
-    if (left.kind !== right.kind) return 'structure'
-    if (left.digest !== right.digest) return left.kind
-  }
-  return 'structure'
-}
-
-/**
- * Same-request inbound vs Node outbound differences. No prompt/image bytes.
- * Every changed section is returned. A tools difference must not hide a
- * message difference. `kind=structure` is not a wire field and does not prove
- * the block list changed: a tool_result body edit, an extra key, or key order
- * also land here.
- */
 /**
  * Where the gateway's rewrite first diverges from what the client sent.
  *
- * Diagnostics only. `ctx` is the request's body context: passing it reuses the
- * digests `prepareCachePrefix` just computed for the outbound body instead of
- * hashing every message, content block and `valueStamp` level again, twice per
- * level, on every attempt (#1497). The memo returns what the direct call
- * returns, so the reported break is the same either way.
+ * The request context shares system and tool digests. Shared messages compare
+ * by reference within this call. Only the first differing message needs field
+ * diagnostics, and an appended suffix does not break the existing prefix.
  */
 export function firstHistoryDiff(inbound, outbound, { ctx = null } = {}) {
-  if (!inbound || !outbound || typeof inbound !== 'object' || typeof outbound !== 'object') {
+  if (inbound === outbound || !inbound || !outbound || typeof inbound !== 'object' || typeof outbound !== 'object') {
     return { section: null, index: null, kind: null, sections: [] }
   }
-  const sections = sectionDiffs(snapshotBody(inbound, { ctx }), snapshotBody(outbound, { ctx }))
+  const before = Array.isArray(inbound.messages) ? inbound.messages : []
+  const after = Array.isArray(outbound.messages) ? outbound.messages : []
+  const index = firstDivergence(before, after, (a, b) => contentDigest(a) === contentDigest(b))
+  const messages =
+    index < 0
+      ? null
+      : messageBreak(
+          index,
+          index in before ? messageDetails(before[index]) : undefined,
+          index in after ? messageDetails(after[index]) : undefined,
+        )
+  const sections = sectionDiffs(
+    snapshotHeaders(inbound, ctx, outbound),
+    snapshotHeaders(outbound, ctx, inbound),
+    messages,
+  )
   if (!sections.length) return { section: null, index: null, kind: null, sections: [] }
   return { ...sections[0], sections }
 }

@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
@@ -616,7 +617,7 @@ test('CRAG v2 rejects a bad package and a cluster slot without replacing cli-nod
   }
 })
 
-test('a cluster Docker slot resolves the native package without control-plane materialization', () => {
+test('661894704 a cluster Docker slot resolves the native package without control-plane materialization', () => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-crag-v2-cluster-'))
   try {
     const dir = seedV2Package(project)
@@ -626,20 +627,23 @@ test('a cluster Docker slot resolves the native package without control-plane ma
     const nativeBytes = fs.readFileSync(native)
     const local = wrapCliHomeDir(project, 'vm-13')
     fs.mkdirSync(local, { recursive: true })
-    fs.writeFileSync(path.join(local, 'cli-node'), 'keep-cli')
-    const laid = materializeCragV2(project, {
-      id: 'vm-remote',
-      node_id: 'node-1',
-      dataplane: 'crag',
-      crag_kernel_version: 'v2',
+    const check = fc.property(fc.uint8Array({ maxLength: 512 }), fc.nat(4095), (bytes, node) => {
+      fs.writeFileSync(path.join(local, 'cli-node'), bytes)
+      const laid = materializeCragV2(project, {
+        id: 'vm-remote',
+        node_id: 'node-' + node,
+        dataplane: 'crag',
+        crag_kernel_version: 'v2',
+      })
+      assert.equal(laid.ok, true, laid.error)
+      assert.equal(laid.remote, true)
+      assert.equal(laid.claude_bin, 'claude-code-2.1.321/claude')
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'manifest.json')), manifest)
+      assert.deepEqual(fs.readFileSync(native), nativeBytes)
+      assert.deepEqual(fs.readFileSync(path.join(local, 'cli-node')), Buffer.from(bytes))
+      assert.equal(fs.existsSync(wrapCliHomeDir(project, 'vm-remote')), false)
     })
-    assert.equal(laid.ok, true, laid.error)
-    assert.equal(laid.remote, true)
-    assert.equal(laid.claude_bin, 'claude-code-2.1.321/claude')
-    assert.deepEqual(fs.readFileSync(path.join(dir, 'manifest.json')), manifest)
-    assert.deepEqual(fs.readFileSync(native), nativeBytes)
-    assert.equal(fs.readFileSync(path.join(local, 'cli-node'), 'utf8'), 'keep-cli')
-    assert.equal(fs.existsSync(wrapCliHomeDir(project, 'vm-remote')), false)
+    fc.assert(check, { seed: 8902161, numRuns: 18, examples: [[Buffer.from('keep-cli'), 1]] })
   } finally {
     fs.rmSync(project, { recursive: true, force: true })
   }
@@ -1013,15 +1017,17 @@ test('a re-verified CRAG v2 tree reuses member digests but still catches a same-
   t.after(() => fs.rmSync(project, { recursive: true, force: true }))
   seedTemplate(project)
   const pkg = seedEncryptedPackage(project)
-  assert.equal(verifyCragV2Tree(pkg).ok, true)
   const reads = []
-  const readFileSync = fs.readFileSync
-  t.mock.method(fs, 'readFileSync', function (file, ...rest) {
+  const openSync = fs.openSync
+  t.mock.method(fs, 'openSync', function (file, ...rest) {
     reads.push(String(file))
-    return readFileSync.call(this, file, ...rest)
+    return openSync.call(this, file, ...rest)
   })
-  assert.equal(verifyCragV2Tree(pkg).ok, true)
   const payload = path.join(pkg, 'crag-v2.payload.enc')
+  assert.equal(verifyCragV2Tree(pkg).ok, true)
+  assert.ok(reads.includes(payload), 'cold verification reads the payload')
+  reads.length = 0
+  assert.equal(verifyCragV2Tree(pkg).ok, true)
   assert.equal(reads.includes(payload), false, 'unchanged members are not re-read')
   t.mock.restoreAll()
   // Same size, new bytes: the ctime moves, so the cached digest must not be trusted.

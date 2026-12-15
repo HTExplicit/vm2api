@@ -1,9 +1,7 @@
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { openDatabase, closeDatabase, getDb } from '../../src/lib/db/database.mjs'
+import { openDatabaseAsync, closeDatabaseAsync, getDb } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { generateCode } from '../../src/lib/core/totp.mjs'
 import {
@@ -24,7 +22,7 @@ import {
 } from '../../src/lib/core/panel-2fa.mjs'
 
 const USER = 'admin'
-let root
+let store
 
 /** Enrolls USER and returns the secret plus its recovery codes. */
 function enroll(user = USER) {
@@ -33,15 +31,14 @@ function enroll(user = USER) {
   return { secret, recoveryCodes: recovery_codes }
 }
 
-beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-2fa-'))
-  openDatabase({ dataDir: path.join(root, 'data') })
+beforeEach(async () => {
+  store = await openTestDatabase({ prefix: 'panel_two_factor', global: true })
   clearAttempts(USER)
 })
 
-afterEach(() => {
-  closeDatabase()
-  fs.rmSync(root, { recursive: true, force: true })
+afterEach(async () => {
+  await store?.close()
+  store = null
   delete process.env.VM2API_DB_SECRET
   clearAttempts(USER)
 })
@@ -338,22 +335,30 @@ test('an expired challenge is refused', () => {
   )
 })
 
-test('the challenge signing key survives a reopen and differs per install', () => {
+test('the challenge signing key survives a reopen and differs per install', async () => {
   const { challenge } = issueTwoFactorChallenge(USER)
-  closeDatabase()
-  openDatabase({ dataDir: path.join(root, 'data') })
-  assert.equal(consumeTwoFactorChallenge(challenge).username, USER, 'the key is persisted, not per-process')
-
-  // A different install cannot validate it.
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-2fa-other-'))
+  const unused = issueTwoFactorChallenge(USER).challenge
+  await closeDatabaseAsync()
+  await openDatabaseAsync({
+    driver: 'postgres',
+    connectionString: store.schemaUrl,
+    migrationLockScope: 'schema',
+    enableAggregator: false,
+  })
   try {
-    closeDatabase()
-    openDatabase({ dataDir: path.join(other, 'data') })
+    assert.equal(consumeTwoFactorChallenge(challenge).username, USER, 'the key is persisted, not per-process')
+  } finally {
+    await closeDatabaseAsync()
+  }
+
+  const other = await openTestDatabase({ prefix: 'panel_other', global: true })
+  try {
+    assert.notEqual(other.schemaUrl, store.schemaUrl)
     assert.throws(
-      () => consumeTwoFactorChallenge(challenge),
+      () => consumeTwoFactorChallenge(unused),
       (e) => e.code === 'totp_challenge_invalid',
     )
   } finally {
-    fs.rmSync(other, { recursive: true, force: true })
+    await other.close()
   }
 })

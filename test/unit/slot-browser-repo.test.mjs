@@ -3,33 +3,34 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createDatabase, vacuumInto } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { dumpPgLogicalNdjsonGz, restorePgSnapshotJob } from '../../src/lib/admin/backup-core.mjs'
+import { createFrozenSqliteDatabase } from '../../scripts/seed-mock-sqlite.mjs'
+import { migrateSqliteToPostgres } from '../../scripts/migrate-sqlite-to-pg.mjs'
 import { SlotBrowserRepo } from '../../src/lib/db/repos/slot-browser-repo.mjs'
 import { OpenaiApiRepo } from '../../src/lib/db/repos/openai-api-repo.mjs'
-import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
 import { maybeEncrypt } from '../../src/lib/db/secure.mjs'
 import { writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 
-const migrations = fileURLToPath(new URL('../../src/lib/db/migrations/', import.meta.url))
-
-function fixture(t) {
+async function fixture(t) {
+  const pg = await openTestDatabase({ prefix: 'slot_profile' })
+  t.after(pg.close)
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-browser-repo-'))
+  t.after(() => fs.rmSync(directory, { recursive: true }))
   const previous = process.env.VM2API_DB_SECRET
   process.env.VM2API_DB_SECRET = 'test-slot-browser-database-secret'
-  const db = createDatabase({ dataDir: directory })
   t.after(() => {
-    db.close()
     if (previous === undefined) delete process.env.VM2API_DB_SECRET
     else process.env.VM2API_DB_SECRET = previous
-    fs.rmSync(directory, { recursive: true, force: true })
   })
-  return { directory, db }
+  return { ...pg, directory }
 }
 
-test('slot web state is isolated, encrypted and rebinds to a reopened database', (t) => {
-  const { directory, db } = fixture(t)
+test('slot web state is isolated, encrypted and rebinds to a reopened database', async (t) => {
+  const { db, schemaUrl } = await fixture(t)
   const repo = new SlotBrowserRepo(db)
   const storage = { cookies: [{ name: 'session', value: 'web-secret-a' }], origins: [] }
   const first = repo.upsert('slot-a', { storage_state: storage })
@@ -42,7 +43,7 @@ test('slot web state is isolated, encrypted and rebinds to a reopened database',
   assert.deepEqual(repo.get('slot-a').storage_state, storage)
   assert.equal(repo.get('slot-a').created_at, first.created_at)
 
-  const reopened = createDatabase({ dataDir: directory })
+  const reopened = await createPgSyncDb(resolvePgConfig({ connectionString: schemaUrl }))
   try {
     assert.equal(repo.rebind(reopened), repo)
     assert.deepEqual(repo.get('slot-a').storage_state, storage)
@@ -53,12 +54,12 @@ test('slot web state is isolated, encrypted and rebinds to a reopened database',
     assert.equal(repo.get('slot-a'), null)
     assert.equal(repo.get('slot-b').account_id, 'account-b')
   } finally {
-    reopened.close()
+    await reopened.close()
   }
 })
 
-test('Billing session is encrypted and survives database restart and the existing snapshot path', (t) => {
-  const { directory, db } = fixture(t)
+test('Billing session is encrypted and survives database restart and the existing snapshot path', async (t) => {
+  const { directory, db, pgPool, schemaUrl } = await fixture(t)
   const repo = new SlotBrowserRepo(db)
   const billing = {
     organization_id: 'org-a',
@@ -71,26 +72,24 @@ test('Billing session is encrypted and survives database restart and the existin
   assert.equal(raw.billing_session_enc.includes('billing-secret'), false)
   assert.deepEqual(repo.get('slot-a').billing_session, billing)
 
-  const reopened = createDatabase({ dataDir: directory })
+  const reopened = await createPgSyncDb(resolvePgConfig({ connectionString: schemaUrl }))
   try {
     assert.deepEqual(new SlotBrowserRepo(reopened).get('slot-a').billing_session, billing)
   } finally {
-    reopened.close()
+    await reopened.close()
   }
-  const snapshot = path.join(directory, 'snapshot', 'kin.db')
-  vacuumInto(db, snapshot)
-  const restored = createDatabase({ dbPath: snapshot })
-  try {
-    assert.deepEqual(new SlotBrowserRepo(restored).get('slot-a').billing_session, billing)
-  } finally {
-    restored.close()
-  }
+  const snapshot = path.join(directory, 'snapshot.pg.ndjson.gz')
+  await dumpPgLogicalNdjsonGz(pgPool, snapshot)
+  const restored = await openTestDatabase({ prefix: 'restored_profile' })
+  t.after(restored.close)
+  await restorePgSnapshotJob({ pool: restored.pgPool, connectionString: restored.schemaUrl, dbFile: snapshot })
+  assert.deepEqual(new SlotBrowserRepo(restored.db).get('slot-a').billing_session, billing)
   assert.equal(repo.remove('slot-a'), true)
   assert.equal(repo.get('slot-a'), null)
 })
 
-test('first account binding retains web and Billing sessions while replacing an account clears both', (t) => {
-  const { db } = fixture(t)
+test('first account binding retains web and Billing sessions while replacing an account clears both', async (t) => {
+  const { db } = await fixture(t)
   const repo = new SlotBrowserRepo(db)
   const storage = { cookies: [{ name: 'session', value: 'web-secret' }], origins: [] }
   const billing = { organization_id: 'org-a', headers: { authorization: 'Bearer billing-secret' } }
@@ -109,137 +108,141 @@ test('first account binding retains web and Billing sessions while replacing an 
   assert.equal(repo.get('slot-a').billing_session, null)
 })
 
-test('CloakBrowser migration clears Firefox web state once and preserves credentials and business records', (t) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cloakbrowser-migration-'))
-  const oldMigrations = path.join(directory, 'pre056')
-  fs.mkdirSync(oldMigrations)
-  for (const name of fs.readdirSync(migrations)) {
-    if (Number(name.split('_')[0]) <= 55) fs.copyFileSync(path.join(migrations, name), path.join(oldMigrations, name))
-  }
-  const previous = process.env.VM2API_DB_SECRET
-  process.env.VM2API_DB_SECRET = 'test-cloakbrowser-migration-secret'
-  let db = createDatabase({ dataDir: directory, migrationsDir: oldMigrations })
-  t.after(() => {
-    db.close()
-    if (previous === undefined) delete process.env.VM2API_DB_SECRET
-    else process.env.VM2API_DB_SECRET = previous
-    assert.ok(path.resolve(directory).startsWith(path.resolve(os.tmpdir()) + path.sep))
-    fs.rmSync(directory, { recursive: true, force: true })
-  })
-  const credentials = [{ email: 'account@example.test', access_token: 'access-keep', refresh_token: 'refresh-keep' }]
-  fs.mkdirSync(path.join(directory, 'vms', 'slot-a'), { recursive: true })
-  writeCodexAccounts(directory, 'slot-a', credentials)
-  const credentialFile = path.join(directory, 'vms', 'slot-a', 'codex-credentials.json')
-  const credentialBytes = fs.readFileSync(credentialFile)
-  new VmsRepo(db).upsertFromVmJson({
-    id: 'slot-a',
-    family: 'codex',
-    codex: { chatgpt_account_id: 'account-a' },
-    schedulable: true,
-    policy: { maxConcurrency: 3 },
-  })
-  const api = new OpenaiApiRepo(db)
-  const endpoint = { id: 'keep-endpoint' }
-  const key = { id: 'keep-key' }
-  db.prepare(`INSERT INTO api_endpoints (id, name, base_url, kind, protocol)
-    VALUES (?, 'keep-endpoint', 'https://api.openai.com', 'openai', 'openai')`).run(endpoint.id)
-  db.prepare(`INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, source_vm_id, source_account_id)
-    VALUES (?, ?, ?, 'slot-a', 'account-a')`).run(key.id, endpoint.id, maybeEncrypt('sk-platform-keep'))
-  api.upsertOrg('org-a', {
-    balance: '12.3456789',
-    paid_balance: '10.0000001',
-    endpoint_id: endpoint.id,
-    grants: [{ id: 'grant-keep', remaining: '2.3456788' }],
-  })
-  api.upsertAccount('account-a', {
-    vm_id: 'slot-a',
-    organization_id: 'org-a',
-    key_id: key.id,
-    enabled: true,
-    claim_status: 'claimed',
-    operation_id: 'never-repeat-claim',
-    setup_status: 'ready',
-    offer: { receipt: 'keep' },
-    benefit: { amount: '12.3456789' },
-  })
-  api.upsertAccount('account-orphan', {
-    vm_id: 'slot-deleted',
-  })
-  for (const id of ['account-a', 'account-orphan']) {
-    db.prepare('UPDATE openai_api_accounts SET fingerprint_json = ?, storage_state_enc = ? WHERE account_id = ?').run(
-      JSON.stringify({ firefox: 'legacy-account' }),
-      maybeEncrypt(JSON.stringify({ cookies: [{ value: 'legacy-account-secret' }] })),
-      id,
+test('the legacy browser reset preserves business data and SQLite import keeps subsequently saved profiles', async (t) => {
+  const { directory, schemaUrl, db: target } = await fixture(t)
+  const sqlitePath = path.join(directory, 'legacy.db')
+  const db = createFrozenSqliteDatabase(sqlitePath)
+  try {
+    const credentials = [{ email: 'account@example.test', access_token: 'access-keep', refresh_token: 'refresh-keep' }]
+    fs.mkdirSync(path.join(directory, 'vms', 'slot-a'), { recursive: true })
+    writeCodexAccounts(directory, 'slot-a', credentials)
+    const credentialFile = path.join(directory, 'vms', 'slot-a', 'codex-credentials.json')
+    const credentialBytes = fs.readFileSync(credentialFile)
+    // The source is frozen at the last SQLite schema. Today's VmsRepo
+    // also prepares statements for columns added by PostgreSQL migrations.
+    const slot = {
+      id: 'slot-a',
+      family: 'codex',
+      codex: { chatgpt_account_id: 'account-a' },
+      schedulable: true,
+      policy: { maxConcurrency: 3 },
+    }
+    const sourceJson = JSON.stringify(slot)
+    db.prepare('INSERT INTO vms (id, vm_json, schedulable) VALUES (?, ?, 1)').run(slot.id, sourceJson)
+    const api = new OpenaiApiRepo(db)
+    const endpoint = { id: 'keep-endpoint' }
+    const key = { id: 'keep-key' }
+    const stamp = '2030-01-02T03:04:05.000Z'
+    db.prepare(`INSERT INTO api_endpoints (id, name, base_url, kind, protocol, created_at, updated_at)
+      VALUES (?, 'keep-endpoint', 'https://api.openai.com', 'openai', 'openai', ?, ?)`).run(endpoint.id, stamp, stamp)
+    db.prepare(`INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, source_vm_id, source_account_id, created_at)
+      VALUES (?, ?, ?, 'slot-a', 'account-a', ?)`).run(key.id, endpoint.id, maybeEncrypt('sk-platform-keep'), stamp)
+    api.upsertOrg('org-a', {
+      balance: '12.3456789',
+      paid_balance: '10.0000001',
+      endpoint_id: endpoint.id,
+      grants: [{ id: 'grant-keep', remaining: '2.3456788' }],
+    })
+    api.upsertAccount('account-a', {
+      vm_id: 'slot-a',
+      organization_id: 'org-a',
+      key_id: key.id,
+      enabled: true,
+      claim_status: 'claimed',
+      operation_id: 'never-repeat-claim',
+      setup_status: 'ready',
+      offer: { receipt: 'keep' },
+      benefit: { amount: '12.3456789' },
+    })
+    api.upsertAccount('account-orphan', {
+      vm_id: 'slot-deleted',
+    })
+    for (const id of ['account-a', 'account-orphan']) {
+      db.prepare('UPDATE openai_api_accounts SET fingerprint_json = ?, storage_state_enc = ? WHERE account_id = ?').run(
+        JSON.stringify({ firefox: 'legacy-account' }),
+        maybeEncrypt(JSON.stringify({ cookies: [{ value: 'legacy-account-secret' }] })),
+        id,
+      )
+    }
+    const storage = maybeEncrypt(JSON.stringify({ cookies: [{ value: 'legacy-slot-secret' }] }))
+    const billing = maybeEncrypt(JSON.stringify({ headers: { authorization: 'Bearer legacy-billing' } }))
+    db.prepare(`INSERT INTO slot_browser_profiles
+      (vm_id, account_id, fingerprint_json, storage_state_enc, billing_session_enc, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'created', 'updated')`).run(
+      'slot-a',
+      'account-a',
+      JSON.stringify({ firefox: 'legacy-slot' }),
+      storage,
+      billing,
     )
+    const beforeVm = db.prepare('SELECT * FROM vms WHERE id = ?').get('slot-a')
+    const beforeAccount = db.prepare('SELECT * FROM openai_api_accounts WHERE account_id = ?').get('account-a')
+    const beforeOrg = db.prepare('SELECT * FROM openai_api_orgs WHERE organization_id = ?').get('org-a')
+    const beforeKey = db.prepare('SELECT * FROM api_endpoint_keys WHERE id = ?').get(key.id)
+    const beforeEndpoint = db.prepare('SELECT * FROM api_endpoints WHERE id = ?').get(endpoint.id)
+    // Replay the maintenance fork's 056 SQL against its data fields before importing into PostgreSQL.
+    const reset = new URL('../fixtures/legacy-slot-browser-056.sql', import.meta.url)
+    db.exec(fs.readFileSync(reset, 'utf8'))
+    const repo = new SlotBrowserRepo(db)
+    const migrated = repo.get('slot-a')
+    assert.equal(migrated.account_id, 'account-a')
+    assert.equal(migrated.storage_state, null)
+    assert.equal(migrated.billing_session, null)
+    assert.equal(migrated.created_at, 'created')
+    assert.equal(migrated.updated_at, 'updated')
+    assert.equal(
+      db.prepare('SELECT fingerprint_json FROM slot_browser_profiles WHERE vm_id = ?').get('slot-a').fingerprint_json,
+      null,
+    )
+    assert.deepEqual(db.prepare('SELECT * FROM vms WHERE id = ?').get('slot-a'), beforeVm)
+    assert.deepEqual(
+      { ...db.prepare('SELECT * FROM openai_api_accounts WHERE account_id = ?').get('account-a') },
+      {
+        ...beforeAccount,
+        fingerprint_json: null,
+        storage_state_enc: null,
+      },
+    )
+    assert.deepEqual(db.prepare('SELECT * FROM openai_api_orgs WHERE organization_id = ?').get('org-a'), beforeOrg)
+    assert.deepEqual(db.prepare('SELECT * FROM api_endpoint_keys WHERE id = ?').get(key.id), beforeKey)
+    assert.deepEqual(
+      { ...db.prepare('SELECT * FROM api_endpoints WHERE id = ?').get(endpoint.id) },
+      { ...beforeEndpoint },
+    )
+    assert.deepEqual(fs.readFileSync(credentialFile), credentialBytes)
+    assert.equal(new OpenaiApiRepo(db).getKey(key.id).api_key, 'sk-platform-keep')
+    const orphan = new OpenaiApiRepo(db).getAccount('account-orphan')
+    assert.equal(Object.hasOwn(orphan, 'fingerprint'), false)
+    assert.equal(Object.hasOwn(orphan, 'storage_state'), false)
+    assert.equal(repo.get('slot-deleted'), null, 'legacy account storage must not recreate a slot profile')
+    const sourceMigrations = db.prepare('SELECT * FROM schema_migrations ORDER BY version').all()
+
+    const currentStorage = { cookies: [{ name: 'session', value: 'new-chromium-session' }], origins: [] }
+    const currentBilling = { organization_id: 'org-a', headers: { authorization: 'Bearer new-billing' } }
+    repo.upsert('slot-a', { storage_state: currentStorage, billing_session: currentBilling })
+    const migratedRepo = new SlotBrowserRepo(target)
+    const migratedAccounts = new OpenaiApiRepo(target)
+    for (let pass = 0; pass < 2; pass++) {
+      await migrateSqliteToPostgres({ sqlitePath, pgUrl: schemaUrl, verify: true })
+      const imported = target.prepare('SELECT vm_json, schedulable FROM vms WHERE id = ?').get(slot.id)
+      assert.deepEqual(JSON.parse(imported.vm_json), slot)
+      assert.equal(imported.schedulable, 1)
+      assert.deepEqual(migratedRepo.get('slot-a').storage_state, currentStorage)
+      assert.deepEqual(migratedRepo.get('slot-a').billing_session, currentBilling)
+      assert.equal(migratedRepo.get('slot-deleted'), null)
+      assert.equal(migratedAccounts.getKey(key.id).api_key, 'sk-platform-keep')
+      assert.deepEqual(migratedAccounts.getAccount('account-a'), new OpenaiApiRepo(db).getAccount('account-a'))
+      assert.deepEqual(migratedAccounts.getOrg('org-a'), new OpenaiApiRepo(db).getOrg('org-a'))
+      assert.deepEqual(db.prepare('SELECT * FROM schema_migrations ORDER BY version').all(), sourceMigrations)
+      assert.deepEqual(fs.readFileSync(credentialFile), credentialBytes)
+    }
+  } finally {
+    db.close()
   }
-  const storage = maybeEncrypt(JSON.stringify({ cookies: [{ value: 'legacy-slot-secret' }] }))
-  const billing = maybeEncrypt(JSON.stringify({ headers: { authorization: 'Bearer legacy-billing' } }))
-  db.prepare(`INSERT INTO slot_browser_profiles
-    (vm_id, account_id, fingerprint_json, storage_state_enc, billing_session_enc, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, 'created', 'updated')`).run(
-    'slot-a',
-    'account-a',
-    JSON.stringify({ firefox: 'legacy-slot' }),
-    storage,
-    billing,
-  )
-  const beforeVm = db.prepare('SELECT * FROM vms WHERE id = ?').get('slot-a')
-  const beforeAccount = db.prepare('SELECT * FROM openai_api_accounts WHERE account_id = ?').get('account-a')
-  const beforeOrg = db.prepare('SELECT * FROM openai_api_orgs WHERE organization_id = ?').get('org-a')
-  const beforeKey = db.prepare('SELECT * FROM api_endpoint_keys WHERE id = ?').get(key.id)
-  const beforeEndpoint = db.prepare('SELECT * FROM api_endpoints WHERE id = ?').get(endpoint.id)
-  db.close()
-
-  db = createDatabase({ dataDir: directory })
-  const repo = new SlotBrowserRepo(db)
-  const migrated = repo.get('slot-a')
-  assert.equal(migrated.account_id, 'account-a')
-  assert.equal(migrated.storage_state, null)
-  assert.equal(migrated.billing_session, null)
-  assert.equal(migrated.created_at, 'created')
-  assert.equal(migrated.updated_at, 'updated')
-  assert.equal(
-    db.prepare('SELECT fingerprint_json FROM slot_browser_profiles WHERE vm_id = ?').get('slot-a').fingerprint_json,
-    null,
-  )
-  assert.deepEqual(db.prepare('SELECT * FROM vms WHERE id = ?').get('slot-a'), beforeVm)
-  assert.deepEqual(
-    { ...db.prepare('SELECT * FROM openai_api_accounts WHERE account_id = ?').get('account-a') },
-    {
-      ...beforeAccount,
-      fingerprint_json: null,
-      storage_state_enc: null,
-    },
-  )
-  assert.deepEqual(db.prepare('SELECT * FROM openai_api_orgs WHERE organization_id = ?').get('org-a'), beforeOrg)
-  assert.deepEqual(db.prepare('SELECT * FROM api_endpoint_keys WHERE id = ?').get(key.id), beforeKey)
-  assert.deepEqual(
-    { ...db.prepare('SELECT * FROM api_endpoints WHERE id = ?').get(endpoint.id) },
-    { ...beforeEndpoint, body_policy: 'caller', owner_user_id: null },
-  )
-  assert.deepEqual(fs.readFileSync(credentialFile), credentialBytes)
-  assert.equal(new OpenaiApiRepo(db).getKey(key.id).api_key, 'sk-platform-keep')
-  const orphan = new OpenaiApiRepo(db).getAccount('account-orphan')
-  assert.equal(Object.hasOwn(orphan, 'fingerprint'), false)
-  assert.equal(Object.hasOwn(orphan, 'storage_state'), false)
-  assert.equal(repo.get('slot-deleted'), null, 'legacy account storage must not recreate a slot profile')
-  const migration = db.prepare('SELECT * FROM schema_migrations WHERE version = ?').get('056')
-  assert.ok(migration)
-
-  const currentStorage = { cookies: [{ name: 'session', value: 'new-chromium-session' }], origins: [] }
-  const currentBilling = { organization_id: 'org-a', headers: { authorization: 'Bearer new-billing' } }
-  repo.upsert('slot-a', { storage_state: currentStorage, billing_session: currentBilling })
-  db.close()
-  db = createDatabase({ dataDir: directory })
-  repo.rebind(db)
-  assert.deepEqual(repo.get('slot-a').storage_state, currentStorage)
-  assert.deepEqual(repo.get('slot-a').billing_session, currentBilling)
-  assert.deepEqual(db.prepare('SELECT * FROM schema_migrations WHERE version = ?').get('056'), migration)
-  assert.deepEqual(fs.readFileSync(credentialFile), credentialBytes)
 })
 
-test('organization money and grant observations round-trip without losing decimal precision', (t) => {
-  const { db } = fixture(t)
+test('organization money and grant observations round-trip without losing decimal precision', async (t) => {
+  const { db } = await fixture(t)
   const repo = new OpenaiApiRepo(db)
   const grants = [{ id: 'grant-a', remaining: '0.123456789012345678901', expires_at: '2099-01-01T00:00:00Z' }]
   repo.upsertOrg('org-a', {
@@ -261,8 +264,8 @@ test('organization money and grant observations round-trip without losing decima
   assert.equal(repo.getAccount('account-a').link_checked_at, 'link-time')
 })
 
-test('slot API cleanup removes owned secrets while preserving other keys, shared org and claim receipt', (t) => {
-  const { db } = fixture(t)
+test('slot API cleanup removes owned secrets while preserving other keys, shared org and claim receipt', async (t) => {
+  const { db } = await fixture(t)
   const repo = new OpenaiApiRepo(db)
   const store = new ApiEndpointStore({ db })
   const shared = store.create({ kind: 'openai', name: 'shared' })

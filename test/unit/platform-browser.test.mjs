@@ -1,3 +1,4 @@
+import { assertCloseRetries } from '../lib/close-retry.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -432,4 +433,18 @@ test('session exit notification also handles a process that already exited', asy
   assert.deepEqual(await session.exited, { code: 9, signal: null })
   assert.equal(child.listenerCount('exit'), 0)
   await session.close()
+})
+
+test('session retries resume at the failed resource and share synchronous reentry', async (t) => {
+  await assertCloseRetries(['browser', 'relay', 'display'], (stop) => {
+    const f = fixture(t)
+    f.browser.close = () => {
+      stop('browser')
+      f.child.exitCode = 0
+      f.child.emit('exit', 0, null)
+    }
+    f.dependencies.createRelay = async () => ({ url: 'http://127.0.0.1:1234', close: () => stop('relay') })
+    f.dependencies.createDisplay = async () => ({ env: { DISPLAY: ':42' }, close: () => stop('display') })
+    return createPlatformBrowserSession(f.options, f.dependencies)
+  })
 })

@@ -1,5 +1,6 @@
 import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
+import fc from 'fast-check'
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -45,7 +46,7 @@ import { rustKernelPaths, isNeedsRefreshResult } from '../../src/lib/transport/r
 import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 import { resetModelPolicy, saveModelPolicy } from '../../src/lib/protocol/model-policy.mjs'
 import { slotRuntimeOwner } from '../../src/lib/oauth/oauth-credentials.mjs'
-import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { socksUidFor } from '../../src/lib/vm/vm-runtime.mjs'
 import { REMOTE_CRAG_ENTRY } from '../../src/lib/vm/slot-engine.mjs'
 import { kvmCragAppArmorCommand } from '../../src/lib/vm/kvm-crag-apparmor.mjs'
@@ -1409,13 +1410,14 @@ test('CRAG session policy follows the panel unless the VM pins its seat limit', 
   }
 })
 
-test('model effort changes rewrite kernel.json without a routing save or restart', () => {
+test('model effort changes rewrite kernel.json without a routing save or restart', async (t) => {
+  const pg = await openTestDatabase({ global: true, prefix: 'kernel_effort' })
+  t.after(pg.close)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kernel-effort-'))
   const routing = { compatibility: { persona_preset: 'official' } }
   const vm = { id: 'vm-09' }
   const configPath = path.join(root, 'vms', 'vm-09', 'run', 'kernel.json')
   const read = () => JSON.parse(fs.readFileSync(configPath, 'utf8'))
-  openDatabase({ dbPath: ':memory:' })
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
   fs.writeFileSync(path.join(root, 'vms', 'vm-09.json'), JSON.stringify({ id: 'vm-09', status: 'running' }))
   try {
@@ -1434,7 +1436,6 @@ test('model effort changes rewrite kernel.json without a routing save or restart
     assert.ok(fs.statSync(configPath).mtimeMs >= before)
   } finally {
     resetModelPolicy()
-    closeDatabase()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -1523,7 +1524,7 @@ test('writeKernelConfig points cc at cc-node and crag at native Claude', () => {
       fs.readFileSync(writeKernelConfig(root, { id: 'vm-09', dataplane: 'crag' }, { token: 'tok' }).configPath, 'utf8'),
     )
     assert.equal(crag.dataplane, 'crag')
-    assert.equal(crag.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(crag.claude_bin, `/home/kincli/.kin/crag-v2/claude-code-${OFFICIAL_CLI_VERSION}/claude`)
     assert.equal(crag.crag_kernel_version, 'v2')
     assert.equal(crag.runtime_variant, 'crag-v2')
     const wrap = JSON.parse(
@@ -1609,7 +1610,7 @@ test('saved or switched Claude kernel owns the executable despite a legacy globa
       )
     const crag = config({ timezone: 'UTC' })
     assert.equal(crag.dataplane, 'crag')
-    assert.equal(crag.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(crag.claude_bin, `/home/kincli/.kin/crag-v2/claude-code-${OFFICIAL_CLI_VERSION}/claude`)
     assert.equal(crag.runtime_variant, 'crag-v2')
     const wrap = config({ dataplane: 'wrap' })
     assert.equal(wrap.dataplane, 'wrap')
@@ -1628,7 +1629,7 @@ test('writeKernelConfig adds CRAG v2 fields for a local slot and a cluster Docke
     const legacy = JSON.parse(
       fs.readFileSync(writeKernelConfig(root, { id: 'vm-09', dataplane: 'crag' }, { token: 'tok' }).configPath, 'utf8'),
     )
-    assert.equal(legacy.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(legacy.claude_bin, `/home/kincli/.kin/crag-v2/claude-code-${OFFICIAL_CLI_VERSION}/claude`)
     assert.equal(legacy.crag_kernel_version, 'v2')
     assert.equal(legacy.runtime_variant, 'crag-v2')
     assert.equal(legacy.license_dir, '/run/kin/crag-license')
@@ -1640,7 +1641,7 @@ test('writeKernelConfig adds CRAG v2 fields for a local slot and a cluster Docke
       ),
     )
     assert.equal(v2.dataplane, 'crag')
-    assert.equal(v2.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(v2.claude_bin, `/home/kincli/.kin/crag-v2/claude-code-${OFFICIAL_CLI_VERSION}/claude`)
     assert.equal(v2.crag_kernel_version, 'v2')
     assert.equal(v2.runtime_variant, 'crag-v2')
     assert.equal(v2.license_dir, '/run/kin/crag-license')
@@ -1684,7 +1685,7 @@ test('writeKernelConfig adds CRAG v2 fields for a local slot and a cluster Docke
     )
     assert.equal(remote.crag_kernel_version, 'v2')
     assert.equal(remote.runtime_variant, 'crag-v2')
-    assert.equal(remote.claude_bin, '/opt/kin-live/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(remote.claude_bin, `/opt/kin-live/crag-v2/claude-code-${OFFICIAL_CLI_VERSION}/claude`)
     assert.equal(remote.license_dir, '/run/kin/crag-license')
     assert.equal(remote.asset_dir, '/run/kin/crag-native-assets')
     const remoteEnabled = JSON.parse(
@@ -1778,11 +1779,11 @@ test('writeKernelConfig uses official_full layout when official_full has no pers
 })
 
 for (const privileged of [true, false]) {
-  unixTest(`kernel.json rename assigns ${privileged ? 'slot' : 'control-plane'} gid before publication`, () => {
+  // f7e3c1f296: each replacement must already have the correct group at rename.
+  function checkPublishedOwner(slot, controlGid) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kernel-owner-'))
-    const vm = { id: 'vm-10', inference_engine: 'rust' }
+    const vm = { id: 'vm-' + slot, inference_engine: 'rust' }
     const owner = slotRuntimeOwner(vm)
-    const controlGid = 4321
     const expectedGid = privileged ? owner.gid : controlGid
     const getuid = mock.method(process, 'getuid', () => (privileged ? 0 : 10001))
     const getgid = mock.method(process, 'getgid', () => controlGid)
@@ -1806,7 +1807,7 @@ for (const privileged of [true, false]) {
     })
     const kernelOwned = () => calls.filter((call) => String(call.file).includes(`${path.sep}kernel.json`))
     try {
-      assert.equal(owner.uid, Number(process.env.KIN_VM_UID_BASE || 10000) + 10)
+      assert.equal(owner.uid, Number(process.env.KIN_VM_UID_BASE || 10000) + slot)
       assert.equal(owner.gid, Number(process.env.KIN_VM_GID || 987))
       assert.equal(String(owner.uid), socksUidFor(vm))
       const zero = { compatibility: { persona_preset: 'zero', cache_ttl: '5m' } }
@@ -1843,8 +1844,14 @@ for (const privileged of [true, false]) {
       chown.mock.restore()
       getgid.mock.restore()
       getuid.mock.restore()
-      fs.rmSync(root, { recursive: true, force: true })
+      fs.rmSync(root, { recursive: true })
     }
+  }
+  unixTest(`kernel.json rename assigns ${privileged ? 'slot' : 'control-plane'} gid before publication`, () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 1, max: 999 }), fc.integer({ min: 2000, max: 60000 }), checkPublishedOwner),
+      { seed: 13078, numRuns: 20, examples: [[10, 4321]] },
+    )
   })
 }
 
@@ -2146,8 +2153,9 @@ for (const [preparation, mode] of [
   ['ready', 'healthy'],
 ]) {
   unixTest(`KVM AppArmor preparation preserves the running kernel until ready: ${mode}/${preparation}`, async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-apparmor-restart-'))
-    const id = `vm-apparmor-${mode}-${preparation}`
+    // Keep the Unix socket path short even with an isolated, nested TMPDIR.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kvm-'))
+    const id = 'vm-a'
     const vm = { id, runtime: { type: 'kvm', container: `kin-${id}` } }
     const written = writeKernelConfig(root, vm, { token: 'tok', proxyUrl: '', proxyRequired: false })
     const exec = {

@@ -1,0 +1,60 @@
+; One protocol hop. Each invocation returns normally. A visible first
+; event makes the attempt irrevocable. Reasoning fallback is modeled as an
+; abstract valid transformation. Exceptions and asynchronous cancellation
+; after the last signal check are outside this model.
+(set-logic QF_LIA)
+(declare-const direct Bool)
+(declare-const ok Bool)
+(declare-const emitted Bool)
+(declare-const transient Bool)
+(declare-const transform Bool)
+(declare-const cancelled Bool)
+(declare-const secondEmits Bool)
+(define-fun transport () Bool (and (not direct) (not ok) (not emitted) transient))
+(define-fun fallback () Bool (and (not direct) (not emitted) (not transport) transform (not cancelled)))
+(define-fun calls () Int (+ 1 (ite transport 1 0) (ite fallback 1 0)))
+(define-fun publishers () Int (+ (ite emitted 1 0) (ite (and (> calls 1) secondEmits) 1 0)))
+
+(echo "01 Transport retry and history fallback are mutually exclusive")
+(push)
+(assert (and transport fallback))
+(check-sat)
+(pop)
+
+(echo "02 At most two attempts can be issued")
+(push)
+(assert (> calls 2))
+(check-sat)
+(pop)
+
+(echo "03 All successful original publishers exclude another publisher")
+(push)
+(assert (> publishers 1))
+(check-sat)
+(pop)
+
+(echo "04 Direct mode suppresses both retry mechanisms")
+(push)
+(assert (and direct (distinct calls 1)))
+(check-sat)
+(pop)
+
+(echo "05 Cancellation before a fallback prevents that attempt")
+(push)
+(assert (and cancelled fallback))
+(check-sat)
+(pop)
+
+(echo "06 Empty provisional items may end in a single committed retry")
+(push)
+(assert (and transport secondEmits (= publishers 1)))
+(check-sat)
+(get-value (direct ok transient emitted publishers))
+(pop)
+
+(echo "07 If the emission guard were removed there could be two visible attempts")
+(push)
+(assert (and (not direct) (not ok) transient emitted secondEmits))
+(check-sat)
+(get-value (ok transient emitted secondEmits calls))
+(pop)

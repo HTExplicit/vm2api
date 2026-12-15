@@ -13,6 +13,7 @@ const COMPONENTS = {
   fingerprints: 'ShardX-Fingerprints.zip',
   widevine: 'ShardX-Widevine-Linux.zip',
 }
+const componentNames = Object.keys(COMPONENTS)
 const exec = promisify(execFile)
 
 function problem(code, message, status = 409) {
@@ -20,11 +21,20 @@ function problem(code, message, status = 409) {
 }
 
 export function compareBrowserVersions(left, right) {
-  const a = left.split('.').map(Number)
-  const b = right.split('.').map(Number)
-  for (let index = 0; index < Math.max(a.length, b.length); index++) {
-    const difference = (a[index] ?? 0) - (b[index] ?? 0)
-    if (difference) return Math.sign(difference)
+  if (left === right) return 0
+  // A build component can exceed Number.MAX_SAFE_INTEGER. Compare decimal
+  // digits directly so rounding can never make a downgrade look current.
+  const parts = (v) =>
+    String(v)
+      .split('.')
+      .map((part) => part.replace(/^0+(?=\d)/, ''))
+  const a = parts(left)
+  const b = parts(right)
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? '0'
+    const y = b[i] ?? '0'
+    if (x.length !== y.length) return Math.sign(x.length - y.length)
+    if (x !== y) return x < y ? -1 : 1
   }
   return 0
 }
@@ -48,13 +58,13 @@ function identity(info) {
   return { version: info.version, build: info.build, components: { ...info.components } }
 }
 
+function sameComponents(left, right) {
+  return componentNames.every((key) => left.components?.[key] === right.components?.[key])
+}
+
 function sameIdentity(left, right) {
   return Boolean(
-    left &&
-      right &&
-      left.version === right.version &&
-      left.build === right.build &&
-      Object.keys(COMPONENTS).every((key) => left.components?.[key] === right.components?.[key]),
+    left && right && left.version === right.version && left.build === right.build && sameComponents(left, right),
   )
 }
 
@@ -100,19 +110,16 @@ export function browserUpdateStatus(installed, latest, { retry = false, checkFai
   if (latest && compareBrowserVersions(latest.minSdkVersion, SHARD_SDK_VERSION) > 0)
     return 'application_update_required'
   if (checkFailed) return 'check_failed'
-  if (latest && installed.installed && installed.version) {
-    const versionOrder = compareBrowserVersions(latest.version, installed.version)
-    const buildOrder = installed.build ? compareBrowserVersions(latest.build, installed.build) : 0
-    if (versionOrder < 0 || (versionOrder === 0 && buildOrder < 0)) return 'newer_installed'
+  if (!installed.installed || !latest) {
+    if (retry) return 'retry_required'
+    return installed.installed ? 'unchecked' : 'not_installed'
   }
+  const version = installed.version ? compareBrowserVersions(latest.version, installed.version) : 1
+  const order = version || (installed.build ? compareBrowserVersions(latest.build, installed.build) : 1)
+  if (order < 0) return 'newer_installed'
   if (retry) return 'retry_required'
-  if (!installed.installed) return 'not_installed'
-  if (!latest) return 'unchecked'
-  if (!installed.version || compareBrowserVersions(latest.version, installed.version) > 0) return 'update_available'
-  if (!installed.build || compareBrowserVersions(latest.build, installed.build) > 0) return 'update_available'
-  if (Object.keys(COMPONENTS).some((key) => latest.components[key] !== installed.components[key]))
-    return 'components_available'
-  return 'current'
+  if (order > 0) return 'update_available'
+  return sameComponents(latest, installed) ? 'current' : 'components_available'
 }
 
 async function defaultUpdate({ cacheDir, force, refreshWidevine, signal, onProgress }) {
@@ -170,16 +177,8 @@ export class AccountBrowserRuntime {
     this.receiptFile = path.join(this.cacheDir, 'installation.json')
     Object.assign(this, { getBusy, getActiveVersion, onIdle, fetchImpl, runUpdate, verifyInstall, now })
     this.receipt = readJson(this.receiptFile) || { verified: null, pending: false, last_error: null }
-    const interrupted = this.receipt.pending
-      ? safeAccountBrowserError(problem('browser_install_interrupted', '上次浏览器安装未完成，请重试安装'))
-      : null
-    this.state = {
-      checked_at: null,
-      installing: false,
-      phase: interrupted || this.receipt.last_error ? 'failed' : 'idle',
-      progress: null,
-      last_error: interrupted || this.receipt.last_error,
-    }
+    this.state = { checked_at: null, installing: false, progress: null }
+    this.#restoreInstallationState()
     this.latestRelease = null
     this.checkFailed = false
     this.task = null
@@ -198,6 +197,23 @@ export class AccountBrowserRuntime {
     fs.renameSync(temp, this.receiptFile)
   }
 
+  // Checking the release, or refusing a downgrade, cannot repair an installation.
+  // Read the durable outcome even if a temporary check failure has replaced it.
+  #restoreInstallationState() {
+    this.state.last_error = this.receipt.pending
+      ? { code: 'browser_install_interrupted', message: '上次浏览器安装未完成，请重试安装' }
+      : (this.receipt.last_error ?? null)
+    this.state.phase = this.state.last_error ? 'failed' : 'idle'
+  }
+
+  #needsVerification(installed) {
+    return Boolean(
+      this.receipt.pending ||
+        this.receipt.last_error ||
+        (installed.installed && !sameIdentity(installed, this.receipt.verified)),
+    )
+  }
+
   status() {
     const installed = localShardInfo(this.cacheDir)
     return {
@@ -208,29 +224,35 @@ export class AccountBrowserRuntime {
       latest_version: this.latestRelease?.version || null,
       latest_build: this.latestRelease?.build || null,
       ...this.state,
+      last_error: this.state.last_error && { ...this.state.last_error },
       update_status: browserUpdateStatus(installed, this.latestRelease, {
-        retry: Boolean(
-          this.receipt.pending ||
-            this.receipt.last_error ||
-            (installed.installed && !sameIdentity(installed, this.receipt.verified)),
-        ),
+        retry: this.#needsVerification(installed),
         checkFailed: this.checkFailed,
       }),
       browser_busy: Boolean(this.getBusy()),
     }
   }
 
-  assertIdle() {
+  #assertAvailable() {
     if (this.stopped) throw problem('browser_runtime_stopped', '账号浏览器服务正在关闭', 503)
     if (this.isInstalling) throw problem('browser_installing', '账号浏览器正在安装更新')
+  }
+
+  assertCanCheck() {
+    this.#assertAvailable()
     if (this.state.phase === 'checking') throw problem('browser_checking', '正在检查浏览器版本，请稍候')
+  }
+
+  assertIdle() {
+    this.assertCanCheck()
     if (this.getBusy()) throw problem('browser_busy', '请先关闭当前浏览器，再安装更新')
   }
 
   async latest(signal) {
     try {
+      const timeout = AbortSignal.timeout(10_000)
       const response = await this.fetchImpl(SHARD_MANIFEST_URL, {
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       })
       if (!response.ok)
         throw problem('browser_update_check_failed', `浏览器版本检查失败（HTTP ${response.status}）`, 502)
@@ -248,37 +270,22 @@ export class AccountBrowserRuntime {
   }
 
   async check() {
-    if (this.stopped) throw problem('browser_runtime_stopped', '账号浏览器服务正在关闭', 503)
-    if (this.isInstalling) throw problem('browser_installing', '账号浏览器正在安装更新')
-    if (this.state.phase === 'checking') throw problem('browser_checking', '正在检查浏览器版本，请稍候')
+    this.assertCanCheck()
     this.state.phase = 'checking'
     try {
       await this.latest()
-      // A check does not turn a previous incomplete installation into a success.
-      if (!this.isInstalling) {
-        this.state.last_error = this.receipt.last_error || (this.receipt.pending ? this.state.last_error : null)
-        this.state.phase = this.state.last_error ? 'failed' : 'idle'
-      }
+      this.#restoreInstallationState()
     } catch (error) {
-      const failure = problem('browser_update_check_failed', safeAccountBrowserError(error).message, 502)
-      if (!this.isInstalling) {
-        this.latestRelease = null
-        this.state.checked_at = null
-        this.checkFailed = true
-        this.state.phase = 'failed'
-        this.state.last_error = safeAccountBrowserError(failure)
-      }
-      throw failure
+      this.state.phase = 'failed'
+      this.state.last_error = safeAccountBrowserError(error)
+      throw error
     }
     return this.status()
   }
 
   install() {
     this.assertIdle()
-    this.state.installing = true
-    this.state.phase = 'checking'
-    this.state.progress = null
-    this.state.last_error = null
+    Object.assign(this.state, { installing: true, phase: 'checking', progress: null, last_error: null })
     this.controller = new AbortController()
     this.task = Promise.resolve().then(() => this.installLatest(this.controller.signal))
     this.task.catch(() => {})
@@ -294,14 +301,8 @@ export class AccountBrowserRuntime {
       const update = browserUpdateStatus(before, target)
       if (update === 'application_update_required')
         throw problem('browser_application_update_required', '官方内核需要更高版本的安装组件，请先升级应用')
-      if (
-        update === 'newer_installed' ||
-        (update === 'current' &&
-          !this.receipt.pending &&
-          !this.receipt.last_error &&
-          sameIdentity(before, this.receipt.verified))
-      ) {
-        this.state.phase = 'idle'
+      if (update === 'newer_installed' || (update === 'current' && !this.#needsVerification(before))) {
+        this.#restoreInstallationState()
         return
       }
       // A failed same-version installation can be retried explicitly. A failed
@@ -330,8 +331,7 @@ export class AccountBrowserRuntime {
       signal.throwIfAborted()
       this.receipt = { verified, pending: false, last_error: null }
       this.saveReceipt()
-      this.state.phase = 'ready'
-      this.state.progress = 100
+      Object.assign(this.state, { phase: 'ready', progress: 100 })
     } catch (error) {
       const failure = safeAccountBrowserError(error)
       if (error.code === 'browser_update_check_failed' || !this.latestRelease) {
@@ -339,9 +339,7 @@ export class AccountBrowserRuntime {
         this.state.checked_at = null
         this.checkFailed = true
       }
-      this.state.phase = 'failed'
-      this.state.progress = null
-      this.state.last_error = failure
+      Object.assign(this.state, { phase: 'failed', progress: null, last_error: failure })
       if (attempted) {
         this.receipt.pending = false
         this.receipt.last_error = failure
@@ -355,11 +353,10 @@ export class AccountBrowserRuntime {
   }
 
   launchConfig() {
-    if (this.stopped) throw problem('browser_runtime_stopped', '账号浏览器服务正在关闭', 503)
-    if (this.isInstalling) throw problem('browser_installing', '账号浏览器正在安装更新')
+    this.#assertAvailable()
     const installed = localShardInfo(this.cacheDir)
     if (!installed.installed) throw problem('browser_not_installed', '请先在账号浏览器设置中安装内核', 400)
-    if (this.receipt.pending || this.receipt.last_error || !sameIdentity(installed, this.receipt.verified))
+    if (this.#needsVerification(installed))
       throw problem('browser_install_unverified', '浏览器安装尚未完成文件与版本核对，请在设置中重试安装', 503)
     return { cacheDir: this.cacheDir }
   }

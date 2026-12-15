@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FailoverRunner as RawFailoverRunner, opaque429Tracker } from '../../src/lib/pool/failover-runner.mjs'
@@ -870,7 +871,10 @@ test('bare 429s apply bounded short cooldown without releasing sessions and reac
   // When all 4 accounts answer bare 429, max_accounts_per_request=3 stops at 3 accounts total.
   const allScheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
   const allSeen = []
-  const stopped = await new FailoverRunner({ scheduler: allScheduler }).run({
+  const stopped = await new FailoverRunner({
+    scheduler: allScheduler,
+    config: { max_accounts_per_request: 3 },
+  }).run({
     requestId: 'req-bare-all4',
     model: 'claude-sonnet-test',
     callAttempt: ({ candidate: selected }) => {
@@ -2339,7 +2343,7 @@ test('a hop that failed with a kernel-named cause ends with that cause, not inco
   assert.deepEqual(scheduler.cooldowns, [], 'no account is penalised for it')
 })
 
-test('the default account cap stops before the fourth VM even when later VMs are healthy', async () => {
+test('the default three switches allow four accounts and stop before the fifth VM', async () => {
   const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4), candidate(5)])
   const seen = []
   const result = await new FailoverRunner({
@@ -2361,16 +2365,24 @@ test('the default account cap stops before the fourth VM even when later VMs are
     },
   })
   assert.equal(result.status, 529)
-  assert.equal(result.vmId, 'vm-03')
-  assert.equal(result.account_cap, 3)
-  assert.deepEqual(seen, ['vm-01', 'vm-02', 'vm-03'])
+  assert.equal(result.vmId, 'vm-04')
+  assert.equal(result.account_cap, 4)
+  assert.deepEqual(seen, ['vm-01', 'vm-02', 'vm-03', 'vm-04'])
+  assert.equal(scheduler.selectCalls, 4)
 })
 
-test('Web account caps reload live and legacy unlimited values cannot bypass the three-account ceiling', async () => {
-  for (const cap of [1, 2, 3, 0, 50, 'invalid']) {
-    const scheduler = new Scheduler(Array.from({ length: 6 }, (_, i) => candidate(i + 1)))
+test('reloading the account cap respects both the switch budget and the 16-account ceiling', async () => {
+  const values = fc.oneof(fc.integer({ min: -2, max: 30 }), fc.constantFrom(undefined, 'invalid', '2', 1.5))
+  const check = fc.asyncProperty(values, fc.integer({ min: 0, max: 20 }), async (cap, switches) => {
+    const scheduler = new Scheduler(Array.from({ length: 18 }, (_, i) => candidate(i + 1)))
     const runner = new FailoverRunner({ scheduler, config: { max_accounts_per_request: 1 } })
-    runner.reloadConfig({ max_accounts_per_request: cap, same_account_retry_delay_ms: 0 })
+    runner.reloadConfig({
+      max_accounts_per_request: cap,
+      max_account_switches: switches,
+      same_account_retry_delay_ms: 0,
+      max_same_account_retries: 0,
+      max_total_attempts: 32,
+    })
     const seen = []
     const result = await runner.run({
       model: 'claude-sonnet-test',
@@ -2379,11 +2391,29 @@ test('Web account caps reload live and legacy unlimited values cannot bypass the
         return { ok: false, status: 529, body: { error: { message: 'Overloaded' } } }
       },
     })
-    const expected = cap === 1 || cap === 2 ? cap : 3
-    assert.equal(seen.length, expected, String(cap))
-    assert.equal(result.account_cap, expected)
-    assert.equal(scheduler.selectCalls, expected, 'do not acquire a fourth account just to reject it')
-  }
+    const explicit = Number.isSafeInteger(Number(cap)) && Number(cap) > 0
+    const limit = Math.min(16, explicit ? Number(cap) : switches + 1)
+    const expected = Math.min(limit, switches + 1)
+    assert.equal(result.status, 529)
+    assert.equal(seen.length, expected)
+    assert.equal(new Set(seen).size, expected)
+    assert.equal(scheduler.selectCalls, expected, 'no speculative lease beyond the smaller budget')
+    assert.equal(result.account_cap, expected === limit ? limit : undefined)
+  })
+  await fc.assert(check, {
+    seed: 1930206,
+    numRuns: 72,
+    examples: [
+      [1, 3],
+      [2, 3],
+      [3, 3],
+      [0, 3],
+      [50, 3],
+      ['invalid', 3],
+      [50, 20],
+      [undefined, 0],
+    ],
+  })
 })
 
 test('a lower switch budget stops even when an untried account is healthy', async () => {
@@ -4033,7 +4063,7 @@ test('a CRAG host admission 403 before dispatch is reported to Rust as kernel_bu
   }
 })
 
-test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
+test('L2-15a real bin/kin-scheduler: 37391e273 PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
   const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
   const { createSchedulerRuntime, formatNodeKey } = await import('../../src/lib/scheduler/scheduler-runtime.mjs')
@@ -4129,67 +4159,84 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   })
   assert.equal(primeRes.ok, true)
 
-  // Step B: Return the same upstream 500 on both healthy slots to exercise PoisonAbort.
-  const visited = []
-  const toxicRes = await runner.run({
-    requestId: 'l2-15a-toxic',
-    model: 'claude-sonnet-4-6',
-    canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'toxic' }] },
-    callAttempt: async ({ candidate }) => {
-      visited.push(candidate.vmId)
-      return {
-        ok: false,
-        status: 500,
-        committed: false,
-        terminalState: 'rejected',
-        body: {
-          type: 'error',
-          error: {
-            type: 'api_error',
-            code: 'fixture_upstream_crash',
-            message: 'same upstream failure across healthy slots',
-          },
+  // Step B: Exercise eligible provider errors across independent slots.
+  // Authentication errors are deliberately excluded by the scheduler.
+  let iteration = 0
+  const check = fc.asyncProperty(
+    fc.constantFrom(500, 502),
+    fc.integer({ min: 1, max: 10000 }),
+    async (status, sample) => {
+      const trace = 'l2-15a-' + iteration++
+      const visited = []
+      const toxicRes = await runner.run({
+        requestId: trace + '-toxic',
+        model: 'claude-sonnet-4-6',
+        canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'toxic' }] },
+        callAttempt: async ({ candidate }) => {
+          visited.push(candidate.vmId)
+          return {
+            ok: false,
+            status,
+            committed: false,
+            terminalState: 'rejected',
+            body: {
+              type: 'error',
+              error: {
+                type: 'api_error',
+                code: 'fixture_upstream_crash',
+                message: 'same upstream failure across healthy slots ' + sample,
+              },
+            },
+          }
         },
+      })
+
+      assert.deepEqual([...visited].sort(), ['vm-a', 'vm-b'])
+      assert.equal(toxicRes.status, 422)
+      assert.equal(toxicRes.terminalState, 'poison_abort')
+      await rt.drainPersistenceNow()
+
+      for (const [vmId, accId] of [
+        ['vm-a', 'acc-a'],
+        ['vm-b', 'acc-b'],
+      ]) {
+        const row = runtimeRepo.get(accId)
+        assert.notEqual(row?.status, 'cooldown', `${accId} must not remain in DB cooldown after PoisonAbort`)
+        assert.equal(row?.cooldown_until ?? null, null, `${accId} DB cooldown_until must be rolled back`)
+        assert.equal(row?.cooldown_reason ?? null, null, `${accId} DB cooldown_reason must be rolled back`)
+        const vmDoc = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+        assert.equal(
+          vmDoc?.claude?.temp_unschedulable_until ?? null,
+          null,
+          `${vmId}.json claude cooldown must be rolled back`,
+        )
+        assert.equal(vmDoc?.temp_unschedulable_until ?? null, null, `${vmId}.json cooldown must be rolled back`)
       }
+      assert.equal(rt.activeNodePenalties(Date.now()).has(formatNodeKey('claude_vm', 'vm-a')), false)
+      assert.equal(rt.activeNodePenalties(Date.now()).has(formatNodeKey('claude_vm', 'vm-b')), false)
+      assert.equal(rt.activeNodePenalties(Date.now()).size, 0)
+
+      // Step C: Subsequent healthy request succeeds immediately on vm-a without waiting on cooldown.
+      const followRes = await runner.run({
+        requestId: trace + '-followup',
+        model: 'claude-sonnet-4-6',
+        canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'follow-up' }] },
+        callAttempt: async ({ onFirstByte }) => {
+          onFirstByte?.()
+          return success('follow-ok')
+        },
+      })
+      assert.equal(followRes.ok, true)
     },
+  )
+  await fc.assert(check, {
+    seed: 8902156,
+    numRuns: 8,
+    examples: [
+      [500, 1],
+      [502, 2],
+    ],
   })
-
-  assert.deepEqual([...visited].sort(), ['vm-a', 'vm-b'])
-  assert.equal(toxicRes.status, 422)
-  assert.equal(toxicRes.terminalState, 'poison_abort')
-  await rt.drainPersistenceNow()
-
-  for (const [vmId, accId] of [
-    ['vm-a', 'acc-a'],
-    ['vm-b', 'acc-b'],
-  ]) {
-    const row = runtimeRepo.get(accId)
-    assert.notEqual(row?.status, 'cooldown', `${accId} must not remain in DB cooldown after PoisonAbort`)
-    assert.equal(row?.cooldown_until ?? null, null, `${accId} DB cooldown_until must be rolled back`)
-    assert.equal(row?.cooldown_reason ?? null, null, `${accId} DB cooldown_reason must be rolled back`)
-    const vmDoc = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
-    assert.equal(
-      vmDoc?.claude?.temp_unschedulable_until ?? null,
-      null,
-      `${vmId}.json claude cooldown must be rolled back`,
-    )
-    assert.equal(vmDoc?.temp_unschedulable_until ?? null, null, `${vmId}.json cooldown must be rolled back`)
-  }
-  assert.equal(rt.activeNodePenalties(Date.now()).has(formatNodeKey('claude_vm', 'vm-a')), false)
-  assert.equal(rt.activeNodePenalties(Date.now()).has(formatNodeKey('claude_vm', 'vm-b')), false)
-  assert.equal(rt.activeNodePenalties(Date.now()).size, 0)
-
-  // Step C: Subsequent healthy request succeeds immediately on vm-a without waiting on cooldown.
-  const followRes = await runner.run({
-    requestId: 'l2-15a-followup',
-    model: 'claude-sonnet-4-6',
-    canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'follow-up' }] },
-    callAttempt: async ({ onFirstByte }) => {
-      onFirstByte?.()
-      return success('follow-ok')
-    },
-  })
-  assert.equal(followRes.ok, true)
 })
 
 test('issue #2316: request_attempts.upstreamStatus prefers providerResult.http_status and upstreamStatus over synthetic 502 on native_handoff_invalid', async () => {

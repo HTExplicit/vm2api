@@ -402,3 +402,56 @@ test('public errors redact credentials', () => {
   )
   assert.doesNotMatch(failure.message, /cb_secret|sk-private|Bearer secret|alice:password/)
 })
+
+test('a successful recheck restores the interruption until a verified retry', async (t) => {
+  const { runtime, binary, directory } = fixture(t)
+  binary()
+  runtime.receipt.pending = true
+  runtime.saveReceipt()
+  let available = false
+  let updates = 0
+  const restored = new AccountBrowserRuntime({
+    dataDir: directory,
+    fetch: async () => ({ ok: available, status: 503, json: async () => remote(release()) }),
+    runUpdate: async () => {
+      updates++
+    },
+    verifyInstall: async ({ target }) => installedIdentity(target),
+  })
+  t.after(() => restored.shutdown())
+  const failure = restored.status().last_error
+  assert.equal(failure.code, 'browser_install_interrupted')
+  await assert.rejects(restored.check(), { code: 'browser_update_check_failed' })
+  available = true
+  const checked = await restored.check()
+  assert.deepEqual(checked.last_error, failure)
+  assert.equal(checked.update_status, 'retry_required')
+  assert.throws(() => restored.launchConfig(), { code: 'browser_install_unverified' })
+  restored.install()
+  await restored.task
+  assert.equal(updates, 1)
+  assert.equal(restored.status().phase, 'ready')
+  assert.equal(restored.status().last_error, null)
+  assert.doesNotThrow(() => restored.launchConfig())
+})
+
+test('a skipped downgrade does not report a repaired installation or expose a mutable receipt', async (t) => {
+  const { runtime, binary } = fixture(t, {
+    fetch: async () => ({ ok: true, json: async () => remote(release(OLD)) }),
+    runUpdate: () => assert.fail('must not download'),
+  })
+  binary()
+  const failure = { code: 'browser_install_incomplete', message: 'missing file' }
+  runtime.receipt.last_error = { ...failure }
+  runtime.saveReceipt()
+  runtime.install()
+  await runtime.task
+  const snapshot = runtime.status()
+  assert.equal(snapshot.update_status, 'newer_installed')
+  assert.equal(snapshot.phase, 'failed')
+  assert.deepEqual(snapshot.last_error, failure)
+  snapshot.last_error.message = 'changed by caller'
+  assert.deepEqual(runtime.status().last_error, failure)
+  assert.deepEqual(runtime.receipt.last_error, failure)
+  assert.throws(() => runtime.launchConfig(), { code: 'browser_install_unverified' })
+})

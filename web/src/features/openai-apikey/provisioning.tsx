@@ -6,13 +6,7 @@ import { formatBalanceAmount } from '@/lib/decimal-display'
 import { fmtExpiresAt } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
+import { OptionSelect } from '@/components/ui/select'
 import {
   openaiApiClaimLabel,
   openaiApiClaimLocked,
@@ -86,25 +80,17 @@ export function ApiKeyProvisioning({
       {canClaim && destinations.length > 0 ? (
         <div className='space-y-2'>
           <Label htmlFor='api-credit-destination'>接收组织</Label>
-          <Select
+          <OptionSelect
+            triggerProps={{ id: 'api-credit-destination', className: 'w-full' }}
             value={destination}
             onValueChange={setSelection}
             disabled={pending}
-          >
-            <SelectTrigger id='api-credit-destination' className='w-full'>
-              <SelectValue placeholder='选择接收组织' />
-            </SelectTrigger>
-            <SelectContent>
-              {destinations.map((org) => (
-                <SelectItem
-                  key={org.destination_account_id}
-                  value={org.destination_account_id}
-                >
-                  {org.display_name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            placeholder='选择接收组织'
+            options={destinations.map((org) => [
+              org.destination_account_id,
+              org.display_name,
+            ])}
+          />
         </div>
       ) : item.organization_id ? (
         <p className='text-sm text-muted-foreground'>

@@ -180,7 +180,11 @@ export function SlotBrowserDialog({
   const [finish, setFinish] = useState<OauthFinish>(emptyOauthFinish)
   const [frame, setFrame] = useState<DisplayedBrowserFrame | null>(null)
   const [message, setMessage] = useState('正在连接槽位浏览器…')
-  const [error, setError] = useState('')
+  const [failure, setFailure] = useState<{
+    message: string
+    code?: string
+  } | null>(null)
+  const error = failure?.message
   const [status, setStatus] = useState('starting')
   const [connected, setConnected] = useState(false)
   const [attempt, setAttempt] = useState(0)
@@ -197,7 +201,6 @@ export function SlotBrowserDialog({
     canReturnToAuthorization: false,
   })
   const [navigationReceived, setNavigationReceived] = useState(false)
-  const [errorCode, setErrorCode] = useState('')
   const closeFailed = status === 'close_failed'
   const inputBlocked = closing || closeFailed
   const navigationBlocked =
@@ -373,14 +376,14 @@ export function SlotBrowserDialog({
       },
       (url) => URL.revokeObjectURL(url),
       () => {
-        if (!cancelled) setError('网页画面解码失败，请重新连接。')
+        if (!cancelled)
+          setFailure({ message: '网页画面解码失败，请重新连接。' })
       }
     )
     setConnected(false)
     setNavigationReceived(false)
     setFrame(null)
-    setError('')
-    setErrorCode('')
+    setFailure(null)
     setMessage('正在连接槽位浏览器…')
     async function connect() {
       await closeRequests.current.get(vmId)?.catch(() => {})
@@ -394,7 +397,9 @@ export function SlotBrowserDialog({
         setMessage(
           current.message || browserStatusMessage('close_failed', purpose)
         )
-        setError(current.message || '浏览器清理未完成，请重试关闭。')
+        setFailure({
+          message: current.message || '浏览器清理未完成，请重试关闭。',
+        })
         setWarning(current.warning || '')
         return
       }
@@ -455,7 +460,7 @@ export function SlotBrowserDialog({
       ws.onopen = () => {
         if (cancelled || closingRequested.current || !ws) return
         setConnected(true)
-        setError('')
+        setFailure(null)
         ws.send(JSON.stringify({ type: 'quality', mode: qualityRef.current }))
       }
       ws.onmessage = (event: MessageEvent<string | Blob>) => {
@@ -512,13 +517,16 @@ export function SlotBrowserDialog({
             setFrame(null)
             frames.close()
             ws?.close()
-            setError(payload.message || '浏览器清理未完成，请重试关闭。')
+            setFailure({
+              message: payload.message || '浏览器清理未完成，请重试关闭。',
+            })
           } else if (payload.status === 'error') {
-            setError(payload.message || '浏览器任务失败，请重新连接。')
-            setErrorCode(payload.error || '')
+            setFailure({
+              message: payload.message || '浏览器任务失败，请重新连接。',
+              code: payload.error,
+            })
           } else {
-            setError('')
-            setErrorCode('')
+            setFailure(null)
           }
           if (siwcSession) {
             if (
@@ -557,7 +565,7 @@ export function SlotBrowserDialog({
       }
       ws.onerror = () => {
         if (!cancelled && !closingRequested.current)
-          setError('槽位浏览器连接失败，请重新连接。')
+          setFailure({ message: '槽位浏览器连接失败，请重新连接。' })
       }
       ws.onclose = () => {
         if (!cancelled) {
@@ -572,8 +580,10 @@ export function SlotBrowserDialog({
           setStatus('close_failed')
           setMessage('浏览器清理未完成，请重试关闭。')
         }
-        setError(reason.message)
-        setErrorCode((reason as { code?: string }).code || '')
+        setFailure({
+          message: reason.message,
+          code: (reason as { code?: string }).code,
+        })
       }
     })
     const stop = () => {
@@ -638,7 +648,7 @@ export function SlotBrowserDialog({
       lifecycle.current.epoch === epoch &&
       lifecycle.current.vmId === vmId &&
       !closingRequested.current
-    setError('')
+    setFailure(null)
     updateFinish({ ...finishRef.current, error: '' })
     try {
       await finishCodexBrowserLogin(vmId, {
@@ -678,7 +688,7 @@ export function SlotBrowserDialog({
     closingRequested.current = true
     finishing.current = false
     setClosing(true)
-    setError('')
+    setFailure(null)
     setStatus('closing')
     setMessage('正在关闭浏览器并清理临时文件…')
     setConnected(false)
@@ -723,7 +733,7 @@ export function SlotBrowserDialog({
       if (!isCurrent()) return
       setStatus('close_failed')
       setMessage('浏览器清理未完成，请重试关闭。')
-      setError((reason as Error).message)
+      setFailure({ message: (reason as Error).message })
     } finally {
       if (isCurrent()) setClosing(false)
     }
@@ -741,7 +751,7 @@ export function SlotBrowserDialog({
     retrying.current = true
     const epoch = lifecycle.current.epoch
     setSwitching(true)
-    setError('')
+    setFailure(null)
     setStatus('opening')
     setMessage('正在重新启动 API 配置…')
     const request = {
@@ -759,7 +769,7 @@ export function SlotBrowserDialog({
       if (lifecycle.current.epoch !== epoch) return
       setStatus('error')
       setMessage('API 配置未能启动，可在当前窗口重试。')
-      setError((reason as Error).message)
+      setFailure({ message: (reason as Error).message })
     } finally {
       if (lifecycle.current.epoch === epoch) {
         retrying.current = false
@@ -844,7 +854,7 @@ export function SlotBrowserDialog({
         ) : null}
         {error &&
         ['browser_not_installed', 'browser_install_unverified'].includes(
-          errorCode
+          failure?.code ?? ''
         ) ? (
           <a
             href='#/settings/openai'

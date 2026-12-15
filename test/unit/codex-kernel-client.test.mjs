@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
@@ -8,6 +9,7 @@ import {
   codexKernelPaths,
   getCodexKernelInFlight,
   invalidateCodexKernelHealthCache,
+  listSharedCodexAccounts,
   withCodexKernelExec,
 } from '../../src/lib/transport/codex-kernel-client.mjs'
 import {
@@ -21,10 +23,12 @@ import {
   getSharedCodexAccountGen,
   getSharedCodexKernelInfo,
   reconcileSharedCodexAccounts,
+  reconcileSharedCodexAccountsVerified,
   recycleStaleCodexKernels,
   removeSharedCodexAccount,
   resetCodexKernelSupervisorCachesForTests,
   stopCodexKernel,
+  stopPerSlotCodexKernel,
   stopSharedCodexKernel,
   upsertSharedCodexAccount,
   writeCodexKernelConfig,
@@ -272,6 +276,59 @@ test('the socket is removed only after the child exits', async () => {
     if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL')
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('recycle leaves an unrelated replacement at the old socket path intact', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ck-replaced-'))
+  t.after(() => fs.rmSync(dir, { recursive: true }))
+  const file = path.join(dir, 'kernel.sock')
+  fs.writeFileSync(file, 'original')
+  const child = await holdProcess(true)
+  const pending = finishCodexRecycle(child, file, { termMs: 1000, killMs: 200 })
+  fs.renameSync(file, file + '.old')
+  fs.writeFileSync(file, 'replacement')
+  assert.equal((await pending).exited, true)
+  assert.equal(fs.readFileSync(file, 'utf8'), 'replacement')
+})
+
+test('an independent stop waiting behind a cancelled recovery checks the socket again', async (t) => {
+  if (process.platform === 'win32') return t.skip('requires Unix domain sockets')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ck-pending-'))
+  const exec = { vmId: 'vm-pending', socketPath: path.join(root, 's'), configPath: path.join(root, 'config') }
+  let cancelled = false
+  const server = http.createServer((_req, res) => {
+    cancelled = true
+    server.close()
+    res.end(JSON.stringify({ ok: true }))
+  })
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+    fs.rmSync(root, { recursive: true })
+  })
+  await new Promise((resolve) => server.listen(exec.socketPath, resolve))
+  const skip = { ok: true, skipped: true, reason: 'slot_intent_changed' }
+  const startup = stopPerSlotCodexKernel(exec, { startupRecoveryCheck: () => (cancelled ? skip : null) })
+  const manual = stopPerSlotCodexKernel(exec)
+  assert.deepEqual(await startup, skip)
+  assert.deepEqual(await manual, { ok: true, stopped: false })
+})
+
+test('an occupied non-socket path is preserved even if the kernel probe reports connection refused', async (t) => {
+  if (process.platform === 'win32') return t.skip('requires Unix domain sockets')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ck-busy-'))
+  t.after(() => fs.rmSync(dir, { recursive: true }))
+  const exec = {
+    vmId: 'vm-busy-name',
+    configPath: path.join(dir, 'kernel.json'),
+    socketPath: path.join(dir, 'kernel.sock'),
+  }
+  fs.writeFileSync(exec.configPath, '{}')
+  fs.writeFileSync(exec.socketPath, 'owned')
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: process.execPath })
+  const result = await ensureCodexKernel(exec, { mode: 'per-slot', reuseHealthy: true, timeoutMs: 200 })
+  assert.equal(result.reason, 'socket_path_occupied')
+  assert.equal(fs.readFileSync(exec.socketPath, 'utf8'), 'owned')
 })
 
 test('writeCodexKernelConfig fail-closes proxy_required without a URL', () => {
@@ -699,7 +756,7 @@ test('codexKernelDescribe fails promptly on truncated response body instead of h
   assert.ok(Date.now() - started < 1500, 'truncated describe response must settle without waiting for timeout')
 })
 
-function writeFakeSharedUdsKernel(binPath, { version = '0.5.0', abi = 2, capabilities = null } = {}) {
+function writeFakeSharedUdsKernel(binPath, { version = '0.5.0', abi = 2, capabilities = null, trace = false } = {}) {
   const caps = capabilities || [
     'responses',
     'responses_websocket',
@@ -726,6 +783,19 @@ const server = http.createServer((req, res) => {
     const raw = Buffer.concat(chunks).toString('utf8')
     const body = raw ? (() => { try { return JSON.parse(raw) } catch { return {} } })() : {}
     const url = req.url.split('?')[0]
+    if (${trace} && url.startsWith('/internal/v1/accounts')) {
+      fs.appendFileSync(__filename + '.trace', req.method + ' ')
+      const fault = __filename + '.fault'
+      if (fs.existsSync(fault)) {
+        const [method, status, code] = fs.readFileSync(fault, 'utf8').split(' ')
+        if (method === req.method) {
+          fs.unlinkSync(fault)
+          res.writeHead(Number(status), { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { code } }))
+          return
+        }
+      }
+    }
     if (req.method === 'GET' && url === '/internal/health') {
       res.writeHead(200, { 'content-type': 'application/json' })
       if (isShared) {
@@ -822,6 +892,122 @@ test('getCodexKernelMode defaults to per-slot and honors KIN_CODEX_KERNEL_MODE=s
   assert.equal(getCodexKernelMode(), 'per-slot')
   setEnv(t, { KIN_CODEX_KERNEL_MODE: 'shared' })
   assert.equal(getCodexKernelMode(), 'shared')
+})
+
+function sharedStartupFixture(t) {
+  resetCodexKernelSupervisorCachesForTests()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-stop-'))
+  const bin = path.join(root, 'kernel')
+  writeFakeSharedUdsKernel(bin, { trace: true })
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin, KIN_CODEX_KERNEL_MODE: 'shared' })
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root })
+    resetCodexKernelSupervisorCachesForTests()
+    fs.rmSync(root, { recursive: true })
+  })
+  const trace = bin + '.trace'
+  fs.writeFileSync(trace, '')
+  return {
+    root,
+    trace: () => fs.readFileSync(trace, 'utf8').trim(),
+    reset(fault) {
+      fs.writeFileSync(trace, '')
+      if (fault) fs.writeFileSync(bin + '.fault', fault)
+    },
+  }
+}
+
+test('startup recovery cancelled while the shared daemon boots does not register the slot or fall back to a per-slot start', async (t) => {
+  if (process.platform === 'win32') return t.skip('requires Unix domain sockets')
+  const { root } = sharedStartupFixture(t)
+  const vm = { id: 'slot-changed', platform: 'openai', proxy: { id: 'fixture', url: 'http://127.0.0.1:1' } }
+  const stopped = { ok: true, skipped: true, reason: 'slot_intent_changed', action: 'skipped' }
+  const result = await ensureCodexKernel(vm, {
+    projectRoot: root,
+    mode: 'shared',
+    startupRecoveryCheck: () => (getSharedCodexKernelInfo({ projectRoot: root }).socketPath ? stopped : null),
+  })
+  assert.deepEqual(result, stopped)
+  assert.equal(getSharedCodexAccountGen(vm.id), null)
+  const shared = await ensureSharedCodexKernel({ projectRoot: root })
+  const listed = await listSharedCodexAccounts(shared)
+  assert.equal(listed.ok, true)
+  assert.deepEqual(listed.accounts, [])
+})
+
+test('shared startup reconciles only active slots and verification uses the submitted set', async (t) => {
+  if (process.platform === 'win32') return t.skip('requires Unix domain sockets')
+  const f = sharedStartupFixture(t)
+  const opts = { projectRoot: f.root, verifyRetryDelayMs: 0 }
+  const proxy = { id: 'fixture', url: 'http://127.0.0.1:1' }
+  const states = ['running', 'stopped', 'DEAD', 'error', 'Disabled', undefined]
+  await fc.assert(
+    fc.asyncProperty(fc.array(fc.constantFrom(...states), { minLength: 1, maxLength: 9 }), async (statuses) => {
+      const slots = statuses.map((status, i) => ({ id: 'slot-' + i, status, platform: 'openai', proxy }))
+      const expected = slots.filter((vm) => !vm.status || vm.status === 'running').map((vm) => vm.id)
+      f.reset()
+      const result = await reconcileSharedCodexAccountsVerified(slots, opts)
+      assert.equal(result.ok, true)
+      assert.equal(result.verified, true)
+      assert.equal(result.attempt, 1)
+      assert.equal(f.trace(), 'GET POST GET')
+      assert.equal(result.accounts, expected.length)
+      assert.deepEqual(Object.keys(result.generations), expected)
+      assert.deepEqual(Object.keys(getSharedCodexKernelInfo(opts).accountGenerations), expected)
+      const listed = await listSharedCodexAccounts(result)
+      assert.deepEqual(
+        listed.accounts.map((account) => account.ref),
+        expected,
+      )
+    }),
+    { seed: 12523, numRuns: 32, examples: [[states], [['stopped']]] },
+  )
+})
+
+test('shared registration retries conflicts once, preserves peers and never publishes a cancelled generation', async (t) => {
+  if (process.platform === 'win32') return t.skip('requires Unix domain sockets')
+  const f = sharedStartupFixture(t)
+  const opts = { projectRoot: f.root, mode: 'shared' }
+  const peer = { id: 'peer', platform: 'openai', proxy: { id: 'fixture', url: 'http://127.0.0.1:1' } }
+  const vm = { ...peer, id: 'recovering' }
+  f.reset('POST 409 generation_conflict')
+  const first = await reconcileSharedCodexAccounts([peer], opts)
+  assert.equal(first.ok, true)
+  assert.equal(f.trace(), 'GET POST GET POST')
+  const peerGeneration = getSharedCodexAccountGen(peer.id)
+  for (const [fault, trace] of [
+    ['PUT 503 registry_not_ready', 'PUT POST'],
+    ['PUT 409 generation_conflict', 'PUT GET PUT'],
+  ]) {
+    f.reset(fault)
+    const result = await upsertSharedCodexAccount(vm, { ...opts, force: true })
+    assert.equal(result.ok, true)
+    assert.equal(f.trace(), trace)
+    assert.equal(getSharedCodexAccountGen(vm.id), result.envGeneration)
+    assert.equal(getSharedCodexAccountGen(peer.id), peerGeneration)
+    const listed = await listSharedCodexAccounts(result)
+    assert.deepEqual(listed.accounts.map((row) => row.ref).sort(), [peer.id, vm.id])
+  }
+  const generation = getSharedCodexAccountGen(vm.id)
+  const changed = { ok: false, code: 'slot_intent_changed', error: 'binding changed' }
+  for (const [fault, trace] of [
+    [null, 'PUT'],
+    ['PUT 503 registry_not_ready', 'PUT'],
+    ['PUT 503 registry_not_ready', 'PUT POST'],
+    ['PUT 409 stale_generation', 'PUT GET'],
+    ['PUT 409 generation_conflict', 'PUT GET PUT'],
+  ]) {
+    f.reset(fault)
+    const result = await ensureCodexKernel(vm, {
+      ...opts,
+      force: true,
+      startupRecoveryCheck: () => (f.trace() === trace ? changed : null),
+    })
+    assert.deepEqual(result, changed)
+    assert.equal(f.trace(), trace)
+    assert.equal(getSharedCodexAccountGen(vm.id), generation)
+    assert.equal(getSharedCodexAccountGen(peer.id), peerGeneration)
+  }
 })
 
 test('ABI 2 shared daemon: describe gate, single-writer per-slot shutdown, physical identity, reconcile/upsert/remove, and stale recycle', async (t) => {

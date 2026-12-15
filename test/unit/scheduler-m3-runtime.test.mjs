@@ -2512,6 +2512,17 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
   assert.equal(penalties().length, 0)
   const lease = await acquire(ctx, 'after-operator')
   assert.equal(lease.selected_node.node_id, 'gem-ban')
+  // An OAuth environment admits one active turn regardless of max_concurrency.
+  assert.equal((await nodeOf(ctx)).max_concurrency, 1)
+  await assert.rejects(() => acquire(ctx, 'oauth-at-cap'), { code: 'pool_exhausted' })
+  await ctx.runtime.releaseLease(lease.lease_id, { outcome: 'success' })
+
+  // The overlap below needs two live leases. Only API key environments
+  // accept an explicit concurrency limit in this scheduler version.
+  await ctx.runtime.shutdown({ drain: true, stopProcess: true })
+  environment.auth_method = 'api_key'
+  ctx = await boot('c')
+  assert.equal((await nodeOf(ctx)).max_concurrency, 4)
 
   // With no ban in place the same switch leaves an ordinary cooldown running.
   const l1 = await acquire(ctx, 'concurrent-1')

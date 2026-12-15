@@ -1,16 +1,10 @@
-/**
- * Billing aggregation and cache equivalence against the fixed upstream 028 read
- * path. Synthetic in-memory databases only; run with Node >= 22:
- * node --test test/unit/billing-aggregation.test.mjs
- */
+/** Billing reports compared with the fixed 028 read path on an isolated PostgreSQL schema. */
 import assert from 'node:assert/strict'
-import { fileURLToPath } from 'node:url'
-import { DatabaseSync } from 'node:sqlite'
+import { after, before, test } from 'node:test'
 import { UsageLogsRepo as Patched } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { ReferenceBillingRepo as Original } from '../fixtures/billing-stats-028-reference.mjs'
-import { applyMigrations } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
-const migrationsDir = fileURLToPath(new URL('../../src/lib/db/migrations', import.meta.url))
 const NOW = Date.parse('2026-10-26T12:00:00.000Z')
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
@@ -173,7 +167,7 @@ const cases = [
     },
   },
   ...[null, windows].map((accountWindows) => ({
-    name: `null and empty vm preserve existing group/merge behavior (${accountWindows ? 'aligned' : 'rolling'})`,
+    name: `null and empty VM identify one PG billing slot (${accountWindows ? 'aligned' : 'rolling'})`,
     rows: [
       row('null-vm', { account_id: 'N', vm_id: null, total_cost: 0.1 }),
       row('empty-vm', { account_id: 'N', vm_id: '', total_cost: 0.2 }),
@@ -181,14 +175,10 @@ const cases = [
     ],
     accountWindows,
     check(result) {
-      assert.equal(result.accounts.length, 3)
-      if (accountWindows) {
-        assert.deepEqual(
-          result.accounts.filter((a) => a.account_id === 'N').map((a) => a.window_5h.requests),
-          [2, 2],
-        )
-        assert.equal(findAccount(result, 'M', null).window_5h.requests, 1)
-      }
+      assert.equal(result.accounts.length, 2)
+      assert.equal(findAccount(result, 'N', null).window_5h.requests, 2)
+      assert.equal(findAccount(result, 'M', null).window_5h.requests, 1)
+      assert.equal(result.window_5h.requests, 3)
     },
   })),
   {
@@ -337,18 +327,17 @@ const cases = [
   },
 ]
 
-// pricing.shanghaiDayStartIso() reads the wall clock independently of opts.now.
-// Fix both for a repeatable full-object comparison, then restore the native Date.
-const NativeDate = Date
-let clockNow = NOW
-globalThis.Date = class FixedDate extends NativeDate {
-  constructor(...args) {
-    super(...(args.length ? args : [clockNow]))
-  }
-  static now() {
-    return clockNow
-  }
-}
+let fixture
+before(async () => {
+  fixture = await openTestDatabase({ prefix: 'billing_028' })
+  fixture.db.prepare('UPDATE schema_migrations SET applied_at = ?').run('2026-09-01T00:00:00.000Z')
+  fixture.db
+    .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value')
+    .run('usage_logs_pruned_through', JSON.stringify('2026-09-15T00:00:00.000Z'))
+})
+after(async () => {
+  await fixture?.close()
+})
 
 function insertRows(db, records) {
   for (const record of records) {
@@ -359,23 +348,38 @@ function insertRows(db, records) {
   }
 }
 
-function fixtureDatabase(records) {
-  const db = new DatabaseSync(':memory:')
-  db.exec('PRAGMA foreign_keys = ON')
-  applyMigrations(db, { migrationsDir })
-  db.prepare('UPDATE schema_migrations SET applied_at = ?').run('2026-09-01T00:00:00.000Z')
-  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(
-    'usage_logs_pruned_through',
-    JSON.stringify('2026-09-15T00:00:00.000Z'),
-  )
+function repos(t, records) {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const { db, pgPool } = fixture
+  db.exec('DELETE FROM usage_logs')
   insertRows(db, records)
-  return db
+  return { db, original: new Original(db), patched: new Patched(db, { pgPool }) }
 }
 
 function assertBillingStats(actual, expected, db, message) {
   const { lifetime_accounts, ...existing } = actual
   existing.accounts = existing.accounts.map(({ health_24h, ...account }) => account)
-  assert.deepStrictEqual(existing, expected, message)
+  // PG may sum doubles in a different order for equivalent GROUP BY plans.
+  // Monetary fields have eight decimal places. Counts, timestamps and keys stay exact.
+  const normalizeReport = (report) => {
+    const normalized = JSON.parse(
+      JSON.stringify(report, (key, value) =>
+        typeof value === 'number' && (key === 'cost' || key.endsWith('_cost')) ? Number(value.toFixed(8)) : value,
+      ),
+    )
+    for (let i = 1; i < normalized.accounts.length; i++) {
+      assert.ok(normalized.accounts[i - 1].total_cost >= normalized.accounts[i].total_cost, 'descending cost')
+    }
+    // SQL specifies only descending cost. Resolve ties by identity for this comparison.
+    normalized.accounts.sort(
+      (a, b) =>
+        b.total_cost - a.total_cost ||
+        a.account_id.localeCompare(b.account_id) ||
+        (a.vm_id || '').localeCompare(b.vm_id || ''),
+    )
+    return normalized
+  }
+  assert.deepStrictEqual(normalizeReport(existing), normalizeReport(expected), message)
   const lifetime = new Map(
     db
       .prepare('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive')
@@ -406,173 +410,87 @@ const cacheScopes = [
   [{ account_id: 'B', vm_id: 'vm-b', reset_5h: iso(NOW + HOUR) }],
   [{ account_id: 'A', vm_id: 'vm-a', reset_5h: iso(NOW + 3 * HOUR) }],
 ]
-let cacheCasesChecked = 0
-function cacheCase(name, verify, records = [row('cache-A'), row('cache-B', { account_id: 'B', vm_id: 'vm-b' })]) {
-  clockNow = NOW
-  const db = fixtureDatabase(records)
-  try {
-    const original = new Original(db)
-    const patched = new Patched(db)
-    original.backfillMissingCosts = () => 0
-    patched.backfillMissingCosts = () => 0
-    const calls = { total: 0, since: 0 }
-    const costByAccount = patched.costByAccount.bind(patched)
-    patched.costByAccount = (options = {}) => {
-      calls[options.since ? 'since' : 'total']++
-      return costByAccount(options)
-    }
-    const compareFresh = (accountWindows) => {
-      const actual = patched.billingStats({ accountWindows })
-      const expected = original.billingStats({ now: clockNow, accountWindows })
-      assertBillingStats(actual, expected, db, `${name}: cached result versus fresh original`)
-      return actual
-    }
-    verify({ db, original, patched, calls, compareFresh })
-    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-    cacheCasesChecked++
-    console.log(`PASS cache: ${name}`)
-  } finally {
-    db.close()
-  }
+for (const example of cases) {
+  test(example.name, (t) => {
+    const { db, original, patched } = repos(t, example.rows)
+    const options = { now: NOW, accountWindows: example.accountWindows }
+    const expected = original.billingStats(options)
+    example.check?.(expected)
+    const actual = patched.billingStatsReadOnly(options)
+    example.check?.(actual)
+    assertBillingStats(actual, expected, db, example.name)
+  })
 }
 
-let rowsChecked = 0
-try {
-  for (const fixture of cases) {
-    const db = fixtureDatabase(fixture.rows)
-    try {
-      const original = new Original(db)
-      const patched = new Patched(db)
-      original.backfillMissingCosts = () => 0
-      patched.backfillMissingCosts = () => 0
-      const options = { now: NOW, accountWindows: fixture.accountWindows }
-      const expected = original.billingStats(options)
-      fixture.check?.(expected)
-      const actual = patched.billingStats(options)
-      assertBillingStats(actual, expected, db, fixture.name)
-      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-      rowsChecked += fixture.rows.length
-      console.log(`PASS ${fixture.name}`)
-    } finally {
-      db.close()
-    }
-  }
-
-  cacheCase(
-    'different scopes share all-time/today base; repeated scope uses outer cache',
-    ({ patched, calls, compareFresh }) => {
-      const first = compareFresh(cacheScopes[0])
-      const base = patched._billingBaseCache
-      assert.ok(base && Number.isFinite(base.expires_at), 'candidate exposes a live _billingBaseCache')
-      compareFresh(cacheScopes[1])
-      assert.strictEqual(patched._billingBaseCache, base, 'another scope must reuse the same base')
-      assert.strictEqual(patched.billingStats({ accountWindows: cacheScopes[0] }), first)
-      assert.deepEqual(calls, { total: 1, since: 1 }, 'total and today run once across scopes')
-    },
-  )
-
-  cacheCase('outer entry cannot extend an existing base into a second TTL', ({ patched, calls, compareFresh }) => {
-    compareFresh(cacheScopes[0])
-    const base = patched._billingBaseCache
-    assert.equal(base.expires_at, NOW + 10_000)
-    clockNow = NOW + 9_000
-    compareFresh(cacheScopes[1])
-    const entries = [...patched._billingStatsCache.values()]
-    assert.equal(entries.length, 2)
-    assert.ok(
-      entries.every((entry) => entry.expires_at <= base.expires_at),
-      'outer expiry is bounded by base expiry',
+function cachedLedger(t, records = [row('cache-A'), row('cache-B', { account_id: 'B', vm_id: 'vm-b' })]) {
+  const { db, original, patched } = repos(t, records)
+  const rollup = t.mock.method(patched, '_billingRollupQuery')
+  const health = t.mock.method(patched, 'healthBuckets')
+  const read = (scope, explicit = false, snapshotTime = Date.now()) => {
+    const opts = { accountWindows: cacheScopes[scope] }
+    const actual = patched.billingStatsReadOnly(explicit ? { ...opts, now: Date.now() } : opts)
+    assertBillingStats(
+      actual,
+      original.billingStats({ ...opts, now: snapshotTime }),
+      db,
+      'cached versus reference at snapshot time',
     )
-    assert.deepEqual(calls, { total: 1, since: 1 })
-    clockNow = NOW + 10_000
-    compareFresh(cacheScopes[1])
-    assert.deepEqual(calls, { total: 2, since: 2 }, 'entry created at +9s must refresh at +10s')
-  })
-
-  cacheCase('base is reused before 10s and recomputed exactly at TTL', ({ patched, calls, compareFresh }) => {
-    compareFresh(cacheScopes[0])
-    const firstBase = patched._billingBaseCache
-    clockNow = NOW + 9_999
-    compareFresh(cacheScopes[1])
-    assert.strictEqual(patched._billingBaseCache, firstBase)
-    assert.deepEqual(calls, { total: 1, since: 1 })
-    clockNow = NOW + 10_000
-    compareFresh(cacheScopes[2])
-    assert.notStrictEqual(patched._billingBaseCache, firstBase)
-    assert.deepEqual(calls, { total: 2, since: 2 })
-    assert.equal(patched._billingBaseCache.expires_at, NOW + 20_000)
-  })
-
-  const shanghaiMidnight = Date.parse('2026-10-26T16:00:00.000Z')
-  for (const sameScope of [false, true]) {
-    cacheCase(
-      `Shanghai day change invalidates base before its TTL on ${sameScope ? 'the same' : 'a new'} scope`,
-      ({ patched, calls, compareFresh }) => {
-        clockNow = shanghaiMidnight - 5_000
-        const before = compareFresh(cacheScopes[0])
-        const firstBase = patched._billingBaseCache
-        assert.equal(before.today.requests, 2, 'official today bucket also includes future-dated synthetic row')
-        clockNow = shanghaiMidnight + 1_000
-        assert.ok(clockNow < firstBase.expires_at, 'cross day while previous 10s base is still live')
-        const after = compareFresh(cacheScopes[sameScope ? 0 : 1])
-        assert.equal(after.today_start, iso(shanghaiMidnight))
-        assert.equal(after.today.requests, 1)
-        assert.notStrictEqual(patched._billingBaseCache, firstBase)
-        assert.deepEqual(calls, { total: 2, since: 2 })
-      },
-      [
-        row('day-before', { created_at: iso(shanghaiMidnight - 6_000) }),
-        row('day-after', { created_at: iso(shanghaiMidnight + 1_000) }),
-      ],
-    )
+    return actual
   }
-
-  cacheCase(
-    'explicit opts.now bypasses both caches and leaves their live entries untouched',
-    ({ db, original, patched, calls, compareFresh }) => {
-      compareFresh(cacheScopes[0])
-      const base = patched._billingBaseCache
-      const outerEntries = [...patched._billingStatsCache.entries()]
-      insertRows(db, [row('cache-new-write')])
-      for (let i = 0; i < 2; i++) {
-        const options = { now: clockNow, accountWindows: cacheScopes[0] }
-        const actual = patched.billingStats(options)
-        assertBillingStats(actual, original.billingStats(options), db, 'explicit time bypasses the live base')
-        assert.equal(actual.total.requests, 3, 'explicit time reads rows added after cached base')
-        assert.strictEqual(patched._billingBaseCache, base, 'explicit time does not replace base')
-        assert.deepStrictEqual([...patched._billingStatsCache.entries()], outerEntries)
-      }
-      assert.deepEqual(calls, { total: 3, since: 3 }, 'each explicit time call recomputes total and today')
-    },
-  )
-
-  cacheCase('explicit opts.now does not populate an initially empty base', ({ db, original, patched, calls }) => {
-    for (let i = 0; i < 2; i++) {
-      const options = { now: clockNow, accountWindows: cacheScopes[i] }
-      assertBillingStats(
-        patched.billingStats(options),
-        original.billingStats(options),
-        db,
-        'explicit time leaves base empty',
-      )
-      assert.equal(patched._billingBaseCache == null, true)
-      assert.equal(patched._billingStatsCache.size, 0)
-    }
-    assert.deepEqual(calls, { total: 2, since: 2 })
-  })
-} finally {
-  globalThis.Date = NativeDate
+  return { db, patched, read, rollup, health }
 }
 
-console.log(
-  JSON.stringify({
-    passed: cases.length + cacheCasesChecked,
-    equivalence_cases: cases.length,
-    cache_cases: cacheCasesChecked,
-    rows: rowsChecked,
-    fixed_now: iso(NOW),
-    comparison: 'existing billingStats deepStrictEqual and independent lifetime totals',
-    database: ':memory:',
-    production_writes: 0,
-  }),
-)
+test('another scope shares the health query; a repeated scope shares the complete bill', (t) => {
+  const { read, rollup, health } = cachedLedger(t)
+  const first = read(0)
+  read(1)
+  assert.strictEqual(read(0), first)
+  assert.equal(rollup.mock.callCount(), 2)
+  assert.equal(health.mock.callCount(), 1)
+})
+
+test('a later scope cannot extend the shared chart lifetime past ten seconds', (t) => {
+  const { read, rollup, health } = cachedLedger(t)
+  read(0)
+  t.mock.timers.setTime(NOW + 9000)
+  const second = read(1)
+  t.mock.timers.setTime(NOW + 9999)
+  assert.strictEqual(read(1, false, NOW + 9000), second)
+  assert.equal(health.mock.callCount(), 1)
+  t.mock.timers.setTime(NOW + 10000)
+  assert.notStrictEqual(read(1), second)
+  assert.equal(health.mock.callCount(), 2)
+  assert.equal(rollup.mock.callCount(), 3)
+})
+
+for (const same of [true, false]) {
+  test('Shanghai midnight updates today on ' + (same ? 'the same' : 'a new') + ' scope inside the TTL', (t) => {
+    const midnight = Date.parse('2026-10-26T16:00:00.000Z')
+    const { read, rollup } = cachedLedger(t, [
+      row('day-before', { created_at: iso(midnight - 6000) }),
+      row('day-after', { created_at: iso(midnight + 1000) }),
+    ])
+    t.mock.timers.setTime(midnight - 5000)
+    assert.equal(read(0).today.requests, 2)
+    t.mock.timers.setTime(midnight + 1000)
+    const after = read(same ? 0 : 1)
+    assert.equal(after.today_start, iso(midnight))
+    assert.equal(after.today.requests, 1)
+    assert.equal(rollup.mock.callCount(), 2)
+  })
+}
+
+for (const warmed of [false, true]) {
+  test('explicit time reads fresh data and preserves ' + (warmed ? 'warm' : 'empty') + ' caches', (t) => {
+    const { db, patched, read, rollup, health } = cachedLedger(t)
+    if (warmed) read(0)
+    const entries = [...patched._billingStatsCache.entries()]
+    insertRows(db, [row('added-after-snapshot')])
+    for (const scope of [0, 1]) {
+      assert.equal(read(scope, true).total.requests, 3)
+      assert.deepEqual([...patched._billingStatsCache.entries()], entries)
+    }
+    assert.equal(rollup.mock.callCount(), warmed ? 3 : 2)
+    assert.equal(health.mock.callCount(), warmed ? 3 : 2)
+  })
+}

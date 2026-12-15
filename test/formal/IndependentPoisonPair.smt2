@@ -1,0 +1,73 @@
+; A pair of hits with one request id within the same health window.
+; A zero exit means missing, distinct positive values denote independent
+; exits. A normalized signature is supplied, not computed by this formula.
+; The detector still requires recently healthy provider and nodes.
+(set-logic QF_LIA)
+(declare-const exitA Int)
+(declare-const exitB Int)
+(declare-const nodeA Int)
+(declare-const nodeB Int)
+(declare-const status Int)
+(declare-const sameSignature Bool)
+(declare-const recent Bool)
+(declare-const healthyA Bool)
+(declare-const healthyB Bool)
+(declare-const auth Bool)
+(declare-const overloaded Bool)
+(assert (and (>= exitA 0) (>= exitB 0) (<= 100 status) (< status 600)))
+(define-fun eligible () Bool (and (or (= status 403) (>= status 500)) (not auth) (not overloaded) healthyA healthyB recent))
+(define-fun unknown () Bool (and (= exitA 0) (= exitB 0)))
+(define-fun independent () Bool
+  (and (distinct nodeA nodeB) (or unknown (and (> exitA 0) (> exitB 0) (distinct exitA exitB)))))
+(define-fun abort () Bool (and eligible sameSignature independent))
+
+(echo "01 Two hits on the same node are insufficient")
+(push)
+(assert (and (= nodeA nodeB) abort))
+(check-sat)
+(pop)
+
+(echo "02 Two slots sharing a known exit cannot form an independent pair")
+(push)
+(assert (and (> exitA 0) (= exitA exitB) abort))
+(check-sat)
+(pop)
+
+(echo "03 An unknown exit paired with a known one cannot trigger the pair")
+(push)
+(assert (and (xor (= exitA 0) (= exitB 0)) abort))
+(check-sat)
+(pop)
+
+(echo "04 Two missing exits retain the earlier distinct-node rule")
+(push)
+(assert (and unknown (distinct nodeA nodeB) sameSignature eligible (not abort)))
+(check-sat)
+(pop)
+
+(echo "05 Auth and overload classifications exclude rollback irrespective of status")
+(push)
+(assert (and (or auth overloaded) abort))
+(check-sat)
+(pop)
+
+(echo "06 Independent healthy nodes with a shared eligible 500 signature trigger rollback")
+(push)
+(assert (and (= status 500) (> exitA 0) abort))
+(check-sat)
+(get-value (nodeA nodeB status exitA exitB auth overloaded))
+(pop)
+
+(echo "07 Using only the HTTP status can misclassify two account failures")
+(push)
+(assert (and (= status 403) auth healthyA healthyB recent independent sameSignature (not abort)))
+(check-sat)
+(get-value (nodeA nodeB status auth abort))
+(pop)
+
+(echo "08 A naïve numeric comparison treats a single missing exit as independent")
+(push)
+(assert (and (= exitA 0) (> exitB 0) (distinct nodeA nodeB) sameSignature eligible (not abort)))
+(check-sat)
+(get-value (exitA exitB independent))
+(pop)

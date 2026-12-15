@@ -71,25 +71,36 @@ export function findSlotResidue({
   kernelProcesses = [],
 }) {
   const root = slotRoot(projectRoot)
+  const before = fs.lstatSync(root, { bigint: true })
+  if (!before.isDirectory()) throw problem('slot_cleanup_path', '槽目录不是文件夹')
   const registered = new Set(registeredIds)
-  const live = new Set([...registered, ...containerIds])
-  const candidates = new Map()
+  const live = new Set(registered)
+  const filesById = new Map()
   const blocked = new Set()
   const unresolved = []
-  for (const id of containerIds) {
-    if (!registered.has(id)) unresolved.push({ vmId: id, reason: 'container_without_registered_slot' })
+  function block(vmId, reason) {
+    blocked.add(vmId)
+    unresolved.push({ vmId, reason })
   }
+  for (const id of containerIds) {
+    live.add(id)
+    if (!registered.has(id)) block(id, 'container_without_registered_slot')
+  }
+  // One directory snapshot per audit. The deletion path still uses a fresh
+  // slotOwnedFiles lookup. Keep home and sidecar ahead of the reset stashes.
   for (const name of fs.readdirSync(root)) {
-    let id = name
-    if (name.endsWith('-chat.json')) id = name.slice(0, -10)
-    else if (name.startsWith('.')) id = name.match(/^\.([A-Za-z0-9_-]+)-keep-[A-Za-z0-9]{6}$/)?.[1]
-    if (!id || !isValidVmId(id) || live.has(id) || (name.endsWith('.json') && !name.endsWith('-chat.json'))) continue
+    const chat = name.endsWith('-chat.json')
+    const stash = name.startsWith('.') && name.match(/^\.([A-Za-z0-9_-]+)-keep-[A-Za-z0-9]{6}$/)
+    const id = chat ? name.slice(0, -10) : stash ? stash[1] : name
+    if (!isValidVmId(id) || live.has(id)) continue
     const file = path.join(root, name)
-    const stat = fs.lstatSync(file)
-    if (name === id) {
+    const paths = filesById.get(id) ?? [null, null]
+    if (chat) paths[1] = file
+    else if (stash) paths.push(file)
+    else {
+      const stat = fs.lstatSync(file)
       if (!stat.isDirectory() || stat.isSymbolicLink()) {
-        unresolved.push({ vmId: id, reason: 'unrecognized_slot_path' })
-        blocked.add(id)
+        block(id, 'unrecognized_slot_path')
         continue
       }
       const owned =
@@ -97,38 +108,36 @@ export function findSlotResidue({
         (fs.existsSync(path.join(file, 'machine-id')) && fs.existsSync(path.join(file, 'cli-home'))) ||
         fs.existsSync(path.join(file, 'run', 'codex-kernel.json'))
       if (!owned) {
-        unresolved.push({ vmId: id, reason: 'missing_slot_identity' })
-        blocked.add(id)
+        block(id, 'missing_slot_identity')
         continue
       }
+      paths[0] = file
     }
-    candidates.set(id, { vmId: id, files: [], bytes: 0, processes: [] })
+    filesById.set(id, paths)
   }
-  for (const id of blocked) candidates.delete(id)
   for (const id of referencedIds) {
-    if (isValidVmId(id) && !live.has(id) && !blocked.has(id) && !candidates.has(id)) {
-      candidates.set(id, { vmId: id, files: [], bytes: 0, processes: [] })
-    }
+    if (typeof id === 'string' && isValidVmId(id) && !live.has(id) && !filesById.has(id)) filesById.set(id, [])
   }
-  for (const item of candidates.values()) {
-    item.files = slotOwnedFiles({ projectRoot, vmId: item.vmId })
-    item.bytes = item.files.reduce((sum, file) => sum + slotFileBytes(file), 0)
-    item.processes = kernelProcesses.filter((p) => p.vmId === item.vmId)
-    if (item.processes.some((p) => !p.owned)) {
-      candidates.delete(item.vmId)
-      unresolved.push({ vmId: item.vmId, reason: 'unverified_process_owner' })
+  const bySlot = Map.groupBy(kernelProcesses, (p) => p.vmId)
+  const candidates = []
+  for (const [vmId, paths] of filesById) {
+    if (blocked.has(vmId)) continue
+    const processes = bySlot.get(vmId) ?? []
+    if (processes.some((p) => !p.owned)) {
+      block(vmId, 'unverified_process_owner')
+      continue
     }
+    const files = paths.filter(Boolean)
+    const bytes = files.reduce((total, file) => total + slotFileBytes(file), 0)
+    candidates.push({ vmId, files, bytes, processes })
   }
-  for (const process of kernelProcesses) {
-    if (
-      !live.has(process.vmId) &&
-      !candidates.has(process.vmId) &&
-      !unresolved.some((row) => row.vmId === process.vmId)
-    ) {
-      unresolved.push({ vmId: process.vmId, reason: 'process_without_verified_slot_files' })
-    }
+  for (const id of bySlot.keys()) {
+    if (!live.has(id) && !filesById.has(id) && !blocked.has(id)) block(id, 'process_without_verified_slot_files')
   }
-  return { candidates: [...candidates.values()], unresolved }
+  const after = fs.lstatSync(root, { bigint: true })
+  if (['dev', 'ino', 'mtimeNs', 'ctimeNs'].some((k) => before[k] !== after[k]))
+    throw problem('slot_cleanup_changed', '槽目录已变化，请重新检查')
+  return { candidates, unresolved }
 }
 
 /** Current slot associations only. Never decode credentials or historical logs. */

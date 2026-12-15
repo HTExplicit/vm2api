@@ -11,7 +11,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { StatusBadge } from '../log-cells'
+import { LogStatusBadge } from '../log-cells'
 import { isInFlightLog, logRowKey, resolveLiveMeta } from '../log-display'
 import type { DetailTab } from '../virtualized-logs-table'
 import { LogicTraceTab } from './logic-trace-tab'
@@ -60,18 +60,7 @@ export function LogDetailDialog({
           <DialogHeader className='border-b px-3 pt-4 pr-10 pb-3 sm:px-6 sm:pt-5 sm:pr-12'>
             <DialogTitle className='flex items-center gap-2'>
               请求详情
-              {row ? (
-                <StatusBadge
-                  statusCode={row.statusCode}
-                  finalState={row.finalState}
-                  errorCode={row.errorCode}
-                  errorClass={row.errorClass}
-                  errorLabel={row.errorLabel}
-                  inFlight={inFlight}
-                  livePhase={live?.phase}
-                  attemptCount={live?.attemptCount}
-                />
-              ) : null}
+              {row ? <LogStatusBadge row={row} live={live} /> : null}
             </DialogTitle>
             <DialogDescription className='font-mono text-xs break-all'>
               {row?.requestId || row?.id || '—'}

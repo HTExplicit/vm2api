@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import fs from 'node:fs'
@@ -3417,27 +3418,41 @@ test('native Codex retains generate=false on WebSocket and rejects it on the HTT
   }
 })
 
-test('SIWC HTTP Responses dispatches each SSE event through response.completed', { timeout: 5000 }, async (t) => {
+test('2cb27dffb SIWC HTTP Responses dispatches each SSE event through response.completed', { timeout: 15000 }, async (t) => {
   const f = fixture(t)
   await f.bind()
   const host = await listenGateway(t, f)
-  const res = await fetch('http://' + host + '/responses', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model, input: 'hello', stream: true }),
-  })
-  assert.equal(res.status, 200)
-  assert.match(res.headers.get('content-type'), /^text\/event-stream/)
-  const records = (await res.text()).split('\n\n')
-  assert.equal(records.pop(), '', 'the terminal event must end with a blank line')
-  const types = records.map((record) => {
-    const [name, data, ...extra] = record.split('\n')
-    assert.deepEqual(extra, [])
-    const payload = JSON.parse(data.slice('data: '.length))
-    assert.equal(name, 'event: ' + payload.type)
-    return payload.type
-  })
-  assert.deepEqual(types, ['response.created', 'response.output_text.delta', 'response.completed'])
+  const text = fc.array(fc.constantFrom('a', '你好', '🌙', '\n', '\r', '"', '\\', 'data: ', '\n\n'), { maxLength: 8 })
+    .map(parts => parts.join(''))
+  await fc.assert(fc.asyncProperty(fc.array(text, { minLength: 1, maxLength: 7 }), async deltas => {
+    const done = completion()
+    done.response.output[0].content[0].text = deltas.join('')
+    const events = [
+      { type: 'response.created', response: { id: 'resp_mock', model } },
+      ...deltas.map(delta => ({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta })),
+      done,
+    ]
+    f.setInference(() => sse(events))
+    const res = await fetch('http://' + host + '/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, input: 'hello', stream: true }),
+    })
+    assert.equal(res.status, 200)
+    assert.match(res.headers.get('content-type'), /^text\/event-stream/)
+    const records = (await res.text()).split('\n\n')
+    assert.equal(records.pop(), '', 'the terminal event must end with a blank line')
+    const frames = records.map(record => {
+      const [name, data, ...extra] = record.split('\n')
+      assert.deepEqual(extra, [])
+      assert.match(data, /^data: /)
+      const payload = JSON.parse(data.slice('data: '.length))
+      assert.equal(name, 'event: ' + payload.type)
+      return payload
+    })
+    assert.deepEqual(frames.map(frame => frame.type), events.map(event => event.type))
+    assert.deepEqual(frames.slice(1, -1).map(frame => frame.delta), deltas)
+  }), { seed: 493824, numRuns: 32, examples: [[['你好']], [['', '你好', '\n\ndata: 🌙']]] })
 })
 
 test('a managed key is debited at the requested SIWC Ultrafast rate regardless of the completion echo', async (t) => {
@@ -4102,4 +4117,254 @@ test('SIWC does not register interrupted or malformed completions as replay pare
   } finally {
     client.terminate()
   }
+})
+
+test('3d0924739 independent search preserves the selected slot for pinned and automatic requests', async t => {
+  const f = fixture(t)
+  await f.bind()
+  await fc.assert(fc.asyncProperty(fc.boolean(), fc.uuid(), async (pin, q) => {
+    let calls = 0
+    const logBag = {}
+    const response = await handleCodexSearch({
+      schedulerRuntime: typeof createMockSchedulerRuntime === 'function'
+        ? createMockSchedulerRuntime({ projectRoot: f.root }) : undefined,
+      req: { headers: pin ? { 'x-kin-vm': f.vm.id } : {}, apiKeyKind: 'master' },
+      res: {}, json: (_res, status, payload) => ({ status, payload }),
+      body: { model: 'gpt-6.1-sol', commands: { search_query: [{ q }] } },
+      projectRoot: f.root,
+      stats: { requests: 0, errors: 0, by_route: {} },
+      logBag,
+      ops: {
+        fetchImpl: async () => {
+          calls++
+          return jsonResponse({ results: [{ type: 'text_result', text: q }] })
+        },
+      },
+    })
+    assert.equal(response.status, 200)
+    assert.equal(calls, 1)
+    assert.equal(logBag.vm_id, f.vm.id)
+    assert.equal(response.payload.results[0].text, q)
+  }), { seed: 124738, numRuns: 12, examples: [[true, 'pinned'], [false, 'automatic']] })
+})
+
+test('94eb0959e explicit overload before delivery visits each eligible owner at most once', async t => {
+  const f = fixture(t)
+  await f.bind()
+  slot(f.root, 'b-same')
+  writeCodexAccounts(f.root, 'b-same', readCodexAccounts(f.root, f.vm.id))
+  writeCodexSiwc(f.root, 'b-same', f.siwc.read(f.vm.id))
+  slot(f.root, 'c-other')
+  await f.bind('c-other')
+  await fc.assert(fc.asyncProperty(fc.boolean(), fc.nat(4), fc.uuid(), async (asEvent, budget, token) => {
+    const seen = []
+    const error = { code: 'server_is_overloaded', message: 'fixture busy' }
+    f.setInference((_body, id) => {
+      seen.push(id)
+      if (id === 'c-other') return sse([completion(token)])
+      return asEvent ? sse([{ type: 'error', ...error }]) : jsonResponse({ error }, 503)
+    })
+    const extraRouting = { ...routing, failover: { max_same_account_retries: budget, max_account_switches: 1 } }
+    const result = await infer(f, 'openai.responses', { model, input: token, stream: false }, { pin: null, extraRouting })
+    assert.equal(result.payload.id, token)
+    assert.equal(result.logBag.attempt_count, 2)
+    assert.deepEqual(seen, [f.vm.id, 'c-other'])
+  }), { seed: 468229, numRuns: 10 })
+})
+
+test('57282c0f6 SIWC permits one budgeted reconnect before dispatch and none after uncertain delivery', { timeout: 30000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i, socket) => {
+    socket.terminate()
+    return []
+  })
+  const check = fc.asyncProperty(fc.integer({ min: 1, max: 8 }), fc.nat(6), fc.nat(3), async (total, retries, drops) => {
+    const start = upstream.requests.length
+    const logs = []
+    let dials = 0
+    const host = await listenGateway(t, f, {
+      upstreamTransport: 'prefer_websocket',
+      logs,
+      failover: { ...recoveryBudget, max_total_attempts: total, max_same_account_retries: retries },
+      codexOps: {
+        streamSiwcResponses(args) {
+          const session = args.wsSession
+          if (!Object.hasOwn(session, 'connect')) {
+            const connect = session.connect.bind(session)
+            session.connect = async (...params) => {
+              if (++dials <= drops) throw new Error('dropped before send')
+              return connect(...params)
+            }
+          }
+          return streamSiwcResponses(args)
+        },
+      },
+    })
+    const client = await wireClient(host)
+    try {
+      const result = await wsTurn(client, { model, input: 'one turn' })
+      const budget = Math.min(2, total, retries + 1)
+      const sent = drops < budget
+      assert.equal(result.at(-1).type, 'error')
+      assert.equal(dials, Math.min(budget, drops + 1))
+      assert.equal(upstream.requests.length - start, Number(sent))
+      assert.equal(logs.at(-1).failure_diagnostics.delivery, sent ? 'unknown' : 'not_sent')
+      if (sent) assert.equal(result.at(-1).error.code, 'siwc_upstream_stream_incomplete')
+    } finally {
+      client.terminate()
+    }
+  })
+  await fc.assert(check, { seed: 1930201, numRuns: 24, examples: [[6, 4, 3], [4, 4, 0], [3, 1, 1], [1, 3, 1], [6, 0, 1]] })
+})
+
+test('495a3055f only tool results in the current turn or a previous response continue the session', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const seen = []
+  const schedulerRuntime = createMockSchedulerRuntime({
+    projectRoot: f.root,
+    onAcquire: ({ params }) => seen.push(params.isToolContinuation),
+  })
+  const check = fc.asyncProperty(
+    fc.constantFrom('openai.responses', 'openai.chat', 'anthropic.messages'),
+    fc.array(fc.constantFrom('user', 'assistant', 'result', 'reasoning', 'call'), { minLength: 1, maxLength: 16 }),
+    fc.constantFrom('', '  ', 'resp_previous'),
+    async (protocol, events, previous) => {
+      // Accumulate the turn in chronological order, independently of the tail scan.
+      let pending = false
+      const responses = protocol === 'openai.responses'
+      const items = events.map((event, i) => {
+        if (event === 'user') return { role: 'user', content: 'next' }
+        pending = event === 'result'
+        if (!pending) {
+          if (responses && event === 'reasoning') return { type: 'reasoning', summary: [] }
+          if (responses && event === 'call') return { type: 'function_call', name: 'run', call_id: 'fc' + i }
+          return { role: 'assistant', content: 'done' }
+        }
+        if (responses) return { type: 'function_call_output', call_id: 'fc' + i, output: 'ok' }
+        if (protocol === 'openai.chat') return { role: 'tool', tool_call_id: 'fc' + i, content: 'ok' }
+        return { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'fc' + i, content: 'ok' }] }
+      })
+      const body = responses ? { input: items, previous_response_id: previous } : { messages: items, max_tokens: 16 }
+      const result = await infer(f, protocol, { ...body, stream: false }, { schedulerRuntime })
+      const expected = pending || (responses && previous.trim().length > 0)
+      assert.deepEqual(seen.splice(0), [expected])
+      // The scheduler sees the turn before HTTP checks the complete history.
+      if (responses && previous) {
+        assert.equal(result.status, 400)
+        assert.equal(result.payload.error.code, 'siwc_unsupported_capability')
+        assert.equal(result.payload.error.param, 'previous_response_id')
+        assert.equal(result.logBag.failure_diagnostics, null)
+      } else {
+        assert.equal(result.status, 200)
+        assert.equal(result.logBag.failure_diagnostics.scheduler.toolContinuation, expected)
+      }
+    },
+  )
+  await fc.assert(check, {
+    seed: 1930301,
+    numRuns: 128,
+    examples: [
+      ['openai.responses', ['result'], ''],
+      ['openai.responses', ['user'], '  '],
+      ['openai.responses', ['result', 'reasoning', 'user'], '  '],
+      ['openai.responses', ['result', 'call'], 'resp_previous'],
+      ['openai.chat', ['result', 'assistant', 'user'], ''],
+      ['anthropic.messages', ['assistant', 'result', 'user'], ''],
+    ],
+  })
+})
+
+test('d7f2f0337 a local SIWC interrupt resumes input only on its own connection', { timeout: 30000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const history = []
+  let step
+  const upstream = await listenSiwcWireProvider(t, f, () => {
+    if (!step) return [completion('finished')]
+    const { id, tool } = step
+    return [
+      { type: 'response.created', response: { id, status: 'in_progress' } },
+      tool
+        ? {
+            type: 'response.output_item.done',
+            output_index: 0,
+            item: { type: 'function_call', name: 'discard', call_id: id, arguments: '{}' },
+          }
+        : { type: 'response.output_text.delta', delta: 'discard' },
+    ]
+  })
+  const schedulerRuntime = createMockSchedulerRuntime({
+    projectRoot: f.root,
+    onRelease: ({ payload }) => history.push(payload.outcome),
+  })
+  const host = await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', schedulerRuntime })
+  const input = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+  const check = fc.asyncProperty(
+    fc.array(fc.boolean(), { minLength: 1, maxLength: 3 }),
+    fc.constantFrom('response_id', 'previous_response_id', 'both', 'implicit'),
+    fc.boolean(),
+    fc.uuid(),
+    async (tools, target, duplicate, seed) => {
+      const client = await wireClient(host)
+      const other = await wireClient(host)
+      const messages = on(client, 'message', { signal: AbortSignal.timeout(6000) })
+      const next = async () => JSON.parse((await messages.next()).value[0])
+      const offset = upstream.requests.length
+      const past = history.length
+      const turns = []
+      let previous
+      try {
+        const create = (i) => {
+          step = i < tools.length ? { id: 'active_' + i, tool: tools[i] } : null
+          turns.push(input(step ? seed + '-' + i : 'continue'))
+          client.send(JSON.stringify({ type: 'response.create', model, input: turns.slice(-1), previous_response_id: previous }))
+        }
+        create(0)
+        for (const [i, tool] of tools.entries()) {
+          const id = 'active_' + i
+          assert.equal((await next()).response.id, id)
+          assert.equal((await next()).type, tool ? 'response.output_item.done' : 'response.output_text.delta')
+          const frame = { type: 'response.interrupt', mode: 'discard_partial_items' }
+          if (target === 'both') Object.assign(frame, { response_id: 'wrong', previous_response_id: id })
+          else if (target !== 'implicit') frame[target] = id
+          client.send(JSON.stringify(frame))
+          if (duplicate) client.send(JSON.stringify(frame))
+          // Queue the next request immediately. Losing the interrupted input
+          // now produces an observable error instead of an idle connection.
+          previous = id
+          create(i + 1)
+          assert.equal((await next()).type, 'response.interrupt.accepted')
+          const tail = [await next()]
+          if (duplicate) tail.push(await next())
+          assert.equal(tail.filter((x) => x.type === 'response.interrupt.accepted').length, Number(duplicate))
+          const [end] = tail.filter((x) => x.type === 'response.incomplete')
+          assert.deepEqual(end?.response, { id, status: 'incomplete', incomplete_details: { reason: 'interrupted' }, output: [] })
+        }
+        assert.equal((await next()).type, 'response.completed')
+        const [outside] = await wsTurn(other, { model, input: turns.slice(-1), previous_response_id: previous })
+        assert.equal(outside.error?.code, 'previous_response_not_found')
+        const sent = upstream.requests.slice(offset)
+        assert.deepEqual(sent.map((r) => r.wire.input), turns.map((_, i) => turns.slice(0, i + 1)))
+        assert.ok(sent.every((r) => !r.wire.previous_response_id))
+        assert.equal(history.slice(past).filter((value) => value === 'aborted').length, tools.length)
+      } finally {
+        await messages.return()
+        other.terminate()
+        client.terminate()
+      }
+    },
+  )
+  const key = '33333333-3333-4333-8333-333333333333'
+  await fc.assert(check, {
+    seed: 1930401,
+    numRuns: 16,
+    examples: [
+      [[false], 'response_id', false, key],
+      [[true, false, true], 'both', true, key],
+      [[true], 'implicit', false, key],
+      [[false, true], 'previous_response_id', true, key],
+    ],
+  })
 })

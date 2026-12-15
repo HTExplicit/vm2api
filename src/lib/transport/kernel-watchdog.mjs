@@ -488,6 +488,10 @@ export function createKernelWatchdog({
     isHeld(vmId) {
       return held.has(vmId)
     },
+    hasOtherHold(vmId, owner) {
+      const owners = held.get(vmId)
+      return !!owners && (owners.size > 1 || !owners.has(owner))
+    },
     /** Keep the watchdog off a VM; resolves once any check/restart already running for it has settled. */
     hold(vmId, owner = 'legacy') {
       let owners = held.get(vmId)

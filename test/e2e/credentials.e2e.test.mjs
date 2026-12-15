@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
+import '../fixtures/kin-computer-test-env.mjs'
 import { startGateway, api, seedVm } from '../harness.mjs'
 
 test('sessionKey import writes via persistOauthToVm (fake oauth)', async () => {
@@ -67,8 +69,27 @@ test('Go slot worker owns refresh; gateway no longer harvests CLI credentials', 
   }
 })
 
-test('reset destroys home and recreates the same slot without oauth', async () => {
-  const gw = await startGateway()
+test('reset destroys home and recreates the same slot without oauth', async (t) => {
+  // Exercise the absent-container path without operating a host Docker daemon.
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'reset-no-runtime-'))
+  t.after(() => fs.rmSync(bin, { recursive: true }))
+  const docker = path.join(bin, 'docker')
+  fs.writeFileSync(
+    docker,
+    [
+      '#!/bin/sh',
+      'if [ "$1" = inspect ] || [ "$1 $2" = "container inspect" ]; then',
+      '  for name in "$@"; do :; done',
+      '  echo "Error: No such container: $name" >&2',
+      'else',
+      '  echo "runtime start failed" >&2',
+      'fi',
+      'exit 1',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  )
+  const gw = await startGateway({ env: { PATH: [bin, process.env.PATH].join(path.delimiter), KIN_DOCKER_BIN: docker } })
   try {
     const home = path.join(gw.project, 'vms', 'vm-sim-01', 'cli-home', '.claude')
     fs.mkdirSync(home, { recursive: true })
@@ -79,15 +100,13 @@ test('reset destroys home and recreates the same slot without oauth', async () =
     assert.equal(r.status, 200, r.text)
     assert.equal(r.json.ok, true)
     assert.equal(r.json.data.recreated, true)
+    assert.equal(r.json.data.destroyed, 'absent')
     const rec = JSON.parse(fs.readFileSync(path.join(gw.project, 'vms', 'vm-sim-01.json'), 'utf8'))
     assert.equal(rec.id, 'vm-sim-01')
     assert.equal(rec.name, before.name)
     assert.deepEqual(rec.claude, {})
     assert.equal(rec.schedulable, false)
-    assert.ok(
-      rec.schedule_disabled_reason === 'no_credential' ||
-        /worker binary not found|runtime start failed/i.test(rec.schedule_disabled_reason || ''),
-    )
+    assert.equal(rec.schedule_disabled_reason, 'runtime_start_failed')
     assert.equal(rec.proxy?.url, before.proxy?.url)
     assert.notEqual(rec.fingerprint?.device_id, before.fingerprint?.device_id)
     assert.equal(fs.existsSync(path.join(home, 'credentials.json')), false)

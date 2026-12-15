@@ -1,0 +1,67 @@
+; The two ordered domains are a signed integer rowid and a database-ordered
+; text key. Model the latter by rank. Keys are unique and the range does
+; not change during traversal. A first page is unbounded, subsequent pages
+; use a strict lower bound. Counts describe a prefix of the remaining keys.
+(set-logic QF_LIA)
+(declare-const key Int)
+(declare-const cursor Int)
+(declare-const last Int)
+(declare-const remaining Int)
+(declare-const first Bool)
+(declare-const inside Bool)
+(assert (and (>= remaining 0) (or first (> last cursor))))
+(define-fun eligible () Bool (and inside (or first (> key cursor))))
+(define-fun taken () Bool (and eligible (<= key last)))
+(define-fun next () Bool (and inside (> key last)))
+(define-fun page () Int (ite (< remaining 2000) remaining 2000))
+(define-fun left () Int (- remaining page))
+
+(echo "01 The first read includes every in-range key regardless of sign")
+(push)
+(assert (and first inside (not eligible)))
+(check-sat)
+(pop)
+
+(echo "02 No selected key can be selected again")
+(push)
+(assert (and taken next))
+(check-sat)
+(pop)
+
+(echo "03 The page and its suffix cover exactly the current eligible keys")
+(push)
+(assert (distinct eligible (or taken next)))
+(check-sat)
+(pop)
+
+(echo "04 The last key on the page cannot be repeated")
+(push)
+(assert (and (= key last) next))
+(check-sat)
+(pop)
+
+(echo "05 Any nonempty page strictly reduces the remaining set")
+(push)
+(assert (and (> remaining 0) (>= left remaining)))
+(check-sat)
+(pop)
+
+(echo "06 A short page terminates without missing a key")
+(push)
+(assert (and (< page 2000) (> left 0)))
+(check-sat)
+(pop)
+
+(echo "07 A zero sentinel drops a valid first identifier")
+(push)
+(assert (and first inside (= key 0) eligible (not (> key 0))))
+(check-sat)
+(get-value (first key eligible))
+(pop)
+
+(echo "08 An input rowid may lie beyond the safe integer range")
+(push)
+(assert (and first eligible (= key 9223372036854775807) (> key 9007199254740991)))
+(check-sat)
+(get-value (key eligible))
+(pop)

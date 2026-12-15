@@ -33,6 +33,13 @@ const KEY_COLS = [
 ]
 const MODEL_COLS = ['id', 'endpoint_id', 'sort', 'upstream_name', 'alias', 'image', 'thinking_levels_json']
 
+const OWNER_ROWS = 'SELECT id, owner_user_id FROM api_endpoints WHERE id = ANY'
+
+// Unsupported PostgreSQL text values remain missing in the policy check.
+function searchableIds(ids) {
+  return ids.filter(id => id.isWellFormed() && !id.includes('\0'))
+}
+
 function bool01(v) {
   return v ? 1 : 0
 }
@@ -99,6 +106,14 @@ function rowModel(row) {
   }
 }
 
+function hydrateEndpoints(rows, keys, models) {
+  const endpoints = rows.map(row => ({ ...rowEp(row), api_key_entries: [], models: [] }))
+  const byId = new Map(endpoints.map(endpoint => [endpoint.id, endpoint]))
+  for (const row of keys) byId.get(row.endpoint_id)?.api_key_entries.push(rowKey(row))
+  for (const row of models) byId.get(row.endpoint_id)?.models.push(rowModel(row))
+  return endpoints
+}
+
 export class ApiEndpointsRepo {
   constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
@@ -132,38 +147,21 @@ export class ApiEndpointsRepo {
   listHydrated() {
     const endpoints = this._listEp.all()
     if (!endpoints.length) return []
-    const keysByEp = new Map()
-    for (const row of this._listAllKeys.all()) {
-      const key = rowKey(row)
-      let list = keysByEp.get(key.endpoint_id)
-      if (!list) {
-        list = []
-        keysByEp.set(key.endpoint_id, list)
-      }
-      list.push(key)
-    }
-    const modelsByEp = new Map()
-    for (const row of this._listAllModels.all()) {
-      const model = rowModel(row)
-      let list = modelsByEp.get(model.endpoint_id)
-      if (!list) {
-        list = []
-        modelsByEp.set(model.endpoint_id, list)
-      }
-      list.push(model)
-    }
-    return endpoints.map((row) => {
-      const ep = rowEp(row)
-      return {
-        ...ep,
-        api_key_entries: keysByEp.get(ep.id) || [],
-        models: modelsByEp.get(ep.id) || [],
-      }
-    })
+    return hydrateEndpoints(endpoints, this._listAllKeys.all(), this._listAllModels.all())
+  }
+
+  listOwnership(ids) {
+    const wanted = searchableIds(ids)
+    if (!wanted.length) return []
+    return this.db.prepare(`${OWNER_ROWS}(?::text[])`).all(wanted)
   }
 
   getHydrated(id) {
-    return this.hydrate(rowEp(this._getEp.get(id)))
+    return this.hydrate(this.getMetadata(id))
+  }
+
+  getMetadata(id) {
+    return rowEp(this._getEp.get(id))
   }
 
   getKey(id) {
@@ -299,6 +297,14 @@ export class ApiEndpointsRepo {
     return resolveRepoPgPool(this.db, this._pgPool)
   }
 
+  async listOwnershipAsync(ids) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listOwnership(ids)
+    const wanted = searchableIds(ids)
+    if (!wanted.length) return []
+    return (await pgPool.query(`${OWNER_ROWS}($1::text[])`, [wanted])).rows
+  }
+
   async listHydratedAsync() {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.listHydrated()
@@ -307,35 +313,7 @@ export class ApiEndpointsRepo {
       pgPool.query('SELECT * FROM api_endpoint_keys ORDER BY created_at, id'),
       pgPool.query('SELECT * FROM api_endpoint_models ORDER BY sort, id'),
     ])
-    if (!epRes.rows.length) return []
-    const keysByEp = new Map()
-    for (const row of keyRes.rows) {
-      const key = rowKey(row)
-      let list = keysByEp.get(key.endpoint_id)
-      if (!list) {
-        list = []
-        keysByEp.set(key.endpoint_id, list)
-      }
-      list.push(key)
-    }
-    const modelsByEp = new Map()
-    for (const row of modelRes.rows) {
-      const model = rowModel(row)
-      let list = modelsByEp.get(model.endpoint_id)
-      if (!list) {
-        list = []
-        modelsByEp.set(model.endpoint_id, list)
-      }
-      list.push(model)
-    }
-    return epRes.rows.map((row) => {
-      const ep = rowEp(row)
-      return {
-        ...ep,
-        api_key_entries: keysByEp.get(ep.id) || [],
-        models: modelsByEp.get(ep.id) || [],
-      }
-    })
+    return hydrateEndpoints(epRes.rows, keyRes.rows, modelRes.rows)
   }
 
   async hydrateAsync(ep) {

@@ -1,0 +1,46 @@
+; One pair of positions in an arbitrary nonempty page. Distinct receipt
+; IDs imply a unique ID-sorted order. The same source index picks each
+; field and its ID. Values are opaque integers, including any NULL tag.
+(set-logic QF_UFLIA)
+(declare-fun id (Int) Int)
+(declare-fun value (Int Int) Int)
+(declare-const size Int)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const field Int)
+(assert (and (>= size 2) (<= 0 a) (< a size) (<= 0 b) (< b size)
+             (distinct a b) (distinct (id a) (id b))))
+(define-fun head () Int (ite (< (id a) (id b)) a b))
+(define-fun tail () Int (ite (= head a) b a))
+(define-fun forA () Int (ite (= (id head) (id a)) (value head field) (value tail field)))
+
+(echo "01 The selected column value stays aligned with its row after ordering")
+(push)
+(assert (distinct forA (value a field)))
+(check-sat)
+(pop)
+
+(echo "02 Sorting preserves both keys exactly once")
+(push)
+(assert (or (= head tail) (and (distinct a head) (distinct a tail)) (and (distinct b head) (distinct b tail))))
+(check-sat)
+(pop)
+
+(echo "03 Both column positions remain within the page")
+(push)
+(assert (or (< head 0) (< tail 0) (>= head size) (>= tail size)))
+(check-sat)
+(pop)
+
+(echo "04 The two IDs appear in strictly ascending order")
+(push)
+(assert (>= (id head) (id tail)))
+(check-sat)
+(pop)
+
+(echo "05 Sorting only the ID column can swap the recorded values")
+(push)
+(assert (and (= a 0) (= b 1) (= (id a) 2) (= (id b) 1) (= field 1) (distinct (value a field) (value head field))))
+(check-sat)
+(get-value (a b (id a) (id b) (value a field) (value head field)))
+(pop)

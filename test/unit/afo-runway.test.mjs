@@ -113,6 +113,7 @@ function makeHarness({
   }
 
   const startCalls = []
+  const destroyCalls = []
   const geminiOwners = new Map()
   const geminiOwnersRepo = {
     getOwner: (id) => geminiOwners.get(id) ?? null,
@@ -158,6 +159,11 @@ function makeHarness({
     startSlotReady: async (vm, _root, opts) => {
       startCalls.push({ vmId: vm.id, kernel: vm.kernel, runtime: vm.runtime?.type, opts })
       return startSlotResult
+    },
+    destroySlot: (vm, root) => {
+      assert.equal(root, project)
+      destroyCalls.push(vm.id)
+      return { ok: true, action: 'absent' }
     },
     ...(callGeminiHost ? { callGeminiHost } : {}),
     requireAuth(req) {
@@ -227,6 +233,7 @@ function makeHarness({
     geminiMockStore,
     proxyPool,
     startCalls,
+    destroyCalls,
     callIntegration,
     callPanel,
     cleanup() {
@@ -472,6 +479,7 @@ test('AFO integration VM lifecycle: crag-debian13 KVM default, CRAG seat bind, p
     assert.ok(h.supplierTagStore.get('vm', vm1.id))
     const deleted = await h.callIntegration('DELETE', `/api/integration/v1/vms/${vm1.id}`)
     assert.equal(deleted.status, 200, JSON.stringify(deleted.body))
+    assert.deepEqual(h.destroyCalls, [vm1.id])
     assert.equal(h.supplierTagStore.get('vm', vm1.id), null)
   } finally {
     h.cleanup()

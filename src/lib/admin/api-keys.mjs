@@ -20,7 +20,7 @@ import {
   normalizeMultiTierKeyConfig,
 } from './key-scope.mjs'
 import { normalizeKeyAllowedModels, parseKeyAllowedModels } from './key-models.mjs'
-import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
+import { labelVmPools, labelVmPoolsAsync } from '../db/repos/vm-pools-repo.mjs'
 import crypto from 'node:crypto'
 import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen, resolveStoreDb, withTransaction } from '../db/database.mjs'
 import { ApiKeysRepo } from '../db/repos/api-keys-repo.mjs'
@@ -29,6 +29,7 @@ import { maybeEncrypt, maybeDecrypt } from '../db/secure.mjs'
 import { calculateCost, normalizeUsage } from './pricing.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
+import { RPM_WINDOW_MS, RpmBuckets } from '../core/rpm-window.mjs'
 import { ErrorType, makeError } from '../core/errors.mjs'
 
 const KEY_PREFIX = 'sk-vm-'
@@ -38,7 +39,6 @@ const DEFAULT_USAGE_FLUSH_BATCH_SIZE = 200
 const DEFAULT_USAGE_FLUSH_MAX_BATCHES_PER_TICK = 16
 const USAGE_FLUSH_ERROR_LOG_THROTTLE_MS = 30_000
 const DEFAULT_MAX_KEY_SNAPSHOTS = 4_096
-const RPM_BUCKET_PRUNE_THRESHOLD = 1_024
 // USD spend windows open on the first spend recorded by ApiKeysRepo.
 const RATE_WINDOWS = [
   { name: '5h', limit: 'rate_limit_5h', usage: 'usage_5h', start: 'window_5h_start', ms: 5 * 3600_000 },
@@ -93,6 +93,39 @@ function limitView(limit, used) {
     used: money(used),
     remaining: limit > 0 ? money(Math.max(0, limit - used)) : null,
     exceeded: limit > 0 && used >= limit,
+  }
+}
+
+function rpmLimitError(limit, current, resetMs, retryAfter) {
+  return {
+    ok: false,
+    code: 'api_key_rate_limit',
+    message: `API key rate limit exceeded (${limit}/min)`,
+    status: 429,
+    limit_type: 'rpm',
+    current,
+    limit,
+    remaining: 0,
+    reset_at: resetMs == null ? null : new Date(resetMs).toISOString(),
+    retry_after: retryAfter,
+    detail: { rpm: limit, current },
+  }
+}
+
+function concurrencyLimitError(scope, limit, current) {
+  const key = scope === 'key'
+  return {
+    ok: false,
+    code: key ? 'api_key_concurrency_limit' : 'user_concurrency_limit',
+    message: `${key ? 'API key' : 'User'} concurrency limit (${limit})`,
+    status: 429,
+    limit_type: key ? 'key_concurrency' : 'user_concurrency',
+    current,
+    limit,
+    remaining: 0,
+    reset_at: null,
+    retry_after: 1,
+    detail: { inflight: current, max: limit },
   }
 }
 
@@ -236,7 +269,7 @@ export class ApiKeyStore {
     this.userInflight = new Map() // userId → count (O(1), replaces repo.list() full scan)
     this.inflightOwner = new Map() // keyId → userId
     this._redisSlots = new Map() // keyId → Array<{ reqToken, userId, hasKeySlot, hasUserSlot }>
-    this.rpmBuckets = new Map() // id → number[] timestamps ms
+    this.rpmBuckets = new RpmBuckets()
     this.users = new UsersRepo(this.db, repoOpts)
     // A sibling Rust writer tracks unacknowledged deltas in its own process. Claiming
     // those from Node persists the usage but leaves that writer's overlay outstanding.
@@ -267,28 +300,6 @@ export class ApiKeyStore {
       if (oldest !== undefined) this._keySnapshots.delete(oldest)
     }
     this._keySnapshots.set(id, rec)
-  }
-
-  _pruneExpiredRpmBuckets(now = Date.now()) {
-    const cutoff = now - 60_000
-    for (const [id, arr] of this.rpmBuckets) {
-      if (!arr || arr.length === 0 || arr[arr.length - 1] <= cutoff) {
-        this.rpmBuckets.delete(id)
-      }
-    }
-  }
-
-  _recordRpmTimestamp(id, now) {
-    if (this.rpmBuckets.size >= RPM_BUCKET_PRUNE_THRESHOLD) {
-      this._pruneExpiredRpmBuckets(now)
-    }
-    let arr = this.rpmBuckets.get(id)
-    if (!arr) {
-      arr = [now]
-      this.rpmBuckets.set(id, arr)
-    } else {
-      arr.push(now)
-    }
   }
 
   _prepareBatchUpdate() {
@@ -543,34 +554,19 @@ export class ApiKeyStore {
   }
 
   list({ reveal = false } = {}) {
-    const names = new Map()
-    try {
-      for (const pool of new VmPoolsRepo(this.db).list()) names.set(pool.id, pool.name)
-    } catch {
-      // A database opened before migration 034 still lists keys.
-    }
-    return this.repo.list().map((raw) => {
-      const k = this._overlayDbRecord(raw)
-      const v = publicKeyView(k, { reveal })
-      v.inflight = this.inflight.get(k.id) || 0
-      if (v.vm_pool_id) v.vm_pool_name = names.get(v.vm_pool_id) || null
-      return v
-    })
+    return labelVmPools(this.db, this._listViews(this.repo.list(), reveal))
   }
 
   async listAsync({ reveal = false } = {}) {
-    const pgPool = this._resolvePgPool()
-    const [rawList, pools] = await Promise.all([
-      this.repo.listAsync(),
-      new VmPoolsRepo(this.db, pgPool ? { pgPool } : undefined).listAsync().catch(() => []),
-    ])
-    const names = new Map()
-    for (const pool of pools) names.set(pool.id, pool.name)
+    const views = this._listViews(await this.repo.listAsync(), reveal)
+    return labelVmPoolsAsync(this.db, views, this._pgPool)
+  }
+
+  _listViews(rawList, reveal) {
     return rawList.map((raw) => {
       const k = this._overlayDbRecord(raw)
       const v = publicKeyView(k, { reveal })
       v.inflight = this.inflight.get(k.id) || 0
-      if (v.vm_pool_id) v.vm_pool_name = names.get(v.vm_pool_id) || null
       return v
     })
   }
@@ -991,23 +987,23 @@ export class ApiKeyStore {
   }
 
   _rpmState(id, now = Date.now()) {
-    const windowMs = 60_000
-    let arr = this.rpmBuckets.get(id)
-    if (!arr || arr.length === 0) {
-      if (arr) this.rpmBuckets.delete(id)
-      return { count: 0, timestamps: [] }
-    }
-    arr = arr.filter((t) => now - t < windowMs)
-    if (arr.length === 0) {
-      this.rpmBuckets.delete(id)
-    } else {
-      this.rpmBuckets.set(id, arr)
-    }
-    return { count: arr.length, timestamps: arr }
+    const window = this.rpmBuckets.read(id, now)
+    return { count: window?.length || 0, timestamps: window ? window.times.slice(window.start) : [] }
   }
 
   _rpmCount(id, now = Date.now()) {
-    return this._rpmState(id, now).count
+    return this.rpmBuckets.read(id, now)?.length || 0
+  }
+
+  _localRpmLimit(rec, now) {
+    const window = this.rpmBuckets.read(rec.id, now)
+    if (!window || window.length < rec.rpm) return null
+    const resetMs = (window.at(Math.max(0, window.length - rec.rpm)) ?? now) + RPM_WINDOW_MS
+    return rpmLimitError(rec.rpm, window.length, resetMs, Math.max(1, Math.ceil((resetMs - now) / 1000)))
+  }
+
+  _recordRpmTimestamp(id, now) {
+    this.rpmBuckets.record(id, now)
   }
 
   _checkStaticAndQuotaLimits(rec, now = Date.now()) {
@@ -1129,42 +1125,12 @@ export class ApiKeyStore {
     const baseGate = this._checkStaticAndQuotaLimits(effective, now)
     if (!baseGate.ok) return baseGate
     if (effective.rpm > 0) {
-      const { count: n, timestamps } = this._rpmState(effective.id, now)
-      if (n >= effective.rpm) {
-        const blockingTs = timestamps[Math.max(0, timestamps.length - effective.rpm)]
-        const resetMs = blockingTs != null ? blockingTs + 60_000 : now + 60_000
-        const resetAt = new Date(resetMs).toISOString()
-        const retryAfter = Math.max(1, Math.ceil((resetMs - now) / 1000))
-        return {
-          ok: false,
-          code: 'api_key_rate_limit',
-          message: `API key rate limit exceeded (${effective.rpm}/min)`,
-          status: 429,
-          limit_type: 'rpm',
-          current: n,
-          limit: effective.rpm,
-          remaining: 0,
-          reset_at: resetAt,
-          retry_after: retryAfter,
-          detail: { rpm: effective.rpm, current: n },
-        }
-      }
+      const error = this._localRpmLimit(effective, now)
+      if (error) return error
     }
     const inflight = this.inflight.get(effective.id) || 0
     if (effective.max_concurrency > 0 && inflight >= effective.max_concurrency) {
-      return {
-        ok: false,
-        code: 'api_key_concurrency_limit',
-        message: `API key concurrency limit (${effective.max_concurrency})`,
-        status: 429,
-        limit_type: 'key_concurrency',
-        current: inflight,
-        limit: effective.max_concurrency,
-        remaining: 0,
-        reset_at: null,
-        retry_after: 1,
-        detail: { inflight, max: effective.max_concurrency },
-      }
+      return concurrencyLimitError('key', effective.max_concurrency, inflight)
     }
     // The user-level cap counts inflight requests across all of the owner's keys.
     // The operator (admin) is never capped: its traffic is the platform's own.
@@ -1173,19 +1139,7 @@ export class ApiKeyStore {
       if (cap > 0) {
         const total = this._userInflight(effective.user_id)
         if (total >= cap) {
-          return {
-            ok: false,
-            code: 'user_concurrency_limit',
-            message: `User concurrency limit (${cap})`,
-            status: 429,
-            limit_type: 'user_concurrency',
-            current: total,
-            limit: cap,
-            remaining: 0,
-            reset_at: null,
-            retry_after: 1,
-            detail: { inflight: total, max: cap },
-          }
+          return concurrencyLimitError('user', cap, total)
         }
       }
     }
@@ -1203,64 +1157,21 @@ export class ApiKeyStore {
 
     if (effective.rpm > 0) {
       if (useRedis) {
-        const n = await cache.concurrency.getRpmCount('key', effective.id, 60)
-        if (n >= effective.rpm) {
-          const resetMs = (Math.floor(Math.floor(now / 1000) / 60) + 1) * 60_000
-          const retryAfter = Math.max(1, Math.ceil((resetMs - now) / 1000))
-          return {
-            ok: false,
-            code: 'api_key_rate_limit',
-            message: `API key rate limit exceeded (${effective.rpm}/min)`,
-            status: 429,
-            limit_type: 'rpm',
-            current: n,
-            limit: effective.rpm,
-            remaining: 0,
-            reset_at: new Date(resetMs).toISOString(),
-            retry_after: retryAfter,
-            detail: { rpm: effective.rpm, current: n },
-          }
+        const count = await cache.concurrency.getRpmCount('key', effective.id, 60)
+        if (count >= effective.rpm) {
+          const resetMs = (Math.floor(now / RPM_WINDOW_MS) + 1) * RPM_WINDOW_MS
+          return rpmLimitError(effective.rpm, count, resetMs, Math.max(1, Math.ceil((resetMs - now) / 1000)))
         }
       } else {
-        const { count: n, timestamps } = this._rpmState(effective.id, now)
-        if (n >= effective.rpm) {
-          const blockingTs = timestamps[Math.max(0, timestamps.length - effective.rpm)]
-          const resetMs = blockingTs != null ? blockingTs + 60_000 : now + 60_000
-          const resetAt = new Date(resetMs).toISOString()
-          const retryAfter = Math.max(1, Math.ceil((resetMs - now) / 1000))
-          return {
-            ok: false,
-            code: 'api_key_rate_limit',
-            message: `API key rate limit exceeded (${effective.rpm}/min)`,
-            status: 429,
-            limit_type: 'rpm',
-            current: n,
-            limit: effective.rpm,
-            remaining: 0,
-            reset_at: resetAt,
-            retry_after: retryAfter,
-            detail: { rpm: effective.rpm, current: n },
-          }
-        }
+        const error = this._localRpmLimit(effective, now)
+        if (error) return error
       }
     }
 
     if (effective.max_concurrency > 0) {
       const inflight = useRedis ? await cache.concurrency.countKey(effective.id) : this.inflight.get(effective.id) || 0
       if (inflight >= effective.max_concurrency) {
-        return {
-          ok: false,
-          code: 'api_key_concurrency_limit',
-          message: `API key concurrency limit (${effective.max_concurrency})`,
-          status: 429,
-          limit_type: 'key_concurrency',
-          current: inflight,
-          limit: effective.max_concurrency,
-          remaining: 0,
-          reset_at: null,
-          retry_after: 1,
-          detail: { inflight, max: effective.max_concurrency },
-        }
+        return concurrencyLimitError('key', effective.max_concurrency, inflight)
       }
     }
 
@@ -1271,19 +1182,7 @@ export class ApiKeyStore {
           ? await cache.concurrency.countUser(effective.user_id)
           : this._userInflight(effective.user_id)
         if (total >= cap) {
-          return {
-            ok: false,
-            code: 'user_concurrency_limit',
-            message: `User concurrency limit (${cap})`,
-            status: 429,
-            limit_type: 'user_concurrency',
-            current: total,
-            limit: cap,
-            remaining: 0,
-            reset_at: null,
-            retry_after: 1,
-            detail: { inflight: total, max: cap },
-          }
+          return concurrencyLimitError('user', cap, total)
         }
       }
     }
@@ -1378,9 +1277,7 @@ export class ApiKeyStore {
     }
   }
 
-  acquire(rec, now = Date.now()) {
-    const gate = this.canAccept(rec, now)
-    if (!gate.ok) return gate
+  _recordAcquisition(rec, now) {
     const id = rec.id
     this.inflight.set(id, (this.inflight.get(id) || 0) + 1)
     if (rec.user_id) {
@@ -1388,6 +1285,12 @@ export class ApiKeyStore {
       this.userInflight.set(rec.user_id, (this.userInflight.get(rec.user_id) || 0) + 1)
     }
     this._recordRpmTimestamp(id, now)
+  }
+
+  acquire(rec, now = Date.now()) {
+    const gate = this.canAccept(rec, now)
+    if (!gate.ok) return gate
+    this._recordAcquisition(rec, now)
     return { ok: true }
   }
 
@@ -1411,19 +1314,7 @@ export class ApiKeyStore {
     if (effective.rpm > 0) {
       const rpmRes = await conc.checkAndIncrRpm('key', id, effective.rpm, 60)
       if (!rpmRes.allowed) {
-        return {
-          ok: false,
-          code: 'api_key_rate_limit',
-          message: `API key rate limit exceeded (${effective.rpm}/min)`,
-          status: 429,
-          limit_type: 'rpm',
-          current: rpmRes.current,
-          limit: effective.rpm,
-          remaining: 0,
-          reset_at: rpmRes.resetAt ? new Date(rpmRes.resetAt).toISOString() : null,
-          retry_after: rpmRes.retryAfterSec || 1,
-          detail: { rpm: effective.rpm, current: rpmRes.current },
-        }
+        return rpmLimitError(effective.rpm, rpmRes.current, rpmRes.resetAt || null, rpmRes.retryAfterSec || 1)
       }
     }
 
@@ -1435,19 +1326,7 @@ export class ApiKeyStore {
       const acquired = await conc.acquireKey(id, reqToken, effective.max_concurrency)
       if (!acquired) {
         const current = await conc.countKey(id)
-        return {
-          ok: false,
-          code: 'api_key_concurrency_limit',
-          message: `API key concurrency limit (${effective.max_concurrency})`,
-          status: 429,
-          limit_type: 'key_concurrency',
-          current: Math.max(current, effective.max_concurrency),
-          limit: effective.max_concurrency,
-          remaining: 0,
-          reset_at: null,
-          retry_after: 1,
-          detail: { inflight: Math.max(current, effective.max_concurrency), max: effective.max_concurrency },
-        }
+        return concurrencyLimitError('key', effective.max_concurrency, Math.max(current, effective.max_concurrency))
       }
       hasKeySlot = true
     }
@@ -1461,30 +1340,13 @@ export class ApiKeyStore {
             await conc.releaseKey(id, reqToken).catch(() => {})
           }
           const total = await conc.countUser(effective.user_id)
-          return {
-            ok: false,
-            code: 'user_concurrency_limit',
-            message: `User concurrency limit (${cap})`,
-            status: 429,
-            limit_type: 'user_concurrency',
-            current: Math.max(total, cap),
-            limit: cap,
-            remaining: 0,
-            reset_at: null,
-            retry_after: 1,
-            detail: { inflight: Math.max(total, cap), max: cap },
-          }
+          return concurrencyLimitError('user', cap, Math.max(total, cap))
         }
         hasUserSlot = true
       }
     }
 
-    this.inflight.set(id, (this.inflight.get(id) || 0) + 1)
-    if (effective.user_id) {
-      this.inflightOwner.set(id, effective.user_id)
-      this.userInflight.set(effective.user_id, (this.userInflight.get(effective.user_id) || 0) + 1)
-    }
-    this._recordRpmTimestamp(id, now)
+    this._recordAcquisition(effective, now)
 
     if (hasKeySlot || hasUserSlot) {
       let slots = this._redisSlots.get(id)

@@ -5,6 +5,7 @@ import type {
   ReactElement,
 } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import fc from 'fast-check'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OnboardFlow } from '@/features/import/onboard-flow'
@@ -204,14 +205,18 @@ function render(surface: Surface) {
   )
 }
 
-function click(label: string) {
+function button(label: string) {
   const props = controls.buttons.find(
     (button) =>
       renderToStaticMarkup(<>{button.children}</>).replace(/<[^>]*>/g, '') ===
       label
   )
   expect(props, label).toBeDefined()
-  props!.onClick!({} as never)
+  return props!
+}
+
+function click(label: string) {
+  button(label).onClick!({} as never)
 }
 
 beforeEach(() => {
@@ -241,11 +246,11 @@ describe('Claude credential entry surfaces', () => {
         render(surface)
       }
       click('OAuth')
-      let html = render(surface)
-      expect(html).toContain('使用随 CRAG 发布的原生 Claude Code 授权')
+      render(surface)
+      expect(button('生成授权链接')['aria-expanded']).toBe(false)
       expect(controls.terminal).not.toHaveBeenCalled()
-      click('Cookie')
-      html = render(surface)
+      click('Cookie / Token')
+      let html = render(surface)
       expect(html).toContain('sessionKey / access token')
       expect(html).not.toContain('浏览器登录')
       click('授权链接')
@@ -276,7 +281,11 @@ describe('Claude credential entry surfaces', () => {
       html = render(surface)
       expect(controls.terminal).toHaveBeenCalledExactlyOnceWith(vm)
       expect(controls.api).toHaveBeenCalledTimes(manualCalls)
-      expect(html).toContain('等待原生 CC 输出链接…')
+      const linkInput = html.match(
+        /<input\b[^>]*\bid="native-auth-url"[^>]*>/
+      )?.[0]
+      expect(linkInput).toContain('value=""')
+      expect(html).toContain('aria-label="原生 Claude Code 交互终端"')
       expect(html).toContain('授权码或回调链接')
       expect(html).not.toContain('浏览器登录')
       expect(
@@ -284,4 +293,63 @@ describe('Claude credential entry surfaces', () => {
       ).toBe(false)
     }
   )
+
+  it('fork 4d25d28c2d and c225457932 keep selection passive and open only the requested panel', async () => {
+    const methods = fc.constantFrom(
+      'Cookie / Token',
+      '授权链接',
+      'Claude Code 授权'
+    )
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom<Surface>('import', 'detail', 'reauth'),
+        fc.array(methods, { minLength: 1, maxLength: 6 }),
+        fc.boolean(),
+        async (surface, selections, native) => {
+          client.clear()
+          controls.hooks = []
+          controls.selectSlot = null
+          controls.api.mockClear()
+          controls.terminal.mockClear()
+          controls.committed.mockClear()
+          render(surface)
+          if (surface === 'import') {
+            controls.selectSlot!(vm.id)
+            render(surface)
+          }
+          click('OAuth')
+          render(surface)
+          for (const label of [
+            ...selections,
+            native ? 'Claude Code 授权' : '授权链接',
+          ]) {
+            click(label)
+            const html = render(surface)
+            expect(html).not.toContain('浏览器登录')
+            expect(controls.api).not.toHaveBeenCalled()
+            expect(controls.terminal).not.toHaveBeenCalled()
+          }
+          click('生成授权链接')
+          await new Promise((resolve) => setTimeout(resolve, 0))
+          const html = render(surface)
+          expect(controls.terminal).toHaveBeenCalledTimes(native ? 1 : 0)
+          expect(controls.api).toHaveBeenCalledTimes(native ? 0 : 1)
+          expect(html.includes('完整授权码（含 # 后半段）')).toBe(!native)
+          expect(html.includes('aria-label="原生 Claude Code 交互终端"')).toBe(
+            native
+          )
+          expect(controls.committed).not.toHaveBeenCalled()
+        }
+      ),
+      {
+        seed: 1251544,
+        numRuns: 18,
+        examples: [
+          ['detail', ['Claude Code 授权', 'Cookie / Token'], false],
+          ['import', ['授权链接', 'Claude Code 授权'], true],
+          ['reauth', ['Cookie / Token', '授权链接'], true],
+        ],
+      }
+    )
+  })
 })

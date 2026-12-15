@@ -1,20 +1,23 @@
 #!/usr/bin/env node
 /**
  * Offline Codex admission benchmark. Imports the real handler from --root and
- * substitutes only the kernel/config boundary; no Docker, network or account.
+ * substitutes the kernel/config boundary. Set VM2API_TEST_PG_URL to a disposable
+ * local PostgreSQL 18 server and KIN_SCHEDULER_BIN to the local v2 scheduler. No Docker, external requests or real accounts.
  *
  * node scripts/benchmark-codex-admission.mjs --root . --slots 21 --pool limited --clients 50
  * Defaults: 21/60 slots x healthy/limited x 2/50 clients; five warm-up rounds
  * (20 requests each) and five measured rounds (100 requests each), 200 ms hop.
+ * --runtime-store activates the PostgreSQL quota store used at server startup.
+ * The default retains file persistence for comparisons with earlier runs.
  * A fresh child per case avoids sharing scheduler/cache state across cases.
  */
 import assert from 'node:assert/strict'
+import { benchmarkDatabase, median, observeSlotFiles } from './benchmark-helpers.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { syncBuiltinESMExports } from 'node:module'
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -31,7 +34,7 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 if (args.has('help')) {
   console.log(
-    'Options: --root DIR --slots 21,60 --pool healthy,limited --clients 2,50 --requests 100 --warmup 5 --warmup-requests 20 --rounds 5 --hop-ms 200 --per-slot N --output FILE',
+    'Options: --root DIR --slots 21,60 --pool healthy,limited --clients 2,50 --requests 100 --warmup 5 --warmup-requests 20 --rounds 5 --hop-ms 200 --per-slot N --runtime-store --output FILE',
   )
   process.exit(0)
 }
@@ -45,7 +48,9 @@ const list = (key, fallback) =>
     .split(',')
     .map((value) => value.trim())
 const root = path.resolve(String(args.get('root') ?? fileURLToPath(new URL('../', import.meta.url))))
+if (args.has('runtime-store')) assert.equal(args.get('runtime-store'), true, '--runtime-store takes no value')
 const config = {
+  ...(args.has('runtime-store') && { runtime_store: 'postgres' }),
   requests: integer('requests', 100),
   warmup_rounds: integer('warmup', 5, 0),
   warmup_requests: integer('warmup-requests', 20),
@@ -55,11 +60,6 @@ const config = {
   network_requests: 0,
 }
 const rounded = (value) => Math.round(value * 1000) / 1000
-const median = (values) => {
-  const sorted = [...values].sort((a, b) => a - b)
-  const middle = Math.floor(sorted.length / 2)
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
-}
 const percentile = (values, p) => {
   const sorted = [...values].sort((a, b) => a - b)
   return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] ?? 0
@@ -85,6 +85,7 @@ if (!args.has('child')) {
           '--clients',
           String(clients),
         ]
+        if (config.runtime_store) childArgs.push('--runtime-store')
         for (const key of ['requests', 'warmup', 'warmup-requests', 'rounds', 'hop-ms', 'per-slot']) {
           if (args.has(key)) childArgs.push(`--${key}`, String(args.get(key)))
         }
@@ -187,24 +188,17 @@ if (!args.has('child')) {
       }),
     )
   }
-  // Count only synthetic slot-file I/O, excluding module loading and the report.
-  const names = ['readFileSync', 'statSync', 'readdirSync', 'existsSync', 'writeFileSync', 'renameSync']
-  const counters = Object.fromEntries(names.map((name) => [name, 0]))
-  const originalFs = new Map()
-  for (const name of names) {
-    const original = fs[name]
-    originalFs.set(name, original)
-    fs[name] = function counted(...values) {
-      const file = values[0] instanceof URL ? fileURLToPath(values[0]) : String(values[0] ?? '')
-      if (file === vmDir || file.startsWith(vmDir + path.sep)) counters[name]++
-      return original.apply(this, values)
-    }
-  }
-  syncBuiltinESMExports()
+  const counters = Object.create(null)
+  const unwatch = observeSlotFiles(vmDir, (name) => counters[name]++)
+  const names = unwatch.names
+  for (const name of names) counters[name] = 0
   const load = (relative) => import(pathToFileURL(path.join(root, relative)).href)
   const { handleCodexProtocol } = await load('src/lib/protocol/handle-codex.mjs')
   const { resetOpenAIAccountRuntime } = await load('src/lib/pool/openai-account-runtime.mjs')
-  const { openDatabase, closeDatabase } = await load('src/lib/db/database.mjs')
+  let database
+  let schedulerRuntime
+  let runtimeStore
+  const persistedIds = config.runtime_store ? new Set() : null
   const routing = {
     pool: { fallback_wait_timeout_ms: 60_000 },
     codex: { quota: { limit_5h: 0.9, limit_7d: 1 } },
@@ -234,6 +228,7 @@ if (!args.has('child')) {
       assert.ok(slotIds.has(exec.vmId), 'only a synthetic slot may reach the kernel')
       assert.ok(!restrictedIds.has(exec.vmId), 'quota-restricted slots must never be admitted')
       selectedIds.add(exec.vmId)
+      persistedIds?.add(exec.vmId)
       for (const frame of frames) {
         await sleep(config.hop_ms / frames.length)
         await onEvent(`data: ${JSON.stringify(frame)}`)
@@ -292,6 +287,7 @@ if (!args.has('child')) {
       },
       routing,
       projectRoot: fixture,
+      schedulerRuntime,
       ops: {
         ...ops,
         ensureCodexKernel: async (...values) => {
@@ -376,7 +372,38 @@ if (!args.has('child')) {
     }
   }
   try {
-    openDatabase({ dbPath: ':memory:' })
+    database = await benchmarkDatabase(root, 'admission_bench', true)
+    if (config.runtime_store) {
+      assert.ok(database.pgPool, '--runtime-store requires an isolated PostgreSQL fixture')
+      const { CodexRuntimeStore, setActiveCodexRuntimeStore } = await load('src/lib/pool/codex-runtime-store.mjs')
+      runtimeStore = new CodexRuntimeStore({ db: database.db, pgPool: database.pgPool })
+      setActiveCodexRuntimeStore(runtimeStore)
+      const hydrated = await runtimeStore.hydrateAndBackfill(fixture)
+      assert.equal(hydrated.backfilled, slots)
+      assert.ok(runtimeStore.shouldBypassVmJsonHotWrite())
+    }
+    if (database.pgPool) {
+      const { createSchedulerRuntime } = await load('src/lib/scheduler/scheduler-runtime.mjs')
+      const { listVms, schedulerVmReaders } = await load('src/lib/vm/vm-registry.mjs')
+      const runDir = path.join(fixture, 'run')
+      schedulerRuntime = createSchedulerRuntime({
+        codexRuntimeStore: runtimeStore,
+        cfg: { paths: { data: fixture, project: fixture } },
+        ...(schedulerVmReaders
+          ? schedulerVmReaders(fixture, () => routing)
+          : { getVms: () => listVms(fixture, routing, { reconcileCodexQuota: true }) }),
+        getRoutingConfig: () => routing,
+        telemetryIntervalMs: 0,
+        clientOptions: {
+          binPath: process.env.KIN_SCHEDULER_BIN,
+          socketPath: path.join(runDir, 'scheduler.sock'),
+          tokenPath: path.join(runDir, 'scheduler.token'),
+          capFile: path.join(runDir, 'scheduler.cap.json'),
+          manageProcess: true,
+        },
+      })
+      await schedulerRuntime.start({ waitMs: 5000, startLoops: false })
+    }
     for (let index = 0; index < config.warmup_rounds; index++) await run(config.warmup_requests)
     const rounds = []
     for (let index = 0; index < config.measured_rounds; index++) rounds.push(await measure(config.requests))
@@ -400,15 +427,53 @@ if (!args.has('child')) {
     summary.fs_per_completed = Object.fromEntries(
       names.map((name) => [name, rounded(median(rounds.map((round) => round.fs_per_completed[name])))]),
     )
+    let persistence
+    if (runtimeStore) {
+      // The final flush is outside the request timer. Verify the actual database,
+      // not just the in-process cache, before reporting successful completions.
+      await runtimeStore.flush()
+      const stats = runtimeStore.stats()
+      assert.equal(stats.flush_errors, 0)
+      assert.equal(stats.dirty_count, 0)
+      const { listAllCodexRuntimeAsync } = await load('src/lib/db/repos/codex-runtime-repo.mjs')
+      const records = await listAllCodexRuntimeAsync(database.pgPool)
+      assert.equal(records.size, slots)
+      for (const id of restrictedIds) assert.equal(records.get(id)?.used_7d_pct, 100)
+      for (const id of persistedIds) {
+        assert.equal(records.get(id)?.used_5h_pct, 12)
+        assert.equal(records.get(id)?.used_7d_pct, 20)
+      }
+      assert.ok(persistedIds.size > 0 && stats.flushed_rows >= persistedIds.size)
+      persistence = {
+        engine: stats.engine,
+        checked_slots: persistedIds.size,
+        restricted_slots: restrictedIds.size,
+        flushed_rows: stats.flushed_rows,
+        flush_errors: stats.flush_errors,
+        dirty_count: stats.dirty_count,
+        avoided_vm_writes: stats.hot_vm_json_writes_avoided,
+      }
+    }
     console.log(
-      `BENCHMARK_CASE=${JSON.stringify({ slots, pool, clients, per_slot: perSlot, restricted_slots: restrictedIds.size, config, rounds, summary })}`,
+      `BENCHMARK_CASE=${JSON.stringify({ slots, pool, clients, per_slot: perSlot, restricted_slots: restrictedIds.size, config, rounds, summary, persistence })}`,
     )
   } finally {
-    closeDatabase()
-    for (const [name, original] of originalFs) fs[name] = original
-    syncBuiltinESMExports()
-    assert.equal(path.dirname(path.resolve(fixture)), tempRoot)
-    assert.ok(path.basename(fixture).startsWith('vm2api-codex-bench-'))
-    fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    unwatch()
+    try {
+      try {
+        await schedulerRuntime?.shutdown({ drain: false, stopProcess: true })
+      } finally {
+        try {
+          await runtimeStore?.close()
+        } finally {
+          await database?.close()
+        }
+      }
+    } finally {
+      assert.equal(path.dirname(fs.realpathSync(fixture)), tempRoot)
+      assert.equal(fs.realpathSync(fixture), fixture)
+      assert.ok(path.basename(fixture).startsWith('vm2api-codex-bench-'))
+      fs.rmSync(fixture, { recursive: true, maxRetries: 10, retryDelay: 100 })
+    }
   }
 }

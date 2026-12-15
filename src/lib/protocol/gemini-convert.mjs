@@ -7220,50 +7220,5 @@ export function createGeminiProtocolStreamEncoder(
   }
 }
 
-/** Convenience helper: split incremental raw bytes into complete SSE frames. */
-export function createSseFrameSplitter(onFrame) {
-  const decoder = new TextDecoder('utf-8')
-  let buffer = ''
-  const drain = () => {
-    while (true) {
-      const lf = buffer.indexOf('\n\n')
-      const crlf = buffer.indexOf('\r\n\r\n')
-      let boundary = -1
-      let width = 0
-      if (crlf >= 0 && (lf < 0 || crlf < lf)) {
-        boundary = crlf
-        width = 4
-      } else if (lf >= 0) {
-        boundary = lf
-        width = 2
-      } else {
-        break
-      }
-      const frame = buffer.slice(0, boundary + width)
-      buffer = buffer.slice(boundary + width)
-      onFrame(frame)
-    }
-  }
-  return {
-    push(chunk) {
-      if (typeof chunk === 'string') {
-        buffer += chunk
-      } else if (chunk != null) {
-        const bytes = ArrayBuffer.isView(chunk)
-          ? chunk
-          : chunk instanceof ArrayBuffer
-            ? new Uint8Array(chunk)
-            : Buffer.from(chunk)
-        buffer += decoder.decode(bytes, { stream: true })
-      }
-      drain()
-    },
-    flush() {
-      buffer += decoder.decode()
-      drain()
-      const rem = buffer.trim()
-      buffer = ''
-      if (rem) onFrame(`${rem}\n\n`)
-    },
-  }
-}
+/** Split incremental raw bytes into complete SSE frames. */
+export { createSseFrameSplitter } from './sse-framing.mjs'

@@ -3,19 +3,16 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { createFrozenSqliteDatabase } from '../../scripts/seed-mock-sqlite.mjs'
+import { migrateSqliteToPostgres } from '../../scripts/migrate-sqlite-to-pg.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 
-function fixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-account-api-log-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'logs.db') })
-  t.after(() => {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
+async function fixture(t) {
+  const { db, close } = await openTestDatabase({ prefix: 'account_source' })
+  t.after(close)
   db.exec(`
     INSERT INTO vms (id, name, vm_json) VALUES ('slot-a', 'Slot A', '{}'), ('slot-b', 'Slot B', '{}');
     INSERT INTO api_endpoints (id, name, base_url, kind, created_at, updated_at)
@@ -25,7 +22,7 @@ function fixture(t) {
     VALUES ('ek-a', 'ep-a', 'sk-fixture-a', 'slot-a', 'account-a', '2026-01-01'),
            ('ek-b', 'ep-b', 'sk-fixture-b', 'slot-b', 'account-b', '2026-01-01');
   `)
-  return { db, logs: new UsageLogsRepo(db), attempts: new RequestAttemptsRepo(db), view: new UsageLogsView(db) }
+  return { db, logs: new UsageLogsRepo(db), attempts: new RequestAttemptsRepo(db, { forceSyncWrite: true }), view: new UsageLogsView(db) }
 }
 
 function summary(logs, requestId, at, extra = {}) {
@@ -68,8 +65,8 @@ function attempt(db, attempts, { requestId, attemptNo = 1, source = 'a', at, ...
     .run(at, at, requestId, attemptNo)
 }
 
-test('account API source and official rejection survive local key deletion in logs and attempt chains', (t) => {
-  const { db, logs, attempts, view } = fixture(t)
+test('account API source and official rejection survive local key deletion in logs and attempt chains', async (t) => {
+  const { db, logs, attempts, view } = await fixture(t)
   attempt(db, attempts, {
     requestId: 'rejected',
     at: '2026-11-03T03:00:00.000Z',
@@ -105,8 +102,8 @@ test('account API source and official rejection survive local key deletion in lo
   assert.equal(row.providerChain[0].sourceVmId, 'slot-a')
 })
 
-test('failover counts a rejected A and successful B once each, with cost only on the final source', (t) => {
-  const { db, logs, attempts, view } = fixture(t)
+test('failover counts a rejected A and successful B once each, with cost only on the final source', async (t) => {
+  const { db, logs, attempts, view } = await fixture(t)
   attempt(db, attempts, {
     requestId: 'switch',
     at: '2026-11-03T04:00:00.000Z',
@@ -135,8 +132,8 @@ test('failover counts a rejected A and successful B once each, with cost only on
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM usage_logs').get().n, 1)
 })
 
-test('account totals bridge old single-hop logs and new attempts without mixing a replacement account', (t) => {
-  const { db, logs, attempts } = fixture(t)
+test('account totals bridge old single-hop logs and new attempts without mixing a replacement account', async (t) => {
+  const { db, logs, attempts } = await fixture(t)
   summary(logs, 'old-key', '2026-11-03T02:00:00.000Z', { input_tokens: 2, total_cost: 0.01 })
   attempt(db, attempts, { requestId: 'new-key', at: '2026-11-03T05:00:00.000Z' })
   summary(logs, 'new-key', '2026-11-03T05:00:00.500Z', { input_tokens: 3, total_cost: 0.02 })
@@ -156,8 +153,8 @@ test('account totals bridge old single-hop logs and new attempts without mixing 
   assert.equal(stat.last_used_at, '2026-11-03T05:00:00.000Z')
 })
 
-test('unpriced usage stays unknown while a priced zero and a rejected attempt are not marked unpriced', (t) => {
-  const { db, logs, attempts } = fixture(t)
+test('unpriced usage stays unknown while a priced zero and a rejected attempt are not marked unpriced', async (t) => {
+  const { db, logs, attempts } = await fixture(t)
   summary(logs, 'unpriced', '2026-11-03T02:00:00.000Z', { input_tokens: 10, total_cost: null, price_source: 'unpriced' })
   attempt(db, attempts, {
     requestId: 'refused', source: 'b', at: '2026-11-03T03:00:00.000Z',
@@ -179,8 +176,8 @@ test('unpriced usage stays unknown while a priced zero and a rejected attempt ar
   assert.equal(stats.get('account-b').today_requests, 2)
 })
 
-test('today uses the requested reporting timezone and last use includes older attempts', (t) => {
-  const { db, logs, attempts } = fixture(t)
+test('today uses the requested reporting timezone and last use includes older attempts', async (t) => {
+  const { db, logs, attempts } = await fixture(t)
   attempt(db, attempts, { requestId: 'before-midnight', at: '2026-11-02T15:59:59.000Z' })
   summary(logs, 'before-midnight', '2026-11-02T15:59:59.500Z', { total_cost: 0.01 })
   attempt(db, attempts, { requestId: 'after-midnight', at: '2026-11-02T16:00:01.000Z' })
@@ -195,48 +192,41 @@ test('today uses the requested reporting timezone and last use includes older at
   assert.equal(local.last_used_at, '2026-11-02T16:00:01.000Z')
 })
 
-test('migration backfills only a surviving upstream key association, never a current slot guess', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-account-api-migration-'))
-  const migrationsDir = path.join(dir, 'before-sources')
-  fs.mkdirSync(migrationsDir)
-  const actualMigrations = fileURLToPath(new URL('../../src/lib/db/migrations/', import.meta.url))
-  for (const file of fs.readdirSync(actualMigrations)) {
-    if (/^\d+.*\.sql$/.test(file) && Number(file.slice(0, 3)) <= 50)
-      fs.copyFileSync(path.join(actualMigrations, file), path.join(migrationsDir, file))
+test('SQLite migration retains attributed usage after key deletion and never guesses a replacement slot owner', async (t) => {
+  const { db, schemaUrl, close } = await openTestDatabase({ prefix: 'account_source_import' })
+  t.after(close)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-account-source-import-'))
+  t.after(() => fs.rmSync(dir, { recursive: true }))
+  const sqlitePath = path.join(dir, 'source.db')
+  const sqlite = createFrozenSqliteDatabase(sqlitePath)
+  try {
+    // An eligible SQLite source has already passed version 051. Known and unknown
+    // historical identities must survive the cutover, including a reused VM ID.
+    sqlite.exec(`
+      INSERT INTO vms (id, name, vm_json) VALUES ('slot-a', 'Current occupant', '{}');
+      INSERT INTO accounts (id, vm_id, email, name) VALUES ('new-account', 'slot-a', 'new@example.test', 'Current');
+      INSERT INTO usage_logs (id, request_id, created_at, account_id, final_account_id, via, source_account_id, source_vm_id, source_email)
+      VALUES ('log-kept','kept','2026-11-03T01:00:00.000Z','old-key','old-key','api-kernel','original','slot-a','a@example.test'),
+             ('log-gone','gone','2026-11-03T02:00:00.000Z','gone-key','gone-key','api-kernel',NULL,NULL,NULL);
+      INSERT INTO request_attempts (request_id,attempt_no,account_id,started_at,source_account_id,source_vm_id,source_email)
+      VALUES ('kept',1,'old-key','2026-11-03T01:00:00.000Z','original','slot-a','a@example.test'),
+             ('gone',1,'gone-key','2026-11-03T02:00:00.000Z',NULL,NULL,NULL);
+    `)
+  } finally {
+    sqlite.close()
   }
-  const dbPath = path.join(dir, 'logs.db')
-  let db = createDatabase({ dbPath, migrationsDir })
-  t.after(() => {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
-  db.exec(`
-    INSERT INTO vms (id, name, vm_json) VALUES ('slot-a', 'Current occupant', '{}');
-    INSERT INTO accounts (id, vm_id, email, name)
-    VALUES ('slot-a', 'slot-a', 'other-now@example.test', 'Current account');
-    INSERT INTO api_endpoints (id, name, base_url, kind, created_at, updated_at)
-    VALUES ('ep-a', 'OpenAI API · a@example.test', 'https://api.openai.com', 'openai', '2026-01-01', '2026-01-01');
-    INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, source_vm_id, source_account_id, created_at)
-    VALUES ('ek-kept', 'ep-a', 'sk-fixture-kept', 'slot-a', 'chatgpt-account-a', '2026-01-01');
-    INSERT INTO usage_logs (id, request_id, created_at, account_id, final_account_id, via)
-    VALUES ('log-kept', 'kept', '2026-11-03T01:00:00Z', 'ek-kept', 'ek-kept', 'api-kernel'),
-           ('log-gone', 'gone', '2026-11-03T02:00:00Z', 'ek-deleted', 'ek-deleted', 'api-kernel');
-    INSERT INTO request_attempts (request_id, attempt_no, account_id, started_at)
-    VALUES ('kept', 1, 'ek-kept', '2026-11-03T01:00:00Z'), ('gone', 1, 'ek-deleted', '2026-11-03T02:00:00Z');
-  `)
-  db.close()
-  db = createDatabase({ dbPath })
+  const migrated = await migrateSqliteToPostgres({ sqlitePath, pgUrl: schemaUrl, verify: true })
+  assert.equal(migrated.ok, true)
   const logs = new UsageLogsRepo(db)
   const attempts = new RequestAttemptsRepo(db)
-  assert.equal(logs.getByRequestId('kept').source_account_id, 'chatgpt-account-a')
+  assert.equal(logs.getByRequestId('kept').source_account_id, 'original')
   assert.equal(logs.getByRequestId('kept').source_vm_id, 'slot-a')
   assert.equal(logs.getByRequestId('kept').source_email, 'a@example.test')
-  assert.equal(attempts.list('kept')[0].source_account_id, 'chatgpt-account-a')
+  assert.equal(attempts.list('kept')[0].source_account_id, 'original')
   assert.equal(attempts.list('kept')[0].source_email, 'a@example.test')
   assert.equal(logs.getByRequestId('gone').source_account_id, null)
   assert.equal(attempts.list('gone')[0].source_account_id, null)
-  db.exec("DELETE FROM api_endpoint_keys WHERE id = 'ek-kept'; DELETE FROM api_endpoints WHERE id = 'ep-a'")
-  const row = new UsageLogsView(db).listBatch({ source_account_id: 'chatgpt-account-a', include_muted: true }).logs[0]
+  const row = new UsageLogsView(db).listBatch({ source_account_id: 'original', include_muted: true }).logs[0]
   assert.equal(row.sourceEmail, 'a@example.test')
   assert.equal(row.providerName, 'a@example.test')
   assert.equal(row.providerChain[0].sourceEmail, 'a@example.test')

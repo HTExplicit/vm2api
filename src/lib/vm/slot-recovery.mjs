@@ -596,6 +596,8 @@ export async function powerOnSlot({
       } else if (by !== 'migration') applyClearUnschedulable(record, { by: 'credential_present' })
       deriveScheduleFields(record)
       const next = { status: 'running' }
+      // A successful power cycle may deliberately keep status running throughout.
+      if (isCodexVm(record) && record.status === 'running') next.startup_intent_id = randomUUID()
       if (runtime) {
         const currentRuntime = record.runtime || {}
         next.runtime = { ...runtime }
@@ -836,10 +838,12 @@ export async function reviveDownSlots({
       logger.warn(`[slot-revive] ${vm.id} inspect failed: ${error?.message || error}`)
       continue
     }
-    if (state.running) continue
+    // An operator may have taken the slot during inspection or while a probe drained.
+    if (state.running || watchdog?.isHeld?.(vm.id)) continue
     const holdOwner = `slot-revive:${randomUUID()}`
-    await watchdog?.hold?.(vm.id, holdOwner)
     try {
+      await watchdog?.hold?.(vm.id, holdOwner)
+      if (watchdog?.hasOtherHold?.(vm.id, holdOwner)) continue
       const result = await powerOn(vm.id)
       revived.push({ id: vm.id, ok: !!result?.ok, code: result?.code || null })
       if (result?.ok)

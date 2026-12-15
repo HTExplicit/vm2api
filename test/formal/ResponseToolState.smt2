@@ -1,0 +1,53 @@
+; The gateway concatenates a fixed tool kind and domain with an opaque nonempty
+; identifier. Slot numbers here denote entries already bound by earlier events.
+; Arguments are sequences of UTF-16 code units, as in JavaScript startsWith/slice.
+(set-logic ALL)
+(define-fun kind ((custom Bool)) String (ite custom "custom_tool_call:" "function_call:"))
+(define-fun key ((custom Bool) (domain String) (id String)) String (str.++ (kind custom) domain ":" id))
+(declare-const a String)
+(declare-const b String)
+(declare-const i Int)
+(declare-const custom Bool)
+(assert (and (distinct a "") (distinct b "") (>= i 0)))
+
+(echo "01 Item IDs and output positions cannot collide, including numeric-looking item IDs")
+(push)(assert (= (key custom "item" a) (key custom "index" (str.from_int i))))(check-sat)(pop)
+(echo "02 Item IDs and call IDs occupy disjoint domains, even if they contain separators")
+(push)(assert (= (key custom "item" a) (key custom "call" b)))(check-sat)(pop)
+(echo "03 A function and a custom tool cannot bind the same typed call key")
+(push)(assert (= (key true "call" a) (key false "call" b)))(check-sat)(pop)
+(echo "04 Distinct IDs within a domain stay distinct")
+(push)(assert (distinct a b))(assert (= (key custom "item" a) (key custom "item" b)))(check-sat)(pop)
+(echo "05 The old untyped string key can merge an item ID with an unrelated output position")
+(push)(assert (= i 1))(assert (= a (str.from_int i)))(check-sat)(get-value (i a))(pop)
+
+; Direct and legacy denote matching identities of this kind. -1 is absent.
+; A positional candidate is eligible only when its known call/item IDs agree.
+(declare-const direct Int)(declare-const legacy Int)(declare-const position Int)
+(declare-const acceptLegacy Bool)(declare-const acceptPosition Bool)
+(assert (and (>= direct (- 1)) (>= legacy (- 1)) (>= position (- 1))))
+(define-fun choose () Int (ite (>= direct 0) direct
+  (ite (and (>= legacy 0) acceptLegacy) legacy (ite acceptPosition position (- 1)))))
+(echo "06 A direct identity wins over a different positional candidate")
+(push)(assert (and (>= direct 0) (distinct direct position) (distinct choose direct)))(check-sat)(pop)
+(echo "07 A matching legacy identity wins even when a shifted position is occupied")
+(push)(assert (and (= direct (- 1)) (>= legacy 0) acceptLegacy (>= position 0) (distinct position legacy)
+                   (distinct choose legacy)))(check-sat)(pop)
+(echo "08 Without a matching identity, a conflicting position cannot bind a slot")
+(push)(assert (and (= direct (- 1)) (not acceptLegacy) (not acceptPosition) (>= choose 0)))(check-sat)(pop)
+(echo "09 Trying a position first and checking compatibility just once can lose a known legacy identity")
+(push)(assert (and (= direct (- 1)) (= legacy 0) (= position 1) acceptLegacy (not acceptPosition)))
+(define-fun old-candidate () Int (ite (>= position 0) position legacy))
+(assert (distinct (ite (ite (= old-candidate position) acceptPosition acceptLegacy) old-candidate (- 1)) choose))
+(check-sat)(get-value (legacy position choose))(pop)
+
+(define-sort Units () (Seq (_ BitVec 16)))
+(declare-const prefix Units)(declare-const full Units)
+(define-fun suffix () Units (seq.extract full (seq.len prefix) (- (seq.len full) (seq.len prefix))))
+(echo "10 Emitting only the missing suffix reconstructs every compatible full argument")
+(push)(assert (seq.prefixof prefix full))(assert (distinct (seq.++ prefix suffix) full))(check-sat)(pop)
+(echo "11 Replaying the same done snapshot emits zero code units")
+(push)(assert (= prefix full))(assert (> (seq.len suffix) 0))(check-sat)(pop)
+(echo "12 Appending the entire final snapshot can duplicate an already delivered prefix")
+(push)(assert (= prefix (seq.unit #x0078)))(assert (= full (seq.++ prefix (seq.unit #x0079))))
+(assert (distinct (seq.++ prefix full) full))(check-sat)(get-value (prefix full))(pop)

@@ -4,20 +4,21 @@ import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { extractPelicanHtml } from './output'
 import { PelicanPreview } from './preview'
-import type { PelicanBatch, PelicanItem } from './types'
+import { PELICAN_STATUS, type PelicanBatch, type PelicanItem } from './types'
 
-const STATUS = {
-  queued: { label: '未发送', color: 'text-muted-foreground' },
-  running: { label: '生成中', color: 'text-primary' },
-  success: { label: '已完成', color: 'text-[color:var(--status-ok)]' },
-  error: { label: '失败', color: 'text-[color:var(--status-bad)]' },
-  cancelled: { label: '未发送', color: 'text-muted-foreground' },
-  interrupted: { label: '结果未知', color: 'text-[color:var(--status-warn)]' },
-} as const
+const statusMessage: Record<PelicanItem['status'], string> = {
+  queued: '旧记录尚未发送',
+  running: '正在生成完整动画…',
+  cancelled: '本项尚未发送，可单独重试',
+  interrupted: '刷新或离开页面时尚未取得结果，请确认后重试',
+  error: '生成失败，可单独重试',
+  success: '回复中没有可预览的 HTML 或 SVG，请查看源码',
+}
 
 export type PelicanView = {
   batch: PelicanBatch
   item: PelicanItem
+  html: string | null
   tab: 'preview' | 'source'
 }
 
@@ -38,22 +39,10 @@ export function PelicanResultCard({
     () => extractPelicanHtml(item.result?.text || ''),
     [item.result?.text]
   )
-  const state = STATUS[item.status]
+  const state = PELICAN_STATUS[item.status]
   const canRetry = ['error', 'cancelled', 'interrupted'].includes(item.status)
   const tokens = item.result?.usage?.output_tokens
-  const message =
-    item.result?.error?.message ||
-    (item.status === 'queued'
-      ? '旧记录尚未发送'
-      : item.status === 'running'
-        ? '正在生成完整动画…'
-        : item.status === 'cancelled'
-          ? '本项尚未发送，可单独重试'
-          : item.status === 'interrupted'
-            ? '刷新或离开页面时尚未取得结果，请确认后重试'
-            : item.status === 'error'
-              ? '生成失败，可单独重试'
-              : '回复中没有可预览的 HTML 或 SVG，请查看源码')
+  const message = item.result?.error?.message || statusMessage[item.status]
 
   return (
     <article className='min-w-0 overflow-hidden rounded-xl border bg-card'>
@@ -136,7 +125,7 @@ export function PelicanResultCard({
             disabled={!item.result?.text}
             aria-label={`查看 ${item.email || item.vmName} 的源码`}
             title='查看源码'
-            onClick={() => onView({ batch, item, tab: 'source' })}
+            onClick={() => onView({ batch, item, html, tab: 'source' })}
           >
             <Code2 className='size-3.5' aria-hidden />
           </Button>
@@ -148,7 +137,7 @@ export function PelicanResultCard({
             disabled={!html}
             aria-label={`放大 ${item.email || item.vmName} 的动画`}
             title='放大预览'
-            onClick={() => onView({ batch, item, tab: 'preview' })}
+            onClick={() => onView({ batch, item, html, tab: 'preview' })}
           >
             <Expand className='size-3.5' aria-hidden />
           </Button>

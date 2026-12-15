@@ -143,8 +143,8 @@ function normalizeStringListField(
       return normalizeStringListField(parsed, { code, invalidMessage, pattern, invalidItemMessage, maxItems })
     }
     const parts = trimmed
-          .split(',')
-          .map((t) => t.trim())
+      .split(',')
+      .map((t) => t.trim())
       .filter(Boolean)
     return normalizeStringListField(parts, { code, invalidMessage, pattern, invalidItemMessage, maxItems })
   }
@@ -1162,25 +1162,29 @@ function httpStatusForPoolError(err) {
  */
 export function enrichApiKeyViewsWithPools(db, keys, rawById = null) {
   if (!db || !Array.isArray(keys) || !keys.length) return keys
-  let poolsById = new Map()
-  let bindingsByKey = new Map()
+  let poolsById, bindingsByKey
   try {
-    const repo = new SchedulerPoolsRepo(db)
-    for (const p of repo.list()) poolsById.set(p.id, p)
-    for (const b of repo.listAllBindings()) {
-      const list = bindingsByKey.get(b.api_key_id) || []
-      list.push(b)
-      bindingsByKey.set(b.api_key_id, list)
-    }
+    // Bindings and names share a snapshot. Include unbound defaults for legacy rows.
+    const defaults = keys.map((k) => rawById?.get?.(k.id)?.default_pool_id || k.vm_pool_id).filter(Boolean)
+    const rows = db.prepare(`
+      SELECT b.api_key_id, b.pool_id, b.is_default, p.name
+      FROM api_key_pool_bindings b LEFT JOIN scheduler_pools p ON p.id = b.pool_id
+      WHERE b.api_key_id IN (SELECT value FROM json_each(?))
+      UNION ALL
+      SELECT NULL, id, 0, name FROM scheduler_pools WHERE id IN (SELECT value FROM json_each(?))
+      ORDER BY api_key_id, is_default DESC, pool_id
+    `).all(JSON.stringify(keys.map((k) => k.id)), JSON.stringify([...new Set(defaults)]))
+    poolsById = new Map(rows.map((row) => [row.pool_id, row]))
+    bindingsByKey = Map.groupBy(rows, (row) => row.api_key_id)
   } catch {
     return keys
   }
 
   return keys.map((item) => {
     const raw = rawById?.get?.(item.id) || null
-    const bindings = bindingsByKey.get(item.id) || []
+    const bindings = item.id == null ? [] : bindingsByKey.get(item.id) || []
     const allowed_pool_ids = bindings.map((b) => b.pool_id)
-    const defaultFromBinding = bindings.find((b) => b.is_default)?.pool_id || null
+    const defaultFromBinding = bindings.find((b) => Number(b.is_default))?.pool_id || null
     const default_pool_id =
       (raw?.default_pool_id ? String(raw.default_pool_id) : null) ||
       defaultFromBinding ||
@@ -2299,7 +2303,7 @@ export function createSchedulerPoolsHandler({
               name: liveCtx.epById.get(parsed.node_id)?.name || parsed.node_id,
               slot_code: null,
               email: null,
-          }
+            }
           }
           return { name: parsed.node_id, slot_code: slotIdent?.slot_code || null, email: slotIdent?.email || null }
         }

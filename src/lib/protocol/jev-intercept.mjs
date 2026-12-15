@@ -3594,8 +3594,8 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
   const cacheOverride = cfg?.cache || null
   const config = normalizeJevConfig(cfg)
   const prepared = prepareInterceptText(text, {
-      stripReminders: config.strip_reminders,
-      expandBase64: config.expand_base64,
+    stripReminders: config.strip_reminders,
+    expandBase64: config.expand_base64,
   })
   if (!config.enabled || !prepared) return { action: 'pass', reason: 'skip' }
   if (config.prescreen?.enabled) {
@@ -3605,7 +3605,7 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
       fetchImpl,
       now,
       cacheOverride,
-  )
+    )
   }
   const document = sliceJevState(prepared, config.max_state_chars)
   if (!config.base_url || !document) return { action: 'pass', reason: 'skip' }

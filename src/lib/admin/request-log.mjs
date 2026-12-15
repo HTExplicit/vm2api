@@ -25,22 +25,19 @@ import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { readDashboardRollupStateAsync } from '../db/pg/dashboard-aggregator.mjs'
 import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
-import { UsageLogsRepo } from '../db/repos/usage-logs-repo.mjs'
+import { UsageLogsRepo, stickyWindowStats, windowStatsQueries, windowStatsResult } from '../db/repos/usage-logs-repo.mjs'
 import { enrichExportRows } from '../db/repos/usage-logs-view.mjs'
 import { listSlotIdentitiesByIdsPgAsync } from '../db/repos/slot-identities-repo.mjs'
 import {
   ERROR_PRED,
   ownerPredPg,
   PROMPT_TOKENS_SQL,
-  SLA_ERROR_PRED,
-  SLA_SUCCESS_PRED,
-  TOTAL_TOKENS_SQL,
 } from '../db/repos/usage-log-preds.mjs'
 import { cacheHitStats } from './cache-metrics.mjs'
 import { classifyRequestError, collectErrors, ingressAuthSql, resolveMutedErrorClasses } from './error-class.mjs'
 import { advisorUsageFromIterations, billingBandFromUsage, costColumnsFromUsage, normalizeUsage } from './pricing.mjs'
 import { disjointOpenaiUsage } from '../protocol/openai-usage.mjs'
-import { REASONING_EFFORTS, isStickySelectionReason, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
+import { REASONING_EFFORTS, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
 
 /** Persist the token a client actually sent — only for failed ingress auth. */
 export function presentedApiKeyForLog(token) {
@@ -76,8 +73,6 @@ const SUMMARIZE_MAX_ROLES = 256
 const SUMMARIZE_TOOLS_MAX_NODES = 4096
 const SUMMARIZE_TOOLS_EXACT_BYTES_MAX_NODES = 256
 const SUMMARIZE_TOOLS_EXACT_BYTES_MAX_TOP = 128
-const PG_PROMPT_TOKENS_SQL = PROMPT_TOKENS_SQL.replaceAll('IFNULL(', 'COALESCE(')
-const PG_TOTAL_TOKENS_SQL = TOTAL_TOKENS_SQL.replaceAll('IFNULL(', 'COALESCE(')
 const PG_INGRESS_AUTH_SQL = ingressAuthSql().replaceAll('IFNULL(', 'COALESCE(')
 const CLEANUP_INVALIDATE_NAMESPACES = [
   'stats',
@@ -1280,11 +1275,11 @@ export class RequestLogStore {
       const parentId = String(extra.merge_into_request_id).trim()
       if (parentId) {
         const continuation = {
-                request_id: ctx.request_id,
-                ts: new Date().toISOString(),
-                duration_ms,
+          request_id: ctx.request_id,
+          ts: new Date().toISOString(),
+          duration_ms,
           ...(extra.tool_continuation && typeof extra.tool_continuation === 'object' ? extra.tool_continuation : {}),
-              }
+        }
         const persistMerge = () => {
           try {
             withSavepoint(this.repo.db, 'reqlog_merge', () => {
@@ -1554,7 +1549,7 @@ export class RequestLogStore {
       this._jsonlDropped += 1
       return this._ensureJsonlDrain()
     }
-      const file = path.join(this.root, `${dayKey()}.jsonl`)
+    const file = path.join(this.root, `${dayKey()}.jsonl`)
     this._jsonlQueue.push({ file, line })
     return this._ensureJsonlDrain()
   }
@@ -1718,7 +1713,7 @@ export class RequestLogStore {
              COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
              COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
              COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
-             COALESCE(SUM(${PG_PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
+             COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
              COALESCE(SUM(input_cost), 0)::double precision AS input_cost,
              COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
              COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
@@ -1823,7 +1818,7 @@ export class RequestLogStore {
                  COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
                  COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
                  COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
-                 COALESCE(SUM(${PG_PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
+                 COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
                  COALESCE(SUM(input_cost), 0)::double precision AS input_cost,
                  COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
                  COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
@@ -1937,110 +1932,45 @@ export class RequestLogStore {
   }
 
   async _windowStatsPgAsync(pool, { since = null, until = null, owner_user_id = null } = {}) {
-    const condParts = []
-    const params = []
     const sinceIso = since ? new Date(since).toISOString() : null
     const untilIso = until ? new Date(until).toISOString() : null
     const ownerId = owner_user_id != null ? String(owner_user_id).trim() : ''
-    if (sinceIso) {
-      params.push(sinceIso)
-      condParts.push(`created_at >= $${params.length}`)
+    const bounds = (params, field, pad = 0) => {
+      const parts = []
+      const bind = (iso, offset) => params.push(offset ? new Date(Date.parse(iso) + offset).toISOString() : iso)
+      if (sinceIso) parts.push(`${field} >= $${bind(sinceIso, -pad)}`)
+      if (untilIso) parts.push(`${field} <= $${bind(untilIso, pad)}`)
+      return parts
     }
-    if (untilIso) {
-      params.push(untilIso)
-      condParts.push(`created_at <= $${params.length}`)
+    const receipts = (params, pad = 0) => {
+      const parts = bounds(params, 'created_at', pad)
+      if (ownerId) {
+        const owner = ownerPredPg(ownerId, params.length + 1)
+        parts.push(owner.sql)
+        params.push(...owner.params)
+      }
+      return parts.join(' AND ')
     }
-    if (ownerId) {
-      const own = ownerPredPg(ownerId, params.length + 1)
-      condParts.push(own.sql)
-      params.push(...own.params)
-    }
-    const where = condParts.length ? `WHERE ${condParts.join(' AND ')}` : ''
-    const errWhere = condParts.length ? `WHERE ${condParts.join(' AND ')} AND ${ERROR_PRED}` : `WHERE ${ERROR_PRED}`
-    const authWhere = condParts.length
-      ? `WHERE ${condParts.join(' AND ')} AND ${PG_INGRESS_AUTH_SQL}`
-      : `WHERE ${PG_INGRESS_AUTH_SQL}`
-
-    const attConds = []
+    const params = []
+    const scope = receipts(params)
+    const where = scope ? 'WHERE ' + scope : ''
+    const filter = where ? where + ' AND ' : 'WHERE '
+    const errWhere = filter + ERROR_PRED
+    const authWhere = filter + PG_INGRESS_AUTH_SQL
     const attParams = []
-    if (sinceIso) {
-      attParams.push(sinceIso)
-      attConds.push(`started_at >= $${attParams.length}`)
-    }
-    if (untilIso) {
-      attParams.push(untilIso)
-      attConds.push(`started_at <= $${attParams.length}`)
-    }
+    const attConds = bounds(attParams, 'started_at')
     if (ownerId) {
-      const ATTEMPT_SUBQUERY_PAD_MS = 3_600_000
-      const subParts = []
-      if (sinceIso) {
-        const paddedSince = new Date(Date.parse(sinceIso) - ATTEMPT_SUBQUERY_PAD_MS).toISOString()
-        attParams.push(paddedSince)
-        subParts.push(`created_at >= $${attParams.length}`)
-      }
-      if (untilIso) {
-        const paddedUntil = new Date(Date.parse(untilIso) + ATTEMPT_SUBQUERY_PAD_MS).toISOString()
-        attParams.push(paddedUntil)
-        subParts.push(`created_at <= $${attParams.length}`)
-      }
-      const ownAtt = ownerPredPg(ownerId, attParams.length + 1)
-      subParts.push(ownAtt.sql)
-      attParams.push(...ownAtt.params)
-      attConds.push(`request_id IN (SELECT request_id FROM usage_logs WHERE ${subParts.join(' AND ')})`)
+      // A receipt can be recorded up to an hour outside its attempt window.
+      const subquery = receipts(attParams, 3_600_000)
+      attConds.push(`request_id IN (SELECT request_id FROM usage_logs WHERE ${subquery})`)
     }
     const attWhere = attConds.length ? `WHERE ${attConds.join(' AND ')}` : ''
 
+    const sql = windowStatsQueries(where, true)
     const [countsRes, minuteRes, byModelRes, stickyRes, errorRowsRes, ingressRes] = await Promise.all([
-      pool.query(
-        `SELECT
-          COUNT(*)::bigint AS requests,
-          COALESCE(SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END), 0)::bigint AS success,
-          COALESCE(SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END), 0)::bigint AS errors,
-          COALESCE(SUM(CASE WHEN status = 429 THEN 1 ELSE 0 END), 0)::bigint AS status_429,
-          COALESCE(SUM(CASE WHEN status = 529 THEN 1 ELSE 0 END), 0)::bigint AS status_529,
-          COALESCE(SUM(CASE WHEN status = 503 THEN 1 ELSE 0 END), 0)::bigint AS status_503,
-          COALESCE(SUM(CASE WHEN stream = 1 THEN 1 ELSE 0 END), 0)::bigint AS stream_requests,
-          COALESCE(SUM(CASE WHEN first_token_ms IS NOT NULL THEN 1 ELSE 0 END), 0)::bigint AS ttft_samples,
-          COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
-          COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
-          COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-          COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
-          COALESCE(SUM(${PG_PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
-          COALESCE(SUM(total_cost), 0)::double precision AS total_cost,
-          COUNT(duration_ms)::bigint AS dur_samples,
-          AVG(duration_ms) AS dur_avg,
-          MAX(duration_ms) AS dur_max,
-          PERCENTILE_CONT(ARRAY[0.5, 0.9, 0.95, 0.99]) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_percentiles,
-          COUNT(first_token_ms)::bigint AS ttft_count,
-          AVG(first_token_ms) AS ttft_avg,
-          MAX(first_token_ms) AS ttft_max,
-          PERCENTILE_CONT(ARRAY[0.5, 0.9, 0.95, 0.99]) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_percentiles
-        FROM usage_logs ${where}`,
-        params,
-      ),
-      pool.query(
-        `SELECT SUBSTR(created_at, 1, 16) AS minute,
-                COUNT(*)::bigint AS requests,
-                COALESCE(SUM(${PG_TOTAL_TOKENS_SQL}), 0)::bigint AS tokens
-         FROM usage_logs ${where}
-         GROUP BY 1
-         ORDER BY 1 ASC`,
-        params,
-      ),
-      pool.query(
-        `SELECT COALESCE(NULLIF(upstream_model, ''), NULLIF(model, ''), '—') AS model,
-                COUNT(*)::bigint AS requests,
-                COALESCE(SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END), 0)::bigint AS errors,
-                COALESCE(SUM(CASE WHEN first_token_ms IS NOT NULL THEN 1 ELSE 0 END), 0)::bigint AS ttft_samples,
-                CAST(AVG(first_token_ms) AS INTEGER) AS avg_first_token_ms,
-                CAST(AVG(duration_ms) AS INTEGER) AS avg_duration_ms
-         FROM usage_logs ${where}
-         GROUP BY 1
-         ORDER BY requests DESC
-         LIMIT 12`,
-        params,
-      ),
+      pool.query(sql.counts, params),
+      pool.query(sql.rates, params),
+      pool.query(sql.byModel, params),
       pool
         .query(`SELECT selection_reason, COUNT(*)::bigint AS n FROM request_attempts ${attWhere} GROUP BY 1`, attParams)
         .catch(() => ({ rows: [] })),
@@ -2070,37 +2000,6 @@ export class RequestLogStore {
     ])
 
     const counts = countsRes?.rows?.[0] || {}
-    const requests = Number(counts.requests || 0)
-    const success = Number(counts.success || 0)
-    const errors = Number(counts.errors || 0)
-    const inputTokens = Number(counts.input_tokens || 0)
-    const outputTokens = Number(counts.output_tokens || 0)
-    const cacheRead = Number(counts.cache_read_tokens || 0)
-    const cacheWrite = Number(counts.cache_creation_tokens || 0)
-    const cache = cacheHitStats({
-      input_tokens: inputTokens,
-      cache_read_tokens: cacheRead,
-      cache_creation_tokens: cacheWrite,
-      prompt_tokens: Number(counts.prompt_tokens || 0),
-    })
-    const tokens = inputTokens + outputTokens + cacheRead + cacheWrite
-
-    const startMs = sinceIso ? Date.parse(sinceIso) : null
-    const endMs = untilIso ? Date.parse(untilIso) : Date.now()
-    const windowSeconds =
-      Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(1, (endMs - startMs) / 1000) : Math.max(1, requests)
-
-    const minuteRows = minuteRes?.rows || []
-    let peakReq = 0
-    let peakTok = 0
-    for (const r of minuteRows) {
-      const rq = Number(r.requests || 0)
-      const tk = Number(r.tokens || 0)
-      if (rq > peakReq) peakReq = rq
-      if (tk > peakTok) peakTok = tk
-    }
-    const lastMinute = minuteRows.length ? minuteRows[minuteRows.length - 1] : null
-
     const roundOrNull = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v)))
     const extractPercentiles = (arr, p50, p90, p95, p99) => {
       if (Array.isArray(arr)) return [arr[0], arr[1], arr[2], arr[3]]
@@ -2127,14 +2026,6 @@ export class RequestLogStore {
       }
     }
 
-    let selections = 0
-    let hits = 0
-    for (const row of stickyRes?.rows || []) {
-      const n = Number(row.n || 0)
-      selections += n
-      if (isStickySelectionReason(row.selection_reason)) hits += n
-    }
-
     const ingressHits = (ingressRes?.rows || []).map((row) => ({
       api_key_presented: row.api_key_presented || '',
       ip: row.ip || '',
@@ -2152,37 +2043,12 @@ export class RequestLogStore {
       }
     }
 
-    return {
+    return windowStatsResult({
       since: sinceIso,
-      until: untilIso || new Date().toISOString(),
-      window_seconds: Math.round(windowSeconds),
-      requests,
-      success,
-      errors,
-      sla: requests ? success / requests : 1,
-      error_rate: requests ? errors / requests : 0,
-      status_429: Number(counts.status_429 || 0),
-      status_529: Number(counts.status_529 || 0),
-      status_503: Number(counts.status_503 || 0),
-      stream_requests: Number(counts.stream_requests || 0),
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      cache_read_tokens: cacheRead,
-      cache_creation_tokens: cacheWrite,
-      prompt_tokens: cache.prompt_tokens,
-      cache_hit_rate: cache.cache_hit_rate,
-      sticky: { selections, hits, rate: selections > 0 ? hits / selections : null },
-      total_cost: Number(counts.total_cost || 0),
-      qps: {
-        current: lastMinute ? Number(lastMinute.requests || 0) / 60 : 0,
-        peak: peakReq / 60,
-        avg: requests / windowSeconds,
-      },
-      tps: {
-        current: lastMinute ? Number(lastMinute.tokens || 0) / 60 : 0,
-        peak: peakTok / 60,
-        avg: tokens / windowSeconds,
-      },
+      until: untilIso,
+      counts,
+      minute: minuteRes?.rows?.[0],
+      sticky: stickyWindowStats(stickyRes?.rows || []),
       duration: buildLatency(
         counts.dur_samples,
         counts.dur_avg,
@@ -2195,19 +2061,12 @@ export class RequestLogStore {
         counts.ttft_max,
         extractPercentiles(counts.ttft_percentiles, counts.ttft_p50, counts.ttft_p90, counts.ttft_p95, counts.ttft_p99),
       ),
-      by_model: (byModelRes?.rows || []).map((r) => ({
-        model: r.model,
-        requests: Number(r.requests || 0),
-        errors: Number(r.errors || 0),
-        ttft_samples: Number(r.ttft_samples || 0),
-        avg_first_token_ms: r.avg_first_token_ms == null ? null : Number(r.avg_first_token_ms),
-        avg_duration_ms: r.avg_duration_ms == null ? null : Number(r.avg_duration_ms),
-      })),
-      error_collection: {
+      byModel: byModelRes?.rows || [],
+      errors: {
         ...collectErrors(errorRows, { slotMap: errorSlotMap }),
         ingress_hits: ingressHits,
       },
-    }
+    })
   }
 
   /**
@@ -2496,7 +2355,7 @@ export function logsToJsonl(items = []) {
  * - otherwise (handler threw or exited without ending an open response), aborts
  *   live tracking via `requestLog.abort(logCtx)`.
  */
-export function bindResponseLogPersistence(res, fn, { requestLog = null, logCtx = null } = {}) {
+export function bindResponseLogPersistence(res, fn, { requestLog = null, logCtx = null, onAbort = null } = {}) {
   let settled = false
   let finishBound = false
   let closeBound = false
@@ -2561,16 +2420,11 @@ export function bindResponseLogPersistence(res, fn, { requestLog = null, logCtx 
 
   const settleOnExit = ({ threw = false } = {}) => {
     if (settled) return 'settled'
-    if (threw) {
-      detachListeners()
-      if (logCtx && !logCtx._liveSettled) requestLog?.abort?.(logCtx)
-      return 'aborted'
-    }
-    if (res?.destroyed || res?.closed || res?.writableFinished) {
+    if (!threw && (res?.destroyed || res?.closed || res?.writableFinished)) {
       persist()
       return 'persisted'
     }
-    if (res?.writableEnded) {
+    if (!threw && res?.writableEnded) {
       if (!hasFinishHook) {
         persist()
         return 'persisted'
@@ -2578,7 +2432,15 @@ export function bindResponseLogPersistence(res, fn, { requestLog = null, logCtx 
       armCloseFallback()
       return 'armed'
     }
-    if (logCtx && !logCtx._liveSettled) requestLog?.abort?.(logCtx)
+    // Some adapters expose only finish events, with no writable-state fields.
+    if (!threw && hasFinishHook && res?.writableEnded == null) return 'armed'
+    settled = true
+    detachListeners()
+    try {
+      if (logCtx && !logCtx._liveSettled) requestLog?.abort?.(logCtx)
+    } finally {
+      onAbort?.()
+    }
     return 'aborted'
   }
 

@@ -11,7 +11,8 @@ import http from 'node:http'
 import { Readable } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import { inferenceWebsocketEnabled } from './codex-route.mjs'
-import { codexTextInput, mergeCompletedResponseItems } from './codex-convert.mjs'
+import { createUtf8ChunkDecoder, createUtf8LineReader } from './sse-framing.mjs'
+import { codexTextInput, mergeCompletedResponseItems, recordCompletedResponseItem } from './codex-convert.mjs'
 import { SiwcResponsesSocket } from '../transport/siwc-websocket.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, inboundBodyLimit } from '../core/config.mjs'
 import { keyScopeFromRequest, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
@@ -70,39 +71,44 @@ export function responsesWsErrorFrame({
   return event
 }
 
-export function decodeResponseCreate(payload) {
-  let value
+const INVALID_FRAME_JSON = Symbol('invalid frame JSON')
+
+function parseFrame(payload) {
   try {
-    value = JSON.parse(payload)
+    return JSON.parse(payload)
   } catch {
-    return {
-      ok: false,
-      error: responsesWsErrorFrame({
-        code: 'invalid_json',
-        message: 'response.create frame must be valid JSON',
-      }),
-    }
+    return INVALID_FRAME_JSON
+  }
+}
+
+function frameError(value, type) {
+  if (value === INVALID_FRAME_JSON) {
+    return responsesWsErrorFrame({ code: 'invalid_json', message: type + ' frame must be valid JSON' })
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return {
-      ok: false,
-      error: responsesWsErrorFrame({
-        code: 'invalid_value',
-        message: 'response.create frame must be a JSON object',
-        param: 'type',
-      }),
-    }
+    return responsesWsErrorFrame({
+      code: 'invalid_value',
+      message: type + ' frame must be a JSON object',
+      param: 'type',
+    })
   }
-  if (value.type !== 'response.create') {
-    return {
-      ok: false,
-      error: responsesWsErrorFrame({
-        code: 'invalid_value',
-        message: 'unsupported Responses WebSocket message type',
-        param: 'type',
-      }),
-    }
+  if (value.type !== type) {
+    return responsesWsErrorFrame({
+      code: 'invalid_value',
+      message: 'unsupported Responses WebSocket message type',
+      param: 'type',
+    })
   }
+  return null
+}
+
+export function decodeResponseCreate(payload) {
+  return decodeCreateFrame(parseFrame(payload))
+}
+
+function decodeCreateFrame(value) {
+  const error = frameError(value, 'response.create')
+  if (error) return { ok: false, error }
   if (Object.prototype.hasOwnProperty.call(value, 'stream') && value.stream !== true) {
     return {
       ok: false,
@@ -125,57 +131,14 @@ export function interruptTargetResponseId(value = {}) {
 }
 
 export function decodeResponseInterrupt(payload) {
-  let value
-  if (typeof payload === 'string') {
-    try {
-      value = JSON.parse(payload)
-    } catch {
-      return {
-        ok: false,
-        error: responsesWsErrorFrame({
-          code: 'invalid_json',
-          message: 'response.interrupt frame must be valid JSON',
-        }),
-      }
-    }
-  } else {
-    value = payload
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return {
-      ok: false,
-      error: responsesWsErrorFrame({
-        code: 'invalid_value',
-        message: 'response.interrupt frame must be a JSON object',
-        param: 'type',
-      }),
-    }
-  }
-  if (value.type !== 'response.interrupt') {
-    return {
-      ok: false,
-      error: responsesWsErrorFrame({
-        code: 'invalid_value',
-        message: 'unsupported Responses WebSocket message type',
-        param: 'type',
-      }),
-    }
-  }
-  return { ok: true, value }
+  const value = typeof payload === 'string' ? parseFrame(payload) : payload
+  const error = frameError(value, 'response.interrupt')
+  return error ? { ok: false, error } : { ok: true, value }
 }
 
 export function parseResponsesWsClientMessage(raw) {
-  let value
-  try {
-    value = JSON.parse(raw)
-  } catch {
-    return { kind: 'queue' }
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'queue' }
-  if (value.type !== 'response.interrupt') return { kind: 'queue' }
-  const decoded = decodeResponseInterrupt(value)
-  if (!decoded.ok) return { kind: 'interrupt_error', error: decoded.error }
-  return { kind: 'interrupt', value: decoded.value }
+  const value = parseFrame(raw)
+  return value?.type === 'response.interrupt' ? { kind: 'interrupt', value } : { kind: 'queue' }
 }
 
 export function responseInterruptAcceptedFrame(value = {}) {
@@ -203,60 +166,41 @@ const UPGRADE_SCOPED_SESSION_HEADERS = Object.freeze([
 
 const INHERITED_RESPONSE_CONFIG_KEYS = Object.freeze(['instructions', 'tools', 'tool_choice', 'parallel_tool_calls', 'reasoning'])
 
+function selectedFields(source, keys, normalize) {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null
+  let fields = null
+  for (const key of keys) {
+    const value = normalize ? normalize(source[key]) : source[key]
+    if (value !== undefined) (fields ??= {})[key] = value
+  }
+  return fields
+}
+
+function sessionText(raw) {
+  if (typeof raw === 'string') return raw.trim() || undefined
+}
+
 function frameBodySessionFields(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null
-  let out = null
-  for (const key of CALLER_SESSION_BODY_KEYS) {
-    const raw = body[key]
-    if (typeof raw === 'string' && raw.trim()) {
-      if (!out) out = {}
-      out[key] = raw.trim()
-    }
-  }
-  const meta = body.client_metadata
-  if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
-    let clientMetaOut = null
-    for (const key of CLIENT_METADATA_SESSION_KEYS) {
-      const raw = meta[key]
-      if (typeof raw === 'string' && raw.trim()) {
-        if (!clientMetaOut) clientMetaOut = {}
-        clientMetaOut[key] = raw.trim()
-      }
-    }
-    if (clientMetaOut) {
-      if (!out) out = {}
-      out.client_metadata = clientMetaOut
-    }
-  }
-  return out
+  const fields = selectedFields(body, CALLER_SESSION_BODY_KEYS, sessionText)
+  const meta = selectedFields(body?.client_metadata, CLIENT_METADATA_SESSION_KEYS, sessionText)
+  return meta ? { ...fields, client_metadata: meta } : fields
 }
 
 function frameBodySessionId(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return ''
   for (const key of CALLER_SESSION_BODY_KEYS) {
-    const raw = body[key]
-    if (typeof raw === 'string' && raw.trim()) return raw.trim()
+    const id = sessionText(body[key])
+    if (id) return id
   }
   const meta = body.client_metadata
   if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
     for (const key of CLIENT_METADATA_SESSION_KEYS) {
-      const raw = meta[key]
-      if (typeof raw === 'string' && raw.trim()) return raw.trim()
+      const id = sessionText(meta[key])
+      if (id) return id
     }
   }
   return ''
-}
-
-function extractRequestDefaults(body) {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return null
-  let out = null
-  for (const key of INHERITED_RESPONSE_CONFIG_KEYS) {
-    if (body[key] !== undefined) {
-      if (!out) out = {}
-      out[key] = cloneJson(body[key])
-    }
-  }
-  return out
 }
 
 function upgradeHeaderSessionId(headers = {}) {
@@ -271,19 +215,27 @@ function upgradeHeaderSessionId(headers = {}) {
 }
 
 export function normalizeResponsesInput(input) {
+  return responseInputItems(input, cloneJson)
+}
+
+function responseInputItems(input, copy) {
   if (typeof input === 'string') {
     return input ? codexTextInput(input) : []
   }
-  if (Array.isArray(input)) return cloneJson(input)
+  if (Array.isArray(input)) return copy(input)
   return []
 }
 
 export function expandPreviousResponse(body, snapshot) {
+  return expandReplay(body, snapshot, cloneJson)
+}
+
+function expandReplay(body, snapshot, copy) {
   const next = { ...body }
   delete next.previous_response_id
   if (snapshot.prewarm) {
-    next.model ??= snapshot.prewarm.model
-    next.instructions ??= snapshot.prewarm.instructions
+    next.model ??= copy(snapshot.prewarm.model)
+    next.instructions ??= copy(snapshot.prewarm.instructions)
   }
   if (!frameBodySessionId(next) && snapshot?.sessionFields && typeof snapshot.sessionFields === 'object') {
     for (const key of CALLER_SESSION_BODY_KEYS) {
@@ -300,20 +252,20 @@ export function expandPreviousResponse(body, snapshot) {
         next.client_metadata && typeof next.client_metadata === 'object' && !Array.isArray(next.client_metadata)
           ? next.client_metadata
           : {}
-      next.client_metadata = { ...cloneJson(snapshot.sessionFields.client_metadata), ...existingMeta }
+      next.client_metadata = { ...copy(snapshot.sessionFields.client_metadata), ...existingMeta }
     }
   }
   if (snapshot?.requestDefaults && typeof snapshot.requestDefaults === 'object') {
     for (const key of INHERITED_RESPONSE_CONFIG_KEYS) {
       if (next[key] === undefined && snapshot.requestDefaults[key] !== undefined) {
-        next[key] = cloneJson(snapshot.requestDefaults[key])
+        next[key] = copy(snapshot.requestDefaults[key])
       }
     }
   }
   next.input = [
-    ...normalizeResponsesInput(snapshot.input),
-    ...(Array.isArray(snapshot.output) ? cloneJson(snapshot.output) : []),
-    ...normalizeResponsesInput(body.input),
+    ...responseInputItems(snapshot.input, copy),
+    ...(Array.isArray(snapshot.output) ? copy(snapshot.output) : []),
+    ...responseInputItems(body.input, copy),
   ]
   return next
 }
@@ -323,42 +275,41 @@ export function createConnectionReplay({
   maxBytes = RESPONSES_WS_REPLAY_MAX_BYTES,
 } = {}) {
   const items = new Map()
-  const order = []
   let bytes = 0
 
   function forget(id) {
     const prev = items.get(id)
     if (!prev) return
     items.delete(id)
-    bytes = Math.max(0, bytes - prev.bytes)
-  }
-
-  function evict() {
-    while (order.length && (order.length > maxItems || bytes > maxBytes)) {
-      forget(order.shift())
-    }
+    bytes -= prev.size
   }
 
   return {
     remember(id, snapshot) {
-      if (typeof id !== 'string' || !id || !snapshot) return false
-      const stored = {
-        input: cloneJson(snapshot.input),
-        output: Array.isArray(snapshot.output) ? cloneJson(snapshot.output) : [],
-        ...(snapshot.sessionFields && { sessionFields: cloneJson(snapshot.sessionFields) }),
-        ...(snapshot.requestDefaults && { requestDefaults: cloneJson(snapshot.requestDefaults) }),
-        ...(snapshot.wsChainSessionId && { wsChainSessionId: snapshot.wsChainSessionId }),
-        ...(snapshot.prewarm && { prewarm: cloneJson(snapshot.prewarm) }),
-      }
-      const size = Buffer.byteLength(JSON.stringify({ id, ...stored }))
-      if (size > maxBytes || maxItems < 1) return false
+      if (typeof id !== 'string' || !id || !snapshot || maxItems < 1) return false
+      const input = snapshot.input
+      // Each UTF-16 code unit costs at least one byte in its JSON string.
+      if (id.length + (typeof input === 'string' ? input.length : 0) > maxBytes) return false
+      // The exact UTF-8 envelope charged to this connection is its private replay copy.
+      const json = JSON.stringify({
+        id,
+        input,
+        output: Array.isArray(snapshot.output) ? snapshot.output : [],
+        sessionFields: snapshot.sessionFields || undefined,
+        requestDefaults: snapshot.requestDefaults || undefined,
+        wsChainSessionId: snapshot.wsChainSessionId || undefined,
+        prewarm: snapshot.prewarm || undefined,
+      })
+      if (json.length > maxBytes) return false
+      const size = Buffer.byteLength(json)
+      if (size > maxBytes) return false
+      // ASCII text fits its wire charge directly. Dense Unicode fits even
+      // at two bytes per UTF-16 unit. Store other mixtures as exact UTF-8 bytes.
+      const data = size === json.length || size >= 2 * json.length ? json : Buffer.from(json)
       forget(id)
-      const previous = order.indexOf(id)
-      if (previous !== -1) order.splice(previous, 1)
-      items.set(id, { ...stored, bytes: size })
-      order.push(id)
+      items.set(id, { data, size })
       bytes += size
-      evict()
+      while (items.size > maxItems || bytes > maxBytes) forget(items.keys().next().value)
       return true
     },
     resolve(previousId) {
@@ -374,35 +325,27 @@ export function createConnectionReplay({
           }),
         }
       }
-      return {
-        ok: true,
-        known: true,
-        snapshot: {
-          input: stored.input,
-          output: stored.output,
-          ...(stored.sessionFields ? { sessionFields: cloneJson(stored.sessionFields) } : {}),
-          ...(stored.requestDefaults ? { requestDefaults: cloneJson(stored.requestDefaults) } : {}),
-          ...(stored.wsChainSessionId ? { wsChainSessionId: stored.wsChainSessionId } : {}),
-          ...(stored.prewarm ? { prewarm: stored.prewarm } : {}),
-        },
-      }
+      const { id, ...snapshot } = JSON.parse(stored.data)
+      return { ok: true, known: true, snapshot: { input: undefined, ...snapshot } }
     },
   }
+}
+
+function rememberResponse(replay, id, body, output, wsChainSessionId, prewarm) {
+  return replay.remember(id, {
+    input: body.input,
+    output,
+    wsChainSessionId,
+    prewarm,
+    sessionFields: frameBodySessionFields(body),
+    requestDefaults: selectedFields(body, INHERITED_RESPONSE_CONFIG_KEYS),
+  })
 }
 
 function prepareLocalPrewarm(replay, body, model, wsChainSessionId) {
   const id = 'resp_prewarm_' + randomUUID()
   const prewarm = { model: body.model || model, instructions: body.instructions }
-  if (
-    !replay.remember(id, {
-      input: body.input,
-      output: [],
-      prewarm,
-      sessionFields: frameBodySessionFields(body),
-      requestDefaults: extractRequestDefaults(body),
-      wsChainSessionId,
-    })
-  ) return null
+  if (!rememberResponse(replay, id, body, [], wsChainSessionId, prewarm)) return null
   const response = {
     id,
     object: 'response',
@@ -442,12 +385,19 @@ function headerMap(headers = {}) {
   return out
 }
 
-function contentTypeOf(headers = {}) {
-  return String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase()
+function setResponseHeader(name, value) {
+  const key = String(name).toLowerCase()
+  this._headers[key] = value
+}
+
+function writeResponseHead(status, headers) {
+  this.statusCode = status
+  for (const [name, value] of Object.entries(headers || {})) this.setHeader(name, value)
+  this.headersSent = true
 }
 
 export function createSseJsonBridge() {
-  let buf = ''
+  const lines = createUtf8LineReader({ eventStream: true })
   const dataLines = []
   const frames = []
   let terminal = null
@@ -456,22 +406,13 @@ export function createSseJsonBridge() {
   let incompleteReason = null
   const completedItems = new Map()
 
-  function takeData() {
-    if (!dataLines.length) return null
-    const data = dataLines.join('\n')
-    dataLines.length = 0
-    return data
-  }
-
   function ingestParsed(parsed) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
     const type = parsed.type
     const id = parsed.response?.id
     if (typeof id === 'string' && id) responseId = id
     if (Array.isArray(parsed.response?.output)) output = parsed.response.output
-    if (type === 'response.output_item.done' && Number.isInteger(parsed.output_index) && parsed.item) {
-      completedItems.set(parsed.output_index, parsed.item)
-    }
+    recordCompletedResponseItem(completedItems, parsed)
     if (type === 'response.completed') terminal = 'completed'
     else if (type === 'response.failed') terminal = 'failed'
     else if (type === 'response.incomplete') {
@@ -482,8 +423,10 @@ export function createSseJsonBridge() {
   }
 
   function flushEvent() {
-    const data = takeData()
-    if (data == null || data === '[DONE]') return
+    if (!dataLines.length) return
+    const data = dataLines.length === 1 ? dataLines[0] : dataLines.join('\n')
+    dataLines.length = 0
+    if (data === '[DONE]') return
     try {
       ingestParsed(JSON.parse(data))
     } catch {
@@ -491,31 +434,19 @@ export function createSseJsonBridge() {
     }
   }
 
-  function pushLine(line) {
-    const raw = line.endsWith('\r') ? line.slice(0, -1) : line
-    if (raw === '') {
-      flushEvent()
-      return
-    }
-    if (raw.startsWith('event:')) {
-      flushEvent()
-      return
-    }
-    if (raw.startsWith('data:')) dataLines.push(raw.slice(5).replace(/^ /, ''))
+  function pushLine(raw) {
+    if (raw === '' || raw.startsWith('event:')) flushEvent()
+    else if (raw.startsWith('data:')) dataLines.push(raw.slice(raw.charCodeAt(5) === 32 ? 6 : 5))
   }
 
   return {
     push(chunk) {
-      buf += String(chunk ?? '')
-      const parts = buf.split('\n')
-      buf = parts.pop() ?? ''
-      for (const line of parts) pushLine(line)
+      const input = ArrayBuffer.isView(chunk) || chunk instanceof ArrayBuffer ? chunk : String(chunk ?? '')
+      for (const line of lines.push(input)) pushLine(line)
     },
     finish() {
-      if (buf) {
-        pushLine(buf)
-        buf = ''
-      }
+      const last = lines.finish()
+      if (last) pushLine(last)
       flushEvent()
     },
     get frames() {
@@ -523,6 +454,12 @@ export function createSseJsonBridge() {
     },
     get terminal() {
       return terminal
+    },
+    get responseId() {
+      return responseId
+    },
+    canReplay(siwcTurn) {
+      return terminal === 'completed' || (!siwcTurn && terminal === 'incomplete' && incompleteReason === 'interrupted')
     },
     snapshot() {
       if (!responseId) return null
@@ -581,25 +518,16 @@ function createProtocolRes() {
   res.destroyed = false
   res.closed = false
   res._headers = {}
-  res.writeHead = function writeHead(status, headers) {
-    this.statusCode = status
-    for (const [name, value] of Object.entries(headers || {})) {
-      this._headers[String(name).toLowerCase()] = value
-    }
-    this.headersSent = true
-  }
-  res.setHeader = function setHeader(name, value) {
-    this._headers[String(name).toLowerCase()] = value
-  }
+  res.setHeader = setResponseHeader
+  res.writeHead = writeResponseHead
   res.write = function write(chunk, encoding, cb) {
-    const text = chunk == null ? '' : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
-    this.emit('chunk', text)
+    this.emit('chunk', chunk)
     const done = typeof encoding === 'function' ? encoding : cb
     if (typeof done === 'function') done()
     return true
   }
   res.end = function end(chunk, encoding, cb) {
-    if (chunk && typeof chunk !== 'function') this.write(chunk)
+    if (chunk && typeof chunk !== 'function') this.emit('chunk', chunk)
     this.writableEnded = true
     this.closed = true
     this.emit('finish')
@@ -695,16 +623,8 @@ export function createResponsesWsHandler({
       statusCode: 200,
       headersSent: false,
       _headers: {},
-      setHeader(name, value) {
-        this._headers[String(name).toLowerCase()] = value
-      },
-      writeHead(status, headers) {
-        this.statusCode = status
-        for (const [name, value] of Object.entries(headers || {})) {
-          this._headers[String(name).toLowerCase()] = value
-        }
-        this.headersSent = true
-      },
+      setHeader: setResponseHeader,
+      writeHead: writeResponseHead,
       end(data) {
         const payload = data == null ? '' : Buffer.isBuffer(data) ? data.toString('utf8') : String(data)
         const status = this.statusCode || 500
@@ -722,15 +642,15 @@ export function createResponsesWsHandler({
     }
   }
 
+  function disabledFrame() {
+    return responsesWsErrorFrame({
+      status: 403, type: 'permission_error', code: 'websocket_disabled', message: 'Responses WebSocket is disabled',
+    })
+  }
+
   function rejectNewWs(socket, routing) {
     if (inferenceWebsocketEnabled(routing)) return false
-    const body = {
-      error: {
-        type: 'permission_error',
-        code: 'websocket_disabled',
-        message: 'Responses WebSocket is disabled',
-      },
-    }
+    const body = { error: disabledFrame().error }
     if (typeof json === 'function') json(handshakeRes(socket), 403, body)
     else writeHttpSocket(socket, 403, body)
     return true
@@ -759,32 +679,52 @@ export function createResponsesWsHandler({
       } catch {}
     }
 
+    async function forwardInterrupt(handle, request, responseId, frame) {
+      let outcome
+      try {
+        outcome = await handle.interrupt(responseId)
+      } catch {
+        // A transport failure falls back to local cancellation of this request.
+      }
+      if (closed) return
+      const forwarded = outcome?.accepted === true ||
+        (outcome?.ok && outcome?.accepted !== false && outcome?.status !== 409)
+      if (forwarded) return
+      const targetActive = currentReq === request && !activeHopCompleted
+      if (outcome?.status !== 409) {
+        if (targetActive) abortCurrent()
+        sendFrame(ws, responseInterruptAcceptedFrame(frame))
+      } else if (targetActive) {
+        const previous = frame.previous_response_id
+        sendFrame(ws, {
+          type: 'response.interrupt.failed',
+          ...(previous ? { previous_response_id: previous } : { response_id: responseId }),
+          error: {
+            type: 'invalid_request_error',
+            code: 'interrupt_unavailable',
+            message: 'Active upstream WebSocket cannot forward interrupt',
+          },
+        })
+      }
+    }
+
     const pump = async () => {
-      if (busy) return
       busy = true
       try {
         while (!closed && queue.length) {
-          const payload = queue.shift()
-          queuedBytes -= Buffer.byteLength(payload)
-          const decoded = decodeResponseCreate(payload)
+          const entry = queue.shift()
+          queuedBytes -= entry.bytes
+          const decoded = entry.decoded ?? decodeResponseCreate(entry.raw)
           if (!decoded.ok) {
             sendFrame(ws, decoded.error)
             continue
           }
           const routing = typeof getRouting === 'function' ? getRouting() || {} : {}
           if (!inferenceWebsocketEnabled(routing)) {
-            sendFrame(
-              ws,
-              responsesWsErrorFrame({
-                status: 403,
-                type: 'permission_error',
-                code: 'websocket_disabled',
-                message: 'Responses WebSocket is disabled',
-              }),
-            )
+            sendFrame(ws, disabledFrame())
             continue
           }
-          let hopBody = { ...decoded.body, stream: true }
+          let hopBody = decoded.body
           let wsChainSessionId = ''
           const previousId = typeof hopBody.previous_response_id === 'string' ? hopBody.previous_response_id.trim() : ''
           if (previousId) {
@@ -794,7 +734,7 @@ export function createResponsesWsHandler({
               continue
             }
             wsChainSessionId = resolved.snapshot?.wsChainSessionId || ''
-            hopBody = expandPreviousResponse(hopBody, resolved.snapshot)
+            hopBody = expandReplay(hopBody, resolved.snapshot, (value) => value)
           }
           if (!wsChainSessionId && !frameBodySessionId(hopBody) && !upgradeHeaderSessionId(upgradeReq.headers)) {
             if (!connectionSessionId) connectionSessionId = randomUUID()
@@ -942,24 +882,35 @@ export function createResponsesWsHandler({
           currentRes = res
           const bridge = createSseJsonBridge()
           let jsonBody = ''
+          let jsonDecoder
+          let lastType
+          let lastTypeIsJson = false
+          const isJson = () => {
+            const type = res._headers['content-type'] || res._headers['Content-Type']
+            if (typeof type !== 'string') return String(type || '').toLowerCase().includes('application/json')
+            if (type !== lastType) {
+              lastType = type
+              lastTypeIsJson = type.toLowerCase().includes('application/json')
+            }
+            return lastTypeIsJson
+          }
           const flushBridge = () => {
             for (const frame of bridge.frames) sendFrame(ws, frame)
             bridge.frames.length = 0
-            const snap = bridge.snapshot()
-            if (snap?.id) activeResponseId = snap.id
+            if (bridge.responseId) activeResponseId = bridge.responseId
             if (bridge.terminal === 'completed') activeHopCompleted = true
           }
           req.once('aborted', () => {
             if (bridge.terminal === 'completed' || activeHopCompleted) return
             hopClientAborted = true
           })
-          res.on('chunk', (text) => {
-            if (contentTypeOf(res._headers).includes('application/json')) {
-              jsonBody += text
+          res.on('chunk', (chunk) => {
+            if (isJson()) {
+              jsonBody += (jsonDecoder ??= createUtf8ChunkDecoder()).write(chunk)
               return
             }
-            bridge.push(text)
-            flushBridge()
+            bridge.push(chunk)
+            if (bridge.frames.length) flushBridge()
           })
           try {
             await handleProtocol(req, res, 'openai.responses', '/v1/responses')
@@ -1032,35 +983,23 @@ export function createResponsesWsHandler({
           flushBridge()
           const interruptedId = !bridge.terminal && req._kinResponsesWs.interruptedSiwcId
           if (hopClientAborted && !interruptedId && bridge.terminal !== 'completed') continue
-          if (contentTypeOf(res._headers).includes('application/json')) {
-            sendFrame(ws, httpErrorToFrame(res.statusCode, jsonBody))
+          if (isJson()) {
+            sendFrame(ws, httpErrorToFrame(res.statusCode, jsonBody + (jsonDecoder?.end() || '')))
             continue
           }
-          // Codex resumes from the interrupted ID. Only the original input survives a local SIWC interrupt.
-          const snap = interruptedId ? { id: interruptedId, output: [] } : bridge.snapshot()
-          if (
-            interruptedId ||
-            bridge.terminal === 'completed' ||
-            (bridge.terminal === 'incomplete' && snap?.incompleteReason === 'interrupted' && !req._kinResponsesWs.siwcTurn)
-          ) {
+          // Only a local SIWC interruption can resume from the original input alone.
+          if (interruptedId) {
+            rememberResponse(replay, interruptedId, hopBody, [], wsChainSessionId)
+            sendFrame(ws, {
+              type: 'response.incomplete',
+              response: { id: interruptedId, status: 'incomplete', incomplete_details: { reason: 'interrupted' }, output: [] },
+            })
+            continue
+          }
+          if (bridge.canReplay(req._kinResponsesWs.siwcTurn)) {
             // Local prewarm already registered its replay prefix.
-            if (snap && !localPrewarm) {
-              const sessionFields = frameBodySessionFields(hopBody)
-              const requestDefaults = extractRequestDefaults(hopBody)
-              replay.remember(snap.id, {
-                input: hopBody.input,
-                output: snap.output,
-                ...(sessionFields ? { sessionFields } : {}),
-                ...(requestDefaults ? { requestDefaults } : {}),
-                ...(wsChainSessionId ? { wsChainSessionId } : {}),
-              })
-            }
-            if (interruptedId) {
-              sendFrame(ws, {
-                type: 'response.incomplete',
-                response: { id: interruptedId, status: 'incomplete', incomplete_details: { reason: 'interrupted' }, output: [] },
-              })
-            }
+            const snap = !localPrewarm && bridge.snapshot()
+            if (snap) rememberResponse(replay, snap.id, hopBody, snap.output, wsChainSessionId)
             continue
           }
           if (bridge.terminal === 'error' || bridge.terminal === 'failed' || bridge.terminal === 'incomplete') continue
@@ -1091,77 +1030,29 @@ export function createResponsesWsHandler({
         return
       }
       const raw = String(data)
-      const clientMessage = parseResponsesWsClientMessage(raw)
-      if (clientMessage.kind === 'interrupt_error') {
-        sendFrame(ws, clientMessage.error)
-        return
-      }
-      if (clientMessage.kind === 'interrupt') {
+      const frame = parseFrame(raw)
+      if (frame?.type === 'response.interrupt') {
         const routing = typeof getRouting === 'function' ? getRouting() || {} : {}
         if (!inferenceWebsocketEnabled(routing)) {
-          sendFrame(
-            ws,
-            responsesWsErrorFrame({
-              status: 403,
-              type: 'permission_error',
-              code: 'websocket_disabled',
-              message: 'Responses WebSocket is disabled',
-            }),
-          )
+          sendFrame(ws, disabledFrame())
           return
         }
-        const targetId = interruptTargetResponseId(clientMessage.value)
+        const targetId = interruptTargetResponseId(frame)
         const shouldAbort =
           currentReq && !activeHopCompleted && (!targetId || (activeResponseId && targetId === activeResponseId))
         if (shouldAbort && liveInterrupt && activeResponseId) {
-          const handle = liveInterrupt
-          const targetRespId = activeResponseId
-          const rawFrame = clientMessage.value
-          handle
-            .interrupt(targetRespId)
-            .then((outcome) => {
-              if (closed) return
-              if (
-                outcome?.accepted === true ||
-                (outcome?.ok && outcome?.accepted !== false && outcome?.status !== 409)
-              ) {
-                return
-              }
-              if (outcome?.status === 409) {
-                if (!activeHopCompleted && currentReq) {
-                  sendFrame(ws, {
-                    type: 'response.interrupt.failed',
-                    ...(rawFrame.previous_response_id
-                      ? { previous_response_id: rawFrame.previous_response_id }
-                      : { response_id: targetRespId }),
-                    error: {
-                      type: 'invalid_request_error',
-                      code: 'interrupt_unavailable',
-                      message: 'Active upstream WebSocket cannot forward interrupt',
-                    },
-                  })
-                }
-                return
-              }
-              if (!activeHopCompleted && currentReq) abortCurrent()
-              sendFrame(ws, responseInterruptAcceptedFrame(rawFrame))
-            })
-            .catch(() => {
-              if (closed) return
-              if (!activeHopCompleted && currentReq) abortCurrent()
-              sendFrame(ws, responseInterruptAcceptedFrame(rawFrame))
-            })
+          void forwardInterrupt(liveInterrupt, currentReq, activeResponseId, frame)
           return
         }
         if (shouldAbort) {
           if (currentReq._kinResponsesWs.siwcTurn) currentReq._kinResponsesWs.interruptedSiwcId = activeResponseId
           abortCurrent()
         }
-        sendFrame(ws, responseInterruptAcceptedFrame(clientMessage.value))
+        sendFrame(ws, responseInterruptAcceptedFrame(frame))
         return
       }
       const routing = typeof getRouting === 'function' ? getRouting() || {} : {}
-      const bytes = Buffer.byteLength(raw)
+      const bytes = Buffer.isBuffer(data) ? data.length : Buffer.byteLength(raw)
       if (bytes + queuedBytes > inboundBodyLimit(routing, maxBodyBytes)) {
         closed = true
         ws.close(1009, 'Responses WebSocket receive buffer exceeds request body limit')
@@ -1183,8 +1074,10 @@ export function createResponsesWsHandler({
         abortCurrent()
         return
       }
-      queue.push(raw)
+      // Reuse the parse for immediate dispatch. Waiting frames retain only wire text.
+      queue.push(busy || queue.length ? { bytes, raw } : { bytes, decoded: decodeCreateFrame(frame) })
       queuedBytes += bytes
+      if (busy) return
       pump().catch((error) => {
         console.warn('[responses-ws] connection failed', error?.code || error?.name || 'unknown_error')
         sendFrame(

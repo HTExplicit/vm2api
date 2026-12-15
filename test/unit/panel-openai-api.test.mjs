@@ -1,4 +1,5 @@
 import test from 'node:test'
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -7,7 +8,7 @@ import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { buildDashboard, buildVmList, buildVmDetail } from '../../src/lib/admin/panel-api.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import { buildOpenaiApiKeyList } from '../../src/lib/admin/openai-apikey.mjs'
 import { OpenaiApiCreditsService } from '../../src/lib/oauth/openai-api-credits.mjs'
@@ -610,8 +611,8 @@ test('account API routes retain typed failures and require a boolean independent
 
 test('OpenAI(apikey) key creation enforces API category, ready accounts and administrator scope', async (t) => {
   const root = fixture(t)
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase({ prefix: 'panel_api' })
+  t.after(close)
   const store = new ApiKeyStore({ db })
   const body = {
     name: 'account-api',
@@ -721,8 +722,8 @@ test('restore restarts browser monitors only after success or a failure before d
 
 test('generic model-fetch routes cannot use managed account keys or bypass their shared catalog', async (t) => {
   const root = fixture(t)
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase({ prefix: 'panel_api' })
+  t.after(close)
   const store = new ApiEndpointStore({ db })
   const ep = store.create({ kind: 'openai' })
   const key = store.addKey(ep.id, {
@@ -771,8 +772,8 @@ test('generic model-fetch routes cannot use managed account keys or bypass their
 
 test('generic endpoint edits cannot detach an account key from its identity or official upstream', async (t) => {
   const root = fixture(t)
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase({ prefix: 'panel_api' })
+  t.after(close)
   const store = new ApiEndpointStore({ db })
   const ep = store.create({ kind: 'openai' })
   const key = store.addKey(ep.id, {
@@ -810,8 +811,8 @@ test('generic endpoint edits cannot detach an account key from its identity or o
 
 test('generic endpoint management hides managed keys and cannot delete or mutate their resources', async (t) => {
   const root = fixture(t)
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase({ prefix: 'panel_api' })
+  t.after(close)
   const store = new ApiEndpointStore({ db })
   const pure = store.create({ kind: 'openai', name: 'managed-only' })
   const pureKey = store.addKey(pure.id, {
@@ -1170,8 +1171,8 @@ test('generic slot browser is admin-only and retains typed request failures', as
 
 test('new and existing account API bindings accept zero, negative and unknown balances when a key exists', async (t) => {
   const root = fixture(t)
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase({ prefix: 'panel_api' })
+  t.after(close)
   const store = new ApiKeyStore({ db })
   const body = { name: 'funded', group_type: 'openai_apikey', allowed_vms: ['vm-api'] }
   for (const balance of ['0', '0.000', '-0.0001', null]) {
@@ -1267,4 +1268,74 @@ test('routing returns the default Billing interval and rejects invalid interval 
     assert.equal(out.status, 400)
     assert.equal(out.body.error.code, 'invalid_openai_api_config')
   }
+})
+
+test('key create and edit read only the resource inventories named by the effective policy', async (t) => {
+  const root = fixture(t)
+  const { db, close } = await openTestDatabase({ prefix: 'key_inventory_reads' })
+  t.after(close)
+  const store = new ApiKeyStore({ db })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'other.json'),
+    JSON.stringify({ id: 'unrelated', platform: 'openai', family: 'codex' }),
+  )
+  const calls = []
+  for (const method of ['statSync', 'lstatSync', 'readFileSync']) {
+    const original = fs[method]
+    t.mock.method(fs, method, function (file, ...args) {
+      if (
+        typeof file === 'string' &&
+        path.basename(file) === 'codex-credentials.json' &&
+        path.basename(path.dirname(file)) === 'unrelated'
+      )
+        calls.push('unrelated-slot')
+      return original.call(this, file, ...args)
+    })
+  }
+  const endpoint = { id: 'e', disabled: false, owner_user_id: null }
+  const list = (options) => {
+    assert.deepEqual(options?.ownershipFor, ['e'])
+    calls.push('channels')
+    return [endpoint]
+  }
+  const owners = () => {
+    calls.push('environments')
+    return new Map([['env', null]])
+  }
+  const apiEndpointStore = {
+    getRaw(id, projection) {
+      calls.push(projection?.metadataOnly ? 'metadata' : 'hydrated')
+      return id === 'e' ? endpoint : null
+    },
+    listRaw: list,
+    listRawAsync: async (options) => list(options),
+  }
+  const geminiOwnersRepo = { ownerMap: owners, ownerMapAsync: async () => owners() }
+  const opts = { apiKeyStore: store, apiEndpointStore, geminiOwnersRepo }
+  const shapes = {
+    global: { category: 'oauth', group_type: 'all', allowed_vms: [] },
+    slot: { category: 'oauth', group_type: 'openai', allowed_vms: ['vm-api'] },
+    endpoint: { category: 'api', group_type: 'all', api_endpoint_id: 'e' },
+    environment: { category: 'oauth', group_type: 'gemini', allowed_gemini_envs: ['env'] },
+  }
+  const shape = fc.constantFrom(...Object.keys(shapes))
+  await fc.assert(
+    fc.asyncProperty(shape, fc.integer({ min: 1, max: 1000 }), async (name, rpm) => {
+      const body = { name: 'scope fixture', permission_tier: 'platform', ...shapes[name] }
+      let url = '/api/panel/api-keys'
+      for (const op of ['POST', 'PATCH']) {
+        calls.length = 0
+        const request = op === 'POST' ? body : { ...body, rpm }
+        const response = await handler(root, { ...opts, body: request })(op, url)
+        assert.equal(response.status, op === 'POST' ? 201 : 200, JSON.stringify(response.body.error))
+        url = '/api/panel/api-keys/' + response.body.item.id
+        assert.equal(calls.includes('channels'), name === 'endpoint')
+        assert.equal(calls.includes('environments'), name === 'environment')
+        assert.ok(!calls.includes('unrelated-slot') && !calls.includes('hydrated'))
+        if (name === 'endpoint' && op === 'POST') assert.ok(calls.includes('metadata'))
+        if (op === 'PATCH') assert.equal(response.body.item.rpm, rpm)
+      }
+    }),
+    { seed: 1262402, numRuns: 10, examples: Object.keys(shapes).map((key) => [key, 7]) },
+  )
 })

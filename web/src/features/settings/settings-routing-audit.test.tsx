@@ -85,9 +85,22 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     expect(
       defaultHtml.match(/role="switch"[^>]*aria-checked="false"/g)
     ).toHaveLength(3)
-    expect(
-      defaultHtml.match(/role="radio"[^>]*aria-checked="true"/g)
-    ).toHaveLength(1)
+    for (const [stored, selected] of [
+      [undefined, 'off'],
+      [false, 'off'],
+      ['foreign_only', 'foreign_only'],
+      [true, 'all'],
+    ] as const) {
+      const markup =
+        stored === undefined
+          ? defaultHtml
+          : render({ crag_drop_foreign_thinking: stored })
+      const radios = markup.match(/<input\b[^>]*type="radio"[^>]*>/g) ?? []
+      expect(radios).toHaveLength(3)
+      const checked = radios.filter((input) => input.includes(' checked=""'))
+      expect(checked).toHaveLength(1)
+      expect(checked[0]).toContain('value="' + selected + '"')
+    }
     expect(defaultHtml).toContain('实时示范：当前设置下思考签名是否存在')
     expect(defaultHtml).toContain('已移除 signature')
     expect(defaultHtml).toContain('已移除 thoughtSignature')

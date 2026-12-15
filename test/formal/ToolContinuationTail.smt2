@@ -1,0 +1,88 @@
+; A word of n normalized request events, read before conversion. A result,
+; a turn boundary and a neutral event are mutually exclusive. The latest
+; position of an absent event is -1. The proof covers one arbitrary step
+; and the empty word. Extraction from protocol objects is tested separately.
+(set-logic QF_LIA)
+(declare-const n Int)
+(declare-const output Int)
+(declare-const boundary Int)
+(declare-const event Int)
+(declare-const previous Int)
+(assert (and (>= n 0) (<= (- 1) output) (< output n)))
+(assert (and (<= (- 1) boundary) (< boundary n)))
+(assert (or (distinct output boundary) (= output (- 1))))
+; Events: neutral 0, output 1, turn boundary 2.
+; Previous response ID: absent or empty 0, whitespace 1, non-blank 2.
+(assert (and (<= 0 event) (<= event 2)))
+(assert (and (<= 0 previous) (<= previous 2)))
+(define-fun prior () Bool (= previous 2))
+(define-fun httpReject () Bool (> previous 0))
+(define-fun waiting () Bool (> output boundary))
+(define-fun forward () Bool (ite (= event 0) waiting (= event 1)))
+(define-fun nextOut () Int (ite (= event 1) n output))
+(define-fun nextBoundary () Int (ite (= event 2) n boundary))
+(define-fun backward () Bool (> nextOut nextBoundary))
+(define-fun decision () Bool (or prior backward))
+(define-fun lastEvent () Int (ite waiting output boundary))
+(define-fun inspected () Int (ite (= lastEvent (- 1)) n (- n lastEvent)))
+; 1. No previous tool result in the empty word.
+(push)
+(assert (= n 0))
+(assert waiting)
+(check-sat)
+(pop)
+; 2. A forward fold agrees with the last decisive event after any step.
+(push)
+(assert (distinct forward backward))
+(check-sat)
+(pop)
+; 3. A new boundary clears the pending result, without an explicit ID.
+(push)
+(assert (and (= event 2) (not prior)))
+(assert decision)
+(check-sat)
+(pop)
+; 4. A neutral event preserves the suffix decision.
+(push)
+(assert (= event 0))
+(assert (distinct backward waiting))
+(check-sat)
+(pop)
+; 5. A new result always marks a continuation.
+(push)
+(assert (= event 1))
+(assert (not decision))
+(check-sat)
+(pop)
+; 6. Counting every historical output is unsound once an assistant intervenes.
+(push)
+(assert (and (= n 2) (= event 0) (= previous 0)))
+(assert (and (>= output 0) (not decision)))
+(check-sat)
+(get-value (n output boundary event previous waiting decision))
+(pop)
+; 7. A whitespace ID is ignored by scheduling but rejected by HTTP.
+(push)
+(assert (and (= n 0) (= event 0) (= previous 1)))
+(assert (and (not decision) httpReject))
+(check-sat)
+(get-value (previous prior decision httpReject))
+(pop)
+; 8. An explicit non-blank ID still propagates across a turn boundary.
+(push)
+(assert prior)
+(assert (not decision))
+(check-sat)
+(pop)
+; 9. The tail scan inspects at most n entries, including the first boundary.
+(push)
+(assert (or (< inspected 0) (> inspected n)))
+(check-sat)
+(pop)
+; 10. Without a decisive event the scan really can visit every item.
+(push)
+(assert (and (= n 16) (= output (- 1)) (= boundary (- 1))))
+(assert (= inspected n))
+(check-sat)
+(get-value (n output boundary inspected))
+(pop)

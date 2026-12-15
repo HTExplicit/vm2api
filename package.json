@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "test": "npm run test:rust && npm run test:ci",
+    "test:formal": "node test/formal/verify.mjs",
     "test:unit": "node scripts/run-isolated-tests.mjs test/unit .test.mjs",
     "test:ci": "node scripts/run-isolated-tests.mjs test/unit .test.mjs security key-scope panel-acl tenant-billing rate-limit-service proxy-http-scheme",
     "test:contracts": "node scripts/ci/check-contracts.mjs && node scripts/ci/check-data-ownership.mjs && node scripts/ci/check-surfaces.mjs && node scripts/run-isolated-tests.mjs test/unit .test.mjs surfaces data-ownership scheduler-ipc-contract",
@@ -49,6 +50,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.5.11",
     "esbuild": "0.28.2",
+    "fast-check": "4.11.0",
     "playwright-core": "1.62.0"
   }
 }

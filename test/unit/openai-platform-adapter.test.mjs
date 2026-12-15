@@ -1,4 +1,5 @@
 import test from 'node:test'
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import { EventEmitter, getEventListeners } from 'node:events'
 import {
@@ -1325,4 +1326,131 @@ test('a POST body resolving after its setup ends cannot attach to a new setup', 
   assert.equal(next.responseConfirmed, false)
   assert.deepEqual(saved, [])
   adapter.dispose()
+})
+
+// 99a42f6ef1. Test the scope decision only. No response body or credential
+// is supplied and the fake page cannot issue any requests.
+test('project scoping accepts URL evidence alone and rejects every conflicting declaration', async () => {
+  const advice = fc.constantFrom('absent', 'same', 'conflicting')
+  await fc.assert(
+    fc.asyncProperty(
+      fc.boolean(),
+      fc.boolean(),
+      fc.boolean(),
+      advice,
+      advice,
+      advice,
+      advice,
+      fc.nat(4999),
+      async (ownOrg, ownProject, slash, orgHeader, orgBody, projectHeader, projectBody, number) => {
+        const adapter = new PlatformAdapter({ page: pageFixture(), email: 'owner@example.com' })
+        const setup = beginCapture(adapter, { onKey: () => assert.fail('an observation must not save anything') })
+        const otherOrg = 'org-other' + number
+        const otherProject = 'proj_other' + number
+        const field = (mode, own, other) => (mode === 'absent' ? undefined : mode === 'same' ? own : other)
+        const organization = ownOrg ? setup.organizationId : otherOrg
+        const project = ownProject ? setup.projectId : otherProject
+        const request = jsonResponse(
+          '/dashboard/organizations/' + organization + '/projects/' + project + '/api_keys' + (slash ? '/' : ''),
+          null,
+          {
+            method: 'POST',
+            headers: {
+              'openai-organization': field(orgHeader, setup.organizationId, otherOrg),
+              'openai-project': field(projectHeader, setup.projectId, otherProject),
+            },
+            body: {
+              name: setup.keyName,
+              organization_id: field(orgBody, setup.organizationId, otherOrg),
+              project_id: field(projectBody, setup.projectId, otherProject),
+            },
+          },
+        ).request()
+        const consistent =
+          ownOrg && ownProject && ![orgHeader, orgBody, projectHeader, projectBody].includes('conflicting')
+        try {
+          assert.equal(await adapter.observeKeyRequest(request), consistent)
+          assert.equal(setup.request, consistent ? request : null)
+          assert.equal(setup.responseConfirmed, false)
+          if (!consistent) assert.equal(setup.domTainted, true)
+        } finally {
+          adapter.dispose()
+        }
+      },
+    ),
+    {
+      seed: 1251511,
+      numRuns: 160,
+      examples: [
+        [true, true, false, 'absent', 'absent', 'absent', 'absent', 0],
+        [false, true, true, 'same', 'same', 'same', 'same', 0],
+        [true, false, false, 'same', 'same', 'same', 'same', 0],
+      ],
+    },
+  )
+})
+
+// 14225e9d7c. A policy with no unique matching duration must yield to
+// manual input. An already confirmed setting must never be changed again.
+test('expiration controls respect the allowed options and do not repeat a confirmed selection', async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.uniqueArray(fc.integer({ min: 1, max: 365 }), { minLength: 1, maxLength: 8 }),
+      fc.nat(2),
+      fc.nat(8),
+      fc.boolean(),
+      async (days, count, position, alreadySelected) => {
+        const choices = days.map((n) => n + ' days')
+        const initial = alreadySelected ? 'Never' : choices[0]
+        choices.splice(position, 0, ...Array(count).fill('Never'))
+        const f = expirationFixture({ native: true, initial, choices })
+        try {
+          if (!alreadySelected && count !== 1) {
+            await assert.rejects(f.adapter.selectExpiration(f.dialog), { code: 'platform_expiration_required' })
+            assert.deepEqual(f.calls, [])
+            assert.equal(f.selected(), initial)
+          } else {
+            await f.adapter.selectExpiration(f.dialog)
+            await f.adapter.selectExpiration(f.dialog)
+            assert.deepEqual(f.calls, alreadySelected ? [] : ['Never'])
+            assert.equal(f.selected(), 'Never')
+          }
+        } finally {
+          f.adapter.dispose()
+        }
+      },
+    ),
+    {
+      seed: 1251512,
+      numRuns: 80,
+      examples: [
+        [[1], 0, 0, false],
+        [[30], 2, 1, false],
+        [[7], 1, 0, false],
+      ],
+    },
+  )
+})
+
+// 893317d218. A wait timeout or ambiguous UI must not trigger a click.
+test('entry waits fail closed before any action on unavailable or ambiguous controls', async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.boolean(),
+      fc.array(fc.boolean(), { maxLength: 9 }),
+      fc.nat(9),
+      async (timeout, visibility, at) => {
+        const visible = visibility.slice()
+        if (!timeout) visible.splice(at, 0, true, true)
+        const fixture = keyEntryFixture({ timeout, visible })
+        try {
+          await assert.rejects(fixture.configure(), { code: 'platform_page_changed' })
+          assert.deepEqual(fixture.calls, timeout ? [] : [['ready']])
+        } finally {
+          fixture.adapter.dispose()
+        }
+      },
+    ),
+    { seed: 1251513, numRuns: 52 },
+  )
 })

@@ -1,0 +1,58 @@
+; Ordered instants, with -1 for no activity. A and L are maxima of the
+; attributed attempts and unmatched receipts before/within the local day.
+; Future events are excluded. The query need only look for old receipts
+; at or after the last old attempt, and only if there is no daily event.
+(set-logic QF_LIA)
+(declare-const since Int)
+(declare-const until Int)
+(declare-const oldA Int)
+(declare-const oldL Int)
+(declare-const dayA Int)
+(declare-const dayL Int)
+(assert (and (> since 0) (>= until since)))
+(define-fun prior ((t Int)) Bool (and (>= t (- 1)) (< t since)))
+(define-fun daily ((t Int)) Bool (or (= t (- 1)) (and (>= t since) (<= t until))))
+(assert (and (prior oldA) (prior oldL) (daily dayA) (daily dayL)))
+(define-fun later ((x Int) (y Int)) Int (ite (> x y) x y))
+(define-fun today () Int (later dayA dayL))
+(define-fun history () Int (ite (>= oldL oldA) oldL oldA))
+(define-fun answer () Int (ite (= today (- 1)) history today))
+(define-fun full () Int (later (later oldA dayA) (later oldL dayL)))
+
+(echo "01 Pruned historical lookup equals the maximum over all eligible events")
+(push)
+(assert (distinct answer full))
+(check-sat)
+(pop)
+
+(echo "02 With any daily event the result cannot be historical")
+(push)
+(assert (and (>= today 0) (< answer since)))
+(check-sat)
+(pop)
+
+(echo "03 Neither branch can return a future timestamp")
+(push)
+(assert (> answer until))
+(check-sat)
+(pop)
+
+(echo "04 No activity exactly corresponds to four absent maxima")
+(push)
+(assert (distinct (= answer (- 1)) (and (= oldA (- 1)) (= oldL (- 1)) (= dayA (- 1)) (= dayL (- 1)))))
+(check-sat)
+(pop)
+
+(echo "05 Skipping history on an inactive day loses the last receipt")
+(push)
+(assert (and (= today (- 1)) (> oldL oldA) (distinct answer oldA)))
+(check-sat)
+(get-value (since oldA oldL dayA dayL answer))
+(pop)
+
+(echo "06 Ignoring a daily event can return a stale timestamp")
+(push)
+(assert (and (= dayA since) (= dayL (- 1)) (>= oldL 0) (distinct answer history)))
+(check-sat)
+(get-value (since oldL dayA answer history))
+(pop)

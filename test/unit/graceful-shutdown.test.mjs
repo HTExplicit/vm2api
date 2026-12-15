@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import EventEmitter from 'node:events'
 import fs from 'node:fs'
 import test from 'node:test'
+import fc from 'fast-check'
+import { installJevUsageRecorder, recordJevUsage } from '../../src/lib/protocol/jev-usage.mjs'
 import {
   createGracefulShutdown,
   resolveDrainTimeoutMs,
@@ -277,6 +279,13 @@ test('server.mjs wires P0-4 two-phase shutdown and P1-1 embedded leader lifecycl
   const src = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
   assert.ok(src.includes('drainTimeoutMs: resolveDrainTimeoutMs(process.env)'))
   assert.ok(src.includes('await runBoundedShutdownPhase(phase1Tasks,'))
+  const stop = src.indexOf('stopVmWatch()')
+  const drain = src.indexOf("name: 'vm-db-sync', fn: flushVmDbSyncAsync", stop)
+  const close = src.indexOf("name: 'database', fn: () => closeDatabaseAsync()", drain)
+  const detach = src.indexOf('installJevUsageRecorder(null)')
+  const usageClose = src.indexOf('jevUsageRepo.close()')
+  assert.ok(detach > 0 && usageClose > detach && usageClose < close)
+  assert.ok(stop > 0 && drain > stop && close > drain, 'the bounded VM drain precedes database shutdown')
   assert.ok(src.includes("runAtActivation('quota-flusher'"))
   assert.ok(src.includes("runAtActivation('api-key-usage-flusher'"))
   assert.ok(src.includes("runAtActivation('evidence-store'"))
@@ -289,4 +298,137 @@ test('server.mjs wires P0-4 two-phase shutdown and P1-1 embedded leader lifecycl
   assert.ok(stopBody.includes('accountQuota?.stopQuotaFlusher?.()'))
   assert.ok(stopBody.includes('apiKeyStore?.stopUsageFlusher?.()'))
   assert.ok(stopBody.includes('evidenceStore?.stop?.()'))
+})
+
+test('shutdown publishes its result before any callback can request a second shutdown', async () => {
+  for (const phase of ['log', 'close', 'before', 'after', 'exit']) {
+    const events = []
+    let nested
+    const visit = (name) => {
+      events.push(name)
+      if (phase === name && events.indexOf(name) === events.length - 1) nested = gs.shutdown('SIGINT')
+    }
+    const gs = createGracefulShutdown({
+      server: { close: () => visit('close') },
+      logger: { log: () => visit('log'), warn: () => visit('warn') },
+      ...(phase === 'after' || phase === 'exit' ? {} : { beforeDrain: () => visit('before') }),
+      afterDrain: () => visit('after'),
+      exit: () => visit('exit'),
+    })
+    const shutdown = gs.shutdown('SIGTERM')
+    await shutdown
+    assert.equal(nested, shutdown, phase)
+    assert.equal(gs.shutdown(), shutdown)
+    assert.deepEqual(
+      events.filter((name) => name !== 'log' && name !== 'before'),
+      ['close', 'after', 'exit'],
+    )
+  }
+})
+
+test('a shutdown hook may return the same shutdown promise without waiting on itself', { timeout: 2000 }, async () => {
+  const events = []
+  const gs = createGracefulShutdown({
+    logger: { log() {}, warn() {} },
+    beforeDrain() {
+      events.push('before')
+      return events.length === 1 ? gs.shutdown() : undefined
+    },
+    afterDrain() {
+      events.push('after')
+      return gs.shutdown()
+    },
+    exit: () => events.push('exit'),
+  })
+  const completed = gs.shutdown()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(events, ['before', 'after', 'exit'])
+  await completed
+})
+
+test('the last response may finish while drain starts reporting the wait', async () => {
+  const res = new FakeResponse()
+  let done = false
+  const gs = createGracefulShutdown({
+    drainTimeoutMs: 1000,
+    logger: {
+      log(message) {
+        if (message.includes('waiting up to')) res.end()
+      },
+      warn() {},
+    },
+    exit: () => {
+      done = true
+    },
+  })
+  gs.trackRequest({}, res)
+  const completed = gs.shutdown()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(done, true)
+  await completed
+})
+
+test('5b67808539 in-flight usage is recorded through the last response and drained exactly once', async (t) => {
+  // Tie the fixture below to the server's actual recorder lifetime.
+  const source = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+  const after = source.indexOf('afterDrain:', source.indexOf('createGracefulShutdown({'))
+  const detach = source.indexOf('installJevUsageRecorder(null)')
+  assert.ok(after > 0 && after < detach, 'the recorder must remain installed throughout HTTP drain')
+  t.after(() => installJevUsageRecorder(null))
+
+  const event = fc.record({
+    order: fc.nat(8),
+    terminal: fc.constantFrom('finish', 'close'),
+    tokens: fc.nat(1_000_000),
+    early: fc.boolean(),
+  })
+  await fc.assert(
+    fc.asyncProperty(fc.array(event, { minLength: 1, maxLength: 12 }), async (schedule) => {
+      const recorded = []
+      const stages = []
+      installJevUsageRecorder((e) => recorded.push([e.request_id, e.input_tokens]))
+      const gs = createGracefulShutdown({
+        logger: { log() {}, warn() {} },
+        beforeDrain() {
+          stages.push('before')
+        },
+        afterDrain() {
+          stages.push('after')
+          installJevUsageRecorder(null)
+        },
+        exit: (code) => stages.push(code),
+      })
+      const requests = schedule
+        .map((e, i) => {
+          const res = new FakeResponse()
+          assert.equal(gs.trackRequest({}, res), true)
+          return { ...e, id: 'r' + i, res }
+        })
+        .sort((a, b) => a.order - b.order)
+      const expected = []
+      const finish = ({ res, id, terminal, tokens }) => {
+        recordJevUsage({ request_id: id, usage: { input_tokens: tokens } })
+        expected.push([id, tokens])
+        res.emit(terminal)
+        res.emit('finish')
+        res.emit('close')
+        assert.equal(gs.getActiveCount(), requests.length - expected.length)
+      }
+      for (const e of requests) if (e.early) finish(e)
+      const done = gs.shutdown()
+      assert.equal(gs.trackRequest({}, new FakeResponse()), false)
+      for (const e of requests)
+        if (!e.early) {
+          await new Promise((resolve) => setImmediate(resolve))
+          assert.deepEqual(stages, ['before'])
+          assert.equal(gs.shutdown('SIGINT'), done)
+          finish(e)
+        }
+      await done
+      recordJevUsage({ request_id: 'late' })
+      assert.deepEqual(recorded, expected)
+      assert.deepEqual(stages, ['before', 'after', 0])
+    }),
+    { seed: 1251701, numRuns: 80 },
+  )
 })

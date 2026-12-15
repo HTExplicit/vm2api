@@ -1,3 +1,4 @@
+import { assertCloseRetries } from '../lib/close-retry.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -88,4 +89,17 @@ test('an incomplete display close remains retryable and retains Xvfb until Openb
   failed = false
   await display.close()
   assert.deepEqual(stopped, ['openbox', 'Xvfb'])
+})
+
+test('display retries stop only the remaining processes and share synchronous reentry', async () => {
+  await assertCloseRetries(['openbox', 'Xvfb'], (stop) => {
+    const f = fixture()
+    return createHeadedDisplay(
+      {},
+      {
+        ...f.dependencies,
+        stopProcess: (state) => stop(state.child.command),
+      },
+    )
+  })
 })

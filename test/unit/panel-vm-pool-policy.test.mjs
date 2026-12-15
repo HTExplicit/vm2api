@@ -1,4 +1,5 @@
 import test from 'node:test'
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -63,7 +64,7 @@ test('Claude family PATCH validates both fields before writing and independently
   assert.equal(empty.status, 400)
   assert.equal(
     empty.body.error.message,
-    'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, subscription_expires_at, machine.memory or timezone_follow_proxy required',
+    'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, prompt_mask_override, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, subscription_expires_at, machine.memory or timezone_follow_proxy required',
   )
   for (const [key, bad] of [
     ['max_primary_sessions', 0],
@@ -107,17 +108,34 @@ test('PATCH weight pins the Codex slot weight', async () => {
   }
 })
 
-test('PATCH weight null drops back to the default 1', async () => {
+test('clearing weight restores 10 for one or all slots without changing an unrelated pin', async (t) => {
   const root = tmpProject()
-  try {
-    seed(root, 'vm-01', { weight: 9 })
-    const { handlePanel, response } = handler(root, { weight: null })
-    await patchVm(handlePanel)
-    assert.equal(response.status, 200, JSON.stringify(response.body).slice(0, 400))
-    assert.equal(policyOf(root, 'vm-01').weight, 1)
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: 1, max: 100 }),
+      fc.integer({ min: 1, max: 10 }),
+      fc.boolean(),
+      async (weight, priority, batch) => {
+        seed(root, 'vm-01', { weight, priority })
+        const { handlePanel, response } = handler(root, batch ? { all: true, weight: null } : { weight: null })
+        if (batch) await poolPolicy(handlePanel)
+        else await patchVm(handlePanel)
+        assert.equal(response.status, 200)
+        const saved = policyOf(root, 'vm-01')
+        assert.equal(saved.weight, 10)
+        assert.equal(saved.priority, priority)
+      },
+    ),
+    {
+      seed: 18305,
+      numRuns: 24,
+      examples: [
+        [9, 1, false],
+        [100, 10, true],
+      ],
+    },
+  )
 })
 
 test('PATCH weight rejects out-of-range and non-integer values without writing', async () => {
@@ -174,7 +192,7 @@ test('pool-policy all=true unpins every slot', async () => {
     assert.equal(response.status, 200, JSON.stringify(response.body).slice(0, 400))
     assert.equal(response.body.data.updated, 2)
     for (const id of ['vm-01', 'vm-02']) {
-      assert.equal(policyOf(root, id).weight, 1, id)
+      assert.equal(policyOf(root, id).weight, 10, id)
       assert.equal(policyOf(root, id).priority, undefined, id)
     }
     assert.deepEqual([...new Set(response.body.data.items.map((item) => item.schedule_level))], ['auto'])

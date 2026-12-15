@@ -31,11 +31,14 @@ test('two control planes sharing egress state cannot run, even on different port
       readyMs: 20_000,
       env: { KIN_EGRESS_RUNTIME: 'container', KIN_DATA_DIR: path.join(project, 'other-db') },
     })
-  await assert.rejects(async () => {
-    const contender = await startContainerRuntime()
-    await stopGateway(contender)
-  }, /vm2api_control_plane_already_running/)
-  assert.equal(fs.existsSync(path.join(project, 'other-db')), false, 'reject before opening SQLite')
+  const expectRejected = () =>
+    assert.rejects(async () => {
+      const contender = await startContainerRuntime()
+      await stopGateway(contender)
+    }, /vm2api_control_plane_already_running/)
+  await expectRejected()
+  assert.equal((await fetch(`${host.baseUrl}/health`)).status, 200)
+  assert.equal(fs.existsSync(path.join(project, 'other-db')), false, 'reject before opening a second store')
 
   const bootstrap = spawnSync('sh', ['scripts/docker-entrypoint.sh'], {
     env: { ...process.env, KIN_PROJECT_ROOT: project },
@@ -45,9 +48,12 @@ test('two control planes sharing egress state cannot run, even on different port
   assert.equal(bootstrap.status, 75, bootstrap.stderr)
   assert.match(bootstrap.stderr, /vm2api_control_plane_already_running/)
   assert.equal(fs.existsSync(path.join(project, 'bin')), false, 'rejected bootstrap must not touch shared binaries')
+  // A second rejected launch must also leave the same live schema intact.
+  await expectRejected()
   assert.equal((await fetch(`${host.baseUrl}/health`)).status, 200)
 
   await stopGateway(host)
   replacement = await startContainerRuntime()
+  assert.equal(replacement.pgSchema, host.pgSchema)
   assert.equal((await fetch(`${replacement.baseUrl}/health`)).status, 200)
 })

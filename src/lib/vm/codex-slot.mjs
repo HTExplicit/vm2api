@@ -3,6 +3,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { atomicWriteJson, readJsonCached } from './vm-file.mjs'
 import {
   codexSiwcOwner,
@@ -16,7 +17,7 @@ import {
   buildCodexUsageView,
   codexQuotaPark,
   hasSpendableCodexCredits,
-  normalizeCodexExtra,
+  mergeCodexUsage,
   codexUsageWithSample,
   codexCreditsView,
 } from '../protocol/codex-usage.mjs'
@@ -334,20 +335,18 @@ export function codexSubscriptionAccountId(account = {}) {
   return id.startsWith('user-') ? '' : id
 }
 
+const subscriptionPlanAliases = new Map([
+  ['chatgptprolite', 'prolite'],
+  ['chatgptpro', 'pro'],
+  ['chatgptpromax', 'promax'],
+  ['chatgptteamplan', 'team'],
+  ['chatgptplus', 'plus'],
+  ['chatgptplusplan', 'plus'],
+])
+
 export function normalizeCodexSubscriptionPlan(value) {
   const plan = firstString(value)
-  return (
-    {
-      chatgptprolite: 'prolite',
-      chatgptpro: 'pro',
-      chatgptpromax: 'promax',
-      chatgptteamplan: 'team',
-      chatgptplus: 'plus',
-      chatgptplusplan: 'plus',
-    }[plan.toLowerCase()] ||
-    plan ||
-    null
-  )
+  return subscriptionPlanAliases.get(plan.toLowerCase()) || plan || null
 }
 
 /** API metadata lives on the slot, outside the credential file shared with the kernel. */
@@ -482,9 +481,9 @@ export function persistCodexCredentialState(
   }
   if (!rawVm || typeof rawVm !== 'object') return null
   const store = getActiveCodexRuntimeStore()
-  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
   const vm = store ? structuredClone(store.mergeVm(rawVm)) : { ...rawVm }
   const code = error ? String(error) : null
+  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
   const prevPendingAutoStop = !code ? sanitizeAutoStop(rawVm.auto_stop || vm.auto_stop) : null
   const clearedPendingAutoStop = prevPendingAutoStop?.state === 'pending'
   if (!clearedPendingAutoStop && (vm.refresh_error || null) === code && (vm.codex?.refresh_error || null) === code) {
@@ -659,7 +658,7 @@ export function markCodexGrantDead(
 export function persistCodexQuotaSnapshot(
   projectRoot,
   vmId,
-  { extra, resetCredits, credits, planType, sampledAt, checkedAt, email, now, slotRegistry = null, lifecycleTracker = null } = {},
+  { extra, resetCredits, credits, planType, sampledAt, checkedAt, pendingReason, email, now, slotRegistry = null, lifecycleTracker = null } = {},
 ) {
   if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
   const stampNow = Number.isFinite(now) ? Number(now) : Date.now()
@@ -672,15 +671,20 @@ export function persistCodexQuotaSnapshot(
   }
   if (!rawVm || typeof rawVm !== 'object') return null
   const store = getActiveCodexRuntimeStore()
-  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
   const vm = store ? structuredClone(store.mergeVm(rawVm)) : { ...rawVm }
+  const pendingOnly = pendingReason && !extra && !resetCredits && !credits && !planType && !checkedAt && !email
+  if (pendingOnly && !vm.codex) return null
   vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
   if (extra && typeof extra === 'object') {
     const previous = vm.codex.usage || buildCodexUsageView(vm.codex.extra || {})
-    vm.codex.extra = normalizeCodexExtra({ ...(vm.codex.extra || {}), ...extra })
-    vm.codex.usage = codexUsageWithSample(vm.codex.extra, previous, {
-      sampledAt: sampledAt || extra.codex_usage_updated_at || null,
-    })
+    const merged = mergeCodexUsage(vm.codex.extra || {}, extra, sampledAt || extra.codex_usage_updated_at)
+    vm.codex.extra = merged.extra
+    vm.codex.usage = codexUsageWithSample(merged.extra, previous, { sampledAt: merged.sampledAt, pendingReason })
+  } else if (pendingReason) {
+    const previous = vm.codex.usage
+    const usage = codexUsageWithSample(vm.codex.extra || {}, previous || null, { pendingReason })
+    if (pendingOnly && previous?.pending_reason === pendingReason && isDeepStrictEqual(usage, previous)) return vm
+    vm.codex.usage = usage
   }
   if (credits) vm.codex.credits = credits
   if (checkedAt) vm.codex.credits_checked_at = checkedAt
@@ -707,16 +711,7 @@ export function persistCodexQuotaSnapshot(
       fetched_at: resetCredits.fetched_at || new Date().toISOString(),
     }
   }
-  vm.updated_at = new Date(stampNow).toISOString()
-  if (bypassVmJson) {
-    store.noteVmJsonWriteAvoided(1)
-    store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
-  } else {
-    atomicWriteJson(file, vm, { mode: 0o600 })
-    if (store) {
-      store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
-    }
-  }
+  writeCodexQuotaState(file, vmId, vm, store, { critical: true, now: stampNow })
   if (cleanEmail) {
     try {
       const accounts = readCodexAccounts(projectRoot, vmId)
@@ -727,47 +722,52 @@ export function persistCodexQuotaSnapshot(
         writeCodexAccounts(projectRoot, vmId, accounts)
       }
     } catch {}
-    const reg = slotRegistry || activeCodexSlotRegistry
-    const tracker = lifecycleTracker || activeCodexLifecycleTracker
-    try {
-      reg?.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email: cleanEmail })
-    } catch {}
-    try {
-      const active = tracker?.getSlotLifecycleSummary?.(vmId)
-      if (active && (!active.email || active.email !== cleanEmail)) {
-        tracker?.onCredentialLoaded?.({
-          slotId: vmId,
-          provider: 'openai',
-          credentialKey: active.credential_key,
-          authMethod: active.auth_method,
-          externalAccountId: vm?.codex?.chatgpt_account_id || null,
-          email: cleanEmail,
-        })
-      }
-    } catch {}
+    syncCodexQuotaEmail(vmId, cleanEmail, vm.codex?.chatgpt_account_id, slotRegistry, lifecycleTracker)
   }
   return vm
 }
 
-export function markCodexQuotaRefreshPending(projectRoot, vmId, { reason = 'quota_sample_missing' } = {}) {
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  const vm = readJsonCached(file)
-  if (!vm?.codex) return null
-  const previous = vm.codex.usage || buildCodexUsageView(vm.codex.extra || {})
-  vm.codex.usage = codexUsageWithSample(vm.codex.extra || {}, previous, { pendingReason: reason })
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+export function syncCodexQuotaEmail(vmId, email, accountId, slotRegistry, lifecycleTracker) {
+  const reg = slotRegistry || activeCodexSlotRegistry
+  const tracker = lifecycleTracker || activeCodexLifecycleTracker
+  try {
+    reg?.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email })
+  } catch {}
+  try {
+    const active = tracker?.getSlotLifecycleSummary?.(vmId)
+    if (active && active.email !== email) {
+      tracker.onCredentialLoaded?.({
+        slotId: vmId,
+        provider: 'openai',
+        credentialKey: active.credential_key,
+        authMethod: active.auth_method,
+        externalAccountId: accountId || null,
+        email,
+      })
+    }
+  } catch {}
 }
 
-export function summarizeCodexSlot(projectRoot, rawVm = {}) {
-  const store = getActiveCodexRuntimeStore()
+export function markCodexQuotaRefreshPending(projectRoot, vmId, { reason = 'quota_sample_missing' } = {}) {
+  return persistCodexQuotaSnapshot(projectRoot, vmId, { pendingReason: reason })
+}
+
+export function writeCodexQuotaState(file, vmId, vm, store, { critical, now }) {
+  vm.updated_at = new Date(now).toISOString()
+  if (store?.shouldBypassVmJsonHotWrite?.()) store.noteVmJsonWriteAvoided(1)
+  else atomicWriteJson(file, vm, { mode: 0o600 })
+  if (store) store.put(vmId, buildCodexRuntimeFromVm(vm, { now }), { critical, now })
+}
+
+export function summarizeCodexSlot(projectRoot, rawVm = {}, { mergeRuntime = true } = {}) {
+  const store = mergeRuntime && getActiveCodexRuntimeStore()
   const vm = store && rawVm?.id ? store.mergeVm(rawVm) : rawVm
   const accounts = projectRoot && vm?.id ? readCodexAccounts(projectRoot, vm.id) : []
   const first = enrichCodexAccountIdentity(accounts[0] || {})
   const extra = vm.codex?.extra || vm.codex_extra || {}
   // extra is the source of truth; the stored view is only a fallback for slots without extra.
-  const previous = vm.codex?.usage || buildCodexUsageView(extra)
-  const usage = codexUsageWithSample(Object.keys(extra).length ? extra : previous.snapshot || {}, previous)
+  const previous = vm.codex?.usage
+  const usage = codexUsageWithSample(Object.keys(extra).length ? extra : previous?.snapshot || {}, previous || null)
   const hasAccess = !!(first.access_token || vm.codex?.has_access)
   const hasRefresh = !!(first.refresh_token || vm.codex?.has_refresh)
   const storedExpiry = first.expires_at || vm.codex?.expires_at || null

@@ -19,11 +19,12 @@
  * - Graceful shutdown drain barrier (`flush()` / `close()`) awaiting all active channels
  * - Async `ctid`-batched retention cleanup (`runRetentionCleanupAsync`) preserving
  *   exact `account_lifetime_usage_archive`, `usage_logs_pruned_through`, `request_log_debug`
- *   window-cutoff size trim, and `request_attempts` retention semantics.
+ *   byte-budget size trim, and `request_attempts` retention semantics.
  */
 
 import crypto from 'node:crypto'
 import {
+  ACTIVE_REFUSAL_SOURCE_IDS_SQL,
   archiveReferencedRefusalEvidencePgAsync,
   pruneOrphanedRefusalEvidencePgAsync,
 } from '../repos/refusal-evidence-logs-repo.mjs'
@@ -114,12 +115,14 @@ const USAGE_LOG_COLUMN_SPECS = Object.freeze([
   ['advisor_cost', 'double precision'],
   ['upstream_type', 'text'],
   ['error_details', 'text'],
-  ['source_account_id', 'text'],
-  ['source_vm_id', 'text'],
-  ['source_email', 'text'],
-  ['sent_model', 'text'],
-  ['upstream_response_model', 'text'],
-  ['failure_diagnostics_json', 'text'],
+  // The sync repository observed these fields immediately after the named field.
+  // Their positions in the PostgreSQL writer's public column list stay fixed.
+  ['source_account_id', 'text', 'account_id'],
+  ['source_vm_id', 'text', 'account_id'],
+  ['source_email', 'text', 'account_id'],
+  ['sent_model', 'text', 'upstream_model'],
+  ['upstream_response_model', 'text', 'upstream_model'],
+  ['failure_diagnostics_json', 'text', 'error_message'],
 ])
 
 const REQUEST_ATTEMPT_COLUMN_SPECS = Object.freeze([
@@ -364,36 +367,62 @@ function resolveSynchronousCommit(optValue, envValue = process.env.VM2API_LOG_SY
   return false
 }
 
-/**
- * Convert a usage log summary object to the ordered parameter array matching `USAGE_LOG_COLUMNS`.
- * Preserves full parity with `UsageLogsRepo`'s `toRow()` (including `ts` -> `created_at`,
- * `ip` -> `ip_address`, nullable `cache_creation_tokens`, and boolean -> 0/1 conversions).
- */
+const keepText = (value) => value
+
+/** Compile each column's conversion once. Synchronous writes keep SQLite text and binding semantics. */
+function usageColumnReader(column, batch) {
+  const text = batch ? stripNul : keepText
+  const json = batch ? safeJsonStringify : JSON.stringify
+  if (column === 'id') return (rec) => text(rec.id ?? rec.request_id ?? (batch ? crypto : globalThis.crypto).randomUUID())
+  if (column === 'created_at') return (rec) => text(rec.created_at ?? rec.ts ?? (batch ? new Date().toISOString() : null))
+  if (column === 'ip_address') return (rec) => text(rec.ip_address ?? rec.ip ?? null)
+  if (column === 'stream') return (rec) => rec.stream ? 1 : 0
+  if (column === 'has_tools' || (batch && (column === 'model_mismatch' || column === 'long_context'))) {
+    return (rec) => rec[column] == null ? null : rec[column] ? 1 : 0
+  }
+  if (column === 'failure_diagnostics_json') return (rec) => rec.failure_diagnostics == null ? null : json(rec.failure_diagnostics)
+  if (!batch && (column === 'error_details' || column === 'advisor_usage')) {
+    // Keep the repository's getter observations as well as its JSON.stringify behavior.
+    return (rec) => {
+      if (rec[column] == null || rec[column] === '') return null
+      return typeof rec[column] === 'string' ? rec[column] : JSON.stringify(rec[column])
+    }
+  }
+  if (batch && JSON_TEXT_USAGE_COLUMNS.has(column)) {
+    return (rec) => {
+      const value = rec[column]
+      if (value == null || value === '') return null
+      return typeof value === 'string' ? text(value) : json(value)
+    }
+  }
+  if (column === 'cache_creation_tokens') return (rec) => rec[column] == null ? null : Number(rec[column]) || 0
+  if (ZERO_DEFAULT_USAGE_COLUMNS.has(column)) return (rec) => Number(rec[column]) || 0
+  return null
+}
+
+const usageBindings = USAGE_LOG_COLUMN_SPECS.map(([column, , after], index) => ({
+  column, after, index, batch: usageColumnReader(column, true), sync: usageColumnReader(column, false),
+}))
+const syncGroups = Map.groupBy(usageBindings, binding => binding.after)
+const syncBindings = syncGroups.get(undefined).flatMap(binding => [binding, ...(syncGroups.get(binding.column) ?? [])])
+
 export function usageLogToRow(rec = {}) {
-  return USAGE_LOG_COLUMNS.map((c) => {
-    if (c === 'id') return stripNul(rec.id ?? rec.request_id ?? crypto.randomUUID())
-    if (c === 'created_at') return stripNul(rec.created_at ?? rec.ts ?? new Date().toISOString())
-    if (c === 'ip_address') return stripNul(rec.ip_address ?? rec.ip ?? null)
-    if (c === 'stream') return rec.stream ? 1 : 0
-    if (c === 'has_tools') return rec.has_tools == null ? null : rec.has_tools ? 1 : 0
-    if (c === 'model_mismatch') return rec.model_mismatch == null ? null : rec.model_mismatch ? 1 : 0
-    if (c === 'long_context') return rec.long_context == null ? null : rec.long_context ? 1 : 0
-    if (c === 'failure_diagnostics_json') {
-      return rec.failure_diagnostics == null ? null : safeJsonStringify(rec.failure_diagnostics)
-    }
-    if (JSON_TEXT_USAGE_COLUMNS.has(c)) {
-      const val = rec[c]
-      if (val == null || val === '') return null
-      return typeof val === 'string' ? stripNul(val) : safeJsonStringify(val)
-    }
-    if (c === 'cache_creation_tokens') {
-      return rec[c] == null ? null : Number(rec[c]) || 0
-    }
-    if (ZERO_DEFAULT_USAGE_COLUMNS.has(c)) {
-      return Number(rec[c]) || 0
-    }
-    return rec[c] == null ? null : stripNul(rec[c])
-  })
+  const values = new Array(usageBindings.length)
+  for (let i = 0; i < values.length; i++) {
+    const binding = usageBindings[i]
+    if (binding.batch) values[i] = binding.batch(rec)
+    else values[i] = rec[binding.column] == null ? null : stripNul(rec[binding.column])
+  }
+  return values
+}
+
+export function syncUsageLogToRow(rec) {
+  const values = new Array(syncBindings.length)
+  for (let i = 0; i < values.length; i++) {
+    const binding = syncBindings[i]
+    values[binding.index] = binding.sync ? binding.sync(rec) : rec[binding.column] ?? null
+  }
+  return values
 }
 
 /**
@@ -818,7 +847,7 @@ export class PgLogWriter {
       // If parent was logged in debug mode but its debug row already left the queue,
       // fall back to the flush + DB merge path so debug continuation is not lost.
       if (usageItem.log_mode === 'debug' && debugIdx === -1) return false
-  }
+    }
 
     const deltaMs = Number.isFinite(Number(durationMs)) && Number(durationMs) > 0 ? Math.trunc(Number(durationMs)) : 0
     if (deltaMs > 0) {
@@ -1047,7 +1076,7 @@ export class PgLogWriter {
           usageEntries,
           USAGE_LOG_CONFLICT_SQL,
         )
-    }
+      }
       if (attemptEntries.length > 0) {
         attemptsFlushed = await this._executeChunkedBatch(
           'request_attempts',
@@ -1065,7 +1094,7 @@ export class PgLogWriter {
           debugEntries,
           REQUEST_DEBUG_CONFLICT_SQL,
         )
-    }
+      }
     }
 
     this._stats.batches += 1
@@ -1285,9 +1314,9 @@ export class PgLogWriter {
         // or roll back `usage_logs` / `request_attempts` in the outer transaction.
         const res = await this._runChunksOnClient(
           client,
-      'request_log_debug',
-      REQUEST_DEBUG_COLUMNS,
-      REQUEST_DEBUG_COLUMN_TYPES,
+          'request_log_debug',
+          REQUEST_DEBUG_COLUMNS,
+          REQUEST_DEBUG_COLUMN_TYPES,
           debugEntries,
           REQUEST_DEBUG_CONFLICT_SQL,
           { useSavepoint: true, savepointName: 'sp_debug' },
@@ -1331,9 +1360,9 @@ export class PgLogWriter {
             REQUEST_DEBUG_COLUMNS,
             REQUEST_DEBUG_COLUMN_TYPES,
             debugEntries,
-      REQUEST_DEBUG_CONFLICT_SQL,
-    )
-  }
+            REQUEST_DEBUG_CONFLICT_SQL,
+          )
+        }
       }
     } finally {
       if (client && typeof client.release === 'function') client.release()
@@ -1557,16 +1586,19 @@ function resolveCleanupOptions(opts) {
   }
 }
 
+// A tuple position is unique within one relation. Lock the selected version
+// so an update to its timestamp cannot turn a fresh row into a deletion.
+function physicalBatch(table, predicate) {
+  return `SELECT tableoid, ctid FROM ${table} WHERE ${predicate} LIMIT $2 FOR UPDATE`
+}
+
 const CTID_ARCHIVE_AND_DELETE_USAGE_SQL = `
 WITH doomed AS (
-  SELECT ctid
-  FROM usage_logs
-  WHERE created_at < $1
-  LIMIT $2
+  ${physicalBatch('usage_logs', 'created_at < $1')}
 ),
 deleted AS (
   DELETE FROM usage_logs
-  WHERE ctid IN (SELECT ctid FROM doomed)
+  WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM doomed)
   RETURNING
     usage_account_id,
     final_account_id,
@@ -1591,30 +1623,29 @@ archived AS (
     total_cost = account_lifetime_usage_archive.total_cost + EXCLUDED.total_cost,
     total_tokens = account_lifetime_usage_archive.total_tokens + EXCLUDED.total_tokens
   RETURNING 1
+),
+boundary AS (
+  INSERT INTO settings (key, value, updated_at)
+  SELECT '${PRUNED_THROUGH_KEY}', to_jsonb($1::text)::text, $3::text WHERE EXISTS (SELECT 1 FROM deleted)
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+  WHERE settings.value IS NULL OR settings.value !~ '^"[+-]?[0-9]{4,}(-|")' OR settings.value COLLATE "C" < EXCLUDED.value COLLATE "C"
 )
 SELECT
   (SELECT COUNT(*)::bigint FROM deleted) AS deleted_count,
   (SELECT COUNT(*)::bigint FROM archived) AS archived_accounts
 `
 
-const CTID_DELETE_OLD_DEBUG_SQL = `
-WITH doomed AS (
-  DELETE FROM request_log_debug
-  WHERE ctid IN (
-  SELECT ctid FROM request_log_debug WHERE ts < $1 LIMIT $2
-  )
+function deleteDebugBatchSql(targets) {
+  // The position array enables PostgreSQL's TID scan. The relation/position
+  // check remains necessary because two inherited tables can share a tuple position.
+  return `
+WITH victims(relation_id, tuple_id) AS MATERIALIZED (${targets}), doomed AS (
+  DELETE FROM request_log_debug AS d
+  WHERE d.ctid = ANY(ARRAY(SELECT v.tuple_id FROM victims v))
+    AND (d.tableoid, d.ctid) IN (SELECT v.relation_id, v.tuple_id FROM victims v)
   RETURNING request_id, record_json
 ),
-active_ids AS (
-  SELECT source_request_id AS request_id FROM refusal_guards
-    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
-  UNION
-  SELECT source_request_id AS request_id FROM refusal_device_blocks
-    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
-  UNION
-  SELECT source_request_id AS request_id FROM refusal_session_blocks
-    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
-),
+active_ids AS (${ACTIVE_REFUSAL_SOURCE_IDS_SQL}),
 archived AS (
   INSERT INTO refusal_evidence_logs (request_id, debug_json, created_at, updated_at)
   SELECT d.request_id, d.record_json, $3, $3
@@ -1625,66 +1656,30 @@ archived AS (
     updated_at = EXCLUDED.updated_at
   RETURNING 1
 )
-SELECT (SELECT COUNT(*)::bigint FROM doomed) AS deleted_count
-`
+SELECT COUNT(*)::bigint AS deleted_count FROM doomed`
+}
 
-const DEBUG_SIZE_CUTOFF_SQL = `
-SELECT ts AS cutoff_ts, request_id AS cutoff_request_id
-FROM (
-  SELECT
-    ts,
-    request_id,
-    SUM(OCTET_LENGTH(record_json)) OVER (
-      ORDER BY ts DESC, request_id DESC
-      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-    ) AS cum_bytes
-  FROM request_log_debug
-) ranked
-WHERE cum_bytes > $1
-ORDER BY ts DESC, request_id DESC
-LIMIT 1
-`
+const CTID_DELETE_OLD_DEBUG_SQL = deleteDebugBatchSql(physicalBatch('request_log_debug', 'ts < $1'))
 
-const CTID_DELETE_DEBUG_UP_TO_CUTOFF_SQL = `
-WITH doomed AS (
-  DELETE FROM request_log_debug
-  WHERE ctid IN (
-    SELECT ctid
-    FROM request_log_debug
-    WHERE ts < $1 OR (ts = $1 AND request_id <= $2)
-    LIMIT $3
+// A row exceeds the budget exactly when the bytes strictly older than it fall
+// short of the excess. Only the oldest batch can be deleted in this statement.
+const TRIM_DEBUG_BATCH_SQL = deleteDebugBatchSql(`
+  WITH budget AS (
+    SELECT SUM(OCTET_LENGTH(record_json)) - $1::bigint AS excess FROM request_log_debug
+  ), oldest AS (
+    SELECT tableoid, ctid, ts, request_id, OCTET_LENGTH(record_json) AS bytes
+    FROM request_log_debug WHERE (SELECT excess > 0 FROM budget)
+    ORDER BY ts, request_id, tableoid, ctid LIMIT $2
+  ), ranked AS (
+    SELECT tableoid, ctid, COALESCE(SUM(bytes) OVER (
+      ORDER BY ts, request_id, tableoid, ctid ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    ), 0) AS older_bytes FROM oldest
   )
-  RETURNING request_id, record_json
-),
-active_ids AS (
-  SELECT source_request_id AS request_id FROM refusal_guards
-    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
-  UNION
-  SELECT source_request_id AS request_id FROM refusal_device_blocks
-    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
-  UNION
-  SELECT source_request_id AS request_id FROM refusal_session_blocks
-    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
-),
-archived AS (
-  INSERT INTO refusal_evidence_logs (request_id, debug_json, created_at, updated_at)
-  SELECT d.request_id, d.record_json, $4, $4
-  FROM doomed d
-  JOIN active_ids a ON a.request_id = d.request_id
-  ON CONFLICT (request_id) DO UPDATE SET
-    debug_json = COALESCE(EXCLUDED.debug_json, refusal_evidence_logs.debug_json),
-    updated_at = EXCLUDED.updated_at
-  RETURNING 1
-)
-SELECT (SELECT COUNT(*)::bigint FROM doomed) AS deleted_count
-`
+  SELECT tableoid, ctid FROM ranked WHERE older_bytes < (SELECT excess FROM budget)`)
 
 const CTID_DELETE_OLD_ATTEMPTS_SQL = `
 DELETE FROM request_attempts
-WHERE ctid IN (
-  SELECT ctid FROM request_attempts WHERE started_at < $1 LIMIT $2
-)
-`
+WHERE (tableoid, ctid) IN (${physicalBatch('request_attempts', 'started_at < $1')})`
 
 /**
  * Async batched PostgreSQL retention cleanup for `usage_logs`, `request_log_debug`,
@@ -1696,8 +1691,7 @@ WHERE ctid IN (
  *    archiving each deleted batch into `account_lifetime_usage_archive`.
  * 2. Monotonically advances `settings.usage_logs_pruned_through` when rows were pruned.
  * 3. Deletes expired `request_log_debug` in `ctid` batches (`LIMIT 5000`).
- * 4. Trims oldest `request_log_debug` rows exceeding `maxBytes` via a single window scan
- *    (`SUM(OCTET_LENGTH(record_json)) OVER (ORDER BY ts DESC)`) + `ctid`-batched deletes.
+ * 4. Trims oldest debug records using the current byte excess in each batch.
  * 5. Deletes expired `request_attempts` in `ctid` batches (`WHERE started_at < $1 LIMIT $2`).
  */
 export async function runRetentionCleanupAsync(pool, opts = {}) {
@@ -1737,100 +1731,39 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
       nowIso: cfg.nowIso,
     })
 
-    // 1. Archive & delete expired usage_logs in ctid-bounded atomic batches.
-    let usageDeleted = 0
-    let usageBatches = 0
-    for (let i = 0; i < cfg.maxBatches; i += 1) {
-      const res = await runner.query(CTID_ARCHIVE_AND_DELETE_USAGE_SQL, [cfg.usageCutoff, cfg.batchSize])
-      const n = Number(res.rows?.[0]?.deleted_count ?? res.rowCount ?? 0)
-      if (n <= 0) break
-      usageDeleted += n
-      usageBatches += 1
-      if (n < cfg.batchSize) break
-    }
-
-    // 2. Monotonically advance `settings.usage_logs_pruned_through` when rows were pruned.
-    if (usageDeleted > 0) {
-      const prevRes = await runner.query('SELECT value FROM settings WHERE key = $1', [PRUNED_THROUGH_KEY])
-      let prev = null
-      const rawPrev = prevRes.rows?.[0]?.value
-      if (rawPrev != null) {
-        try {
-          prev = JSON.parse(rawPrev)
-        } catch {
-          prev = null
-        }
-      }
-      if (!prev || prev < cfg.usageCutoff) {
-        await runner.query(
-          `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
-           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-          [PRUNED_THROUGH_KEY, JSON.stringify(cfg.usageCutoff), new Date().toISOString()],
-        )
-      }
-    }
-
-    // 3. Delete expired request_log_debug rows in ctid-bounded batches.
-    let debugByAge = 0
-    let debugBatches = 0
-    for (let i = 0; i < cfg.maxBatches; i += 1) {
-      const res = await runner.query(CTID_DELETE_OLD_DEBUG_SQL, [cfg.debugCutoff, cfg.batchSize, cfg.nowIso])
-      const n = Number(res.rows?.[0]?.deleted_count ?? res.rowCount ?? 0)
-      if (n <= 0) break
-      debugByAge += n
-      debugBatches += 1
-      if (n < cfg.batchSize) break
-    }
-
-    // 4. Trim oldest request_log_debug rows exceeding maxBytes via single window cutoff + ctid batches.
-    let debugBySize = 0
-    if (cfg.maxBytes > 0) {
-      const cutoffRes = await runner.query(DEBUG_SIZE_CUTOFF_SQL, [cfg.maxBytes])
-      const cutoffRow = cutoffRes.rows?.[0] || null
-      const cutoffTs = cutoffRow?.cutoff_ts ?? null
-      const cutoffReqId = cutoffRow?.cutoff_request_id ?? null
-      if (cutoffTs != null && cutoffTs !== '' && cutoffReqId != null && cutoffReqId !== '') {
-        for (let i = 0; i < cfg.maxBatches; i += 1) {
-          const delRes = await runner.query(CTID_DELETE_DEBUG_UP_TO_CUTOFF_SQL, [
-            cutoffTs,
-            cutoffReqId,
-            cfg.batchSize,
-            cfg.nowIso,
-          ])
-          const n = Number(delRes.rows?.[0]?.deleted_count ?? delRes.rowCount ?? 0)
+    async function drain(sql, params) {
+      let rows = 0, batches = 0
+      while (batches < cfg.maxBatches) {
+        const res = await runner.query(sql, params)
+        const n = Number(res.rows?.[0]?.deleted_count ?? res.rowCount ?? 0)
         if (n <= 0) break
-        debugBySize += n
-        debugBatches += 1
-          if (n < cfg.batchSize) break
+        rows += n
+        batches++
+        if (n < cfg.batchSize) break
       }
-    }
+      return { rows, batches }
     }
 
-    // 5. Delete expired request_attempts rows in ctid-bounded batches (aligned with usageCutoff).
-    let attemptsDeleted = 0
-    let attemptsBatches = 0
-    for (let i = 0; i < cfg.maxBatches; i += 1) {
-      const res = await runner.query(CTID_DELETE_OLD_ATTEMPTS_SQL, [cfg.usageCutoff, cfg.batchSize])
-      const n = Number(res.rowCount ?? 0)
-      if (n <= 0) break
-      attemptsDeleted += n
-      attemptsBatches += 1
-      if (n < cfg.batchSize) break
-    }
+    const usage = await drain(CTID_ARCHIVE_AND_DELETE_USAGE_SQL, [cfg.usageCutoff, cfg.batchSize, cfg.nowIso])
+    const age = await drain(CTID_DELETE_OLD_DEBUG_SQL, [cfg.debugCutoff, cfg.batchSize, cfg.nowIso])
+    const size = cfg.maxBytes > 0
+      ? await drain(TRIM_DEBUG_BATCH_SQL, [cfg.maxBytes, cfg.batchSize, cfg.nowIso])
+      : { rows: 0, batches: 0 }
+    const attempts = await drain(CTID_DELETE_OLD_ATTEMPTS_SQL, [cfg.usageCutoff, cfg.batchSize])
 
     // 6. Garbage-collect orphaned refusal evidence snapshots.
     const refusalEvidencePruned = await pruneOrphanedRefusalEvidencePgAsync(runner, { nowIso: cfg.nowIso })
 
     return {
       skipped: false,
-      usage_logs: usageDeleted,
-      request_log_debug: debugByAge + debugBySize,
-      request_attempts: attemptsDeleted,
-      debug_by_age: debugByAge,
-      debug_by_size: debugBySize,
-      usage_batches: usageBatches,
-      debug_batches: debugBatches,
-      attempts_batches: attemptsBatches,
+      usage_logs: usage.rows,
+      request_log_debug: age.rows + size.rows,
+      request_attempts: attempts.rows,
+      debug_by_age: age.rows,
+      debug_by_size: size.rows,
+      usage_batches: usage.batches,
+      debug_batches: age.batches + size.batches,
+      attempts_batches: attempts.batches,
       refusal_evidence_archived: refusalEvidenceArchived,
       refusal_evidence_pruned: refusalEvidencePruned,
     }

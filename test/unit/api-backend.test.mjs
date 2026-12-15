@@ -1,4 +1,5 @@
 import test, { beforeEach, afterEach } from 'node:test'
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
@@ -2409,23 +2410,23 @@ async function runAccountApiProtocol(inbound, protocol, options = {}) {
   }
 }
 
-for (const [protocol, route, inbound, answer] of [
+for (const [protocol, route, input, budgetField, answer] of [
   [
     'openai.chat',
     '/v1/chat/completions',
-    { model: 'gpt-4.1-nano', messages: [{ role: 'user', content: 'hello' }], max_completion_tokens: 16 },
+    { messages: [{ role: 'user', content: 'hello' }] }, 'max_completion_tokens',
     (body) => body.choices?.[0]?.message?.content,
   ],
   [
     'openai.completions',
     '/v1/completions',
-    { model: 'o3', prompt: 'hello', max_tokens: 16 },
+    { prompt: 'hello' }, 'max_tokens',
     (body) => body.choices?.[0]?.text,
   ],
   [
     'openai.responses',
     '/v1/responses',
-    { model: 'o3', input: 'hello', max_output_tokens: 16 },
+    { input: 'hello' }, 'max_output_tokens',
     (body) =>
       body.output?.find((item) => item.type === 'message')?.content?.find((block) => block.type === 'output_text')
         ?.text,
@@ -2433,32 +2434,30 @@ for (const [protocol, route, inbound, answer] of [
   [
     'anthropic.messages',
     '/v1/messages',
-    { model: 'o3', messages: [{ role: 'user', content: 'hello' }], max_tokens: 16 },
+    { messages: [{ role: 'user', content: 'hello' }] }, 'max_tokens',
     (body) => body.content?.find((block) => block.type === 'text')?.text,
   ],
 ]) {
-  test(`account API ${protocol} reaches only the selected API key, retains model/budget, and returns text`, async () => {
-    const run = await runAccountApiProtocol({ ...inbound, stream: false }, protocol, { path: route })
-    assert.equal(run.response.statusCode, 200, JSON.stringify(run.response.body))
-    assert.equal(answer(run.response.body), 'OK')
-    assert.equal(run.sent.length, 1)
-    assert.equal(run.sent[0].url, 'https://api.openai.com/v1/responses')
-    assert.equal(run.sent[0].headers.authorization, 'Bearer fixture-a')
-    assert.equal(run.sent[0].proxy_url, 'socks5h://bound-current:1080')
-    assert.equal(run.sent[0].body.model, inbound.model, 'OAuth model mappings must not rewrite account API models')
-    assert.equal(
-      run.sent[0].body.max_output_tokens,
-      16,
-      'OAuth/Claude minimum budgets must not inflate the API request',
-    )
-    assert.equal(JSON.stringify(run.sent[0].body).includes('MUST_NOT_BE_IN_ACCOUNT_API'), false)
-    assert.equal(run.sent[0].body.store, false)
-    assert.equal(run.billed.length, 1)
-    assert.equal(run.billed[0][0].id, 'managed-a')
-    assert.equal(run.logs[0].via, 'api-kernel')
-    assert.equal(run.logs[0].account_id, 'api-key-a')
-    assert.equal(run.logs[0].final_account_id, 'api-key-a')
-    assert.equal(run.logs[0].vm_id, null)
+  test(`fork df4c17e74: account API ${protocol} preserves the selected model and requested output budget`, async () => {
+    await fc.assert(fc.asyncProperty(fc.constantFrom('o3', 'gpt-4.1-nano'), fc.integer({ min: 1, max: 8192 }), async (model, budget) => {
+      const run = await runAccountApiProtocol({ ...input, model, [budgetField]: budget, stream: false }, protocol, { path: route })
+      assert.equal(run.response.statusCode, 200, JSON.stringify(run.response.body))
+      assert.equal(answer(run.response.body), 'OK')
+      assert.equal(run.sent.length, 1)
+      assert.equal(run.sent[0].url, 'https://api.openai.com/v1/responses')
+      assert.equal(run.sent[0].headers.authorization, 'Bearer fixture-a')
+      assert.equal(run.sent[0].proxy_url, 'socks5h://bound-current:1080')
+      assert.equal(run.sent[0].body.model, model, 'OAuth model mappings must not rewrite account API models')
+      assert.equal(run.sent[0].body.max_output_tokens, budget, 'OAuth/Claude minimum budgets must not inflate the API request')
+      assert.equal(JSON.stringify(run.sent[0].body).includes('MUST_NOT_BE_IN_ACCOUNT_API'), false)
+      assert.equal(run.sent[0].body.store, false)
+      assert.equal(run.billed.length, 1)
+      assert.equal(run.billed[0][0].id, 'managed-a')
+      assert.equal(run.logs[0].via, 'api-kernel')
+      assert.equal(run.logs[0].account_id, 'api-key-a')
+      assert.equal(run.logs[0].final_account_id, 'api-key-a')
+      assert.equal(run.logs[0].vm_id, null)
+    }), { seed: 1250413, numRuns: 12, examples: [['o3', 16], ['gpt-4.1-nano', 16], ['o3', 4095], ['o3', 4096], ['o3', 4097]] })
   })
 }
 
@@ -2602,44 +2601,104 @@ test('tenant account API keys retain the existing platform API permission gate',
   assert.equal(run.billed.length, 0)
 })
 
-test('account API retains the managed-key quota gate before any upstream request', async () => {
-  const run = await runAccountApiProtocol(
-    { model: 'o3', messages: [{ role: 'user', content: 'hello' }] },
-    'openai.chat',
-    { keyGate: { ok: false, status: 429, code: 'api_key_quota_exhausted', message: 'quota exhausted' } },
+test('5cdb8af5d account API retains the managed-key quota gate before any upstream request', async () => {
+  const check = fc.asyncProperty(
+    fc.constantFrom('o3', 'gpt-4.1-nano'),
+    fc.boolean(),
+    fc.string({ minLength: 1, maxLength: 32 }),
+    async (model, stream, content) => {
+      const run = await runAccountApiProtocol({ model, stream, messages: [{ role: 'user', content }] }, 'openai.chat', {
+        keyGate: { ok: false, status: 429, code: 'api_key_quota_exhausted', message: 'quota exhausted' },
+      })
+      assert.equal(run.response.statusCode, 429)
+      assert.equal(run.response.body.error.code, 'api_key_quota_exhausted')
+      assert.equal(run.sent.length, 0)
+      assert.equal(run.billed.length, 0)
+      assert.equal(run.acquired, 1)
+    },
   )
-  assert.equal(run.response.statusCode, 429)
-  assert.equal(run.response.body.error.code, 'api_key_quota_exhausted')
-  assert.equal(run.sent.length, 0)
-  assert.equal(run.billed.length, 0)
+  await fc.assert(check, { seed: 8902153, numRuns: 18, examples: [['o3', false, 'hello']] })
 })
 
-test('account API Completions stream reaches the same key and ends exactly once', async () => {
-  const run = await runAccountApiProtocol(
-    { model: 'o3', prompt: 'hello', max_tokens: 16, stream: true },
-    'openai.completions',
-    { path: '/v1/completions' },
+test('5cdb8af5d account API Completions stream reaches the same key and ends exactly once', async () => {
+  const part = fc.constantFrom('O', 'K', '你好', '🧪', '[DONE]', '\n', 'data: ', '"')
+  const check = fc.asyncProperty(
+    fc.array(part, { minLength: 1, maxLength: 10 }),
+    fc.integer({ min: 1, max: 160 }),
+    async (parts, max_tokens) => {
+      const text = parts.join('')
+      const events = (body) => [
+        {
+          type: 'response.created',
+          response: { id: 'resp_offline', model: body.model, status: 'in_progress', output: [] },
+        },
+        {
+          type: 'response.output_item.added',
+          output_index: 0,
+          item: { type: 'message', id: 'msg_offline', role: 'assistant', status: 'in_progress', content: [] },
+        },
+        ...parts.map((delta) => ({
+          type: 'response.output_text.delta',
+          item_id: 'msg_offline',
+          output_index: 0,
+          content_index: 0,
+          delta,
+        })),
+        {
+          type: 'response.completed',
+          response: {
+            id: 'resp_offline',
+            model: body.model,
+            status: 'completed',
+            output: [
+              {
+                type: 'message',
+                id: 'msg_offline',
+                role: 'assistant',
+                status: 'completed',
+                content: [{ type: 'output_text', text }],
+              },
+            ],
+            usage: { input_tokens: 7, output_tokens: 1, total_tokens: 8 },
+          },
+        },
+      ]
+      const run = await runAccountApiProtocol(
+        { model: 'o3', prompt: 'hello', max_tokens, stream: true },
+        'openai.completions',
+        { path: '/v1/completions', events },
+      )
+      assert.equal(run.response.statusCode, 200)
+      assert.equal(run.sent.length, 1)
+      const data = run.response.wire
+        .split('\n')
+        .filter((line) => line.startsWith('data: '))
+        .map((line) => line.slice(6))
+      assert.equal(data.filter((value) => value === '[DONE]').length, 1)
+      const chunks = data.filter((value) => value !== '[DONE]').map((value) => JSON.parse(value))
+      assert.ok(chunks.length)
+      assert.ok(chunks.every((chunk) => chunk.object === 'text_completion'))
+      assert.equal(
+        chunks
+          .flatMap((chunk) => chunk.choices || [])
+          .map((choice) => choice.text || '')
+          .join(''),
+        text,
+      )
+      assert.equal(run.logs[0].account_id, 'api-key-a')
+      assert.equal(run.logs[0].vm_id, null)
+      assert.equal(run.billed.length, 1)
+      assert.equal(data.at(-1), '[DONE]')
+    },
   )
-  assert.equal(run.response.statusCode, 200)
-  assert.equal(run.sent.length, 1)
-  const data = run.response.wire
-    .split('\n')
-    .filter((line) => line.startsWith('data: '))
-    .map((line) => line.slice(6))
-  assert.equal(data.filter((value) => value === '[DONE]').length, 1)
-  const chunks = data.filter((value) => value !== '[DONE]').map((value) => JSON.parse(value))
-  assert.ok(chunks.length)
-  assert.ok(chunks.every((chunk) => chunk.object === 'text_completion'))
-  assert.equal(
-    chunks
-      .flatMap((chunk) => chunk.choices || [])
-      .map((choice) => choice.text || '')
-      .join(''),
-    'OK',
-  )
-  assert.equal(run.logs[0].account_id, 'api-key-a')
-  assert.equal(run.logs[0].vm_id, null)
-  assert.equal(run.billed.length, 1)
+  await fc.assert(check, {
+    seed: 8902154,
+    numRuns: 25,
+    examples: [
+      [['OK'], 16],
+      [['[DONE]', '\n', '🧪'], 8],
+    ],
+  })
 })
 
 function nativeToolsRequest() {
@@ -2880,56 +2939,43 @@ test('account API native Responses completes a two-round function and custom too
 })
 
 for (const stream of [false, true]) {
-  test(`account API Responses Lite preserves ordered tool declarations and strips only internal metadata for ${stream ? 'streaming' : 'JSON'} clients`, async () => {
+  test(`fork 7a8af9eb9 preserves Responses Lite tool order for ${stream ? 'streaming' : 'JSON'} clients`, async () => {
     const standard = nativeToolsRequest()
     const { tools, instructions, ...request } = standard
-    const internalMetadata = { content_item_metadata: [{ provenance: { type: 'harness', hook: false } }] }
-    const input = [
-      { type: 'additional_tools', role: 'developer', id: 'at_functions', tools: [tools[0]] },
-      {
-        type: 'message',
-        role: 'developer',
-        id: 'msg_instructions',
-        content: [{ type: 'input_text', text: instructions }],
-        internal_chat_message_metadata_passthrough: internalMetadata,
-      },
-      { ...standard.input[0], internal_chat_message_metadata_passthrough: internalMetadata },
-      ...standard.input.slice(1, 4),
-      { type: 'additional_tools', role: 'developer', id: 'at_patch', tools: [tools[1]] },
-      ...standard.input.slice(4),
-    ]
-    const inbound = {
-      ...request,
-      stream,
-      input,
-      tool_choice: 'auto',
-      reasoning: { ...standard.reasoning, context: 'all_turns' },
-      metadata: { integration: 'codex-lite' },
-      client_metadata: { 'x-openai-internal-codex-responses-lite': 'true' },
-    }
-    const original = structuredClone(inbound)
-    const expectedInput = input.map((item) => {
-      const { internal_chat_message_metadata_passthrough, ...publicItem } = item
-      return publicItem
+    const internal = { content_item_metadata: [{ provenance: { type: 'harness', hook: false } }] }
+    const positions = fc.array(fc.nat(8), { maxLength: 6 })
+    const check = fc.asyncProperty(positions, fc.nat(255), fc.string({ maxLength: 24 }), async (indices, mask, note) => {
+      const input = [
+        { type: 'message', role: 'developer', id: 'msg_instructions', content: [{ type: 'input_text', text: instructions }] },
+        ...request.input,
+      ]
+      for (const [i, index] of indices.entries()) {
+        const id = ['at_functions', 'at_patch'][i] || 'at_' + i
+        input.splice(Math.min(index, input.length), 0, {
+          type: 'additional_tools', role: 'developer', id, tools: [tools[i % tools.length]],
+        })
+      }
+      const expected = { ...request, input, stream: true, tool_choice: 'auto',
+        reasoning: { ...standard.reasoning, context: 'all_turns' }, metadata: { integration: note } }
+      const inbound = {
+        ...expected, stream, client_metadata: { 'x-openai-internal-codex-responses-lite': 'true' },
+        input: input.map((item, i) => (mask & (1 << (i % 8)))
+          ? { ...item, internal_chat_message_metadata_passthrough: internal } : item),
+      }
+      const original = structuredClone(inbound)
+      const run = await runAccountApiProtocol(inbound, 'openai.responses', {
+        events: () => [{ type: 'response.completed', response: nativeToolResponse() }],
+      })
+      assert.equal(run.response.statusCode, 200, JSON.stringify(run.response.body))
+      assert.deepEqual(run.sent[0].body, expected)
+      assert.deepEqual(inbound, original)
+      assert.equal(run.logs[0].has_tools, indices.length > 0)
+      assert.equal(run.logs[0].account_id, 'api-key-a')
+      assert.equal(run.logs[0].vm_id, null)
+      assert.equal(run.sent[0].proxy_url, 'socks5h://bound-current:1080')
+      assert.equal(run.billed.length, 1)
     })
-    const officialResponse = nativeToolResponse()
-    const run = await runAccountApiProtocol(inbound, 'openai.responses', {
-      events: () => [{ type: 'response.completed', response: officialResponse }],
-    })
-    assert.equal(run.response.statusCode, 200, JSON.stringify(run.response.body))
-    const { client_metadata, ...publicRequest } = inbound
-    assert.deepEqual(run.sent[0].body, { ...publicRequest, input: expectedInput, stream: true })
-    assert.equal(run.sent[0].body.tools, undefined)
-    assert.deepEqual(
-      run.sent[0].body.input.filter((item) => item.type === 'additional_tools'),
-      [input[0], input[6]],
-    )
-    assert.deepEqual(inbound, original)
-    assert.equal(run.logs[0].has_tools, true)
-    assert.equal(run.logs[0].account_id, 'api-key-a')
-    assert.equal(run.logs[0].vm_id, null)
-    assert.equal(run.sent[0].proxy_url, 'socks5h://bound-current:1080')
-    assert.equal(run.billed.length, 1)
+    await fc.assert(check, { seed: 1250407, numRuns: 18, examples: [[[0, 6], 6, 'codex-lite'], [[], 0, '']] })
   })
 }
 

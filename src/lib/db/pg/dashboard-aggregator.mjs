@@ -41,7 +41,14 @@ export const DASHBOARD_ROLLUP_SCHEMA_VERSION = 2
 export const AGGREGATOR_INVALIDATE_NAMESPACES = ['stats', 'stats-filtered', 'overview', 'panel-totals', 'logs-summary']
 export const VALID_ISO_TS_SQL =
   "(created_at IS NOT NULL AND LENGTH(created_at) >= 19 AND created_at >= '0000-01-01T00:00:00' AND created_at < '9999-12-31T23:59:59Z' AND SUBSTR(created_at, 5, 1) = '-' AND SUBSTR(created_at, 8, 1) = '-' AND SUBSTR(created_at, 11, 1) = 'T')"
-export const FABLE_PRED_SQL = "LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), TRIM(model), '')) LIKE '%fable%'"
+// PostgreSQL's one-argument btrim removes only ordinary spaces. Model selection
+// also falls back on a string made entirely of ECMAScript whitespace.
+const modelWhitespace = String.raw`U&'\0009\000a\000b\000c\000d\0020\00a0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200a\2028\2029\202f\205f\3000\feff'`
+const upstreamModel = `btrim(upstream_model, ${modelWhitespace})`
+export const FABLE_PRED_SQL = `LOWER(COALESCE(NULLIF(${upstreamModel}, ''), model, '')) LIKE '%fable%'`
+// Only these rows can have a different flag in a previously sealed hourly bucket.
+// The partial index in migration 039 uses the same predicate.
+export const LEGACY_FABLE_FALLBACK_SQL = `btrim(upstream_model) <> '' AND ${upstreamModel} = '' AND LOWER(model) LIKE '%fable%'`
 export const UNPRICED_PRED_SQL = `pricing_model = '${UNPRICED_MODEL}' AND (${TOTAL_TOKENS_SQL}) > 0`
 export const LIFETIME_ACCOUNT_SQL = `COALESCE(NULLIF(usage_account_id, ''),
   NULLIF(NULLIF(COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, '')), COALESCE(vm_id, '')), '—'))`
@@ -87,6 +94,21 @@ async function advanceV2Watermark(client, watermarkIso) {
   }
 }
 
+// The two small index samples are a billing plan hint, never a coverage
+// guarantee. A missed or concurrent write is checked by the reader itself.
+export const OUTCOME_CANDIDATES_SQL =
+  "(status IS NULL OR final_state = 'siwc-prewarm' OR (status = 499 AND final_state = 'cancelled'))"
+const RECENT_GAPS = `,
+         EXISTS (
+           SELECT FROM (SELECT total_requests, sla_success, sla_errors
+             FROM usage_dashboard_hourly_accounts ORDER BY bucket_start DESC LIMIT 8) recent
+           WHERE total_requests > sla_success + sla_errors
+         ) AND EXISTS (
+           SELECT FROM (SELECT status, error_code, final_state
+             FROM usage_logs WHERE ${OUTCOME_CANDIDATES_SQL} ORDER BY created_at DESC LIMIT 8) recent
+           WHERE status IS NULL AND ${SLA_ERROR_PRED}
+         ) AS recent_gaps`
+
 /**
  * Read current rollup readiness (watermark + schema version + v2 exclusive watermark + retention prune boundary)
  * in a single lookup so `totalsAsync()` and `billingStatsAsync()` can decide whether
@@ -96,7 +118,7 @@ async function advanceV2Watermark(client, watermarkIso) {
  * beyond `dashboard_rollup_v2_watermark` (e.g. during rollback+re-upgrade), `ready` fails closed to `false`
  * until the v2 aggregator catches up and covers the gap.
  */
-export async function readDashboardRollupStateAsync(pool) {
+export async function readDashboardRollupStateAsync(pool, { billing = false } = {}) {
   if (!pool || typeof pool.query !== 'function') return null
   try {
     const res = await pool.query(
@@ -104,7 +126,7 @@ export async function readDashboardRollupStateAsync(pool) {
          (SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1) AS last_aggregated_at,
          (SELECT value FROM settings WHERE key = $1) AS rollup_version,
          (SELECT value FROM settings WHERE key = $2) AS pruned_val,
-         (SELECT value FROM settings WHERE key = $3) AS v2_watermark`,
+         (SELECT value FROM settings WHERE key = $3) AS v2_watermark${billing ? RECENT_GAPS : ''}`,
       [DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY, PRUNED_THROUGH_KEY, DASHBOARD_ROLLUP_V2_WATERMARK_KEY],
     )
     const row = res?.rows?.[0]
@@ -125,6 +147,7 @@ export async function readDashboardRollupStateAsync(pool) {
     const prunedThroughMs = Number.isFinite(prunedMs) ? prunedMs : null
     return {
       version,
+      ...(billing ? { recentGaps: row.recent_gaps === true } : {}),
       ready: version >= DASHBOARD_ROLLUP_SCHEMA_VERSION && v2CoversWatermark && Number.isFinite(sealedHourMs),
       watermarkIso,
       watermarkMs: Number.isFinite(watermarkMs) ? watermarkMs : null,

@@ -249,15 +249,15 @@ describe('settings Gemini entry & scheduling config pane', () => {
     const turnSlice = html.slice(turnStart, idleStart)
     const idleSlice = html.slice(idleStart, perfStart)
     expect(turnSlice).toMatch(
-      /role="radio" aria-checked="true"[^>]*>5 分钟<\/button>/
+      /<input type="radio"[^>]*checked=""[^>]*\/>5 分钟<\/label>/
     )
     expect(idleSlice).toMatch(
-      /role="radio" aria-checked="true"[^>]*>3 分钟<\/button>/
+      /<input type="radio"[^>]*checked=""[^>]*\/>3 分钟<\/label>/
     )
-    expect(idleSlice).toContain('>30 秒</button>')
-    expect(idleSlice).toContain('>5 分钟</button>')
-    expect(idleSlice).toContain('>10 分钟</button>')
-    expect(idleSlice).not.toContain('>15 秒</button>')
+    expect(idleSlice).toContain('>30 秒</label>')
+    expect(idleSlice).toContain('>5 分钟</label>')
+    expect(idleSlice).toContain('>10 分钟</label>')
+    expect(idleSlice).not.toContain('>15 秒</label>')
   })
 
   it('aligns GEMINI_DEFAULTS, slider ceilings, protocol mode preservation, and custom shm state (#2906, #2913)', () => {
@@ -374,7 +374,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
       customRoutingHtml.indexOf('aria-label="CRAGGemini 性能配置"')
     )
     expect(customIdleSlice).toMatch(
-      /role="radio" aria-checked="true"[^>]*>5 分钟<\/button>/
+      /<input type="radio"[^>]*checked=""[^>]*\/>5 分钟<\/label>/
     )
   })
 
@@ -431,7 +431,7 @@ it('renders agy /usage probe interval (default 60s), custom input, and specified
   expect(defaultHtml).toContain('id="gemini-usage-probe-interval"')
   expect(defaultHtml).toContain('value="60"')
   expect(defaultHtml).toMatch(
-    /role="radio" aria-checked="true"[^>]*>60 秒 \(默认\)<\/button>/
+    /<input type="radio"[^>]*checked=""[^>]*\/>60 秒 \(默认\)<\/label>/
   )
   expect(defaultHtml).toContain('默认轮询全部已授权 OAuth 账号')
   expect(defaultHtml).toContain('账号 Alpha')

@@ -1,3 +1,4 @@
+import { openTestConnections } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -1989,12 +1990,10 @@ unixTest(
     t.after(() => fx.close())
 
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-nh-1845-'))
-    const logStore = new RequestLogStore({ dataDir, mode: 'debug' })
+    const { db } = await openTestConnections(t, 'handoff_log')
+    const logStore = new RequestLogStore({ db, dataDir, mode: 'debug' })
     const attemptsRepo = new RequestAttemptsRepo(logStore.db)
-    t.after(() => {
-      logStore.db.close()
-      fs.rmSync(dataDir, { recursive: true, force: true })
-    })
+    t.after(() => fs.rmSync(dataDir, { recursive: true }))
 
     const scheduler = {
       async selectAndReserve() {

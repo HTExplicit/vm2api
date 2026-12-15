@@ -1,3 +1,4 @@
+import { createUtf8LineReader } from '../protocol/sse-framing.mjs'
 import { OFFICIAL_CLAUDE_CLI_UA } from '../identity/vm-identity.mjs'
 import { stripIllegalCacheControlFields } from '../protocol/cache-ttl.mjs'
 import { officialMessagesBody } from '../protocol/anthropic-messages.mjs'
@@ -33,16 +34,16 @@ import {
 } from '../protocol/gemini-convert.mjs'
 import { claudeToOpenAIResponsesRequest } from './api-openai.mjs'
 import {
-  assembleCodexBodyFromSse,
+  createCodexResponseAssembler,
   codexBodyToAnthropicMessage,
   createAnthropicSseState,
   createChatSseState,
   responsesSseToAnthropicEvents,
   isToolArgumentsError,
+  parseResponsesSseLine,
   responsesSseToChatChunk,
   chatToCodexResponses,
 } from '../protocol/codex-convert.mjs'
-import { usageFromSseLine } from '../protocol/handle-codex.mjs'
 import { BETA_CONTEXT_1M } from '../protocol/claude-code-betas.mjs'
 import { shouldPassContext1mByPolicy } from '../protocol/model-policy.mjs'
 import { resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
@@ -261,24 +262,24 @@ function mergeCallerProtocolHeaders(base = {}, caller = {}, configured = {}, mod
 }
 
 export async function readApiSseLines(stream, onLine, restorer = null) {
-  let buf = ''
+  const lines = createUtf8LineReader()
   let receivedAt = null
-  const emit = async (line) => {
-    if (restorer) for (const pending of restorer.before(line)) await onLine(pending, receivedAt)
-    return onLine(restorer ? await restorer.line(line) : line, receivedAt)
-  }
+  const emit = restorer ? async (line, at) => {
+    for (const pending of restorer.before(line)) if ((await onLine(pending, at)) === false) return false
+    return onLine(await restorer.line(line), at)
+  } : onLine
   for await (const chunk of stream) {
     receivedAt = Date.now()
-    buf += chunk.toString('utf8')
-    let idx
-    while ((idx = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, idx)
-      buf = buf.slice(idx + 1)
-      if ((await emit(line)) === false) return
+    const batch = lines.push(chunk)
+    if (Array.isArray(batch)) {
+      for (let i = 0; i < batch.length; i++) if ((await emit(batch[i], receivedAt)) === false) return
+    } else {
+      for (const line of batch) if ((await emit(line, receivedAt)) === false) return
     }
   }
-  if (buf && (await emit(buf)) === false) return
-  if (restorer) for (const line of await restorer.finish()) await onLine(line, receivedAt)
+  const tail = lines.finish()
+  if (tail && (await emit(tail, receivedAt)) === false) return
+  if (restorer) for (const line of await restorer.finish()) if ((await onLine(line, receivedAt)) === false) return
 }
 
 const ABORT_READ_CODES = new Set(['ECONNRESET', 'ABORT_ERR', 'ERR_STREAM_PREMATURE_CLOSE'])
@@ -295,18 +296,6 @@ async function readLinesUntilAbort(signal, stream, onLine, restorer = null) {
     await readApiSseLines(stream, onLine, restorer)
   } catch (error) {
     if (!isAbortReadError(signal, error)) throw error
-  }
-}
-
-function openAIResponsesSseEvent(line) {
-  const raw = String(line || '').trim()
-  if (!raw.startsWith('data:')) return null
-  const payload = raw.slice(5).trim()
-  if (!payload || payload === '[DONE]') return null
-  try {
-    return JSON.parse(payload)
-  } catch {
-    return null
   }
 }
 
@@ -360,8 +349,9 @@ export function isOpenAIResponsesCommitEvent(event) {
 
 function openAIResponsesFailure(event) {
   if (!event || typeof event !== 'object') return null
-  if (event.type === 'error') return event
-  if (event.type !== 'response.failed') return null
+  if (event.type === 'error' || event.type === 'response.error') return event
+  if (event.type !== 'response.failed' &&
+      !(event.type === 'response.done' && ['failed', 'cancelled'].includes(event.response?.status))) return null
   return {
     type: 'error',
     error: event.response?.error || event.error || { type: 'server_error', message: 'Response failed' },
@@ -730,7 +720,7 @@ async function runApiAttemptBody({
   }
   const openAIBaseBody = isOpenAI
     ? protocol === 'openai.responses'
-      ? inbound
+      ? nativeResponsesBody ?? inbound
       : protocol === 'openai.chat'
         ? chatToCodexResponses(inbound)
         : claudeToOpenAIResponsesRequest(canonical)
@@ -958,9 +948,9 @@ async function runApiAttemptBody({
     return result
   }
 
-  const classifierSseState = { dataBuf: '' }
+  const sseState = { dataBuf: '' }
   let classifierError = null
-  let classifierStopped = false
+  let sawMessageStop = false
   let streamError = null
   let streamStopReason = null
   let streamedUsage = null
@@ -971,7 +961,7 @@ async function runApiAttemptBody({
         upstream,
         async (line, receivedAt) => {
           line = restoreToolNamesInSSELine(line, toolNames)
-          const event = consumeClaudeSSEData(line, classifierSseState)
+          const event = consumeClaudeSSEData(line, sseState)
           if (typeof event?.message?.model === 'string' && event.message.model.trim()) {
             resultBase.upstreamResponseModel = event.message.model
             onModels?.({ sentModel: resultBase.sentModel, upstreamResponseModel: resultBase.upstreamResponseModel })
@@ -979,6 +969,7 @@ async function runApiAttemptBody({
           timing.observe(event, receivedAt)
           streamedUsage = mergeUsage(streamedUsage, event?.message?.usage || event?.usage)
           if (event?.type === 'error') streamError = event
+          if (event?.type === 'message_stop') sawMessageStop = true
           if (event?.type === 'message_delta') streamStopReason = event.delta?.stop_reason || streamStopReason
           if (requestContext) {
             // The same decoded event drives classifier validation and performance timing.
@@ -987,7 +978,6 @@ async function runApiAttemptBody({
                 ...event,
                 error: { ...event.error, ...(event.error?.code ? { upstream_code: event.error.code } : {}) },
               }
-            if (event?.type === 'message_stop') classifierStopped = true
           }
           await onLine(line)
         },
@@ -1008,7 +998,7 @@ async function runApiAttemptBody({
     }
   }
   const classifierFailure = () => {
-    if (!requestContext || (!classifierError && classifierStopped)) return null
+    if (!requestContext || (!classifierError && sawMessageStop)) return null
     const body = classifierError || {
       type: 'error',
       error: {
@@ -1039,36 +1029,23 @@ async function runApiAttemptBody({
   if (!clientStream) {
     const assembler = converters.createClaudeMessageAssembler()
     let committed = false
-    let sawMessageStop = false
-    let terminalError = null
     await readUpstreamLines(async (line) => {
       applyMaybeUsageHide(line, personaHideTokens, cacheTtl, converters)
       converters.applyClaudeSSELineToMessage(line, assembler)
-      const raw = String(line || '')
-      if (raw.startsWith('data:')) {
-        if (!committed) committed = true
-        const piece = raw.slice(5).trim()
-        if (piece && piece !== '[DONE]') {
-          try {
-            const evt = JSON.parse(piece)
-            if (evt?.type === 'message_stop') sawMessageStop = true
-            if (evt?.type === 'error') terminalError = evt
-          } catch {}
-        }
-      }
+      if (line.startsWith('data:')) committed = true
     })
     const failure = classifierFailure()
     if (failure) return { ...failure, ...timing.snapshot(), committed: false }
-    if (terminalError) {
-      const declared = Number(terminalError.error?.status)
-      const status = declared >= 400 && declared < 600 ? declared : mapUpstreamError(200, terminalError).status
+    if (streamError) {
+      const declared = Number(streamError.error?.status)
+      const status = declared >= 400 && declared < 600 ? declared : mapUpstreamError(200, streamError).status
       return {
         ...resultBase,
         ...timing.snapshot(),
         ok: false,
         status,
-        body: terminalError,
-        upstreamError: buildUpstreamError(terminalError),
+        body: streamError,
+        upstreamError: buildUpstreamError(streamError),
         usage: assembler.message?.usage || null,
         terminalState: 'rejected',
         committed,
@@ -1112,12 +1089,10 @@ async function runApiAttemptBody({
     state = converters.createResponsesStreamState(inbound.model || body.model, picked.endpoint.id)
 
   let committed = false
-  let sawStop = false
   const sseMasker = personaResponseMask ? createPersonaResponseSseMasker(personaResponseMask) : null
   const emitStreamLine = (rawLine) => {
     let line = rawLine
     if (personaHideTokens) line = converters.hidePersonaUsageInSseLine(line, personaHideTokens, cacheTtl) || line
-    if (String(line).includes('message_stop')) sawStop = true
     if (!committed && String(line).startsWith('data:')) {
       committed = true
       if (protocol === 'anthropic.messages' && !res.headersSent) converters.writeSSEHeaders(res)
@@ -1173,8 +1148,8 @@ async function runApiAttemptBody({
     ...timing.snapshot(),
     usage: streamedUsage,
     stopReason: streamStopReason,
-    ok: resultBase.ok && (deliveryMode !== 'verified' || sawStop),
-    terminalState: sawStop ? 'verified' : committed ? 'incomplete' : 'rejected',
+    ok: resultBase.ok && (deliveryMode !== 'verified' || sawMessageStop),
+    terminalState: sawMessageStop ? 'verified' : committed ? 'incomplete' : 'rejected',
     committed,
   }
 }
@@ -1198,7 +1173,7 @@ async function runOpenAIResponsesUpstream({
   onModels = null,
   redaction = null,
 }) {
-  const chunks = []
+  const assembler = clientStream ? null : createCodexResponseAssembler()
   const anthropicSse = protocol === 'anthropic.messages' ? createAnthropicSseState() : null
   const chatSse = createChatSseState()
   let conversionError = null
@@ -1211,19 +1186,19 @@ async function runOpenAIResponsesUpstream({
   let nativeCompleted = false
   const pendingLines = []
 
-  const writeStreamLine = (raw) => {
+  const writeStreamLine = (raw, parsed) => {
     if (!res.headersSent) converters.writeSSEHeaders(res)
     if (protocol === 'openai.responses') {
       res.write(raw.endsWith('\n') ? raw : raw + '\n')
-      if (/response\.(completed|done)/.test(raw)) completed = true
-      if (raw.trim() === 'data: [DONE]') downstreamDone = true
+      if (parsed.event?.type === 'response.completed' || parsed.event?.type === 'response.done' || parsed.done) completed = true
+      if (parsed.done) downstreamDone = true
       return
     }
     try {
       let mapped =
         protocol === 'anthropic.messages'
-          ? responsesSseToAnthropicEvents(raw, anthropicSse)
-          : responsesSseToChatChunk(raw, 'codex', chatSse)
+          ? responsesSseToAnthropicEvents(raw, anthropicSse, parsed)
+          : responsesSseToChatChunk(raw, 'codex', chatSse, parsed)
       if (mapped && protocol === 'openai.completions') {
         mapped = mapped
           .split('\n')
@@ -1243,8 +1218,8 @@ async function runOpenAIResponsesUpstream({
       }
       if (mapped) {
         res.write(mapped)
-        if (mapped.includes('data: [DONE]')) downstreamDone = true
-        if (mapped.includes('[DONE]') || mapped.includes('event: message_stop\n')) completed = true
+        if (mapped.endsWith('data: [DONE]\n\n')) downstreamDone = true
+        if ((anthropicSse || chatSse).finished) completed = true
       }
     } catch (error) {
       if (error.code !== 'tool_arguments_mismatch') throw error
@@ -1263,9 +1238,9 @@ async function runOpenAIResponsesUpstream({
       signal,
       upstream,
       async (line, receivedAt) => {
-        if (conversionError) return
         const raw = String(line || '')
-        const event = openAIResponsesSseEvent(raw)
+        const parsed = parseResponsesSseLine(raw)
+        const event = parsed.event
         if (typeof event?.response?.model === 'string' && event.response.model.trim()) {
           resultBase.upstreamResponseModel = event.response.model
           onModels?.({ sentModel: resultBase.sentModel, upstreamResponseModel: resultBase.upstreamResponseModel })
@@ -1273,8 +1248,9 @@ async function runOpenAIResponsesUpstream({
         timing.observe(event, receivedAt)
         const failure = openAIResponsesFailure(event)
         if (failure) terminalFailure = failure
-        const seen = usageFromSseLine(raw)
-        if (seen) streamedUsage = mergeUsage(streamedUsage, seen)
+        const seen = event?.response?.usage || event?.usage
+        if (seen && typeof seen === 'object') streamedUsage = mergeUsage(streamedUsage, seen)
+        if (conversionError) return
         const startsOutput = isOpenAIResponsesCommitEvent(event)
         const completes = event?.type === 'response.completed' || event?.type === 'response.done'
         if (completes || event?.type === 'response.incomplete')
@@ -1282,17 +1258,18 @@ async function runOpenAIResponsesUpstream({
         const wasCommitted = committed
         if (!committed && (startsOutput || completes)) committed = true
         if (!clientStream) {
-          chunks.push(raw)
-          if (/response\.(completed|done)/.test(raw) || raw.trim() === 'data: [DONE]') sawTerminal = true
+          assembler.push(event)
+          if (completes || parsed.done) sawTerminal = true
           return
         }
         if (!wasCommitted) {
-          pendingLines.push(raw)
+          pendingLines.push([raw, parsed])
           if (!committed) return
-          for (const pending of pendingLines.splice(0)) writeStreamLine(pending)
+          for (const [line, data] of pendingLines) writeStreamLine(line, data)
+          pendingLines.length = 0
           return
         }
-        writeStreamLine(raw)
+        writeStreamLine(raw, parsed)
       },
       redaction ? createSseRestorer(redaction) : null,
     )
@@ -1322,7 +1299,7 @@ async function runOpenAIResponsesUpstream({
     let assembled
     let outBody
     try {
-      assembled = assembleCodexBodyFromSse(chunks, {})
+      assembled = assembler.finish()
       // Native Responses retain their output items. Compatibility clients use
       // the canonical message consumed by the protocol handler.
       outBody = nativeResponses ? assembled : codexBodyToAnthropicMessage(assembled, inbound?.model || body?.model)
@@ -1367,7 +1344,7 @@ async function runOpenAIResponsesUpstream({
 
   return {
     ...resultBase,
-    ok: resultBase.ok && (nativeResponses ? nativeCompleted : deliveryMode !== 'verified' || completed || committed),
+    ok: resultBase.ok && (nativeResponses ? nativeCompleted : deliveryMode !== 'verified' || completed),
     usage: streamedUsage,
     terminalState: (nativeResponses ? nativeCompleted : completed) ? 'verified' : committed ? 'incomplete' : 'rejected',
     committed,
@@ -1619,14 +1596,14 @@ async function runGeminiApiInference({
     decoder.decodeSseFrame(frame, emit)
   })
   try {
-  for await (const chunk of upstream) {
-    if (!sawFirstByte) {
-      sawFirstByte = true
-      timing.observe({ type: 'message_start' }, Date.now())
+    for await (const chunk of upstream) {
+      if (!sawFirstByte) {
+        sawFirstByte = true
+        timing.observe({ type: 'message_start' }, Date.now())
+      }
+      const piece = redaction ? await restoreSseLine(chunk.toString('utf8'), redaction) : chunk
+      splitter.push(piece)
     }
-    const piece = redaction ? await restoreSseLine(chunk.toString('utf8'), redaction) : chunk
-    splitter.push(piece)
-  }
   } catch (error) {
     if (!isAbortReadError(signal, error)) throw error
   }

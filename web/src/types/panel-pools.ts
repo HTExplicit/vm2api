@@ -181,7 +181,8 @@ export type SchedulerPool = {
   allow_cross_prompt_fallback: boolean
   intra_tier_strategy: IntraTierStrategy
   session_queue_max: number
-  session_queue_timeout_ms: number
+  /** Older responses omit the timeout and inherit it from the selected provider. */
+  session_queue_timeout_ms?: number
   queue_wait_ms: number
   queue_max: number
   machine_sticky_enabled: boolean

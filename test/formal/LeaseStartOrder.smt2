@@ -1,0 +1,82 @@
+; Arrival and event time can disagree. For any earlier arrival A and
+; later B still in the minute, the running maximum before B dominates A.
+; An event below that maximum is indexed separately until its own expiry.
+; JS integer millisecond clock values and their deadlines are exact in this range.
+(set-logic QF_LIA)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const maximum Int)
+(declare-const now Int)
+(assert (>= maximum a))
+(define-fun late () Bool (< b maximum))
+(define-fun expired ((time Int)) Bool (>= now (+ time 60000)))
+(define-fun bucketHit () Bool (and late (>= (- now b) 60000)))
+(define-fun hidden () Bool (and (not (expired a)) (expired b)))
+(declare-const priorMin Int)
+(declare-const nextRead Int)
+(define-fun newMin () Int (ite (< b priorMin) b priorMin))
+; After removing expired delayed starts, either the first remaining arrival
+; or the earliest remaining delayed timestamp is the lower bound.
+(declare-const first Int)
+(declare-const earliestLate Int)
+(assert (or (not late) (<= earliestLate b)))
+(define-fun minimum () Int (ite (< first earliestLate) first earliestLate))
+(declare-const lateRemaining Bool)
+(assert (=> late lateRemaining))
+(define-fun wake () Int (+ 60000 (ite lateRemaining minimum first)))
+
+(echo "01 Every expired arrival hidden behind a live predecessor is separately indexed")
+(push)
+(assert (and hidden (not late)))
+(check-sat)
+(pop)
+
+(echo "02 Visiting expired late buckets removes every hidden expired ID")
+(push)
+(assert (and hidden (not bucketHit)))
+(check-sat)
+(pop)
+
+(echo "03 The expiry predicates agree at all times including the boundary")
+(push)
+(assert (and late (distinct bucketHit (expired b))))
+(check-sat)
+(pop)
+
+(echo "04 Pruning ordinary arrivals as a prefix is sound after the delayed pass")
+(push)
+(assert (and (not (expired a)) (not bucketHit) (expired b)))
+(check-sat)
+(pop)
+
+(echo "05 Adding a new start cannot defer an earlier wakeup")
+(push)
+(assert (or (> newMin priorMin) (> newMin b)))
+(check-sat)
+(pop)
+
+(echo "06 A read before the new deadline cannot skip an expired old or new start")
+(push)
+(assert (and (< nextRead (+ newMin 60000)) (or (>= nextRead (+ priorMin 60000)) (>= nextRead (+ b 60000)))))
+(check-sat)
+(pop)
+
+(echo "07 A later arbitrary element cannot expire before the next wakeup")
+(push)
+(assert (and (= first a) (< now wake) (expired b)))
+(check-sat)
+(pop)
+
+(echo "08 A running maximum also covers inversions beyond the immediate predecessor")
+(push)
+(assert (and (= a 0) (= b 1) (= maximum 10) late))
+(check-sat)
+(get-value (a b maximum late))
+(pop)
+
+(echo "09 Ignoring the delayed minimum can skip the exact deadline")
+(push)
+(assert (and hidden (= now (+ b 60000)) (= earliestLate b) (= first a) (= wake now)))
+(check-sat)
+(get-value (first b now wake maximum))
+(pop)

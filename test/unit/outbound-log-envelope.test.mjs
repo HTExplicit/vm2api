@@ -1,5 +1,6 @@
 import test, { before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import fc from 'fast-check'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -280,6 +281,39 @@ unixTest('public JSON and SSE requests reject before worker POST, then resume wh
     assert.match(await response.text(), /message/)
   }
   assert.equal(kernel.posted.length, 2)
+})
+
+// 3165a68a0b: a capture limit from one privacy test leaked into every later request in the default harness.
+unixTest('default debug capture records every request across streaming mode changes', async () => {
+  const modes = fc.array(fc.boolean(), { minLength: 3, maxLength: 6 })
+  await fc.assert(fc.asyncProperty(modes, async streams => {
+    const kernel = await fakeKernel({ health: { runtime_variant: 'cli-node', dataplane: 'wrap' } })
+    const previous = process.env.KIN_KERNEL_BIN
+    try {
+      process.env.KIN_KERNEL_BIN = path.join(kernel.root, 'kin-kernel')
+      const { handler, finished, request } = protocolHarness(kernel, {
+        inference: { dataplane: 'wrap', health_ttl_ms: 0 }, compatibility: {}, failover: {},
+      })
+      for (const [i, stream] of streams.entries()) {
+        const body = {
+          model: 'claude-haiku-4-5', stream, max_tokens: 64,
+          messages: [{ role: 'user', content: 'synthetic message ' + i }],
+        }
+        const res = fakeResponse()
+        await handler.handleProtocol(request(body), res, 'anthropic.messages', '/v1/messages')
+        res.finish()
+        assert.equal(res.statusCode, 200)
+        assert.equal(kernel.posted.length, i + 1)
+        assert.equal(finished.length, i + 1)
+        assert.ok(finished[i].outbound_body, 'default debug capture missing at request ' + (i + 1))
+        assert.deepEqual(JSON.parse(JSON.stringify(finished[i].outbound_body)), kernel.posted[i].body)
+      }
+    } finally {
+      if (previous === undefined) delete process.env.KIN_KERNEL_BIN
+      else process.env.KIN_KERNEL_BIN = previous
+      await kernel.close()
+    }
+  }), { seed: 11467, numRuns: 6, examples: [[[false, true, false]]], includeErrorInReport: true })
 })
 
 unixTest('debug log uses final CLI headers, hides internal events and never substitutes envelope headers', async () => {

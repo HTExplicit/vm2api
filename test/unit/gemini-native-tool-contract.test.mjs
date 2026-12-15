@@ -34,7 +34,10 @@ const frame = (body) => `data: ${JSON.stringify(body)}\n\n`
 
 // Real timers and an open Readable model a bridge that sends headers, then
 // stays connected. The abort is only a test safety net for the unfixed baseline.
-function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = idle, grace = 20 } = {}) {
+function silenceFixture(
+  t,
+  { native, cancelConfirmed, plan, end = true, idle = 200, firstByte = idle, grace = 20 } = {},
+) {
   const controller = new AbortController()
   const releases = []
   const runtime = createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) })
@@ -45,6 +48,7 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
   const f = fixture({
     native,
     runtime,
+    cancelConfirmed,
     onCancel: () => response?.destroy(),
     streamSilenceGraceMs: grace,
     getRoutingConfig: () => ({
@@ -56,7 +60,7 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
     }),
     responseFactory: () => {
       const timers = []
-      openedAt = Date.now()
+      openedAt = performance.now()
       response = new Readable({
         read() {},
         destroy(err, cb) {
@@ -68,7 +72,7 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
       for (const [delay, bytes] of plan) {
         timers.push(
           setTimeout(() => {
-            lastByteAt = Date.now()
+            lastByteAt = performance.now()
             response.push(bytes)
           }, delay),
         )
@@ -111,8 +115,8 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
     ...f,
     releases,
     controller,
-    elapsed: () => Date.now() - openedAt,
-    silence: () => Date.now() - (lastByteAt || openedAt),
+    elapsed: () => performance.now() - openedAt,
+    silence: () => performance.now() - (lastByteAt || openedAt),
     transportDestroys: () => transportDestroys,
     run: (opts = {}) =>
       f.scheduler.stream({
@@ -252,7 +256,19 @@ for (const native of [false, true]) {
   })
 }
 
+test('a direct timeout without a cancellation acknowledgement stops before retrying', async (t) => {
+  const f = silenceFixture(t, { native: true, cancelConfirmed: false, plan: [[0, silenceText]], end: false })
+  await assert.rejects(f.run(), { status: 503, code: 'gemini_cancellation_unconfirmed' })
+  assert.equal(f.responses.length, 1)
+  assert.equal(f.cancellations(), 1)
+  assert.equal(f.releases.length, 1)
+  assert.equal(f.scheduler.inflightOf('env-validation'), 0)
+})
+
 function fixture({
+  settings,
+  refusalDevices,
+  cancelConfirmed = true,
   frames = [],
   runtime = createMockSchedulerRuntime(),
   bodyReader = readBody,
@@ -309,6 +325,7 @@ function fixture({
           cancelDirectTurn: async () => {
             cancellations++
             onCancel?.()
+            return cancelConfirmed
           },
           invalidate() {},
         }
@@ -344,6 +361,8 @@ function fixture({
     resolveProxy: () => 'socks5h://192.0.2.1:1080',
   })
   const handler = createGeminiPublicHandler({
+    settings,
+    refusalDevices,
     scheduler,
     readBody: bodyReader,
     json: (res, status, body) => {
@@ -838,6 +857,7 @@ function restore(ir, body) {
 }
 
 function requiredToolFixture({
+  authMethod = 'oauth',
   frames = [],
   runtime = createMockSchedulerRuntime(),
   bodyReader = readBody,
@@ -860,7 +880,8 @@ function requiredToolFixture({
       const env = {
         id: args?.id || envIds[0],
         proxy_id: 'px',
-        auth_method: 'oauth',
+        auth_method: authMethod,
+        ...(authMethod === 'api_key' ? { max_concurrency: 2, max_sessions: 2 } : {}),
         auth_state: 'authorized',
         models_discovered: true,
         models: [model],
@@ -1017,65 +1038,71 @@ for (const [label, toolChoice, response, expectedAttempts] of [
     1,
   ],
 ]) {
-  for (const stream of [false, true]) {
-    test(`real Rust scheduler keeps accounts available after ${label} tool failure (stream=${stream})`, async () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-tool-health-'))
-      const envIds = ['a', 'b', 'c', 'd']
-      let f
-      const runtime = createSchedulerRuntime({
-        getDb: () => null,
-        getVms: () => [],
-        getRoutingConfig: () => ({}),
-        geminiScheduler: { listEnvironments: () => f.scheduler.listEnvironments() },
-        telemetryIntervalMs: 0,
-        clientOptions: {
-          binPath: process.env.KIN_SCHEDULER_BIN,
-          dataDir: dir,
-          socketPath: path.join(dir, 'scheduler.sock'),
-          tokenPath: path.join(dir, 'token'),
-          capFile: path.join(dir, 'cap.json'),
-        },
-      })
-      const slotPrefs = createGeminiSlotPrefs()
-      f = requiredToolFixture({ runtime, slotPrefs, envIds, frames: [frame(response)] })
-      try {
-        await f.scheduler.catalog()
-        await runtime.start({ waitMs: 5000, startLoops: false })
-        await runtime.pushTelemetryNow()
-        const res = await f.call(requestBody({ tool_choice: toolChoice, stream }))
-        assert.equal(res.status, stream ? 200 : 502, res.text)
-        assert.match(res.text, /gemini_inference_invalid_output|gemini_tool_call_required/)
-        assert.equal(f.calls, stream ? 1 : expectedAttempts, 'streamed terminal events must not be retried')
-        for (const id of envIds) {
-          assert.equal(slotPrefs.resolved(id).unschedulable, null)
-          const leases = []
-          try {
-            // A cooled node can admit one probe; two simultaneous leases rule that out.
-            for (let i = 0; i < 2; i++) {
-              leases.push(
-                await runtime.acquireNode({
-                  originPoolId: '__virtual_gemini__',
-                  apiKeyKind: 'master',
-                  ownerScope: { type: 'platform' },
-                  allowedNodeKeys: [`gemini_env:${id}`],
-                  nodeTypes: ['gemini_env'],
-                  model,
-                  modelFamily: 'gemini',
-                  protocol: 'google.gemini',
-                  sessionId: crypto.randomUUID(),
-                  noQueue: true,
-                }),
-              )
+  for (const authMethod of ['oauth', 'api_key']) {
+    for (const stream of [false, true]) {
+      test(`real Rust scheduler keeps accounts available after ${label} tool failure (${authMethod}, stream=${stream})`, async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-tool-health-'))
+        const envIds = ['a', 'b', 'c', 'd']
+        let f
+        const runtime = createSchedulerRuntime({
+          getDb: () => null,
+          getVms: () => [],
+          getRoutingConfig: () => ({}),
+          geminiScheduler: { listEnvironments: () => f.scheduler.listEnvironments() },
+          telemetryIntervalMs: 0,
+          clientOptions: {
+            binPath: process.env.KIN_SCHEDULER_BIN,
+            dataDir: dir,
+            socketPath: path.join(dir, 'scheduler.sock'),
+            tokenPath: path.join(dir, 'token'),
+            capFile: path.join(dir, 'cap.json'),
+          },
+        })
+        const slotPrefs = createGeminiSlotPrefs()
+        f = requiredToolFixture({ authMethod, runtime, slotPrefs, envIds, frames: [frame(response)] })
+        try {
+          await f.scheduler.catalog()
+          await runtime.start({ waitMs: 5000, startLoops: false })
+          await runtime.pushTelemetryNow()
+          const res = await f.call(requestBody({ tool_choice: toolChoice, stream }))
+          assert.equal(res.status, stream ? 200 : 502, res.text)
+          assert.match(res.text, /gemini_inference_invalid_output|gemini_tool_call_required/)
+          assert.equal(f.calls, stream ? 1 : expectedAttempts, 'streamed terminal events must not be retried')
+          for (const id of envIds) {
+            assert.equal(slotPrefs.resolved(id).unschedulable, null)
+            const acquire = () =>
+              runtime.acquireNode({
+                originPoolId: '__virtual_gemini__',
+                apiKeyKind: 'master',
+                ownerScope: { type: 'platform' },
+                allowedNodeKeys: [`gemini_env:${id}`],
+                nodeTypes: ['gemini_env'],
+                model,
+                modelFamily: 'gemini',
+                protocol: 'google.gemini',
+                sessionId: crypto.randomUUID(),
+                noQueue: true,
+              })
+            const leases = []
+            try {
+              leases.push(await acquire())
+              // OAuth admits one active turn. API-key nodes admit two, ruling out a lone cooldown probe.
+              if (authMethod === 'oauth') {
+                await assert.rejects(acquire(), { code: 'pool_exhausted' })
+                await runtime.releaseLease(leases[0].lease_id, 'aborted')
+                leases.pop()
+              }
+              leases.push(await acquire())
+            } finally {
+              for (const lease of leases) await runtime.releaseLease(lease.lease_id, 'aborted')
             }
-          } finally {
-            for (const lease of leases) await runtime.releaseLease(lease.lease_id, 'aborted')
           }
+        } finally {
+          await runtime.shutdown({ drain: false, stopProcess: true })
+          fs.rmSync(dir, { recursive: true, force: true })
         }
-      } finally {
-        await runtime.shutdown({ drain: false, stopProcess: true })
-        fs.rmSync(dir, { recursive: true, force: true })
-      }
-    })
+      })
+    }
   }
 }
 
@@ -3178,30 +3205,51 @@ for (const native of [false, true]) {
     }
   })
 
-  test(`a transport reset does not replace an already parsed error (native=${native})`, async () => {
-    const releases = []
-    const f = fixture({
-      native,
-      frames: {
-        async *[Symbol.asyncIterator]() {
-          yield frame({
-            candidates: [{ content: { parts: [{ text: 'partial' }] } }],
-            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
-          })
-          yield frame({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'quota exhausted' } })
-          throw Object.assign(new Error('synthetic reset'), { code: 'ECONNRESET' })
+  for (const block of [undefined, false, true]) {
+    test(`a transport reset does not replace an already parsed error (native=${native}, block=${block})`, async () => {
+      const releases = []
+      const blocked = []
+      const f = fixture({
+        native,
+        settings: {
+          get: (name, fallback) => (name === 'refusal_gemini_429_block_enabled' ? (block ?? fallback) : fallback),
         },
-      },
-      runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
+        refusalDevices: {
+          blockSession({ sessionId }, { reason, now, ttlMs }) {
+            blocked.push(sessionId)
+            return {
+              device_id: sessionId,
+              subject_kind: 'session',
+              reason,
+              expires_at: new Date(now + ttlMs).toISOString(),
+            }
+          },
+        },
+        frames: {
+          async *[Symbol.asyncIterator]() {
+            yield frame({
+              candidates: [{ content: { parts: [{ text: 'partial' }] } }],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+            })
+            yield frame({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'quota exhausted' } })
+            throw Object.assign(new Error('synthetic reset'), { code: 'ECONNRESET' })
+          },
+        },
+        runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
+      })
+      const req = nativeRequest('gemini', true)
+      await f.call(req.body, { path: req.path })
+      assert.equal(f.logs.length, 1)
+      assert.equal(f.logs[0].error_code, block ? 'refusal_guard' : 'gemini_quota_exhausted')
+      assert.equal(blocked.length, block ? 1 : 0)
+      assert.equal(f.logs[0].error_details.gemini_429_session_blocked, Boolean(block))
+      assert.equal(f.logs[0].audit_upstream_error_status, 429)
+      assert.equal(f.logs[0].usage.output_tokens, 5)
+      assert.equal(f.calls, 1)
+      assert.equal(releases.length, 1)
+      assert.equal(releases[0].http_status, 429)
     })
-    const req = nativeRequest('gemini', true)
-    await f.call(req.body, { path: req.path })
-    assert.equal(f.logs[0].error_code, 'refusal_guard')
-    assert.equal(f.logs[0].audit_upstream_error_status, 429)
-    assert.equal(f.logs[0].usage.output_tokens, 5)
-    assert.equal(f.calls, 1)
-    assert.equal(releases[0].http_status, 429)
-  })
+  }
 
   test(`provider success cannot erase an abnormal Gemini terminal (native=${native})`, async () => {
     for (const stream of [false, true]) {
@@ -3743,13 +3791,13 @@ for (const spec of [
       const commitTimes = []
       const writes = []
       const runtime = createMockSchedulerRuntime({
-        onCommit: () => commitTimes.push(Date.now() - openedAt),
+        onCommit: () => commitTimes.push(performance.now() - openedAt),
       })
       const f = fixture({
         native: true,
         runtime,
         responseFactory: () => {
-          openedAt = Date.now()
+          openedAt = performance.now()
           return timedStream(
             [
               [0, spec.thinkingChunks.join('')],
@@ -3761,7 +3809,7 @@ for (const spec of [
       })
       const res = await f.call(spec.body, {
         path: spec.path,
-        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+        onWrite: (chunk) => writes.push({ at: performance.now() - openedAt, chunk }),
       })
       assert.equal(res.status, 200, res.text)
       assert.equal(f.logs[0].final_state, 'verified')
@@ -3906,7 +3954,7 @@ test('thinking flush timer clears cleanly on substantive frame, client abort, an
       native: true,
       thinkingCommitGraceMs: 250,
       responseFactory: () => {
-        openedAt = Date.now()
+        openedAt = performance.now()
         return timedStream(
           [
             [0, thinkingFrame],
@@ -3921,7 +3969,7 @@ test('thinking flush timer clears cleanly on substantive frame, client abort, an
       { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
       {
         path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
-        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+        onWrite: (chunk) => writes.push({ at: performance.now() - openedAt, chunk }),
       },
     )
     assert.equal(res.status, 200, res.text)
@@ -4003,7 +4051,7 @@ test('KIN_GEMINI_THINKING_COMMIT_GRACE_MS env override supports 0ms immediate co
       native: true,
       ...(explicitGrace !== undefined ? { thinkingCommitGraceMs: explicitGrace } : {}),
       responseFactory: () => {
-        openedAt = Date.now()
+        openedAt = performance.now()
         return timedStream(
           [
             [0, thinkingFrame],
@@ -4017,7 +4065,7 @@ test('KIN_GEMINI_THINKING_COMMIT_GRACE_MS env override supports 0ms immediate co
       { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
       {
         path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
-        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+        onWrite: (chunk) => writes.push({ at: performance.now() - openedAt, chunk }),
       },
     )
     assert.equal(res.status, 200, res.text)
@@ -4640,9 +4688,9 @@ test('non-passthrough routes.mjs thinking flush timer honors resolveThinkingComm
       const writes = []
       const f = fixture({
         native: false,
-        runtime: createMockSchedulerRuntime({ onCommit: () => commitTimes.push(Date.now() - openedAt) }),
+        runtime: createMockSchedulerRuntime({ onCommit: () => commitTimes.push(performance.now() - openedAt) }),
         responseFactory: () => {
-          openedAt = Date.now()
+          openedAt = performance.now()
           return timedStream(
             [
               [0, thinkingFrame],
@@ -4656,7 +4704,7 @@ test('non-passthrough routes.mjs thinking flush timer honors resolveThinkingComm
         { contents: [{ role: 'user', parts: [{ text: 'think then answer' }] }] },
         {
           path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
-          onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+          onWrite: (chunk) => writes.push({ at: performance.now() - openedAt, chunk }),
         },
       )
       assert.equal(res.status, 200, res.text)
@@ -4679,7 +4727,7 @@ test('non-passthrough routes.mjs thinking flush timer honors resolveThinkingComm
       const f = fixture({
         native: false,
         responseFactory: () => {
-          openedAt = Date.now()
+          openedAt = performance.now()
           return timedStream(
             [
               [0, thinkingFrame],
@@ -4693,7 +4741,7 @@ test('non-passthrough routes.mjs thinking flush timer honors resolveThinkingComm
         { contents: [{ role: 'user', parts: [{ text: 'think immediately' }] }] },
         {
           path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
-          onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+          onWrite: (chunk) => writes.push({ at: performance.now() - openedAt, chunk }),
         },
       )
       assert.equal(res.status, 200, res.text)

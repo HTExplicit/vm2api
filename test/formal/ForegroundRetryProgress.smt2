@@ -1,0 +1,75 @@
+; One call to authority(), before a separately authorized recovery.
+; Assume successful requests return immediately, ordinary event-loop
+; progress, no forced exit, and finite nonnegative millisecond delays.
+; Promises alone do not keep a Node event loop alive. A referenced timer
+; does. No upper bound on the actual scheduling delay is assumed.
+(set-logic QF_LIA)
+(declare-const retryable Bool)
+(declare-const transient Bool)
+(declare-const terminal Bool)
+(declare-const success Bool)
+(declare-const otherHandle Bool)
+(declare-const retryAfterSec Int)
+(declare-const jitterMs Int)
+(declare-const attempt Int)
+(assert (and (>= retryAfterSec 0) (>= jitterMs 0)))
+(define-fun limit () Int (ite retryable 2 1))
+(assert (and (>= attempt 1) (<= attempt limit)))
+(define-fun retry () Bool (and (not success) (< attempt limit) transient (not terminal)))
+(define-fun delay () Int (ite (> retryAfterSec 0)
+  (ite (> retryAfterSec 5) 5000 (* 1000 retryAfterSec)) jitterMs))
+(define-fun wait () Bool (and retry (> delay 0)))
+(define-fun resumes ((referenced Bool)) Bool
+  (and retry (or (not wait) otherHandle (and wait referenced))))
+(define-fun next () Int (ite (resumes true) (+ attempt 1) attempt))
+
+(echo "01 The request never advances past the one- or two-attempt budget")
+(push)
+(assert (> next limit))
+(check-sat)
+(pop)
+
+(echo "02 A successful or terminal result schedules no additional work")
+(push)
+(assert (and (or terminal success) (or wait (> next attempt))))
+(check-sat)
+(pop)
+
+(echo "03 A retry never needs an unrelated handle to keep the timer alive")
+(push)
+(assert (and retry (not (resumes true))))
+(check-sat)
+(pop)
+
+(echo "04 No second retry can be scheduled in the same call")
+(push)
+(assert (and retry (< next limit)))
+(check-sat)
+(pop)
+
+(echo "05 Positive Retry-After seconds are capped at five seconds of requested delay")
+(push)
+(assert (and (> retryAfterSec 0) (or (> delay 5000) (< delay 1000))))
+(check-sat)
+(pop)
+
+(echo "06 A pending unreferenced timer may be the last work in the process")
+(push)
+(assert (and retry (not (resumes false))))
+(check-sat)
+(get-value (attempt transient terminal otherHandle retryAfterSec jitterMs delay))
+(pop)
+
+(echo "07 A zero delay can advance immediately without a timer")
+(push)
+(assert (and retry (not wait) (not otherHandle) (resumes false)))
+(check-sat)
+(get-value (attempt retryAfterSec jitterMs next))
+(pop)
+
+(echo "08 Only the Retry-After path guarantees the five-second cap")
+(push)
+(assert (and wait (> delay 5000)))
+(check-sat)
+(get-value (retryAfterSec jitterMs delay))
+(pop)

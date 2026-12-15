@@ -5,7 +5,7 @@ import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { codexSlotAllowsModel, isCodexSlotReady } from '../pool/codex-slot-pool.mjs'
 import { getGptModelPolicy, resolveGptSpeedAlias } from './gpt-model-policy.mjs'
-import { codexSpeedTier, isAstraUltrafast } from './gpt-ids.mjs'
+import { catalogIndexes, catalogModel, codexSpeedTier, isAstraUltrafast } from './gpt-ids.mjs'
 
 // Pool admission has already limited the public model list. Include authorized fallback
 // slots when deciding which tools a client can use on any route for that model.
@@ -51,25 +51,54 @@ export function codexCatalogSlots(vms, scope) {
   return codexScopedSlots(vms, scope).filter((vm) => isCodexSlotReady(vm) && !vm.unschedulable)
 }
 
-function catalogRoutes(row, slots, apiModelIds) {
+function catalogRoute(row, apiModelIds, indexes) {
   const astra = isAstraUltrafast(row.alias_of || row.id, row.service_tier)
   const id = astra ? 'gpt-6.2-astra' : row.alias_of || row.id
   const tier = astra ? 'ultrafast' : row.alias_of ? codexSpeedTier(row.service_tier) : null
   const codex = astra || row.family === 'codex' || row.family === 'gpt-image'
-  const siwcOnly = astra || (tier && resolveGptSpeedAlias(row.id, { allowSiwc: true }).siwcOnly)
-  const candidates = codex
-    ? slots.filter((vm) => (!siwcOnly || vm.codex_siwc?.enabled) && codexSlotAllowsModel(vm, id, tier))
-    : []
-  return { id, tier, codex, candidates, apiRoute: !astra && apiModelIds.has(row.id) }
+  const siwcOnly = astra || (tier && resolveGptSpeedAlias(row.id, { allowSiwc: true, indexes }).siwcOnly)
+  const allows = (vm) => (!siwcOnly || vm.codex_siwc?.enabled) && codexSlotAllowsModel(vm, id, tier, null, indexes)
+  return { id, tier, codex, allows, apiRoute: !astra && apiModelIds.has(row.id) }
 }
 
 export function filterCodexTierAliases(catalog, slots, apiModelIds) {
+  const indexes = catalog.data.length > 1 ? catalogIndexes() : null
   const data = catalog.data.filter((row) => {
     if (!row.alias_of && !isAstraUltrafast(row.id, row.service_tier)) return true
-    const { tier, candidates, apiRoute } = catalogRoutes(row, slots, apiModelIds)
-    return !tier || apiRoute || candidates.length > 0
+    const { tier, codex, allows, apiRoute } = catalogRoute(row, apiModelIds, indexes)
+    return !tier || apiRoute || (codex && slots.some(allows))
   })
   return { ...catalog, data }
+}
+
+// Omitted lists are wildcards. Each explicit list must offer an ordinary
+// key, even if an earlier list offered it more than once. Speed tiers only
+// need one eligible route. Map preserves first position and last metadata.
+function routeTiers(routes, id, allowsSpeed) {
+  const tiers = new Map()
+  const matchedLists = new Map()
+  let listCount = 0
+  for (const { service_tiers: list } of routes) {
+    if (!list) continue
+    for (const tier of list) {
+      const key = tier.id
+      const speed = codexSpeedTier(key)
+      if (!speed) {
+        // Stamp with the list number. Repeats cannot compensate for a gap.
+        if (Number.isNaN(key) || (matchedLists.get(key) ?? 0) < listCount) continue
+        matchedLists.set(key, listCount + 1)
+      }
+      tiers.set(speed || key, tier)
+    }
+    listCount++
+  }
+  for (const [key, tier] of tiers) {
+    if (matchedLists.has(key)) {
+      if (matchedLists.get(key) !== listCount) tiers.delete(key)
+    } else if (isAstraUltrafast(id, key) && !allowsSpeed(key)) tiers.delete(key)
+    else tiers.set(key, { ...tier, id: key })
+  }
+  return tiers
 }
 
 const REASONING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
@@ -78,7 +107,12 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
   const policy = getGptModelPolicy().models
   const version = /^v?0\.(\d+)\./i.exec(clientVersion)
   const allowedEfforts = version && Number(version[1]) < 144 ? REASONING_LEVELS.slice(0, -2) : REASONING_LEVELS
-  const entries = catalog.data.map((row) => ({ row, ...catalogRoutes(row, slots, apiModelIds) }))
+  const indexes = catalog.data.length > 1 ? catalogIndexes() : null
+  const entries = catalog.data.map((row) => {
+    const { id, tier, codex, apiRoute, allows } = catalogRoute(row, apiModelIds, indexes)
+    return { row, id, tier, codex, apiRoute, candidates: codex ? slots.filter(allows) : [] }
+  })
+  const supportsPersistent = supportsPersistentClient(clientVersion)
   const advertised = new Map()
   for (const { row, id, tier, candidates, apiRoute } of entries) {
     if (!row.alias_of || !tier || (!candidates.length && !apiRoute)) continue
@@ -90,22 +124,32 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
     if (codex && !candidates.length && !apiRoute) continue
     const base = codex ? policy[id]?.catalog || {} : {}
     const hasSiwc = candidates.some((vm) => vm.codex_siwc?.enabled)
-    const routes = candidates.map((vm) => {
+    const allowsSpeed = (speed) => candidates.some((vm) => codexSlotAllowsModel(vm, id, speed, null, indexes))
+    // Native routes share the policy catalog. Only collapse an all-native
+    // list: a later native tier can overwrite SIWC metadata in a mixed list.
+    const sources = hasSiwc ? candidates : candidates.slice(0, 1)
+    const routes = sources.map((vm) => {
       if (!vm.codex_siwc?.enabled) return base
-      const entry = vm.codex_siwc.models?.find((model) => model.id === id)
+      const entry = catalogModel(vm.codex_siwc.models, id, indexes)
       return {
         ...base,
         ...(entry && { visibility: entry.visible ? 'list' : 'hide' }),
         ...entry?.catalog,
-        service_tiers: (entry?.catalog?.service_tiers || []).filter((tier) => codexSlotAllowsModel(vm, id, tier.id)),
+        service_tiers: (entry?.catalog?.service_tiers || []).filter((tier) =>
+          codexSlotAllowsModel(vm, id, tier.id, null, indexes),
+        ),
       }
     })
     if (!routes.length || apiRoute) routes.push(row.catalog || {})
     // Never spread one account's instructions into another route or an older client.
     const { model_messages: _messages, ...meta } = routes[0]
-    const persistent = supportsPersistentClient(clientVersion)
-      ? candidates.map((vm) => slotPersistentCatalog(vm, id)).find(Boolean)
-      : null
+    let persistent
+    if (supportsPersistent) {
+      for (const vm of candidates) {
+        persistent = slotPersistentCatalog(vm, id, indexes)
+        if (persistent) break
+      }
+    }
     const efforts = (meta.supported_reasoning_levels || persistent?.supported_reasoning_levels || []).filter(
       (level) =>
         allowedEfforts.includes(level) &&
@@ -127,18 +171,9 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
     if (efforts.includes('persistent') && persistent.experimental_supported_tools?.includes('clock') && !tools.includes('clock')) {
       tools.push('clock')
     }
-    const tiers = new Map()
-    for (const route of routes) {
-      for (const tier of route.service_tiers || []) {
-        const speed = codexSpeedTier(tier.id)
-        if (isAstraUltrafast(id, speed) && !candidates.some((vm) => codexSlotAllowsModel(vm, id, speed))) continue
-        if (speed || routes.every((r) => !r.service_tiers || r.service_tiers.some((t) => t.id === tier.id))) {
-          tiers.set(speed || tier.id, speed ? { ...tier, id: speed } : tier)
-        }
-      }
-    }
+    const tiers = routeTiers(routes, id, allowsSpeed)
     for (const speed of advertised.get(id) || []) {
-      if (!tiers.has(speed) && (!row.alias_of || candidates.some((vm) => codexSlotAllowsModel(vm, id, speed)))) {
+      if (!tiers.has(speed) && (!row.alias_of || allowsSpeed(speed))) {
         tiers.set(speed, { id: speed, name: speed === 'priority' ? 'Fast' : 'Ultrafast' })
       }
     }

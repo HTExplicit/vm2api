@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type {
   JevProfile,
@@ -44,12 +44,11 @@ import {
 } from '@/features/system/zero-inject-warning'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { buildCandidates } from './members-tab'
+import { poolFormDraft, poolFormPayload, reconcilePoolDraft, selectedPoolMembers } from './pool-form-draft'
 import { PoolModelSelector } from './pool-model-selector'
 import {
-  buildPoolPayload,
   candidateMatchesProviderScope,
   CLIENT_SYSTEM_POLICY_LABELS,
-  createDefaultPoolDraft,
   defaultSessionQueueTimeoutMs,
   isPromptLockedProvider,
   JEV_PROFILE_LABELS,
@@ -59,7 +58,6 @@ import {
   POOL_LOCKED_DEFAULTS,
   POOL_ROLE_LABELS,
   PROMPT_MASK_MODE_LABELS,
-  poolToDraft,
   PRESET_PLAN_TAGS,
   PROVIDER_SCOPE_LABELS,
   SESSION_OVERFLOW_POLICY_LABELS,
@@ -69,7 +67,6 @@ import {
   SYSTEM_PROMPT_MAX_BYTES,
   SYSTEM_PROMPT_MODE_LABELS,
   SYSTEM_PROMPT_PRESET_LABELS,
-  utf8ByteLength,
   validatePoolPromptPolicy,
 } from './pool-rules'
 import { TtlDurationInput } from './ttl-input'
@@ -122,15 +119,26 @@ export function PoolFormDialog({
 }) {
   const defaultOverridesRef = useRef(defaultOverrides)
   defaultOverridesRef.current = defaultOverrides
-  const [draft, setDraft] = useState<SchedulerPoolDraft>(() =>
-    createDefaultPoolDraft(defaultOverrides)
+  const [draft, setDraft] = useState(() => poolFormDraft())
+  const base = useRef<{ identity: string | null; draft: typeof draft } | null>(
+    null
   )
   const [slugTouched, setSlugTouched] = useState(false)
   const [customTag, setCustomTag] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
-  const [selectedNodeKeys, setSelectedNodeKeys] = useState<string[]>([])
-  const [membersTouched, setMembersTouched] = useState(false)
+  const [memberEdits, setMemberEdits] = useState(() => new Map<string, boolean>())
+  const selectedNodeKeys = useMemo(
+    () => selectedPoolMembers(mode === 'edit' ? initial?.members ?? [] : [], memberEdits),
+    [memberEdits, mode, initial?.members]
+  )
+  const editMembers = (keys: Iterable<string>, checked: boolean) => {
+    setMemberEdits((prev) => {
+      const next = new Map(prev)
+      for (const key of keys) next.set(key, checked)
+      return next
+    })
+  }
   const [memberSearch, setMemberSearch] = useState('')
 
   const vmsQ = useQuery({ ...vmsListQueryOptions(), enabled: open })
@@ -166,43 +174,60 @@ export function PoolFormDialog({
     )
   }, [platformCandidates, memberSearch])
 
-  useEffect(() => {
-    if (!open) return
+  useLayoutEffect(() => {
+    if (!open) {
+      base.current = null
+      setZeroConfirmOpen(false)
+      return
+    }
+    if (mode === 'edit' && !initial) {
+      setZeroConfirmOpen(false)
+      return
+    }
+    const record = mode === 'edit' ? initial : null
+    const identity =
+      mode === 'create' ? 'create' : record ? `edit:${record.id}` : null
+    const previous = base.current
+    if (previous && previous.identity === identity && mode === 'create') return
+    const incoming = poolFormDraft(record, defaultOverridesRef.current)
+    base.current = { identity, draft: incoming }
+    if (previous && previous.identity === identity) {
+      setDraft((local) => reconcilePoolDraft(local, previous.draft, incoming))
+      if (
+        previous.draft.system_prompt_mode !== incoming.system_prompt_mode ||
+        previous.draft.provider_scope !== incoming.provider_scope
+      )
+        setZeroConfirmOpen(false)
+      return
+    }
+    setDraft(incoming)
+    setMemberEdits(new Map())
+    setMemberSearch('')
+    setSlugTouched(Boolean(record))
     setError(null)
     setCustomTag('')
     setZeroConfirmOpen(false)
-    setMemberSearch('')
-    setMembersTouched(false)
-    if (mode === 'edit' && initial) {
-      setDraft(poolToDraft(initial))
-      setSelectedNodeKeys(
-        (initial.members || []).map((m) => `${m.node_type}:${m.node_id}`)
-      )
-      setSlugTouched(true)
-    } else {
-      setDraft(createDefaultPoolDraft(defaultOverridesRef.current))
-      setSelectedNodeKeys([])
-      setSlugTouched(false)
-    }
   }, [open, mode, initial])
 
-  const promptLocked = isPromptLockedProvider(draft.provider_scope)
-  const promptValidation = validatePoolPromptPolicy({
-    provider_scope: draft.provider_scope,
-    system_prompt_mode: draft.system_prompt_mode,
-    system_prompt_text: draft.system_prompt_text,
-  })
-  const promptBytes = utf8ByteLength(draft.system_prompt_text)
+  const { provider_scope, system_prompt_mode, system_prompt_text } = draft
+  const promptLocked = isPromptLockedProvider(provider_scope)
+  const promptValidation = useMemo(
+    () =>
+      validatePoolPromptPolicy({
+        provider_scope,
+        system_prompt_mode,
+        system_prompt_text,
+      }),
+    [provider_scope, system_prompt_mode, system_prompt_text]
+  )
+  const promptBytes = promptValidation.bytes
+  const defaultTimeout = defaultSessionQueueTimeoutMs(provider_scope)
 
   const handleProviderChange = (next: ProviderScope) => {
     const locked = isPromptLockedProvider(next)
     setDraft((prev) => ({
       ...prev,
       provider_scope: next,
-      session_queue_timeout_ms:
-        mode === 'create' && prev.session_queue_timeout_ms === defaultSessionQueueTimeoutMs(prev.provider_scope)
-          ? defaultSessionQueueTimeoutMs(next)
-          : prev.session_queue_timeout_ms,
       ...(locked
         ? {
             system_prompt_mode: 'passthrough',
@@ -217,39 +242,21 @@ export function PoolFormDialog({
             }
           : {}),
     }))
-    if (candidates.length > 0 && selectedNodeKeys.length > 0) {
+    if (candidates.length > 0 && selectedNodeKeys.size > 0) {
       const validKeys = new Set(
         candidates
           .filter((c) => candidateMatchesProviderScope(c, next))
           .map((c) => c.node_key)
       )
-      const pruned = selectedNodeKeys.filter((k) => validKeys.has(k))
-      if (pruned.length !== selectedNodeKeys.length) {
-        setSelectedNodeKeys(pruned)
-        setMembersTouched(true)
-      }
+      const removed = Array.from(selectedNodeKeys).filter((k) => !validKeys.has(k))
+      if (removed.length) editMembers(removed, false)
     }
   }
 
-  const toggleMemberKey = (nodeKey: string) => {
-    setMembersTouched(true)
-    setSelectedNodeKeys((prev) =>
-      prev.includes(nodeKey)
-        ? prev.filter((k) => k !== nodeKey)
-        : [...prev, nodeKey]
-    )
-  }
+  const selectAllPlatformMembers = () =>
+    editMembers(platformCandidates.map((c) => c.node_key), true)
 
-  const selectAllPlatformMembers = () => {
-    const allKeys = platformCandidates.map((c) => c.node_key)
-    setMembersTouched(true)
-    setSelectedNodeKeys((prev) => [...new Set([...prev, ...allKeys])])
-  }
-
-  const clearSelectedMembers = () => {
-    setMembersTouched(true)
-    setSelectedNodeKeys([])
-  }
+  const clearSelectedMembers = () => editMembers(selectedNodeKeys, false)
 
   const toggleTag = (tag: string) => {
     const clean = tag.trim()
@@ -272,9 +279,10 @@ export function PoolFormDialog({
   }
 
   const submitPayload = () => {
+    if (mode === 'edit' && !initial) return
     try {
-      const payload = buildPoolPayload(draft)
-      if (mode === 'create' ? selectedNodeKeys.length > 0 : membersTouched) {
+      const payload = poolFormPayload(draft)
+      if (mode === 'create' ? selectedNodeKeys.size > 0 : memberEdits.size > 0) {
         const existingMap = new Map(
           (initial?.members || []).map((m) => [
             `${m.node_type}:${m.node_id}`,
@@ -282,7 +290,7 @@ export function PoolFormDialog({
           ])
         )
         const candByKey = new Map(candidates.map((c) => [c.node_key, c]))
-        const members: SchedulerPoolMemberInput[] = selectedNodeKeys.map(
+        const members: SchedulerPoolMemberInput[] = Array.from(selectedNodeKeys,
           (key, idx) => {
             const existing = existingMap.get(key)
             if (existing) {
@@ -351,6 +359,11 @@ export function PoolFormDialog({
           </DialogHeader>
 
           <div className='min-h-0 flex-1 space-y-5 overflow-y-auto pr-1'>
+            {mode === 'edit' && !initial ? (
+              <p role='status' className='text-sm text-muted-foreground'>
+                当前分组池数据不可用，保存已暂停。
+              </p>
+            ) : null}
             {error ? (
               <Alert variant='destructive'>
                 <AlertTitle>校验未通过</AlertTitle>
@@ -507,7 +520,7 @@ export function PoolFormDialog({
                     variant='secondary'
                     className='font-mono text-[10px] tabular-nums'
                   >
-                    已选 {selectedNodeKeys.length} / {platformCandidates.length}
+                    已选 {selectedNodeKeys.size} / {platformCandidates.length}
                   </Badge>
                 </div>
                 <div className='flex items-center gap-1.5'>
@@ -526,7 +539,7 @@ export function PoolFormDialog({
                     size='sm'
                     variant='ghost'
                     className='h-6 px-2 text-[11px]'
-                    disabled={pending || selectedNodeKeys.length === 0}
+                    disabled={pending || selectedNodeKeys.size === 0}
                     onClick={clearSelectedMembers}
                   >
                     清空
@@ -554,7 +567,7 @@ export function PoolFormDialog({
                   </p>
                 ) : (
                   filteredCandidates.map((c) => {
-                    const checked = selectedNodeKeys.includes(c.node_key)
+                    const checked = selectedNodeKeys.has(c.node_key)
                     return (
                       <label
                         key={c.node_key}
@@ -564,7 +577,7 @@ export function PoolFormDialog({
                           <Checkbox
                             checked={checked}
                             disabled={pending}
-                            onCheckedChange={() => toggleMemberKey(c.node_key)}
+                            onCheckedChange={(on) => editMembers([c.node_key], on === true)}
                           />
                           <span className='truncate font-medium'>{c.name}</span>
                           {c.email ? (
@@ -1005,8 +1018,7 @@ export function PoolFormDialog({
                 </div>
                 <div className='space-y-1.5'>
                   <Label htmlFor='pool-form-gate-timeout'>
-                    SessionGate 等待超时 ms（默认{' '}
-                    {POOL_LOCKED_DEFAULTS.session_queue_timeout_ms}）
+                    SessionGate 等待超时 ms（默认 {defaultTimeout}）
                   </Label>
                   <Input
                     id='pool-form-gate-timeout'
@@ -1015,14 +1027,18 @@ export function PoolFormDialog({
                     max={300000}
                     step={1000}
                     disabled={pending}
-                    value={draft.session_queue_timeout_ms}
-                    onChange={(e) =>
+                    value={draft.session_queue_timeout_ms ?? defaultTimeout}
+                    placeholder={String(defaultTimeout)}
+                    onChange={(event) => {
+                      const value =
+                        event.currentTarget.value === ''
+                          ? ''
+                          : event.currentTarget.valueAsNumber
                       setDraft((prev) => ({
                         ...prev,
-                        session_queue_timeout_ms:
-                          Number(e.target.value) || 60000,
+                        session_queue_timeout_ms: value,
                       }))
-                    }
+                    }}
                   />
                 </div>
               </div>
@@ -1078,7 +1094,7 @@ export function PoolFormDialog({
             </Button>
             <Button
               type='button'
-              disabled={pending || !draft.name.trim() || !promptValidation.ok}
+              disabled={pending || (mode === 'edit' && !initial) || !draft.name.trim() || !promptValidation.ok}
               loading={pending}
               onClick={handleSave}
             >

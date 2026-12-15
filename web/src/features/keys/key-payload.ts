@@ -1,6 +1,8 @@
+import type { ApiKeyItem } from '@/types/panel-keys'
 import type { PoolBindingMode } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import { isOpenaiApiKeyCandidate } from '@/features/vm/openai-api-state'
+import { matchSelectedVms } from './key-vm-selection'
 
 export type KeyGroupType =
   'all' | 'anthropic' | 'openai' | 'openai_apikey' | 'gemini' | 'pool'
@@ -49,7 +51,7 @@ export function parseModelList(text: string): string[] {
   return out
 }
 
-function groupTypeOf(value: string): KeyGroupType {
+export function groupTypeOf(value?: string): KeyGroupType {
   if (
     value === 'anthropic' ||
     value === 'openai' ||
@@ -60,15 +62,83 @@ function groupTypeOf(value: string): KeyGroupType {
   return 'all'
 }
 
+export function keyDraft(
+  initial: ApiKeyItem | null | undefined,
+  hasPools: boolean
+): KeyLimitsDraft {
+  const primary = initial?.default_pool_id || initial?.vm_pool_id || ''
+  const strict =
+    initial?.pool_binding_mode === 'strict_pool' ||
+    (initial?.pool_binding_mode == null && Boolean(primary))
+  const group = hasPools && strict ? 'pool' : groupTypeOf(initial?.group_type)
+  return {
+    name: initial?.name || '',
+    category:
+      group === 'openai_apikey' || initial?.category === 'api'
+        ? 'api'
+        : initial?.category === 'all'
+          ? 'all'
+          : 'oauth',
+    api_endpoint_id: initial?.api_endpoint_id || '',
+    ...(initial
+      ? { permission_tier: initial.permission_tier, owner_id: initial.owner_id }
+      : {}),
+    max_concurrency: Number(initial?.max_concurrency ?? 20),
+    quota_requests: Number(initial?.quota_requests ?? 0),
+    quota_usd: Number(initial?.quota_usd ?? 0),
+    rpm: Number(initial?.rpm ?? 0),
+    expires_in_days: initial ? 0 : 30,
+    group_type: group,
+    allowed_vms:
+      group === 'all' || group === 'pool' ? [] : initial?.allowed_vms || [],
+    ...(initial && hasPools
+      ? {
+          // The single selector edits the default. Other saved pool memberships
+          // still belong to this key when a limit or the default changes.
+          vm_pool_id:
+            primary || (strict ? initial.allowed_pool_ids?.[0] || '' : ''),
+          pool_binding_mode: strict
+            ? ('strict_pool' as const)
+            : ('legacy_scope' as const),
+          allowed_pool_ids: initial.allowed_pool_ids ?? [],
+        }
+      : {}),
+    allowed_models: (initial?.allowed_models || []).join(', '),
+  }
+}
+
 function dedupeIds(list: string[] | undefined): string[] {
   if (!Array.isArray(list)) return []
   return [...new Set(list.map((id) => String(id || '').trim()).filter(Boolean))]
 }
 
+type KeyOptions = { isAdmin?: boolean; vms?: Vm[]; currentAllowedVms?: string[] }
+
+function checkedVmIds(
+  ids: string[], edit: boolean, accounts: boolean, { vms, currentAllowedVms }: KeyOptions
+) {
+  if (!vms || !ids.length || (!edit && !accounts)) return ids
+  const retained = new Set(edit && accounts ? currentAllowedVms : undefined)
+  const accepts = accounts ? (vm: Vm) => retained.has(vm.id) || isOpenaiApiKeyCandidate(vm) : undefined
+  const matches = matchSelectedVms(ids, vms, accepts)
+  const kept = edit ? ids.filter(id => matches.get(id) !== 'missing') : ids
+  if (accounts && kept.some(id => matches.get(id) !== 'eligible')) throw new Error('新增账号需已配置 API key')
+  return kept
+}
+
+function poolFields(draft: KeyLimitsDraft, mode: PoolBindingMode, clear = false) {
+  const primary = clear ? '' : String(draft.default_pool_id ?? draft.vm_pool_id ?? '').trim()
+  const members = clear ? [] : dedupeIds(draft.allowed_pool_ids)
+  if (primary && !members.includes(primary)) members.unshift(primary)
+  const selected = primary || (mode === 'strict_pool' ? members[0] : null) || null
+  if (mode === 'strict_pool' && !selected) throw new Error('严格分组池模式下至少选择一个分组池')
+  return { pool_binding_mode: mode, default_pool_id: selected, allowed_pool_ids: members, vm_pool_id: selected }
+}
+
 export function keyLimitsPayload(
   draft: KeyLimitsDraft,
   mode: 'create' | 'edit',
-  options: { isAdmin?: boolean; vms?: Vm[]; currentAllowedVms?: string[] } = {}
+  options: KeyOptions = {}
 ): Record<string, unknown> {
   const isAdmin = options.isAdmin ?? true
   if (!isAdmin && draft.group_type === 'openai_apikey')
@@ -102,7 +172,9 @@ export function keyLimitsPayload(
     throw new Error('Gemini 平台只允许管理员创建宿主机 OAuth 密钥')
   }
   // API 直连与混合模式只有管理员可以设置
-  if (isAdmin) body.category = draft.group_type === 'openai_apikey' ? 'api' : draft.category
+  if (isAdmin)
+    body.category =
+      draft.group_type === 'openai_apikey' ? 'api' : draft.category
 
   // 权限分层、属主、多端点与多 Gemini 环境授权（仅管理员可配）
   if (isAdmin && draft.permission_tier !== undefined) {
@@ -132,42 +204,23 @@ export function keyLimitsPayload(
   }
 
   if (poolBindingMode === 'strict_pool') {
-    const rawDefault = String(
-      draft.default_pool_id ?? draft.vm_pool_id ?? ''
-    ).trim()
-    const allowed = dedupeIds(draft.allowed_pool_ids)
-    if (rawDefault && !allowed.includes(rawDefault)) allowed.unshift(rawDefault)
-    const effectiveDefault = rawDefault || allowed[0] || ''
-    if (!effectiveDefault) {
-      throw new Error('严格分组池模式下至少选择一个分组池')
-    }
-    body.pool_binding_mode = 'strict_pool'
-    body.default_pool_id = effectiveDefault
-    body.allowed_pool_ids = allowed
-    body.vm_pool_id = effectiveDefault
+    Object.assign(body, poolFields(draft, poolBindingMode))
     body.group_type = 'all'
     body.allowed_vms = []
   } else {
     const group_type = groupTypeOf(draft.group_type)
-    let allowed_vms =
+    const ids =
       isApi || group_type === 'all' || group_type === 'gemini'
         ? []
         : dedupeIds(draft.allowed_vms)
-    if (mode === 'edit' && options.vms) {
-      const liveIds = new Set(options.vms.map((vm) => vm.id))
-      allowed_vms = allowed_vms.filter((id) => liveIds.has(id))
-    }
-    const rawDefault = hasPoolConfig
-      ? String(draft.default_pool_id ?? draft.vm_pool_id ?? '').trim()
-      : ''
-    const allowed = hasPoolConfig ? dedupeIds(draft.allowed_pool_ids) : []
-    if (rawDefault && !allowed.includes(rawDefault)) allowed.unshift(rawDefault)
-    const hasLegacyPoolBinding = Boolean(rawDefault || allowed.length > 0)
+    const allowed_vms = checkedVmIds(ids, mode === 'edit', group_type === 'openai_apikey', options)
+    const clearPools = isAdmin && (isApi || group_type === 'openai_apikey')
+    const binding = hasPoolConfig ? poolFields(draft, poolBindingMode, clearPools) : null
     if (
       !isApi &&
       draft.category !== 'all' &&
       !allowTenantEmptyVms &&
-      (!hasLegacyPoolBinding || group_type === 'openai_apikey') &&
+      !binding?.allowed_pool_ids.length &&
       group_type !== 'all' &&
       group_type !== 'gemini' &&
       allowed_vms.length === 0
@@ -178,31 +231,10 @@ export function keyLimitsPayload(
           : '至少选择一台 VM'
       )
     }
-    if (group_type === 'openai_apikey' && options.vms) {
-      const candidates = new Set(
-        options.vms.filter(isOpenaiApiKeyCandidate).map((vm) => vm.id)
-      )
-      const existing = new Set(
-        mode === 'edit' ? options.currentAllowedVms || [] : []
-      )
-      if (allowed_vms.some((id) => !existing.has(id) && !candidates.has(id)))
-        throw new Error('新增账号需已配置 API key')
-    }
     body.group_type = group_type
     body.allowed_vms = allowed_vms
-    if (isAdmin && (isApi || group_type === 'openai_apikey')) {
-      body.vm_pool_id = null
-      if (hasPoolConfig) {
-        body.pool_binding_mode = 'legacy_scope'
-        body.default_pool_id = null
-        body.allowed_pool_ids = []
-      }
-    } else if (hasPoolConfig) {
-      body.pool_binding_mode = 'legacy_scope'
-      body.default_pool_id = rawDefault || null
-      body.allowed_pool_ids = allowed
-      body.vm_pool_id = rawDefault || null
-    }
+    if (binding) Object.assign(body, binding)
+    else if (clearPools) body.vm_pool_id = null
   }
 
   const allowed_models = parseModelList(draft.allowed_models)

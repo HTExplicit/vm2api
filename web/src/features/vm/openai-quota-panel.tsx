@@ -3,7 +3,10 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { codexQuotaDisplayVm } from '@/lib/codex-quota-display'
+import {
+  codexQuotaDisplayVm,
+  hasCustomCodexWindows,
+} from '@/lib/codex-quota-display'
 import { fmtUsd, usedPctOf } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { formatWindowSpend } from '@/lib/vm-usage'
@@ -99,19 +102,14 @@ export function OpenaiQuotaPanel({
   })
 
   const busy = queryQuota.isPending || resetQuota.isPending
-  const rawWindows = Array.isArray(vm.codex_usage?.windows)
-    ? vm.codex_usage.windows
-    : []
-  const hasCustomWindow = rawWindows.some(
-    (w) => w?.id && w.id !== '5h' && w.id !== '7d'
-  )
+  const windows = display.codex_usage?.windows || []
 
   return (
     <div className='grid gap-3'>
       <p className='m-0 text-xs text-muted-foreground'>Codex 额度 · 短时窗口</p>
       <CodexQuotaSampleStatus vm={vm} />
-      {hasCustomWindow ? (
-        rawWindows.map((w) => {
+      {hasCustomCodexWindows(windows) ? (
+        windows.map((w) => {
           const id = String(w.id || w.label || 'window')
           const value =
             w.used_percent != null && Number.isFinite(Number(w.used_percent))

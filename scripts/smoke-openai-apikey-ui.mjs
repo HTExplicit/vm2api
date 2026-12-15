@@ -1,26 +1,13 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { chromium } from 'playwright-core'
-import { createServer } from '../web/node_modules/vite/dist/node/index.js'
+import { createUiServer, launchUiBrowser, root } from './ui-smoke-fixture.mjs'
 
 // Exercise the real management page with local-only panel fixtures. This does
 // not open an account browser, contact OpenAI, or create an upstream API key.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const web = path.join(root, 'web')
 const fixtureVersion = fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim()
 const output = process.env.UI_SMOKE_DIR || path.join(root, '.private', 'openai-apikey-ui-smoke')
-const executablePath =
-  process.env.UI_BROWSER_EXE ||
-  [
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    '/usr/bin/chromium',
-    '/usr/bin/google-chrome',
-  ].find((candidate) => fs.existsSync(candidate))
-assert.ok(executablePath, 'set UI_BROWSER_EXE to an installed Chromium executable')
 fs.mkdirSync(output, { recursive: true })
 
 const fixtureTime = new Date().toISOString()
@@ -274,10 +261,7 @@ async function until(predicate, message) {
 }
 
 try {
-  vite = await createServer({
-    root: web,
-    configFile: path.join(web, 'vite.config.ts'),
-    server: { host: '127.0.0.1', port: 0 },
+  vite = await createUiServer({
     plugins: [
       {
         name: 'offline-openai-apikey-smoke',
@@ -438,11 +422,7 @@ try {
     ],
   })
   await vite.listen()
-  client = await chromium.launch({
-    executablePath,
-    headless: true,
-    args: ['--no-proxy-server'],
-  })
+  client = await launchUiBrowser()
   const context = await client.newContext({
     viewport: { width: 1440, height: 1000 },
   })

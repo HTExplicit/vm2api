@@ -11,6 +11,7 @@
  */
 import { getCacheRuntime } from '../cache/index.mjs'
 import { getDb, getPgPool, isDbOpen } from '../db/database.mjs'
+import { LOCKED_WINDOW_ACCOUNT_IDS, writeAccountWindows } from '../db/pg/account-window-writes.mjs'
 import { extraHeadersFromLimitError, parseResetMs, WINDOW_5H_MS } from './quota-window.mjs'
 
 export const DEFAULT_RATE_LIMIT = Object.freeze({
@@ -257,7 +258,7 @@ export class RateLimitService {
 
   async _applyWindowBatchToPg(pgPool, batch) {
     if (!batch.length) return 0
-    // Sort deterministically by accountId to prevent cross-instance 40P01 deadlocks.
+    // Keep the batch parameter order stable for callers that observe pgPool.query.
     const sorted = [...batch].sort((a, b) => {
       const ka = String(a.accountId)
       const kb = String(b.accountId)
@@ -279,9 +280,6 @@ export class RateLimitService {
     const setWinStatus = []
     const winStatuses = []
     const updatedAts = []
-    const rtIds = []
-    const rtVmIds = []
-    const rtUpdated = []
 
     for (const w of sorted) {
       const id = String(w.accountId)
@@ -302,21 +300,18 @@ export class RateLimitService {
       setWinStatus.push(w.sessionWindowStatus !== undefined)
       winStatuses.push(w.sessionWindowStatus !== undefined ? (w.sessionWindowStatus ?? null) : null)
       updatedAts.push(upd)
-      if (vmId) {
-        rtIds.push(id)
-        rtVmIds.push(vmId)
-        rtUpdated.push(upd)
-      }
     }
 
     await pgPool.query(
       `INSERT INTO accounts (id, vm_id, name, extra, created_at, updated_at)
       SELECT v.id, v.vm_id, v.id, '{}', v.updated_at, v.updated_at
       FROM UNNEST($1::text[], $2::text[], $3::text[]) AS v(id, vm_id, updated_at)
+      ORDER BY v.id COLLATE "C"
       ON CONFLICT (id) DO NOTHING`,
       [ids, vmIds, updatedAts],
     )
-    await pgPool.query(
+    await writeAccountWindows(
+      pgPool,
       `UPDATE accounts AS a
       SET
         vm_id = COALESCE(v.vm_id, a.vm_id),
@@ -346,7 +341,7 @@ export class RateLimitService {
         set_win_status, session_window_status,
         updated_at
       )
-      WHERE a.id = v.id`,
+      WHERE a.id = v.id AND a.id = ANY(${LOCKED_WINDOW_ACCOUNT_IDS})`,
       [
         ids,
         vmIds,
@@ -365,17 +360,6 @@ export class RateLimitService {
         updatedAts,
       ],
     )
-    if (rtIds.length > 0) {
-      await pgPool.query(
-        `INSERT INTO account_runtime (account_id, vm_id, status, model_states_json, credential_generation, updated_at)
-        SELECT v.account_id, v.vm_id, 'unknown', '{}', 0, v.updated_at
-        FROM UNNEST($1::text[], $2::text[], $3::text[]) AS v(account_id, vm_id, updated_at)
-        ON CONFLICT (account_id) DO UPDATE SET
-          vm_id = COALESCE(EXCLUDED.vm_id, account_runtime.vm_id),
-          updated_at = EXCLUDED.updated_at`,
-        [rtIds, rtVmIds, rtUpdated],
-      )
-    }
     return batch.length
   }
 

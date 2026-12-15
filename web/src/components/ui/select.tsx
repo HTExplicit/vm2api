@@ -168,7 +168,44 @@ function SelectScrollDownButton({
   )
 }
 
+function OptionSelect({
+  options,
+  triggerProps,
+  placeholder,
+  ...props
+}: Pick<
+  React.ComponentProps<typeof Select>,
+  'value' | 'onValueChange' | 'disabled'
+> & {
+  options: readonly (string | readonly [value: string, label: string])[]
+  triggerProps: Pick<
+    React.ComponentProps<typeof SelectTrigger>,
+    'id' | 'className' | 'aria-label'
+  >
+  placeholder?: string
+}) {
+  return (
+    <Select {...props}>
+      <SelectTrigger {...triggerProps}>
+        <SelectValue placeholder={placeholder} />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map((option) => {
+          const [id, label] =
+            typeof option === 'string' ? [option, option] : option
+          return (
+            <SelectItem key={id} value={id}>
+              {label}
+            </SelectItem>
+          )
+        })}
+      </SelectContent>
+    </Select>
+  )
+}
+
 export {
+  OptionSelect,
   Select,
   SelectContent,
   SelectGroup,

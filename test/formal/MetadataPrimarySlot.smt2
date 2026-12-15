@@ -1,0 +1,76 @@
+; Fix an arbitrary local ID. Owner 0 means no observed organization, and
+; other nonnegative integers denote distinct validated organization IDs.
+; The raw-ID slot is 0. Qualified slots are 1 + owner. The separator
+; argument is checked in MetadataSlotStrings. The first owner is fixed
+; during collection. During merging it may already have been consumed.
+(set-logic QF_LIA)
+(declare-const first Int)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const consumed Bool)
+(assert (and (>= first 0) (>= a 0) (>= b 0)))
+(define-fun collected ((o Int)) Int (ite (= o first) 0 (+ o 1)))
+(define-fun probe ((o Int)) Int (ite (and (not consumed) (= o first)) 0 (+ o 1)))
+(define-fun live ((o Int)) Bool (or (not consumed) (distinct o first)))
+(define-fun deleted-probe ((o Int)) Int (ite consumed 0 (probe o)))
+(declare-const total Int)
+(declare-const remaining Int)
+(declare-const hit Bool)
+(assert (and (>= total 2) (>= remaining 1) (<= remaining total)))
+(define-fun next () Int (ite hit (- remaining 1) remaining))
+
+(echo "01 Two owners of one ID cannot occupy the same slot")
+(push)
+(assert (and (distinct a b) (= (collected a) (collected b))))
+(check-sat)
+(pop)
+
+(echo "02 All still eligible owners probe the slot assigned during collection")
+(push)
+(assert (and (live a) (distinct (probe a) (collected a))))
+(check-sat)
+(pop)
+
+(echo "03 No probe can accidentally consume a different owner")
+(push)
+(assert (and (distinct a b) (= (probe a) (collected b))))
+(check-sat)
+(pop)
+
+(echo "04 An already consumed first owner no longer finds any collected slot")
+(push)
+(assert (and consumed (= a first) (= (probe a) (collected b))))
+(check-sat)
+(pop)
+
+(echo "05 An unknown owner remains visible when an identified owner was first")
+(push)
+(assert (and (= a 0) (> first 0) (distinct (probe a) (collected a))))
+(check-sat)
+(pop)
+
+(echo "06 Consuming the last pending entry is the only early exit")
+(push)
+(assert (distinct (= next 0) (and hit (= remaining 1))))
+(check-sat)
+(pop)
+
+(echo "07 Remaining work never grows or becomes negative")
+(push)
+(assert (or (> next remaining) (< next 0)))
+(check-sat)
+(pop)
+
+(echo "08 Deleting the primary slot would strand a waiting owner")
+(push)
+(assert (and consumed (= first 1) (= a 2) (distinct (deleted-probe a) (collected a))))
+(check-sat)
+(get-value (first a consumed (collected a) (deleted-probe a) (probe a)))
+(pop)
+
+(echo "09 Using only the raw ID aliases two owners")
+(push)
+(assert (and (= first 0) (= a 0) (= b 1) (distinct (collected a) (collected b))))
+(check-sat)
+(get-value (a b (collected a) (collected b)))
+(pop)

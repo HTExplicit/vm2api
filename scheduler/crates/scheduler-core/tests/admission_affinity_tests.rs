@@ -3470,6 +3470,13 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
 
 #[tokio::test]
 async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
+    assert_home_restored(2, 10, 1).await;
+}
+
+#[path = "properties/session_pin.property.rs"]
+mod session_pin;
+
+async fn assert_home_restored(turns: usize, home_tier: u16, backup_tier: u16) {
     let eng = SchedulerEngine::new(EngineOptions::default());
     eng.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep1"),
@@ -3491,7 +3498,7 @@ async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
                     NodeType::CodexVm,
                     "home",
                     Provider::Openai,
-                    10,
+                    home_tier,
                     5,
                     5,
                 ),
@@ -3500,7 +3507,7 @@ async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
                     NodeType::CodexVm,
                     "backup",
                     Provider::Openai,
-                    1,
+                    backup_tier,
                     5,
                     5,
                 ),
@@ -3515,7 +3522,7 @@ async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
         credential_health_states: vec![],
     });
 
-    let request = |id| {
+    let request = |id: &str| {
         let mut req = base_req(
             id,
             "pool_1",
@@ -3549,11 +3556,14 @@ async fn repeated_cooldown_stand_in_preserves_codex_session_pin() {
         ..Default::default()
     });
 
-    for (id, why) in [
-        ("first-stand-in", AffinityWhy::TierRanked),
-        ("second-stand-in", AffinityWhy::SessionStandInHit),
-    ] {
-        let stand_in = eng.acquire(request(id)).await.unwrap();
+    for turn in 0..turns {
+        let id = format!("stand-in-{turn}");
+        let why = if turn == 0 {
+            AffinityWhy::TierRanked
+        } else {
+            AffinityWhy::SessionStandInHit
+        };
+        let stand_in = eng.acquire(request(&id)).await.unwrap();
         assert_eq!(stand_in.selected_node.node_key, "codex_vm:backup");
         assert_eq!(stand_in.explain.affinity.why, Some(why));
         assert!(

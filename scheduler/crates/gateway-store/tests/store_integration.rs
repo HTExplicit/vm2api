@@ -3891,8 +3891,19 @@ async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
     let early_b = auth_b.claim_dirty_billing_entries(50).await;
     assert!(early_b.entries.is_empty());
 
-    // Simulate worker A crash: wait past 250ms lease -> worker B reclaims and commits to PG18 cleanly.
-    tokio::time::sleep(Duration::from_millis(320)).await;
+    // A crash leaves an epoch-based lease in Redis. A monotonic sleep alone can
+    // finish before that lease expires when the host clock moves backwards.
+    async fn wait_past_lease() {
+        let deadline = SystemTime::now() + Duration::from_millis(320);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(left) = deadline.duration_since(SystemTime::now()) {
+                tokio::time::sleep(left).await;
+            }
+        })
+        .await
+        .expect("billing clock did not advance past the lease");
+    }
+    wait_past_lease().await;
     let flush_b = auth_b.flush_pending_billing(50).await.unwrap();
     assert_eq!(flush_b.flushed, 1);
     assert!(flush_b.reclaimed >= 1);
@@ -3924,7 +3935,7 @@ async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
         .unwrap();
     let old_claim = auth_a.claim_dirty_billing_entries(50).await;
     assert_eq!(old_claim.redis_claims.len(), 1);
-    tokio::time::sleep(Duration::from_millis(320)).await;
+    wait_past_lease().await;
     let new_claim = auth_b.claim_dirty_billing_entries(50).await;
     assert_eq!(new_claim.redis_claims.len(), 1);
     assert_ne!(old_claim.redis_claims[0].1, new_claim.redis_claims[0].1);

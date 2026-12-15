@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { Readable } from 'node:stream'
+import fc from 'fast-check'
 import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
 import { runApiInference } from '../../src/lib/pool/api-protocol.mjs'
 import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
@@ -103,6 +104,52 @@ function fixture({ failover = {}, accountCount = 3, allowed = ['vm-a', 'vm-b', '
   }
   return { options, keys, endpoints, runtime, attempts }
 }
+
+test('both attempts forward the selected native request, even with an older inbound snapshot', async () => {
+  const check = fc.asyncProperty(
+    fc.string({ maxLength: 48 }),
+    fc.array(fc.string({ maxLength: 24 }), { maxLength: 4 }),
+    fc.constantFrom('both', 'native-only', 'inbound-only'),
+    async (prompt, calls, source) => {
+      const { options } = fixture({ accountCount: 2, disableCooling: true })
+      const chosen = {
+        model: 'client-model',
+        instructions: prompt,
+        input: calls.flatMap((arg, i) => [
+          { type: 'function_call', call_id: 'call-' + i, name: 'read', arguments: JSON.stringify({ arg }) },
+          { type: 'function_call_output', call_id: 'call-' + i, output: arg },
+        ]),
+        tools: [{ type: 'function', name: 'read', parameters: { type: 'object' } }],
+        stream: false,
+      }
+      const original = structuredClone(chosen)
+      const sent = []
+      const result = await runApiInference({
+        ...options,
+        inbound: source === 'native-only' ? undefined : source === 'inbound-only' ? chosen : options.inbound,
+        nativeResponsesBody: source === 'inbound-only' ? null : chosen,
+        forwardImpl: async ({ body }) => {
+          sent.push(structuredClone(body))
+          return sent.length === 1 ? refusal('insufficient_quota') : response(200, complete)
+        },
+      })
+      assert.equal(result.ok, true)
+      const expected = { ...original, model: 'gpt-test', stream: true, store: false }
+      assert.deepEqual(sent, [expected, expected])
+      assert.deepEqual(chosen, original)
+      assert.equal(options.inbound.input, 'hello')
+    },
+  )
+  await fc.assert(check, {
+    seed: 1930221,
+    numRuns: 72,
+    examples: [
+      ['', [], 'both'],
+      ['local', ['a'], 'native-only'],
+      ['fallback', ['b'], 'inbound-only'],
+    ],
+  })
+})
 
 test('local HTTP rejection switches selected account without losing native tools, history or bound proxy', async () => {
   const f = fixture({ allowed: ['vm-a', 'vm-b'] })

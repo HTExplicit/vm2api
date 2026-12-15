@@ -1,26 +1,13 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { chromium } from 'playwright-core'
 import { WebSocketServer } from 'ws'
-import { createServer } from '../web/node_modules/vite/dist/node/index.js'
+import { createUiServer, launchUiBrowser, root } from './ui-smoke-fixture.mjs'
 
 // Real dialog, local panel fixtures and local WebSocket only. No account or
 // official website is opened, and no browser profile is imported.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const web = path.join(root, 'web')
 const output = process.env.UI_SMOKE_DIR || path.join(root, '.private', 'browser-close-ui-smoke')
-const executablePath =
-  process.env.UI_BROWSER_EXE ||
-  [
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    '/usr/bin/chromium',
-    '/usr/bin/google-chrome',
-  ].find((candidate) => fs.existsSync(candidate))
-assert.ok(executablePath, 'set UI_BROWSER_EXE to an installed Chromium executable')
 fs.mkdirSync(output, { recursive: true })
 
 const base = '/api/panel/vms/close-smoke/browser'
@@ -122,10 +109,7 @@ async function checkFailedDismiss(page, dismiss) {
 }
 
 try {
-  vite = await createServer({
-    root: web,
-    configFile: path.join(web, 'vite.config.ts'),
-    server: { host: '127.0.0.1', port: 0 },
+  vite = await createUiServer({
     plugins: [
       {
         name: 'offline-browser-close-smoke',
@@ -175,7 +159,7 @@ try {
     })
   })
   await vite.listen()
-  client = await chromium.launch({ executablePath, headless: true, args: ['--no-proxy-server'] })
+  client = await launchUiBrowser()
 
   let page = await openCase()
   await checkFailedDismiss(page, () => page.getByRole('button', { name: '关闭浏览器', exact: true }).click())

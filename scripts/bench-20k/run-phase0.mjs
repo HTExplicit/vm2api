@@ -66,8 +66,11 @@ export function evaluateStepHealth(
     : mockAvgUpMs != null && mockAvgUpMs > 0
       ? Math.max(0, num(load.totalMs?.p95) - mockAvgUpMs)
       : num(load.totalMs?.p95)
-  const nonInjectedErrRate = num(load.nonInjectedErrorRate)
   const nonInjectedErrs = num(load.nonInjectedErrors)
+  const nonInjectedErrRate =
+    load.nonInjectedErrors != null && num(load.completedCount) > 0
+      ? nonInjectedErrs / load.completedCount
+      : num(load.nonInjectedErrorRate)
 
   if (load.saturated) {
     reasons.push(`inflight saturated (drops=${num(load.saturatedDrops)}, peak=${num(load.peakInflight)})`)

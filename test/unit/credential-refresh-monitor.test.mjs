@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import {
   isCredentialRefreshTarget,
   needsScheduledRefresh,
@@ -27,11 +28,22 @@ const offSlot = {
   proxy_cli_enabled: true,
 }
 
+test('refresh concurrency stays bounded and normalization is idempotent', () => {
+  fc.assert(
+    fc.property(fc.oneof(fc.integer(), fc.integer({ min: 1, max: 32 }), fc.constant(null)), (concurrency) => {
+      const result = normalizeCredentialRefreshConfig({ concurrency })
+      assert.equal(result.concurrency, concurrency > 0 ? Math.min(32, concurrency) : 3)
+      assert.deepEqual(normalizeCredentialRefreshConfig(result), result)
+    }),
+    { seed: 1930225, numRuns: 128, examples: [[null], [-1], [0], [1], [8], [32], [33], [99]] },
+  )
+})
+
 test('normalize fills defaults', () => {
   const n = normalizeCredentialRefreshConfig({ interval_sec: 3, concurrency: 99 })
   assert.equal(n.enabled, true)
   assert.equal(n.interval_sec, 60)
-  assert.equal(n.concurrency, 8)
+  assert.equal(n.concurrency, 32)
   assert.equal(n.run_on_start, true)
 })
 
@@ -437,6 +449,14 @@ test('credential refresh monitor and markVmRefreshError report lifecycle refresh
   setOauthLifecycleTracker(fakeTracker)
   markVmRefreshError(vmPath, { ok: false, error: { code: 'invalid_grant', message: 'revoked' } })
   assert.deepEqual(events, [
-    { kind: 'ended', slotId: 'vm-77', provider: 'anthropic', status: 'revoked', reason: 'invalid_grant' },
+    {
+      kind: 'ended',
+      slotId: 'vm-77',
+      provider: 'anthropic',
+      status: 'revoked',
+      reason: 'oauth_invalid_grant',
+      actor: 'system',
+      endDetail: 'revoked',
+    },
   ])
 })

@@ -1,0 +1,72 @@
+
+; For each distinct allowed column, take its first input index or -1 if
+; absent. Duplicates after the first do not change these indices. Unknown
+; columns have no default position and cannot participate. Defining the
+; output as ranks of this order gives the independent oracle in the UI tests.
+(set-logic QF_LIA)
+(declare-const length Int)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(declare-const da Int)
+(declare-const db Int)
+(declare-const dc Int)
+(define-fun valid ((i Int)) Bool (and (>= i (- 1)) (< i length)))
+(define-fun disjoint ((x Int) (y Int)) Bool (or (= x (- 1)) (distinct x y)))
+(assert (and (>= length 0) (valid a) (valid b) (valid c)
+             (disjoint a b) (disjoint a c) (disjoint b c)
+             (>= da 0) (>= db 0) (>= dc 0) (distinct da db dc)))
+(define-fun rank ((x Int) (d Int)) Int (ite (< x 0) (+ length d) x))
+(define-fun left () Int (rank a da))
+(define-fun right () Int (rank b db))
+(define-fun third () Int (rank c dc))
+
+(echo "01 Distinct allowed columns cannot tie")
+(push)
+(assert (= left right))
+(check-sat)
+(pop)
+
+(echo "02 Saved relative order cannot reverse")
+(push)
+(assert (and (>= a 0) (< a b) (>= left right)))
+(check-sat)
+(pop)
+
+(echo "03 Retained columns precede missing ones")
+(push)
+(assert (and (>= a 0) (< b 0) (>= left right)))
+(check-sat)
+(pop)
+
+(echo "04 Two missing columns follow their default order")
+(push)
+(assert (and (< a 0) (< b 0) (< da db) (>= left right)))
+(check-sat)
+(pop)
+
+(echo "05 Ordering is transitive")
+(push)
+(assert (and (< left right) (< right third) (>= left third)))
+(check-sat)
+(pop)
+
+(echo "06 On a complete permutation each position is a fixed point")
+(push)
+(assert (and (>= a 0) (distinct a left)))
+(check-sat)
+(pop)
+
+(echo "07 Always pinning the first default column would change a saved permutation")
+(push)
+(assert (and (= length 2) (= da 0) (= db 1) (= a 1) (= b 0) (> left right)))
+(check-sat)
+(get-value (length a b da db left right))
+(pop)
+
+(echo "08 Default sorting alone loses the order when a missing column comes first by default")
+(push)
+(assert (and (= length 1) (= da 0) (= db 1) (= a (- 1)) (= b 0) (> left right)))
+(check-sat)
+(get-value (length a b da db left right))
+(pop)

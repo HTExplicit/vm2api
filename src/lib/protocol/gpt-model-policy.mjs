@@ -4,7 +4,7 @@
  */
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { siwcCatalogSupportsTier } from '../vm/codex-siwc-store.mjs'
-import { isGptSeriesId, isPublishedGptUltrafastModel, isSyncableGptCatalogId } from './gpt-ids.mjs'
+import { catalogIndexes, isGptSeriesId, isPublishedGptUltrafastModel, isSyncableGptCatalogId } from './gpt-ids.mjs'
 import { IMAGE_TOOL_MODELS, canonicalImageToolModel } from './image-tool-models.mjs'
 
 const SETTINGS_KEY = 'gpt_model_policy'
@@ -51,15 +51,24 @@ function entry(id, extra = {}) {
 function bareModelId(model) {
   const raw = String(model || '').trim()
   if (!raw) return ''
+  if (!raw.includes('/')) return raw
   return raw.split('/').filter(Boolean).pop() || raw
 }
 
-function exactPolicyModelId(id) {
-  const lower = String(id || '')
-    .trim()
-    .toLowerCase()
+function exactPolicyModelId(id, indexes) {
+  const lower = String(id || '').trim().toLowerCase()
   if (!lower) return null
-  return Object.keys(policy.models || {}).find((candidate) => candidate.toLowerCase() === lower) || null
+  const models = policy.models || {}
+  if (!indexes) return Object.keys(models).find((candidate) => candidate.toLowerCase() === lower) || null
+  if (!indexes.policy) {
+    // Match Object.keys(...).find order even for two ids differing only by case.
+    indexes.policy = new Map()
+    for (const candidate of Object.keys(models)) {
+      const key = candidate.toLowerCase()
+      if (!indexes.policy.has(key)) indexes.policy.set(key, candidate)
+    }
+  }
+  return indexes.policy.get(lower) || null
 }
 
 const SPEED_ALIASES = {
@@ -87,17 +96,17 @@ function aliasUnavailableReason(speed, id, row) {
 }
 
 /** Resolve a speed alias. An actual upstream catalog id always takes precedence. */
-export function resolveGptSpeedAlias(model, { allowSiwc = false } = {}) {
+export function resolveGptSpeedAlias(model, { allowSiwc = false, indexes } = {}) {
   if (!loaded) loadGptModelPolicy()
   const alias = bareModelId(model)
   const suffix = /-(fast|ultrafast)$/i.exec(alias)?.[1].toLowerCase()
   if (!/^gpt-/i.test(alias) || !suffix) return { kind: 'normal', model: alias }
 
-  const actualId = exactPolicyModelId(alias)
+  const actualId = exactPolicyModelId(alias, indexes)
   if (actualId) return { kind: 'actual', model: actualId }
 
   const speed = SPEED_ALIASES[suffix]
-  const base = exactPolicyModelId(alias.slice(0, -suffix.length - 1))
+  const base = exactPolicyModelId(alias.slice(0, -suffix.length - 1), indexes)
   const reason = aliasUnavailableReason(speed, base, policy.models?.[base])
   if (allowSiwc && reason && base && policy.models[base].enabled !== false) {
     return { kind: 'tier', alias, base, service_tier: speed.tier, siwcOnly: true }
@@ -119,6 +128,8 @@ export function listGptSpeedAliases({ mappingKeys = [], siwcSlots = [] } = {}) {
     (Array.isArray(mappingKeys) ? mappingKeys : []).map((id) => bareModelId(id).toLowerCase()).filter(Boolean),
   )
   const aliases = []
+  const slots = siwcSlots.filter((vm) => vm.codex_siwc?.enabled)
+  const indexes = actualIds.size > 1 ? catalogIndexes() : null
   for (const [id, row] of Object.entries(policy.models || {})) {
     if (!/^gpt-/i.test(id) || row.enabled === false) continue
     for (const [suffix, speed] of Object.entries(SPEED_ALIASES)) {
@@ -126,7 +137,7 @@ export function listGptSpeedAliases({ mappingKeys = [], siwcSlots = [] } = {}) {
       const lowerAlias = alias.toLowerCase()
       if (actualIds.has(lowerAlias) || mapped.has(lowerAlias)) continue
       if (aliasUnavailableReason(speed, id, row) &&
-          !siwcSlots.some((vm) => vm.codex_siwc?.enabled && siwcCatalogSupportsTier(vm.codex_siwc, id, speed.tier))) {
+          !slots.some((vm) => siwcCatalogSupportsTier(vm.codex_siwc, id, speed.tier, indexes))) {
         continue
       }
       aliases.push({

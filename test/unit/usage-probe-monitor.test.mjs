@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import fc from 'fast-check'
 import os from 'node:os'
 import path from 'node:path'
 import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
@@ -135,14 +136,42 @@ test('invalid_grant slots are not usage-probe targets', () => {
   )
 })
 
-// A live window must reset in the future relative to the monitor's wall clock; a fixed
-// date silently turns this fixture into an elapsed window once the date passes.
+const beforeExtraReset = () => Date.parse('2026-12-01T12:00:00.000Z')
 const liveExtra = {
   headers: {
-    '5h': { utilization: 0.2, status: 'allowed', reset: new Date(Date.now() + 3 * 3600_000).toISOString() },
+    '5h': { utilization: 0.2, status: 'allowed', reset: new Date(beforeExtraReset() + 3 * 3600_000).toISOString() },
   },
 }
-const beforeExtraReset = () => Date.parse('2026-12-01T12:00:00.000Z')
+
+test('fork 9a35a575e3 evaluates a reset against the supplied clock regardless of the host date', (t) => {
+  let hostTime
+  t.mock.method(Date, 'now', () => hostTime)
+  fc.assert(
+    fc.property(
+      fc.integer({ min: -2_000_000_000, max: 2_000_000_000 }),
+      fc.integer({ min: -60_000, max: 60_000 }),
+      fc.integer({ min: -2_000_000_000, max: 2_000_000_000 }),
+      (clock, untilReset, ambient) => {
+        hostTime = ambient
+        const reset = new Date(clock + untilReset).toISOString()
+        const account = { unified: { headers: { '5h': { status: 'allowed', utilization: 0.2, reset } } } }
+        assert.deepEqual(
+          isUsageProbeDue(account, { now: clock }),
+          untilReset > 0 ? { due: false, reason: 'list_passive_only' } : { due: true, reason: 'extra_window_elapsed' },
+        )
+      },
+    ),
+    {
+      seed: 935575,
+      numRuns: 80,
+      examples: [
+        [0, 1, 2000],
+        [0, 0, -2000],
+      ],
+      includeErrorInReport: true,
+    },
+  )
+})
 
 test('monitor reconciles Extra and does not call probeAccount', async () => {
   const probed = []
@@ -869,4 +898,206 @@ test('commitImportedOauth schedules fallback post_import probe when scheduled of
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('post_import owns its elapsed retry despite clock corrections and cannot rearm after stop', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let wall = 1_800_000_000_000
+  t.mock.method(Date, 'now', () => wall)
+  const flush = () => new Promise((resolve) => setImmediate(resolve))
+  const advance = (ms) => {
+    wall += ms
+    t.mock.timers.tick(ms)
+  }
+
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: -86_400_000, max: 86_400_000 }),
+      fc.constantFrom(5_000, 30_000, 300_000),
+      fc.integer({ min: 1, max: 4 }),
+      fc.boolean(),
+      fc.boolean(),
+      async (jump, base, failures, throws, stopWhilePending) => {
+        let calls = 0
+        const monitor = createUsageProbeMonitor({
+          config: { enabled: false },
+          retryBaseMs: base,
+          listTargets: () => [live],
+          probeOne: async () => {
+            if (++calls > failures) return { ok: true }
+            if (throws) throw new Error('test failure')
+            return { ok: true, data: { ok: false } }
+          },
+        })
+        try {
+          const pending = monitor.probeNow(live.id, 'post_import')
+          if (stopWhilePending) monitor.stop()
+          assert.equal((await pending).ok, false)
+          wall += jump
+          assert.equal((await monitor.probeNow(live.id)).reason, 'probe_backoff')
+          const retries = stopWhilePending ? 0 : Math.min(failures, 3)
+          for (let step = 0; step < retries; step++) {
+            const wait = Math.min(900_000, base * 2 ** step)
+            advance(wait - 1)
+            await flush()
+            assert.equal(calls, step + 1)
+            advance(1)
+            await flush()
+            assert.equal(calls, step + 2)
+            wall += jump
+          }
+          advance(1_800_000)
+          await flush()
+          assert.equal(calls, 1 + retries)
+        } finally {
+          monitor.stop()
+        }
+      },
+    ),
+    {
+      seed: 1930217,
+      numRuns: 120,
+      examples: [
+        [-1_605, 5_000, 2, false, false],
+        [86_400_000, 30_000, 3, true, false],
+        [0, 300_000, 4, true, false],
+        [0, 5_000, 1, false, true],
+      ],
+    },
+  )
+})
+
+test('post_import retries recheck the current target after waiting for a worker', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const flush = () => new Promise((resolve) => setImmediate(resolve))
+  const transitions = [
+    'stop',
+    'restart',
+    'removed',
+    'disabled',
+    'usage',
+    'profile',
+    'replaced',
+    'same',
+    'explicit',
+    'during-list',
+  ]
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: 1, max: 8 }),
+      fc.constantFrom(...transitions),
+      fc.boolean(),
+      async (concurrency, change, busy) => {
+        let now = 0
+        let target = { ...live, version: 1 }
+        const calls = []
+        const others = Array.from({ length: concurrency }, (_, i) => ({ ...live, id: 'other-' + i }))
+        const gate = Promise.withResolvers()
+        const monitor = createUsageProbeMonitor({
+          config: { enabled: false, concurrency },
+          now: () => now,
+          retryBaseMs: 5000,
+          listTargets: () => {
+            if (change === 'during-list' && now) monitor.stop()
+            return target ? [target, ...others] : others
+          },
+          probeOne: async (vm) => {
+            if (vm.id !== live.id) return gate.promise
+            calls.push(vm.version)
+            return { ok: calls.length > 1 }
+          },
+        })
+        try {
+          assert.equal((await monitor.probeNow(live.id, 'post_import')).ok, false)
+          const held = busy ? others.map((vm) => monitor.probeNow(vm.id)) : []
+          await flush()
+          now += 5000
+          t.mock.timers.tick(5000)
+          if (busy) await flush()
+          assert.deepEqual(calls, [1])
+          if (change === 'stop' || change === 'explicit') monitor.stop()
+          if (change === 'restart') monitor.start()
+          if (change === 'removed') target = null
+          if (change === 'disabled') target = { ...target, status: 'disabled' }
+          if (change === 'usage') target = { ...target, account_tier_source: 'usage' }
+          if (change === 'profile') target = { ...target, claude: { account_tier_source: 'profile' } }
+          if (change === 'replaced' || change === 'explicit') target = { ...target, version: 2 }
+          if (change === 'explicit') {
+            const next = monitor.probeNow(live.id)
+            held.push(next)
+            await Promise.resolve()
+            assert.equal(monitor.probeNow(live.id), next)
+          }
+          gate.resolve({ ok: true })
+          await Promise.all(held)
+          await flush()
+          const expected = change === 'same' ? [1, 1] : change === 'replaced' || change === 'explicit' ? [1, 2] : [1]
+          assert.deepEqual(calls, expected)
+        } finally {
+          gate.resolve({ ok: true })
+          monitor.stop()
+        }
+      },
+    ),
+    {
+      seed: 1930218,
+      numRuns: 120,
+      examples: [
+        [1, 'stop', true],
+        [2, 'explicit', true],
+        [8, 'profile', false],
+        [1, 'replaced', true],
+        [1, 'during-list', false],
+      ],
+    },
+  )
+})
+
+test('queued probes honor live concurrency, preserve FIFO and share one flight per slot', async () => {
+  const flush = () => new Promise((resolve) => setImmediate(resolve))
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: 2, max: 8 }), fc.nat(6), async (high, offset) => {
+      const low = 1 + (offset % (high - 1))
+      const targets = Array.from({ length: low + 65 }, (_, i) => ({ ...live, id: 'slot-' + i }))
+      const gates = new Map(targets.map(({ id }) => [id, Promise.withResolvers()]))
+      const started = []
+      const monitor = createUsageProbeMonitor({
+        config: { concurrency: low },
+        listTargets: () => targets,
+        probeOne: (vm) => {
+          started.push(vm.id)
+          return gates.get(vm.id).promise
+        },
+      })
+      const ids = targets.slice(0, -1).map((vm) => vm.id)
+      const pending = ids.map((id) => monitor.probeNow(id))
+      try {
+        await flush()
+        assert.deepEqual(started, ids.slice(0, low))
+        assert.equal(monitor.probeNow(ids.at(-1)), pending.at(-1))
+        assert.equal((await monitor.probeNow(targets.at(-1).id)).reason, 'probe_queue_full')
+        monitor.setConfig({ concurrency: high }, { restart: false })
+        await flush()
+        assert.deepEqual(started, ids.slice(0, high))
+        monitor.setConfig({ concurrency: low }, { restart: false })
+        for (const id of ids.slice(0, high - low)) gates.get(id).resolve({ ok: true })
+        await flush()
+        assert.equal(started.length, high)
+      } finally {
+        for (const gate of gates.values()) gate.resolve({ ok: true })
+        await Promise.all(pending)
+        monitor.stop()
+      }
+      assert.deepEqual(started, ids)
+    }),
+    {
+      seed: 1930219,
+      numRuns: 35,
+      examples: [
+        [8, 0],
+        [8, 6],
+        [2, 0],
+      ],
+    },
+  )
 })

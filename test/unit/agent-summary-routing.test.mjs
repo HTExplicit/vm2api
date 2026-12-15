@@ -993,6 +993,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       res.statusCode = status
       res.body = body
       res.headersSent = true
+      res.end()
     },
     writeSSEHeaders(res) {
       res.headersSent = true
@@ -1251,6 +1252,8 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       const res = await callMsg(id, body)
       assert.equal(res.statusCode, 200, JSON.stringify(res.body))
       assert.equal(capturedAttempts.length, before + 1)
+      assert.equal(res.writableEnded, true)
+      assert.equal(finishedLogs.length, loggedBefore)
       res.emit('finish') // the request log persists on the response's 'finish'
       assert.equal(finishedLogs.length, loggedBefore + 1)
       const sessionId = finishedLogs[loggedBefore].outbound_session_id

@@ -11,6 +11,7 @@ import { GptRouteBadge } from '@/components/gpt-route-badge'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import {
   copyText,
+  type ResolvedLiveMeta,
   livePhaseBadgeClass,
   livePhaseLabel,
   resolveThinkingEffortDisplay,
@@ -19,6 +20,27 @@ import {
   statusBadgeTooltip,
   thinkingEffortBadgeClass,
 } from './log-display'
+
+export function LogStatusBadge({
+  row,
+  live,
+}: {
+  row: UsageLogRow
+  live: ResolvedLiveMeta | null
+}) {
+  return (
+    <StatusBadge
+      statusCode={row.statusCode}
+      finalState={row.finalState}
+      errorCode={row.errorCode}
+      errorClass={row.errorClass}
+      errorLabel={row.errorLabel}
+      inFlight={live != null}
+      livePhase={live?.phase}
+      attemptCount={live?.attemptCount}
+    />
+  )
+}
 
 export function StatusBadge({
   statusCode,

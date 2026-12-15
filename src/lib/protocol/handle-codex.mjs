@@ -10,8 +10,7 @@ import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
 import { codexViewOfResponsesHistory } from './responses-replay.mjs'
-import { getVm, listVms, markUnschedulable, persistCodexUsage, summarizeVm, syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
-import { listVmRecordFiles, readJsonCached } from '../vm/vm-file.mjs'
+import { getVm, listVms, markUnschedulable, persistCodexUsage, summarizeVm } from '../vm/vm-registry.mjs'
 import { readCodexSiwc, sameSiwcOwner, siwcCatalogSupportsTier, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
 import { codexSpeedTier, isAstraUltrafast } from './gpt-ids.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
@@ -28,19 +27,15 @@ import {
   createAnthropicSseState,
   createResponsesSseEventNamer,
   responsesFailedEvent,
-  assembleCodexBodyFromSse,
+  createChatSseState,
+  createCodexResponseAssembler,
+  parseResponsesSseLine,
   codexBodyToAnthropicMessage,
   restoreCodexChatCustomTools,
   codexCompatibleFunctionTools,
   isToolArgumentsError,
   toCodexResponses,
 } from './codex-convert.mjs'
-import {
-  extraFromCodexHeaders,
-  codexCreditsFromHeaders,
-  codexQuotaPark,
-  codexFailureParkFallbackMs,
-} from './codex-usage.mjs'
 import { completedBillingTier, normalizeOpenaiServiceTier, subscriptionAllowanceMultiplier } from '../admin/pricing.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
@@ -71,7 +66,6 @@ import {
   isOpenaiAuthCurrent,
   isOpenaiCredentialCurrent,
   openaiAuthBlock,
-  readOpenaiAuthBlock,
   recordOpenaiAuthResult,
 } from '../oauth/openai-auth-state.mjs'
 import {
@@ -232,6 +226,7 @@ export function codexToolHistorySummary(body, req = {}) {
   const input = Array.isArray(body?.input) ? body.input : []
   const calls = new Set()
   const missing = new Set()
+  const sampled = new Set()
   let toolCallCount = 0
   let toolOutputCount = 0
   let unmatchedOutputCount = 0
@@ -241,15 +236,14 @@ export function codexToolHistorySummary(body, req = {}) {
       calls.add(`${item.type}:${item.call_id}`)
     } else if (item?.type === 'function_call_output' || item?.type === 'custom_tool_call_output') {
       toolOutputCount++
-      if (!calls.has(`${item.type.slice(0, -7)}:${item.call_id}`)) {
+      if (!calls.size || !calls.has(`${item.type.slice(0, -7)}:${item.call_id}`)) {
         unmatchedOutputCount++
-        if (missing.size < 8)
-          missing.add(
-            createHash('sha256')
-              .update(String(item.call_id || ''))
-              .digest('hex')
-              .slice(0, 12),
-          )
+        if (missing.size === 8) continue
+        const id = String(item.call_id || '')
+        if (sampled.has(id)) continue
+        // Bound both sets independently, including a truncated digest collision.
+        if (sampled.size < 8) sampled.add(id)
+        missing.add(createHash('sha256').update(id).digest('hex').slice(0, 12))
       }
     }
   }
@@ -375,19 +369,14 @@ function siwcModelOverloaded(result) {
   return siwcProviderStatus(result) != null && result.body?.error?.code === 'server_is_overloaded'
 }
 
-function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null, auth = null) {
-  if (auth && !isOpenaiCredentialCurrent(auth)) return null
-  const headers = result?.headers || {}
-  const extra = extraFromCodexHeaders(headers, now)
-  let limitedUntil = null
-  const quotaExceeded = codexQuotaFailure(result) === 'quota_exhausted'
-  if (quotaExceeded) {
-    const fallbackParkMs = codexFailureParkFallbackMs({ usageLimitReached: true })
-    const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + fallbackParkMs }
-    limitedUntil = park.until || now + fallbackParkMs
-  }
-  if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
-  return persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy, auth })
+function ingestCodexHop(projectRoot, vmId, result, policy, auth) {
+  persistCodexUsage(projectRoot, vmId, {
+    headers: result?.headers,
+    quotaExceeded: codexQuotaFailure(result) === 'quota_exhausted',
+    policy,
+    auth,
+    fromHop: true,
+  })
 }
 
 function execFor(projectRoot, vm) {
@@ -565,37 +554,25 @@ function normalizeServiceTier(raw) {
   return tier && tier.length <= 64 && !/[\x00-\x1f\x7f]/.test(tier) ? tier : null
 }
 
-export function serviceTierFromSseLine(line) {
-  if (typeof line !== 'string' || !line.startsWith('data:') || !line.includes('service_tier')) return null
-  try {
-    const ev = JSON.parse(line.slice(5).trim())
-    return normalizeServiceTier(ev?.response?.service_tier ?? ev?.service_tier)
-  } catch {
-    return null
-  }
+function sseFieldEvent(line, field) {
+  if (typeof line !== 'string' || !line.startsWith('data:')) return null
+  if (!line.includes(field) && !line.includes('\\u')) return null
+  return parseResponsesSseLine(line).event
 }
 
-export function usageFromSseLine(line) {
-  if (typeof line !== 'string' || !line.startsWith('data:') || !line.includes('usage')) return null
-  try {
-    const ev = JSON.parse(line.slice(5).trim())
-    const usage = ev?.response?.usage || ev?.usage
-    return usage && typeof usage === 'object' ? usage : null
-  } catch {
-    return null
-  }
+export function serviceTierFromSseLine(line, event = sseFieldEvent(line, 'service_tier')) {
+  return normalizeServiceTier(event?.response?.service_tier ?? event?.service_tier)
 }
 
-export function imageGenUsageFromSseLine(line) {
-  if (typeof line !== 'string' || !line.startsWith('data:') || !line.includes('tool_usage')) return null
-  try {
-    const ev = JSON.parse(line.slice(5).trim())
-    if (ev?.type !== 'response.completed' && ev?.type !== 'response.incomplete') return null
-    const usage = ev.response?.tool_usage?.image_gen
-    return usage && typeof usage === 'object' ? usage : null
-  } catch {
-    return null
-  }
+export function usageFromSseLine(line, event = sseFieldEvent(line, 'usage')) {
+  const usage = event?.response?.usage || event?.usage
+  return usage && typeof usage === 'object' ? usage : null
+}
+
+export function imageGenUsageFromSseLine(line, event = sseFieldEvent(line, 'tool_usage')) {
+  if (event?.type !== 'response.completed' && event?.type !== 'response.incomplete') return null
+  const usage = event.response?.tool_usage?.image_gen
+  return usage && typeof usage === 'object' ? usage : null
 }
 
 function disabledImageTool(body, logBag) {
@@ -718,6 +695,21 @@ function buildCodexFailureReport(result) {
   }
 }
 
+function failedLease(report, error_class = report.error_class) {
+  const { http_status, error_signature, error_message, retry_after_sec } = report
+  return {
+    outcome: report.error_class === 'timeout' ? 'timeout' : 'error',
+    http_status: http_status || undefined,
+    error_class, error_signature, error_message, retry_after_sec,
+  }
+}
+
+function replyNoCapacity(res, json, retryAfterSec) {
+  const error = makeClientOverload429Error({ code: 'no_capacity', retryAfterSec })
+  res.setHeader?.('retry-after', String(error.retryAfterSec))
+  return json(res, error.status, error.body)
+}
+
 function respondCodexSchedulerError({ res, json, stats, logBag, err }) {
   stats.errors++
   if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
@@ -726,12 +718,12 @@ function respondCodexSchedulerError({ res, json, stats, logBag, err }) {
     logBag.final_state = 'scheduler_unavailable'
     if (!res.headersSent) res.setHeader?.('retry-after', '1')
     return json(res, 503, {
-      type: 'error',
-      error: {
-        type: 'api_error',
-        code: 'scheduler_unavailable',
-        message: logBag.error_message,
-      },
+        type: 'error',
+        error: {
+          type: 'api_error',
+          code: 'scheduler_unavailable',
+          message: logBag.error_message,
+        },
     })
   }
   const formatted = formatSchedulerError(err)
@@ -1085,8 +1077,8 @@ export async function handleCodexProtocol({
   const callerSession = extractCallerSession({
     inbound: inbound || body || ctx.body,
     body: body || ctx.body,
-    headers: req.headers,
-  }) || wsChainSessionId
+      headers: req.headers,
+    }) || wsChainSessionId
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
   const promptedBody = appendOpenAiSystemPrompt(converted.body, routing.compatibility?.openai_system_prompt)
@@ -1096,7 +1088,7 @@ export async function handleCodexProtocol({
   const anthropicSse = protocol === 'anthropic.messages' ? createAnthropicSseState() : null
   const chatSse =
     protocol === 'openai.chat' || protocol === 'openai.completions'
-      ? { id: 'codex', seq: 0, tools: new Map(), sawTool: false }
+      ? createChatSseState()
       : null
 
   const effectivePoolAccess = poolAccess || req?._poolAccess || null
@@ -1365,6 +1357,13 @@ export async function handleCodexProtocol({
     let scheduler = codexSchedulerDiagnostics(acquired, isToolContinuation)
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
+    const finishSwitch = ({ aborted, fatalErr }) => {
+      if (aborted) {
+        logBag.final_state = 'cancelled'
+        return
+      }
+      return respondCodexSchedulerError({ res, json, stats, logBag, err: fatalErr })
+    }
     const switchCodexNode = async (failureReport) => {
       if (gone.signal.aborted) {
         await releaseActiveLeaseNow({ outcome: 'aborted' })
@@ -1451,11 +1450,7 @@ export async function handleCodexProtocol({
             : { http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' }
         const sw = await switchCodexNode(report)
         if (sw.ok) continue
-        if (sw.aborted) {
-          logBag.final_state = 'cancelled'
-          return
-        }
-        if (sw.fatalErr) return respondCodexSchedulerError({ res, json, stats, logBag, err: sw.fatalErr })
+        if (sw.aborted || sw.fatalErr) return finishSwitch(sw)
         if (retryRoute && !logBag.attempt_count && !tierDenied) return rejectUnavailableRetry()
         break
       }
@@ -1480,34 +1475,20 @@ export async function handleCodexProtocol({
             logBag.vm_id = vm.id
             logBag.via = 'codex-siwc'
           }
-          if (!useSiwc || !prewarm) {
-            stats.errors++
-            logBag.error_code = 'unsupported_prewarm'
-            logBag.error_message = useSiwc
-              ? 'SIWC 仅支持在客户端 WebSocket 上执行 generate=false 预热。'
-              : 'generate=false warmup requires upstream WebSocket'
-            return json(res, 400, {
-              error: {
-                type: 'invalid_request_error',
-                code: logBag.error_code,
-                message: logBag.error_message,
-                param: 'generate',
-              },
-            })
-          }
-          const events = prewarm(converted.body.model)
+          const supported = useSiwc && !!prewarm
+          const events = supported && prewarm(converted.body.model)
           if (!events) {
             stats.errors++
-            logBag.error_code = 'prewarm_input_too_large'
-            logBag.error_message = '预热上下文超过 WebSocket 续接缓存上限。'
-            return json(res, 413, {
-              error: {
-                type: 'invalid_request_error',
-                code: logBag.error_code,
-                message: logBag.error_message,
-                param: 'input',
-              },
-            })
+            const code = supported ? 'prewarm_input_too_large' : 'unsupported_prewarm'
+            const message = supported
+              ? '预热上下文超过 WebSocket 续接缓存上限。'
+              : useSiwc
+                ? 'SIWC 仅支持在客户端 WebSocket 上执行 generate=false 预热。'
+                : 'generate=false warmup requires upstream WebSocket'
+            logBag.error_code = code
+            logBag.error_message = message
+            const param = supported ? 'input' : 'generate'
+            return json(res, supported ? 413 : 400, { error: { type: 'invalid_request_error', code, message, param } })
           }
           logBag.via = 'siwc-prewarm'
           logBag.final_state = 'siwc-prewarm'
@@ -1587,11 +1568,7 @@ export async function handleCodexProtocol({
             error_message: last.body.error.message,
           })
           if (sw.ok) continue
-          if (sw.aborted) {
-            logBag.final_state = 'cancelled'
-            return
-          }
-          if (sw.fatalErr) return respondCodexSchedulerError({ res, json, stats, logBag, err: sw.fatalErr })
+          if (sw.aborted || sw.fatalErr) return finishSwitch(sw)
           break
         }
         await releaseActiveLeaseNow({ outcome: 'error', http_status: 503, error_class: 'server5xx' })
@@ -1606,7 +1583,7 @@ export async function handleCodexProtocol({
       logBag.via = useSiwc ? 'codex-siwc' : 'codex-kernel'
       logBag.usage_account_id = openaiUsageAccountId(searchCredentials(projectRoot, vm).accountId)
       if (chatSse) chatSse.nativeCustomTools = useSiwc
-      const chunks = []
+      const assembler = stream ? null : createCodexResponseAssembler()
       const nameSseEvent = createResponsesSseEventNamer()
       let responseServiceTier = null
       let streamedUsage = null
@@ -1838,17 +1815,18 @@ export async function handleCodexProtocol({
             hopEmitted = true
             markCommitted()
             if (conversionError) return
-            const event = line.startsWith('data:') ? parseJson(line.slice(5)) : null
+            const parsed = parseResponsesSseLine(line)
+            const event = parsed.event ?? null
             const responseModel = reportedModel(event)
             if (responseModel) logBag.upstream_response_model = responseModel
-            const tier = serviceTierFromSseLine(line)
+            const tier = serviceTierFromSseLine(line, event)
             if (tier) responseServiceTier = tier
-            const seen = usageFromSseLine(line)
+            const seen = usageFromSseLine(line, event)
             if (seen) streamedUsage = mergeUsage(streamedUsage, seen)
-            const imageGen = imageGenUsageFromSseLine(line)
+            const imageGen = imageGenUsageFromSseLine(line, event)
             if (imageGen) streamedImageUsage = imageGen
-            if (!stream) {
-              chunks.push(line)
+            if (assembler) {
+              assembler.push(event)
               return
             }
             if (!res.headersSent) writeSSEHeaders(res)
@@ -1856,8 +1834,8 @@ export async function handleCodexProtocol({
               try {
                 const mapped =
                   protocol === 'anthropic.messages'
-                    ? responsesSseToAnthropicEvents(line, anthropicSse)
-                    : responsesSseToChatChunk(line, 'codex', chatSse)
+                    ? responsesSseToAnthropicEvents(line, anthropicSse, parsed)
+                    : responsesSseToChatChunk(line, 'codex', chatSse, parsed)
                 if (mapped) {
                   if (useSiwc && event?.type === 'response.failed') errorEmitted = true
                   if (clientFirstWriteMs == null) clientFirstWriteMs = Math.max(0, Date.now() - requestStartedAt)
@@ -1891,7 +1869,7 @@ export async function handleCodexProtocol({
             }
             if (event?.type === 'error' || event?.type === 'response.failed' || event?.type === 'response.incomplete' ||
                 (event?.type === 'response.done' && event.response?.status !== 'completed')) errorEmitted = true
-            const named = nameSseEvent(line)
+            const named = nameSseEvent(line, event?.type || '')
             if (named) {
               if (clientFirstWriteMs == null) clientFirstWriteMs = Math.max(0, Date.now() - requestStartedAt)
               // SIWC forwards only data lines. The native transport also forwards the blank separator.
@@ -1963,11 +1941,7 @@ export async function handleCodexProtocol({
         last = blockedCodexResult({ error: 'capacity_unavailable', reason: 'session_limit', retryAt: sessionRoom.detail.retry_at })
         const sw = await switchCodexNode(buildCodexFailureReport(last))
         if (sw.ok) continue
-        if (sw.aborted) {
-          logBag.final_state = 'cancelled'
-          return
-        }
-        if (sw.fatalErr) return respondCodexSchedulerError({ res, json, stats, logBag, err: sw.fatalErr })
+        if (sw.aborted || sw.fatalErr) return finishSwitch(sw)
         break
       }
       const sessionGeneration = sessions?.touch(vm.id, sessionKey)
@@ -2058,7 +2032,7 @@ export async function handleCodexProtocol({
       if (!useSiwc) {
         const hold = codexFailureHold(result)
         if (hold && codexQuotaFailure(result) === 'rate_limited') holdOpenAIAccount(vm.id, hold)
-        ingestCodexHop(projectRoot, vm.id, result, Date.now(), codex.quota, hopAuth)
+        ingestCodexHop(projectRoot, vm.id, result, codex.quota, hopAuth)
       } else if (result?.status === 429 && siwcProviderStatus(result) != null) {
         if (siwc?.inUse(vm.id, result.siwcRevision)) {
           const hold = codexFailureHold({ ...result, committed: false })
@@ -2177,7 +2151,7 @@ export async function handleCodexProtocol({
             return json(res, 200, result.body)
           let assembledOut
           try {
-            const assembled = assembleCodexBodyFromSse(chunks, result.body || {})
+            const assembled = assembler.finish(result.body || {})
             assembledOut = assembled
             if (protocol !== 'openai.responses') {
               const message = codexBodyToAnthropicMessage(assembled, converted.body.model)
@@ -2281,14 +2255,7 @@ export async function handleCodexProtocol({
         }
         recordFinal400?.(result)
         if (overloadFrame && !gone.signal.aborted) await adviseOverloadRetry(overloadFrame)
-        await releaseActiveLeaseNow({
-          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-          http_status: failureReport.http_status || undefined,
-          error_class: 'unknown',
-          error_signature: failureReport.error_signature,
-          error_message: failureReport.error_message,
-          retry_after_sec: failureReport.retry_after_sec,
-        })
+        await releaseActiveLeaseNow(failedLease(failureReport, 'unknown'))
         stats.errors++
         logBag.error_code = result?.body?.error?.code || 'codex_upstream'
         logBag.error_message = result?.body?.error?.message || ''
@@ -2296,9 +2263,7 @@ export async function handleCodexProtocol({
         logBag.final_state = result?.terminalState === 'cancelled' ? 'cancelled' : 'incomplete'
         if (!stream) {
           if (result.status === 503 && logBag.error_code === 'no_capacity' && !preCheck.pin) {
-            const error = makeClientOverload429Error({ code: logBag.error_code, retryAfterSec: failureReport.retry_after_sec })
-            res.setHeader?.('retry-after', String(error.retryAfterSec))
-            return json(res, error.status, error.body)
+            return replyNoCapacity(res, json, failureReport.retry_after_sec)
           }
           return json(res, result.status >= 400 ? result.status : 502, result.body)
         }
@@ -2322,23 +2287,12 @@ export async function handleCodexProtocol({
       if (!policyRefusal && !result?.siwcReconnect && upstreamSentOf(result) !== 'unknown' && (localAdmissionChanged || overloadBeforeDelivery || isCodexFailoverError(result))) {
         const sw = await switchCodexNode(failureReport)
         if (sw.ok) continue
-        if (sw.aborted) {
-          logBag.final_state = 'cancelled'
-          return
-        }
-        if (sw.fatalErr) return respondCodexSchedulerError({ res, json, stats, logBag, err: sw.fatalErr })
+        if (sw.aborted || sw.fatalErr) return finishSwitch(sw)
         if (retryRoute && !logBag.attempt_count && localAdmissionChanged) return rejectUnavailableRetry()
         break
       }
 
-      await releaseActiveLeaseNow({
-        outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-        http_status: failureReport.http_status || undefined,
-        error_class: failureReport.error_class,
-        error_signature: failureReport.error_signature,
-        error_message: failureReport.error_message,
-        retry_after_sec: failureReport.retry_after_sec,
-      })
+      await releaseActiveLeaseNow(failedLease(failureReport))
       break
     }
   } finally {
@@ -2368,12 +2322,7 @@ export async function handleCodexProtocol({
     res.setHeader?.('retry-after', last.headers['retry-after'])
   }
   if (last?.status === 503 && logBag.error_code === 'no_capacity' && !preCheck.pin) {
-    const error = makeClientOverload429Error({
-      code: logBag.error_code,
-      retryAfterSec: retryAfterSeconds(last.headers?.['retry-after']),
-    })
-    res.setHeader?.('retry-after', String(error.retryAfterSec))
-    return json(res, error.status, error.body)
+    return replyNoCapacity(res, json, retryAfterSeconds(last.headers?.['retry-after']))
   }
   return json(res, last?.status || 502, last?.body || { error: { type: 'api_error', code: 'codex_upstream' } })
 }
@@ -2381,115 +2330,56 @@ export async function handleCodexProtocol({
 /** No seat was admitted and nothing ran: say which gate stopped the request. */
 function rejectCodexAdmission({ res, json, stats, logBag, picked, model }) {
   stats.errors++
-  logBag.error_code = picked.error || picked.code || 'no_codex_vm'
-  if (picked.code === 'persistent_catalog_unavailable' || picked.code === 'model_persistent_unavailable') {
-    Object.assign(logBag, { final_state: 'rejected', upstream_status: null, error_message: picked.message })
-    return json(res, picked.code === 'persistent_catalog_unavailable' ? 503 : 400, { error: picked })
+  const { error, code, param, message } = picked
+  logBag.error_code = error || code || 'no_codex_vm'
+  const persistent = code === 'persistent_catalog_unavailable' || code === 'model_persistent_unavailable'
+  if (persistent || param === 'service_tier' || code === 'model_disabled' || code === 'siwc_catalog_unavailable') {
+    if (!persistent) logBag.via = 'codex-siwc'
+    Object.assign(logBag, { final_state: 'rejected', upstream_status: null, error_message: message })
+    const unavailable = code === 'persistent_catalog_unavailable' || code === 'siwc_catalog_unavailable'
+    return json(res, unavailable ? 503 : 400, { error: picked })
   }
-  if (picked.param === 'service_tier' || picked.code === 'model_disabled' || picked.code === 'siwc_catalog_unavailable') {
-    Object.assign(logBag, { via: 'codex-siwc', final_state: 'rejected', upstream_status: null, error_message: picked.message })
-    return json(res, picked.code === 'siwc_catalog_unavailable' ? 503 : 400, { error: picked })
+
+  const reply = (status, type, code, message, fields) => json(res, status, { error: { type, code, message, ...fields } })
+  switch (error) {
+    case 'credential_blocked':
+      return json(res, 503, blockedCodexResult().body)
+    case 'vm_stopped':
+      return reply(409, 'api_error', error, '槽位已停止。')
+    case 'siwc_unsupported_capability':
+    case 'siwc_reauth_required': {
+      const auth = error === 'siwc_reauth_required'
+      return reply(auth ? 401 : 400, auth ? 'authentication_error' : 'invalid_request_error', error,
+        message || '请重新绑定 SIWC，或手动切回普通 Codex。', param ? { param } : undefined)
+    }
+    case 'platform_mismatch':
+      return reply(400, 'invalid_request_error', error, `vm '${picked.pin}' is not a GPT slot`)
+    case 'key_group_mismatch':
+      return reply(403, 'permission_error', error, '此密钥不能调用 openai')
+    case 'vm_pool_unavailable':
+      return reply(403, 'permission_error', error, message || '账号池不可用')
+    case 'model_not_allowed':
+      return reply(400, 'invalid_request_error', error, `model '${model || ''}' is not allowed on any GPT slot`, { param: 'model' })
+    case 'response_not_portable':
+      return reply(409, 'invalid_request_error', error,
+        'previous_response_id 所在的 GPT 账号已不可用；该响应无法在其他账号继续，请携带完整上下文重新发起')
+    case 'capacity_unavailable':
+    case 'session_window_full':
+    case 'pool_wait_queue_full':
+    case 'pool_resting': {
+      // A full queue may have no deadline. Always advertise at least one second.
+      const seconds = Math.ceil((Number(picked.retryAt) - Date.now()) / 1000)
+      if (!res.headersSent) res.setHeader?.('retry-after', String(Math.max(1, seconds || 1)))
+      const fields = { details: { reason: error } }
+      return error === 'pool_resting'
+        ? reply(503, 'api_error', ErrorCode.POOL_UNAVAILABLE, CLIENT_POOL_UNAVAILABLE_MESSAGE, fields)
+        : reply(429, 'rate_limit_error', 'pool_overloaded', CLIENT_POOL_BUSY_MESSAGE, fields)
+    }
+    case 'quota_exhausted':
+      return reply(503, 'api_error', error, 'OpenAI 号池额度已耗尽')
+    default:
+      return reply(503, 'api_error', error || 'no_codex_vm', 'no Codex kernel VM is configured')
   }
-  if (picked.error === 'credential_blocked') return json(res, 503, blockedCodexResult().body)
-  if (picked.error === 'vm_stopped') {
-    return json(res, 409, { error: { type: 'api_error', code: 'vm_stopped', message: '槽位已停止。' } })
-  }
-  if (picked.error === 'siwc_unsupported_capability' || picked.error === 'siwc_reauth_required') {
-    const auth = picked.error === 'siwc_reauth_required'
-    return json(res, auth ? 401 : 400, {
-      error: {
-        type: auth ? 'authentication_error' : 'invalid_request_error',
-        code: picked.error,
-        message: picked.message || '请重新绑定 SIWC，或手动切回普通 Codex。',
-        ...(picked.param ? { param: picked.param } : {}),
-      },
-    })
-  }
-  if (picked.error === 'platform_mismatch') {
-    return json(res, 400, {
-      error: {
-        type: 'invalid_request_error',
-        code: 'platform_mismatch',
-        message: `vm '${picked.pin}' is not a GPT slot`,
-      },
-    })
-  }
-  if (picked.error === 'key_group_mismatch') {
-    return json(res, 403, {
-      error: {
-        type: 'permission_error',
-        code: 'key_group_mismatch',
-        message: '此密钥不能调用 openai',
-      },
-    })
-  }
-  if (picked.error === 'vm_pool_unavailable') {
-    return json(res, 403, {
-      error: {
-        type: 'permission_error',
-        code: 'vm_pool_unavailable',
-        message: picked.message || '账号池不可用',
-      },
-    })
-  }
-  if (picked.error === 'model_not_allowed') {
-    return json(res, 400, {
-      error: {
-        type: 'invalid_request_error',
-        code: 'model_not_allowed',
-        message: `model '${model || ''}' is not allowed on any GPT slot`,
-        param: 'model',
-      },
-    })
-  }
-  if (picked.error === 'response_not_portable') {
-    return json(res, 409, {
-      error: {
-        type: 'invalid_request_error',
-        code: 'response_not_portable',
-        message: 'previous_response_id 所在的 GPT 账号已不可用；该响应无法在其他账号继续，请携带完整上下文重新发起',
-      },
-    })
-  }
-  if (
-    picked.error === 'capacity_unavailable' ||
-    picked.error === 'session_window_full' ||
-    picked.error === 'pool_wait_queue_full'
-  ) {
-    // Queue-full has no retryAt. Every Codex pool_overloaded 429 still advertises >= 1s.
-    const waitMs = Number(picked.retryAt) - Date.now()
-    const retryAfterSec = Math.max(1, waitMs > 0 ? Math.ceil(waitMs / 1000) : 0)
-    if (!res.headersSent) res.setHeader?.('retry-after', String(retryAfterSec))
-    return json(res, 429, {
-      error: {
-        type: 'rate_limit_error',
-        code: 'pool_overloaded',
-        message: CLIENT_POOL_BUSY_MESSAGE,
-        details: { reason: picked.error },
-      },
-    })
-  }
-  if (picked.error === 'pool_resting') {
-    // Every slot is off-shift: 503 like the Claude pool, timed to the first window open.
-    const waitMs = Number(picked.retryAt) - Date.now()
-    if (!res.headersSent) res.setHeader?.('retry-after', String(Math.max(1, Math.ceil(waitMs / 1000) || 1)))
-    return json(res, 503, {
-      error: {
-        type: 'api_error',
-        code: ErrorCode.POOL_UNAVAILABLE,
-        message: CLIENT_POOL_UNAVAILABLE_MESSAGE,
-        details: { reason: 'pool_resting' },
-      },
-    })
-  }
-  if (picked.error === 'quota_exhausted') {
-    return json(res, 503, {
-      error: { type: 'api_error', code: 'quota_exhausted', message: 'OpenAI 号池额度已耗尽' },
-    })
-  }
-  return json(res, 503, {
-    error: { type: 'api_error', code: picked.error || 'no_codex_vm', message: 'no Codex kernel VM is configured' },
-  })
 }
 
 // Codex web search (`web.run`) is a plain JSON POST to `{base_url}/alpha/search`. Responses-Lite
@@ -2696,6 +2586,7 @@ async function trySharedCodexAccountOp({
   if (!ready?.ok || ready.mode !== 'shared' || !(Number(ready.envGeneration) >= 1) || !ready.socketPath) {
     return null
   }
+  if (signal?.aborted) return null
   const opFn = ops.callCodexAccountOp || callCodexAccountOp
   const target = {
     mode: 'shared',
@@ -2729,6 +2620,7 @@ async function trySharedCodexAccountOp({
       codexIdentity,
       force: true,
     })
+    if (signal?.aborted) return null
     if (synced?.ok && Number(synced.envGeneration) >= 1) {
       envGeneration = Number(synced.envGeneration)
       opRes = await callOnce(envGeneration)
@@ -2873,33 +2765,9 @@ export async function handleCodexSearch({
   const post = ops.postCodexSearch || postCodexSearch
   const effectivePoolAccess = poolAccess || req?._poolAccess || null
   const isSearchManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
-  const baseAcquireParams = {
-    requestId: crypto.randomUUID(),
-    originPoolId:
-      originPoolId ||
-      effectivePoolAccess?.originPool?.id ||
-      effectivePoolAccess?.effectivePool?.id ||
-      preCheck.scope?.vm_pool_id ||
-      VIRTUAL_POOL_IDS.codex,
-    apiKeyRecord: req.apiKeyRecord || null,
-    apiKeyKind: req.apiKeyKind || null,
-    poolAccess: effectivePoolAccess,
-    ownerScope: preCheck.owner,
-    allowedNodeKeys:
-      !isSearchManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
-        ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
-        : undefined,
-    nodeTypes: ['codex_vm'],
-    model: outbound.model,
-    pinNodeKey: preCheck.pin ? formatNodeKey('codex_vm', preCheck.pin) : null,
-    isAdminDiagnostic: Boolean(preCheck.pin),
-    modelFamily: 'openai',
-    protocol: 'openai.search',
-    sessionId: crypto.randomUUID(),
-    isEphemeralProbe: true,
-    noQueue: !queueAllowedByHeaders(req.headers),
-  }
-
+  const baseAcquireParams = jsonAcquireParams({
+    req, originPoolId, effectivePoolAccess, preCheck, protocol: 'openai.search', model: outbound.model,
+  })
   logBag.scheduler_session_id = baseAcquireParams.sessionId
 
   const excludedNodeKeys = new Set(
@@ -2909,240 +2777,10 @@ export async function handleCodexSearch({
         !vmMatchesOwnerScope(item, preCheck.owner) || (!isSearchManagedPool && !keyAllowsVm(preCheck.scope, item)))
       .map((item) => formatNodeKey('codex_vm', item.id)),
   )
-  const gone = clientGoneSignal(req, res)
-  let activeLeaseId = null
-  let activeVmId = null
-  let last = null
-  let attempts = 0
-  const maxSwitches = codexFailoverBudget(routing).maxSwitches
-
-  const releaseActiveLeaseNow = async (payload) => {
-    const lid = activeLeaseId
-    activeLeaseId = null
-    if (!lid) return
-    try {
-      await rt.releaseLease(lid, payload)
-    } catch {}
-  }
-
-  try {
-    let acquired
-    try {
-      acquired = await rt.acquireNode(
-        { ...baseAcquireParams, attemptNo: 1, excludeNodes: [...excludedNodeKeys] },
-        { signal: gone.signal },
-      )
-    } catch (err) {
-      if (isAbortErr(err, gone.signal)) {
-        logBag.final_state = 'cancelled'
-        return
-      }
-      if (err.code === 'pool_exhausted' || err.code === 'pool_unavailable') {
-        return reject(503, 'api_error', 'no_codex_vm', '没有可调度的 Codex 搜索槽位，请检查普通 Codex 凭据和调度设置。')
-      }
-      return respondCodexSchedulerError({ res, json, stats, logBag, err })
-    }
-    activeLeaseId = acquired.lease_id
-    activeVmId = String(acquired.selected_node?.node_id || '')
-
-    for (;;) {
-      const vm = getVm(projectRoot, activeVmId)
-      excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
-      if (!vm || !isCodexVm(vm)) {
-        const prev = activeLeaseId
-        activeLeaseId = null
-        try {
-          const sw = await rt.switchNode(
-            {
-              release_lease_id: prev,
-              failure: { http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' },
-              next_attempt: { ...baseAcquireParams, attemptNo: attempts + 1, excludeNodes: [...excludedNodeKeys] },
-            },
-            { signal: gone.signal },
-          )
-          activeLeaseId = sw.lease_id
-          activeVmId = String(sw.selected_node?.node_id || '')
-          continue
-        } catch (err) {
-          if (isAbortErr(err, gone.signal)) {
-            logBag.final_state = 'cancelled'
-            return
-          }
-          if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
-            return respondCodexSchedulerError({ res, json, stats, logBag, err })
-          }
-          if (last) break
-          return respondCodexSchedulerError({ res, json, stats, logBag, err })
-        }
-      }
-
-      if (!attempts) {
-        stats.requests++
-        stats.by_route['openai.search'] = (stats.by_route['openai.search'] || 0) + 1
-      }
-      attempts += 1
-      logBag.vm_id = vm.id
-      logBag.account_id = vm.id
-      logBag.attempt_count = attempts
-      const releaseObservation = beginCodexHopObservability(vm.id)
-      try {
-        const sharedSearch = await trySharedCodexAccountOp({
-          projectRoot,
-          vm,
-          op: 'search',
-          body: outbound,
-          headers: turnMetadata ? { 'x-codex-turn-metadata': turnMetadata } : {},
-          timeoutMs: CODEX_SEARCH_TIMEOUT_MS,
-          routing,
-          ops,
-          signal: gone.signal,
-        })
-        last =
-          sharedSearch ||
-          (await post({
-            projectRoot,
-            vm,
-            body: outbound,
-            turnMetadata,
-            fetchImpl: ops.fetchImpl,
-            refresh: ops.refresh,
-            userAgent: codexUserAgentOverride(routing) || undefined,
-          }))
-      } finally {
-        releaseObservation()
-      }
-      logBag.usage_account_id = openaiUsageAccountId(last.accountId)
-      logBag.upstream_status = last.status || null
-      const parsedBody = parseJson(last.text)
-      const hopResult = {
-        ok: last.status >= 200 && last.status < 300,
-        status: last.status,
-        headers: last.headers || {},
-        body: parsedBody,
-        error: last.error,
-        grantDead: last.grantDead,
-        ...(last.upstreamSent ? { upstreamSent: last.upstreamSent } : {}),
-      }
-      logBag.sent_model = outbound.model || null
-      logBag.upstream_response_model = reportedModel(parsedBody)
-      ingestCodexHop(projectRoot, vm.id, hopResult, Date.now(), codex.quota, last.auth)
-      const hold = codexFailureHold(hopResult)
-      if (hold && codexQuotaFailure(hopResult) === 'rate_limited') holdOpenAIAccount(vm.id, hold)
-      parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
-
-      if (upstreamSentOf(hopResult) === 'unknown') {
-        const unknownReport = buildCodexFailureReport(hopResult, {
-          allow402Failover: true,
-          failoverAny5xx: true,
-        })
-        await releaseActiveLeaseNow({
-          outcome: unknownReport.error_class === 'timeout' ? 'timeout' : 'error',
-          http_status: unknownReport.http_status || undefined,
-          error_class: unknownReport.error_class,
-          error_signature: unknownReport.error_signature,
-          error_message: unknownReport.error_message,
-        })
-        break
-      }
-
-      if (!isSearchFailover(last)) {
-        await rt.commitLease(activeLeaseId).catch(() => {})
-        await releaseActiveLeaseNow({ outcome: 'ok', http_status: last.status || 200 })
-        break
-      }
-
-      const failureReport = buildCodexFailureReport({
-        status: last.status,
-        body: parsedBody,
-        headers: last.headers,
-        error: last.error,
-        grantDead: last.grantDead,
-      })
-      if (attempts > maxSwitches) {
-        await releaseActiveLeaseNow({
-          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-          http_status: failureReport.http_status || undefined,
-          error_class: failureReport.error_class,
-          error_signature: failureReport.error_signature,
-          error_message: failureReport.error_message,
-          retry_after_sec: failureReport.retry_after_sec,
-        })
-        break
-      }
-
-      const prevLeaseId = activeLeaseId
-      activeLeaseId = null
-      try {
-        const sw = await rt.switchNode(
-          {
-            release_lease_id: prevLeaseId,
-            failure: failureReport,
-            next_attempt: {
-              ...baseAcquireParams,
-              attemptNo: attempts + 1,
-              excludeNodes: [...excludedNodeKeys],
-            },
-          },
-          { signal: gone.signal },
-        )
-        activeLeaseId = sw.lease_id
-        activeVmId = String(sw.selected_node?.node_id || '')
-      } catch (switchErr) {
-        if (isAbortErr(switchErr, gone.signal)) {
-          logBag.final_state = 'cancelled'
-          return
-        }
-        if (
-          switchErr instanceof SchedulerUnavailableError ||
-          switchErr?.code === 'scheduler_unavailable' ||
-          (switchErr instanceof SchedulerApiError && (switchErr.code === 'poison_abort' || switchErr.status === 422))
-        ) {
-          return respondCodexSchedulerError({ res, json, stats, logBag, err: switchErr })
-        }
-        break
-      }
-    }
-  } finally {
-    if (activeLeaseId) {
-      await releaseActiveLeaseNow({ outcome: gone.signal.aborted ? 'aborted' : 'error' })
-    }
-    gone.settle()
-  }
-
-  if (!last || !last.status) {
-    logBag.final_state = 'upstream_error'
-    return reject(502, 'api_error', last?.error || 'upstream_transport', 'Codex search upstream request failed')
-  }
-  const payload = parseJson(last.text)
-  if (last.status === 400 && !gone.signal.aborted) {
-    recordFinal400?.({
-      ok: false,
-      status: 400,
-      upstreamStatus: 400,
-      body: payload ?? last.text,
-    })
-  }
-  if (payload === undefined) {
-    logBag.final_state = 'upstream_error'
-    return reject(
-      502,
-      'api_error',
-      'upstream_invalid_body',
-      `Codex search upstream answered ${last.status} without JSON`,
-    )
-  }
-  logBag.final_state = last.status < 300 ? 'verified' : 'upstream_error'
-  if (last.status >= 400) {
-    stats.errors++
-    logBag.error_code = payload?.error?.code || `upstream_${last.status}`
-  }
-  const responseBody = redaction ? await restoreJsonValue(payload, redaction) : payload
-  if (last.status === 503 && !preCheck.pin) {
-    const retry = retryAfterSeconds(last.headers?.['retry-after']) || 1
-    res.setHeader?.('retry-after', String(retry))
-    return json(res, 429, responseBody)
-  }
-  return json(res, last.status, responseBody)
+  return runCodexJson({
+    req, res, json, stats, logBag, reject, projectRoot, routing, ops, codex, preCheck, rt,
+    baseAcquireParams, excludedNodeKeys, recordFinal400, redaction, post, turnMetadata, outbound,
+  })
 }
 
 const CODEX_IMAGES_TIMEOUT_MS = 600000
@@ -3273,7 +2911,19 @@ export async function handleCodexImages({
   const outboundBody = redaction ? await maskJson(body, redaction) : body
   const post = ops.postCodexJson || postCodexJson
 
-  const baseAcquireParams = {
+  const baseAcquireParams = jsonAcquireParams({
+    req, originPoolId, effectivePoolAccess, preCheck, protocol: 'openai.images', model, imageTurnId,
+  })
+  logBag.scheduler_session_id = baseAcquireParams.sessionId
+  return runCodexJson({
+    req, res, json, stats, logBag, reject, projectRoot, routing, ops, codex, preCheck, rt,
+    baseAcquireParams, excludedNodeKeys, recordFinal400, redaction, post, turnMetadata,
+    outbound: outboundBody, kind, extraHeaders,
+  })
+}
+
+function jsonAcquireParams({ req, originPoolId, effectivePoolAccess, preCheck, protocol, model, imageTurnId }) {
+  return {
     requestId: crypto.randomUUID(),
     originPoolId:
       originPoolId ||
@@ -3286,25 +2936,38 @@ export async function handleCodexImages({
     poolAccess: effectivePoolAccess,
     ownerScope: preCheck.owner,
     allowedNodeKeys:
-      !isImageManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
+      effectivePoolAccess?.legacy !== false && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
         ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
         : undefined,
     nodeTypes: ['codex_vm'],
-    model: model || '',
+    model,
     pinNodeKey: preCheck.pin ? formatNodeKey('codex_vm', preCheck.pin) : null,
     isAdminDiagnostic: Boolean(preCheck.pin),
     modelFamily: 'openai',
-    protocol: 'openai.images',
+    protocol,
     sessionId: imageTurnId ? deterministicUuidFromSeed(`codex-image-turn:${imageTurnId}`) : crypto.randomUUID(),
     isEphemeralProbe: !imageTurnId,
     noQueue: !queueAllowedByHeaders(req.headers),
   }
+}
 
-  logBag.scheduler_session_id = baseAcquireParams.sessionId
+// Search and images have separate admission rules. Once admitted, the
+// scheduler transfers ownership of one lease at a time to this loop.
+async function runCodexJson({
+  req, res, json, stats, logBag, reject, projectRoot, routing, ops, codex, preCheck, rt,
+  baseAcquireParams, excludedNodeKeys, recordFinal400, redaction, post, turnMetadata,
+  outbound, kind, extraHeaders,
+}) {
+  const { protocol } = baseAcquireParams
+  const search = protocol === 'openai.search'
+  const operation = search ? 'search' : 'images'
+  const timeoutMs = search ? CODEX_SEARCH_TIMEOUT_MS : CODEX_IMAGES_TIMEOUT_MS
+  const op = search ? 'search' : kind === 'edits' ? 'images_edit' : 'images_generate'
   const gone = clientGoneSignal(req, res)
   let activeLeaseId = null
   let activeVmId = null
   let last = null
+  let payload
   let attempts = 0
   const maxSwitches = codexFailoverBudget(routing).maxSwitches
 
@@ -3317,7 +2980,29 @@ export async function handleCodexImages({
     } catch {}
   }
 
+  const switchLease = async (failure) => {
+    const prev = activeLeaseId
+    activeLeaseId = null
+    const next = await rt.switchNode(
+      {
+        release_lease_id: prev,
+        failure,
+        next_attempt: { ...baseAcquireParams, attemptNo: attempts + 1, excludeNodes: [...excludedNodeKeys] },
+      },
+      { signal: gone.signal },
+    )
+    activeLeaseId = next.lease_id
+    activeVmId = String(next.selected_node?.node_id || '')
+  }
+
+  const cancelled = () => {
+    if (!gone.signal.aborted) return false
+    logBag.final_state = 'cancelled'
+    return true
+  }
+
   try {
+    if (cancelled()) return
     let acquired
     try {
       acquired = await rt.acquireNode(
@@ -3329,28 +3014,23 @@ export async function handleCodexImages({
         logBag.final_state = 'cancelled'
         return
       }
+      if (search && (err.code === 'pool_exhausted' || err.code === 'pool_unavailable')) {
+        return reject(503, 'api_error', 'no_codex_vm', '没有可调度的 Codex 搜索槽位，请检查普通 Codex 凭据和调度设置。')
+      }
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
 
     for (;;) {
+      // The scheduler can resolve after close even when it received the signal.
+      // Keep the new lease owned until finally releases it.
+      if (cancelled()) return
       const vm = getVm(projectRoot, activeVmId)
       excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
       if (!vm || !isCodexVm(vm)) {
-        const prev = activeLeaseId
-        activeLeaseId = null
         try {
-          const sw = await rt.switchNode(
-            {
-              release_lease_id: prev,
-              failure: { http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' },
-              next_attempt: { ...baseAcquireParams, attemptNo: attempts + 1, excludeNodes: [...excludedNodeKeys] },
-            },
-            { signal: gone.signal },
-          )
-          activeLeaseId = sw.lease_id
-          activeVmId = String(sw.selected_node?.node_id || '')
+          await switchLease({ http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' })
           continue
         } catch (err) {
           if (isAbortErr(err, gone.signal)) {
@@ -3367,7 +3047,7 @@ export async function handleCodexImages({
 
       if (!attempts) {
         stats.requests++
-        stats.by_route['openai.images'] = (stats.by_route['openai.images'] || 0) + 1
+        stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
       }
       attempts += 1
       logBag.vm_id = vm.id
@@ -3375,55 +3055,56 @@ export async function handleCodexImages({
       logBag.attempt_count = attempts
       const releaseObservation = beginCodexHopObservability(vm.id)
       try {
-        const imageOp = kind === 'edits' ? 'images_edit' : 'images_generate'
-        const imageOpHeaders = {
-          ...(turnMetadata ? { 'x-codex-turn-metadata': turnMetadata } : {}),
-          ...extraHeaders,
-        }
-        const sharedImages = await trySharedCodexAccountOp({
+        const shared = await trySharedCodexAccountOp({
           projectRoot,
           vm,
-          op: imageOp,
-          body: outboundBody,
-          headers: imageOpHeaders,
-          timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
+          op,
+          body: outbound,
+          headers: { ...(turnMetadata ? { 'x-codex-turn-metadata': turnMetadata } : {}), ...extraHeaders },
+          timeoutMs,
           routing,
           ops,
           signal: gone.signal,
         })
+        if (!shared && cancelled()) return
         last =
-          sharedImages ||
+          shared ||
           (await post({
-            url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
-            timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
-            routing,
+            ...(!search && {
+              url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
+              timeoutMs,
+              routing,
+              extraHeaders,
+            }),
             projectRoot,
             vm,
-            body: outboundBody,
+            body: outbound,
             turnMetadata,
-            extraHeaders,
             fetchImpl: ops.fetchImpl,
             refresh: ops.refresh,
             userAgent: codexUserAgentOverride(routing) || undefined,
           }))
+      } catch (err) {
+        if (cancelled()) return
+        throw err
       } finally {
         releaseObservation()
       }
       logBag.usage_account_id = openaiUsageAccountId(last.accountId)
       logBag.upstream_status = last.status || null
-      const parsedBody = parseJson(last.text)
+      payload = parseJson(last.text)
       const hopResult = {
         ok: last.status >= 200 && last.status < 300,
         status: last.status,
         headers: last.headers || {},
-        body: parsedBody,
+        body: payload,
         error: last.error,
         grantDead: last.grantDead,
         ...(last.upstreamSent ? { upstreamSent: last.upstreamSent } : {}),
       }
-      logBag.sent_model = outboundBody.model || null
-      logBag.upstream_response_model = reportedModel(parsedBody)
-      ingestCodexHop(projectRoot, vm.id, hopResult, Date.now(), codex.quota, last.auth)
+      logBag.sent_model = outbound.model || null
+      logBag.upstream_response_model = reportedModel(payload)
+      ingestCodexHop(projectRoot, vm.id, hopResult, codex.quota, last.auth)
       const hold = codexFailureHold(hopResult)
       if (hold && codexQuotaFailure(hopResult) === 'rate_limited') holdOpenAIAccount(vm.id, hold)
       parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
@@ -3449,42 +3130,21 @@ export async function handleCodexImages({
         break
       }
 
+      if (cancelled()) return
       const failureReport = buildCodexFailureReport({
         status: last.status,
-        body: parsedBody,
+        body: payload,
         headers: last.headers,
         error: last.error,
         grantDead: last.grantDead,
       })
       if (attempts > maxSwitches) {
-        await releaseActiveLeaseNow({
-          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-          http_status: failureReport.http_status || undefined,
-          error_class: failureReport.error_class,
-          error_signature: failureReport.error_signature,
-          error_message: failureReport.error_message,
-          retry_after_sec: failureReport.retry_after_sec,
-        })
+        await releaseActiveLeaseNow(failedLease(failureReport))
         break
       }
 
-      const prevLeaseId = activeLeaseId
-      activeLeaseId = null
       try {
-        const sw = await rt.switchNode(
-          {
-            release_lease_id: prevLeaseId,
-            failure: failureReport,
-            next_attempt: {
-              ...baseAcquireParams,
-              attemptNo: attempts + 1,
-              excludeNodes: [...excludedNodeKeys],
-            },
-          },
-          { signal: gone.signal },
-        )
-        activeLeaseId = sw.lease_id
-        activeVmId = String(sw.selected_node?.node_id || '')
+        await switchLease(failureReport)
       } catch (switchErr) {
         if (isAbortErr(switchErr, gone.signal)) {
           logBag.final_state = 'cancelled'
@@ -3507,11 +3167,11 @@ export async function handleCodexImages({
     gone.settle()
   }
 
+  if (cancelled()) return
   if (!last || !last.status) {
     logBag.final_state = 'upstream_error'
-    return reject(502, 'api_error', last?.error || 'upstream_transport', 'Codex images upstream request failed')
+    return reject(502, 'api_error', last?.error || 'upstream_transport', `Codex ${operation} upstream request failed`)
   }
-  const payload = parseJson(last.text)
   if (last.status === 400 && !gone.signal.aborted) {
     recordFinal400?.({
       ok: false,
@@ -3526,14 +3186,14 @@ export async function handleCodexImages({
       502,
       'api_error',
       'upstream_invalid_body',
-      `Codex images upstream answered ${last.status} without JSON`,
+      `Codex ${operation} upstream answered ${last.status} without JSON`,
     )
   }
   logBag.final_state = last.status < 300 ? 'verified' : 'upstream_error'
   if (last.status >= 400) {
     stats.errors++
     logBag.error_code = payload?.error?.code || `upstream_${last.status}`
-  } else if (payload?.usage && typeof payload.usage === 'object') {
+  } else if (!search && payload?.usage && typeof payload.usage === 'object') {
     logBag.image_usage = payload.usage
   }
   const responseBody = redaction ? await restoreJsonValue(payload, redaction) : payload

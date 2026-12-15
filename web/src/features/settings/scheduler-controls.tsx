@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import { Minus, Plus, RotateCcw, type LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -169,33 +170,41 @@ export function ChipGroup<T extends string | number>({
   onChange: (value: T) => void
   disabled?: boolean
 }) {
+  const name = useId()
   return (
     <div
       role='radiogroup'
       aria-label={label}
       className='flex flex-wrap gap-1.5'
     >
-      {options.map(([v, text]) => {
-        const on = v === value
-        return (
-          <button
-            key={String(v)}
-            type='button'
-            role='radio'
-            aria-checked={on}
+      {options.map(([v, text]) => (
+        <label
+          key={typeof v + ':' + v}
+          className={cn(
+            'relative inline-grid h-7 min-w-9 place-items-center rounded-md border px-2 text-xs tabular-nums transition-colors duration-150',
+            disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
+            v === value
+              ? 'border-primary bg-primary text-primary-foreground'
+              : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'
+          )}
+        >
+          <input
+            type='radio'
+            name={name}
+            value={v}
+            checked={v === value}
             disabled={disabled}
-            onClick={() => onChange(v)}
-            className={cn(
-              'h-7 min-w-9 cursor-pointer rounded-md border px-2 text-xs tabular-nums transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
-              on
-                ? 'border-primary bg-primary text-primary-foreground'
-                : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'
-            )}
-          >
-            {text}
-          </button>
-        )
-      })}
+            onChange={() => onChange(v)}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter') return
+              e.preventDefault()
+              e.currentTarget.click()
+            }}
+            className='absolute inset-0 m-0 size-full cursor-[inherit] appearance-none rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50'
+          />
+          {text}
+        </label>
+      ))}
     </div>
   )
 }

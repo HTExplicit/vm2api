@@ -24,7 +24,15 @@ import {
   isKvmRuntime,
   usesHostCodexRuntime,
 } from './runtime-kind.mjs'
-import { getVm, listVms, isCodexVm, persistVmRuntime } from './vm-registry.mjs'
+import {
+  getVm,
+  listVms,
+  isCodexVm,
+  mergeVmRuntime,
+  persistVmRuntime,
+  readFreshVmText,
+  startupIntent,
+} from './vm-registry.mjs'
 import { resolveCragKernelVersion, resolveInferenceEngine, resolveKernelDataplane } from './slot-engine.mjs'
 import {
   containerHasKernelMount,
@@ -37,7 +45,8 @@ import {
   resolveSlotRouting,
 } from './vm-runtime.mjs'
 import { inspectWrapCliDir, materializeSlotDataplane, materializeWrapCli, wrapCliHomeDir } from './wrap-cli-runtime.mjs'
-import { boundProxyUrl, ensureProxyEgress, isLocalEgressProxy } from './egress.mjs'
+import { ensureProxyEgress, isLocalEgressProxy } from './egress.mjs'
+import { vmPowerChangePending } from './vm-file.mjs'
 import { vmNodeId } from '../cluster/placement.mjs'
 import { hostProxyUrlForVm, slotHost } from './slot-host.mjs'
 import { checkCragLicense } from './crag-license.mjs'
@@ -170,9 +179,34 @@ export async function reloadSlotReady(vm, projectRoot, opts = {}) {
 }
 
 async function reloadSlotReadyAdmitted(vm, projectRoot, opts) {
-  if (usesHostCodexRuntime(vm)) {
+  const { startupRecoveryCheck: check } = opts
+  const beforeReload = check?.()
+  if (beforeReload) return beforeReload
+  const host = usesHostCodexRuntime(vm)
+  let boot
+  if (!host) {
+    boot = await (opts.ops?.reloadSlot || reloadSlot)(vm, projectRoot, opts)
+    if (!boot?.ok || boot.skipped) return boot
+    // Validate the actual read-modify-write input. A separate read before the
+    // patch can succeed just before an operator replaces the record.
+    let changed
+    const canWrite = (record) => {
+      changed = check(record)
+      return !changed
+    }
+    const saved = persistVmRuntime(projectRoot, vm.id, boot.runtime, check ? canWrite : undefined)
+    if (check && !saved) {
+      const interrupted = changed || check()
+      if (interrupted) return interrupted
+      if (boot.runtime) return intentConflict()
+    }
+    followSlotDesktop(saved || getVm(projectRoot, vm.id) || vm)
+  }
+  if (isCodexVm(vm)) {
+    // The container holds identity/egress. The host kernel must pick up the new proxy/client.
     const stop = opts.ops?.stopCodexKernelAndWait || stopCodexKernelAndWait
-    const stopped = await stop(slotExec(projectRoot, vm))
+    const stopped = await stop(slotExec(projectRoot, vm), { startupRecoveryCheck: check })
+    if (stopped.skipped || stopped.code === 'slot_intent_changed') return stopped
     if (!stopped.ok) {
       return {
         ok: false,
@@ -180,106 +214,97 @@ async function reloadSlotReadyAdmitted(vm, projectRoot, opts) {
         error: `Codex kernel reload failed (${stopped.reason || 'stop_failed'})`,
       }
     }
+  }
+  if (host) {
     const kernel = await ensureSlotInferenceRuntime(vm, projectRoot, opts)
+    if (check && (kernel.skipped || kernel.code === 'slot_intent_changed')) return kernel
     const runtime = isHostRuntime(vm)
       ? { ...(vm.runtime || {}), type: RUNTIME_HOST, stopped: false }
       : vm.runtime || null
-    if (kernel?.ok === false) {
-      return {
-        ok: false,
-        host: true,
-        action: 'reloaded',
-        runtime,
-        code: kernel.code,
-        error: kernel.error,
-        kernel,
-        rust: kernel,
-        rust_ok: false,
-      }
-    }
+    const ok = kernel?.ok !== false
     return {
-      ok: true,
+      ok,
       host: true,
       action: 'reloaded',
-      engine: 'codex',
+      ...(ok ? { engine: 'codex' } : { code: kernel.code, error: kernel.error }),
       runtime,
       kernel,
       rust: kernel,
-      rust_ok: true,
+      rust_ok: ok,
     }
   }
-  const boot = await (opts.ops?.reloadSlot || reloadSlot)(vm, projectRoot, opts)
-  if (!boot?.ok || boot.skipped) return boot
-  persistVmRuntime(projectRoot, vm.id, boot.runtime)
-  followSlotDesktop(getVm(projectRoot, vm.id) || vm)
-  if (isCodexVm(vm)) {
-    // The GPT container holds identity/egress; the actual inference process is
-    // in the control plane. Reusing its health would keep the old proxy/client.
-    const stop = opts.ops?.stopCodexKernelAndWait || stopCodexKernelAndWait
-    const stopped = await stop(slotExec(projectRoot, vm))
-    if (!stopped.ok) {
-      return {
-        ok: false,
-        code: 'codex_kernel_reload_failed',
-        error: `Codex kernel reload failed (${stopped.reason || 'stop_failed'})`,
-      }
-    }
-  }
-  const changed = opts.startupRecoveryCheck?.()
-  if (changed) return changed
   const attached = await attachInferenceRuntime(boot, vm, projectRoot, opts)
-  if (opts.startupRecoveryCheck && attached.rust?.skipped) return attached.rust
+  if (check && (attached.rust?.skipped || attached.rust?.code === 'slot_intent_changed')) return attached.rust
   if (isCodexVm(vm) && attached.rust?.ok === false) {
     return { ...attached, ok: false, code: attached.rust.code, error: attached.rust.error }
   }
   return attached
 }
 
-function startupBinding(vm) {
-  return JSON.stringify([
-    vm.node_id || null,
-    runtimeKind(vm),
-    vm.schedule_off === true,
-    vm.proxy?.id || null,
-    isLocalEgressProxy(vm.proxy),
-    boundProxyUrl(vm.proxy),
-  ])
+function intentConflict() {
+  return { ok: false, code: 'slot_intent_changed', error: '槽位意图或代理绑定已变化，未继续恢复' }
 }
 
 /** Control-plane startup lost the host kernel, not necessarily the identity container. */
 export async function restoreCodexSlotReady(vm, projectRoot, opts = {}) {
-  const read = opts.ops?.getVm || getVm
-  const current = read(projectRoot, vm.id)
-  const supported = (record) => record && isCodexVm(record) && runtimeKind(record) === 'docker' && !vmNodeId(record)
-  if (!supported(current)) {
+  const file = path.join(projectRoot, 'vms', `${vm.id}.json`)
+  const customRead = opts.ops?.getVm
+  const read = (mergeRuntime) => customRead(projectRoot, vm.id, { fresh: true, mergeRuntime })
+  const decode = (text) => (text === null ? null : JSON.parse(text))
+  const skipped = () => ({ ok: true, skipped: true, reason: 'slot_intent_changed', action: 'skipped' })
+  if (vmPowerChangePending(file)) return skipped()
+  const initialText = customRead ? null : readFreshVmText(file)
+  const current = customRead ? read(false) : decode(initialText)
+  if (
+    !current ||
+    current.id !== vm.id ||
+    !isCodexVm(current) ||
+    runtimeKind(current) !== 'docker' ||
+    vmNodeId(current)
+  ) {
     return { ok: false, code: 'startup_unsupported', error: '启动恢复只支持本机 Docker GPT 槽' }
   }
-  const skipped = () => ({ ok: true, skipped: true, reason: 'slot_intent_changed', action: 'skipped' })
   if (current.status !== 'running') return skipped()
-  const binding = startupBinding(current)
-  const check = () => {
-    const latest = read(projectRoot, vm.id)
-    if (!latest || latest.status !== 'running') return skipped()
-    if (!supported(latest) || startupBinding(latest) !== binding) {
-      return { ok: false, code: 'slot_intent_changed', error: '槽位意图或代理绑定已变化，未继续恢复' }
-    }
+  const binding = startupIntent(current)
+  const revision = current.startup_intent_id
+  const validate = (latest) => {
+    if (!latest || latest.status !== 'running' || vmPowerChangePending(file)) return skipped()
+    if (latest.startup_intent_id !== revision || startupIntent(latest) !== binding) return intentConflict()
     return null
   }
-  const egress = await (opts.ops?.ensureProxyEgress || ensureProxyEgress)(projectRoot, current.proxy)
-  const changed = check()
+  // Keep the parsed record private until the second read. A probe may mutate its argument.
+  const proxy = customRead ? current.proxy : structuredClone(current.proxy)
+  const egress = await (opts.ops?.ensureProxyEgress || ensureProxyEgress)(projectRoot, proxy)
+  let checkedText = customRead ? null : readFreshVmText(file)
+  const latest = customRead ? read(true) : mergeVmRuntime(checkedText === initialText ? current : decode(checkedText))
+  const changed = validate(latest)
   if (changed) return changed
   if (!egress?.ok) {
     return { ok: false, code: 'egress_unavailable', error: egress?.error || '绑定出口尚未就绪' }
   }
-  const latest = read(projectRoot, vm.id)
   const existing = (opts.ops?.inspectContainer || inspectContainer)(containerName(vm.id))
   const paths = { kernelSocket: path.join(projectRoot, 'vms', vm.id, 'run', 'kernel.sock') }
-  if (existing?.running && !slotWorkerNeedsRecreate(existing, latest, paths)) {
-    const result = await ensureSlotInferenceRuntime(latest, projectRoot, { ...opts, startupRecoveryCheck: check })
-    return { ...result, action: 'kernel-only', reused: result.kernel?.reused === true }
+  // Re-read even at the last barrier. Reuse the result only when the text
+  // matches the last successful check in this restore.
+  const check = (record) => {
+    if (record !== undefined) return validate(record)
+    if (customRead) return validate(read(false))
+    const text = readFreshVmText(file)
+    if (text === null) return skipped()
+    if (text === checkedText) return vmPowerChangePending(file) ? skipped() : null
+    const conflict = validate(JSON.parse(text))
+    if (!conflict) checkedText = text
+    return conflict
   }
-  const result = await reloadSlotReady(latest, projectRoot, { ...opts, startupRecoveryCheck: check })
-  return { ...result, action: 'full-reload' }
+  const kernelOnly = existing?.running && !slotWorkerNeedsRecreate(existing, latest, paths)
+  const restore = kernelOnly ? ensureSlotInferenceRuntime : reloadSlotReady
+  const result = await restore(latest, projectRoot, { ...opts, startupRecoveryCheck: check })
+  if (result.reason === 'slot_intent_changed' || result.code === 'slot_intent_changed') return result
+  const interrupted = check()
+  if (interrupted) return interrupted
+  return kernelOnly
+    ? { ...result, action: 'kernel-only', reused: result.kernel?.reused === true }
+    : { ...result, action: 'full-reload' }
 }
 
 /**
@@ -311,6 +336,8 @@ export async function ensureSlotInferenceRuntime(vm, projectRoot, opts = {}) {
 }
 
 async function ensureSlotInferenceRuntimeAdmitted(vm, projectRoot, opts) {
+  const changed = opts.startupRecoveryCheck?.()
+  if (changed) return changed
   const { routing } = opts
   const licensed = checkCragLicense(projectRoot, vm, routing)
   if (!licensed.ok) return licensed
@@ -338,7 +365,7 @@ async function ensureSlotInferenceRuntimeAdmitted(vm, projectRoot, opts) {
       startupRecoveryCheck: opts.startupRecoveryCheck,
       reuseHealthy: opts.ensureKernel === true || Boolean(opts.startupRecoveryCheck),
     })
-    if (kernel?.skipped) return { ...kernel, engine: 'codex' }
+    if (kernel?.skipped || kernel?.code === 'slot_intent_changed') return { ...kernel, engine: 'codex' }
     if (!kernel?.ok) {
       return {
         ok: false,

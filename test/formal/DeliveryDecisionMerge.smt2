@@ -1,0 +1,61 @@
+; Every eligible suppressed receipt belongs to exactly one decision branch.
+; a,b,c,d count strictly earlier records in the four disjoint sorted lists
+; under the common cursor and filters. A page needs at most k visible records
+; and one lookahead. Model rank, independently of the physical query plan.
+(set-logic QF_LIA)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(declare-const d Int)
+(declare-const k Int)
+(declare-const group Int)
+(assert (and (>= a 0) (>= b 0) (>= c 0) (>= d 0) (<= 1 k 200) (<= 0 group 3)))
+(define-fun local () Int (ite (= group 0) a (ite (= group 1) b (ite (= group 2) c d))))
+(define-fun ahead () Int (+ a b c d))
+(define-fun cap () Int (+ k 1))
+(define-fun prefix ((x Int)) Int (ite (< x cap) x cap))
+(define-fun merged () Int (+ (prefix a) (prefix b) (prefix c) (prefix d)))
+
+(echo "01 A globally needed record is within the required local prefix")
+(push)
+(assert (and (< ahead cap) (>= local cap)))
+(check-sat)
+(pop)
+
+(echo "02 Ordered merging of bounded prefixes preserves inclusion")
+(push)
+(assert (distinct (< ahead cap) (< merged cap)))
+(check-sat)
+(pop)
+
+(echo "03 Global rank of every retained record is unchanged")
+(push)
+(assert (and (< ahead cap) (distinct ahead merged)))
+(check-sat)
+(pop)
+
+(echo "04 A visible row cannot be the hidden lookahead")
+(push)
+(assert (and (< ahead k) (= merged k)))
+(check-sat)
+(pop)
+
+(echo "05 All four bounded prefixes total at most 804 ranks")
+(push)
+(assert (> merged 804))
+(check-sat)
+(pop)
+
+(echo "06 Concatenating branches can put a later receipt first")
+(push)
+(assert (and (= k 1) (= group 0) (= a 0) (= b 1) (= c d 0) (< local k) (>= ahead k)))
+(check-sat)
+(get-value (k a b local ahead))
+(pop)
+
+(echo "07 Limiting each branch independently does not enforce the global page size")
+(push)
+(assert (and (= k 1) (= a b c d 1) (> merged cap)))
+(check-sat)
+(get-value (k a b c d merged cap))
+(pop)

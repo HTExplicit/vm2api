@@ -471,7 +471,8 @@ EOF
     chown -h "${KIN_SLOT_UID}:${KIN_SLOT_GID}" "$stage/home" "$stage/home/.claude" "$stage/home/.claude.json" "$stage/run" || true
   fi
   # Offline ext4 image build via mke2fs -d: zero root mount required, host never mounts RW during QEMU run.
-  "$mke2fs_bin" -t ext4 -q -F -L kinstate -d "$stage" "$tmp_img" "${state_mb}M"
+  # Some e2fsprogs versions print progress even with -q. Keep stdout for the dry-run JSON.
+  "$mke2fs_bin" -t ext4 -q -F -L kinstate -d "$stage" "$tmp_img" "${state_mb}M" >&2
   mv -f "$tmp_img" "$state_img"
   rm -rf "$stage"
   log "initialized offline ext4 state disk $state_img (${state_mb} MiB, user=${KIN_SLOT_USER} ${KIN_SLOT_UID}:${KIN_SLOT_GID}, machine_id=${mid:0:8}...)"

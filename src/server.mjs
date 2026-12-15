@@ -100,6 +100,7 @@ import {
 import { createDeadSlotReaper, normalizeDeadSlotReapConfig } from './lib/vm/dead-slot-reaper.mjs'
 import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
 import {
+  canRegisterSharedCodexAccount,
   getCodexKernelMode,
   reconcileSharedCodexAccountsVerified,
   recycleStaleCodexKernels,
@@ -176,6 +177,7 @@ import { EvidenceStore, isAccountEndReason } from './lib/admin/evidence-store.mj
 import {
   bindVmProxy,
   listVms,
+  schedulerVmReaders,
   getVm,
   getActiveVmId,
   holdProxyFailure,
@@ -217,7 +219,7 @@ import { RefusalDeviceBlocksRepo } from './lib/db/repos/refusal-device-blocks-re
 import { RefusalGuardsRepo } from './lib/db/repos/refusal-guards-repo.mjs'
 import { installJevUsageRecorder } from './lib/protocol/jev-usage.mjs'
 import { jevHealthSnapshot, readJevConfig } from './lib/protocol/jev-intercept.mjs'
-import { initVmDbSync, stopVmWatch } from './lib/vm/vm-db-sync.mjs'
+import { flushVmDbSyncAsync, initVmDbSync, stopVmWatch } from './lib/vm/vm-db-sync.mjs'
 import { BackupService } from './lib/admin/backup-service.mjs'
 import { ensureRedaction, stopRedaction } from './lib/redaction/runtime.mjs'
 import { ClusterNodesRepo } from './lib/db/repos/cluster-nodes-repo.mjs'
@@ -950,6 +952,7 @@ const openaiApiManager = new OpenaiApiManager({
   repo: openaiApiRepo,
   browserManager: slotBrowserManager,
   credits: openaiApiCredits,
+  readListMetadata: (slots, bindings) => openaiApiRepo.listMetadata(slots, bindings),
   apiEndpointStore,
   apiScheduler,
   getRouting: () => routingConfig,
@@ -1183,7 +1186,7 @@ healthMonitor = createHealthProbeMonitor({
     runGeminiLoopbackTestChat({
       baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
-        model,
+      model,
       prompt: prompt || 'hello',
       timeoutMs: timeout_ms || 60_000,
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
@@ -2370,7 +2373,7 @@ schedulerRuntime = createSchedulerRuntime({
   isStandby: STANDBY,
   getDb,
   settings: () => new SettingsRepo(),
-  getVms: () => listVms(cfg.paths.project, routingConfig, { reconcileCodexQuota: true }),
+  ...schedulerVmReaders(cfg.paths.project, () => routingConfig),
   getRoutingConfig: () => routingConfig,
   apiKeyStore,
   apiEndpointStore,
@@ -2800,6 +2803,7 @@ const gracefulShutdown = createGracefulShutdown({
       { name: 'credential-lifecycle', fn: () => lifecycleTracker?.stop?.() },
       { name: 'pg-log-writer', fn: () => stopPgLogWriter() },
       { name: 'write-behind', fn: () => flushWrites() },
+      { name: 'vm-db-sync', fn: flushVmDbSyncAsync },
       { name: 'issued-tool-replay', fn: () => issuedToolReplayStore?.flush?.() },
       { name: 'panel-sessions', fn: () => flushPanelSessionsAsync() },
       { name: 'redaction', fn: () => stopRedaction() },
@@ -3863,10 +3867,7 @@ server.listen(cfg.port, cfg.host, () => {
     }
     // Non-blocking startup reconcile for ABI 2 shared host Codex daemon when Codex slots exist.
     if (process.env.KIN_CRS_MOCK !== '1' && getCodexKernelMode() === 'shared') {
-      const HARD_DOWN_CODEX = new Set(['stopped', 'dead', 'error', 'disabled'])
-      const codexVms = listVms(cfg.paths.project).filter(
-        (v) => isCodexVm(v) && !HARD_DOWN_CODEX.has(String(v.status || '').toLowerCase()),
-      )
+      const codexVms = listVms(cfg.paths.project).filter((v) => isCodexVm(v) && canRegisterSharedCodexAccount(v))
       if (codexVms.length > 0) {
         reconcileSharedCodexAccountsVerified(codexVms, {
           projectRoot: cfg.paths.project,

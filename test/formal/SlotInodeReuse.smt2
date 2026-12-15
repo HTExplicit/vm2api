@@ -1,0 +1,90 @@
+;; A dirty pathname previously referred to a regular watched inode.
+;; Device/inode equality is not a lifetime token. Replacement, directory
+;; notifications and the state of the new entry are separate inputs.
+(set-logic QF_LIA)
+(declare-const replaced Bool)
+(declare-const sameDevice Bool)
+(declare-const sameInode Bool)
+(declare-const announced Bool)
+(declare-const exists Bool)
+(declare-const symbolic Bool)
+(declare-const multipleLinks Bool)
+(declare-const canWatch Bool)
+(declare-const changedThroughAlias Bool)
+(declare-const newEventArrived Bool)
+(declare-const completeReset Bool)
+(assert (=> (not replaced) (and sameDevice sameInode exists (not symbolic))))
+(assert (=> symbolic (and exists replaced)))
+(assert (=> multipleLinks exists))
+(assert (=> changedThroughAlias exists))
+(define-fun matches () Bool (and sameDevice sameInode))
+(define-fun followDirectly () Bool (and exists (not symbolic) (not multipleLinks) canWatch))
+(define-fun recheck () Bool (and exists (or symbolic multipleLinks (not canWatch))))
+(define-fun rearmed () Bool (or announced completeReset))
+(define-fun oldWatcherLive () Bool (not replaced))
+(define-fun oldShortcut () Bool (and matches announced (not completeReset)))
+(define-fun covered () Bool
+  (ite rearmed
+    (or recheck (and followDirectly newEventArrived))
+    (and oldWatcherLive newEventArrived)))
+(define-fun previous () Bool (ite oldShortcut (and oldWatcherLive newEventArrived) covered))
+(define-fun missed () Bool (and changedThroughAlias (not covered)))
+; 1. A symlink may reuse the retired inode and point at another file.
+(push)
+(assert (and replaced matches announced symbolic changedThroughAlias (not newEventArrived) (not completeReset)))
+(assert (and (not previous) covered))
+(check-sat)
+(get-value (replaced sameDevice sameInode symbolic announced previous covered))
+(pop)
+; 2. A new regular inode can reuse both numbers, too. Checking only the
+; file type in addition to those numbers would still skip re-registration.
+(push)
+(assert (and replaced matches announced (not symbolic) (not multipleLinks) canWatch newEventArrived))
+(assert (and (not previous) covered))
+(check-sat)
+(get-value (replaced matches symbolic multipleLinks oldWatcherLive oldShortcut followDirectly previous covered))
+(pop)
+; 3. Every live entry is classified as watched or conservatively rechecked.
+(push)
+(assert (distinct exists (or followDirectly recheck)))
+(check-sat)
+(pop)
+; 4. The two classifications are disjoint.
+(push)
+(assert (and followDirectly recheck))
+(check-sat)
+(pop)
+; 5. Once announced, an indirect or unwatchable path is checked even if
+; its next write through another name has no corresponding directory event.
+(push)
+(assert announced)
+(assert (or symbolic multipleLinks (not canWatch)))
+(assert missed)
+(check-sat)
+(pop)
+; 6. A registered direct watch requires delivery of the relevant event.
+(push)
+(assert announced)
+(assert newEventArrived)
+(assert missed)
+(check-sat)
+(pop)
+; 7. A missing path does not keep a stale direct or indirect watch.
+(push)
+(assert (not exists))
+(assert (or recheck followDirectly))
+(check-sat)
+(pop)
+; 8. Without a report or reset the user-space directory can still be stale.
+(push)
+(assert (and replaced (not announced) (not completeReset) symbolic missed))
+(check-sat)
+(get-value (replaced announced completeReset changedThroughAlias covered missed))
+(pop)
+; 9. Even with correct re-registration a delayed event on a later update
+; cannot be ruled out by the directory model.
+(push)
+(assert (and rearmed followDirectly (not newEventArrived) missed))
+(check-sat)
+(get-value (rearmed followDirectly newEventArrived changedThroughAlias missed))
+(pop)

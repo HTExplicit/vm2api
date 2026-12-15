@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import fc from 'fast-check'
 import { BrowserStream } from '../../src/lib/browser/browser-stream.mjs'
 
 class Socket extends EventEmitter {
@@ -758,4 +759,119 @@ test('Puppeteer keyboard chords release modifiers and use native wheel parameter
     ['key_down', 'Control'],
     ['key_up', 'Control'],
   ])
+})
+
+test('fork d6968fd00: queued input takes priority over capture, and movement alone retains the idle cadence', async (t) => {
+  const actions = fc.array(fc.record({ x: fc.nat(4095), y: fc.nat(2159) }), { minLength: 1, maxLength: 12 })
+  await fc.assert(
+    fc.asyncProperty(actions, fc.boolean(), fc.integer({ min: 0, max: 1500 }), async (moves, click, now) => {
+      const f = fixture(t)
+      const ws = new Socket()
+      try {
+        f.stream.attach(ws)
+        await f.fire()
+        f.setTime(now)
+        for (const point of moves) ws.input({ type: 'move', ...point })
+        if (click) ws.input({ type: 'click', ...moves.at(-1) })
+        await f.stream.capture()
+        assert.equal(f.calls.screenshots, 1)
+        await f.stream.inputTail
+        assert.equal(f.nextAt(), click ? Math.max(now, 200) : now + 1000)
+        await f.fire()
+        assert.equal(f.calls.screenshots, 2)
+      } finally {
+        f.stream.close()
+      }
+    }),
+    { seed: 6968, numRuns: 72 },
+  )
+})
+
+test('fork 4daafa186 forwards press and release at the requested coordinates and releases held buttons on disconnect', async (t) => {
+  const f = fixture(t)
+  const point = fc.record({ x: fc.integer({ min: 0, max: 4095 }), y: fc.integer({ min: 0, max: 2159 }) })
+  await fc.assert(
+    fc.asyncProperty(
+      point,
+      fc.array(point, { maxLength: 8 }),
+      point,
+      fc.boolean(),
+      async (down, moves, up, disconnect) => {
+        for (const button of [undefined, 'left', 'middle', 'right']) {
+          const ws = new Socket()
+          const start = f.calls.input.length
+          const expected = [
+            ['move', down.x, down.y],
+            ['down', button ?? 'left'],
+          ]
+          f.stream.attach(ws)
+          ws.input({ type: 'mouse_down', ...down, button })
+          for (const at of moves) ws.input({ type: 'move', ...at })
+          if (moves.length) expected.push(['move', moves.at(-1).x, moves.at(-1).y])
+          if (!disconnect) {
+            ws.input({ type: 'mouse_up', ...up, button })
+            expected.push(['move', up.x, up.y])
+          }
+          await f.stream.inputTail
+          ws.close()
+          await f.stream.inputTail
+          expected.push(['up', button ?? 'left'])
+          assert.deepEqual(f.calls.input.slice(start), expected)
+        }
+      },
+    ),
+    { seed: 4146, numRuns: 80 },
+  )
+})
+
+test('fork 5013a2ff3 suppresses only navigation failures interrupted by a new authorization completion', async (t) => {
+  let completing
+  let fail
+  const f = fixture(t, {
+    isAuthorizationCompleting: () => completing,
+    canReturnToAuthorization: () => true,
+    onReturnToAuthorization: () => fail(),
+  })
+  f.page.goto = () => fail()
+  await fc.assert(
+    fc.asyncProperty(
+      fc.boolean(),
+      fc.boolean(),
+      fc.boolean(),
+      fc.boolean(),
+      fc.nat(),
+      async (atStart, atFailure, timeout, returning, n) => {
+        const ws = new Socket()
+        completing = atStart
+        fail = () => {
+          completing = atFailure
+          throw Object.assign(Error('fixture-detail-' + n), { name: timeout ? 'TimeoutError' : 'Error' })
+        }
+        f.stream.attach(ws)
+        ws.input(
+          returning
+            ? { type: 'return_to_authorization' }
+            : { type: 'navigate', url: 'https://panel.example.test/page/' + n },
+        )
+        await f.stream.inputTail
+        const frames = ws.json()
+        ws.close()
+        await f.stream.inputTail
+        const last = frames.at(-1)
+        assert.equal(last.type, 'navigation')
+        assert.equal(last.loading, false)
+        const expected =
+          !atStart && atFailure
+            ? undefined
+            : timeout
+              ? '页面打开超时，请检查链接后重试。'
+              : '页面打开失败，请检查链接后重试。'
+        assert.equal(last.error, expected)
+        assert.ok(frames.some((frame) => frame.type === 'navigation' && frame.loading))
+        assert.ok(frames.every((frame) => frame.type !== 'status'))
+        assert.doesNotMatch(JSON.stringify(frames), /fixture-detail-/)
+      },
+    ),
+    { seed: 5013, numRuns: 100 },
+  )
 })

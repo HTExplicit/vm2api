@@ -4287,3 +4287,31 @@ test('a Gemini RESOURCE_EXHAUSTED 429 is logged as quota or content without chan
   )
   assert.equal(longMessage.details.gemini_429_upstream_message.length, 300)
 })
+
+test('7489d73fc quota windows hide nonpositive reset timestamps and preserve the original valid timestamp', async () => {
+  const fc = (await import('fast-check')).default
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: -86400000, max: 86400000 }), async (epoch) => {
+      const reset_at = new Date(epoch).toISOString()
+      const run = setup(() => ({
+        environments: [
+          {
+            ...record,
+            auth_state: 'authorized',
+            account: {
+              state: 'error',
+              quota_groups: [
+                { name: 'Group', windows: [{ id: 'win', period: '5h', remaining_fraction: 0, reset_at }] },
+              ],
+            },
+          },
+        ],
+      }))
+      const result = await run('GET', root)
+      const group = result.body.data.environments[0].account.quota_groups[0]
+      assert.equal(group.windows[0].reset_at, epoch > 0 ? reset_at : null)
+      assert.equal(group.windows[0].remaining_fraction, 0)
+    }),
+    { seed: 46313, numRuns: 20, examples: [[0], [-1], [1]] },
+  )
+})

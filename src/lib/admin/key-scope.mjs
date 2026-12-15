@@ -469,6 +469,12 @@ export function normalizeMultiTierKeyConfig(input = {}, { partial = false, curre
   }
 }
 
+export function keyEndpointIds(policy) {
+  const ids = new Set(policy.allowed_endpoints || [])
+  if (policy.api_endpoint_id) ids.add(policy.api_endpoint_id)
+  return [...ids]
+}
+
 /**
  * Enforce strict two-way owner isolation at key creation / patch time:
  *  - A tenant/supplier key can ONLY bind VMs, official API endpoints, and Gemini envs it owns.
@@ -515,9 +521,8 @@ export function assertKeyResourceOwnership({
     }
   }
 
-  const epIds = new Set(policy.allowed_endpoints || [])
-  if (policy.api_endpoint_id) epIds.add(policy.api_endpoint_id)
-  if (epIds.size > 0) {
+  const epIds = keyEndpointIds(policy)
+  if (epIds.length) {
     const epById = new Map((endpoints || []).map((e) => [e.id, e]))
     for (const id of epIds) {
       const ep = epById.get(id)

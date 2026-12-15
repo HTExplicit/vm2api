@@ -4,23 +4,25 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import fc from 'fast-check'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { JevUsageRepo } from '../../src/lib/db/repos/jev-usage-repo.mjs'
 import { normalizeJevUsage } from '../../src/lib/protocol/jev-usage.mjs'
 import { applyJevPatch, classifyJev, publicJevKeys, resumeJevKeys } from '../../src/lib/protocol/jev-intercept.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 
-test('JEV actual panel route enforces roles, sanitization and pagination', async (t) => {
+async function panelFixture(t) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-usage-panel-'))
-  t.after(() => {
-    closeDatabase()
-    fs.rmSync(tmp, { recursive: true, force: true })
-  })
-  const dataDir = path.join(tmp, 'data')
-  fs.mkdirSync(dataDir)
+  t.after(() => fs.rmSync(tmp, { recursive: true }))
+  const { close } = await openTestDatabase({ prefix: 'jev_panel', global: true })
+  t.after(close)
+  return tmp
+}
+
+test('JEV actual panel route enforces roles, sanitization and pagination', async (t) => {
+  const tmp = await panelFixture(t)
   const passed = []
-  openDatabase({ dataDir })
   new SettingsRepo().set('jev_intercept', {
     provider: 'jev',
     base_url: 'https://api.typesafe.ai',
@@ -44,6 +46,7 @@ test('JEV actual panel route enforces roles, sanitization and pagination', async
       }),
     )
   }
+  await repo.close()
   async function request(identity, suffix = '') {
     const response = {}
     const handler = createPanelHandler({
@@ -62,14 +65,14 @@ test('JEV actual panel route enforces roles, sanitization and pagination', async
         return true
       },
     })
-    await handler({ method: 'GET' }, {}, new URL('http://localhost/api/panel/jev-usage' + suffix))
+    await handler({ method: 'GET' }, {}, new URL(`http://localhost/api/panel/jev-usage${suffix}`))
     return response
   }
   assert.equal((await request(null)).status, 401)
   passed.push('unauthenticated rejected')
   for (const role of ['user', 'super']) {
     assert.equal((await request({ panelUser: 'isolated-user', panelRole: role })).status, 403)
-    passed.push(role + ' cannot read global ledger')
+    passed.push(`${role} cannot read global ledger`)
   }
   assert.equal((await request({ apiKeyKind: 'managed' })).status, 403)
   passed.push('managed protocol credential cannot read panel')
@@ -98,12 +101,11 @@ test('JEV actual panel route enforces roles, sanitization and pagination', async
   const cursor = first.body.data.next_cursor
   const next = await request(
     admin,
-    '?' +
-      new URLSearchParams({
-        limit: '1',
-        cursor_created_at: cursor.created_at,
-        cursor_id: cursor.id,
-      }),
+    `?${new URLSearchParams({
+      limit: '1',
+      cursor_created_at: cursor.created_at,
+      cursor_id: cursor.id,
+    })}`,
   )
   assert.equal(next.body.data.rows.length, 1)
   assert.notEqual(next.body.data.rows[0].id, first.body.data.rows[0].id)
@@ -119,14 +121,7 @@ test('JEV actual panel route enforces roles, sanitization and pagination', async
 })
 
 test('model catalog keeps a keyless endpoint separate from another endpoint key', async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-models-panel-'))
-  t.after(() => {
-    closeDatabase()
-    fs.rmSync(tmp, { recursive: true, force: true })
-  })
-  const dataDir = path.join(tmp, 'data')
-  fs.mkdirSync(dataDir)
-  openDatabase({ dataDir })
+  const tmp = await panelFixture(t)
   assert.equal(
     applyJevPatch(new SettingsRepo(), {
       endpoints: [
@@ -178,14 +173,7 @@ test('masked key labels never expose short credentials or endpoint URLs', () => 
 test('paused/cooling status overrides latest success and resume route enforces admin role', async (t) => {
   const { Readable } = await import('node:stream')
   const { readBody } = await import('../../src/lib/http/respond.mjs')
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-pause-panel-'))
-  t.after(() => {
-    closeDatabase()
-    fs.rmSync(tmp, { recursive: true, force: true })
-  })
-  const dataDir = path.join(tmp, 'data')
-  fs.mkdirSync(dataDir)
-  openDatabase({ dataDir })
+  const tmp = await panelFixture(t)
   const cfg = {
     enabled: true,
     provider: 'jev',
@@ -213,6 +201,7 @@ test('paused/cooling status overrides latest success and resume route enforces a
     )
   }
 
+  await repo.close()
   // Pause key 1 permanently (401) and key 2 in cooldown (529).
   await classifyJev('panel-p1', { ...cfg, api_keys: ['sk-panel-auth-0001'] }, async () => ({ ok: false, status: 401 }))
   await classifyJev('panel-p2', { ...cfg, api_keys: ['sk-panel-cool-0002'] }, async () => ({ ok: false, status: 529 }))
@@ -245,7 +234,7 @@ test('paused/cooling status overrides latest success and resume route enforces a
     })
     const req =
       bodyObj == null ? { method } : Object.assign(Readable.from([Buffer.from(JSON.stringify(bodyObj))]), { method })
-    await handler(req, {}, new URL('http://localhost' + routePath))
+    await handler(req, {}, new URL(`http://localhost${routePath}`))
     return response
   }
 
@@ -278,7 +267,10 @@ test('paused/cooling status overrides latest success and resume route enforces a
   assert.equal(one.status, 200)
   assert.deepEqual(one.body.data.resumed, [authKey.key_fingerprint])
   assert.equal(one.body.data.keys[0].retired, false)
+  assert.equal(one.body.data.keys[0].status, 'normal')
+  assert.equal(one.body.data.keys[0].last_http_status, 200)
   assert.equal(one.body.data.keys[1].retired, true)
+  assert.equal(one.body.data.keys[1].status, 'cooling')
 
   // Resume remaining keys.
   const all = await callPanel('POST', '/api/panel/jev-intercept/resume', admin, {})
@@ -289,4 +281,52 @@ test('paused/cooling status overrides latest success and resume route enforces a
     true,
   )
   resumeJevKeys(cfg)
+})
+
+test('b73b3fbea panel health reports each synthetic failure and resuming one leaves the rest intact', async () => {
+  const now = 1_700_000_000_000
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(fc.constantFrom(401, 529), { minLength: 1, maxLength: 5 }),
+      fc.nat(8),
+      async (statuses, choice) => {
+        const keys = statuses.map((_, i) => 'fixture-only-' + i)
+        const config = {
+          enabled: true,
+          base_url: 'https://local.invalid',
+          provider: 'jev',
+          api_keys: keys,
+          dedup_sec: 0,
+        }
+        try {
+          for (const [i, status] of statuses.entries()) {
+            await classifyJev(
+              'fixture ' + i,
+              { ...config, api_keys: [keys[i]] },
+              async () => ({ ok: false, status }),
+              now,
+            )
+          }
+          const rows = publicJevKeys(config, now)
+          assert.deepEqual(
+            rows.map((row) => row.paused_reason),
+            statuses.map((code) => (code === 401 ? 'auth' : 'overloaded')),
+          )
+          const target = choice % keys.length
+          const fingerprint = rows[target].key_fingerprint
+          assert.deepEqual(resumeJevKeys(config, fingerprint, now), [fingerprint])
+          assert.deepEqual(resumeJevKeys(config, fingerprint, now), [])
+          const after = publicJevKeys(config, now)
+          assert.equal(after[target].retired, false)
+          rows.forEach((row, i) => {
+            if (i !== target) assert.deepEqual(after[i], row)
+          })
+          assert.ok(keys.every((key) => !JSON.stringify(after).includes(key)))
+        } finally {
+          resumeJevKeys(config, '', now)
+        }
+      },
+    ),
+    { seed: 1251709, numRuns: 32, examples: [[[401, 529], 1]] },
+  )
 })

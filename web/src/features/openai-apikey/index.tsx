@@ -13,13 +13,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
+import { OptionSelect } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import {
   Table,
@@ -53,6 +47,12 @@ import {
   type ConfigFilter,
 } from './key-display'
 import { invalidateOpenaiApiKeys, openaiApiKeysQueryOptions } from './queries'
+
+const configOptions = Object.entries({ all: '全部配置状态', ...CONFIG_FILTERS })
+const callOptions = Object.entries({
+  all: '全部调用状态',
+  ...CALL_STATUS_LABELS,
+})
 
 const BATCH_BUTTONS = [
   ['enable', '开启'],
@@ -238,40 +238,20 @@ export function OpenaiApiKeyPage({
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />
-            <Select
+            <OptionSelect
+              triggerProps={{ 'aria-label': '筛选配置状态', className: 'w-36' }}
               value={configFilter}
               onValueChange={(value) => setConfigFilter(value as ConfigFilter)}
-            >
-              <SelectTrigger className='w-36' aria-label='筛选配置状态'>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value='all'>全部配置状态</SelectItem>
-                {Object.entries(CONFIG_FILTERS).map(([value, label]) => (
-                  <SelectItem key={value} value={value}>
-                    {label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <Select
+              options={configOptions}
+            />
+            <OptionSelect
+              triggerProps={{ 'aria-label': '筛选调用状态', className: 'w-36' }}
               value={callFilter}
               onValueChange={(value) =>
                 setCallFilter(value as typeof callFilter)
               }
-            >
-              <SelectTrigger className='w-36' aria-label='筛选调用状态'>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value='all'>全部调用状态</SelectItem>
-                {Object.entries(CALL_STATUS_LABELS).map(([value, label]) => (
-                  <SelectItem key={value} value={value}>
-                    {label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              options={callOptions}
+            />
             <Button
               variant='ghost'
               size='sm'

@@ -1,5 +1,6 @@
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -1117,8 +1118,11 @@ for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
     const routingFile = path.join(root, 'routing.json')
     fs.writeFileSync(routingFile, JSON.stringify({}))
 
-    const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
-    t.after(() => store.close())
+    const { db, close } = await openTestDatabase({ prefix: 'response_close_log' })
+    const store = new RequestLogStore({ db, dataDir: root, mode: 'normal' })
+    t.after(async () => {
+      try { await store.close() } finally { await close() }
+    })
     let abortCalls = 0
     const origAbort = store.abort.bind(store)
     store.abort = (ctx) => {
@@ -1486,7 +1490,9 @@ test('ABI 2 shared inference: computer-profile identity, multi-turn session cons
       async releaseLease() {},
     }
   }
-  const stickyRouter = new StickyRouter({ dataDir: path.join(root, 'data') })
+  const { db, close } = await openTestDatabase({ prefix: 'response_sticky' })
+  t.after(close)
+  const stickyRouter = new StickyRouter({ db, dataDir: path.join(root, 'data') })
 
   const runTurn = async ({ sessionId = 'inbound-sess-shared', body = {}, extraOps = {} } = {}) => {
     const res = Object.assign(new EventEmitter(), {

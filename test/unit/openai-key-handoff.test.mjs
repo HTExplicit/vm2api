@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { OpenaiApiRepo } from '../../src/lib/db/repos/openai-api-repo.mjs'
 import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
 import { OpenaiApiManager } from '../../src/lib/openai-api/manager.mjs'
@@ -80,9 +80,9 @@ function formPage() {
   return { page, calls, reveal: (secrets) => (revealed = secrets) }
 }
 
-function fixture(t, { balanceError = null, automaticExpiration = false } = {}) {
+async function fixture(t, { balanceError = null, automaticExpiration = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-key-handoff-'))
-  const db = createDatabase({ dataDir: directory })
+  const { db, close } = await openTestDatabase({ prefix: 'handoff_key' })
   const repo = new OpenaiApiRepo(db)
   const store = new ApiEndpointStore({ db })
   const { page, calls, reveal } = formPage()
@@ -206,10 +206,13 @@ function fixture(t, { balanceError = null, automaticExpiration = false } = {}) {
     return { request, response }
   }
   t.after(async () => {
-    await manager.stop()
-    db.close()
+    try {
+      await manager.stop()
+    } finally {
+      await close()
+    }
     assert.ok(path.resolve(directory).startsWith(path.resolve(os.tmpdir()) + path.sep))
-    fs.rmSync(directory, { recursive: true, force: true })
+    fs.rmSync(directory, { recursive: true })
   })
   return {
     manager,
@@ -243,7 +246,7 @@ function fixture(t, { balanceError = null, automaticExpiration = false } = {}) {
 }
 
 test('real adapter handoff keeps its manager job alive and saves manual creation before a failed balance lookup', async (t) => {
-  const f = fixture(t, { balanceError: new Error('fixture balance unavailable') })
+  const f = await fixture(t, { balanceError: new Error('fixture balance unavailable') })
   const live = await f.start()
   const job = f.manager.jobs.get(f.entry.vm.id)
   assert.equal(live.job, job)
@@ -268,7 +271,7 @@ test('real adapter handoff keeps its manager job alive and saves manual creation
 })
 
 test('the official URL-scoped creation request without project body or header saves its sensitive_id once', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const live = await f.start()
   const created = f.emitCreation({ scopedPath: true })
   assert.equal(Object.hasOwn(JSON.parse(await created.request.fetchPostData()), 'project_id'), false)
@@ -293,7 +296,7 @@ for (const variant of [
   { name: 'project header', options: { extraHeaders: { 'openai-project': 'proj-other' } } },
 ]) {
   test(`URL-scoped manual creation rejects a conflicting ${variant.name} without saving a key`, async (t) => {
-    const f = fixture(t)
+    const f = await fixture(t)
     const live = await f.start()
     f.emitCreation({ scopedPath: true, ...variant.options })
     await live.adapter.settled()
@@ -308,7 +311,7 @@ for (const variant of [
 }
 
 test('repeated continue checks keep the same form and never submit a second creation', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const live = await f.start()
   const initialNavigations = f.calls.navigations.length
   const keyName = f.calls.name
@@ -332,7 +335,7 @@ test('repeated continue checks keep the same form and never submit a second crea
 })
 
 test('real adapter retries a failed local save using the captured secret without another official request', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const live = await f.start()
   const addKey = f.store.addKey.bind(f.store)
   let saves = 0
@@ -356,7 +359,7 @@ test('real adapter retries a failed local save using the captured secret without
 
 for (const cancel of ['task', 'browser']) {
   test(`closing the ${cancel} during real adapter handoff cannot save a late creation response`, async (t) => {
-    const f = fixture(t)
+    const f = await fixture(t)
     await f.start()
     const created = f.creation()
     f.page.emit('request', created.request)
@@ -381,7 +384,7 @@ for (const [description, scope] of [
   ['a conflicting organization alias', { extraBody: { organization: { id: 'org-other' } } }],
 ]) {
   test(`real adapter handoff does not bind a secret from ${description}`, async (t) => {
-    const f = fixture(t)
+    const f = await fixture(t)
     const live = await f.start()
     f.emitCreation(scope)
     await live.adapter.settled()
@@ -396,7 +399,7 @@ for (const [description, scope] of [
 }
 
 test('DOM fallback requires a matching successful response and cannot race it into saving twice', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const live = await f.start()
   const created = f.creation()
   f.reveal([SECRET])
@@ -420,7 +423,7 @@ test('DOM fallback requires a matching successful response and cannot race it in
 
 for (const change of ['account', 'proxy']) {
   test(`changing the ${change} during handoff terminates the old job before saving a secret`, async (t) => {
-    const f = fixture(t)
+    const f = await fixture(t)
     await f.start()
     const created = f.creation()
     f.page.emit('request', created.request)
@@ -439,7 +442,7 @@ for (const change of ['account', 'proxy']) {
 }
 
 test('cancelling a failed local save removes the captured secret and its listeners without recreating the key', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const live = await f.start()
   const adapter = live.adapter
   f.store.addKey = () => {
@@ -458,7 +461,7 @@ test('cancelling a failed local save removes the captured secret and its listene
 })
 
 test('an uncertain automatic submit waits for its late response and continue never resubmits', async (t) => {
-  const f = fixture(t, { automaticExpiration: true })
+  const f = await fixture(t, { automaticExpiration: true })
   let created
   f.calls.submitAction = () => {
     created = f.creation()
@@ -480,7 +483,7 @@ test('an uncertain automatic submit waits for its late response and continue nev
 })
 
 test('the existing fifteen-minute browser idle watchdog closes a pending handoff without saving a key', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const live = await f.start()
   const adapter = live.adapter
   f.manager.browserManager.now = () => live.touchedAt + 15 * 60_000 + 1
@@ -498,7 +501,7 @@ test('the existing fifteen-minute browser idle watchdog closes a pending handoff
 })
 
 test('an unrelated earlier creation disables DOM recovery while the expected JSON result remains usable', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const live = await f.start()
   f.emitCreation({ name: 'an-unrelated-key' })
   await live.adapter.settled()

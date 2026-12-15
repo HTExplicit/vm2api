@@ -1,0 +1,62 @@
+; Legacy SQLite TEXT affinity gives NULL, TEXT or BLOB for a stored id.
+; bytes is an injective rank of the full byte string, including zero bytes
+; and length. Model typeof(id) || hex(id) with three disjoint residue classes.
+; Decimal rowid transport is exact. Compare at the instant of UPDATE.
+(set-logic QF_LIA)
+(declare-const selected Int)
+(declare-const current Int)
+(declare-const oldType Int)
+(declare-const newType Int)
+(declare-const oldBytes Int)
+(declare-const newBytes Int)
+(declare-const backfill Bool)
+(declare-const missing Bool)
+(assert (and (<= 0 oldType 2) (<= 0 newType 2) (>= oldBytes 0) (>= newBytes 0)))
+(assert (and (=> (= oldType 0) (= oldBytes 0)) (=> (= newType 0) (= newBytes 0))))
+(define-fun oldKey () Int (+ (* 3 oldBytes) oldType))
+(define-fun newKey () Int (+ (* 3 newBytes) newType))
+(define-fun write () Bool (and (= selected current) (= oldKey newKey) (or (not backfill) missing)))
+
+(echo "01 A write cannot target a different rowid")
+(push)
+(assert (and write (distinct selected current)))
+(check-sat)
+(pop)
+
+(echo "02 A changed storage class prevents a stale write")
+(push)
+(assert (and write (distinct oldType newType)))
+(check-sat)
+(pop)
+
+(echo "03 A changed byte string prevents a stale write")
+(push)
+(assert (and write (distinct oldBytes newBytes)))
+(check-sat)
+(pop)
+
+(echo "04 An eligible exact match is preserved including NULL")
+(push)
+(assert (and (= selected current) (= oldType newType) (= oldBytes newBytes) missing (not write)))
+(check-sat)
+(pop)
+
+(echo "05 A concurrently completed price is protected on backfill")
+(push)
+(assert (and backfill (not missing) write))
+(check-sat)
+(pop)
+
+(echo "06 Checking bytes without type confuses a blob with text")
+(push)
+(assert (and (= selected current 7) (= oldType 2) (= newType 1) (= oldBytes newBytes 3) missing (not write)))
+(check-sat)
+(get-value (selected oldType newType oldBytes newBytes))
+(pop)
+
+(echo "07 Checking rowid alone permits a different text receipt")
+(push)
+(assert (and (= selected current 7) (= oldType newType 1) (= oldBytes 1) (= newBytes 2) missing (not write)))
+(check-sat)
+(get-value (selected oldType oldBytes newBytes))
+(pop)

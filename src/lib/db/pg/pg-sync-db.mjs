@@ -453,7 +453,10 @@ export class PgSyncDb {
         return db._rpc('get', text, params)
       },
       all(...params) {
-        return db._rpc('all', text, params)
+        const rows = db._rpc('all', text, params)
+        // DML with RETURNING needs the same commit/rollback handling as run().
+        if (rows.length && /^\s*(?:DELETE|INSERT|UPDATE)\b/i.test(text)) db._recordMutation(text)
+        return rows
       },
       run(...params) {
         const res = db._rpc('run', text, params)

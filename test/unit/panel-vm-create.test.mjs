@@ -315,6 +315,8 @@ test('create binds an explicitly chosen exit instead of auto-allocating', async 
     assert.equal(response.status, 200, response.body?.error?.message || JSON.stringify(response.body))
     const id = response.body?.data?.vm?.id
     assert.equal(pool.getProxyForVm(id)?.id, local)
+    await pool.flush()
+    assert.equal(pool.repo.loadAll().find((row) => row.id === local)?.bound_vm_id, id)
     const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${id}.json`), 'utf8'))
     assert.equal(saved.proxy.id, local)
     assert.equal(saved.proxy_cli_enabled, true)
@@ -324,6 +326,7 @@ test('create binds an explicitly chosen exit instead of auto-allocating', async 
       'the healthier SOCKS row must stay free',
     )
   } finally {
+    await pool.flush()
     fs.rmSync(root, { recursive: true, force: true })
     await testDb.close()
   }
@@ -369,7 +372,10 @@ test('create refuses an unknown or full exit before writing the slot', async () 
     await full.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
     assert.equal(full.response.status, 409)
     assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-x.json')), false)
+    await pool.flush()
+    assert.equal(pool.repo.loadAll().find((row) => row.id === local)?.bound_vm_id, 'vm-other')
   } finally {
+    await pool.flush()
     fs.rmSync(root, { recursive: true, force: true })
     await testDb.close()
   }
@@ -671,6 +677,7 @@ test('Codex host create defaults to runtime.type=host, creates unified computer 
   t.after(async () => {
     proxyPool.stopScheduler()
     if (vmId) await stopCodexKernelAndWait(vmId)
+    await proxyPool.flush()
     await testDb.close()
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })

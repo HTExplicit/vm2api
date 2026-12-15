@@ -10,11 +10,11 @@ import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
 import {
   getCodexSlotTrackers,
+  syncCodexQuotaEmail,
   persistCodexCredentialState,
   readCodexAccounts,
   upsertCodexAccount,
   persistCodexQuotaSnapshot,
-  markCodexQuotaRefreshPending,
   markCodexGrantDead,
 } from '../vm/codex-slot.mjs'
 import {
@@ -794,13 +794,14 @@ async function queryUpstream(
     return fail('credential_changed', '账号或凭据已更新，未写入旧额度结果', 409)
   }
   const stampNow = Number.isFinite(now) ? Number(now) : Date.now()
-  const credits = normalizeCodexCredits(pack.usage.payload?.credits, stampNow)
-  const extra = extraFromRateLimit(pack.usage.payload?.rate_limit || pack.usage.payload?.rateLimit || {}, stampNow)
+  const { payload } = pack.usage
+  const credits = normalizeCodexCredits(payload?.credits, stampNow)
+  const extra = extraFromRateLimit(payload?.rate_limit || payload?.rateLimit || {}, stampNow)
   if (!extra) {
-    if (pack.usage.payload && typeof pack.usage.payload === 'object') {
-      persistCodexQuotaSnapshot(projectRoot, vmId, { credits, checkedAt: new Date(stampNow).toISOString(), now: stampNow })
-    }
-    markCodexQuotaRefreshPending(projectRoot, vmId, { reason: 'quota_sample_missing' })
+    // An empty record is a completed check. A JSON list is not a usage record.
+    const record = payload && typeof payload === 'object' && !Array.isArray(payload)
+    const checkedAt = record ? new Date(stampNow).toISOString() : null
+    persistCodexQuotaSnapshot(projectRoot, vmId, { pendingReason: 'quota_sample_missing', credits, checkedAt, now: stampNow })
     return fail('quota_sample_missing', '未取得有效额度数据，保留上次结果', 502)
   }
   const details = sharedCtx
@@ -815,7 +816,7 @@ async function queryUpstream(
   if (!sharedCtx && !isOpenaiAuthCurrent(current.auth)) {
     return fail('credential_changed', '账号或凭据已更新，未写入旧额度结果', 409)
   }
-  const usageCredits = pack.usage.payload?.rate_limit_reset_credits || pack.usage.payload?.rateLimitResetCredits
+  const usageCredits = payload?.rate_limit_reset_credits || payload?.rateLimitResetCredits
   const detailCredits = details.ok ? parseResetCreditDetails(details.payload) : null
   const resetCredits = mergeResetCredits(
     usageCredits && typeof usageCredits === 'object'
@@ -829,13 +830,13 @@ async function queryUpstream(
     detailCredits,
   )
   const persistable = resetCredits.available_count <= 0 || resetCredits.credits.length > 0 ? resetCredits : null
-  const cleanEmail = firstString(pack.usage.payload?.email)
+  const cleanEmail = firstString(payload?.email)
   const saved = persistCodexQuotaSnapshot(projectRoot, vmId, {
     extra,
     credits,
     checkedAt: new Date(stampNow).toISOString(),
     sampledAt: extra.codex_usage_updated_at,
-    planType: pack.usage.payload?.plan_type || pack.usage.payload?.planType,
+    planType: payload?.plan_type || payload?.planType,
     // ABI 2 single-writer redline: persistCodexQuotaSnapshot backfills email into
     // codex-credentials.json via writeCodexAccounts, which would race with the
     // shared Rust daemon's credential writer. In shared mode, persist email only
@@ -851,25 +852,7 @@ async function queryUpstream(
         vm.codex.email = cleanEmail
       })
     } catch {}
-    const trackers = getCodexSlotTrackers()
-    const reg = slotRegistry || trackers.slotRegistry
-    const tracker = lifecycleTracker || trackers.lifecycleTracker
-    try {
-      reg?.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email: cleanEmail })
-    } catch {}
-    try {
-      const active = tracker?.getSlotLifecycleSummary?.(vmId)
-      if (active && (!active.email || active.email !== cleanEmail)) {
-        tracker?.onCredentialLoaded?.({
-          slotId: vmId,
-          provider: 'openai',
-          credentialKey: active.credential_key,
-          authMethod: active.auth_method,
-          externalAccountId: slot.accountId || null,
-          email: cleanEmail,
-        })
-      }
-    } catch {}
+    syncCodexQuotaEmail(vmId, cleanEmail, slot.accountId, slotRegistry, lifecycleTracker)
   }
   const syncedVm = getVm(projectRoot, vmId)
   syncCodexQuotaSchedule(projectRoot, syncedVm, {
@@ -881,7 +864,7 @@ async function queryUpstream(
   }
   return {
     ok: true,
-    ...publicUsage(saved?.codex?.extra || extra, persistable || resetCredits, credits, pack.usage.payload || {}),
+    ...publicUsage(saved?.codex?.extra || extra, persistable || resetCredits, credits, payload || {}),
     fetched_at: resetCredits.fetched_at,
     warning: persistable ? undefined : 'reset_credit_cache_refresh_failed',
   }

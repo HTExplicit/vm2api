@@ -543,25 +543,25 @@ export function VmListPage() {
         </span>
       ) : null}
       <VmThemeSwitch theme={vmTheme} onChange={setVmTheme} />
-            {isAdmin ? (
+      {isAdmin ? (
         <Button asChild size={isOpsTheme ? 'sm' : 'default'} variant='outline'>
-                <Link to='/import' search={{ tab: 'gemini' }}>
-                  导入 Gemini
-                </Link>
-              </Button>
-            ) : null}
-            {isAdmin && kind !== 'gemini' && geminiNeedsMaintenance ? (
-              <GeminiMaintenanceLink />
-            ) : null}
-            {canCreate ? (
+          <Link to='/import' search={{ tab: 'gemini' }}>
+            导入 Gemini
+          </Link>
+        </Button>
+      ) : null}
+      {isAdmin && kind !== 'gemini' && geminiNeedsMaintenance ? (
+        <GeminiMaintenanceLink />
+      ) : null}
+      {canCreate ? (
         <Button
           size={isOpsTheme ? 'sm' : 'default'}
           onClick={() => setCreateOpen(true)}
         >
           创建
         </Button>
-            ) : null}
-          </div>
+      ) : null}
+    </div>
   )
 
   const pageBody = (
@@ -587,10 +587,10 @@ export function VmListPage() {
           <div className='mb-3 space-y-2'>
             <VmOpsSummaryStrip vms={list} showSlotCode={showSlotCode} />
             <OpsZoneFilterStrip
-          vms={scoped}
-          filter={filter}
-          onFilter={setFilter}
-        />
+              vms={scoped}
+              filter={filter}
+              onFilter={setFilter}
+            />
           </div>
         ) : (
           <FleetPulse
@@ -692,38 +692,38 @@ export function VmListPage() {
                         ? 'asc'
                         : 'desc'
                     )
-              }}
-            >
+                  }}
+                >
                   <SelectTrigger
                     size='sm'
                     className='w-28'
                     aria-label='排序字段'
                   >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent align='end'>
-                {SORT_CHIPS.map(([key, label]) => (
-                  <SelectItem key={key} value={key}>
-                    {label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <Button
-              size='sm'
-              variant='outline'
-              title={dir === 'asc' ? '升序' : '降序'}
-              aria-label={
-                dir === 'asc' ? '当前升序，切到降序' : '当前降序，切到升序'
-              }
-              onClick={() => setDir(dir === 'asc' ? 'desc' : 'asc')}
-            >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align='end'>
+                    {SORT_CHIPS.map(([key, label]) => (
+                      <SelectItem key={key} value={key}>
+                        {label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  title={dir === 'asc' ? '升序' : '降序'}
+                  aria-label={
+                    dir === 'asc' ? '当前升序，切到降序' : '当前降序，切到升序'
+                  }
+                  onClick={() => setDir(dir === 'asc' ? 'desc' : 'asc')}
+                >
                   {dir === 'asc' ? (
                     <ArrowUpNarrowWide />
                   ) : (
                     <ArrowDownWideNarrow />
                   )}
-            </Button>
+                </Button>
               </>
             ) : null}
             <Separator
@@ -809,26 +809,26 @@ export function VmListPage() {
               </div>
             ) : (
               <>
-            <Button
-              size='sm'
-              variant={view === 'list' ? 'default' : 'outline'}
-              aria-pressed={view === 'list'}
-              aria-label='列表视图'
-              title='列表'
-              onClick={() => setView('list')}
-            >
-              <List />
-            </Button>
-            <Button
-              size='sm'
-              variant={view === 'grid' ? 'default' : 'outline'}
-              aria-pressed={view === 'grid'}
-              aria-label='网格视图'
-              title='网格'
-              onClick={() => setView('grid')}
-            >
-              <LayoutGrid />
-            </Button>
+                <Button
+                  size='sm'
+                  variant={view === 'list' ? 'default' : 'outline'}
+                  aria-pressed={view === 'list'}
+                  aria-label='列表视图'
+                  title='列表'
+                  onClick={() => setView('list')}
+                >
+                  <List />
+                </Button>
+                <Button
+                  size='sm'
+                  variant={view === 'grid' ? 'default' : 'outline'}
+                  aria-pressed={view === 'grid'}
+                  aria-label='网格视图'
+                  title='网格'
+                  onClick={() => setView('grid')}
+                >
+                  <LayoutGrid />
+                </Button>
               </>
             )}
           </div>
@@ -888,11 +888,11 @@ export function VmListPage() {
             view === 'grid' ? (
               isOpsTheme ? (
                 <VmHeatmapMatrix
-                vms={list}
+                  vms={list}
                   showSlotCode={showSlotCode}
                   selection={batchSelection}
-              />
-            ) : (
+                />
+              ) : (
                 <VmRack
                   vms={list}
                   filter={filter}

@@ -4,8 +4,62 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import fc from 'fast-check'
 import { codexKernelTracked } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { startSlotReady } from '../../src/lib/vm/slot-runtime.mjs'
+
+test('fork a8954a061 only the requested GPT boot overrides lazy startup', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-boot-property-'))
+  t.after(() => fs.rmSync(project, { recursive: true }))
+  const vm = { id: 'vm-boot-property', platform: 'openai', runtime: { type: 'docker' } }
+  await fc.assert(
+    fc.asyncProperty(
+      fc.boolean(),
+      fc.array(fc.tuple(fc.constantFrom(undefined, false, true), fc.boolean()), { minLength: 1, maxLength: 8 }),
+      async (eager, boots) => {
+        const routing = Object.freeze({ inference: Object.freeze({ eager_start: eager }) })
+        for (const [ensureKernel, healthy] of boots) {
+          const calls = []
+          const res = await startSlotReady(vm, project, {
+            routing,
+            ensureKernel,
+            ops: {
+              startSlot: async () => {
+                calls.push('container')
+                return { ok: true }
+              },
+              writeCodexKernelConfig: () => {
+                calls.push('config')
+              },
+              ensureCodexKernel: async () => {
+                calls.push('kernel')
+                return { ok: healthy, reason: 'fixture' }
+              },
+            },
+          })
+          const startsKernel = eager || ensureKernel === true
+          assert.deepEqual(calls, startsKernel ? ['container', 'config', 'kernel'] : ['container'])
+          assert.equal(res.ok, !startsKernel || healthy)
+          if (!startsKernel) assert.equal(res.kernel.reason, 'eager_start_off')
+          assert.equal(routing.inference.eager_start, eager)
+        }
+      },
+    ),
+    {
+      seed: 125013,
+      numRuns: 35,
+      examples: [
+        [
+          false,
+          [
+            [true, true],
+            [undefined, false],
+          ],
+        ],
+      ],
+    },
+  )
+})
 
 test('explicit GPT startup reuses an existing healthy kernel with eager startup disabled', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-start-ready-'))

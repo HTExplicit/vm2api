@@ -1,0 +1,61 @@
+; Two calls to the slot migration with injected container operations.
+; The slot refers to the same installation. Callbacks return truthfully,
+; identity and publication succeed if reached. A host slot is a fixed point.
+; The model excludes a crash after a stop or a competing migration.
+(set-logic QF_LIA)
+(declare-const host Bool)
+(declare-const stopOk Bool)
+(declare-const removeOk Bool)
+(declare-const original Int)
+(declare-const proposed Int)
+(assert (and (>= original 0) (> proposed 0)))
+(define-fun stopping ((h Bool)) Bool (not h))
+(define-fun removing ((h Bool)) Bool (and (stopping h) stopOk))
+(define-fun publish ((h Bool)) Bool (and (removing h) removeOk))
+(define-fun after ((h Bool)) Bool (or h (publish h)))
+(define-fun installation () Int (ite (and (publish host) (= original 0)) proposed original))
+(define-fun count ((b Bool)) Int (ite b 1 0))
+
+(echo "01 No removal or publication follows a failed stop")
+(push)
+(assert (and (not stopOk) (or (removing host) (publish host))))
+(check-sat)
+(pop)
+
+(echo "02 A failed removal cannot publish new host state")
+(push)
+(assert (and (not host) (not removeOk) (after host)))
+(check-sat)
+(pop)
+
+(echo "03 Repeated success cannot remove the same legacy container twice")
+(push)
+(assert (and (after host) (> (+ (count (removing host)) (count (removing (after host)))) 1)))
+(check-sat)
+(pop)
+
+(echo "04 A successful call leaves no further work on the migrated slot")
+(push)
+(assert (and (after host) (or (stopping (after host)) (removing (after host)) (publish (after host)))))
+(check-sat)
+(pop)
+
+(echo "05 An existing installation is preserved")
+(push)
+(assert (and (> original 0) (distinct installation original)))
+(check-sat)
+(pop)
+
+(echo "06 Ignoring a failed removal would incorrectly advertise a host slot")
+(push)
+(assert (and (not host) stopOk (not removeOk) (not (after host))))
+(check-sat)
+(get-value (host stopOk removeOk (after host)))
+(pop)
+
+(echo "07 Discarding an existing identity can expose an unrelated installation")
+(push)
+(assert (and (publish host) (> original 0) (distinct original proposed)))
+(check-sat)
+(get-value (original proposed installation))
+(pop)

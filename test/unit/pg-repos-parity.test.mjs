@@ -90,8 +90,21 @@ import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { encodeSignature, refusalSignature } from '../../src/lib/core/refusal-similarity.mjs'
 import { isUniqueConstraintError } from '../../src/lib/db/pg/sql-compat.mjs'
+import { createFrozenSqliteDatabase } from '../../scripts/seed-mock-sqlite.mjs'
 
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
+
+// PostgreSQL migrations 036, 038 and 039 added nullable columns after the SQLite
+// snapshot was frozen. Only the parity reference needs the current row shape.
+function openParityReference(file) {
+  const db = createFrozenSqliteDatabase(file)
+  db.exec('ALTER TABLE cluster_nodes ADD COLUMN created_by_user_id TEXT')
+  db.exec('ALTER TABLE cluster_nodes ADD COLUMN created_by_username TEXT')
+  db.exec('ALTER TABLE cluster_nodes ADD COLUMN created_by_source TEXT')
+  db.exec('ALTER TABLE vms ADD COLUMN prompt_mask_override TEXT')
+  db.exec('ALTER TABLE usage_logs ADD COLUMN actual_reasoning_effort TEXT')
+  return db
+}
 
 function withSchemaUrl(baseUrl, schema) {
   const u = new URL(baseUrl)
@@ -897,8 +910,8 @@ async function runAll22ReposScenario(db, { pgPool = null } = {}) {
     queryErrTotal: qRes.total,
     batchLen: batch.logs.length,
     batchHasMore: batch.hasMore,
-    summaryRequests: viewSummary.requests,
-    filterStatuses: filterOpts.statuses,
+    summaryRequests: viewSummary.totalRequests,
+    filterStatuses: filterOpts.statusCodes,
     sessSuggLen: sessSugg.length,
     overviewRequests: viewOverview?.totals?.requests ?? viewOverview?.requests ?? 0,
     statsRequests: statsRes.totals.requests,
@@ -943,8 +956,7 @@ test('Tier 2: All 22 repositories + ThinkingOwnerStore produce identical behavio
     pgSyncDb = await createPgSyncDb(pgCfg)
 
     // Run on frozen SQLite reference snapshot (for mathematical parity verification)
-    const { createFrozenSqliteDatabase } = await import('../../scripts/seed-mock-sqlite.mjs')
-    const sqliteDb = createFrozenSqliteDatabase(path.join(tmpDir, 'parity-ref.db'))
+    const sqliteDb = openParityReference(path.join(tmpDir, 'parity-ref.db'))
     let sqliteSnap
     try {
       sqliteSnap = await runAll22ReposScenario(sqliteDb)
@@ -1423,8 +1435,7 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
     //    + windowStats ORDER BY minute ASC + UsageLogsView UNION ALL account_id/model parity against SQLite
     const sqliteDir = path.join(tmpDir, 'sqlite-stats-parity')
     fs.mkdirSync(sqliteDir, { recursive: true })
-    const { createFrozenSqliteDatabase } = await import('../../scripts/seed-mock-sqlite.mjs')
-    const sqliteDb = createFrozenSqliteDatabase(path.join(sqliteDir, 'parity.db'))
+    const sqliteDb = openParityReference(path.join(sqliteDir, 'parity.db'))
     try {
       const pgUsageRepo = new UsageLogsRepo(db)
       const sqUsageRepo = new UsageLogsRepo(sqliteDb)

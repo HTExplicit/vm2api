@@ -326,12 +326,12 @@ export function channelBillingMultiplier(pricingKey, opts = null) {
   return GEMINI_OAUTH_MODEL_MULTIPLIERS[pricingKey] ?? 1
 }
 
-function calculateSingleModelCost(u, model = null, at, opts = null) {
+function calculateSingleModelCost(u, model = null, at, opts = null, lookup = resolvePrice) {
   const allowanceMultiplier = typeof opts === 'number'
     ? opts
     : opts?.subscription_allowance_multiplier ?? opts?.siwc_allowance_multiplier ?? opts?.siwcAllowanceMultiplier
   const mid = model || u.model || u.upstream_model || u.requested_model || ''
-  const resolved = resolvePrice(mid, at)
+  const resolved = lookup(mid, at)
   const outputTokens = n(u.output_tokens)
   const cacheRead = n(u.cache_read_tokens)
   const longWrite = n(u.cache_write_12h_tokens)
@@ -450,7 +450,7 @@ function calculateSingleModelCost(u, model = null, at, opts = null) {
  * Price per-model `advisor_message` usage independently at each advisor model's rates.
  * Fail-closed: if any advisor entry lacks a known priced model, `known` is false.
  */
-export function advisorCostFromUsage(usage = {}, at) {
+export function advisorCostFromUsage(usage = {}, at, lookup) {
   const detail = advisorUsageFromIterations(usage)
   if (!detail || !detail.length) {
     return { known: true, has_advisor: false, advisor_cost: 0, breakdown: null }
@@ -460,18 +460,7 @@ export function advisorCostFromUsage(usage = {}, at) {
   const breakdown = []
   for (const item of detail) {
     const priced = item.model
-      ? calculateSingleModelCost(
-          {
-            input_tokens: item.input_tokens,
-            output_tokens: item.output_tokens,
-            cache_read_tokens: item.cache_read_tokens,
-            cache_creation_tokens: item.cache_creation_tokens,
-            cache_creation_5m_tokens: item.cache_creation_5m_tokens,
-            cache_creation_1h_tokens: item.cache_creation_1h_tokens,
-          },
-          item.model,
-          at,
-        )
+      ? calculateSingleModelCost(item, item.model, at, null, lookup)
       : emptyCost({ model: null })
     if (!priced.known) known = false
     else total += priced.total_cost
@@ -497,9 +486,12 @@ export function advisorCostFromUsage(usage = {}, at) {
  * and added to `total_cost`.
  */
 export function calculateCost(usage = {}, model = null, at, opts = null) {
-  const u = normalizeUsage(usage)
-  const base = calculateSingleModelCost(u, model, at, opts)
-  const adv = advisorCostFromUsage(u, at)
+  return normalizedCost(normalizeUsage(usage), model, at, opts)
+}
+
+function normalizedCost(u, model, at, opts, lookup) {
+  const base = calculateSingleModelCost(u, model, at, opts, lookup)
+  const adv = advisorCostFromUsage(u, at, lookup)
   if (!adv.has_advisor) return base
   if (!base.known || !adv.known) {
     return emptyCost({
@@ -549,7 +541,7 @@ function tokenCount(v) {
  * codex-proxy-rs `image_calculated_cost`: text input at the base rates, image input and output
  * at `price.image`. A split that does not add up stays unpriced; nothing is guessed.
  */
-export function imageCostFromUsage(usage, imageModel = null) {
+export function imageCostFromUsage(usage, imageModel = null, lookup = resolvePrice) {
   const unknown = {
     known: false,
     image_cost: null,
@@ -560,7 +552,7 @@ export function imageCostFromUsage(usage, imageModel = null) {
     price_version: null,
   }
   if (!usage || typeof usage !== 'object') return unknown
-  const resolved = resolvePrice(imageModel || IMAGE_DEFAULT_PRICE_ID)
+  const resolved = lookup(imageModel || IMAGE_DEFAULT_PRICE_ID)
   const rates = resolved?.price
   if (!rates?.image) return unknown
   const input = tokenCount(usage.input_tokens)
@@ -607,45 +599,28 @@ export function imageCostFromUsage(usage, imageModel = null) {
  * `image` = `{ usage, model, only }`: image generation usage on the same row. `only` marks an
  * Images endpoint row, which has no text-model usage. Either part unpriced → the whole row is.
  */
-export function costColumnsFromUsage(usage, model, image = null, at, opts = null) {
-  const img = image ? imageCostFromUsage(image.usage, image.model) : null
+export function costColumnsFromUsage(usage, model, image = null, at, opts = null, lookup) {
+  const img = image ? imageCostFromUsage(image.usage, image.model, lookup) : null
   const tier = opts?.subscription_billing_tier ?? opts?.completed_billing_tier
   const normalized = normalizeUsage(tier ? { ...usage, service_tier: tier } : usage)
-  const band = billingBandFromUsage(normalized)
-  if (image?.only) {
-    const known = img.known
-    return {
-      input_cost: known ? 0 : null,
-      output_cost: known ? 0 : null,
-      cache_read_cost: known ? 0 : null,
-      cache_creation_cost: known ? 0 : null,
-      web_search_cost: known ? 0 : null,
-      image_cost: known ? img.image_cost : null,
-      advisor_cost: null,
-      total_cost: known ? img.image_cost : null,
-      pricing_model: known ? img.pricing_key : UNPRICED_MODEL,
-      price_source: known ? img.price_source : null,
-      price_version: known ? img.price_version : null,
-      ...band,
-      long_context: known ? 0 : null,
-    }
-  }
-  const c = calculateCost(normalized, model, at, opts)
+  const only = image?.only
+  const c = only ? img : normalizedCost(normalized, model, at, opts, lookup)
   const hasAdvisor = Array.isArray(normalized.advisor_usage) && normalized.advisor_usage.length > 0
   const known = c.known && (!img || img.known)
+  const textCost = value => known ? (only ? 0 : value) : null
   return {
-    input_cost: known ? c.input_cost : null,
-    output_cost: known ? c.output_cost : null,
-    cache_read_cost: known ? c.cache_read_cost : null,
-    cache_creation_cost: known ? c.cache_creation_cost : null,
-    web_search_cost: known ? c.web_search_cost : null,
+    input_cost: textCost(c.input_cost),
+    output_cost: textCost(c.output_cost),
+    cache_read_cost: textCost(c.cache_read_cost),
+    cache_creation_cost: textCost(c.cache_creation_cost),
+    web_search_cost: textCost(c.web_search_cost),
     image_cost: known && img ? img.image_cost : null,
-    advisor_cost: known && hasAdvisor ? c.advisor_cost : null,
-    total_cost: known ? round8(c.total_cost + (img?.image_cost || 0)) : null,
+    advisor_cost: known && !only && hasAdvisor ? c.advisor_cost : null,
+    total_cost: known ? (only ? img.image_cost : round8(c.total_cost + (img?.image_cost || 0))) : null,
     pricing_model: known ? c.pricing_key : UNPRICED_MODEL,
     price_source: known ? c.price_source : null,
     price_version: known ? c.price_version : null,
-    ...band,
+    ...billingBandFromUsage(normalized),
     long_context: known ? (c.long_context ? 1 : 0) : null,
   }
 }

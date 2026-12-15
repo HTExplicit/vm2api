@@ -27,6 +27,7 @@ beforeEach(async (context) => {
     } finally {
       resetVmDbSyncState()
       await database.close()
+      fs.rmSync(project, { recursive: true })
     }
   })
   project = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-deactivate-'))

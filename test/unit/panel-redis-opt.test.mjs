@@ -13,7 +13,7 @@ import { createSchedulerPoolsHandler } from '../../src/lib/admin/scheduler-pools
 import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
 import { DashboardCache } from '../../src/lib/cache/dashboard-cache.mjs'
 import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { snapshotDatabaseMetricsAsync } from '../../src/lib/db/database-metrics.mjs'
 import { resetWatermarkBefore, runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
@@ -126,7 +126,7 @@ test('dashboard-aggregator: acquires Redis leader lock, skips when busy, release
   assert.equal(res.skipped, false)
   assert.equal(connectCount, 1)
   assert.equal(released, 1)
-  assert.deepEqual(invalidated, ['stats', 'stats-filtered', 'overview'])
+  assert.deepEqual(invalidated, ['stats', 'stats-filtered', 'overview', 'panel-totals', 'logs-summary'])
 
   // Case 3: error during PG query still releases lock in finally
   let errReleased = 0
@@ -392,8 +392,7 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
 })
 
 test('UsersRepo & PanelUserStore: caches getByUsername/getById and invalidates on write/rename/balance/remove', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-users-cache-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
+  const { db, close } = await openTestDatabase({ prefix: 'panel_cache' })
   try {
     const repo = new UsersRepo(db)
     const store = new PanelUserStore({ db })
@@ -443,10 +442,7 @@ test('UsersRepo & PanelUserStore: caches getByUsername/getById and invalidates o
     assert.equal(repo.getById(created.id), null)
     assert.equal(repo.getByUsername('alice2'), null)
   } finally {
-    try {
-      db.close()
-    } catch {}
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
@@ -454,7 +450,7 @@ test('AccountRuntimeRepo.getMany matches get() and panel-api buildVmList/buildDa
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-runtime-batch-'))
   const vmsDir = path.join(dir, 'vms')
   fs.mkdirSync(vmsDir, { recursive: true })
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
+  const { db, close } = await openTestDatabase({ prefix: 'panel_cache' })
   try {
     const repo = new AccountRuntimeRepo(db)
     db.prepare(
@@ -527,16 +523,13 @@ test('AccountRuntimeRepo.getMany matches get() and panel-api buildVmList/buildDa
     assert.equal(getCalls, 0, 'buildDashboard must not call runtimeRepo.get in a loop')
     assert.equal(getManyCalls, 2)
   } finally {
-    try {
-      db.close()
-    } catch {}
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
 test('UsageLogsRepo: billingStatsAsync/ownerBillingAsync parity, singleflight SWR, and cleanup/reprice invalidation', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-billing-opt-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
+  const { db, close } = await openTestDatabase({ prefix: 'panel_cache' })
   try {
     const repo = new UsageLogsRepo(db)
     const nowIso = new Date().toISOString()
@@ -611,17 +604,12 @@ test('UsageLogsRepo: billingStatsAsync/ownerBillingAsync parity, singleflight SW
     await repo.billingStatsAsync()
     assert.equal(computeCount, 3, 'repriceRange must invalidate billing SWR cache')
   } finally {
-    try {
-      db.close()
-    } catch {}
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
 test('database-metrics: SWR + singleflight coalesces concurrent snapshots and honors bypass', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-db-metrics-opt-'))
-  const dbPath = path.join(dir, 'app.db')
-  const db = createDatabase({ dbPath })
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'panel_metrics' })
   const client = new MultiTierCacheClient({ cacheConfig: { enabled: true } })
   const cacheRuntime = {
     client,
@@ -643,35 +631,31 @@ test('database-metrics: SWR + singleflight coalesces concurrent snapshots and ho
       )
 
     const [m1, m2] = await Promise.all([
-      snapshotDatabaseMetricsAsync({ db, dbPath, cacheRuntime }),
-      snapshotDatabaseMetricsAsync({ db, dbPath, cacheRuntime }),
+      snapshotDatabaseMetricsAsync({ db, pgPool, cacheRuntime }),
+      snapshotDatabaseMetricsAsync({ db, pgPool, cacheRuntime }),
     ])
     assert.equal(calls, 1)
-    assert.equal(m1.database.engine, 'sqlite')
-    assert.equal(m2.database.engine, 'sqlite')
+    assert.equal(m1.database.engine, 'postgres')
+    assert.equal(m2.database.engine, 'postgres')
 
-    const m3 = await snapshotDatabaseMetricsAsync({ db, dbPath, cacheRuntime })
+    const m3 = await snapshotDatabaseMetricsAsync({ db, pgPool, cacheRuntime })
     assert.equal(calls, 1)
     assert.equal(m3.sampled_at, m1.sampled_at)
 
-    await snapshotDatabaseMetricsAsync({ db, dbPath, cacheRuntime, bypass: true })
+    await snapshotDatabaseMetricsAsync({ db, pgPool, cacheRuntime, bypass: true })
     assert.equal(calls, 2)
   } finally {
     await cacheRuntime.close()
-    try {
-      db.close()
-    } catch {}
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
-test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, tenant ACL cache isolation, stats-filtered routing, and write invalidation', async () => {
+test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, tenant ACL cache isolation, stats-filtered routing, and write invalidation', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-redis-opt-'))
   const vmsDir = path.join(dir, 'vms')
   fs.mkdirSync(vmsDir, { recursive: true })
   const dbPath = path.join(dir, 'app.db')
-  closeDatabase()
-  const db = openDatabase({ dbPath })
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'panel_routing', global: true })
   try {
     // Seed 2 VMs owned by u-a and u-b, plus 1 platform VM
     fs.writeFileSync(
@@ -696,8 +680,11 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
     apiKeyStore.create({ name: 'key-b', user_id: 'u-b', category: 'oauth', group_type: 'all' })
     apiKeyStore.create({ name: 'key-master', user_id: null, category: 'oauth', group_type: 'all' })
 
-    // Seed usage logs for u-a and u-b
-    const nowIso = new Date().toISOString()
+    // The statistics window excludes its end. Keep both rows just inside the
+    // same UTC day, even across a clock correction or a midnight test run.
+    const noon = new Date().setUTCHours(12, 0, 0, 0)
+    t.mock.timers.enable({ apis: ['Date'], now: noon })
+    const nowIso = new Date(noon - 1).toISOString()
     requestLog.repo.insertSummary({
       request_id: 'r-a-1',
       created_at: nowIso,
@@ -768,17 +755,19 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
     const userAAuth = { role: 'user', user: 'userA', userId: 'u-a', apiKeyKind: null }
     const userBAuth = { role: 'user', user: 'userB', userId: 'u-b', apiKeyKind: null }
 
-    // 1. GET /api/panel/api-keys: single repo.list() scan (no double scan) + SWR hit + write invalidation
+    // 1. GET /api/panel/api-keys: single repository scan (no double scan) + SWR hit + write invalidation
     let repoListCalls = 0
-    const origRepoList = apiKeyStore.repo.list.bind(apiKeyStore.repo)
-    apiKeyStore.repo.list = (...args) => {
-      repoListCalls += 1
-      return origRepoList(...args)
+    for (const method of ['listAsync', 'list']) {
+      const readList = apiKeyStore.repo[method].bind(apiKeyStore.repo)
+      apiKeyStore.repo[method] = (...args) => {
+        repoListCalls++
+        return readList(...args)
+      }
     }
 
     const kAdmin1 = await call('GET', '/api/panel/api-keys', { auth: adminAuth })
     assert.equal(kAdmin1.statusCode, 200)
-    assert.equal(repoListCalls, 1, 'GET /api/panel/api-keys must scan repo.list() once, not twice')
+    assert.equal(repoListCalls, 1, 'GET /api/panel/api-keys must read the key inventory exactly once')
     assert.deepEqual(
       kAdmin1.body.keys.map((k) => k.name),
       ['key-master'],
@@ -1095,15 +1084,21 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
       assert.equal(rgLoaderRuns, 1, 'second refusal-guards call within fresh window must hit SWR cache')
 
       // Direct DB update is still masked by SWR until ?refresh=1 bypasses it
-      new SettingsRepo(db).set('refusal_similarity', 85)
+      const previousSimilarity = rg1.body.data.similarity
+      const revisedSimilarity = previousSimilarity === 85 ? 90 : 85
+      await pgPool.query(
+        `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ['refusal_similarity', JSON.stringify(revisedSimilarity), new Date().toISOString()],
+      )
       const rgCached = await call('GET', '/api/panel/refusal-guards', { auth: adminAuth })
       assert.equal(rgCached.statusCode, 200)
-      assert.equal(rgCached.body.data.similarity, 90)
+      assert.equal(rgCached.body.data.similarity, previousSimilarity)
       assert.equal(rgLoaderRuns, 1)
 
       const rgBypass = await call('GET', '/api/panel/refusal-guards?refresh=1', { auth: adminAuth })
       assert.equal(rgBypass.statusCode, 200)
-      assert.equal(rgBypass.body.data.similarity, 85)
+      assert.equal(rgBypass.body.data.similarity, revisedSimilarity)
       assert.equal(rgLoaderRuns, 2, 'refresh=1 must bypass refusal-guards SWR cache and entity setting cache')
 
       // PUT mutation invalidates panel namespace and returns fresh snapshot immediately
@@ -1122,7 +1117,7 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
       dashCache.getOrSetSWR = origRgSwr
     }
   } finally {
-    closeDatabase()
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -1135,7 +1130,7 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
     path.join(vmsDir, 'vm-1.json'),
     JSON.stringify({ id: 'vm-1', name: 'Slot 1', status: 'running', platform: 'anthropic' }),
   )
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
+  const { db, close } = await openTestDatabase({ prefix: 'panel_cache' })
   try {
     const pgQueries = []
     const mockPgPool = {
@@ -1341,9 +1336,7 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
     assert.equal(w2.requests, 5)
     assert.equal(pgQueries.length, beforeQueries, 'SWR cache must serve repeated totals/windowStats with 0 PG queries')
   } finally {
-    try {
-      db.close()
-    } catch {}
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -1403,7 +1396,11 @@ test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affec
   for (const q of [hourlyInsert, dailyInsert, modelInsert]) {
     assert.doesNotMatch(q.sql, /\bWITH\s+affected\b/i, 'must eliminate affected CTE full-table scan')
     assert.doesNotMatch(q.sql, /to_char\(/i, 'must not use to_char(...Z) which drops :00:00.xxxZ rows')
-    assert.match(q.sql, /WHERE u\.created_at >= \$1/)
+    if (q === dailyInsert) {
+      assert.match(q.sql, /FROM usage_dashboard_hourly u/)
+      assert.match(q.sql, /WHERE u\.bucket_start >= \$1/)
+      assert.match(q.sql, /FROM usage_dashboard_daily_users/)
+    } else assert.match(q.sql, /WHERE u\.created_at >= \$1/)
     assert.match(q.sql, /cache_creation_5m_tokens/)
     assert.match(q.sql, /cache_creation_1h_tokens/)
     assert.match(q.sql, /total_ttft_ms/)
@@ -1447,55 +1444,48 @@ test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affec
   assert.match(rw2Update.sql, /SET last_aggregated_at = ''/)
 })
 
-test('SettingsRepo caches primary DB reads via EntityCache, invalidates on set/remove, and isolates non-primary DBs', () => {
-  const dirMain = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-settings-main-'))
-  const dirIso = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-settings-iso-'))
-  openDatabase({ dataDir: dirMain })
-  const isoDb = createDatabase({ dbPath: path.join(dirIso, 'iso.db') })
-  try {
-    const mainRepo = new SettingsRepo()
-    const isoRepo = new SettingsRepo(isoDb)
-    mainRepo.set('panel_theme', { mode: 'dark' })
-    isoRepo.set('panel_theme', { mode: 'light' })
+test('SettingsRepo caches primary DB reads via EntityCache, invalidates on set/remove, and isolates non-primary DBs', async (t) => {
+  const { close } = await openTestDatabase({ prefix: 'panel_primary', global: true })
+  t.after(close)
+  const { db: isoDb, close: closeIsolated } = await openTestDatabase({ prefix: 'panel_isolated' })
+  t.after(closeIsolated)
+  const mainRepo = new SettingsRepo()
+  const isoRepo = new SettingsRepo(isoDb)
+  mainRepo.set('panel_theme', { mode: 'dark' })
+  isoRepo.set('panel_theme', { mode: 'light' })
 
-    let mainSelects = 0
-    const origGet = mainRepo._get.get.bind(mainRepo._get)
-    mainRepo._get.get = (...args) => {
-      mainSelects += 1
-      return origGet(...args)
-    }
-
-    const first = mainRepo.get('panel_theme')
-    assert.deepEqual(first, { mode: 'dark' })
-    first.mode = 'mutated-by-caller'
-    // Second read hits EntityCache L1 (0 DB calls) and returns an unmutated clone
-    assert.deepEqual(mainRepo.get('panel_theme'), { mode: 'dark' })
-    assert.equal(mainSelects, 1)
-
-    // Isolated DB must never read the primary DB's global EntityCache entry
-    assert.deepEqual(isoRepo.get('panel_theme'), { mode: 'light' })
-
-    // set() invalidates L1 immediately
-    mainRepo.set('panel_theme', { mode: 'system' })
-    assert.deepEqual(mainRepo.get('panel_theme'), { mode: 'system' })
-    assert.equal(mainSelects, 2)
-
-    // remove() invalidates L1 immediately and respects per-call fallback
-    mainRepo.remove('panel_theme')
-    assert.deepEqual(mainRepo.get('panel_theme', { mode: 'fallback-a' }), { mode: 'fallback-a' })
-    assert.deepEqual(mainRepo.get('panel_theme', { mode: 'fallback-b' }), { mode: 'fallback-b' })
-  } finally {
-    isoDb.close()
-    closeDatabase()
-    fs.rmSync(dirMain, { recursive: true, force: true })
-    fs.rmSync(dirIso, { recursive: true, force: true })
+  let mainSelects = 0
+  const origGet = mainRepo._get.get.bind(mainRepo._get)
+  mainRepo._get.get = (...args) => {
+    mainSelects += 1
+    return origGet(...args)
   }
+
+  const first = mainRepo.get('panel_theme')
+  assert.deepEqual(first, { mode: 'dark' })
+  first.mode = 'mutated-by-caller'
+  // Second read hits EntityCache L1 (0 DB calls) and returns an unmutated clone
+  assert.deepEqual(mainRepo.get('panel_theme'), { mode: 'dark' })
+  assert.equal(mainSelects, 1)
+
+  // Isolated DB must never read the primary DB's global EntityCache entry
+  assert.deepEqual(isoRepo.get('panel_theme'), { mode: 'light' })
+
+  // set() invalidates L1 immediately
+  mainRepo.set('panel_theme', { mode: 'system' })
+  assert.deepEqual(mainRepo.get('panel_theme'), { mode: 'system' })
+  assert.equal(mainSelects, 2)
+
+  // remove() invalidates L1 immediately and respects per-call fallback
+  mainRepo.remove('panel_theme')
+  assert.deepEqual(mainRepo.get('panel_theme', { mode: 'fallback-a' }), { mode: 'fallback-a' })
+  assert.deepEqual(mainRepo.get('panel_theme', { mode: 'fallback-b' }), { mode: 'fallback-b' })
 })
 
 test('panel-routes invalidation matrix clears stats on VM/key/gemini writes, ignores non-ID VM segments, and shares dashboard/usage cache across roles', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-inv-'))
   fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
-  openDatabase({ dataDir: path.join(dir, 'data') })
+  const { close } = await openTestDatabase({ prefix: 'panel_matrix', global: true })
   const cache = getCacheRuntime()
   const invalidatedNs = []
   const clearedVmOwnerIds = []
@@ -1658,7 +1648,7 @@ test('panel-routes invalidation matrix clears stats on VM/key/gemini writes, ign
     cache.dashboard.invalidateNamespaces = origInvNs
     cache.entity.invalidateVmOwner = origInvVm
     cache.entity.invalidateVmOwners = origInvVms
-    closeDatabase()
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

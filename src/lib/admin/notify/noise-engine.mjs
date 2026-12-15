@@ -14,6 +14,8 @@
  * 7. Healthy / Unchanged Skip (`skipped_healthy`) — records skipped healthy runs
  */
 
+import { zonedParts } from '../../core/timezone.mjs'
+
 const SEVERITY_RANK = Object.freeze({
   info: 0,
   p2: 1,
@@ -32,15 +34,8 @@ function parseClockMinutes(hhmm) {
 
 function minutesOfDayInTz(nowMs, timeZone = 'Asia/Shanghai') {
   try {
-    const parts = new Intl.DateTimeFormat('en-GB', {
-      timeZone,
-      hour12: false,
-      hour: '2-digit',
-      minute: '2-digit',
-    }).formatToParts(new Date(nowMs))
-    const h = Number(parts.find((p) => p.type === 'hour')?.value || 0) % 24
-    const m = Number(parts.find((p) => p.type === 'minute')?.value || 0)
-    return h * 60 + m
+    const { hour, minute } = zonedParts(nowMs, timeZone)
+    return hour * 60 + minute
   } catch {
     const d = new Date(nowMs)
     return d.getUTCHours() * 60 + d.getUTCMinutes()

@@ -288,7 +288,8 @@ function createRuntime({ redisConfig, redisStateConfig, cacheConfig, pgPool = nu
       panelNamespaces.add('panel')
     }
 
-    if (set.has('accounts')) {
+    // Account display names also come from the endpoint bound to a source key.
+    if (set.has('accounts') || set.has('api_endpoints') || set.has('api_endpoint_keys')) {
       entity.invalidateNames('accounts').catch(() => {})
       panelNamespaces.add('panel')
       panelNamespaces.add('filter-options')

@@ -1,0 +1,78 @@
+; Single-row lookup over the live, dense array. owner=0 identifies an
+; unknown organization. Neither ID nor owner is inferred from position.
+; first is the first matching index in an already scanned prefix or -1.
+; For the inductive step, prior is an arbitrary earlier witness. The
+; invariant requires first to precede every such witness when one exists.
+(set-logic QF_AUFLIA)
+(declare-const ids (Array Int Int))
+(declare-const owners (Array Int Int))
+(declare-const x Int)
+(declare-const a Int)
+(declare-const n Int)
+(declare-const i Int)
+(declare-const first Int)
+(declare-const prior Int)
+(declare-const cached Int)
+(define-fun hit ((j Int)) Bool (and (= (select ids j) x) (= (select owners j) a)))
+(assert (and (<= 0 i) (< i n) (<= 0 prior) (<= prior i)))
+(assert (or (= first (- 1)) (and (<= 0 first) (< first i) (hit first))))
+(assert (=> (and (< prior i) (hit prior)) (and (<= 0 first) (<= first prior))))
+(define-fun next () Int (ite (and (= first (- 1)) (hit i)) i first))
+(define-fun size () Int (ite (= next (- 1)) (+ n 1) n))
+(define-fun reads () Int (ite (= next (- 1)) (+ i 1) (+ next 1)))
+
+(echo "01 At an empty prefix there is no previous hit")
+(push)
+(assert (and (= i 0) (distinct first (- 1))))
+(check-sat)
+(pop)
+
+(echo "02 Every chosen index belongs to the extended prefix and matches the pair")
+(push)
+(assert (and (>= next 0) (or (> next i) (not (hit next)))))
+(check-sat)
+(pop)
+
+(echo "03 An earlier hit cannot be displaced")
+(push)
+(assert (and (>= first 0) (distinct next first)))
+(check-sat)
+(pop)
+
+(echo "04 A matching witness cannot precede the chosen hit or be missed")
+(push)
+(assert (and (hit prior) (or (< next 0) (> next prior))))
+(check-sat)
+(pop)
+
+(echo "05 Final append is impossible with a live hit")
+(push)
+(assert (and (= i (- n 1)) (hit prior) (> size n)))
+(check-sat)
+(pop)
+
+(echo "06 An exhausted miss appends one element")
+(push)
+(assert (and (= i (- n 1)) (= first (- 1)) (not (hit i)) (distinct size (+ n 1))))
+(check-sat)
+(pop)
+
+(echo "07 Lookup needs at most one ID read per visited row")
+(push)
+(assert (or (< reads 1) (> reads n)))
+(check-sat)
+(pop)
+
+(echo "08 Checking only the array length can write to a different owner after reordering")
+(push)
+(assert (and (= n 2) (= i 1) (= first 0) (= cached 1) (= (select ids cached) x) (distinct (select owners cached) a)))
+(check-sat)
+(get-value (n cached next a (select owners cached)))
+(pop)
+
+(echo "09 Even a validated cached hit can miss an earlier duplicate")
+(push)
+(assert (and (= n 2) (= i 1) (= first 0) (= cached 1) (hit cached) (distinct next cached)))
+(check-sat)
+(get-value (n cached next (hit cached) (hit next)))
+(pop)

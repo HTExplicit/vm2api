@@ -1,0 +1,51 @@
+; Finite set reads restrict a keyed table to the requested identifiers. Missing rows use 0.
+; IDs are positive. Directory bindings may change between successive list calls.
+(set-logic ALL)
+(declare-const orgs (Array Int Int))
+(declare-const ids (Array Int Bool))
+(declare-const org Int)
+(declare-const slot Int)
+(declare-const account Int)
+(declare-const key Int)
+(declare-const keySlot (Array Int Int))
+(declare-const keyAccount (Array Int Int))
+(declare-const selected (Array Int Int))
+(declare-const pos Int)
+(declare-const slots (Array Int Int))
+(declare-const size Int)
+(declare-const change Int)
+(define-fun batchOrg ((i Int)) Int (ite (select ids i) (select orgs i) 0))
+(define-fun owned ((s Int) (a Int) (k Int)) Bool
+  (and (> k 0) (= (select keySlot k) s) (= (select keyAccount k) a)))
+(define-fun visibleKey ((s Int) (a Int)) Int
+  (ite (owned s a (select selected a)) (select selected a) 0))
+(push)
+  (assert (select ids org))
+  (assert (distinct (batchOrg org) (select orgs org)))
+  (check-sat) ; UNSAT: both hits and misses preserve the scalar result.
+(pop)
+(push)
+  (assert (> (visibleKey slot account) 0))
+  (assert (or (distinct (select keySlot (visibleKey slot account)) slot)
+              (distinct (select keyAccount (visibleKey slot account)) account)))
+  (check-sat) ; UNSAT: a displayed key can belong only to this slot and account.
+(pop)
+(push)
+  (assert (and (>= pos 0) (< pos size)))
+  (define-fun start () Int (* 128 (div pos 128)))
+  (define-fun offset () Int (mod pos 128))
+  (assert (or (< offset 0) (>= offset 128) (>= (+ start offset) size)
+              (distinct (select slots (+ start offset)) (select slots pos))))
+  (check-sat) ; UNSAT: bounded chunks reproduce the slot at every original position, including duplicates.
+(pop)
+(push)
+  (assert (and (> key 0) (= (select keySlot key) slot) (distinct (select keyAccount key) account)))
+  (assert (not (owned slot account key)))
+  (check-sat) ; SAT: checking only the slot admits a foreign key.
+(pop)
+(push)
+  (assert (select ids org))
+  (assert (distinct change (select orgs org)))
+  (assert (distinct (batchOrg org) (select (store orgs org change) org)))
+  (check-sat) ; SAT: a previous request's cached organization can be stale.
+(pop)

@@ -1,7 +1,7 @@
 import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { codexQuotaDisplayVm } from '@/lib/codex-quota-display'
+import { codexQuotaDisplayVm, hasCustomCodexWindows } from '@/lib/codex-quota-display'
 import { usedPctOf } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
 import { isCodexVm } from '@/lib/vm-kind'
@@ -88,16 +88,6 @@ function clampCodexPercent(value: unknown): number | null {
   return Math.max(0, Math.min(100, n))
 }
 
-function hasCustomCodexWindows(vm: Vm): boolean {
-  const rows = vm.codex_usage?.windows
-  return Boolean(
-    isCodexVm(vm) &&
-    Array.isArray(rows) &&
-    rows.length > 0 &&
-    rows.some((w) => w?.id && w.id !== '5h' && w.id !== '7d')
-  )
-}
-
 /** 5H → 7D → Fable；Codex 若含非 5h/7d 实际周期（如 24h）则按实际窗口展示；Gemini API Key 无订阅窗口。 */
 export function vmWindows(vm: Vm): WindowReadout[] {
   const display = codexQuotaDisplayVm(vm)
@@ -133,8 +123,8 @@ export function vmWindows(vm: Vm): WindowReadout[] {
       },
     ]
   }
-  if (hasCustomCodexWindows(vm)) {
-    return (vm.codex_usage?.windows || []).map((w) => {
+  if (codex && hasCustomCodexWindows(display.codex_usage?.windows)) {
+    return (display.codex_usage?.windows || []).map((w) => {
       const id = String(w.id || w.label || 'window')
       const pct = vm.has_token ? clampCodexPercent(w.used_percent) : null
       return {

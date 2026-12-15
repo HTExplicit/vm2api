@@ -36,11 +36,22 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import readline from 'node:readline'
+import { promisify } from 'node:util'
+import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { Worker } from 'node:worker_threads'
+import { readFileDigest } from '../core/file-content.mjs'
 import { getDb, getDbEngine, getPgConfig, getPgPool } from '../db/database.mjs'
 import { buildPgConnectionString } from '../db/pg/config.mjs'
-import { pgRestoreAvailable, queryPgServerMajorVersion, sha256File, SLOT_BACKUP_FILES } from './backup-core.mjs'
+import {
+  corruptBackup,
+  pgRestoreAvailable,
+  queryPgServerMajorVersion,
+  sha256File,
+  SLOT_BACKUP_FILES,
+} from './backup-core.mjs'
 import { invalidateAllCaches, notifyRustGatewayRestoring } from '../cache/index.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { BackupRepo } from '../db/repos/backup-repo.mjs'
@@ -55,52 +66,93 @@ export { tarAvailable } from './backup-core.mjs'
 
 const SCHEDULE_KEY = 'backup_schedule'
 
-function corruptBackup(message) {
-  return Object.assign(new Error(message), { code: 'backup_corrupt' })
+const extractTar = promisify(execFile)
+
+const SMALL_FILE = 64 * 1024
+
+async function archiveDigest(file, size = fs.statSync(file).size, buffers = []) {
+  if (size <= SMALL_FILE) return crypto.hash('sha256', fs.readFileSync(file))
+  const hash = crypto.createHash('sha256')
+  const fd = await fs.promises.open(file, 'r')
+  try {
+    // At most one read is pending. Hash only the previous buffer, then swap.
+    const blockSize = size > 8 * 1024 * 1024 ? 2 * 1024 * 1024 : 512 * 1024
+    let index = 0
+    function read() {
+      const length = Math.min(size + 1, blockSize)
+      if (!buffers[index] || buffers[index].length < length) buffers[index] = Buffer.allocUnsafe(length)
+      const block = buffers[index]
+      index ^= 1
+      return fd.read(block, 0, length, null)
+    }
+    let part = await read()
+    while (part.bytesRead) {
+      const { bytesRead, buffer } = part
+      if (bytesRead > size) throw new Error('archive grew while hashing')
+      size -= bytesRead
+      const next = read()
+      try {
+        hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead))
+      } finally {
+        part = await next
+      }
+    }
+    if (size) throw new Error('incomplete archive read')
+    return hash.digest('hex')
+  } finally {
+    await fd.close()
+  }
 }
 
 function allowedArchiveFile(name) {
   if (['manifest.json', 'db/kin.db', 'db/kin.pgdump', 'db/kin.pg.ndjson.gz'].includes(name)) return true
   if (/^(vms|config)\/[^/\\:]+\.json$/.test(name)) return true
-  const parts = name.split('/')
-  return (
-    parts.length === 3 &&
-    parts[0] === 'vms' &&
-    /^[A-Za-z0-9_-]+$/.test(parts[1]) &&
-    SLOT_BACKUP_FILES.includes(parts[2])
+  const nested = /^vms\/[A-Za-z0-9_-]+\/([^/]+)$/.exec(name)
+  return !!nested && SLOT_BACKUP_FILES.includes(nested[1])
+}
+
+async function checkTarListing(file, flag, issue) {
+  const child = spawn('tar', [flag, file], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+  const closed = once(child, 'close').then(
+    ([code]) => code === 0,
+    () => false,
   )
-}
-
-// Check names and entry types before extraction. Only the regular files and
-// directories produced by this backup writer belong in a restore archive.
-function validateArchiveEntries(file) {
-  const names = spawnSync('tar', ['-tzf', file], { encoding: 'utf8' })
-  const types = spawnSync('tar', ['-tvzf', file], { encoding: 'utf8' })
-  if (names.status !== 0 || types.status !== 0) throw corruptBackup('cannot list backup archive')
-  for (const line of types.stdout.split(/\r?\n/).filter(Boolean)) {
-    if (!['-', 'd'].includes(line[0])) throw corruptBackup('backup contains a link or special file')
-  }
-  for (const raw of names.stdout.split(/\r?\n/).filter(Boolean)) {
-    const name = raw.replace(/^\.\//, '').replace(/\/$/, '')
-    if (!name || name === '.') continue
-    if (name.includes('\\') || name.split('/').some((part) => !part || part === '.' || part === '..')) {
-      throw corruptBackup('backup contains an unsafe path')
+  let problem
+  try {
+    for await (const line of readline.createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+      if (line && !problem) problem = issue(line)
     }
-    if (raw.endsWith('/') && (['db', 'vms', 'config'].includes(name) || /^vms\/[A-Za-z0-9_-]+$/.test(name))) continue
-    if (!allowedArchiveFile(name)) throw corruptBackup('backup contains an unsupported path')
+  } catch {
+    child.kill()
+    problem = 'cannot list backup archive'
   }
+  if (!(await closed)) throw corruptBackup('cannot list backup archive')
+  if (problem) throw corruptBackup(problem)
 }
 
-function archiveFiles(dir, rel = '') {
-  const files = []
-  for (const name of fs.readdirSync(path.join(dir, rel))) {
-    const key = rel ? `${rel}/${name}` : name
-    const st = fs.lstatSync(path.join(dir, key))
-    if (st.isDirectory()) files.push(...archiveFiles(dir, key))
-    else if (st.isFile() && allowedArchiveFile(key)) files.push(key)
+// Keep the separate portable tar name and type checks, streaming each listing to EOF.
+async function validateArchiveEntries(file) {
+  await checkTarListing(file, '-tvzf', (line) =>
+    ['-', 'd'].includes(line[0]) ? null : 'backup contains a link or special file',
+  )
+  await checkTarListing(file, '-tzf', (raw) => {
+    const name = raw.replace(/^\.\//, '').replace(/\/$/, '')
+    if (!name || name === '.') return null
+    if (name.includes('\\') || name.split('/').some((part) => !part || part === '.' || part === '..')) {
+      return 'backup contains an unsafe path'
+    }
+    if (raw.endsWith('/') && (['db', 'vms', 'config'].includes(name) || /^vms\/[A-Za-z0-9_-]+$/.test(name))) return null
+    return allowedArchiveFile(name) ? null : 'backup contains an unsupported path'
+  })
+}
+
+function* archiveFiles(dir, rel = '') {
+  for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+    const key = rel ? `${rel}/${entry.name}` : entry.name
+    if (entry.isDirectory()) yield* archiveFiles(dir, key)
+    else if (entry.isFile() && allowedArchiveFile(key)) yield key
     else throw corruptBackup('backup contains an unsupported file')
   }
-  return files
 }
 
 // Reject linked or incompatible destination paths before replacing the DB.
@@ -110,8 +162,7 @@ function validateRestoreTarget(base, rel) {
   for (let i = -1; i < parts.length; i++) {
     if (i >= 0) current = path.join(current, parts[i])
     const st = fs.lstatSync(current, { throwIfNoEntry: false })
-    if (!st) continue
-    if (st.isSymbolicLink() || (i < parts.length - 1 ? !st.isDirectory() : !st.isFile())) {
+    if (st && !(i < parts.length - 1 ? st.isDirectory() : st.isFile())) {
       throw corruptBackup('restore destination is linked or has an incompatible type')
     }
   }
@@ -121,6 +172,79 @@ export const DEFAULT_SCHEDULE = {
   enabled: true,
   interval_hours: 24,
   retention: 7,
+}
+
+export async function waitForBackupWorker(worker, operation) {
+  let reply, fault
+  worker.once('message', (message) => {
+    reply = message
+  })
+  worker.once('error', (error) => {
+    fault = error
+  })
+  const code = await new Promise((resolve) => worker.once('exit', resolve))
+  if (reply?.ok === false) {
+    const message =
+      reply.error?.message || (operation === 'restore' ? 'PostgreSQL restore failed' : operation + ' failed')
+    throw Object.assign(new Error(message), { code: reply.error?.code || operation + '_failed' })
+  }
+  if (fault) throw fault
+  if (code !== 0)
+    throw Object.assign(new Error(`${operation} worker exited with code ${code}`), { code: operation + '_aborted' })
+  if (reply?.ok && operation === 'restore') return
+  if (!reply?.ok || !reply.rec) throw new Error(operation + ' worker exited without a result')
+  return reply.rec
+}
+
+// The caller marks a name only after a successful insert. A failed known
+// record can be retried by a later receipt or by the file on disk.
+function recoveryPlan(dir, known) {
+  let files = [],
+    listingError
+  try {
+    files = fs.readdirSync(dir).filter((name) => /^kin-backup-.*\.(tar\.gz|db\.gz|pgdump|pg\.ndjson\.gz)$/.test(name))
+  } catch (error) {
+    if (error.code !== 'ENOENT') listingError = error
+  }
+  const saved = Array.from(known).filter((rec) => rec?.file_name && rec.file_path)
+  function* pending(existing) {
+    for (const record of saved) {
+      if (!existing.has(record.file_name) && fs.existsSync(record.file_path)) yield { record }
+    }
+    if (listingError) throw listingError
+    for (const name of files) {
+      if (existing.has(name)) continue
+      const file = path.join(dir, name)
+      try {
+        const stat = fs.statSync(file, { bigint: true })
+        // BigIntStats preserves nanoseconds but truncates mtime when converting
+        // to Date. Keep the original Stats rounding for the ledger timestamp.
+        if (stat.isFile()) yield { file, stat, created: fs.statSync(file).mtime }
+      } catch {}
+    }
+  }
+  return { names: [...files, ...saved.map((rec) => rec.file_name)], pending }
+}
+
+function importedArchive({ file, stat, created }, sha256) {
+  // A concurrent replacement must not receive the old file's digest.
+  const after = fs.statSync(file, { bigint: true })
+  if (['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].some((key) => after[key] !== stat[key]))
+    throw new Error('archive changed while hashing')
+  return {
+    id: 'bak_' + crypto.randomBytes(6).toString('hex'),
+    created_at: created.toISOString(),
+    kind: 'imported',
+    status: 'ok',
+    file_path: file,
+    file_name: path.basename(file),
+    size_bytes: Number(stat.size),
+    sha256,
+    db_bytes: null,
+    includes: null,
+    error: null,
+    note: 're-registered from disk after restore',
+  }
 }
 
 /** SIGTERM the tar processes this process spawned (Linux /proc; no-op elsewhere). Returns how many. */
@@ -145,6 +269,45 @@ export function killChildArchivers({ pid = process.pid, proc = '/proc' } = {}) {
     } catch {}
   }
   return n
+}
+
+function effectiveSchedule(stored) {
+  const cfg = { ...DEFAULT_SCHEDULE, ...(stored || {}) }
+  if (process.env.KIN_BACKUP_DISABLED === '1') cfg.enabled = false
+  if (process.env.KIN_BACKUP_INTERVAL_HOURS) {
+    const n = Number(process.env.KIN_BACKUP_INTERVAL_HOURS)
+    if (Number.isFinite(n) && n > 0) cfg.interval_hours = n
+  }
+  if (process.env.KIN_BACKUP_RETENTION) {
+    const n = Number(process.env.KIN_BACKUP_RETENTION)
+    if (Number.isFinite(n) && n > 0) cfg.retention = n
+  }
+  return cfg
+}
+
+function patchSchedule(stored, patch) {
+  const cur = { ...DEFAULT_SCHEDULE, ...(stored || {}) }
+  if (patch.enabled != null) cur.enabled = !!patch.enabled
+  if (patch.interval_hours != null) {
+    const n = Number(patch.interval_hours)
+    if (!Number.isFinite(n) || n < 1 || n > 24 * 30) {
+      throw Object.assign(new Error('interval_hours must be 1..720'), { code: 'invalid_interval' })
+    }
+    cur.interval_hours = n
+  }
+  if (patch.retention != null) {
+    const n = Math.floor(Number(patch.retention))
+    if (!Number.isFinite(n) || n < 1 || n > 100) {
+      throw Object.assign(new Error('retention must be 1..100'), { code: 'invalid_retention' })
+    }
+    cur.retention = n
+  }
+  return cur
+}
+
+// No successful recovery point means the schedule is already due.
+function backupDueAt(config, lastAt) {
+  return lastAt == null ? -Infinity : Date.parse(lastAt) + config.interval_hours * 3600_000
 }
 
 export class BackupService {
@@ -181,10 +344,14 @@ export class BackupService {
   }
 
   _repo() {
-    return new BackupRepo(getDb())
+    const db = getDb()
+    if (this._backupRepo?.db !== db) this._backupRepo = new BackupRepo(db)
+    return this._backupRepo
   }
   _settings() {
-    return new SettingsRepo(getDb())
+    const db = getDb()
+    if (this._settingsRepo?.db !== db) this._settingsRepo = new SettingsRepo(db)
+    return this._settingsRepo
   }
 
   /** Staging dir on the data volume — the DB snapshot can be several GB. */
@@ -205,89 +372,37 @@ export class BackupService {
   // ---------- schedule config ----------
 
   getSchedule() {
-    let cfg = { ...DEFAULT_SCHEDULE, ...(this._settings().get(SCHEDULE_KEY, {}) || {}) }
-    if (process.env.KIN_BACKUP_DISABLED === '1') cfg.enabled = false
-    if (process.env.KIN_BACKUP_INTERVAL_HOURS) {
-      const n = Number(process.env.KIN_BACKUP_INTERVAL_HOURS)
-      if (Number.isFinite(n) && n > 0) cfg.interval_hours = n
-    }
-    if (process.env.KIN_BACKUP_RETENTION) {
-      const n = Number(process.env.KIN_BACKUP_RETENTION)
-      if (Number.isFinite(n) && n > 0) cfg.retention = n
-    }
-    return cfg
+    return effectiveSchedule(this._settings().get(SCHEDULE_KEY, {}))
   }
 
   updateSchedule(patch = {}) {
-    const cur = { ...DEFAULT_SCHEDULE, ...(this._settings().get(SCHEDULE_KEY, {}) || {}) }
-    if (patch.enabled != null) cur.enabled = !!patch.enabled
-    if (patch.interval_hours != null) {
-      const n = Number(patch.interval_hours)
-      if (!Number.isFinite(n) || n < 1 || n > 24 * 30) {
-        throw Object.assign(new Error('interval_hours must be 1..720'), { code: 'invalid_interval' })
-      }
-      cur.interval_hours = n
-    }
-    if (patch.retention != null) {
-      const n = Math.floor(Number(patch.retention))
-      if (!Number.isFinite(n) || n < 1 || n > 100) {
-        throw Object.assign(new Error('retention must be 1..100'), { code: 'invalid_retention' })
-      }
-      cur.retention = n
-    }
-    this._settings().set(SCHEDULE_KEY, cur)
+    const settings = this._settings()
+    settings.set(SCHEDULE_KEY, patchSchedule(settings.get(SCHEDULE_KEY, {}), patch))
     return this.getSchedule()
   }
 
-  nextAutoAt() {
-    const cfg = this.getSchedule()
-    if (!cfg.enabled) return null
-    const last = this._repo().lastSuccessful({})
-    const base = last ? Date.parse(last.created_at) : 0
-    return new Date(Math.max(Date.now(), base + cfg.interval_hours * 3600_000)).toISOString()
+  nextAutoAt(config = this.getSchedule()) {
+    if (!config.enabled) return null
+    const due = backupDueAt(config, this._repo().lastSuccessfulAt())
+    return new Date(Math.max(Date.now(), due)).toISOString()
   }
 
   async getScheduleAsync() {
-    let cfg = { ...DEFAULT_SCHEDULE, ...((await this._settings().getAsync(SCHEDULE_KEY, {})) || {}) }
-    if (process.env.KIN_BACKUP_DISABLED === '1') cfg.enabled = false
-    if (process.env.KIN_BACKUP_INTERVAL_HOURS) {
-      const n = Number(process.env.KIN_BACKUP_INTERVAL_HOURS)
-      if (Number.isFinite(n) && n > 0) cfg.interval_hours = n
-    }
-    if (process.env.KIN_BACKUP_RETENTION) {
-      const n = Number(process.env.KIN_BACKUP_RETENTION)
-      if (Number.isFinite(n) && n > 0) cfg.retention = n
-    }
-    return cfg
+    return effectiveSchedule(await this._settings().getAsync(SCHEDULE_KEY, {}))
   }
 
   async updateScheduleAsync(patch = {}) {
-    const cur = { ...DEFAULT_SCHEDULE, ...((await this._settings().getAsync(SCHEDULE_KEY, {})) || {}) }
-    if (patch.enabled != null) cur.enabled = !!patch.enabled
-    if (patch.interval_hours != null) {
-      const n = Number(patch.interval_hours)
-      if (!Number.isFinite(n) || n < 1 || n > 24 * 30) {
-        throw Object.assign(new Error('interval_hours must be 1..720'), { code: 'invalid_interval' })
-      }
-      cur.interval_hours = n
-    }
-    if (patch.retention != null) {
-      const n = Math.floor(Number(patch.retention))
-      if (!Number.isFinite(n) || n < 1 || n > 100) {
-        throw Object.assign(new Error('retention must be 1..100'), { code: 'invalid_retention' })
-      }
-      cur.retention = n
-    }
-    await this._settings().setAsync(SCHEDULE_KEY, cur)
+    const settings = this._settings()
+    const stored = await settings.getAsync(SCHEDULE_KEY, {})
+    await settings.setAsync(SCHEDULE_KEY, patchSchedule(stored, patch))
     return this.getScheduleAsync()
   }
 
-  async nextAutoAtAsync() {
-    const cfg = await this.getScheduleAsync()
-    if (!cfg.enabled) return null
-    const last = await this._repo().lastSuccessfulAsync({})
-    const base = last ? Date.parse(last.created_at) : 0
-    return new Date(Math.max(Date.now(), base + cfg.interval_hours * 3600_000)).toISOString()
+  async nextAutoAtAsync(config) {
+    config ??= await this.getScheduleAsync()
+    if (!config.enabled) return null
+    const due = backupDueAt(config, await this._repo().lastSuccessfulAtAsync())
+    return new Date(Math.max(Date.now(), due)).toISOString()
   }
 
   // ---------- create ----------
@@ -306,17 +421,22 @@ export class BackupService {
       throw Object.assign(new Error('restore already in progress'), { code: 'restore_in_progress' })
     }
     if (this._running) throw Object.assign(new Error('backup already in progress'), { code: 'backup_in_progress' })
-    this._running = true
     const id = 'bak_' + crypto.randomBytes(6).toString('hex')
-    const createdAt = new Date().toISOString()
+    // Jobs are serialized here. Keep their ledger order through a wall-clock
+    // step backwards, without letting imported timestamps advance the clock.
+    const started = Math.max(Date.now(), (this._lastBackupMs ?? -Infinity) + 1)
+    const createdAt = new Date(started).toISOString()
+    this._running = true
     try {
-      return await this._runBackupWorker({
+      const record = await this._runBackupWorker({
         id,
         createdAt,
         kind,
         note,
         retention: (await this.getScheduleAsync()).retention,
       })
+      this._lastBackupMs = started
+      return record
     } catch (e) {
       // The worker records its own failure; this covers the cases where it never
       // got that far (module error, OOM, kill) so the panel still shows the job.
@@ -396,50 +516,23 @@ export class BackupService {
     return removed
   }
 
+  async _runWorker(operation, workerData) {
+    const worker = new Worker(new URL('./backup-worker.mjs', import.meta.url), { workerData })
+    if (operation === 'backup') this._worker = worker
+    try {
+      return await waitForBackupWorker(worker, operation)
+    } finally {
+      if (this._worker === worker) this._worker = null
+    }
+  }
+
   _runBackupWorker(job) {
-    return new Promise((resolve, reject) => {
-      const worker = new Worker(new URL('./backup-worker.mjs', import.meta.url), {
-        workerData: {
-          engine: 'postgres',
-          pgConnectionString: buildPgConnectionString(getPgConfig()),
-          dataDir: this.dataDir,
-          ctx: {
-            projectRoot: this.projectRoot,
-            configDir: this.configDir,
-            backupDir: this.backupDir,
-            tmpDir: this.tmpDir,
-          },
-          job,
-        },
-      })
-      this._worker = worker
-      let settled = false
-      let result = null
-      const finish = (fn, arg) => {
-        if (settled) return
-        settled = true
-        fn(arg)
-      }
-      worker.once('message', (msg) => {
-        if (msg && msg.ok) {
-          result = msg.rec
-          return
-        }
-        finish(
-          reject,
-          Object.assign(new Error((msg && msg.error && msg.error.message) || 'backup failed'), {
-            code: (msg && msg.error && msg.error.code) || 'backup_failed',
-          }),
-        )
-      })
-      worker.once('error', (e) => finish(reject, e))
-      worker.once('exit', (code) => {
-        if (this._worker === worker) this._worker = null
-        if (code !== 0)
-          finish(reject, Object.assign(new Error(`backup worker exited with code ${code}`), { code: 'backup_aborted' }))
-        else if (result) finish(resolve, result)
-        else finish(reject, new Error('backup worker exited without a result'))
-      })
+    return this._runWorker('backup', {
+      engine: 'postgres',
+      pgConnectionString: buildPgConnectionString(getPgConfig()),
+      dataDir: this.dataDir,
+      ctx: { projectRoot: this.projectRoot, configDir: this.configDir, backupDir: this.backupDir, tmpDir: this.tmpDir },
+      job,
     })
   }
 
@@ -495,83 +588,76 @@ export class BackupService {
    * needed, verify inner snapshot checksums against manifest.json, and check
    * `pg_restore` availability for `.pgdump` snapshots.
    */
-  async _prepareRestoreArchive(rec) {
+  async _prepareRestoreArchive(rec, tmp) {
     const fileName = rec.file_name || path.basename(rec.file_path)
-    const declaredEngine = rec.includes?.engine
-
-    if (declaredEngine && declaredEngine !== 'postgres') {
-      throw Object.assign(
-        new Error(`backup engine (${declaredEngine}) is incompatible with current database (postgres)`),
-        { code: 'backup_incompatible' },
-      )
+    const bundle = fileName.endsWith('.tar.gz')
+    const suffix = ['.pgdump', '.pg.ndjson.gz'].find((ext) => fileName.endsWith(ext))
+    if (!bundle && (!suffix || (rec.includes?.engine && rec.includes.engine !== 'postgres'))) {
+      throw Object.assign(new Error(`unsupported backup format for PostgreSQL: ${fileName}`), {
+        code: 'backup_incompatible',
+      })
     }
 
-    if (fileName.endsWith('.tar.gz')) {
-      const tmp = this._mkdtemp('kin-restore-')
+    // Hash and restore the same private file, including after safety-backup retention.
+    const selected = path.join(tmp, bundle ? 'selected.tar.gz' : 'kin' + suffix)
+    await fs.promises.copyFile(rec.file_path, selected, fs.constants.COPYFILE_FICLONE)
+    await fs.promises.chmod(selected, 0o600)
+    if (rec.sha256 && (await archiveDigest(selected)) !== rec.sha256)
+      throw corruptBackup('backup archive sha256 mismatch')
+    let dbFile = selected
+    const vmFiles = new Map()
+    if (bundle) {
+      await validateArchiveEntries(selected)
+      await extractTar('tar', ['-xzf', selected, '-C', tmp], { windowsHide: true })
+      await fs.promises.unlink(selected)
+      let manifest
       try {
-        const r = spawnSync('tar', ['-xzf', rec.file_path, '-C', tmp], { stdio: 'pipe' })
-        if (r.status !== 0) {
-          const msg = `tar extract failed: ${String(r.stderr || r.error?.message || '').slice(0, 300)}`
-          throw r.error?.code === 'ENOENT' ? new Error(msg) : Object.assign(new Error(msg), { code: 'backup_corrupt' })
-        }
-        let manifest = null
-        try {
-          manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'manifest.json'), 'utf8'))
-        } catch {}
-        if (manifest?.engine && manifest.engine !== 'postgres') {
-          throw Object.assign(
-            new Error(`backup engine (${manifest.engine}) is incompatible with current database (postgres)`),
-            { code: 'backup_incompatible' },
-          )
-        }
-
-        const pgDumpFile = path.join(tmp, 'db', 'kin.pgdump')
-        const pgJsonFile = path.join(tmp, 'db', 'kin.pg.ndjson.gz')
-        if (fs.existsSync(pgDumpFile)) {
-          if (manifest?.sha256s?.['db/kin.pgdump'] && sha256File(pgDumpFile) !== manifest.sha256s['db/kin.pgdump']) {
-            throw Object.assign(new Error('pg dump sha256 mismatch inside archive'), { code: 'backup_corrupt' })
-          }
-          if (!(await this._pgRestoreAvailable())) {
-            throw Object.assign(new Error('pg_restore binary is required to restore custom PostgreSQL dumps'), {
-              code: 'pg_restore_missing',
-            })
-          }
-          return { tmp, dbFile: pgDumpFile }
-        }
-        if (fs.existsSync(pgJsonFile)) {
-          if (
-            manifest?.sha256s?.['db/kin.pg.ndjson.gz'] &&
-            sha256File(pgJsonFile) !== manifest.sha256s['db/kin.pg.ndjson.gz']
-          ) {
-            throw Object.assign(new Error('pg snapshot sha256 mismatch inside archive'), { code: 'backup_corrupt' })
-          }
-          return { tmp, dbFile: pgJsonFile }
-        }
-        throw Object.assign(new Error('no PostgreSQL snapshot inside backup archive'), {
+        manifest = JSON.parse(await fs.promises.readFile(path.join(tmp, 'manifest.json'), 'utf8'))
+      } catch {
+        throw corruptBackup('backup manifest is missing or invalid')
+      }
+      const snapshot = manifest?.format === 'pg_dump_custom' ? 'db/kin.pgdump' : 'db/kin.pg.ndjson.gz'
+      if (manifest?.version !== 2 || !manifest.sha256s?.[snapshot]) throw corruptBackup('invalid backup manifest')
+      if (
+        (manifest.engine && manifest.engine !== 'postgres') ||
+        (rec.includes?.engine && rec.includes.engine !== 'postgres')
+      ) {
+        throw Object.assign(new Error('backup database engine differs from the live database'), {
           code: 'backup_incompatible',
         })
-      } catch (err) {
-        try {
-          fs.rmSync(tmp, { recursive: true, force: true })
-        } catch {}
-        throw err
       }
-    }
-
-    if (fileName.endsWith('.pgdump')) {
-      if (!(await this._pgRestoreAvailable())) {
-        throw Object.assign(new Error('pg_restore binary is required to restore custom PostgreSQL dumps'), {
-          code: 'pg_restore_missing',
-        })
+      dbFile = path.join(tmp, snapshot)
+      const remaining = new Set(Object.keys(manifest.sha256s))
+      let checkedFiles = 0
+      for (const key of archiveFiles(tmp)) {
+        if (++checkedFiles % 32 === 0) await yieldToLoop()
+        if (key === 'manifest.json' && !remaining.has(key)) continue
+        const file = path.join(tmp, key)
+        if (!remaining.delete(key) || (await archiveDigest(file)) !== manifest.sha256s[key])
+          throw corruptBackup('file sha256 mismatch inside backup archive')
+        if (key.startsWith('vms/') && this.projectRoot) {
+          validateRestoreTarget(this.projectRoot, key)
+          let record = null
+          if (path.posix.basename(key) === SIWC_CREDENTIAL_FILE) {
+            try {
+              record = JSON.parse(await fs.promises.readFile(file, 'utf8'))
+              if (typeof record?.host_id !== 'string') throw new Error('missing host ID')
+            } catch {
+              throw corruptBackup('invalid SIWC credential record')
+            }
+          }
+          vmFiles.set(key, record)
+        }
+        if (key.startsWith('config/') && this.configDir) validateRestoreTarget(this.configDir, key.slice(7))
       }
-      return { tmp: null, dbFile: rec.file_path }
+      if (remaining.size) throw corruptBackup('file sha256 mismatch inside backup archive')
     }
-    if (fileName.endsWith('.pg.ndjson.gz')) {
-      return { tmp: null, dbFile: rec.file_path }
+    if (dbFile.endsWith('.pgdump') && !(await this._pgRestoreAvailable())) {
+      throw Object.assign(new Error('pg_restore binary is required to restore custom PostgreSQL dumps'), {
+        code: 'pg_restore_missing',
+      })
     }
-    throw Object.assign(new Error(`unsupported backup format for PostgreSQL: ${fileName}`), {
-      code: 'backup_incompatible',
-    })
+    return { dbFile, vmFiles }
   }
 
   /**
@@ -589,72 +675,14 @@ export class BackupService {
     }
     if (this.isRestoring) throw Object.assign(new Error('restore already in progress'), { code: 'restore_in_progress' })
     if (this._running) throw Object.assign(new Error('backup already in progress'), { code: 'backup_in_progress' })
-    // integrity: archive checksum must match the record
-    const actual = sha256File(rec.file_path)
-    if (rec.sha256 && actual !== rec.sha256) {
-      throw Object.assign(new Error('backup archive sha256 mismatch'), { code: 'backup_corrupt' })
-    }
-
     this.isRestoring = true
-    await notifyRustGatewayRestoring(true)
     let tmp = null
     let databaseClosed = false
     let completed = false
     try {
-      let dbFile
-      let manifest = null
-      let files = []
-      const siwcRecords = new Map()
-      if ((rec.file_name || path.basename(rec.file_path)).endsWith('.tar.gz')) {
-        validateArchiveEntries(rec.file_path)
-        tmp = this._mkdtemp('kin-restore-')
-        const r = spawnSync('tar', ['-xzf', rec.file_path, '-C', tmp], { stdio: 'pipe' })
-        if (r.status !== 0) throw new Error(`tar extract failed: ${String(r.stderr || '').slice(0, 300)}`)
-        try {
-          manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'manifest.json'), 'utf8'))
-        } catch {
-          throw corruptBackup('backup manifest is missing or invalid')
-        }
-        if (manifest?.version !== 2) throw corruptBackup('invalid backup manifest')
-        const snapshotPath = manifest.format === 'pg_dump_custom' ? 'db/kin.pgdump' : 'db/kin.pg.ndjson.gz'
-        if (!manifest.sha256s?.[snapshotPath]) throw corruptBackup('invalid backup manifest')
-        dbFile = path.join(tmp, snapshotPath)
-        files = archiveFiles(tmp)
-        for (const key of new Set([
-          ...files.filter((name) => name !== 'manifest.json'),
-          ...Object.keys(manifest.sha256s),
-        ])) {
-          if (
-            !allowedArchiveFile(key) ||
-            !files.includes(key) ||
-            sha256File(path.join(tmp, key)) !== manifest.sha256s[key]
-          ) {
-            throw corruptBackup('file sha256 mismatch inside backup archive')
-          }
-          if (key.startsWith('vms/') && this.projectRoot) {
-            validateRestoreTarget(this.projectRoot, key)
-            if (path.posix.basename(key) === SIWC_CREDENTIAL_FILE) {
-              try {
-                const record = JSON.parse(fs.readFileSync(path.join(tmp, key), 'utf8'))
-                if (typeof record?.host_id !== 'string') throw new Error('missing host ID')
-                siwcRecords.set(key, record)
-              } catch {
-                throw corruptBackup('invalid SIWC credential record')
-              }
-            }
-          }
-          if (key.startsWith('config/') && this.configDir) validateRestoreTarget(this.configDir, key.slice(7))
-        }
-        if (snapshotPath.endsWith('.pgdump') && !(await this._pgRestoreAvailable())) {
-          throw Object.assign(new Error('pg_restore binary is required to restore custom PostgreSQL dumps'), {
-            code: 'pg_restore_missing',
-          })
-        }
-      } else {
-        const prepared = await this._prepareRestoreArchive(rec)
-        tmp = prepared.tmp
-        dbFile = prepared.dbFile
-      }
+      await notifyRustGatewayRestoring(true)
+      tmp = this._mkdtemp('kin-restore-')
+      const { dbFile, vmFiles } = await this._prepareRestoreArchive(rec, tmp)
 
       const pre = await this.createBackup({ kind: 'pre_restore', note: `before restore of ${rec.id}` })
 
@@ -676,10 +704,9 @@ export class BackupService {
             } catch {}
           }
         }
-        for (const key of files.filter((name) => name.startsWith('vms/'))) {
+        for (const [key, saved] of vmFiles) {
           const dest = path.join(this.projectRoot, key)
           fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 })
-          const saved = siwcRecords.get(key)
           if (saved) {
             const current = fs.existsSync(dest) ? JSON.parse(fs.readFileSync(dest, 'utf8')) : null
             // Keep the newer local record, including an explicit local unbind.
@@ -744,11 +771,10 @@ export class BackupService {
       // stores. Keep protocol traffic paused until the operator recovers and
       // restarts, instead of serving against a partially restored state.
       this.isRestoring = databaseClosed && !completed
-      if (!this.isRestoring) await notifyRustGatewayRestoring(false)
-      if (tmp) {
-        try {
-          fs.rmSync(tmp, { recursive: true, force: true })
-        } catch {}
+      try {
+        if (!this.isRestoring) await notifyRustGatewayRestoring(false)
+      } finally {
+        if (tmp) await fs.promises.rm(tmp, { recursive: true }).catch(() => {})
       }
     }
   }
@@ -756,42 +782,7 @@ export class BackupService {
   async _restorePostgresSnapshot(dbFile) {
     const pgConnectionString = buildPgConnectionString(getPgConfig())
     if (!pgConnectionString) throw new Error('PostgreSQL connection configuration unavailable for restore')
-    return await new Promise((resolve, reject) => {
-      const worker = new Worker(new URL('./backup-worker.mjs', import.meta.url), {
-        workerData: {
-          op: 'pg_restore',
-          engine: 'postgres',
-          pgConnectionString,
-          dbFile,
-        },
-      })
-      let settled = false
-      const finish = (fn, arg) => {
-        if (settled) return
-        settled = true
-        fn(arg)
-      }
-      worker.once('message', (msg) => {
-        if (msg && msg.ok) return finish(resolve)
-        finish(
-          reject,
-          Object.assign(new Error((msg && msg.error && msg.error.message) || 'PostgreSQL restore failed'), {
-            code: (msg && msg.error && msg.error.code) || 'restore_failed',
-          }),
-        )
-      })
-      worker.once('error', (e) => finish(reject, e))
-      worker.once('exit', (code) => {
-        if (code !== 0) {
-          finish(
-            reject,
-            Object.assign(new Error(`restore worker exited with code ${code}`), { code: 'restore_aborted' }),
-          )
-        } else {
-          finish(reject, new Error('restore worker exited without a result'))
-        }
-      })
-    })
+    return this._runWorker('restore', { op: 'pg_restore', engine: 'postgres', pgConnectionString, dbFile })
   }
 
   /**
@@ -801,72 +792,41 @@ export class BackupService {
    */
   _registerOrphanArchives(known = []) {
     const repo = this._repo()
-    const existing = new Set(repo.list({ limit: 500 }).map((r) => r.file_name))
-    for (const rec of known) {
-      if (rec?.file_name && !existing.has(rec.file_name) && rec.file_path && fs.existsSync(rec.file_path)) {
-        try {
-          repo.insert(rec)
-          existing.add(rec.file_name)
-        } catch {}
-      }
-    }
-    if (!fs.existsSync(this.backupDir)) return
-    for (const f of fs.readdirSync(this.backupDir)) {
-      if (!/^kin-backup-.*\.(tar\.gz|db\.gz|pgdump|pg\.ndjson\.gz)$/.test(f) || existing.has(f)) continue
-      const fp = path.join(this.backupDir, f)
+    const plan = recoveryPlan(this.backupDir, known)
+    const existing = repo.archiveNames(plan.names)
+    for (const entry of plan.pending(existing)) {
       try {
-        const st = fs.statSync(fp)
-        repo.insert({
-          id: 'bak_' + crypto.randomBytes(6).toString('hex'),
-          created_at: st.mtime.toISOString(),
-          kind: 'imported',
-          status: 'ok',
-          file_path: fp,
-          file_name: f,
-          size_bytes: st.size,
-          sha256: sha256File(fp),
-          db_bytes: null,
-          includes: null,
-          error: null,
-          note: 're-registered from disk after restore',
-        })
-        existing.add(f)
+        const row = entry.record || importedArchive(entry, sha256File(entry.file))
+        repo.insert(row)
+        existing.add(row.file_name)
       } catch {}
     }
   }
 
   async _registerOrphanArchivesAsync(known = []) {
     const repo = this._repo()
-    const existing = new Set((await repo.listAsync({ limit: 500 })).map((r) => r.file_name))
-    for (const rec of known) {
-      if (rec?.file_name && !existing.has(rec.file_name) && rec.file_path && fs.existsSync(rec.file_path)) {
-        try {
-          await repo.insertAsync(rec)
-          existing.add(rec.file_name)
-        } catch {}
-      }
-    }
-    if (!fs.existsSync(this.backupDir)) return
-    for (const f of fs.readdirSync(this.backupDir)) {
-      if (!/^kin-backup-.*\.(tar\.gz|db\.gz|pgdump|pg\.ndjson\.gz)$/.test(f) || existing.has(f)) continue
-      const fp = path.join(this.backupDir, f)
+    const plan = recoveryPlan(this.backupDir, known)
+    const existing = await repo.archiveNamesAsync(plan.names)
+    const buffers = []
+    let scratch,
+      smallFiles = 0
+    for (const entry of plan.pending(existing)) {
       try {
-        const st = fs.statSync(fp)
-        await repo.insertAsync({
-          id: 'bak_' + crypto.randomBytes(6).toString('hex'),
-          created_at: st.mtime.toISOString(),
-          kind: 'imported',
-          status: 'ok',
-          file_path: fp,
-          file_name: f,
-          size_bytes: st.size,
-          sha256: sha256File(fp),
-          db_bytes: null,
-          includes: null,
-          error: null,
-          note: 're-registered from disk after restore',
-        })
-        existing.add(f)
+        let row = entry.record
+        if (!row) {
+          const size = Number(entry.stat.size)
+          if (size <= SMALL_FILE) {
+            // One reusable block, bounded even if the file grows after stat.
+            if (++smallFiles % 8 === 0) await yieldToLoop()
+            scratch ??= Buffer.allocUnsafe(SMALL_FILE)
+            const { digest } = readFileDigest(entry.file, { scratch, expectedSize: size })
+            row = importedArchive(entry, digest)
+          } else {
+            row = importedArchive(entry, await archiveDigest(entry.file, size, buffers))
+          }
+        }
+        await repo.insertAsync(row)
+        existing.add(row.file_name)
       } catch {}
     }
   }
@@ -896,17 +856,14 @@ export class BackupService {
   shouldRunScheduled(now = Date.now()) {
     const cfg = this.getSchedule()
     if (!cfg.enabled || this._running || this.isRestoring) return false
-    const last = this._repo().lastSuccessful({})
-    if (!last) return true
-    return now - Date.parse(last.created_at) >= cfg.interval_hours * 3600_000
+    return now >= backupDueAt(cfg, this._repo().lastSuccessfulAt())
   }
 
   async shouldRunScheduledAsync(now = Date.now()) {
     const cfg = await this.getScheduleAsync()
     if (!cfg.enabled || this._running || this.isRestoring) return false
-    const last = await this._repo().lastSuccessfulAsync({})
-    if (!last) return true
-    return now - Date.parse(last.created_at) >= cfg.interval_hours * 3600_000
+    const last = await this._repo().lastSuccessfulAtAsync()
+    return !this._running && !this.isRestoring && now >= backupDueAt(cfg, last)
   }
 
   stopScheduler() {

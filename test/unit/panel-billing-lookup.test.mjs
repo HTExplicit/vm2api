@@ -1,4 +1,5 @@
 import test from 'node:test'
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -436,4 +437,49 @@ test('UsageLogsRepo.billingStatsAsync schedules detached singleflight backfillMi
   releaseBackfill()
   assert.equal(await p1, 0)
   assert.equal(repo._billingBackfillInflight, null)
+})
+
+test('0ee0bc20b4 dashboard statistics isolate each asynchronous error without synchronous reads', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dashboard-property-'))
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  const modes = ['ok', 'null', 'throw', 'reject']
+  const values = {
+    totals: { requests: 7 },
+    windowStats: { requests: 3 },
+    billingStats: { accounts: [], total: { total_cost: 12 } },
+  }
+  // Exhaust the failure matrix. Each statistic has its own success marker and call count.
+  const examples = modes.flatMap((a) => modes.flatMap((b) => modes.map((c) => [a, b, c, true])))
+  const mode = fc.constantFrom(...modes)
+  await fc.assert(
+    fc.asyncProperty(mode, mode, mode, fc.boolean(), async (totals, windowStats, billingStats, bypass) => {
+      const scenario = { totals, windowStats, billingStats }
+      const calls = []
+      const requestLog = {}
+      for (const [name, mode] of Object.entries(scenario)) {
+        requestLog[name] = () => calls.push(name + 'Sync')
+        requestLog[name + 'Async'] = (options) => {
+          calls.push(options?.bypass === bypass ? name : name + 'WrongBypass')
+          if (mode === 'throw') throw new Error(name)
+          if (mode === 'reject') return Promise.reject(new Error(name))
+          return Promise.resolve(mode === 'ok' ? structuredClone(values[name]) : null)
+        }
+      }
+      const { data } = await buildDashboard({
+        cfg: { paths: { project: root }, rewrite: {} },
+        accountQuota: { snapshot: () => ({ accounts: [] }) },
+        stickyRouter: { stats: () => ({}) },
+        routingConfig: {},
+        bypass,
+        stats: {},
+        requestLog,
+      })
+      const label = JSON.stringify(scenario)
+      assert.deepEqual(calls.sort(), Object.keys(values).sort(), label)
+      assert.deepEqual(data.db_totals, totals === 'ok' ? values.totals : null, label)
+      assert.deepEqual(data.ops, windowStats === 'ok' ? values.windowStats : null, label)
+      assert.equal(data.billing && data.billing.total.total_cost, billingStats === 'ok' ? 12 : null, label)
+    }),
+    { seed: 1251708, numRuns: 96, examples },
+  )
 })

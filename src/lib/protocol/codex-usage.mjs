@@ -7,6 +7,7 @@
  * Normalization classifies windows by their actual positive `window_minutes`
  * (`300` -> `5h`, `1440` -> `24h`, `10080` -> `7d`, etc.) and ignores non-positive records.
  */
+import { isDeepStrictEqual } from 'node:util'
 
 function num(value) {
   if (value == null || value === '') return null
@@ -29,7 +30,10 @@ function int(value) {
  * decides which side is the 5h and which is the 7d window.
  */
 export function extraFromCodexHeaders(headers = {}, now = Date.now()) {
-  const h = lowerHeaders(headers)
+  return windowHeaders(lowerHeaders(headers), now)
+}
+
+function windowHeaders(h, now) {
   if (!h) return null
   const extra = {}
   let seen = false
@@ -146,7 +150,15 @@ export function normalizeCodexCredits(raw, now = Date.now()) {
 }
 
 export function codexCreditsFromHeaders(headers = {}, now = Date.now()) {
+  return creditHeaders(lowerHeaders(headers), now)
+}
+
+export function codexUsageHeaders(headers, now = Date.now()) {
   const h = lowerHeaders(headers)
+  return { extra: windowHeaders(h, now), credits: creditHeaders(h, now) }
+}
+
+function creditHeaders(h, now) {
   if (!h) return null
   return normalizeCodexCredits(
     {
@@ -201,31 +213,51 @@ function lowerHeaders(headers) {
   return out
 }
 
-function ownDefined(obj, key) {
-  return Object.hasOwn(obj, key) && obj[key] !== undefined
+function legacyWindowKeys(id) {
+  const prefix = 'codex_' + id + '_'
+  return { used: prefix + 'used_percent', after: prefix + 'reset_after_seconds', minutes: prefix + 'window_minutes', at: prefix + 'reset_at' }
+}
+
+const shortWindow = legacyWindowKeys('5h')
+const longWindow = legacyWindowKeys('7d')
+const primaryWindow = legacyWindowKeys('primary')
+const secondaryWindow = legacyWindowKeys('secondary')
+
+function writeWindow(extra, keys, window) {
+  extra[keys.used] = window?.used_percent ?? null
+  extra[keys.at] = window?.reset_at ?? null
+  extra[keys.after] = window?.reset_after_seconds ?? null
+  extra[keys.minutes] = window?.window_minutes ?? null
 }
 
 export function extraToCodexSnapshot(extra = {}) {
-  if (!extra || typeof extra !== 'object') return emptySnapshot()
-  const primaryId = codexWindowIdFromMinutes(extra.codex_primary_window_minutes)
-  const secondaryId = codexWindowIdFromMinutes(extra.codex_secondary_window_minutes)
-  const primaryAlias = primaryId === '5h' || (!primaryId && secondaryId === '7d') ? '5h' : '7d'
-  const secondaryAlias = primaryAlias === '5h' ? '7d' : '5h'
-  const fields = (role, alias) => {
-    const value = (field) => {
-      const key = 'codex_' + role + '_' + field
-      return ownDefined(extra, key) ? extra[key] : extra['codex_' + alias + '_' + field]
-    }
-    return {
-      [role + '_used_percent']: num(value('used_percent')),
-      [role + '_reset_after_seconds']: int(value('reset_after_seconds')),
-      [role + '_window_minutes']: int(value('window_minutes')),
-      [role + '_reset_at']: value('reset_at') || null,
-    }
+  if (!extra || typeof extra !== 'object') extra = {}
+  const primary = int(extra.codex_primary_window_minutes)
+  const secondary = int(extra.codex_secondary_window_minutes)
+  const shortMinutes = int(extra.codex_5h_window_minutes) ?? 300
+  const longMinutes = int(extra.codex_7d_window_minutes) ?? 10080
+  const matching = minutes => {
+    if (!(minutes > 0)) return null
+    if (minutes === shortMinutes && (minutes !== longMinutes || minutes === 300)) return shortWindow
+    return minutes === longMinutes ? longWindow : null
   }
+  const p = matching(primary)
+  const s = matching(secondary)
+  // Untimed roles retain the legacy order unless the other role already owns that alias.
+  const primaryAlias = primary == null ? (s === longWindow ? shortWindow : longWindow) : p
+  const secondaryAlias = secondary == null ? (p === shortWindow ? longWindow : shortWindow) : s
+  const value = (key, aliasKey) => Object.hasOwn(extra, key) && extra[key] !== undefined
+    ? extra[key]
+    : aliasKey && extra[aliasKey]
   return {
-    ...fields('primary', primaryAlias),
-    ...fields('secondary', secondaryAlias),
+    primary_used_percent: num(value('codex_primary_used_percent', primaryAlias?.used)),
+    primary_reset_after_seconds: int(value('codex_primary_reset_after_seconds', primaryAlias?.after)),
+    primary_window_minutes: int(value('codex_primary_window_minutes', primaryAlias?.minutes)),
+    primary_reset_at: value('codex_primary_reset_at', primaryAlias?.at) || null,
+    secondary_used_percent: num(value('codex_secondary_used_percent', secondaryAlias?.used)),
+    secondary_reset_after_seconds: int(value('codex_secondary_reset_after_seconds', secondaryAlias?.after)),
+    secondary_window_minutes: int(value('codex_secondary_window_minutes', secondaryAlias?.minutes)),
+    secondary_reset_at: value('codex_secondary_reset_at', secondaryAlias?.at) || null,
     primary_over_secondary_percent: num(extra.codex_primary_over_secondary_percent),
     updated_at: extra.codex_usage_updated_at || extra.updated_at || null,
   }
@@ -267,21 +299,6 @@ export function codexUnifiedForUsageProbe(viewOrExtra = {}) {
   }
 }
 
-function emptySnapshot() {
-  return {
-    primary_used_percent: null,
-    primary_reset_after_seconds: null,
-    primary_window_minutes: null,
-    primary_reset_at: null,
-    secondary_used_percent: null,
-    secondary_reset_after_seconds: null,
-    secondary_window_minutes: null,
-    secondary_reset_at: null,
-    primary_over_secondary_percent: null,
-    updated_at: null,
-  }
-}
-
 export function codexWindowIdFromMinutes(minutes) {
   const mins = int(minutes)
   if (mins == null || mins <= 0) return null
@@ -293,68 +310,43 @@ export function codexWindowIdFromMinutes(minutes) {
   return `${mins}m`
 }
 
-function rawWindowSlot(snapshot, role) {
-  const minutes = int(snapshot[`${role}_window_minutes`])
-  const used = num(snapshot[`${role}_used_percent`])
-  const resetAfter = int(snapshot[`${role}_reset_after_seconds`])
-  const resetAt = snapshot[`${role}_reset_at`] || null
-  return {
-    role,
-    minutes,
-    used,
-    resetAfter,
-    resetAt,
-    hasData: used != null || resetAfter != null || resetAt != null,
-  }
+function quotaWindow(minutes, fallbackMinutes, percent, after, at) {
+  const used = num(percent)
+  const resetAfter = int(after)
+  const resetAt = at || null
+  if (minutes == null && used == null && resetAfter == null && resetAt == null) return null
+  const windowMinutes = minutes ?? fallbackMinutes
+  const id = codexWindowIdFromMinutes(windowMinutes)
+  if (!id) return null
+  return { id, label: id, used_percent: used, reset_at: resetAt, reset_after_seconds: resetAfter, window_minutes: windowMinutes }
 }
 
-/**
- * Extract valid rate-limit windows classified by actual duration.
- * Records with `window_minutes <= 0` are ignored instead of being bucketed
- * into `5h` or `7d`. Legacy snapshots without `window_minutes` keep the
- * historical fallback (`primary` -> `7d`, `secondary` -> `5h`) when populated.
- */
+/** Positive durations identify windows. An untimed role takes the unclaimed
+ * standard period. For equal durations prefer the first measured role. */
 export function extractCodexWindows(snapshot = {}) {
-  const slots = [rawWindowSlot(snapshot, 'primary'), rawWindowSlot(snapshot, 'secondary')]
-  const explicitIds = new Set(
-    slots.map((slot) => (slot.minutes != null && slot.minutes > 0 ? codexWindowIdFromMinutes(slot.minutes) : null)),
+  const primaryMinutes = int(snapshot.primary_window_minutes)
+  const secondaryMinutes = int(snapshot.secondary_window_minutes)
+  const primary = quotaWindow(
+    primaryMinutes, secondaryMinutes === 10080 ? 300 : 10080,
+    snapshot.primary_used_percent, snapshot.primary_reset_after_seconds, snapshot.primary_reset_at,
   )
-  const byId = new Map()
-  for (const slot of slots) {
-    if (slot.minutes != null && slot.minutes <= 0) continue
-    let id = null
-    let windowMinutes = slot.minutes
-    if (slot.minutes != null) {
-      id = codexWindowIdFromMinutes(slot.minutes)
-    } else if (slot.hasData) {
-      if (slot.role === 'primary') {
-        id = explicitIds.has('7d') && !explicitIds.has('5h') ? '5h' : '7d'
-      } else {
-        id = explicitIds.has('5h') && !explicitIds.has('7d') ? '7d' : '5h'
-      }
-      windowMinutes = id === '5h' ? 300 : 10080
-    } else {
-      continue
-    }
-    if (!id) continue
-    const entry = {
-      id,
-      label: id,
-      used_percent: slot.used,
-      reset_at: slot.resetAt,
-      reset_after_seconds: slot.resetAfter,
-      window_minutes: windowMinutes,
-    }
-    const prev = byId.get(id)
-    if (!prev || (prev.used_percent == null && entry.used_percent != null)) {
-      byId.set(id, entry)
-    }
+  const secondary = quotaWindow(
+    secondaryMinutes, primaryMinutes === 300 ? 10080 : 300,
+    snapshot.secondary_used_percent, snapshot.secondary_reset_after_seconds, snapshot.secondary_reset_at,
+  )
+  if (!primary) return secondary ? [secondary] : []
+  if (!secondary) return [primary]
+  if (primary.id === secondary.id) {
+    return [primary.used_percent == null && secondary.used_percent != null ? secondary : primary]
   }
-  return [...byId.values()].sort((a, b) => (a.window_minutes ?? Infinity) - (b.window_minutes ?? Infinity))
+  return primary.window_minutes < secondary.window_minutes ? [primary, secondary] : [secondary, primary]
 }
 
 export function normalizeCodexLimits(snapshot = {}) {
-  const windows = extractCodexWindows(snapshot)
+  return limitsFromWindows(extractCodexWindows(snapshot))
+}
+
+function limitsFromWindows(windows) {
   const w5 = windows.find((w) => w.id === '5h') || null
   const w7 = windows.find((w) => w.id === '7d') || null
   return {
@@ -425,29 +417,14 @@ export function buildCodexUsageView(extraOrSnapshot = {}, now = Date.now()) {
       ? input.snapshot
       : extraToCodexSnapshot(input)
   const extracted = extractCodexWindows(snapshot)
-  const limits = normalizeCodexLimits(snapshot)
+  const limits = limitsFromWindows(extracted)
   const quota = codexLimitsToQuota(limits, now)
   const hasNonStandardWindow = extracted.some((w) => w.id !== '5h' && w.id !== '7d')
   const windows = hasNonStandardWindow
     ? extracted
-    : [
-        {
-          id: '5h',
-          label: '5h',
-          used_percent: limits.used_5h_percent,
-          reset_at: limits.reset_5h_at,
-          reset_after_seconds: limits.reset_5h_seconds,
-          window_minutes: limits.window_5h_minutes,
-        },
-        {
-          id: '7d',
-          label: '7d',
-          used_percent: limits.used_7d_percent,
-          reset_at: limits.reset_7d_at,
-          reset_after_seconds: limits.reset_7d_seconds,
-          window_minutes: limits.window_7d_minutes,
-        },
-      ]
+    : ['5h', '7d'].map(id => extracted.find(window => window.id === id) ?? {
+        id, label: id, used_percent: null, reset_at: null, reset_after_seconds: null, window_minutes: null,
+      })
   return {
     snapshot,
     limits,
@@ -459,14 +436,10 @@ export function buildCodexUsageView(extraOrSnapshot = {}, now = Date.now()) {
 
 /** Keep the legacy aliases aligned with the merged, authoritative windows. */
 export function normalizeCodexExtra(extra = {}) {
-  const limits = normalizeCodexLimits(extraToCodexSnapshot(extra))
+  const windows = extractCodexWindows(extraToCodexSnapshot(extra))
   const merged = { ...extra }
-  for (const key of ['5h', '7d']) {
-    merged[`codex_${key}_used_percent`] = limits[`used_${key}_percent`]
-    merged[`codex_${key}_reset_after_seconds`] = limits[`reset_${key}_seconds`]
-    merged[`codex_${key}_window_minutes`] = limits[`window_${key}_minutes`]
-    merged[`codex_${key}_reset_at`] = limits[`reset_${key}_at`]
-  }
+  writeWindow(merged, shortWindow, windows.find(w => w.id === '5h'))
+  writeWindow(merged, longWindow, windows.find(w => w.id === '7d'))
   return merged
 }
 
@@ -474,35 +447,95 @@ function hasUsageSample(view) {
   return view?.windows?.some((window) => window.used_percent != null) === true
 }
 
+/** A role can acquire a different duration between responses. Omitted fields
+ * may follow the same period across roles, but never follow a retired period. */
+export function mergeCodexUsage(previous = {}, update = {}, at = update.codex_usage_updated_at) {
+  const extra = { ...previous, ...update }
+  const incoming = extraToCodexSnapshot(update)
+  // A normalized partial response contains all-null aliases for unreported
+  // periods. Older slot files may have their only observation in that alias.
+  if (Object.hasOwn(update, primaryWindow.used) || Object.hasOwn(update, secondaryWindow.used)) {
+    for (const alias of [shortWindow, longWindow]) {
+      if (update[alias.used] === null && update[alias.minutes] === null && update[alias.at] === null && update[alias.after] === null) {
+        for (const key of Object.values(alias)) extra[key] = previous[key]
+      }
+    }
+  }
+  let prior
+  for (const role of ['primary', 'secondary']) {
+    const minutesKey = `codex_${role}_window_minutes`
+    const minutes = int(update[minutesKey])
+    if (!(minutes > 0) || minutes === int(previous[minutesKey])) continue
+    prior ??= extractCodexWindows(extraToCodexSnapshot(previous))
+    const matching = prior.find(window => window.window_minutes === minutes)
+    for (const field of ['used_percent', 'reset_at', 'reset_after_seconds']) {
+      const key = `codex_${role}_${field}`
+      if (update[key] === undefined) extra[key] = incoming[`${role}_${field}`] ?? matching?.[field] ?? null
+    }
+  }
+  const sampledAt = at && extractCodexWindows(incoming).some(window => window.used_percent != null) ? at : null
+  if (!sampledAt && Object.hasOwn(update, 'codex_usage_updated_at')) {
+    if (Object.hasOwn(previous, 'codex_usage_updated_at')) extra.codex_usage_updated_at = previous.codex_usage_updated_at
+    else delete extra.codex_usage_updated_at
+  }
+  return { extra: normalizeCodexExtra(extra), sampledAt }
+}
+
+function snapshotFromWindows(windows, sampledAt) {
+  const extra = { codex_usage_updated_at: sampledAt }
+  // The stored display snapshot historically puts 7d in primary and 5h in
+  // secondary. Windows are ordered by duration, including custom periods.
+  for (const [i, window] of windows.entries()) {
+    if (!window) continue
+    writeWindow(extra, i === windows.length - 1 ? primaryWindow : secondaryWindow, window)
+  }
+  return extraToCodexSnapshot(extra)
+}
+
+// Healthy samples are normally recoverable from the current quota fields.
+// Only retain the display metadata that would otherwise be lost on restart.
+export function codexRuntimeQuotaSample(usage, current) {
+  const saved = usage?.last_success
+  const at = usage?.last_success_at || null
+  const hasSaved = hasUsageSample(saved)
+  if (!usage?.pending_refresh) {
+    if (!hasSaved && !at) return null
+    // Undated updates can change a reading without advancing its timestamp.
+    if (hasSaved && at === current.snapshot.updated_at && isDeepStrictEqual(saved.windows, current.windows)) return null
+  }
+  return {
+    at,
+    reason: usage.pending_refresh ? usage.pending_reason || 'quota_sample_missing' : null,
+    snapshot: hasSaved ? snapshotFromWindows(saved.windows, saved.snapshot?.updated_at || at) : null,
+  }
+}
+
 /** Last measured windows are display-only; the root quota always remains authoritative. */
 export function codexUsageWithSample(extra, previous = {}, { sampledAt = null, pendingReason = null } = {}) {
   const current = buildCodexUsageView(extra)
-  const old = previous.last_success || (hasUsageSample(previous) ? buildCodexUsageView(previous) : null)
-  let sample = old
-  if (sampledAt && hasUsageSample(current)) {
-    const sampleExtra = { codex_usage_updated_at: sampledAt }
-    for (const key of ['5h', '7d']) {
-      const measured = current.windows.find((window) => window.id === key)
-      const window = measured?.used_percent != null ? measured : old?.windows?.find((item) => item.id === key)
-      if (!window) continue
-      sampleExtra[`codex_${key}_used_percent`] = window.used_percent
-      sampleExtra[`codex_${key}_reset_at`] = window.reset_at
-      sampleExtra[`codex_${key}_reset_after_seconds`] = window.reset_after_seconds
-      sampleExtra[`codex_${key}_window_minutes`] = window.window_minutes
-    }
-    sample = buildCodexUsageView(sampleExtra)
+  previous ??= current
+  let sample = previous.last_success || null
+  if (!hasUsageSample(sample) && hasUsageSample(previous)) {
+    sample = buildCodexUsageView(previous.snapshot || snapshotFromWindows(previous.windows, previous.last_success_at))
+  }
+  const measured = Boolean(sampledAt && hasUsageSample(current))
+  if (measured) {
+    const windows = current.windows.map(window =>
+      window.used_percent != null ? window : sample?.windows?.find(old => old.id === window.id && old.used_percent != null) ?? window,
+    )
+    sample = buildCodexUsageView(snapshotFromWindows(windows, sampledAt))
   }
   const missing =
     sample?.windows?.some(
       (window) =>
         window.used_percent != null && current.windows.find((item) => item.id === window.id)?.used_percent == null,
     ) === true
-  const pending = !!pendingReason || missing || (!sampledAt && previous.pending_refresh === true)
+  const pending = !!pendingReason || missing || (!measured && previous.pending_refresh === true)
   return {
     ...current,
     pending_refresh: pending,
     pending_reason: pending ? pendingReason || previous.pending_reason || 'quota_sample_missing' : null,
-    last_success_at: sampledAt || previous.last_success_at || sample?.snapshot?.updated_at || null,
+    last_success_at: (measured && sampledAt) || previous.last_success_at || sample?.snapshot?.updated_at || null,
     last_success: sample,
   }
 }

@@ -1,0 +1,103 @@
+; One completed operation, after releasing the installer reservation.
+; Durable error IDs are opaque positive integers. 0 none, -1 interruption,
+; -2 check failed, -3 SDK refusal. A newer local build cannot be downgraded.
+; Events: 0 boot, 1 check OK, 2 check failed, 3 skip older, 4 SDK refusal,
+; 5 install failed, 6 verified installation, 7 interruption followed by boot.
+; The verifier and receipt store themselves are assumed to work as specified.
+(set-logic QF_LIA)
+(declare-const pending Bool)
+(declare-const verified Bool)
+(declare-const installed Bool)
+(declare-const persisted Int)
+(declare-const visible Int)
+(declare-const event Int)
+(declare-const failure Int)
+(assert (and (>= persisted 0) (> failure 0) (<= 0 event) (<= event 7)))
+(assert (=> (= event 3) installed))
+(define-fun prior () Int (ite pending (- 1) persisted))
+(define-fun install () Bool (>= event 5))
+(define-fun nextPending () Bool (ite install (= event 7) pending))
+(define-fun nextError () Int (ite install (ite (= event 5) failure 0) persisted))
+(define-fun nextInstalled () Bool (or (= event 6) installed))
+(define-fun nextVerified () Bool (or (= event 6) verified))
+(define-fun view () Int
+  (ite (= event 2) (- 2) (ite (= event 4) (- 3) (ite nextPending (- 1) nextError))))
+(define-fun priorLaunch () Bool (and installed verified (not pending) (= persisted 0)))
+(define-fun launch () Bool (and nextInstalled nextVerified (not nextPending) (= nextError 0)))
+(define-fun oldRecheck () Int (ite (> persisted 0) persisted (ite pending visible 0)))
+(define-fun restored () Bool (or (= event 0) (= event 1) (= event 3)))
+
+(echo "01 boot, check success and skipped downgrade restore the same receipt")
+(push)
+(assert (and restored (distinct view prior)))
+(check-sat)
+(pop)
+
+(echo "02 inspection cannot change durable error or pending state")
+(push)
+(assert (and (not install) (or (distinct nextError persisted) (distinct nextPending pending))))
+(check-sat)
+(pop)
+
+(echo "03 inspection preserves eligibility for launch")
+(push)
+(assert (and (not install) (distinct priorLaunch launch)))
+(check-sat)
+(pop)
+
+(echo "04 incomplete installations cannot launch")
+(push)
+(assert (and launch (or (not nextVerified) nextPending (> nextError 0))))
+(check-sat)
+(pop)
+
+(echo "05 only verified repair can enable a blocked installation")
+(push)
+(assert (and (not priorLaunch) launch (not (= event 6))))
+(check-sat)
+(pop)
+
+(echo "06 verified repair clears the blocker")
+(push)
+(assert (and (= event 6) (or (not launch) (distinct view 0))))
+(check-sat)
+(pop)
+
+(echo "07 failed verification rejects launch even with intact old files")
+(push)
+(assert (and (= event 5) (or launch (distinct view failure))))
+(check-sat)
+(pop)
+
+(echo "08 interruption takes precedence over stale receipt detail")
+(push)
+(assert (and pending restored (distinct view (- 1))))
+(check-sat)
+(pop)
+
+(echo "09 old check copied a superseded transport error")
+(push)
+(assert (and (= event 1) pending (= persisted 0) (= visible (- 2)) (distinct view oldRecheck)))
+(check-sat)
+(get-value (event pending persisted visible oldRecheck view launch))
+(pop)
+
+(echo "10 old no-op showed idle although launch was blocked")
+(push)
+(assert (and (= event 3) verified (not pending) (> persisted 0) (not launch) (distinct view 0)))
+(check-sat)
+(get-value (event verified pending persisted view launch))
+(pop)
+
+(echo "11 a transient check failure alone does not invalidate installed files")
+(push)
+(assert (and priorLaunch (= event 2) (= view (- 2)) launch))
+(check-sat)
+(get-value (event installed verified pending persisted view launch))
+(pop)
+
+(echo "12 successive reads are independent of the last temporary failure")
+(push)
+(assert (and restored (< visible 0) (= view visible) (distinct visible prior)))
+(check-sat)
+(pop)

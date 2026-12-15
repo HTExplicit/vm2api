@@ -143,7 +143,6 @@ export function createGracefulShutdown({
   afterDrain,
 } = {}) {
   let server = initialServer
-  let shuttingDown = false
   let shutdownPromise = null
   const activeRequests = new Set()
   let drainResolve = null
@@ -153,20 +152,14 @@ export function createGracefulShutdown({
   }
 
   function isShuttingDown() {
-    return shuttingDown
+    return shutdownPromise !== null
   }
 
   function trackRequest(_req, res) {
-    if (shuttingDown) {
-      return false
-    }
+    if (shutdownPromise) return false
     activeRequests.add(res)
     const cleanup = () => {
-      if (activeRequests.delete(res)) {
-        if (shuttingDown && activeRequests.size === 0 && drainResolve) {
-          drainResolve()
-        }
-      }
+      if (activeRequests.delete(res) && !activeRequests.size) drainResolve?.()
     }
     res.once('finish', cleanup)
     res.once('close', cleanup)
@@ -180,8 +173,23 @@ export function createGracefulShutdown({
   function shutdown(signal = 'SIGTERM') {
     if (shutdownPromise) return shutdownPromise
 
-    shutdownPromise = (async () => {
-      shuttingDown = true
+    // A hook can request shutdown again before the first await.
+    const result = Promise.withResolvers()
+    shutdownPromise = result.promise
+    result.resolve(drain())
+    return shutdownPromise
+
+    async function runHook(name, hook) {
+      try {
+        const task = hook(signal)
+        // A reentrant hook can return shutdown() directly. It already joined this drain.
+        if (task !== shutdownPromise) await task
+      } catch (err) {
+        logger.warn(`[shutdown] error in ${name}:`, err?.message || err)
+      }
+    }
+
+    async function drain() {
       logger.log(`[shutdown] ${signal} — closing; active in-flight requests: ${activeRequests.size}`)
 
       // 1. Stop accepting new connections
@@ -192,30 +200,18 @@ export function createGracefulShutdown({
       }
 
       // 2. Stop incoming background pollers and schedulers
-      if (typeof beforeDrain === 'function') {
-        try {
-          await beforeDrain(signal)
-        } catch (err) {
-          logger.warn('[shutdown] error in beforeDrain:', err?.message || err)
-        }
-      }
+      if (typeof beforeDrain === 'function') await runHook('beforeDrain', beforeDrain)
 
       // 3. Wait for in-flight requests to drain
       if (activeRequests.size > 0) {
         logger.log(`[shutdown] waiting up to ${drainTimeoutMs}ms for ${activeRequests.size} request(s) to drain...`)
-        let timer
-        const timeoutPromise = new Promise((resolve) => {
-          // Keep the timer referenced so await Promise.race(...) stays alive in
-          // isolated unit tests and bare event loops until drain or timeout.
-          timer = setTimeout(resolve, drainTimeoutMs)
-        })
-        const drainPromise = new Promise((resolve) => {
-          drainResolve = resolve
-          if (activeRequests.size === 0) resolve()
-        })
-
-        await Promise.race([drainPromise, timeoutPromise])
+        // Keep the timeout referenced so shutdown also completes on an otherwise idle event loop.
+        const drained = Promise.withResolvers()
+        drainResolve = drained.resolve
+        const timer = setTimeout(drainResolve, drainTimeoutMs)
+        if (activeRequests.size) await drained.promise
         clearTimeout(timer)
+        drainResolve = null
 
         if (activeRequests.size > 0) {
           logger.warn(`[shutdown] drain timeout reached; force-closing ${activeRequests.size} remaining request(s)`)
@@ -234,19 +230,11 @@ export function createGracefulShutdown({
       }
 
       // 4. Run teardown (cluster relays, database close, watchers)
-      if (typeof afterDrain === 'function') {
-        try {
-          await afterDrain(signal)
-        } catch (err) {
-          logger.warn('[shutdown] error in afterDrain:', err?.message || err)
-        }
-      }
+      if (typeof afterDrain === 'function') await runHook('afterDrain', afterDrain)
 
       logger.log(`[shutdown] ${signal} — graceful shutdown complete`)
       exit(0)
-    })()
-
-    return shutdownPromise
+    }
   }
 
   return {

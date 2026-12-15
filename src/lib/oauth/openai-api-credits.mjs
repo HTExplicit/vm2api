@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { matchesApiKeyOwner } from '../openai-api/key-state.mjs'
 import { makeProxyFetch } from '../protocol/codex-models.mjs'
 import {
   codexSubscriptionAccountId,
@@ -30,34 +31,36 @@ export function isProApiCreditAccount(account = {}, vm = {}) {
   return isProApiCreditPlan(vm.codex?.plan_type || vm.plan_type || codexSubscriptionView(account, vm).plan_type)
 }
 
-function defaultView(proEligible = false) {
-  return {
-    pro_eligible: proEligible,
-    claim_status: 'unknown',
-    ineligibility_reason: null,
-    offer: null,
-    benefit: null,
-    offer_checked_at: null,
-    link_checked_at: null,
-    offer_stale: false,
-    destinations: [],
-    organization_id: null,
-    organization_name: null,
-    enabled: false,
-    has_key: false,
-    key_prefix: null,
-    key_suffix: null,
-    setup_status: 'idle',
-    balance: null,
-    paid_balance: null,
-    grants: [],
-    next_expiring_amount: null,
-    next_expiring_at: null,
-    balance_checked_at: null,
-    balance_error: null,
-    last_error: null,
-    browser_active: false,
+const UNRECORDED_ACCOUNT = {
+  claim_status: 'unknown',
+  ineligibility_reason: null,
+  offer: null,
+  benefit: null,
+  enabled: false,
+  setup_status: 'idle',
+  last_error: null,
+}
+
+export function observeApiCreditAccount(credits, vmId) {
+  try {
+    return credits.accountForVm(vmId)
+  } catch {
+    return null
   }
+}
+
+export function readApiCreditDetails(
+  credits,
+  repo,
+  vmId,
+  context = observeApiCreditAccount(credits, vmId),
+  readOrg = (ledger, id) => ledger.getOrg(id),
+) {
+  const record = context?.record
+  const org = record?.organization_id ? readOrg(repo, record.organization_id) : null
+  const key = record?.key_id ? repo.getKey(record.key_id) : null
+  // null records an observed miss. undefined would trigger a second slot read.
+  return { context: context ?? null, org, key }
 }
 
 async function rpcPayload(response, id) {
@@ -102,22 +105,16 @@ export class OpenaiApiCreditsService {
     return { vm, account, accountId, record: this.repo.getAccount(accountId) }
   }
 
-  view(vm) {
+  view(vm, loadDetails) {
     if (!isCodexVm(vm)) return null
-    let context
-    try {
-      context = this.accountForVm(vm.id)
-    } catch {
-      return defaultView(isProApiCreditPlan(vm.plan_type || vm.chatgpt_plan_type))
-    }
-    const { account, accountId, record } = context
-    const value = defaultView(isProApiCreditAccount(account, context.vm))
-    if (!record) return value
-    const org = record.organization_id ? this.repo.getOrg(record.organization_id) : null
-    const key = record.key_id ? this.repo.getKey(record.key_id) : null
-    const keyOwned = !!key && key.source_account_id === accountId && key.source_vm_id === vm.id
+    const { context, org, key } =
+      typeof loadDetails === 'function' ? loadDetails() : readApiCreditDetails(this, this.repo, vm.id)
+    const record = context?.record || UNRECORDED_ACCOUNT
+    const keyOwned = matchesApiKeyOwner(key, vm.id, context?.accountId)
     return {
-      ...value,
+      pro_eligible: context
+        ? isProApiCreditAccount(context.account, context.vm)
+        : isProApiCreditPlan(vm.plan_type || vm.chatgpt_plan_type),
       claim_status: record.claim_status,
       ineligibility_reason: record.ineligibility_reason,
       offer: record.offer,
@@ -141,6 +138,7 @@ export class OpenaiApiCreditsService {
       balance_checked_at: org?.balance_checked_at || null,
       balance_error: org?.balance_error || null,
       last_error: record.last_error,
+      browser_active: false,
     }
   }
 

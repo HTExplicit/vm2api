@@ -597,13 +597,19 @@ function loadCatalog() {
   return catalogMemo
 }
 
-function hasExactLayer(platform, id, catalog) {
-  return !!(
-    catalog.overrides[`${platform}/${id}`] ||
-    catalog.overrides[`*/${id}`] ||
-    catalog.snap?.[platform]?.[id] ||
-    BUILTIN_RATES[platform]?.[id]
-  )
+// A synchronous repricing page shares catalog lookups, never computed charges.
+// Keep both sides of the built-in promotion cutover separate, even for one model.
+export function pagePriceLookup() {
+  const before = new Map()
+  const after = new Map()
+  return (model, at = Date.now()) => {
+    const prices = at < ULTRAFAST_PROMOTION_END ? before : after
+    const cached = prices.get(model)
+    if (cached !== undefined) return cached
+    const quote = resolvePrice(model, at)
+    prices.set(model, quote)
+    return quote
+  }
 }
 
 export function resolvePrice(rawModel, at = Date.now()) {
@@ -616,11 +622,15 @@ export function resolvePrice(rawModel, at = Date.now()) {
   // any candidate wins first: pricing `claude-haiku-4-5` must also price its dated snapshot.
   const hasOverride = (p, c) => !!(catalog.overrides[`${p}/${c}`] || catalog.overrides[`*/${c}`])
   for (const p of plats) {
-    const id = candidates.find((c) => hasOverride(p, c)) || candidates.find((c) => hasExactLayer(p, c, catalog))
+    const id =
+      candidates.find((c) => hasOverride(p, c)) ||
+      candidates.find((c) => catalog.snap?.[p]?.[c] || BUILTIN_RATES[p]?.[c])
     if (id) return resolveLayers(p, id, catalog, at)
   }
   for (const p of plats) {
-    const got = candidates.length ? resolveLayers(p, candidates[0], catalog, at) : null
+    // With no exact candidate, only a provider-wide override can still match.
+    if (!candidates.length || !catalog.overrides[`${p}/*`]) continue
+    const got = resolveLayers(p, candidates[0], catalog, at)
     if (got) return got
   }
   maybeRefreshModelsDev()

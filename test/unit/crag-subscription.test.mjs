@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import fc from 'fast-check'
 import { createCragSubscription } from '../../src/lib/vm/crag-subscription.mjs'
 import { createCragRuntimeInventory } from '../../src/lib/vm/crag-runtime-inventory.mjs'
 import {
@@ -4176,7 +4177,7 @@ test('expired host probe backs off exponentially with single-failure grace retry
 
 test('status() retries once on transient 503, coalesces concurrent probes, and negotiates known_revision with legacy fallback', async (t) => {
   const statusBodies = []
-  let failNextStatus = false
+  let failNextStatus = null
   let rejectKnownRevision = false
   let statusDelayMs = 0
   let hostId
@@ -4206,8 +4207,9 @@ test('status() retries once on transient 503, coalesces concurrent probes, and n
       statusBodies.push(req)
       if (statusDelayMs > 0) await new Promise((r) => setTimeout(r, statusDelayMs))
       if (failNextStatus) {
-        failNextStatus = false
-        return new Response(null, { status: 503, headers: { 'retry-after': '0' } })
+        const status = failNextStatus
+        failNextStatus = null
+        return new Response(null, { status, headers: { 'retry-after': '0' } })
       }
       if (req.known_revision !== undefined) {
         if (rejectKnownRevision) {
@@ -4239,14 +4241,32 @@ test('status() retries once on transient 503, coalesces concurrent probes, and n
   const service = connect({ transientRetryDelayMs: 5 })
   await service.redeem(voucher())
 
-  // 1. Single transient 503 on status() automatically retries once and succeeds via known_revision unchanged.
-  failNextStatus = true
-  const s1 = await service.status()
-  assert.equal(s1.state, 'active')
-  assert.equal(s1.available_slots, 5)
-  assert.equal(statusBodies.length, 2)
-  assert.equal(statusBodies[0].known_revision, 1)
-  assert.equal(statusBodies[1].known_revision, 1)
+  // One foreground read and one retry, even for concurrent callers.
+  await fc.assert(
+    fc.asyncProperty(fc.constantFrom(429, 502, 503, 504), fc.integer({ min: 1, max: 5 }), async (status, readers) => {
+      statusBodies.length = 0
+      failNextStatus = status
+      const results = await Promise.all(Array.from({ length: readers }, () => service.status()))
+      for (const result of results) {
+        assert.equal(result.state, 'active')
+        assert.equal(result.available_slots, 5)
+      }
+      assert.deepEqual(
+        statusBodies.map((request) => request.known_revision),
+        [1, 1],
+      )
+    }),
+    {
+      seed: 1930225,
+      numRuns: 16,
+      examples: [
+        [503, 1],
+        [429, 5],
+        [502, 3],
+        [504, 2],
+      ],
+    },
+  )
 
   // 2. Concurrent status() calls coalesce into a single Authority round-trip.
   statusBodies.length = 0

@@ -975,7 +975,7 @@ export class PoolScheduler extends EventEmitter {
     this.maintenanceTimer.unref()
     this.maintenanceKickoff = setImmediate(() => {
       this.maintenanceKickoff = null
-    tick()
+      tick()
     })
     this.maintenanceKickoff.unref?.()
   }

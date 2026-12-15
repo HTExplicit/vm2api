@@ -816,6 +816,15 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
 #[cfg(unix)]
 #[tokio::test]
 async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
+    for check_standby in [true, false] {
+        for shutdown in [libc::SIGTERM, libc::SIGINT] {
+            check_gateway_signals(check_standby, shutdown).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn check_gateway_signals(check_standby: bool, shutdown: libc::c_int) {
     let tmp = TempDir::new("real-bin");
     let data_dir = tmp.path.join("data");
     fs::create_dir_all(&data_dir).unwrap();
@@ -851,6 +860,7 @@ async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
         .env("KIN_GATEWAY_MANAGE_NODE", "0")
         .env("KIN_STANDBY", "1")
         .env("KIN_SHUTDOWN_DRAIN_TIMEOUT_MS", "2000")
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -859,6 +869,9 @@ async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
     let pid = child.id().expect("child pid") as libc::pid_t;
     let stdout = child.stdout.take().unwrap();
     let mut lines = BufReader::new(stdout).lines();
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{gw_port}");
 
     // Wait for `vm2api-started` and `standby-warm`
     let mut saw_started = false;
@@ -879,19 +892,19 @@ async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
         }
     }
 
-    let client = reqwest::Client::new();
-    let base = format!("http://127.0.0.1:{gw_port}");
-
-    // Standby `/healthz` reports `role="standby"`
-    let h1: Value = client
-        .get(format!("{base}/healthz"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(h1["role"], "standby");
+    // Also cover immediate promotion: a health round trip can hide a signal race.
+    if check_standby {
+        // Standby `/healthz` reports `role="standby"`
+        let h1: Value = client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h1["role"], "standby");
+    }
 
     // Send SIGUSR2 -> activate standby -> leader
     unsafe {
@@ -1001,13 +1014,13 @@ async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
         .unwrap();
     assert_eq!(h3["role"], "draining");
 
-    // Send SIGTERM -> graceful exit 0
+    // Either shutdown signal must drain and exit successfully.
     unsafe {
-        assert_eq!(libc::kill(pid, libc::SIGTERM), 0);
+        assert_eq!(libc::kill(pid, shutdown), 0);
     }
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
-        .expect("timed out waiting for SIGTERM exit")
+        .expect("timed out waiting for gateway exit")
         .unwrap();
     assert!(status.success(), "expected clean exit 0, got {status:?}");
 

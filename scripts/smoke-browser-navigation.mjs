@@ -1,24 +1,11 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { chromium } from 'playwright-core'
 import { WebSocketServer } from 'ws'
-import { createServer } from '../web/node_modules/vite/dist/node/index.js'
+import { createUiServer, launchUiBrowser, root } from './ui-smoke-fixture.mjs'
 
 // Exercise the real shared dialog; every API, image and socket is local.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const web = path.join(root, 'web')
 const output = process.env.UI_SMOKE_DIR || path.resolve(root, '..', '.private', 'browser-navigation-ui')
-const executablePath =
-  process.env.UI_BROWSER_EXE ||
-  [
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    '/usr/bin/chromium',
-    '/usr/bin/google-chrome',
-  ].find((candidate) => fs.existsSync(candidate))
-assert.ok(executablePath, 'set UI_BROWSER_EXE to an installed Chromium executable')
 fs.mkdirSync(output, { recursive: true })
 const vmId = 'browser-navigation-smoke'
 const base = `/api/panel/vms/${vmId}`
@@ -326,10 +313,7 @@ async function openCase({ purpose, width }) {
 }
 
 try {
-  vite = await createServer({
-    root: web,
-    configFile: path.join(web, 'vite.config.ts'),
-    server: { host: '127.0.0.1', port: 0 },
+  vite = await createUiServer({
     plugins: [
       {
         name: 'offline-browser-navigation-smoke',
@@ -400,11 +384,7 @@ try {
     })
   })
   await vite.listen()
-  client = await chromium.launch({
-    executablePath,
-    headless: true,
-    args: ['--no-proxy-server', '--disable-background-networking'],
-  })
+  client = await launchUiBrowser(['--disable-background-networking'])
   const framePage = await client.newPage({ viewport: { width: 960, height: 540 } })
   await framePage.setContent(
     '<html><body style="margin:0;display:grid;place-items:center;height:100vh;background:#f5f4f0;font:18px system-ui;color:#27251f"><main><h1>Offline browser</h1><p>Same browser, same account session.</p><p>Navigation fixture only. No account connected.</p></main></body></html>',

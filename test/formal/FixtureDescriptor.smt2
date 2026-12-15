@@ -1,0 +1,50 @@
+
+; A handle can be reused after a close. Model one arbitrary descriptor
+; and successful opens under or outside the isolated benchmark directory.
+(set-logic QF_LIA)
+(declare-const priorInside Bool)
+(declare-const nextInside Bool)
+(declare-const direct Bool)
+(declare-const pathInside Bool)
+(define-fun open ((tracked Bool) (slot Bool)) Bool (or tracked slot))
+(define-fun close ((tracked Bool)) Bool (ite tracked false tracked))
+(define-fun reused () Bool (open (close priorInside) nextInside))
+(define-fun count () Int (ite (ite direct pathInside reused) 1 0))
+
+(echo "01 A close forgets all attribution for that handle")
+(push)
+(assert (close priorInside))
+(check-sat)
+(pop)
+
+(echo "02 An outside file cannot inherit fixture attribution")
+(push)
+(assert (and (not direct) (not nextInside) (> count 0)))
+(check-sat)
+(pop)
+
+(echo "03 A fixture descriptor write is counted exactly once")
+(push)
+(assert (and (not direct) nextInside (distinct count 1)))
+(check-sat)
+(pop)
+
+(echo "04 Direct paths are independent of descriptor ownership")
+(push)
+(assert (and direct (distinct count (ite pathInside 1 0))))
+(check-sat)
+(pop)
+
+(echo "05 A path-only counter misses actual descriptor writes")
+(push)
+(assert (and (not direct) (= count 1)))
+(check-sat)
+(get-value (direct nextInside count))
+(pop)
+
+(echo "06 A stale handle map can count an unrelated write")
+(push)
+(assert (and (not direct) priorInside (not nextInside) (open priorInside nextInside)))
+(check-sat)
+(get-value (priorInside nextInside reused count))
+(pop)

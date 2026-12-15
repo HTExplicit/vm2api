@@ -50,6 +50,31 @@ function message(error) {
     .slice(0, 300)
 }
 
+// A disconnected viewer cannot prevent other viewers or the resource owner from closing.
+export function closeBrowserClient(ws) {
+  try {
+    ws.close()
+  } catch {}
+}
+
+export function broadcastBrowserStatus(clients, message, detach) {
+  let wire
+  for (const ws of clients) {
+    if (ws.readyState !== 1) continue
+    wire ??= JSON.stringify(message)
+    try {
+      ws.send(wire)
+    } catch {
+      detach(ws)
+      closeBrowserClient(ws)
+    }
+  }
+}
+
+function ready(ws) {
+  return ws.readyState === 1 && !ws.bufferedAmount
+}
+
 /** One capture loop per browser. Slow clients skip frames rather than queue them. */
 export class BrowserStream {
   constructor({
@@ -93,7 +118,6 @@ export class BrowserStream {
     this.sequence = 0
     this.inputTail = Promise.resolve()
     this.viewportDirty = true
-    this.viewport = null
     this.navigationLoading = false
     this.navigation = () => {
       this.viewportDirty = true
@@ -108,36 +132,37 @@ export class BrowserStream {
   }
 
   navigationState(error) {
+    const inputLocked = this.isInputLocked()
     return {
       type: 'navigation',
       url: this.page.url(),
       loading: this.navigationLoading,
-      canReturnToAuthorization: !this.isInputLocked() && this.canReturnToAuthorization(),
-      inputLocked: this.isInputLocked(),
+      canReturnToAuthorization: !inputLocked && this.canReturnToAuthorization(),
+      inputLocked,
       ...(error ? { error: message(error) } : {}),
     }
   }
 
   sendNavigation(error) {
     if (this.closed) return
-    const payload = JSON.stringify(this.navigationState(error))
-    for (const ws of this.clients.keys()) if (ws.readyState === 1) ws.send(payload)
+    broadcastBrowserStatus(this.clients.keys(), this.navigationState(error), (ws) => this.detach(ws))
   }
 
   attach(ws) {
-    if (this.closed) return ws.close()
+    if (this.closed) return closeBrowserClient(ws)
+    if (this.clients.has(ws)) return
     const client = {
+      ws,
       mode: 'smooth',
       pressedButtons: new Set(),
       message: (raw) => this.receive(ws, raw),
-      close: () => this.detach(ws),
-      error: () => this.detach(ws),
+      detach: () => this.detach(ws),
     }
     this.clients.set(ws, client)
     ws.on('message', client.message)
-    ws.on('close', client.close)
-    ws.on('error', client.error)
-    if (ws.readyState === 1) ws.send(JSON.stringify(this.navigationState()))
+    ws.on('close', client.detach)
+    ws.on('error', client.detach)
+    if (ws.readyState === 1) broadcastBrowserStatus([ws], this.navigationState(), client.detach)
     this.schedule(0)
   }
 
@@ -145,24 +170,25 @@ export class BrowserStream {
     const client = this.clients.get(ws)
     if (!client) return
     ws.off('message', client.message)
-    ws.off('close', client.close)
-    ws.off('error', client.error)
+    ws.off('close', client.detach)
+    ws.off('error', client.detach)
     this.clients.delete(ws)
+    if (!this.clients.size) this.clearSchedule()
+    // A pending mouse-down may still add a button after disconnection.
+    if (this.closed || (!this.pendingInputs && !client.pressedButtons.size)) return
     this.enqueue(async () => {
       if (this.closed) return
       for (const button of client.pressedButtons) {
         await this.page.mouse.up({ button })
-        client.pressedButtons.delete(button)
         this.requestFrame()
       }
     })
-    if (!this.clients.size) this.clearSchedule()
   }
 
   requestFrame() {
     if (this.closed) return
     this.frameRequested = true
-    this.schedule(Math.max(0, this.lastCaptureAt + ACTIVE_INTERVAL - this.now()))
+    this.schedule()
   }
 
   clearSchedule() {
@@ -173,7 +199,10 @@ export class BrowserStream {
 
   schedule(delay) {
     if (this.closed || !this.clients.size || this.capturing || this.pendingInputs) return
-    const at = this.now() + delay
+    // Allow a full quiet second after a slow capture, unless an input requested a frame.
+    const now = this.now()
+    delay ??= this.frameRequested ? Math.max(0, this.lastCaptureAt + ACTIVE_INTERVAL - now) : IDLE_INTERVAL
+    const at = now + delay
     if (this.timer != null && this.timerAt <= at) return
     this.clearSchedule()
     this.timerAt = at
@@ -185,6 +214,17 @@ export class BrowserStream {
     this.timer?.unref?.()
   }
 
+  async #current() {
+    try {
+      await this.assertCurrent()
+      return !this.closed
+    } catch (error) {
+      this.close()
+      await this.onClose(error)
+      return false
+    }
+  }
+
   async capture() {
     if (this.closed || this.capturing || this.pendingInputs || !this.clients.size) return
     this.clearSchedule()
@@ -192,55 +232,56 @@ export class BrowserStream {
     this.frameRequested = false
     this.lastCaptureAt = this.now()
     try {
-      try {
-        await this.assertCurrent()
-      } catch (error) {
-        this.close()
-        await this.onClose(error)
-        return
-      }
-      const ready = [...this.clients].filter(([ws]) => ws.readyState === 1 && !ws.bufferedAmount)
-      if (!ready.length) return
-      if (this.viewportDirty || !this.viewport) {
-        this.viewport = await this.page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+      if (!(await this.#current())) return
+      const viewers = []
+      for (const client of this.clients.values()) if (ready(client.ws)) viewers.push(client)
+      if (!viewers.length) return
+      if (this.viewportDirty) {
+        // Clear first so navigation during evaluate() requests another measurement.
         this.viewportDirty = false
+        this.viewport = await this.page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
       }
       const { width, height } = this.viewport
+      if (this.closed) return
       const image = Buffer.from(await this.page.screenshot({ type: 'jpeg', quality: 70 }))
+      if (this.closed) return
       const pixels = await this.measure(image)
       if (this.closed) return
-      const encoded = new Map([['native', { image, ...pixels }]])
-      if (ready.some(([, client]) => client.mode === 'smooth')) {
-        encoded.set('smooth', await this.resize(image, { ...pixels, maxDimension: MAX_DIMENSION }))
-      }
+      const native = { image, ...pixels }
+      const smooth = viewers.some((client) => client.mode === 'smooth')
+        ? await this.resize(image, { ...pixels, maxDimension: MAX_DIMENSION })
+        : null
       const seq = ++this.sequence
-      for (const [ws, client] of ready) {
-        if (this.closed || ws.readyState !== 1 || ws.bufferedAmount || !this.clients.has(ws)) continue
-        const frame = encoded.get(client.mode)
+      const headers = {}
+      for (const client of viewers) {
+        const { ws, mode: quality } = client
+        if (this.clients.get(ws) !== client || !ready(ws)) continue
+        const frame = quality === 'native' ? native : smooth
         if (!frame) continue
-        ws.send(
-          JSON.stringify({
-            type: 'frame',
-            seq,
-            mime: 'image/jpeg',
-            width,
-            height,
-            imageWidth: frame.width,
-            imageHeight: frame.height,
-            quality: client.mode,
-          }),
-        )
-        ws.send(frame.image, { binary: true })
+        headers[quality] ??= JSON.stringify({
+          type: 'frame',
+          seq,
+          mime: 'image/jpeg',
+          width,
+          height,
+          imageWidth: frame.width,
+          imageHeight: frame.height,
+          quality,
+        })
+        try {
+          ws.send(headers[quality])
+          ws.send(frame.image, { binary: true })
+        } catch {
+          this.detach(ws)
+          closeBrowserClient(ws)
+        }
       }
     } catch {
-      // A navigation can interrupt a screenshot; the next frame samples the current page.
+      // Navigation can interrupt measurement or capture. Retry on the current page.
+      this.viewportDirty = true
     } finally {
       this.capturing = false
-      // A completed input asks for its frame immediately. Otherwise leave a full
-      // quiet second after encoding; never catch up with a slow capture loop.
-      this.schedule(
-        this.frameRequested ? Math.max(0, this.lastCaptureAt + ACTIVE_INTERVAL - this.now()) : IDLE_INTERVAL,
-      )
+      this.schedule()
     }
   }
 
@@ -252,7 +293,7 @@ export class BrowserStream {
       return
     }
     const client = this.clients.get(ws)
-    if (!client || this.closed) return
+    if (!client || this.closed || !input || typeof input.type !== 'string') return
     if (input.type === 'close') {
       // Closing the browser interrupts a pending goto; it must not wait behind it.
       void this.input(ws, input)
@@ -265,22 +306,16 @@ export class BrowserStream {
       }
       return
     }
-    if (input.type === 'move') {
-      if (this.moveTask) {
-        this.moveTask.ws = ws
-        this.moveTask.input = input
-        return
-      }
-      const task = { ws, input }
-      this.moveTask = task
-      this.enqueue(async () => {
-        if (this.moveTask === task) this.moveTask = null
-        await this.input(task.ws, task.input)
-      })
+    if (input.type === 'move' && this.moveTask) {
+      Object.assign(this.moveTask, { ws, input, client })
       return
     }
-    this.moveTask = null
-    this.enqueue(() => this.input(ws, input))
+    const task = { ws, input, client }
+    this.moveTask = input.type === 'move' ? task : null
+    this.enqueue(() => {
+      if (this.moveTask === task) this.moveTask = null
+      if (this.clients.get(task.ws) === task.client) return this.input(task.ws, task.input)
+    })
   }
 
   enqueue(action) {
@@ -291,11 +326,7 @@ export class BrowserStream {
       .catch(() => {})
       .finally(() => {
         this.pendingInputs--
-        if (!this.pendingInputs) {
-          this.schedule(
-            this.frameRequested ? Math.max(0, this.lastCaptureAt + ACTIVE_INTERVAL - this.now()) : IDLE_INTERVAL,
-          )
-        }
+        if (!this.pendingInputs) this.schedule()
       })
   }
 
@@ -306,17 +337,12 @@ export class BrowserStream {
     let navigationStarted = false
     let authorizationCompletingAtStart = false
     try {
-      try {
-        await this.assertCurrent()
-      } catch (error) {
-        this.close()
-        await this.onClose(error)
-        return
-      }
+      if (!(await this.#current()) || this.clients.get(ws) !== client) return
       if ((await this.onInput(input, ws)) === false) {
         if (navigationInput) this.sendNavigation()
         return
       }
+      if (this.closed || this.clients.get(ws) !== client) return
       if (input.type === 'close') {
         await this.onClose()
         return
@@ -373,26 +399,21 @@ export class BrowserStream {
         this.viewportDirty = true
       } else if (input.type === 'text') await this.page.keyboard.sendCharacter(String(input.text))
       else return
-      if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'input_ack', seq: input.seq ?? null }))
+      if (this.clients.get(ws) === client && ws.readyState === 1)
+        ws.send(JSON.stringify({ type: 'input_ack', seq: input.seq ?? null }))
       if (input.type !== 'move') this.requestFrame()
     } catch (error) {
       if (navigationInput) {
         this.navigationLoading = false
-        if (navigationStarted && !authorizationCompletingAtStart && this.isAuthorizationCompleting()) {
-          this.sendNavigation()
-        } else {
-          this.sendNavigation(
-            navigationStarted
-              ? new Error(
-                  error?.name === 'TimeoutError'
-                    ? '页面打开超时，请检查链接后重试。'
-                    : '页面打开失败，请检查链接后重试。',
-                )
-              : error,
-          )
+        if (navigationStarted) {
+          const completing = !authorizationCompletingAtStart && this.isAuthorizationCompleting()
+          const reason =
+            error?.name === 'TimeoutError' ? '页面打开超时，请检查链接后重试。' : '页面打开失败，请检查链接后重试。'
+          error = completing ? null : new Error(reason)
         }
+        this.sendNavigation(error)
         this.requestFrame()
-      } else if (ws.readyState === 1) {
+      } else if (this.clients.get(ws) === client && ws.readyState === 1) {
         ws.send(JSON.stringify({ type: 'status', status: 'error', message: message(error) }))
       }
     }
@@ -404,9 +425,9 @@ export class BrowserStream {
     this.clearSchedule()
     this.page.off?.('domcontentloaded', this.navigation)
     this.page.off?.('framenavigated', this.frameNavigated)
-    for (const ws of [...this.clients.keys()]) {
+    for (const ws of this.clients.keys()) {
       this.detach(ws)
-      ws.close()
+      closeBrowserClient(ws)
     }
   }
 }

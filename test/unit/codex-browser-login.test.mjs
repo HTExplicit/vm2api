@@ -1,4 +1,5 @@
 import test from 'node:test'
+import fc from 'fast-check'
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { CodexBrowserLoginService, parseCodexBrowserCallback } from '../../src/lib/oauth/codex-browser-login.mjs'
@@ -793,4 +794,81 @@ test('a webpage session save failure cannot revoke an already committed authoriz
   assert.equal(f.calls.statuses.at(-1).status, 'oauth_complete')
   assert.equal(f.calls.statuses.at(-1).result.vm.id, f.vm.id)
   assert.match(f.calls.statuses.at(-1).message, /网页会话保存失败.*开机并完成/)
+})
+
+test('fork 982663f029 a disabled bound proxy rejects the pending callback despite unrelated enabled entries', async (t) => {
+  await fc.assert(
+    fc.asyncProperty(fc.uniqueArray(fc.nat(9999), { maxLength: 10 }), fc.nat(16), async (otherIds, at) => {
+      const bound = { id: 'px-first', enabled: true }
+      const proxies = otherIds.map((id) => ({ id: 'other-' + id, enabled: true }))
+      proxies.splice(at, 0, bound)
+      const f = fixture(t, { proxyPool: { snapshot: () => ({ proxies }) } })
+      f.service.start(f.vm.id)
+      await f.waiting()
+      bound.enabled = false
+      const [reply] = await f.callback()
+      await until(() => !f.service.jobs.size)
+      assert.equal(reply.status, 400)
+      assert.equal(f.calls.statuses.at(-1).error, 'proxy_unavailable')
+      assert.deepEqual(f.calls.tokenExits, [])
+      assert.deepEqual(f.calls.committed, [])
+      assert.deepEqual(f.calls.persisted, [])
+    }),
+    {
+      seed: 1250440,
+      numRuns: 32,
+      examples: [
+        [[], 0],
+        [[1, 2], 1],
+      ],
+      endOnFailure: true,
+    },
+  )
+})
+
+test('fork 7bd07753bc an unverified or mismatched account leaves no persistable browser state', async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom('siwc_account_unverified', 'siwc_account_mismatch'),
+      fc.boolean(),
+      fc.boolean(),
+      async (code, persistable, delayed) => {
+        const error = Object.assign(new Error('synthetic identity rejection'), { code })
+        const replies = []
+        const failures = []
+        const job = {
+          siwcSession: 'test',
+          live: { persistable },
+          callbackSession: {
+            async send(_, response) {
+              replies.push(response.responseCode)
+            },
+          },
+          completed: {
+            reject(reason) {
+              failures.push(reason)
+            },
+          },
+        }
+        const receiver = {
+          assertCurrent() {
+            return {}
+          },
+          siwc: {
+            async finish() {
+              if (delayed) await Promise.resolve()
+              throw error
+            },
+          },
+        }
+        await CodexBrowserLoginService.prototype.acceptCallback.call(receiver, job, { requestId: 'test', request: {} })
+        assert.deepEqual(replies, [400])
+        assert.equal(failures.length, 1)
+        assert.equal(failures[0], error)
+        assert.equal(job.live.persistable, false)
+        assert.notEqual(job.saved, true)
+      },
+    ),
+    { seed: 1250441, numRuns: 48, examples: [['siwc_account_unverified', true, true]] },
+  )
 })

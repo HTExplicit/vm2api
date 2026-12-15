@@ -1,14 +1,18 @@
+import { waitForSignal } from '../core/abortable.mjs'
 import crypto from 'node:crypto'
 import { SlotBrowserManager } from '../browser/slot-browser-manager.mjs'
 import { SlotBrowserRepo } from '../db/repos/slot-browser-repo.mjs'
 import { withTransaction } from '../db/database.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
+import { isCodexVm, maskVmProxyPassword, normalizeVmKind } from '../vm/vm-registry.mjs'
+import { runtimeKind } from '../vm/runtime-kind.mjs'
 import { hasBoundExit } from '../vm/egress.mjs'
 import { createPlatformBrowserSession } from './platform-browser.mjs'
 import { PlatformAdapter, navigatePlatformForObservation } from './platform-adapter.mjs'
 import { fetchBillingBalance } from './billing-client.mjs'
 import { balanceRefreshIntervalMinutes } from './config.mjs'
-import { accountApiKeyState, QUOTA_BLOCK } from './key-state.mjs'
+import { accountApiKeyState, matchesApiKeyOwner, QUOTA_BLOCK } from './key-state.mjs'
+import { observeApiCreditAccount, readApiCreditDetails } from '../oauth/openai-api-credits.mjs'
 
 const IDLE_TIMEOUT = 15 * 60_000
 
@@ -16,17 +20,11 @@ function problem(code, message, status = 400) {
   return Object.assign(new Error(message), { code, status })
 }
 
-async function waitForJob(promise, signal) {
-  signal.throwIfAborted()
-  let abort
-  const cancelled = new Promise((_, reject) => {
-    abort = () => reject(signal.reason)
-    signal.addEventListener('abort', abort, { once: true })
-  })
-  try {
-    return await Promise.race([promise, cancelled])
-  } finally {
-    signal.removeEventListener('abort', abort)
+function memoizeRead(read) {
+  const values = new Map()
+  return (id) => {
+    if (!values.has(id)) values.set(id, read(id))
+    return values.get(id)
   }
 }
 
@@ -37,6 +35,7 @@ export class OpenaiApiManager {
     repo,
     credits,
     apiEndpointStore,
+    readListMetadata,
     apiScheduler,
     createSession = createPlatformBrowserSession,
     browserManager,
@@ -50,6 +49,7 @@ export class OpenaiApiManager {
       repo,
       credits,
       apiEndpointStore,
+      readListMetadata,
       apiScheduler,
       Adapter,
       fetchBalance,
@@ -76,26 +76,88 @@ export class OpenaiApiManager {
     this.profileRepo = this.browserManager.profileRepo
   }
 
+  // The list uses placement for display. Identity, plan and key ownership come from the current binding.
+  selectListSlot(vm) {
+    const { platform, family } = normalizeVmKind(vm)
+    return {
+      id: vm.id,
+      name: vm.name,
+      node_id: vm.node_id || null,
+      platform,
+      family,
+      runtime_type: runtimeKind(vm),
+      proxy: maskVmProxyPassword(vm.proxy),
+    }
+  }
+
   view(vm) {
-    const view = this.credits.view(vm)
+    return this.#accountView(vm)
+  }
+
+  // The list builder discards these lookups at the end of one synchronous response.
+  createListView() {
+    const organizations = memoizeRead((repo) => memoizeRead((id) => repo.getOrg(id)))
+    const readOrg = (repo, id) => {
+      const org = organizations(repo)(id)
+      // Each row owns the nested grants returned to its caller.
+      return org?.grants ? { ...org, grants: structuredClone(org.grants) } : org
+    }
+    const readEndpoint = memoizeRead((id) => this.apiEndpointStore.getRaw(id, { metadataOnly: true }))
+    return (vm) => this.#accountView(vm, undefined, { readOrg, readEndpoint })
+  }
+
+  listAccountViews(vms) {
+    if (
+      !this.readListMetadata ||
+      !Array.isArray(vms) ||
+      !vms.length ||
+      this.credits.repo !== this.repo ||
+      this.profileRepo?.db !== this.repo.db ||
+      this.apiEndpointStore?.db !== this.repo.db
+    )
+      return null
+    return this.#batchViews(vms)
+  }
+
+  *#batchViews(vms) {
+    // Bound query parameters and the lifetime of selected key and billing data.
+    for (let offset = 0; offset < vms.length; offset += 128) {
+      const slots = vms.slice(offset, offset + 128)
+      const bindings = slots.map((vm) => (isCodexVm(vm) ? observeApiCreditAccount(this.credits, vm.id) : null))
+      const metadata = this.readListMetadata(slots, bindings)
+      for (const [i, vm] of slots.entries()) yield [vm, this.#accountView(vm, bindings[i], metadata[i])]
+    }
+  }
+
+  #accountView(vm, observed, { details, readOrg, readEndpoint, readBilling } = {}) {
+    // Resolve the current binding once for both projections, after the credit
+    // view has excluded non-Codex slots. Each panel row gets its own observation.
+    const loadDetails = () => (details ??= readApiCreditDetails(this.credits, this.repo, vm.id, observed, readOrg))
+    const view = this.credits.view(vm, () => {
+      const current = loadDetails()
+      return this.credits.repo === this.repo
+        ? current
+        : readApiCreditDetails(this.credits, this.credits.repo, vm.id, current.context, readOrg)
+    })
     if (!view) return null
-    let context
-    try {
-      context = this.credits.accountForVm(vm.id)
-    } catch {}
+    const { context, org, key: storedKey } = loadDetails()
+    const key = matchesApiKeyOwner(storedKey, vm.id, context?.accountId) ? storedKey : null
     const record = context?.record
-    const key = this.repo.getKey(record?.key_id)
-    const endpoint = key ? this.apiEndpointStore.getRaw(key.endpoint_id) : null
+    const endpoint = key
+      ? readEndpoint
+        ? readEndpoint(key.endpoint_id)
+        : this.apiEndpointStore.getRaw(key.endpoint_id, { metadataOnly: true })
+      : null
     const state = accountApiKeyState({ vm, accountId: context?.accountId, record, key, endpoint, now: this.now() })
-    const refresh = this.balanceRefreshView(vm.id, context?.accountId, record, view)
+    const refresh = this.balanceRefreshView(vm.id, context?.accountId, record, view, readBilling)
     return {
       ...view,
       vm_id: vm.id,
       account_id: context?.accountId || null,
       email: context?.account?.email || '',
-      key_id: view.has_key ? key?.id : null,
-      endpoint_id: view.has_key ? key?.endpoint_id : null,
-      project_id: record?.organization_id ? this.repo.getOrg(record.organization_id)?.project_id || null : null,
+      key_id: (view.has_key && key?.id) || null,
+      endpoint_id: (view.has_key && key?.endpoint_id) || null,
+      project_id: org?.project_id || null,
       call_status: state.status,
       call_reason: state.reason,
       call_error: record?.call_error || null,
@@ -108,16 +170,16 @@ export class OpenaiApiManager {
     }
   }
 
-  balanceRefreshView(vmId, accountId, record, view) {
+  balanceRefreshView(vmId, accountId, record, view, readBilling) {
     const job = this.jobs.get(vmId)
-    if (job && job.accountId === accountId && !job.abort.signal.aborted)
+    if (accountId && job?.accountId === accountId && !job.abort.signal.aborted)
       return { status: job.phase || 'queued', message: job.phaseMessage || '余额刷新已排队' }
     const error = view.balance_error || (record?.setup_status === 'error' ? record.last_error : null)
     if (record?.setup_status === 'needs_login')
       return { status: 'needs_login', message: record.last_error || 'Platform 会话需要补充登录，请连接 Platform' }
     if (error) return { status: 'error', message: error }
     if (view.has_key) {
-      const profile = this.profileRepo.get(vmId)
+      const profile = readBilling ? readBilling() : this.profileRepo.get(vmId, 'billing')
       const session = profile?.billing_session
       if (
         !session?.headers ||
@@ -441,12 +503,12 @@ export class OpenaiApiManager {
     try {
       job.phase = 'queued'
       job.phaseMessage = '等待前序余额刷新任务完成'
-      await waitForJob(previous, job.abort.signal)
+      await waitForSignal(previous, job.abort.signal)
       while (true) {
         const manual = [...this.browserManager.jobs.values()].find((live) => live.retained)
         if (!manual) break
         job.phaseMessage = '等待正在操作的账号浏览器关闭'
-        await waitForJob(manual.closed, job.abort.signal)
+        await waitForSignal(manual.closed, job.abort.signal)
       }
       if (!job.interactive && !balanceRefreshIntervalMinutes(this.getRouting())) return
       const context = this.assertCurrent(job)
@@ -742,23 +804,47 @@ export class OpenaiApiManager {
     try {
       const interval = balanceRefreshIntervalMinutes(this.getRouting()) * 60_000
       const dueOrgs = new Set()
-      for (const account of this.repo.listAccounts()) {
+      const accounts = this.repo.listRefreshCandidates?.(interval > 0) ?? this.repo.listAccounts()
+      const eligible = (a) =>
+        interval &&
+        a?.enabled &&
+        a.key_id &&
+        a.organization_id &&
+        a.setup_status !== 'needs_login' &&
+        !dueOrgs.has(a.organization_id) &&
+        this.now() - (this.balanceFailedAt.get(a.account_id) ?? -Infinity) >= interval
+      let snapshotValid = true
+      for (const account of accounts) {
+        if (this.stopped) break
+        const pending = account.claim_status === 'pending' && account.operation_id
+        // A recent clock can save a slot read, but cannot authorize a refresh.
+        if (!pending) {
+          if (!eligible(account)) continue
+          if (snapshotValid && account.checked_at && this.now() - Date.parse(account.checked_at) < interval) continue
+        }
         let context
         try {
           context = this.credits.accountForVm(account.vm_id)
+          if (context.accountId !== account.account_id) continue
+          if (pending) {
+            snapshotValid = false
+            await this.credits.refreshClaim(account.vm_id).catch(() => {})
+            if (this.stopped || !eligible(account)) continue
+            context = this.credits.accountForVm(account.vm_id)
+            if (context.accountId !== account.account_id) continue
+          }
         } catch {
           continue
         }
-        if (context.accountId !== account.account_id) continue
-        if (account.claim_status === 'pending' && account.operation_id)
-          await this.credits.refreshClaim(account.vm_id).catch(() => {})
-        if (!interval) continue
-        if (!account.enabled || !account.key_id || !account.organization_id || dueOrgs.has(account.organization_id))
+        const current = context.record === undefined ? account : context.record
+        if (
+          !eligible(current) ||
+          current.vm_id !== account.vm_id ||
+          current.organization_id !== account.organization_id
+        )
           continue
-        if (account.setup_status === 'needs_login') continue
-        const org = this.repo.getOrg(account.organization_id)
+        const org = this.repo.getOrg(current.organization_id)
         if (this.now() - Date.parse(org?.balance_checked_at || org?.updated_at || 0) < interval) continue
-        if (this.now() - (this.balanceFailedAt.get(account.account_id) ?? -Infinity) < interval) continue
         try {
           this.enqueue(context, 'balance', false)
           dueOrgs.add(account.organization_id)

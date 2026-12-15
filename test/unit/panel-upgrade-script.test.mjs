@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import fc from 'fast-check'
 
 import { resolveDrainTimeoutMs } from '../../src/lib/http/graceful-shutdown.mjs'
 
@@ -69,6 +70,32 @@ if (args[0] === 'compose') {
   process.exit(result.status ?? 1)
 } else { process.exit(2) }
 `
+
+// 7ef3fb2086: an injected fleet execution failure must leave the helper presence probe usable.
+test('fleet fixture applies injected failures only when executing the helper', () => {
+  const containerName = fc.stringMatching(/^[a-z][a-z0-9-]{0,10}$/)
+  fc.assert(
+    fc.property(containerName, fc.constantFrom('scripts', 'work dir', '工具'), (container, directory) => {
+      const helper = '/' + directory + '/fleet-services.mjs'
+      for (const fail of ['0', '1']) {
+        const cases = [
+          { args: ['test', '-f', helper], status: 0 },
+          { args: ['node', helper, '/work', '1'], status: Number(fail) },
+        ]
+        for (const { args, status } of cases) {
+          const run = spawnSync(process.execPath, ['-', 'exec', container, ...args], {
+            input: FAKE_DOCKER,
+            encoding: 'utf8',
+            env: { ...process.env, TEST_LOG: os.devNull, FAIL_FLEET: fail },
+          })
+          assert.ifError(run.error)
+          assert.equal(run.status, status, run.stderr || args.join(' '))
+        }
+      }
+    }),
+    { seed: 21407, numRuns: 6, includeErrorInReport: true },
+  )
+})
 
 async function runUpgrade({
   source = true,

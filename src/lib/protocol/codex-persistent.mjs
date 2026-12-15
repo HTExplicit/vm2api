@@ -1,3 +1,5 @@
+import { modelSlug, catalogModel } from './gpt-ids.mjs'
+
 // Persistent is a client work mode. Only native Responses uses "disabled" as its wire effort.
 export function codexEffortUpdate(input) {
   if (!Array.isArray(input)) return undefined
@@ -42,9 +44,10 @@ export function persistentMessages(messages) {
   }
 }
 
-export function persistentCatalogEntry(models, model) {
-  const id = String(model).split('/').at(-1)
-  const entry = models?.find((row) => row.id === id)
+export function persistentCatalogEntry(models, model, indexes) {
+  if (!models?.length) return null
+  const id = modelSlug(model)
+  const entry = catalogModel(models, id, indexes)
   const meta = entry?.catalog
   return entry?.visible && meta?.supported_in_api === true &&
     meta.supported_reasoning_levels?.includes('persistent') && persistentMessages(meta.model_messages) ? meta : null

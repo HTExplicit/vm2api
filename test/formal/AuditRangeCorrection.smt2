@@ -1,0 +1,62 @@
+; One delivery in the bounded query guard. textRange describes the raw
+; written interval. realRange includes date validation and the UTC offset.
+; Standard timestamps compare correctly when the written day is valid.
+; NUL-containing values are retained in storage and excluded at the source.
+(set-logic QF_LIA)
+(declare-const nul Bool)
+(declare-const abnormal Bool)
+(declare-const textRange Bool)
+(declare-const validDay Bool)
+(declare-const realRange Bool)
+(declare-const units Int)
+(assert (> units 0))
+(assert (=> (not abnormal) (= realRange (and validDay textRange))))
+(define-fun first () Int (ite (and (not nul) validDay textRange) units 0))
+(define-fun wanted () Int (ite (and (not nul) realRange) units 0))
+(define-fun correction () Int (ite (and (not nul) abnormal) (- wanted first) 0))
+(define-fun summary () Int (+ first correction))
+(define-fun detail () Int (ite abnormal wanted first))
+
+(echo "01 Corrected totals equal the exact accepted count")
+(push)
+(assert (distinct summary wanted))
+(check-sat)
+(pop)
+
+(echo "02 A canonical and an exceptional group never double count a receipt")
+(push)
+(assert (> summary units))
+(check-sat)
+(pop)
+
+(echo "03 No correction produces a negative contribution after summing")
+(push)
+(assert (< summary 0))
+(check-sat)
+(pop)
+
+(echo "04 A malformed clock contributes to neither report")
+(push)
+(assert (and nul (or (distinct summary 0) (distinct detail 0))))
+(check-sat)
+(pop)
+
+(echo "05 Detailed and summary paths agree on the same interval")
+(push)
+(assert (distinct summary detail))
+(check-sat)
+(pop)
+
+(echo "06 An offset can move a record out of the lexical interval")
+(push)
+(assert (and (not nul) abnormal validDay textRange (not realRange) (= units 1)))
+(check-sat)
+(get-value (first correction summary))
+(pop)
+
+(echo "07 An offset can bring a record into the query")
+(push)
+(assert (and (not nul) abnormal validDay (not textRange) realRange (= units 1)))
+(check-sat)
+(get-value (first correction summary))
+(pop)

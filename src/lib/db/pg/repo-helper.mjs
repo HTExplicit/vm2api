@@ -45,19 +45,22 @@ export function notifyPrimaryTablesMutated(db, tables, { force = false } = {}) {
 }
 
 /** Execute `fn(client)` inside a PostgreSQL transaction with automatic COMMIT/ROLLBACK. */
-export async function withPgTransaction(pgPool, fn) {
+export async function withPgTransaction(pgPool, fn, { readOnlySnapshot = false } = {}) {
   const client = await pgPool.connect()
+  let releaseError
   try {
-    await client.query('BEGIN')
+    await client.query(readOnlySnapshot ? 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN')
     const result = await fn(client)
     await client.query('COMMIT')
     return result
   } catch (err) {
     try {
       await client.query('ROLLBACK')
-    } catch {}
+    } catch (rollbackError) {
+      releaseError = rollbackError
+    }
     throw err
   } finally {
-    client.release()
+    client.release(releaseError)
   }
 }
