@@ -3230,8 +3230,10 @@ for (const transport of ['http', 'websocket']) {
       await f.bind()
       const started = Promise.withResolvers()
       const released = Promise.withResolvers()
+      const sessions = []
       const runtime = createMockSchedulerRuntime({
         projectRoot: f.root, sessionGate: true,
+        onAcquire: ({ params }) => sessions.push([params.sessionId, params.isEphemeralProbe]),
         onRelease: ({ payload }) => released.resolve(payload),
       })
       const host = await listenGateway(t, f, { schedulerRuntime: runtime })
@@ -3242,7 +3244,8 @@ for (const transport of ['http', 'websocket']) {
         started.resolve()
         return new Response(pending, { headers: { 'content-type': 'text/event-stream' } })
       })
-      const body = { model, input: 'run', stream: true }
+      // A short probe bypasses the session gate and can finish before the cancelled turn.
+      const body = { model, input: 'Continue the scheduled test and wait for the next turn in this same conversation.', stream: true }
       const headers = { 'content-type': 'application/json', 'x-session-id': 'same-siwc-session' }
       const url = 'http://' + host + '/v1/responses'
       if (transport === 'http') {
@@ -3267,6 +3270,7 @@ for (const transport of ['http', 'websocket']) {
       const resumed = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }) })
       assert.equal((await released.promise).outcome, 'aborted')
       assert.equal((await resumed.json()).id, 'continued')
+      assert.deepEqual(sessions, [['same-siwc-session', false], ['same-siwc-session', false]])
       assert.equal(runtime.activeLeases.size, 0)
       assert.equal(runtime.failures.length, 0)
       assert.equal(openAIAccountHold(f.vm.id), null)

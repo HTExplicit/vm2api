@@ -488,7 +488,6 @@ async fn standalone_access_point_panel_api_and_dual_transport_auto_fallback_e2e(
 
     let gap_store = GoogleAiPlanStore::new(data_dir.clone(), None).unwrap();
     gap_store.set_token_url_override(Some(format!("{mock_base}/token")));
-    gap_store.set_token_url_override(Some(format!("{mock_base}/token")));
     gap_store
         .save_credential(
             "env-shared",
@@ -2814,13 +2813,6 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
             .await
             .unwrap();
         fail_interactions.store(false, Ordering::SeqCst);
-        engine.unrest(scheduler_proto::UnrestRequest {
-            node_key: CompactString::const_new("gemini_env:env-pin-target"),
-            model_scope: None,
-            permanent_only: false,
-            clear_ban: true,
-            credential_replaced: false,
-        });
         assert!(
             google_hits.lock().unwrap().len() > google_hits_before,
             "auto_fallback test must hit mock Google AI Plan upstream (not scheduler-only 503)"
