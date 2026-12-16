@@ -215,6 +215,7 @@ test('PostgreSQL end-to-end engine, repos, read pool, metrics, aggregation, and 
         status: 500,
         error_code: 'UPSTREAM_ERROR',
         error_message: 'Anthropic Overload Notice',
+        vm_id: 'vm_1',
         user_id: 'u_pg_1',
         api_key_id: created.id,
       })
@@ -233,6 +234,32 @@ test('PostgreSQL end-to-end engine, repos, read pool, metrics, aggregation, and 
       const viewSearch = new UsageLogsView(db).listBatch({ q: 'ANTHROPIC OVERLOAD' })
       assert.equal(viewSearch.logs.length, 1)
       assert.equal(viewSearch.logs[0].requestId, 'REQ_UPPER_CASE_99')
+
+      // Exercise the same pooled reads as the slot health and usage panels.
+      const requestLog = new RequestLogStore({ db, dataDir: tmpDir })
+      const vmId = 'vm_1'
+      const end = Date.parse(now)
+      for (const [slots, slotMin] of [
+        [48, 30],
+        [84, 120],
+      ]) {
+        const since = new Date(end - slots * slotMin * 60_000).toISOString()
+        const [health, errors] = await Promise.all([
+          requestLog.healthBucketsAsync({ vmId, now: end, slots, slotMin }),
+          requestLog.topErrorsAsync({ vmId, since }),
+        ])
+        assert.equal(health.get(vmId).length, slots)
+        assert.deepEqual(health.get(vmId).at(-1), [1, 1])
+        assert.deepEqual(
+          errors.map((e) => [e.code, e.count]),
+          [['UPSTREAM_ERROR', 1]],
+        )
+      }
+      const window = { vmId, since: end - 60_000, until: end }
+      assert.deepEqual(await requestLog.costBetweenAsync(window), logs.costBetween(window))
+      assert.deepEqual(await requestLog.costByModelAsync({ vmId }), logs.costByModel({ vmId }))
+      assert.deepEqual((await requestLog.vmUsageStatsAsync({ vmId })).models, logs.vmUsageStats({ vmId }).models)
+      await assert.rejects(usageRead({ kind: 'repo', method: 'insertSummary' }), /method not readable/)
 
       // 9. Dashboard aggregation rollup (ignores client_aborted in error_requests & prunes stale outbox >24h)
       await pool.query(
