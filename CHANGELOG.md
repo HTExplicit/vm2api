@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.21102 — 2026-12-16
+
+- 修复 PostgreSQL 读取线程拒绝账号请求健康、错误排行和用量统计查询的问题。24 小时和近 7 天视图均从已有请求日志统计。
+- 包含主线已合入的 SIWC 续期记录、持续推理和传输恢复改进。备份时一并保留 `vms/.siwc-renewals/`。
+
 ## 2.0.21101 — 2026-12-16
 
 - Integrate upstream v2.0.211 and update the Debian runtime packages. Preserve the signed Gemini assets, SIWC session handling and independent prompt settings.

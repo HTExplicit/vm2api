@@ -21,7 +21,18 @@ const VIEW_METHODS = new Set([
   'sessionSuggestions',
   'exportRows',
 ])
-const REPO_METHODS = new Set(['totals', 'aggregate', 'windowStats', 'keyUsagePeriods', 'keyRecentRequests'])
+const REPO_METHODS = new Set([
+  'totals',
+  'aggregate',
+  'windowStats',
+  'keyUsagePeriods',
+  'keyRecentRequests',
+  'healthBuckets',
+  'topErrors',
+  'costBetween',
+  'costByModel',
+  'vmUsageStats',
+])
 const STATS_METHODS = new Set(['statistics', 'overview', 'timeseries', 'leaderboard', 'breakdown'])
 
 let db = null
