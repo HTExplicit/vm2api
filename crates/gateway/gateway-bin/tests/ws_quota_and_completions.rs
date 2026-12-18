@@ -698,11 +698,17 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
 
-    let app = build_gateway_router(ws_state.clone());
+    let app = build_gateway_router(ws_state);
 
-    // A) `POST /v1/completions` delegates to hosted Node and preserves `object: "text_completion"` (`choices[0].text`)!
-    let legacy_resp = app
-        .clone()
+    // A) Check the hosted Node fallback with Rust inference off. In All mode the
+    // native completions bridge would spend the quota reserved for the WS test.
+    let legacy_state = GatewayHttpState::new(
+        handover,
+        DataplaneMode::Off,
+        node_addr.to_string(),
+        Some(wired.dataplane.clone()),
+    );
+    let legacy_resp = build_gateway_router(legacy_state)
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -723,6 +729,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
         "Legacy completion from Node"
     );
     assert_eq!(node_completions_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(codex_hits.load(Ordering::SeqCst), 0);
 
     // B) Open real TCP WebSocket `GET /v1/responses` while key still has $0.01 remaining quota.
     let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

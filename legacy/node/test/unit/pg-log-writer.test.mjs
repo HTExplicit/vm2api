@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import pg from 'pg'
+import { runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { applyPgMigrations, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
 import {
@@ -1060,6 +1061,10 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
       if (sql.includes('DELETE FROM refusal_evidence_logs')) {
         return { rows: [], rowCount: 1 }
       }
+      if (sql.includes('usage_dashboard_aggregation_watermark')) {
+        const stamp = new Date(now).toISOString()
+        return { rows: [{ last_aggregated_at: stamp, v2_watermark: JSON.stringify(stamp) }] }
+      }
       if (sql.includes('WITH doomed AS') && sql.includes('account_lifetime_usage_archive')) {
         const n = usageBatchCounts[usageCallIdx] ?? 0
         usageCallIdx += 1
@@ -1350,6 +1355,7 @@ test('Live PostgreSQL end-to-end: migrations 011+014, UNNEST PgLogWriter, and ru
     assert.equal(attRows[0].terminal_state, 'succeeded')
     assert.equal(Number(attRows[0].downstream_committed), 1)
 
+    await runDashboardAggregation(pool, { fullBackfill: true })
     const clean = await runRetentionCleanupAsync(pool, {
       retainDays: 7,
       debugRetainDays: 3,

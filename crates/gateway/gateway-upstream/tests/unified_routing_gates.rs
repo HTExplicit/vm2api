@@ -924,6 +924,22 @@ mod pre_first_frame_failure_exits {
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 
+    // Build the per-slot HTTP clients before starting the short retry deadlines.
+    // Loading system roots can otherwise consume the entire budget in parallel CI.
+    // The TCP connection and every mock response are still inside the timed request.
+    fn prepare_mock_clients(runner: &FailoverRunner) {
+        for vm in runner.fleet_store().list_vms() {
+            runner
+                .api_direct_client()
+                .client_for_proxy_with_tls_and_partition(
+                    None,
+                    runner.config().tls_mode,
+                    Some(vm.vm_id.as_str()),
+                )
+                .expect("build HTTP mock client");
+        }
+    }
+
     struct TestFleet {
         routing_raw: Value,
         vms: HashMap<String, Arc<VmRuntimeRecord>>,
@@ -2168,6 +2184,7 @@ mod pre_first_frame_failure_exits {
             )),
             Arc::new(ApiDirectClient::default()),
         );
+        prepare_mock_clients(&runner);
         let master_key = ApiKeyAuthRecord {
             id: CompactString::const_new("__master__"),
             role: CompactString::const_new("master"),
@@ -2404,6 +2421,7 @@ mod pre_first_frame_failure_exits {
             )),
             Arc::new(ApiDirectClient::default()),
         );
+        prepare_mock_clients(&runner);
         let master_key = ApiKeyAuthRecord {
             id: CompactString::const_new("__master__"),
             role: CompactString::const_new("master"),
@@ -2666,6 +2684,7 @@ mod pre_first_frame_failure_exits {
             )),
             Arc::new(ApiDirectClient::default()),
         );
+        prepare_mock_clients(&runner);
         let master_key = ApiKeyAuthRecord {
             id: CompactString::const_new("__master__"),
             role: CompactString::const_new("master"),
@@ -2939,6 +2958,7 @@ mod pre_first_frame_failure_exits {
                 ..Default::default()
             },
         );
+        prepare_mock_clients(&runner);
         let master_key = ApiKeyAuthRecord {
             id: CompactString::const_new("__master__"),
             role: CompactString::const_new("master"),

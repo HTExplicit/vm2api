@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import fc from 'fast-check'
 import { readDashboardRollupStateAsync, runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
+import { runRetentionCleanupAsync } from '../../src/lib/db/pg/pg-log-writer.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { isErrorRow, SLA_OK_ERROR_CODES, FAILED_REQUEST_STATES } from '../../src/lib/admin/error-class.mjs'
 import { createFrozenSqliteDatabase } from '../../../scripts/seed-mock-sqlite.mjs'
@@ -494,6 +495,37 @@ test('health boundaries include the left edge, the final instant and offsets dow
   )
 })
 
+test('mid-hour pruning keeps the entire slot history and counts each lifetime receipt once', async (t) => {
+  const { pgPool, repo } = await ledger(t)
+  const head = now - 8 * 24 * hour
+  for (const [id, stamp, units] of [['old', head, 1], ['kept', head + hour / 2, 2], ['tail', now, 4]]) {
+    await pgPool.query(
+      `INSERT INTO usage_logs
+        (id, created_at, account_id, vm_id, usage_account_id, model, input_tokens, total_cost, pricing_model, status)
+       VALUES ($1, $2, 'A', 'V', 'owner', 'm', $3, $4, 'fixture', 200)`,
+      [id, iso(stamp), units, units / 8],
+    )
+  }
+  await runDashboardAggregation(pgPool, { fullBackfill: true })
+  const check = async () => {
+    repo.invalidateBillingCache()
+    for (const accountWindows of [null, [rule]]) {
+      const bill = await repo.billingStatsAsync({ now, accountWindows })
+      assert.deepEqual([bill.total.requests, bill.total.total_cost], [3, 7 / 8])
+      assert.equal(bill.accounts.length, 1)
+      assert.equal(bill.accounts[0].input_tokens, 7)
+      assert.equal(bill.accounts[0].window_5h.input_tokens, 4)
+      assert.deepEqual(bill.lifetime_accounts, [{ account_id: 'owner', total_cost: 7 / 8, total_tokens: 7 }])
+    }
+  }
+  await check()
+  const clean = await runRetentionCleanupAsync(pgPool, { usageCutoff: iso(head + hour / 4), now })
+  assert.equal(clean.usage_logs, 1)
+  await check()
+  await runDashboardAggregation(pgPool, { fullBackfill: true })
+  await check()
+})
+
 test('old gaps outside both recent samples are still repaired on the first read', async (t) => {
   const { db, repo, pgPool } = await ledger(t)
   const plan = t.mock.method(repo, '_billingRollupFromAccountAggQuery')
@@ -502,7 +534,8 @@ test('old gaps outside both recent samples are still repaired on the first read'
     VALUES (?,?,?,'V','m',?,?,10,0.125,'fixture')`)
   await fc.assert(
     fc.asyncProperty(fc.integer({ min: 9, max: 24 }), fc.boolean(), async (recent, warm) => {
-      db.exec('DELETE FROM usage_logs')
+      // A full backfill now preserves buckets older than the first surviving log.
+      db.exec('TRUNCATE usage_logs, usage_dashboard_hourly_accounts')
       insert.run('legacy', iso(now - (recent + 2) * hour), 'A', null, 'transport_error')
       for (let i = 1; i <= recent; i++) {
         insert.run(String(i), iso(now - i * hour), 'B', warm ? 200 : null, warm ? 'siwc-prewarm' : null)

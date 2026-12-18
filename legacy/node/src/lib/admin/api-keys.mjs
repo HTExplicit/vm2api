@@ -625,7 +625,7 @@ export class ApiKeyStore {
         rec.key_suffix = String(token).slice(-4)
         rec.key_secret = maybeEncrypt(token)
         rec.key = HASH_MARKER + hash
-        const updated = this.repo.update(rec)
+        const updated = this.repo.updateKeyMaterial(rec)
         return this._overlayDbRecord(updated)
       }
     }
@@ -645,7 +645,7 @@ export class ApiKeyStore {
         rec.key_suffix = String(token).slice(-4)
         rec.key_secret = maybeEncrypt(token)
         rec.key = HASH_MARKER + hash
-        const updated = await this.repo.updateAsync(rec)
+        const updated = await this.repo.updateKeyMaterialAsync(rec)
         return this._overlayDbRecord(updated)
       }
     }
@@ -896,7 +896,7 @@ export class ApiKeyStore {
     const rec = this.repo.getById(id)
     if (!rec) return null
     this._applyUpdatePatch(id, rec, patch)
-    const updated = this.repo.update(rec)
+    const updated = this.repo.updateMetadata(rec, { resetQuota: patch.reset_quota === true })
     this._afterUpdate(id, rec, patch)
     return this._overlayDbRecord(updated)
   }
@@ -905,7 +905,7 @@ export class ApiKeyStore {
     const rec = await this.repo.getByIdAsync(id)
     if (!rec) return null
     this._applyUpdatePatch(id, rec, patch)
-    const updated = await this.repo.updateAsync(rec)
+    const updated = await this.repo.updateMetadataAsync(rec, { resetQuota: patch.reset_quota === true })
     this._afterUpdate(id, rec, patch)
     return this._overlayDbRecord(updated)
   }
@@ -946,7 +946,7 @@ export class ApiKeyStore {
     rec.key_suffix = key.slice(-4)
     rec.key_secret = maybeEncrypt(key)
     rec.updated_at = nowIso()
-    const stored = this.repo.update(rec)
+    const stored = this.repo.updateKeyMaterial(rec)
     this._keySnapshots.delete(id)
     this._invalidateHash(prevHash, 'rotated')
     this._invalidateHash(keyHash, 'rotated')
@@ -968,7 +968,7 @@ export class ApiKeyStore {
     rec.key_suffix = key.slice(-4)
     rec.key_secret = maybeEncrypt(key)
     rec.updated_at = nowIso()
-    const stored = await this.repo.updateAsync(rec)
+    const stored = await this.repo.updateKeyMaterialAsync(rec)
     this._keySnapshots.delete(id)
     this._invalidateHash(prevHash, 'rotated')
     this._invalidateHash(keyHash, 'rotated')

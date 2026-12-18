@@ -276,7 +276,7 @@ const BUCKET_COLUMNS = Object.fromEntries(['', 'all', 'today', 'w5', 'w7', 'wf']
 function billingProjection(hourly) {
   const keys = 'account_id, vm_id, lifetime_account_id'
   const bucket = (prefix, clamp = false) => {
-    const filter = prefix === 'all' ? '' : ` FILTER (WHERE in_${prefix})`
+    const filter = prefix === 'all' && !hourly ? '' : ` FILTER (WHERE in_${prefix})`
     const sum = value => `COALESCE(SUM(${value})${filter}, 0)`
     const requests = hourly ? sum('req_count') : 'COUNT(*)' + filter
     const columns = BUCKET_COLUMNS[prefix].map(({ field, key }) => {
@@ -286,6 +286,11 @@ function billingProjection(hourly) {
     return [requests + ' AS ' + prefix + '_requests', ...columns].join(',\n      ')
   }
   const totals = [bucket('all'), bucket('today')]
+  if (hourly) totals.push(
+    'COALESCE(SUM(req_count) FILTER (WHERE in_lifetime), 0) AS lifetime_requests',
+    'COALESCE(SUM(total_cost) FILTER (WHERE in_lifetime), 0) AS lifetime_total_cost',
+    'COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) FILTER (WHERE in_lifetime), 0) AS lifetime_total_tokens',
+  )
   const windows = [false, true].map(clamp => [...totals, bucket('w5', clamp), bucket('w7', clamp)].join(',\n        '))
   const fable = ',\n      ' + bucket('wf', true)
   return (aligned, wantFable) => `SELECT
@@ -298,7 +303,7 @@ function billingProjection(hourly) {
 
 // Direct and split-hour reads use the same classification and source keys.
 // Split rows join BIGINT rollups, whereas the direct query counts raw rows.
-function billingSource(wantFable, where = null) {
+function billingSource(wantFable, where = null, { inAll = true } = {}) {
   const flag = predicate => `CASE WHEN ${predicate} THEN 1 ELSE 0 END`
   const counter = predicate => where ? `(${flag(predicate)})::bigint` : flag(predicate)
   return `SELECT
@@ -307,7 +312,7 @@ function billingSource(wantFable, where = null) {
           ${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
           created_at,
           ${flag(VALID_ISO_TS_SQL)} AS valid_ts,
-          ${where ? '1::bigint AS req_count,' : ''}
+          ${where ? `${inAll ? 'TRUE' : 'FALSE'} AS in_all, TRUE AS in_lifetime, 1::bigint AS req_count,` : ''}
           ${counter(SLA_SUCCESS_PRED)} AS is_success,
           ${counter(SLA_ERROR_PRED)} AS is_error,
           ${counter(UNPRICED_PRED_SQL)} AS is_unpriced,
@@ -316,15 +321,16 @@ function billingSource(wantFable, where = null) {
         FROM usage_logs${where ? ' u WHERE ' + where : ''}`
 }
 
-function windowColumns(win, wantFable, today) {
+function windowColumns(win, wantFable, today, hourly = false) {
+  const included = hourly ? 'base.in_all AND ' : ''
   const fable = wantFable
-    ? `,\n          (base.valid_ts = 1 AND base.is_fable = 1 AND (${win.wfExpr}) IS NOT NULL AND base.created_at >= (${win.wfExpr})) AS in_wf`
+    ? `,\n          (${included}base.valid_ts = 1 AND base.is_fable = 1 AND (${win.wfExpr}) IS NOT NULL AND base.created_at >= (${win.wfExpr})) AS in_wf`
     : ''
   return `base.is_success, base.is_error, base.is_unpriced,
           ${BASE_AMOUNTS},
-          (base.valid_ts = 1 AND base.created_at >= ${today}) AS in_today,
-          (base.valid_ts = 1 AND base.created_at >= (${win.w5Expr})) AS in_w5,
-          (base.valid_ts = 1 AND base.created_at >= (${win.w7Expr})) AS in_w7${fable}
+          (${included}base.valid_ts = 1 AND base.created_at >= ${today}) AS in_today,
+          (${included}base.valid_ts = 1 AND base.created_at >= (${win.w5Expr})) AS in_w5,
+          (${included}base.valid_ts = 1 AND base.created_at >= (${win.w7Expr})) AS in_w7${fable}
         FROM base${win.joins.length ? '\n        ' + win.joins.join('\n        ') : ''}`
 }
 
@@ -2169,14 +2175,18 @@ export class UsageLogsRepo {
 
   /**
    * Native PostgreSQL 18 billing rollup backed by `usage_dashboard_hourly_accounts`
-   * for all sealed, unpruned, whole-hour UTC buckets, plus narrow `usage_logs` range
-   * scans ONLY for:
+   * for ALL sealed whole-hour UTC buckets (including pre-prune archived hours so 7-day
+   * `usage_logs` retention never hides historical account spend), plus narrow `usage_logs`
+   * range scans ONLY for:
    *   1. Tail slice `[floorHour(watermark), +inf)`.
-   *   2. Pruned-boundary head slice `(-inf, ceilHour(pruned_through))` when retention ran.
+   *   2. Surviving mid-hour prune head slice `(-inf, min(ceilHour(pruned_through), sealedHour))`
+   *      counted ONLY toward `lifetime_accounts` (preventing double-counting with
+   *      `account_lifetime_usage_archive` while preserving the full pre-prune sealed bucket in
+   *      `accounts[]` / `total`).
    *   3. Partial UTC hours containing non-whole-hour window boundaries (`reset_5h`,
-   *      `reset_7d`, `reset_7d_oi`, rolling `5h`/`7d`, or `todayStart`), plus any sealed
-   *      hour with `has_negative = 1` when `aligned = true` (preserving exact per-row
-   *      `GREATEST(col, 0)` clamping).
+   *      `reset_7d`, `reset_7d_oi`, rolling `5h`/`7d`, or `todayStart`) at or after
+   *      `ceilHour(pruned_through)`, plus any unpruned sealed hour with `has_negative = 1`
+   *      when `aligned = true` (preserving exact per-row `GREATEST(col, 0)` clamping).
    *   4. Legacy Fable classifications affecting a requested window or outcome group.
    *
    * Preserves #3285 `VALUES ... AS MATERIALIZED` hash joins and `scoped AS MATERIALIZED`
@@ -2195,7 +2205,6 @@ export class UsageLogsRepo {
   }) {
     if (!Number.isFinite(sealedHourMs)) return null
     const unprunedHourMs = prunedThroughMs != null ? Math.ceil(prunedThroughMs / ROLLUP_HOUR_MS) * ROLLUP_HOUR_MS : null
-    if (unprunedHourMs != null && unprunedHourMs >= sealedHourMs) return null
 
     const aligned = windows !== null
     const params = []
@@ -2225,15 +2234,16 @@ export class UsageLogsRepo {
 
     const sealedHourIso = new Date(sealedHourMs).toISOString()
     const unprunedHourIso = unprunedHourMs != null ? new Date(unprunedHourMs).toISOString() : null
+    const headUpperIso = unprunedHourMs != null ? new Date(Math.min(unprunedHourMs, sealedHourMs)).toISOString() : null
     // Separate text vs timestamptz parameters prevent PG 42P08 parameter type deduction conflicts.
     const sealedTsPh = `${addParam(sealedHourIso)}::timestamptz`
     const sealedTextPh = `${addParam(sealedHourIso)}::text`
     const unprunedTsPh = unprunedHourIso ? `${addParam(unprunedHourIso)}::timestamptz` : null
-    const unprunedTextPh = unprunedHourIso ? `${addParam(unprunedHourIso)}::text` : null
+    const headUpperTextPh = headUpperIso ? `${addParam(headUpperIso)}::text` : null
     const todayTextPh = `CAST(${addParam(todayStart)} AS TEXT)`
 
     const ctes = [...win.ctes]
-    const sealedRange = `created_at < ${sealedTextPh}${unprunedTextPh ? ' AND created_at >= ' + unprunedTextPh : ''}`
+    const sealedRange = `created_at < ${sealedTextPh}${headUpperTextPh ? ' AND created_at >= ' + headUpperTextPh : ''}`
     const splitParts = []
     if (splitHourIsos.length > 0) {
       splitParts.push(`SELECT unnest(${addParam(splitHourIsos)}::timestamptz[]) AS b`)
@@ -2266,10 +2276,9 @@ export class UsageLogsRepo {
     )`)
 
     const rollupConds = [`r.bucket_start < ${sealedTsPh}`]
-    if (unprunedTsPh) rollupConds.push(`r.bucket_start >= ${unprunedTsPh}`)
     if (splitParts.length) rollupConds.push('NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)')
 
-    const rawSelect = where => billingSource(wantFable, where)
+    const rawSelect = (where, options) => billingSource(wantFable, where, options)
 
     // Older writers skipped failures before headers. For a sealed group, the
     // gap between requests and outcomes is neutral rows plus omitted failures.
@@ -2296,6 +2305,8 @@ export class UsageLogsRepo {
           NULLIF(r.lifetime_account_id, '') AS lifetime_account_id,
           to_char(r.bucket_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
           1 AS valid_ts,
+          TRUE AS in_all,
+          ${unprunedTsPh ? `(r.bucket_start >= ${unprunedTsPh})` : 'TRUE'} AS in_lifetime,
           r.total_requests::bigint AS req_count,
           r.sla_success::bigint AS is_success,
           r.sla_errors${checkPreheader ? ` + CASE WHEN g.preheader > 0
@@ -2313,8 +2324,8 @@ export class UsageLogsRepo {
       FROM split_hours sh
       CROSS JOIN LATERAL (${rawSelect('u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso')}) s`)
     baseBranches.push(rawSelect(`u.created_at >= ${sealedTextPh}`))
-    if (unprunedTextPh) {
-      baseBranches.push(rawSelect(`u.created_at < ${unprunedTextPh}`))
+    if (headUpperTextPh) {
+      baseBranches.push(rawSelect(`u.created_at < ${headUpperTextPh}`, { inAll: false }))
     }
 
     const ctePrefix = ctes.length ? `${ctes.join(',\n      ')},\n      ` : ''
@@ -2328,8 +2339,10 @@ export class UsageLogsRepo {
           base.account_id,
           base.vm_id,
           base.lifetime_account_id,
+          base.in_all,
+          base.in_lifetime,
           base.req_count,
-          ${windowColumns(win, wantFable, todayTextPh)}
+          ${windowColumns(win, wantFable, todayTextPh, true)}
         OFFSET 0
       )
       ${hourlyBillingProjection(aligned, wantFable)}
@@ -2377,9 +2390,18 @@ export class UsageLogsRepo {
       }
       const key = keyOf(baseId)
       const allBucket = readRollupBucket(r, 'all')
+      const hasLifetimeSplit = r.lifetime_requests != null
       allAccountRows.push({
         ...baseId,
         lifetime_account_id: r.lifetime_account_id,
+        ...(hasLifetimeSplit
+          ? {
+              _has_lifetime_split: true,
+              _lifetime_requests: Number(r.lifetime_requests || 0),
+              _lifetime_cost: Number(r.lifetime_total_cost || 0),
+              _lifetime_tokens: Number(r.lifetime_total_tokens || 0),
+            }
+          : {}),
         ...allBucket,
       })
 
@@ -2435,16 +2457,23 @@ export class UsageLogsRepo {
       total_cost: Number(row.total_cost || 0),
       total_tokens: Number(row.total_tokens || 0),
     }]))
-    for (const row of allAccountRows) {
-      const { lifetime_account_id, account_id, vm_id, ...costs } = row
-      if (lifetime_account_id) {
+    for (const {
+      lifetime_account_id,
+      _has_lifetime_split,
+      _lifetime_requests,
+      _lifetime_cost,
+      _lifetime_tokens,
+      account_id, vm_id, ...costs
+    } of allAccountRows) {
+      if (lifetime_account_id && (!_has_lifetime_split || _lifetime_requests > 0)) {
         const previous = lifetime.get(lifetime_account_id)
         lifetime.set(lifetime_account_id, {
           account_id: lifetime_account_id,
-          total_cost: (previous?.total_cost || 0) + row.total_cost,
-          total_tokens: (previous?.total_tokens || 0) + totalTokens(row),
+          total_cost: (previous?.total_cost || 0) + (_has_lifetime_split ? _lifetime_cost : costs.total_cost),
+          total_tokens: (previous?.total_tokens || 0) + (_has_lifetime_split ? _lifetime_tokens : totalTokens(costs)),
         })
       }
+      if (_has_lifetime_split && costs.requests <= 0 && costs.total_cost === 0) continue
       // Preserve SQL NULL and empty slot groups while folding lifetime splits.
       const key = JSON.stringify([account_id, vm_id])
       const previous = bySlot.get(key)

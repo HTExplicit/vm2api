@@ -18,8 +18,8 @@ import {
   displayTotalTokens,
   finalChainItem,
   finalProviderName,
-  hasFastMode,
   formatShortDistance,
+  hasFastMode,
   isGeminiTierEquivalentModel,
   isInFlightLog,
   isStickySelectionReason,
@@ -1091,4 +1091,24 @@ it('keeps explicit effort authoritative and falls back only for legacy Gemini ro
     ),
     { seed: 18302, numRuns: 100 }
   )
+})
+
+describe('hasFastMode', () => {
+  it.each(['fast', 'priority'])(
+    'recognizes OpenAI %s with standard speed',
+    (serviceTier) => {
+      const row = {
+        speed: 'standard',
+        serviceTier,
+        upstreamServiceTier: 'default',
+      }
+      expect(hasFastMode(row as UsageLogRow)).toBe(true)
+    }
+  )
+
+  it('keeps standard and ultrafast separate and preserves Anthropic fast', () => {
+    expect(hasFastMode({ serviceTier: 'standard' } as UsageLogRow)).toBe(false)
+    expect(hasFastMode({ serviceTier: 'ultrafast' } as UsageLogRow)).toBe(false)
+    expect(hasFastMode({ speed: 'fast' } as UsageLogRow)).toBe(true)
+  })
 })
