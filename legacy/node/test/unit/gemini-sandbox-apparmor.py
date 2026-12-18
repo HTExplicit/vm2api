@@ -468,6 +468,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
                             "login": True,
                             "proxy_id": "px-1",
                             "proxy_url": proxy_url,
+                            "proxy_sha256": hashlib.sha256(proxy_url.encode()).hexdigest(),
                         },
                     )
             self.assertEqual(ctx.exception.code, "gemini_sandbox_apparmor_restricted")
