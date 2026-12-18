@@ -502,7 +502,8 @@ test('old gaps outside both recent samples are still repaired on the first read'
     VALUES (?,?,?,'V','m',?,?,10,0.125,'fixture')`)
   await fc.assert(
     fc.asyncProperty(fc.integer({ min: 9, max: 24 }), fc.boolean(), async (recent, warm) => {
-      db.exec('DELETE FROM usage_logs')
+      // A full backfill now preserves buckets older than the first surviving log.
+      db.exec('TRUNCATE usage_logs, usage_dashboard_hourly_accounts')
       insert.run('legacy', iso(now - (recent + 2) * hour), 'A', null, 'transport_error')
       for (let i = 1; i <= recent; i++) {
         insert.run(String(i), iso(now - i * hour), 'B', warm ? 200 : null, warm ? 'siwc-prewarm' : null)

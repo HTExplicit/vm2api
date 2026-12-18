@@ -12,6 +12,11 @@ const options = { usageCutoff: cutoff, debugCutoff: cutoff, now: Date.parse(fres
 async function open(t) {
   const db = await openTestDatabase({ prefix: 'log_retention' })
   t.after(() => db.close())
+  await db.pgPool.query('UPDATE usage_dashboard_aggregation_watermark SET last_aggregated_at = $1 WHERE id = 1', [fresh])
+  await db.pgPool.query(
+    "INSERT INTO settings (key, value, updated_at) VALUES ('dashboard_rollup_v2_watermark', $1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    [JSON.stringify(fresh), fresh],
+  )
   return db.pgPool
 }
 
