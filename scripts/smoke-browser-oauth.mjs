@@ -5,9 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createBrowserFixture } from './browser-fixture.mjs'
-import { SlotBrowserManager } from '../src/lib/browser/slot-browser-manager.mjs'
-import { CodexBrowserLoginService } from '../src/lib/oauth/codex-browser-login.mjs'
-import { resolveSlotOAuthProxy } from '../src/lib/vm/proxy-resolve.mjs'
+import { SlotBrowserManager } from '../legacy/node/src/lib/browser/slot-browser-manager.mjs'
+import { CodexBrowserLoginService } from '../legacy/node/src/lib/oauth/codex-browser-login.mjs'
+import { resolveSlotOAuthProxy } from '../legacy/node/src/lib/vm/proxy-resolve.mjs'
 
 // Real production service and CDP callback interception, with local fake tokens.
 // No account login, token endpoint, model request or callback HTTP listener.

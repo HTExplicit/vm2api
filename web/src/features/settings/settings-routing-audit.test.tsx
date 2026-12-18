@@ -226,7 +226,27 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       server.compatibility.cache_breakpoints
     )
     expect(compat.count_tokens).toBe(true)
-    expect(compat.count_tokens_mode).toBe('calibrated')
+    expect(compat.count_tokens_mode).toBe('local')
+
+    for (const legacyMode of ['calibrated', 'passthrough']) {
+      const legacyServer = {
+        ...server,
+        compatibility: {
+          ...server.compatibility,
+          count_tokens_mode: legacyMode,
+        },
+      }
+      const legacyDraft = {
+        ...legacyServer,
+        compatibility: {
+          ...legacyServer.compatibility,
+          count_tokens: true,
+        },
+      }
+      const legacyCompat = buildRoutingSavePayload(legacyDraft, legacyServer)
+        .body.compatibility as Record<string, unknown>
+      expect(legacyCompat.count_tokens_mode).toBe('local')
+    }
     expect(compat.preserve_pruned_tool_results).toBe(false)
     expect(compat.tool_result_prune_cache_mib).toBe(32)
   })
@@ -372,7 +392,7 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
     expect(FAILOVER_DEFAULTS.max_account_switches).toBe(3)
     const shipped = JSON.parse(
       readFileSync(
-        new URL('../../../../src/config/routing.json', import.meta.url),
+        new URL('../../../../config/routing.json', import.meta.url),
         'utf8'
       )
     )

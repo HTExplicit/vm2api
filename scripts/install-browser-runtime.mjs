@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { AccountBrowserRuntime } from '../src/lib/browser/account-browser-runtime.mjs'
+import { AccountBrowserRuntime } from '../legacy/node/src/lib/browser/account-browser-runtime.mjs'
 
 // Same installer used by the panel; no browser page or real account is opened.
 const dataDir = process.argv[2]

@@ -256,7 +256,11 @@ docker() {
       fi
       ;;
     pull) printf 'pull %s\n' "$2" >> "$TRACE" ;;
-    exec) shift; printf 'exec %s\n' "$*" >> "$TRACE" ;;
+    exec)
+      shift
+      if [ "$2" = "test" ] && [ "$3" = "-f" ]; then return 0; fi
+      printf 'exec %s\n' "$*" >> "$TRACE"
+      ;;
   esac
 }
 '''
@@ -268,7 +272,7 @@ docker() {
             self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
             self.assertEqual(
                 trace.read_text().splitlines(),
-                ["exec vm2api node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile --dry-run"],
+                ["exec vm2api node /opt/vm2api/legacy/scripts/fleet-services.mjs /opt/vm2api --reconcile --dry-run"],
             )
 
             trace.unlink()
@@ -282,7 +286,7 @@ docker() {
                 trace.read_text().splitlines(),
                 [
                     "pull ghcr.io/dofastted/kin-kvm-debian:13",
-                    "exec vm2api node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile --pull-crag --recreate-outdated --crag-tag=payload-2026.11.28-crag-3.1.31 --components=crag",
+                    "exec vm2api node /opt/vm2api/legacy/scripts/fleet-services.mjs /opt/vm2api --reconcile --pull-crag --recreate-outdated --crag-tag=payload-2026.11.28-crag-3.1.31 --components=crag",
                 ],
             )
 
@@ -354,7 +358,7 @@ docker() {
             self.assertEqual(
                 trace.read_text().splitlines(),
                 [
-                    "exec vm2api node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --dry-run --json --ids=vm-01,vm-02 --components=disk,config --concurrency=3 --disk-warn-pct=85 --no-resize --recreate-outdated --pull-crag --crag-tag=payload-2026.11.30-crag-4.0.1 --strict",
+                    "exec vm2api node /opt/vm2api/legacy/scripts/vm-maintain.mjs /opt/vm2api --dry-run --json --ids=vm-01,vm-02 --components=disk,config --concurrency=3 --disk-warn-pct=85 --no-resize --recreate-outdated --pull-crag --crag-tag=payload-2026.11.30-crag-4.0.1 --strict",
                 ],
             )
 
@@ -369,7 +373,7 @@ docker() {
                 trace.read_text().splitlines(),
                 [
                     "pull ghcr.io/dofastted/kin-kvm-debian:13",
-                    "exec vm2api node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --concurrency=4",
+                    "exec vm2api node /opt/vm2api/legacy/scripts/vm-maintain.mjs /opt/vm2api --apply --concurrency=4",
                 ],
             )
 

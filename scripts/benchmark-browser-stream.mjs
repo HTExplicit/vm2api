@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { performance } from 'node:perf_hooks'
-import { BrowserStream } from '../src/lib/browser/browser-stream.mjs'
+import { BrowserStream } from '../legacy/node/src/lib/browser/browser-stream.mjs'
 import { createBrowserFixture } from './browser-fixture.mjs'
 
 // Real rendering/encoding benchmark with synthetic content only. The proxy has

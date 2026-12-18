@@ -193,8 +193,8 @@ if (!args.has('child')) {
   const names = unwatch.names
   for (const name of names) counters[name] = 0
   const load = (relative) => import(pathToFileURL(path.join(root, relative)).href)
-  const { handleCodexProtocol } = await load('src/lib/protocol/handle-codex.mjs')
-  const { resetOpenAIAccountRuntime } = await load('src/lib/pool/openai-account-runtime.mjs')
+  const { handleCodexProtocol } = await load('legacy/node/src/lib/protocol/handle-codex.mjs')
+  const { resetOpenAIAccountRuntime } = await load('legacy/node/src/lib/pool/openai-account-runtime.mjs')
   let database
   let schedulerRuntime
   let runtimeStore
@@ -375,7 +375,7 @@ if (!args.has('child')) {
     database = await benchmarkDatabase(root, 'admission_bench', true)
     if (config.runtime_store) {
       assert.ok(database.pgPool, '--runtime-store requires an isolated PostgreSQL fixture')
-      const { CodexRuntimeStore, setActiveCodexRuntimeStore } = await load('src/lib/pool/codex-runtime-store.mjs')
+      const { CodexRuntimeStore, setActiveCodexRuntimeStore } = await load('legacy/node/src/lib/pool/codex-runtime-store.mjs')
       runtimeStore = new CodexRuntimeStore({ db: database.db, pgPool: database.pgPool })
       setActiveCodexRuntimeStore(runtimeStore)
       const hydrated = await runtimeStore.hydrateAndBackfill(fixture)
@@ -383,8 +383,8 @@ if (!args.has('child')) {
       assert.ok(runtimeStore.shouldBypassVmJsonHotWrite())
     }
     if (database.pgPool) {
-      const { createSchedulerRuntime } = await load('src/lib/scheduler/scheduler-runtime.mjs')
-      const { listVms, schedulerVmReaders } = await load('src/lib/vm/vm-registry.mjs')
+      const { createSchedulerRuntime } = await load('legacy/node/src/lib/scheduler/scheduler-runtime.mjs')
+      const { listVms, schedulerVmReaders } = await load('legacy/node/src/lib/vm/vm-registry.mjs')
       const runDir = path.join(fixture, 'run')
       schedulerRuntime = createSchedulerRuntime({
         codexRuntimeStore: runtimeStore,
@@ -435,7 +435,7 @@ if (!args.has('child')) {
       const stats = runtimeStore.stats()
       assert.equal(stats.flush_errors, 0)
       assert.equal(stats.dirty_count, 0)
-      const { listAllCodexRuntimeAsync } = await load('src/lib/db/repos/codex-runtime-repo.mjs')
+      const { listAllCodexRuntimeAsync } = await load('legacy/node/src/lib/db/repos/codex-runtime-repo.mjs')
       const records = await listAllCodexRuntimeAsync(database.pgPool)
       assert.equal(records.size, slots)
       for (const id of restrictedIds) assert.equal(records.get(id)?.used_7d_pct, 100)

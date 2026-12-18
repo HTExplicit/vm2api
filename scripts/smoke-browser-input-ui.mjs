@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { WebSocketServer } from 'ws'
-import { BrowserStream } from '../src/lib/browser/browser-stream.mjs'
+import { BrowserStream } from '../legacy/node/src/lib/browser/browser-stream.mjs'
 import { createBrowserFixture } from './browser-fixture.mjs'
 import { createUiServer, launchUiBrowser, executablePath } from './ui-smoke-fixture.mjs'
 

@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import test from 'node:test'
 import { chromium } from 'playwright-core'
-import { buildUiFixture } from '../helpers/build-ui-fixture.mjs'
+import { buildUiFixture } from '../../legacy/node/test/helpers/build-ui-fixture.mjs'
 
 test('Pelican preserves selection, result views, downloads and scoped history across reloads', {
   timeout: 60_000,

@@ -9,7 +9,7 @@ import type {
   UsageLogRow,
 } from '@/types/panel-usage-logs'
 import { toast } from 'sonner'
-import { geminiAuditEffort, modelMismatch } from '../../../../src/lib/protocol/model-audit.mjs'
+import { geminiAuditEffort, modelMismatch } from '../../../../legacy/node/src/lib/protocol/model-audit.mjs'
 import { formatTokenAmount } from '@/lib/usage-format'
 import { parseSlotCode } from '@/lib/vm-name'
 
@@ -27,6 +27,13 @@ export async function copyText(text: string) {
 /** 状态 badge 配色（hub `getStatusBadgeClassName`）。null = 无状态码。 */
 const COMMITTED_FAILURE_BADGE =
   'bg-orange-100 text-orange-800 border-orange-300 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-700'
+
+const OK_FINAL_STATES = new Set([
+  'verified',
+  'health-cache',
+  'warmup-intercept',
+  'desktop-connection-probe',
+])
 
 export function statusBadgeClass(
   statusCode: number | null,
@@ -75,7 +82,7 @@ export function statusBadgeTooltip(
 function isFailedTerminal(state: string | null | undefined): boolean {
   return (
     !!state &&
-    state !== 'verified' &&
+    !OK_FINAL_STATES.has(state) &&
     state !== 'started' &&
     state !== 'siwc-prewarm' &&
     state !== 'cancelled'
@@ -125,7 +132,7 @@ export function isCommittedFailure(
     statusCode < 300 &&
     finalState != null &&
     finalState !== '' &&
-    finalState !== 'verified'
+    !OK_FINAL_STATES.has(finalState)
   )
 }
 
@@ -854,7 +861,7 @@ export function chainItemStatus(item: ProviderChainItem): ChainItemStatus {
     (item.upstreamStatus != null && item.upstreamStatus >= 400)
   )
     return 'failure'
-  if (item.terminalState === 'verified') return 'success'
+  if (item.terminalState && OK_FINAL_STATES.has(item.terminalState)) return 'success'
   if (item.terminalState && item.terminalState !== 'started') return 'failure'
   return 'pending'
 }

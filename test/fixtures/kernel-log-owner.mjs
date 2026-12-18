@@ -15,7 +15,7 @@ if (role === 'writer') {
   }
   process.exitCode = exitCode
 } else {
-  const { captureCodexKernelLogs } = await import('../../src/lib/transport/codex-kernel-supervisor.mjs')
+  const { captureCodexKernelLogs } = await import('../../legacy/node/src/lib/transport/codex-kernel-supervisor.mjs')
   const writer = spawn(process.execPath, [import.meta.filename, 'writer', input], {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,

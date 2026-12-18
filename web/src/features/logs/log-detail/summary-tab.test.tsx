@@ -288,6 +288,32 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('CRAGGemini (craggemini)')
   })
 
+  it('treats historical local 200 short-circuit finalState values such as health-cache as OK instead of committed failure', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'health-cache',
+            errorLabel: null,
+            errorMessage: null,
+            errorDetails: null,
+            errorClass: null,
+            errorCode: null,
+            via: 'health-cache',
+            stopReason: 'end_turn',
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('>200<')
+    expect(html).toContain('请求成功完成')
+    expect(html).not.toContain('流内失败')
+    expect(html).not.toContain('下游已提交 2xx，但流内终态失败')
+  })
+
   it('renders requested/actual thinking effort mapping (ultra/xhigh) styled by actual effort', () => {
     const mappedHtml = renderToStaticMarkup(
       <TooltipProvider>

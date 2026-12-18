@@ -34,7 +34,7 @@ x-api-key: sk-vm-…
 | 方法 | 路径 | 入站 | 出站给客户端 |
 |------|------|------|--------------|
 | `POST` | `/v1/messages` 或 `/messages` | Anthropic Messages | Anthropic Messages / SSE |
-| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | 按 `count_tokens_mode` 返回校算或本地估算 `{ input_tokens }`（CRAG/API Key 走上游，Gemini/Codex 本地估算）。**默认开**（显式 `false` 关），见下 |
+| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | 仅本地 CJK 感知与结构化开销估算 `{ input_tokens }`，不请求上游、不选号、不绑定 sticky、不耗 RPM 与计费。**默认开**（显式 `false` 关），见下 |
 | `GET` | `/v1/usage` | — | 当前账户 5H/7D，Claude 与 GPT 均可（`unit=percent_used`） |
 | `GET` | `/v1/me/quota` | — | 本 Key 的额度、窗口、RPM、并发，以及现在会不会被拦（只限托管 Key） |
 | `GET` | `/v1/me/usage` | — | 本 Key 今天 / 近 7 天 / 近 30 天用量（按模型）和最近请求（只限托管 Key） |
@@ -46,6 +46,11 @@ x-api-key: sk-vm-…
 | `GET` | `/v1beta/models` · `/v1beta/models/:model` | — | Google Gemini 格式模型目录与单模型条目 |
 | `POST` | `/v1/images/generations` 或 `/images/generations` | OpenAI Images JSON | Codex Images JSON |
 | `POST` | `/v1/images/edits` 或 `/images/edits` | OpenAI Images JSON / multipart | Codex Images JSON |
+| `POST` | `/v1/audio/transcriptions` 或 `/audio/transcriptions` | OpenAI 转录 multipart | OpenAI 转录 `json` / `text` / `verbose_json` / `srt` / `vtt`（仅 Rust 网关，见下） |
+| `POST` | `/v1/files` 或 `/files` | `multipart/form-data` · JSON · 原始二进制 | Codex 三段式上传结果（`file_id`/`id`、`uri`、`download_url` 等，仅 Rust 网关，见下） |
+| `POST` | `/v1/realtime/calls` 或 `/realtime/calls` | SDP offer（JSON / `application/sdp` / multipart） | SDP answer + `Location` / `x-kin-realtime-call-id`（仅 Rust 网关，见下） |
+| `GET` + Upgrade | `/v1/realtime?call_id=…` · `/v1/realtime/calls/:call_id` | Realtime Sideband WebSocket | 双向透传 Text / Binary / Ping / Pong / Close（普通 GET 返回 426，仅 Rust 网关） |
+| `POST` | `/v1/realtime/calls/:call_id/hangup` 或 `/realtime/calls/:call_id/hangup` | 可选 JSON / 空体 | 透传挂断并立即清理 `call_id` 归属登记（仅 Rust 网关） |
 | `GET` | `/health` · `/` · `/v1/meta` | 无鉴权 | 能力 / 限制 / 计数 |
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
@@ -91,7 +96,36 @@ vm2api 先选模型的上下文价格档，再将订阅倍率应用于输入、�
 
 完整工具调用/结果、调用 ID、namespace 内的 function/custom、加密 reasoning 与 Responses Lite 继续支持。namespace 及 Lite `additional_tools` 中的实际工具同样校验；function/custom 的业务参数 schema 不作资源扫描。文件 ID、向量库、容器与远程 MCP 服务器等账户资源不能通过历史或 hosted tool 引用。本节不改变 OAuth Codex 的协议契约。
 
-## Anthropic 工具续接
+### 音频转录 `/v1/audio/transcriptions`
+
+`multipart/form-data` 字段：`file`（必填，单个文件）、`model`（必填）、`language`（ISO-639-1，可选）、`prompt`（可选，作为拼写/上下文提示）、`response_format`（`json` 默认 · `text` · `verbose_json` · `srt` · `vtt`）、`temperature`（0–1）。不支持 `stream: true`。
+
+- **鉴权与计费**：先鉴权再读上传体，未带 Key 直接 401。转录经统一数据面以 Gemini `generateContent` 执行，与普通 Gemini 请求同样经过 Key Scope、RPM/额度、并发、选号、切号与计费；用量日志的路径记为 `/v1/audio/transcriptions`。Key 的 `allowed_models` 按**实际执行的 Gemini 模型**校验。
+- **模型路由**：`whisper-1`、`gpt-4o-transcribe`、`gpt-4o-mini-transcribe` 映射到 `gemini-3.8-flash`；也可直接传支持音频的 `gemini-*` 模型。图像、嵌入、TTS、Live 类模型与非 Gemini 模型返回 400 `model_not_supported`。
+- **文件校验**：以容器魔数判定类型（WAV、MP3/MPEG 帧、AAC ADTS、M4A/MP4 `ftyp`、Ogg/Opus、FLAC、WebM/Matroska、AIFF），扩展名与 `Content-Type` 只做白名单检查；改了扩展名的非音频内容返回 400 `invalid_audio_file`，不产生上游请求。文件上限 25 MiB，且不超过当前入站体积上限换算成 base64 后可容纳的大小（默认 32 MiB 入站上限下约 24 MiB），超限返回 413 `file_too_large`。
+- **结果过滤**：丢弃 `thought` 分片；无正文返回 502 `transcription_empty`；不足 320 字符且含“请提供音频”类话术的回复视为模型未读到音频，返回 502 `transcription_refused`。
+- **时间轴**：Gemini 不返回分段时间。`verbose_json` / `srt` / `vtt` 只给一个从 0 开始的分段；WAV、FLAC 由文件头算出精确时长作为结束时间，其他容器 `duration` / `end` 为 `null`，字幕结束时间写 `99:59:59`。
+- **不可用时**：Gemini 与 API 数据面平台都关闭时返回 503 `transcription_backend_disabled`，不回落 Node。
+- **通道限制**：当前 CRAGGemini 只接受图片 `inlineData`，选到 CRAGGemini 槽位的转录会收到上游 400；Google AI Plan 与 Gemini API Key 直连通道可正常处理音频。
+
+### Codex 文件上传 `/v1/files`
+
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 在 `/internal/v1/describe` 声明 `files_upload` 能力；缺失能力返回 `501 codex_kernel_capability_unsupported`，内核不可达返回 `503 codex_kernel_unavailable`）。
+
+- **鉴权与载荷**：先校验 API Key、分组权限（`openai`/`all`）、额度/RPM 与并发，再读取请求体。支持 `multipart/form-data`（`file` 必填，可选 `purpose`/`use_case`）、`application/json`（`file_name` + `content_base64`；自动剥离入站伪造的 `account`/`env_generation`/`binding_generation`）及原始二进制（需携带 `x-kin-file-name`，可选 `x-kin-use-case`）。
+- **租户隔离与同账号钉选**：上传成功后在进程内有界 TTL 表记录 `file_id -> (api_key_id, node_key/account_ref)`。后续 `/v1/responses`、`/v1/chat/completions` 或 Responses WebSocket 携带 `input_audio`/`input_image`/`input_file`/`file` 的 `file_id`（含 `sediment://` 前缀）命中登记表时：
+  - 若发起方 `api_key_id` 与上传方不一致，调度前直接返回 `403 file_access_denied`（零上游请求）；
+  - 若为同一 Key，调度自动将候选范围收窄回原上传 Codex 账号（不绕过池、租户或模型策略），保证 OpenAI `file_id` 回到上传时的同一账号；同一请求混用分属不同账号的已登记 `file_id` 返回 `400 conflicting_file_accounts`。
+
+### Codex Realtime 语音 `/v1/realtime/*`
+
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 声明 `realtime_calls` 能力；缺失返回 `501 codex_kernel_capability_unsupported`）。
+
+- **建链 `POST /v1/realtime/calls`（别名 `/realtime/calls`）**：先鉴权/配额/并发再读体，透传 `application/json`、`application/sdp` 或 `multipart/form-data` 及查询参数（如 `?intent=quicksilver&architecture=avas`）至内核；成功后从 `x-kin-realtime-call-id` / `Location` 解析 `call_id`，以 1 小时有界 TTL 登记 `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`。
+- **Sideband `GET /v1/realtime?call_id=…` 与 `GET /v1/realtime/calls/:call_id`（WebSocket Upgrade）**：普通 HTTP GET 返回 `426 websocket_upgrade_required`。升级前先鉴权并强制比对 `call_id` 归属（未知返回 `404 realtime_call_not_found`，跨 Key 返回 `403 realtime_call_forbidden`），再按登记的账号与 `binding_generation` 精准路由至原内核实例，经 UDS HTTP/1.1 WebSocket 双向透传所有帧；上游 404/410 立即清理登记，断连释放并发与连接句柄。支持 `?style=realtime_query|realtime_calls|live`。
+- **挂断 `POST /v1/realtime/calls/:call_id/hangup`（别名 `/realtime/calls/:call_id/hangup`）**：先鉴权并强制比对 `call_id` 归属（跨 Key 返回 `403 realtime_call_forbidden`），精准路由至原内核账号；上游 2xx/404/410 立即清理登记。
+
+### Anthropic 工具续接
 
 `/v1/messages` 返回的 `tool_use` 是下一轮工具历史的依据。同一认证主体、入站会话和模型下，网关在完整响应后短期保留公开的工具块（含 `id`、`name`、解析后的 `input`、`caller` 和扩展字段）。客户端应优先原样回传。命中记录时，网关用原块还原历史，不改工具结果正文或 `is_error`。当调用 ID 和工具名均匹配 Bash 调用时，保留客户端回传的字符串 `input.command`，使父会话与新 fork 转发相同的历史命令。
 
@@ -273,11 +307,10 @@ SIWC 返回 `server_is_overloaded` 时，网关在输出前直接换用另一个
 
 ## count_tokens / usage
 
-`POST /v1/messages/count_tokens` 受 `routing.compatibility.count_tokens` 控制，**默认开启**（显式设为 `false` 时返回 404；面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。同时支持 `routing.compatibility.count_tokens_mode` 切换计算/校算方式（`calibrated` 默认算法校算 / `local` 纯本地估算 / `passthrough` 上游原值透传）：
+`POST /v1/messages/count_tokens`（含 `/messages/count_tokens`）受 `routing.compatibility.count_tokens` 控制，**默认开启**（仅显式设为 `false` 时返回 404；面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。`routing.compatibility.count_tokens_mode` 固定为 `local`（缺省以及历史 `calibrated` / `passthrough` 等旧值均强制走本地估算，保存配置时自动归一化为 `local`）：
 
-- `calibrated`（默认）：选当前可用槽位（**只 peek，不写、不拆 sticky，不计 RPM 与费用**）转发上游 `/v1/messages/count_tokens` 后，按网关注入提示词与 `mcp__` 工具改写净开销自动校算，返回调用方真实入站 `input_tokens`；无上游 count_tokens 的协议（如 Gemini / Google AI Plan / OpenAI Responses）或上游返回 404/405/501 时自动回退到 CJK 感知本地校准算法
-- `local`：不发起上游请求，直接使用本地 CJK 感知与结构化开销算法估算 `{ input_tokens }`
-- `passthrough`：直接透传上游返回的原始 `input_tokens`（仅按 `usage_passthrough_presets` 扣减），不支持时回退本地估算（Node 兜底路径下不含 `count_tokens_v1` 的旧式 OAuth 槽仍返回 5H/7D）
+- 所有计数入口（Anthropic `/v1/messages/count_tokens`、`/messages/count_tokens` 返回 `{ input_tokens }`；OpenAI `/v1/responses/input_tokens` 返回 `{ object: "response.input_tokens", input_tokens }`；Gemini `:countTokens` 返回 `{ totalTokens }`）均在认证、Key 范围、模型校验、`claude_code_only`、`blocked_clients` 与风控等前置门禁通过后直接本地短路
+- 仅使用本地 CJK 感知与结构化开销算法估算，**不进入调度、不选号、不建连、不绑定 sticky、不消耗 RPM、不计费、不发起真实上游请求**；前置门禁通过且池中无可用 VM/账号时仍返回 200 与零 RPM 消耗
 
 ```bash
 curl -sS http://127.0.0.1:8787/v1/messages/count_tokens \

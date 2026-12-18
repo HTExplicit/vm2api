@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { PlatformAdapter, BILLING_CREDIT_GRANTS_URL } from '../src/lib/openai-api/platform-adapter.mjs'
+import { PlatformAdapter, BILLING_CREDIT_GRANTS_URL } from '../legacy/node/src/lib/openai-api/platform-adapter.mjs'
 import { createBrowserFixture } from './browser-fixture.mjs'
 
 const EMAIL = 'billing-fixture@example.test'

@@ -47,8 +47,8 @@ const ROUNDS = integer('rounds', 1, 100)
 const TARGET = integer('target', 0, 100)
 const TIMER_MS = integer('timer-ms', 1, 100)
 const moduleAt = (relative) => pathToFileURL(path.join(ROOT, relative)).href
-const { UsageLogsRepo } = await import(moduleAt('src/lib/db/repos/usage-logs-repo.mjs'))
-const { startSqlitePool, stopSqlitePool, usageRead, readAll } = await import(moduleAt('src/lib/db/sqlite-pool.mjs'))
+const { UsageLogsRepo } = await import(moduleAt('legacy/node/src/lib/db/repos/usage-logs-repo.mjs'))
+const { startSqlitePool, stopSqlitePool, usageRead, readAll } = await import(moduleAt('legacy/node/src/lib/db/sqlite-pool.mjs'))
 assert.equal(typeof UsageLogsRepo.prototype.billingStatsReadOnly, 'function', 'checkout lacks read-only billing query')
 
 const NOW = Date.now()

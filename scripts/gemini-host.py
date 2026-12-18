@@ -74,14 +74,15 @@ _ACP_STATUS_PASSTHROUGH_KEYS = (
 
 
 def _load_min_agy_version():
-    spec_path = ROOT / "src/config/agy-acp-spec.json"
-    try:
-        data = json.loads(spec_path.read_text(encoding="utf-8"))
-        val = data.get("min_agy_version") if isinstance(data, dict) else None
-        if isinstance(val, str) and _SEMVER_PARTS.fullmatch(val.strip()):
-            return val.strip()
-    except (OSError, ValueError):
-        pass
+    for rel in ("config/agy-acp-spec.json", "src/config/agy-acp-spec.json"):
+        spec_path = ROOT / rel
+        try:
+            data = json.loads(spec_path.read_text(encoding="utf-8"))
+            val = data.get("min_agy_version") if isinstance(data, dict) else None
+            if isinstance(val, str) and _SEMVER_PARTS.fullmatch(val.strip()):
+                return val.strip()
+        except (OSError, ValueError):
+            continue
     return DEFAULT_MIN_AGY_VERSION
 
 
@@ -128,6 +129,12 @@ TERMINAL_READ = 16384
 TERMINAL_INPUT = 1024
 ATTEMPT = re.compile(r"[a-f0-9]{32}\Z")
 TOKEN_NAME = "antigravity-oauth-token"
+# AGY >= 1.5.2x writes unified consumer OAuth to `antigravity-oauth-token-unified`
+# while older builds (and our own imports) use the legacy name. Terminal login must
+# discover either, so a panel image never goes blind against a host that writes the
+# other name. Legacy stays first: hosts that still only read TOKEN_NAME keep working.
+TOKEN_NAME_UNIFIED = f"{TOKEN_NAME}-unified"
+TOKEN_NAMES = (TOKEN_NAME, TOKEN_NAME_UNIFIED)
 ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,2}\Z")
 CLI_SETTINGS = {
     "toolPermission": "strict",
@@ -508,7 +515,7 @@ DEFAULT_RUNTIME_POLICY = {
     "max_queue": 32,
     "queue_timeout_ms": 10000,
     "timeout_ms": 0,
-    "first_byte_timeout_ms": 90000,
+    "first_byte_timeout_ms": 180000,
     "idle_timeout_ms": 180000,
     "mcp_tool_timeout_ms": 1800000,
     "circuit_failure_threshold": 0,
@@ -2312,7 +2319,9 @@ NATIVE_CAPABILITIES = (
 )
 _SAFE_ERROR_REASON_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
 _SAFE_ERROR_SECRET_RE = re.compile(
-    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,}|postgres(?:ql)?://[^\s\"'<>]+)",
+    r"Bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s\"'<>]*|postgres(?:ql)?://[^\s\"'<>]+"
+    r"|[a-z][a-z0-9+.-]*://[^\s/\"'<>]*@[^\s\"'<>]*"
+    r'''|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password)[\\"']*\s*[:=]\s*.*''',
     re.IGNORECASE,
 )
 _SAFE_VALIDATION_ACTION_URL_RE = re.compile(
@@ -2334,8 +2343,20 @@ def _safe_error_action_url(value):
         or _SAFE_APPEAL_ACTION_URL_RE.fullmatch(candidate)
     ):
         return None
-    parts = candidate.split("/", 3)
-    if len(parts) < 4 or "@" in parts[2]:
+    # Only passive Google challenge/support parameters. Reject encoded delimiters,
+    # nested redirects and credentials before either persisting or rendering a link.
+    parts = urlsplit(candidate)
+    if not re.fullmatch(r"/[A-Za-z0-9._~/-]+", parts.path) or _SAFE_ERROR_SECRET_RE.search(candidate):
+        return None
+    if parts.query and not all(
+        re.fullmatch(
+            r"(?:(?:plt|sarp|scc|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+"
+            r"|authuser"
+            r"|continue=https://developers\.google\.com/gemini-code-assist/auth/[A-Za-z0-9._~/-]+)",
+            item,
+        )
+        for item in parts.query.split("&")
+    ):
         return None
     return candidate
 
@@ -2350,7 +2371,9 @@ def _normalize_error_reason(value):
 def _sanitize_host_error_detail(value, limit=300):
     if not isinstance(value, str):
         return None
-    cleaned = _SAFE_ERROR_SECRET_RE.sub("[redacted]", value)
+    if re.search(r"%[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}", value):
+        return "[redacted]"
+    cleaned = _SAFE_ERROR_SECRET_RE.sub("[redacted]", value.replace(r"\/", "/"))
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:limit] if cleaned else None
@@ -2388,6 +2411,152 @@ INFERENCE_ERROR_CODES = frozenset(
         *LICENSE_ERROR_CODES,
     }
 )
+
+# Post-login onboarding (see Host.onboarding_request).
+ONBOARDING_STEPS = ("token_exchange", "init", "probe_models", "smoke_chat")
+ONBOARDING_RUNNABLE_STEPS = frozenset(ONBOARDING_STEPS[1:])
+ONBOARDING_STATUSES = frozenset({"pending", "running", "completed", "failed"})
+ONBOARDING_SMOKE_PROMPT = "Reply with OK"
+ONBOARDING_SMOKE_TIMEOUT = 75.0
+ONBOARDING_ERROR_CODES = frozenset(
+    {
+        *INFERENCE_ERROR_CODES,
+        "gemini_account_read_failed",
+        "gemini_authorization_unavailable",
+        "gemini_egress_setup_failed",
+        "gemini_environment_conflict",
+        "gemini_onboarding_interrupted",
+        "gemini_onboarding_project_missing",
+        "gemini_onboarding_seat_unavailable",
+        "gemini_proxy_calibration_mismatch",
+        "gemini_proxy_unavailable",
+        "gemini_sandbox_apparmor_restricted",
+        "gemini_sandbox_unavailable",
+        "gemini_operation_busy",
+        "gemini_host_unavailable",
+    }
+)
+# Non-secret summaries kept per step.
+ONBOARDING_SUMMARY_KEYS = {
+    "init": ("email", "plan", "plan_id", "project_id", "seat_bound"),
+    "probe_models": ("models_count", "models_sample"),
+    "smoke_chat": ("model", "reply_preview", "usage", "latency_ms"),
+}
+# Non-text models a smoke turn must not pick.
+_ONBOARDING_NON_TEXT_RE = re.compile(r"(?:image|imagen|tts|embedding|embed|banana|veo|audio|live)")
+# Preference for a light, stable Gemini text model (first match wins).
+_ONBOARDING_MODEL_PREFERENCE = (
+    re.compile(r"gemini-[0-9.]+-flash(?:-preview)?\Z"),
+    re.compile(r"gemini-[0-9.]+-flash-lite(?:-preview)?\Z"),
+    re.compile(r"gemini-.*flash"),
+    re.compile(r"gemini-"),
+)
+
+
+def onboarding_gated(env):
+    """An environment whose onboarding has not passed (no object = legacy = not gated)."""
+    ob = env.get("onboarding") if isinstance(env, dict) else None
+    return isinstance(ob, dict) and ob.get("status") != "completed"
+
+
+def pick_onboarding_chat_model(models, requested=None):
+    """The default text model of a smoke turn: a requested one if it is a listed text model,
+    else the first listed model matching the preference order (stable for a given list)."""
+    candidates = [
+        m
+        for m in models
+        if isinstance(m, str) and MODEL.fullmatch(m) and not _ONBOARDING_NON_TEXT_RE.search(m)
+    ]
+    if isinstance(requested, str) and requested in candidates:
+        return requested
+    for pattern in _ONBOARDING_MODEL_PREFERENCE:
+        matched = sorted(m for m in candidates if pattern.search(m))
+        if matched:
+            return matched[0]
+    return sorted(candidates)[0] if candidates else None
+
+
+def _onboarding_summary_value(key, value):
+    if key in ("models_count", "latency_ms"):
+        return value if type(value) is int and value >= 0 else None
+    if key == "seat_bound":
+        return value if isinstance(value, bool) else None
+    if key == "models_sample":
+        if not isinstance(value, list):
+            return []
+        return [m for m in value if isinstance(m, str) and MODEL.fullmatch(m) and not _SAFE_ERROR_SECRET_RE.search(m)][:8]
+    if key == "usage":
+        if not isinstance(value, dict):
+            return None
+        return {
+            k: v
+            for k, v in value.items()
+            if k in ("input_tokens", "output_tokens", "cache_read_tokens", "total_tokens")
+            and type(v) is int
+            and v >= 0
+        }
+    if key == "reply_preview":
+        return _sanitize_host_error_detail(value, limit=200) if isinstance(value, str) else None
+    if key in ("email", "principal_email"):
+        return value if isinstance(value, str) and len(value) <= 254 and re.fullmatch(r"[\w.+-]+@[\w.-]+", value) and not _SAFE_ERROR_SECRET_RE.search(value) else None
+    if key == "project_id":
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value) and not _SAFE_ERROR_SECRET_RE.search(value) else None
+    return _sanitize_host_error_detail(value, limit=120) if isinstance(value, str) else None
+
+
+# Eligibility / account outcomes that fail the init step (and keep the credential).
+_ONBOARDING_ELIGIBILITY_CODES = {
+    "verification_required": "gemini_account_verification_required",
+    "location_unsupported": "gemini_location_unsupported",
+    "ineligible": "gemini_account_ineligible",
+    "client_unsupported": "gemini_client_unsupported",
+}
+
+
+def _onboarding_account_failure(account):
+    """The init-step failure of an account read (None = usable)."""
+    state = account.get("state")
+    eligibility = account.get("eligibility")
+    reason = _normalize_error_reason(account.get("upstream_reason"))
+    url = account.get("validation_url") or account.get("appeal_url")
+    if state == "reauth_required":
+        return {
+            "ok": False,
+            "error_code": "gemini_oauth_required",
+            "error_message": account.get("error_message"),
+            "upstream_reason": reason,
+        }
+    if eligibility in _ONBOARDING_ELIGIBILITY_CODES:
+        code = _ONBOARDING_ELIGIBILITY_CODES[eligibility]
+        if eligibility == "ineligible" and reason in ("ACCOUNT_SUSPENDED",):
+            code = "gemini_account_suspended"
+        if not reason:
+            if eligibility == "verification_required":
+                reason = "VALIDATION_REQUIRED"
+            elif eligibility == "location_unsupported":
+                reason = "UNSUPPORTED_REGION"
+            elif eligibility == "ineligible" and account.get("tos_accepted") is False:
+                reason = "TOS_VIOLATION"
+        return {
+            "ok": False,
+            "error_code": code,
+            "error_message": account.get("error_message"),
+            "upstream_reason": reason,
+            "validation_url": url,
+            "appeal_url": account.get("appeal_url"),
+        }
+    if state not in ("ok", "partial"):
+        code = account.get("error_code")
+        return {
+            "ok": False,
+            "error_code": code
+            if isinstance(code, str) and code in ONBOARDING_ERROR_CODES
+            else "gemini_account_read_failed",
+            "error_message": account.get("error_message"),
+            "upstream_reason": reason,
+        }
+    return None
+
 
 _TRUSTED_MODULES = {}
 _TRUSTED_MODULES_LOCK = threading.Lock()
@@ -3296,8 +3465,57 @@ def _host_resolv_conf():
     return fallback
 
 
-def profile_secrets(profile, uid, *, include_raw=False):
-    """Open only beneath a root-owned profile, without traversing symlinks."""
+def _read_token_doc_in_dir_fd(dir_fd, name, uid):
+    """Read one token file by name under an already-validated directory fd."""
+    token_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(token_fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != uid
+            or info.st_mode & 0o077
+            or info.st_nlink != 1
+            or not 0 < info.st_size <= 16384
+        ):
+            return None
+        raw = stream.read(16385)
+    value = json.loads(raw) if len(raw) <= 16384 else None
+    credential = value.get("token") if isinstance(value, dict) else None
+    if not isinstance(credential, dict):
+        return None
+    access = credential.get("access_token")
+    if not isinstance(access, str) or not ACCESS_TOKEN.fullmatch(access):
+        return None
+    secrets = tuple(
+        item
+        for item in (
+            access,
+            credential.get("refresh_token"),
+            credential.get("id_token"),
+        )
+        if isinstance(item, str) and 1 <= len(item) <= 16384 and item.isascii()
+    )
+    return secrets, raw
+
+
+def profile_token_name(profile, uid, *, names=TOKEN_NAMES, default=TOKEN_NAME):
+    """Name of the token file already present in a profile, else `default`.
+
+    Writing refreshed bytes back under the name we read avoids leaving a second,
+    stale token file that AGY might pick instead (#4392).
+    """
+    for name in names:
+        if profile_secrets(profile, uid, names=(name,)) is not None:
+            return name
+    return default
+
+
+def profile_secrets(profile, uid, *, include_raw=False, names=TOKEN_NAMES):
+    """Open only beneath a root-owned profile, without traversing symlinks.
+
+    Accepts either the legacy token file or AGY's unified consumer file (#4392);
+    the first readable, well-formed name in `names` wins.
+    """
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = None
     try:
@@ -3312,36 +3530,17 @@ def profile_secrets(profile, uid, *, include_raw=False):
             info = os.fstat(fd)
             if info.st_uid != uid or info.st_mode & 0o077:
                 return None
-        token_fd = os.open(
-            TOKEN_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
-        )
-        with os.fdopen(token_fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != uid
-                or info.st_mode & 0o077
-                or info.st_nlink != 1
-                or not 0 < info.st_size <= 16384
-            ):
-                return None
-            raw = stream.read(16385)
-        value = json.loads(raw) if len(raw) <= 16384 else None
-        credential = value.get("token") if isinstance(value, dict) else None
-        if not isinstance(credential, dict):
+        found = None
+        for name in names:
+            try:
+                found = _read_token_doc_in_dir_fd(fd, name, uid)
+            except FileNotFoundError:
+                continue
+            if found is not None:
+                break
+        if found is None:
             return None
-        access = credential.get("access_token")
-        if not isinstance(access, str) or not ACCESS_TOKEN.fullmatch(access):
-            return None
-        secrets = tuple(
-            value
-            for value in (
-                access,
-                credential.get("refresh_token"),
-                credential.get("id_token"),
-            )
-            if isinstance(value, str) and 1 <= len(value) <= 16384 and value.isascii()
-        )
+        secrets, raw = found
         return (secrets, raw) if include_raw else secrets
     except (OSError, ValueError, RecursionError):
         return None
@@ -5646,6 +5845,7 @@ class NativeSession(NativeAgy):
         body_obj,
         *,
         model=None,
+        deadline=None,
         gateway_policy=None,
         restart_resume=False,
         wire_protocol=None,
@@ -5670,6 +5870,7 @@ class NativeSession(NativeAgy):
             request_id,
             body_obj,
             startup_timeout=45,
+            deadline=deadline,
             gateway_policy=gateway_policy,
             restart_resume=restart_resume,
             wire_protocol=wire_protocol,
@@ -7218,6 +7419,21 @@ class Host:
                 env["auth_state"] = "reauth_required"
                 self.touch_environment(env)
                 changed = True
+            onboarding = env.get("onboarding")
+            if isinstance(onboarding, dict) and onboarding.get("status") == "running":
+                # A step (or a login terminal) that was in flight when the host stopped never
+                # finished; it fails as interrupted and can be retried from that step.
+                step_name = onboarding.get("current_step")
+                step = (onboarding.get("steps") or {}).get(step_name)
+                if isinstance(step, dict):
+                    step.update(
+                        status="failed",
+                        finished_at=now(),
+                        error_code="gemini_onboarding_interrupted",
+                        error_message="宿主服务重启，接入流程中断，请从失败步骤重试",
+                    )
+                onboarding.update(status="failed", updated_at=now())
+                changed = True
             env_dir = self.directory / identifier
             if env_dir.exists():
                 check_root_owned(env_dir)
@@ -7431,12 +7647,16 @@ class Host:
         if shard is None and session is None:
             return False
         profile_dir = self.directory / identifier / profile_name
-        token_bytes = _read_guest_profile_file(
-            profile_dir,
-            (TOKEN_NAME,),
-            src_uid,
-            max_bytes=16384,
-        )
+        token_bytes = None
+        for name in TOKEN_NAMES:
+            token_bytes = _read_guest_profile_file(
+                profile_dir,
+                (name,),
+                src_uid,
+                max_bytes=16384,
+            )
+            if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
+                break
         if not isinstance(token_bytes, (bytes, bytearray)) or not token_bytes:
             return False
         token_bytes = bytes(token_bytes)
@@ -7893,10 +8113,13 @@ class Host:
         )
         for name in members:
             check_root_owned(source / name)
+        installer = ROOT / "legacy/scripts/install-gemini-payload.mjs"
+        if not installer.exists():
+            installer = ROOT / "scripts/install-gemini-payload.mjs"
         output = subprocess.run(
             [
                 "node",
-                str(ROOT / "scripts/install-gemini-payload.mjs"),
+                str(installer),
                 "--source",
                 str(source),
                 "--public-key",
@@ -8416,6 +8639,15 @@ class Host:
         terminal = self.terminals.pop(identifier, None)
         if terminal:
             terminal.close()
+            if getattr(terminal, "login", False) and not getattr(terminal, "login_committed", False):
+                env = self.environments.get(identifier)
+                if env is not None:
+                    self._onboarding_fail_token_exchange_locked(
+                        env,
+                        "gemini_onboarding_interrupted",
+                        "授权终端已关闭，未完成 Google 授权换票",
+                    )
+                    self.save()
             self._schedule_warm_locked(identifier, force=True)
 
     def _host_egress_argv(self):
@@ -8873,6 +9105,8 @@ class Host:
             return False
         if not env.get("profile"):
             return False
+        if onboarding_gated(env):
+            return False
         if (env.get("account") or {}).get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES:
             return False
         identifier = env["id"]
@@ -8976,6 +9210,7 @@ class Host:
             or env.get("oauth_imported")
             or env.get("auth_state") != "authorized"
             or not env.get("profile")
+            or onboarding_gated(env)
         ):
             return False
         cached = self._runtime_proxy_entry(identifier)
@@ -9122,6 +9357,8 @@ class Host:
             or not env.get("profile")
             or self.egress is None
             or self.oauth_runtime_issue() is not None
+            # A gated environment is provisioned by its explicit onboarding steps only.
+            or onboarding_gated(env)
         ):
             return False
         has_models = bool(env.get("call_models"))
@@ -9166,6 +9403,7 @@ class Host:
                 env = self.environments.get(identifier)
                 if (
                     not env
+                    or onboarding_gated(env)
                     or env.get("auth_method", "oauth") != "oauth"
                     or env.get("oauth_imported")
                     or env.get("auth_state") != "authorized"
@@ -9198,7 +9436,7 @@ class Host:
         self, identifier, *, force_verify=False, mark_verified=True
     ):
         env = self.environments.get(identifier)
-        if not env:
+        if not env or onboarding_gated(env):
             return False
         account = env.get("account")
         if not isinstance(account, dict):
@@ -9238,6 +9476,57 @@ class Host:
         self._schedule_warm_locked(identifier, force=True)
         return True
 
+    def _extract_validation_url_from_cli_logs(self, env):
+        if not isinstance(env, dict):
+            return None
+        env_id = env.get("id")
+        profile_name = env.get("profile")
+        if not isinstance(env_id, str) or not env_id or not isinstance(profile_name, str) or not profile_name:
+            return None
+        log_dir = self.directory / env_id / profile_name / "home" / ".gemini" / "antigravity-cli" / "log"
+        try:
+            dir_stat = log_dir.lstat()
+            if not stat.S_ISDIR(dir_stat.st_mode):
+                return None
+            candidates = []
+            for entry in log_dir.iterdir():
+                if not entry.name.startswith("cli-") or not entry.name.endswith(".log"):
+                    continue
+                try:
+                    info = entry.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    candidates.append((info.st_mtime_ns, entry))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, log_path in candidates[:2]:
+                fd = None
+                try:
+                    fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW)
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    size = info.st_size
+                    if size <= 0:
+                        continue
+                    tail_bytes = min(size, 65536)
+                    if size > tail_bytes:
+                        os.lseek(fd, size - tail_bytes, os.SEEK_SET)
+                    raw = os.read(fd, tail_bytes).decode("utf-8", "replace")
+                except OSError:
+                    continue
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                matches = re.findall(r'"validation_url"\s*:\s*"([^"\\]+)"', raw)
+                for candidate in reversed(matches):
+                    safe = _safe_error_action_url(candidate)
+                    if safe:
+                        return safe
+        except OSError:
+            return None
+        return None
+
     def _clear_eligibility_verified_on_failure_locked(
         self,
         identifier,
@@ -9271,6 +9560,8 @@ class Host:
         if error_code == "gemini_account_suspended" and not safe_reason:
             safe_reason = "ACCOUNT_SUSPENDED"
         safe_url = _safe_error_action_url(validation_url)
+        if safe_url is None and error_code == "gemini_account_verification_required":
+            safe_url = self._extract_validation_url_from_cli_logs(env)
         account.pop("eligibility_verified_at", None)
         account["eligibility"] = mapped
         account["error_code"] = error_code
@@ -9362,6 +9653,7 @@ class Host:
             or env.get("oauth_imported")
             or env.get("auth_state") != "authorized"
             or not env.get("profile")
+            or onboarding_gated(env)
         ):
             return False
         eligibility = (env.get("account") or {}).get("eligibility")
@@ -9481,6 +9773,8 @@ class Host:
 
     def warm_environment(self, env, proxy_url, model=None, *, egress_options=None):
         identifier = env["id"]
+        if onboarding_gated(env):
+            return {"warmed": False, "runtime_ready": False, "warming": False}
         opts = normalize_egress_options(egress_options)
         self._remember_runtime_proxy(env, proxy_url, opts)
         self._schedule_provision_locked(identifier, proxy_url, opts)
@@ -9649,7 +9943,8 @@ class Host:
             entry["process"].close()
 
     def running(self, identifier):
-        if self.active_infers.get(identifier):
+        if (self.active_infers.get(identifier) or identifier in self._onboarding_active()
+                or identifier in getattr(self, "_smoke_draining", ())):
             return True
         entry = self.runs.get(identifier)
         return bool(entry and entry["process"] is not None)
@@ -9773,8 +10068,9 @@ class Host:
         if current and current[1] == new_bytes:
             return False
         token_dir = profile_dir / "home" / ".gemini" / "antigravity-cli"
-        target = token_dir / TOKEN_NAME
-        staging = token_dir / f".{TOKEN_NAME}.{secrets.token_hex(8)}"
+        token_name = profile_token_name(profile_dir, uid)
+        target = token_dir / token_name
+        staging = token_dir / f".{token_name}.{secrets.token_hex(8)}"
         try:
             with os.fdopen(
                 os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
@@ -9963,7 +10259,7 @@ class Host:
                 models = [
                     m
                     for m in (result.get("models") or ())
-                    if isinstance(m, str) and MODEL.fullmatch(m)
+                    if isinstance(m, str) and MODEL.fullmatch(m) and not _SAFE_ERROR_SECRET_RE.search(m)
                 ]
                 fetched_data = {
                     "models": models,
@@ -10075,6 +10371,8 @@ class Host:
             env = self.environments.get(identifier)
             if env is None:
                 raise Failure(404, "gemini_environment_not_found")
+            if onboarding_gated(env):
+                raise Failure(409, "gemini_environment_conflict")
             if body.get("proxy_id") is not None and body.get("proxy_id") != env["proxy_id"]:
                 raise Failure(409, "gemini_environment_conflict")
             if env.get("auth_method", "oauth") != "oauth":
@@ -10644,6 +10942,647 @@ class Host:
         self._remember_runtime_proxy(env, proxy_url, egress_opts)
         return self.view(env)
 
+    # ------------------------------------------------------------------ onboarding
+    # A new OAuth terminal login runs a persisted, step-by-step onboarding before the environment
+    # is released to scheduling: token_exchange -> init -> probe_models -> smoke_chat. The host
+    # owns the state (environments.json, no secrets); the control plane drives the steps one
+    # `onboarding-step` call at a time and reads the gate from the view. An environment without
+    # an `onboarding` object (every pre-existing one) is not gated.
+
+    def _onboarding_step_record(self, status="pending"):
+        return {
+            "status": status,
+            "started_at": None,
+            "finished_at": None,
+            "error_code": None,
+            "error_message": None,
+            "upstream_reason": None,
+            "validation_url": None,
+            "appeal_url": None,
+        }
+
+    def _onboarding_begin_locked(self, env, *, token_exchange):
+        """The gate goes up when a login starts; the attempt id binds later step writes."""
+        ts = now()
+        steps = {name: self._onboarding_step_record() for name in ONBOARDING_STEPS}
+        if token_exchange == "running":
+            steps["token_exchange"].update(status="running", started_at=ts)
+        elif token_exchange == "completed":
+            steps["token_exchange"].update(status="completed", started_at=ts, finished_at=ts)
+        env["onboarding"] = {
+            "attempt": secrets.token_hex(16),
+            "status": "running" if token_exchange == "running" else "pending",
+            "current_step": "token_exchange" if token_exchange == "running" else "init",
+            "started_at": ts,
+            "updated_at": ts,
+            "completed_at": None,
+            "steps": steps,
+        }
+        return env["onboarding"]
+
+    def _onboarding_fail_token_exchange_locked(self, env, code, message=None):
+        ob = env.get("onboarding")
+        if not isinstance(ob, dict) or ob.get("status") == "completed":
+            return
+        step = ob["steps"]["token_exchange"]
+        if step.get("status") == "completed":
+            return
+        ts = now()
+        step.update(
+            status="failed",
+            finished_at=ts,
+            error_code=code if code in ONBOARDING_ERROR_CODES else "gemini_authorization_unavailable",
+            error_message=_sanitize_host_error_detail(message) if message else None,
+        )
+        ob.update(status="failed", current_step="token_exchange", updated_at=ts)
+
+    def onboarding_view(self, env):
+        ob = env.get("onboarding")
+        if not isinstance(ob, dict):
+            return None
+        steps = {}
+        for name in ONBOARDING_STEPS:
+            raw = (ob.get("steps") or {}).get(name)
+            raw = raw if isinstance(raw, dict) else {}
+            step = {
+                "status": raw.get("status")
+                if raw.get("status") in ONBOARDING_STATUSES
+                else "pending"
+            }
+            for key in ("started_at", "finished_at"):
+                step[key] = raw.get(key) if isinstance(raw.get(key), str) else None
+            code = raw.get("error_code")
+            step["error_code"] = code if isinstance(code, str) and code in ONBOARDING_ERROR_CODES else None
+            step["error_message"] = (
+                _sanitize_host_error_detail(raw.get("error_message"))
+                if isinstance(raw.get("error_message"), str)
+                else None
+            )
+            step["upstream_reason"] = _normalize_error_reason(raw.get("upstream_reason"))
+            validation = _safe_error_action_url(raw.get("validation_url"))
+            appeal = _safe_error_action_url(raw.get("appeal_url"))
+            step["validation_url"] = (
+                validation if validation and validation.startswith("https://accounts.google.com/") else None
+            )
+            step["appeal_url"] = appeal
+            for key in ONBOARDING_SUMMARY_KEYS.get(name, ()):
+                if key in raw:
+                    step[key] = _onboarding_summary_value(key, raw[key])
+            steps[name] = step
+        status = ob.get("status") if ob.get("status") in ONBOARDING_STATUSES else "pending"
+        current = ob.get("current_step")
+        return {
+            "run_id": hashlib.sha256(str(ob.get("attempt")).encode()).hexdigest()[:32],
+            "status": status,
+            "current_step": current if current in ONBOARDING_STEPS else None,
+            "started_at": ob.get("started_at") if isinstance(ob.get("started_at"), str) else None,
+            "updated_at": ob.get("updated_at") if isinstance(ob.get("updated_at"), str) else None,
+            "completed_at": ob.get("completed_at") if isinstance(ob.get("completed_at"), str) else None,
+            "steps": steps,
+        }
+
+    def _onboarding_target(self, body, *, require_profile=True):
+        """Validates an onboarding call under the lock: environment, bound proxy (id + digest
+        both required), credential presence. Returns (env, proxy_url, egress_opts)."""
+        identifier = body.get("id")
+        if not isinstance(identifier, str) or identifier not in self.environments:
+            raise Failure(404, "gemini_environment_not_found")
+        env = self.environments[identifier]
+        if env.get("auth_method", "oauth") != "oauth":
+            raise Failure(409, "gemini_environment_conflict")
+        if body.get("proxy_id") != env["proxy_id"]:
+            raise Failure(409, "gemini_environment_conflict")
+        proxy_url = body.get("proxy_url")
+        proxy_config(proxy_url)
+        # Onboarding never trusts an unbound proxy: the digest is mandatory here.
+        if not isinstance(body.get("proxy_sha256"), str):
+            raise Failure(409, "gemini_proxy_calibration_mismatch")
+        verify_proxy_sha256(body, proxy_url)
+        if require_profile and (
+            env.get("auth_state") not in ("authorized",)
+            or not env.get("profile")
+            or env.get("oauth_imported")
+            or not profile_secrets(self.directory / identifier / env["profile"], self.env_uid(env))
+        ):
+            raise Failure(409, "gemini_oauth_required")
+        return env, proxy_url, normalize_egress_options(body.get("egress_options"))
+
+    def onboarding_request(self, operation, body):
+        """`onboarding-get` / `onboarding-reset` / `onboarding-step` (control socket)."""
+        if not isinstance(body, dict):
+            raise Failure(400)
+        if operation == "onboarding-get":
+            with self.lock:
+                identifier = body.get("id")
+                if not isinstance(identifier, str) or identifier not in self.environments:
+                    raise Failure(404, "gemini_environment_not_found")
+                env = self.environments[identifier]
+                return {
+                    "onboarding": self.onboarding_view(env),
+                    "environment": self.view(env),
+                    "running": self.running(identifier) or identifier in self.terminals,
+                }
+        if operation == "onboarding-reset":
+            from_failed = body.get("from_failed", True)
+            if type(from_failed) is not bool:
+                raise Failure(400)
+            with self.lock:
+                env, _proxy_url, _ = self._onboarding_target(body)
+                if self.running(env["id"]) or env["id"] in self.terminals:
+                    raise Failure(409, "gemini_operation_busy")
+                ob = env.get("onboarding")
+                if not isinstance(ob, dict):
+                    # A retry on a legacy environment starts a fresh (post-login) onboarding.
+                    ob = self._onboarding_begin_locked(env, token_exchange="completed")
+                # Every live attempt owns a terminal or an active entry under this lock.
+                # An interrupted token exchange must never promote the previous credential.
+                if ob["steps"]["token_exchange"].get("status") != "completed":
+                    raise Failure(409, "gemini_oauth_required")
+                start = ONBOARDING_STEPS.index("init")
+                if from_failed:
+                    for idx, name in enumerate(ONBOARDING_STEPS):
+                        if idx >= start and ob["steps"][name].get("status") != "completed":
+                            start = idx
+                            break
+                    else:
+                        start = len(ONBOARDING_STEPS)
+                ts = now()
+                for idx, name in enumerate(ONBOARDING_STEPS):
+                    if idx >= start and name != "token_exchange":
+                        ob["steps"][name] = self._onboarding_step_record()
+                ob["steps"]["token_exchange"].update(
+                    status="completed",
+                    error_code=None,
+                    error_message=None,
+                    finished_at=ob["steps"]["token_exchange"].get("finished_at") or ts,
+                )
+                if start >= len(ONBOARDING_STEPS):
+                    ob.update(status="completed", current_step=None, updated_at=ts)
+                    ob["completed_at"] = ob.get("completed_at") or ts
+                else:
+                    ob.update(
+                        attempt=secrets.token_hex(16),
+                        status="pending",
+                        current_step=ONBOARDING_STEPS[start],
+                        updated_at=ts,
+                        completed_at=None,
+                    )
+                self.save()
+                return {"onboarding": self.onboarding_view(env), "environment": self.view(env)}
+        if operation != "onboarding-step":
+            raise Failure(404)
+        step = body.get("step")
+        if step not in ONBOARDING_RUNNABLE_STEPS:
+            raise Failure(400)
+        with self.lock:
+            self.ensure_payload(legacy_install=False)
+            env, proxy_url, egress_opts = self._onboarding_target(body)
+            ob = env.get("onboarding")
+            # Only a pending step runs; a failed one needs onboarding-reset first.
+            if not isinstance(ob, dict) or ob.get("status") != "pending":
+                raise Failure(409, "gemini_environment_conflict")
+            if ob.get("current_step") != step:
+                raise Failure(409, "gemini_environment_conflict")
+            if "run_id" in body and body["run_id"] != self.onboarding_view(env)["run_id"]:
+                raise Failure(409, "gemini_environment_conflict")
+            active = self._onboarding_active()
+            if env["id"] in active:
+                raise Failure(409, "gemini_operation_busy")
+            if self.running(env["id"]) or env["id"] in self.terminals:
+                raise Failure(409, "gemini_operation_busy")
+            issue = self.oauth_runtime_issue()
+            if issue:
+                raise Failure(503, issue)
+            attempt = ob.get("attempt")
+            ts = now()
+            ob["steps"][step] = {**self._onboarding_step_record("running"), "started_at": ts}
+            ob.update(status="running", updated_at=ts)
+            try:
+                self.save()
+                self._remember_runtime_proxy(env, proxy_url, egress_opts)
+                snapshot = dict(env)
+                binding = self.business_evidence_identity(env)
+                active.add(env["id"])
+            except Exception:
+                self._interrupt_step_locked(env, step, attempt)
+                raise
+        # The network work (loadCodeAssist / agy models / a real turn) runs without the host
+        # lock so list/get polling stays live; the commit re-checks the attempt and binding.
+        outcome = {}
+        seat = body.get("seat")
+        try:
+            try:
+                if step == "init" and self.payload_mode == "crag_subscription" and (
+                    not isinstance(seat, dict) or seat.get("bound") is not True
+                ):
+                    outcome = {"ok": False, "error_code": "gemini_onboarding_seat_unavailable"}
+                elif step == "init" and isinstance(seat, dict) and seat.get("error_code"):
+                    # The control plane could not bind a CRAG seat: init fails, credential kept.
+                    outcome = {
+                        "ok": False,
+                        "error_code": seat.get("error_code"),
+                        "error_message": seat.get("error_message"),
+                    }
+                elif step == "init":
+                    outcome = self._onboarding_init(snapshot, proxy_url, egress_opts)
+                    if outcome.get("ok") and isinstance(seat, dict):
+                        outcome["seat_bound"] = seat.get("bound") is True
+                elif step == "probe_models":
+                    outcome = self._onboarding_probe_models(snapshot, proxy_url, egress_opts)
+                else:
+                    outcome = self._onboarding_smoke_chat(
+                        snapshot, proxy_url, egress_opts, body.get("model")
+                    )
+            except Failure as error:
+                outcome = {
+                    "ok": False,
+                    "error_code": error.code or "gemini_inference_failed",
+                    "error_message": error.message,
+                }
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+                outcome = {"ok": False, "error_code": "gemini_inference_start_failed"}
+            return self._onboarding_commit_step(env["id"], step, attempt, binding, outcome)
+        finally:
+            with self.lock:
+                self._onboarding_active().discard(env["id"])
+                self._interrupt_step_locked(self.environments.get(env["id"]), step, attempt)
+
+    def _interrupt_step_locked(self, env, step, attempt):
+        ob = (env or {}).get("onboarding")
+        if not ob or ob.get("attempt") != attempt or ob.get("status") != "running" or ob.get("current_step") != step:
+            return
+        ts = now()
+        ob["steps"][step].update(status="failed", finished_at=ts, error_code="gemini_onboarding_interrupted")
+        ob.update(status="failed", updated_at=ts)
+        self.save()
+
+    def _onboarding_active(self):
+        active = getattr(self, "_onboarding_running", None)
+        if active is None:
+            active = set()
+            self._onboarding_running = active
+        return active
+
+    def _onboarding_commit_step(self, identifier, step, attempt, binding, outcome):
+        with self.lock:
+            env = self.environments.get(identifier)
+            ob = env.get("onboarding") if isinstance(env, dict) else None
+            if (
+                not isinstance(ob, dict)
+                or ob.get("attempt") != attempt
+                or self.business_evidence_identity(env) != binding
+            ):
+                # Re-authorized, re-bound or deleted while the step ran: the result is stale.
+                raise Failure(409, "gemini_environment_conflict")
+            ts = now()
+            record = ob["steps"][step]
+            record["finished_at"] = ts
+            if isinstance(outcome.get("_account"), dict):
+                self._merge_onboarding_account_locked(env, outcome["_account"])
+            for key in ONBOARDING_SUMMARY_KEYS.get(step, ()):
+                if key in outcome:
+                    record[key] = _onboarding_summary_value(key, outcome[key])
+            if outcome.get("ok"):
+                record["status"] = "completed"
+                nxt = ONBOARDING_STEPS.index(step) + 1
+                if nxt >= len(ONBOARDING_STEPS):
+                    ob.update(status="completed", current_step=None, completed_at=ts)
+                else:
+                    ob.update(status="pending", current_step=ONBOARDING_STEPS[nxt])
+            else:
+                code = outcome.get("error_code")
+                record.update(
+                    status="failed",
+                    error_code=code if code in ONBOARDING_ERROR_CODES else "gemini_inference_failed",
+                    error_message=_sanitize_host_error_detail(outcome.get("error_message"))
+                    if outcome.get("error_message")
+                    else None,
+                    upstream_reason=_normalize_error_reason(outcome.get("upstream_reason")),
+                )
+                url = _safe_error_action_url(outcome.get("validation_url"))
+                if url and url.startswith("https://accounts.google.com/"):
+                    record["validation_url"] = url
+                elif url:
+                    record["appeal_url"] = url
+                appeal = _safe_error_action_url(outcome.get("appeal_url"))
+                if appeal:
+                    record["appeal_url"] = appeal
+                ob.update(status="failed", current_step=step)
+            ob["updated_at"] = ts
+            self.touch_environment(env, invalidate_business=False)
+            evidence = outcome.get("_evidence")
+            if isinstance(evidence, tuple) and len(evidence) == 2:
+                # After touch_environment: the proof binds to the environment as saved now.
+                self.last_inference[identifier] = (
+                    self.inference_binding(env),
+                    evidence[0],
+                    evidence[1],
+                )
+                if outcome.get("ok"):
+                    self._clear_eligibility_on_inference_success_locked(
+                        identifier, force_verify=True
+                    )
+            self.save()
+            if ob["status"] == "completed":
+                self._schedule_warm_locked(identifier, force=True)
+            return {"onboarding": self.onboarding_view(env), "environment": self.view(env)}
+
+    def _onboarding_init(self, env, proxy_url, egress_opts):
+        """loadCodeAssist -> onboardUser when needed -> loadCodeAssist again (inside the account
+        reader, through the bound proxy), then the CLI onboarding caches of the profile."""
+        identifier = env["id"]
+        profile_dir = self.directory / identifier / env["profile"]
+        platform = env_computer_platform(env)
+        account = read_account(
+            self.env_uid(env),
+            proxy_url,
+            "oauth",
+            profile=profile_dir,
+            timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
+            agy_path=self._agy_path(),
+            **({"platform": platform} if platform else {}),
+        )
+        if not isinstance(account, dict):
+            return {"ok": False, "error_code": "gemini_account_read_failed"}
+        failure = _onboarding_account_failure(account)
+        if failure is not None:
+            return {**failure, "_account": account}
+        project = _onboarding_summary_value("project_id", account.get("project_id"))
+        if not isinstance(project, str) or not project.strip():
+            return {
+                "ok": False,
+                "error_code": "gemini_onboarding_project_missing",
+                "error_message": "Google 未返回 Code Assist 项目（onboardUser 未完成）",
+                "_account": account,
+            }
+        self._write_onboarding_caches(env, profile_dir, project.strip())
+        return {
+            "ok": True,
+            "email": account.get("email") or account.get("principal_email"),
+            "plan": account.get("plan"),
+            "plan_id": account.get("plan_id"),
+            "project_id": project.strip(),
+            "_account": account,
+        }
+
+    def _merge_onboarding_account_locked(self, env, account):
+        merged = dict(env.get("account") or {})
+        for key in (
+            "state",
+            "checked_at",
+            "email",
+            "principal_email",
+            "project_id",
+            "plan",
+            "plan_id",
+            "region",
+            "expires_at",
+            "tos_accepted",
+            "credits",
+            "eligibility",
+            "validation_url",
+            "appeal_url",
+            "upstream_reason",
+            "error_code",
+            "error_message",
+            "http_status",
+        ):
+            if account.get(key) is not None:
+                val = account[key]
+                if key == "error_message":
+                    val = _sanitize_host_error_detail(val)
+                elif key == "upstream_reason":
+                    val = _normalize_error_reason(val)
+                elif key in ("validation_url", "appeal_url"):
+                    val = _safe_error_action_url(val)
+                elif key in ("email", "principal_email", "project_id"):
+                    val = _onboarding_summary_value(key, val)
+                elif isinstance(val, str):
+                    val = _sanitize_host_error_detail(val)
+                elif not isinstance(val, (bool, int, float)):
+                    val = None
+                if val is not None:
+                    merged[key] = val
+                else:
+                    merged.pop(key, None)
+            elif key in ("eligibility", "validation_url", "appeal_url", "upstream_reason", "error_code", "error_message", "http_status"):
+                merged.pop(key, None)
+        merged.pop("token_refreshed", None)
+        merged.pop("token_refresh_failed", None)
+        env["account"] = merged
+        self._sync_account_meta_into_computer_profile(env)
+
+    def _write_onboarding_caches(self, env, profile_dir, project):
+        uid = self.env_uid(env)
+        cache_fd = _open_or_create_dir_fd(
+            profile_dir / "home" / ".gemini" / "antigravity-cli" / "cache",
+            mode=0o700,
+            uid=uid,
+            anchor_dir=profile_dir,
+        )
+        try:
+            _atomic_write_bytes_in_dir_fd(
+                cache_fd,
+                "onboarding.json",
+                json.dumps({"onboardingComplete": True}).encode(),
+                mode=0o600,
+                uid=uid,
+            )
+            _atomic_write_bytes_in_dir_fd(
+                cache_fd,
+                "default_project_id.txt",
+                (project + "\n").encode("utf-8"),
+                mode=0o600,
+                uid=uid,
+            )
+        finally:
+            os.close(cache_fd)
+
+    def _onboarding_probe_models(self, env, proxy_url, egress_opts):
+        with self.lock:
+            current = self.environments.get(env["id"])
+            if current is None:
+                raise Failure(404, "gemini_environment_not_found")
+        # `agy models` in the isolated sandbox through the bound egress.
+        self.pull_models(
+            current, proxy_url, **({"egress_options": egress_opts} if egress_opts else {})
+        )
+        with self.lock:
+            models = list((self.environments.get(env["id"]) or {}).get("call_models") or [])
+        if not models:
+            return {"ok": False, "error_code": "gemini_models_empty"}
+        return {"ok": True, "models_count": len(models), "models_sample": models[:8]}
+
+    def _onboarding_smoke_chat(self, env, proxy_url, egress_opts, requested):
+        """One real, tool-free turn through the environment's own native session (the bound
+        proxy's egress) with the CLI's own credentials."""
+        deadline = time.monotonic() + ONBOARDING_SMOKE_TIMEOUT
+        handle = {"lock": threading.Lock(), "cancel_event": threading.Event()}
+        finished = threading.Event()
+        result = {}
+        identifier = env["id"]
+
+        # Session creation may block before there is a socket to abort. Keep the environment
+        # busy until that worker drains, and never let a late result commit the attempt.
+        def run():
+            try:
+                result.update(self._smoke_turn(env, proxy_url, egress_opts, requested, deadline, handle))
+            except Exception as error:
+                result["exception"] = error
+            finally:
+                with self.lock:
+                    self._smoke_draining.discard(identifier)
+                finished.set()
+
+        with self.lock:
+            if not hasattr(self, "_smoke_draining"):
+                self._smoke_draining = set()
+            self._smoke_draining.add(identifier)
+            try:
+                threading.Thread(target=run, daemon=True).start()
+            except RuntimeError:
+                self._smoke_draining.discard(identifier)
+                raise
+        if not finished.wait(max(0, deadline - time.monotonic())) or time.monotonic() >= deadline:
+            handle["cancel_event"].set()
+            with handle["lock"]:
+                conn = handle.get("conn")
+            if conn is not None:
+                conn.abort()
+            return {"ok": False, "error_code": "gemini_inference_timeout"}
+        if "exception" in result:
+            raise result["exception"]
+        return result
+
+    def _smoke_turn(self, env, proxy_url, egress_opts, requested, deadline, handle):
+        identifier = env["id"]
+        with self.lock:
+            current = self.environments.get(identifier)
+            if current is None:
+                raise Failure(404, "gemini_environment_not_found")
+            models = list(current.get("call_models") or [])
+            model = pick_onboarding_chat_model(models, requested)
+            if model is None:
+                return {"ok": False, "error_code": "gemini_model_unavailable"}
+            uid, _key, auth = self.operation_account(current, allow_concurrent_infer=True)
+            del uid
+            snapshot = dict(current)
+        request_id = f"onb-{secrets.token_hex(8)}"
+        ctx = {
+            "identifier": identifier,
+            "env": snapshot,
+            "proxy_url": proxy_url,
+            "egress_options": egress_opts,
+            "auth": auth,
+            "model": model,
+        }
+        body = {
+            "model": model,
+            "contents": [{"role": "user", "parts": [{"text": ONBOARDING_SMOKE_PROMPT}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
+        }
+        started = time.monotonic()
+        evidence = {
+            "state": "running",
+            "model": model,
+            "started_at": now(),
+            "finished_at": None,
+            "error_code": None,
+        }
+        proxy_digest = hashlib.sha256(proxy_url.encode()).hexdigest()
+        session = None
+        conn = None
+        try:
+            session = self._acquire_native_session(ctx)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            conn, response = session.open_stream(
+                request_id, body, model=model, deadline=deadline, turn_handle=handle
+            )
+            with handle["lock"]:
+                handle["conn"] = conn
+            frames = []
+            pending = bytearray()
+            total = 0
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                chunk = response.read1(16384)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > native_module().MAX_SSE:
+                    raise native_module().NativeFailure("gemini_inference_output_limit")
+                pending.extend(chunk)
+                while True:
+                    b_lf = pending.find(b"\n\n")
+                    b_crlf = pending.find(b"\r\n\r\n")
+                    if b_crlf >= 0 and (b_lf < 0 or b_crlf < b_lf):
+                        boundary, width = b_crlf, 4
+                    elif b_lf >= 0:
+                        boundary, width = b_lf, 2
+                    else:
+                        break
+                    frames.append(bytes(pending[: boundary + width]))
+                    del pending[: boundary + width]
+            if pending.strip():
+                frames.append(bytes(pending) + b"\n\n")
+            if time.monotonic() >= deadline:
+                raise native_module().NativeFailure("gemini_inference_timeout")
+            parsed = native_module().parse_sse(frames)
+        except native_module().NativeFailure as err:
+            timed_out = time.monotonic() >= deadline
+            code = "gemini_inference_timeout" if timed_out else err.code
+            resolved_validation_url = _safe_error_action_url(err.validation_url)
+            if resolved_validation_url is None and code == "gemini_account_verification_required":
+                resolved_validation_url = self._extract_validation_url_from_cli_logs(env)
+            self.finish_inference(
+                evidence,
+                "failed",
+                code,
+                detail=err.message,
+                upstream_reason=err.upstream_reason,
+                validation_url=resolved_validation_url,
+            )
+            return {
+                "ok": False,
+                "error_code": code if code in ONBOARDING_ERROR_CODES else "gemini_inference_failed",
+                "error_message": err.message,
+                "upstream_reason": err.upstream_reason,
+                "validation_url": resolved_validation_url,
+                "model": model,
+                "_evidence": (evidence, proxy_digest),
+            }
+        except (Failure, OSError, TimeoutError, ValueError) as err:
+            code = (
+                "gemini_inference_timeout"
+                if time.monotonic() >= deadline
+                else err.code
+                if isinstance(err, Failure) and err.code in ONBOARDING_ERROR_CODES
+                else "gemini_inference_failed"
+            )
+            self.finish_inference(evidence, "failed", code)
+            return {"ok": False, "error_code": code, "model": model}
+        finally:
+            if conn is not None:
+                conn.close()
+            if session is not None and (evidence["state"] == "failed" or handle["cancel_event"].is_set()):
+                session.cancel_turn(handle.get("request_id", request_id))
+        text = parsed.get("text") if isinstance(parsed, dict) else None
+        if not isinstance(text, str) or not text.strip():
+            return {"ok": False, "error_code": "gemini_inference_invalid_output", "model": model}
+        latency_ms = int((time.monotonic() - started) * 1000)
+        self.finish_inference(evidence, "completed")
+        usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else None
+        return {
+            "ok": True,
+            "model": model,
+            "reply_preview": text.strip(),
+            "usage": usage,
+            "latency_ms": latency_ms,
+            "_evidence": (evidence, proxy_digest),
+        }
+
     def commit_login_terminal(self, identifier, terminal):
         env = self.environments[identifier]
         if not profile_secrets(terminal.directory, self.env_uid(env)):
@@ -10678,18 +11617,39 @@ class Host:
         self._clear_token_refresh_backoff_locked(identifier)
         env.pop("account", None)
         env.pop("call_models", None)
+        # Step 1 done: the token is on disk. The rest of the onboarding is driven explicitly
+        # (onboarding-step) and the environment stays gated until smoke_chat passes.
+        self._onboarding_token_exchanged_locked(env)
         self.save()
         if imported:
             (self.directory / identifier / "oauth-import.json").unlink(missing_ok=True)
         if old_profile and old_profile != terminal.attempt:
             shutil.rmtree(self.directory / identifier / old_profile, ignore_errors=True)
         self._remember_runtime_proxy(env, completed_proxy_url, completed_egress_opts)
-        if completed_proxy_url:
-            self._schedule_provision_locked(
-                identifier, completed_proxy_url, completed_egress_opts
-            )
-            self._schedule_warm_locked(identifier, force=True)
         return env
+
+    def _onboarding_token_exchanged_locked(self, env):
+        ob = env.get("onboarding")
+        if not isinstance(ob, dict) or ob.get("status") == "completed":
+            ob = self._onboarding_begin_locked(env, token_exchange="completed")
+            return ob
+        ts = now()
+        ob["steps"]["token_exchange"].update(
+            status="completed",
+            finished_at=ts,
+            error_code=None,
+            error_message=None,
+        )
+        for name in ONBOARDING_STEPS[1:]:
+            ob["steps"][name] = self._onboarding_step_record()
+        ob.update(
+            attempt=secrets.token_hex(16),
+            status="pending",
+            current_step="init",
+            updated_at=ts,
+            completed_at=None,
+        )
+        return ob
 
     def terminal_request(self, operation, env, body):
         identifier = env["id"]
@@ -10760,9 +11720,10 @@ class Host:
             raise Failure(409, "gemini_terminal_conflict")
         proxy_url = body.get("proxy_url")
         proxy_config(proxy_url)
-        if login and "proxy_sha256" in body:
-            verify_proxy_sha256(body, proxy_url)
         if login:
+            if not isinstance(body.get("proxy_sha256"), str):
+                raise Failure(409, "gemini_proxy_calibration_mismatch")
+            verify_proxy_sha256(body, proxy_url)
             self._observe_egress_ip(env, body)
         egress_opts = normalize_egress_options(body.get("egress_options"))
         size = terminal_size(body, required=True)
@@ -10791,6 +11752,11 @@ class Host:
                 login=login,
                 **({"egress_options": egress_opts} if egress_opts else {}),
             )
+            if login:
+                # A (re-)authorization gates the environment from the moment it starts; the old
+                # credential stays on disk until a new one is committed.
+                self._onboarding_begin_locked(env, token_exchange="running")
+                self.save()
         except Failure as error:
             if not login and error.code == TERMINAL_OAUTH:
                 env["auth_state"] = "reauth_required"
@@ -11657,6 +12623,11 @@ class Host:
             ),
             **({"credential_state": credential_state} if credential_state is not None else {}),
             **({"crag_license": crag_license} if crag_license is not None else {}),
+            **(
+                {"onboarding": self.onboarding_view(env)}
+                if isinstance(env.get("onboarding"), dict)
+                else {}
+            ),
             "created_at": env.get("created_at"),
             "updated_at": env.get("updated_at"),
             # Internal evidence binding only; the panel projection never exposes this digest.
@@ -11762,6 +12733,8 @@ class Host:
         periodic=False,
         force_pull_models=False,
     ):
+        if onboarding_gated(env):
+            raise Failure(409, "gemini_environment_conflict")
         directory = self.directory / env["id"]
         opts = normalize_egress_options(egress_options)
         pull_kwargs = {"egress_options": opts} if opts else {}
@@ -11919,7 +12892,7 @@ class Host:
         # check keeps network I/O and agy outside it, #1674). Every shared-state
         # change below needs the lock; RLock keeps locked callers unaffected.
         with self.lock:
-            if self.environments.get(env["id"]) is not env:
+            if self.environments.get(env["id"]) is not env or onboarding_gated(env):
                 return self.view(env)
             prev_eligibility = (env.get("account") or {}).get("eligibility")
             prev_verified_at = (env.get("account") or {}).get("eligibility_verified_at")
@@ -12215,6 +13188,8 @@ class Host:
             if not isinstance(identifier, str) or identifier not in self.environments:
                 raise Failure(404)
             env = self.environments[identifier]
+            self._check_admission_locked(env)
+            generation = env.get("onboarding")
             if body.get("proxy_id") != env["proxy_id"]:
                 raise Failure(409)
             proxy_url = body.get("proxy_url")
@@ -12310,6 +13285,10 @@ class Host:
                     "upgrade via maintenance update",
                     file=sys.stderr,
                 )
+        with self.lock:
+            self._check_admission_locked(self.environments.get(identifier))
+            if env.get("onboarding") is not generation:
+                raise Failure(409, "gemini_environment_conflict")
         return {
             "direct": True,
             "kind": "shard" if is_shard else "session",
@@ -12349,6 +13328,8 @@ class Host:
             env = self.environments.get(identifier)
             if env is None:
                 raise Failure(404)
+            if onboarding_gated(env):
+                raise Failure(409, "gemini_environment_conflict")
             if body.get("proxy_id") != env["proxy_id"]:
                 raise Failure(409)
             proxy_url = body.get("proxy_url")
@@ -12493,6 +13474,8 @@ class Host:
                 current = self.environments.get(identifier)
                 if current is not env:
                     raise Failure(404)
+                if onboarding_gated(current):
+                    raise Failure(409, "gemini_environment_conflict")
                 reauth_streaks = getattr(self, "_reauth_confirm_streaks", None)
                 if reauth_streaks is None:
                     reauth_streaks = {}
@@ -12902,6 +13885,7 @@ class Host:
         oauth_client_id = imported.get("oauth_client_id")
         is_gcp_tos = imported.get("is_gcp_tos")
         tos_accepted = imported.get("tos_accepted")
+        unified = imported.get("unified")
         imported_project_id = imported.get("project_id")
         imported_email = imported.get("email")
         imported_principal_email = imported.get("principal_email")
@@ -12928,6 +13912,8 @@ class Host:
         if is_gcp_tos is not None and type(is_gcp_tos) is not bool:
             raise Failure(400, "gemini_oauth_import_invalid")
         if tos_accepted is not None and type(tos_accepted) is not bool:
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if unified is not None and type(unified) is not bool:
             raise Failure(400, "gemini_oauth_import_invalid")
         if imported_project_id is not None and (
             not isinstance(imported_project_id, str)
@@ -12959,6 +13945,7 @@ class Host:
             **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
             **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
             **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
+            **({"unified": unified} if unified is not None else {}),
             **({"project_id": imported_project_id.strip()} if imported_project_id else {}),
             **(
                 {"principal_email": (imported_principal_email or imported_email).strip()}
@@ -13110,12 +14097,23 @@ class Host:
         }
 
     def request(self, operation, body):
+        if operation == "infer-admit":
+            with self.lock:
+                self._reject_if_maintenance_draining()
+                self._check_admission_locked(self.environments.get(body.get("id")))
+                return {"allowed": True}
         if operation == "infer-target":
             return self._resolve_infer_target(body)
         if operation == "usage-probe":
             return self.usage_probe_request(body, locked=False)
         if operation == "token-refresh":
             return self.token_refresh_request(body, locked=False)
+        if operation == "onboarding-step":
+            # Takes the lock only around its own state reads/writes (long network work), and
+            # holds the shared maintenance lock like every mutating operation.
+            return self._run_with_maintenance_lock(
+                lambda: self.onboarding_request(operation, body)
+            )
         # Evaluate any uncached CRAGGemini license checks outside the global Host lock
         # so bwrap forks never stall concurrent infer/list/get traffic.
         if operation == "list":
@@ -13163,7 +14161,9 @@ class Host:
             if isinstance(entry, dict) and entry.get("process") is not None
         )
         active_terminals = len(terminals_map)
-        active_ops = max(0, int(getattr(self, "_active_ops", 0) or 0))
+        active_ops = max(0, int(getattr(self, "_active_ops", 0) or 0)) + len(
+            getattr(self, "_onboarding_running", ()) or ()
+        )
         busy = bool(active_terminals or active_infers or active_runs or active_ops)
         return {
             "busy": busy,
@@ -13253,25 +14253,7 @@ class Host:
             **self._maintenance_activity_counts(),
         }
 
-    def _locked_request(self, operation, body):
-        if operation in {
-            "list",
-            "get",
-            "credential-json",
-            "daemon-status",
-            "maintenance-status",
-            "maintenance-quiesce",
-            "maintenance-drain",
-            "maintenance-interrupt",
-            "maintenance-sandbox",
-            "test-chat-status",
-            "test-chat-cancel",
-            "infer-cancel",
-            "terminal-io",
-            "terminal-stop",
-        }:
-            return self._request(operation, body)
-        self._reject_if_maintenance_draining()
+    def _run_with_maintenance_lock(self, fn):
         self._reject_if_maintenance_draining()
         descriptor = os.open(
             self.directory / "maintenance.lock",
@@ -13294,9 +14276,31 @@ class Host:
             pending = self.directory / "maintenance.pending"
             if pending.exists() or pending.is_symlink():
                 raise Failure(409, "gemini_operation_busy")
-            return self._request(operation, body)
+            return fn()
         finally:
             os.close(descriptor)
+
+    def _locked_request(self, operation, body):
+        if operation in {
+            "list",
+            "get",
+            "credential-json",
+            "daemon-status",
+            "maintenance-status",
+            "maintenance-quiesce",
+            "maintenance-drain",
+            "maintenance-interrupt",
+            "maintenance-sandbox",
+            "test-chat-status",
+            "test-chat-cancel",
+            "infer-cancel",
+            "terminal-io",
+            "terminal-stop",
+            "onboarding-get",
+        }:
+            return self._request(operation, body)
+        self._reject_if_maintenance_draining()
+        return self._run_with_maintenance_lock(lambda: self._request(operation, body))
 
     def _request(self, operation, body):
         if operation == "maintenance-status":
@@ -13458,6 +14462,7 @@ class Host:
                 oauth_client_id = imported.get("oauth_client_id")
                 is_gcp_tos = imported.get("is_gcp_tos")
                 tos_accepted = imported.get("tos_accepted")
+                unified = imported.get("unified")
                 imported_project_id = imported.get("project_id")
                 imported_email = imported.get("email")
                 imported_principal_email = imported.get("principal_email")
@@ -13485,6 +14490,8 @@ class Host:
                 if is_gcp_tos is not None and type(is_gcp_tos) is not bool:
                     raise Failure(400, "gemini_oauth_import_invalid")
                 if tos_accepted is not None and type(tos_accepted) is not bool:
+                    raise Failure(400, "gemini_oauth_import_invalid")
+                if unified is not None and type(unified) is not bool:
                     raise Failure(400, "gemini_oauth_import_invalid")
                 if imported_project_id is not None and (
                     not isinstance(imported_project_id, str)
@@ -13529,6 +14536,7 @@ class Host:
                         **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
                         **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
                         **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
+                        **({"unified": unified} if unified is not None else {}),
                         **({"project_id": imported_project_id.strip()} if imported_project_id else {}),
                         **({"email": imported_email.strip()} if imported_email else {}),
                         **({"principal_email": imported_principal_email.strip()} if imported_principal_email else {}),
@@ -13693,10 +14701,17 @@ class Host:
         if not isinstance(identifier, str) or identifier not in self.environments:
             raise Failure(404)
         env = self.environments[identifier]
+        if operation in ("logout", "delete", "disable", "license-clear", "authorize-rt", "proxy-bind") and (
+            identifier in self._onboarding_active() or identifier in getattr(self, "_smoke_draining", ())
+        ):
+            raise Failure(409, "gemini_operation_busy")
+        if operation in ("models", "test-chat", "refresh") and onboarding_gated(env):
+            raise Failure(409, "gemini_environment_conflict")
         if operation == "get":
             self.inspect_payload()
             return {
                 **self.view(env),
+                "oauth_runtime_issue": self.oauth_runtime_issue(),
                 "payload_state": self.payload_state,
                 "payload_mode": self.payload_mode,
                 "payload_issue": self.payload_issue,
@@ -13806,6 +14821,8 @@ class Host:
             return {"cancelled": self.cancel_infer(identifier, req_id)}
         if operation in ("terminal-start", "terminal-io", "terminal-stop"):
             return self.terminal_request(operation, env, body)
+        if operation in ("onboarding-get", "onboarding-reset"):
+            return self.onboarding_request(operation, body)
         if operation == "logout":
             if env.get("auth_method", "oauth") != "oauth":
                 raise Failure(409)
@@ -14115,11 +15132,17 @@ class Host:
                 chunk = chunk.replace(secret, b"[redacted]")
         return chunk
 
+    @staticmethod
+    def _check_admission_locked(env):
+        if not env or env.get("auth_state") != "authorized" or onboarding_gated(env):
+            raise Failure(409, "gemini_environment_conflict")
+
     def _begin_infer(self, body):
         identifier = body.get("id")
         if not isinstance(identifier, str) or identifier not in self.environments:
             raise Failure(404)
         env = self.environments[identifier]
+        self._check_admission_locked(env)
         if body.get("proxy_id") != env["proxy_id"]:
             raise Failure(409)
         proxy_url = body.get("proxy_url")
@@ -14809,7 +15832,9 @@ class Host:
             else:
                 safe_msg = None
             upstream_reason = None if diagnostic is not None else getattr(error, "upstream_reason", None)
-            validation_url = None if diagnostic is not None else getattr(error, "validation_url", None)
+            validation_url = None if diagnostic is not None else _safe_error_action_url(getattr(error, "validation_url", None))
+            if validation_url is None and code == "gemini_account_verification_required":
+                validation_url = self._extract_validation_url_from_cli_logs(ctx.get("env"))
             limit = None if diagnostic is not None else getattr(error, "limit", None)
             actual = None if diagnostic is not None else getattr(error, "actual", None)
             if code in (
@@ -15034,6 +16059,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "test-chat-cancel",
                 "infer-cancel",
                 "infer-target",
+                "infer-admit",
                 "warm",
                 "apply-policy",
                 "daemon-status",
@@ -15043,8 +16069,14 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "license-status",
                 "license-release-candidate",
                 "license-clear",
+                "onboarding-get",
+                "onboarding-reset",
+                "onboarding-step",
             }:
                 raise Failure(404)
+            if operation == "onboarding-step":
+                # init / agy models / one real turn run within the request.
+                self.request.settimeout(180)
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise Failure(400)
@@ -15079,6 +16111,8 @@ class ControlHandler(BaseHTTPRequestHandler):
             status, payload = 200, self.server.host.request(operation, body)
         except Failure as error:
             effective_code = error.code
+            if effective_code and not re.fullmatch(r"[a-z0-9_]{1,80}", effective_code):
+                effective_code = "gemini_inference_failed"
             if (
                 not effective_code
                 and error.status == 503
@@ -15104,12 +16138,12 @@ class ControlHandler(BaseHTTPRequestHandler):
                 )
             payload = {"code": effective_code} if effective_code else {}
             if error.message:
-                payload["message"] = error.message
+                payload["message"] = _sanitize_host_error_detail(error.message)
             if error.stage in AUTH_FAILURE_STAGES:
                 payload["stage"] = error.stage
             if operation == "usage-probe":
                 payload["ok"] = False
-                payload["error"] = error.message or effective_code or "usage_probe_failed"
+                payload["error"] = payload.get("message") or effective_code or "usage_probe_failed"
             status = error.status
         except (ValueError, TimeoutError, RecursionError):
             status, payload = 400, {}
@@ -15195,15 +16229,21 @@ def main():
         raise SystemExit("Gemini host paths must be absolute")
     check_root_owned(args.state.parent)
     args.state.mkdir(mode=0o711, exist_ok=True)
+    installer_script = ROOT / "legacy/scripts/install-gemini-payload.mjs"
+    if not installer_script.exists():
+        installer_script = ROOT / "scripts/install-gemini-payload.mjs"
+    payload_module = ROOT / "legacy/node/src/lib/gemini/payload.mjs"
+    if not payload_module.exists():
+        payload_module = ROOT / "src/lib/gemini/payload.mjs"
     for entry in (
         ROOT,
         Path(__file__),
         ROOT / "scripts/gemini-host-egress.sh",
-        ROOT / "scripts/install-gemini-payload.mjs",
+        installer_script,
         ROOT / "scripts/gemini_host_account.py",
         INFERENCE_MODULE,
         NATIVE_MODULE,
-        ROOT / "src/lib/gemini/payload.mjs",
+        payload_module,
         args.state,
         args.socket.parent,
     ):

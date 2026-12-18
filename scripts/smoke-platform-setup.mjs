@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { PlatformAdapter } from '../src/lib/openai-api/platform-adapter.mjs'
+import { PlatformAdapter } from '../legacy/node/src/lib/openai-api/platform-adapter.mjs'
 import { createBrowserFixture } from './browser-fixture.mjs'
 
 const EMAIL = 'fixture@example.test'

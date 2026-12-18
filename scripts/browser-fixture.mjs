@@ -2,7 +2,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import puppeteer from 'puppeteer-core'
-import { createPlatformBrowserSession } from '../src/lib/openai-api/platform-browser.mjs'
+import { createPlatformBrowserSession } from '../legacy/node/src/lib/openai-api/platform-browser.mjs'
 
 /** The production session, using an installed Shard cache in release CI.
  * UI-only development tests may explicitly supply an ordinary Chromium binary. */
