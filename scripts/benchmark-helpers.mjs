@@ -30,7 +30,7 @@ export function localTestUrl(value = process.env.VM2API_TEST_PG_URL) {
 // Legacy 1.x comparisons can still use their private in-memory or WAL database.
 export async function benchmarkDatabase(root, prefix, global = false) {
   const load = (file) => import(pathToFileURL(path.resolve(root, file)).href)
-  const api = await load('src/lib/db/database.mjs')
+  const api = await load('legacy/node/src/lib/db/database.mjs')
   if (typeof api.createDatabase !== 'function') {
     const baseUrl = localTestUrl()
     const { openTestDatabase } = await load('test/lib/pg-test-db.mjs')

@@ -5,9 +5,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { createServer } from '../web/node_modules/vite/dist/node/index.js'
-import { openDatabase, closeDatabase } from '../src/lib/db/database.mjs'
-import { UsageLogsRepo } from '../src/lib/db/repos/usage-logs-repo.mjs'
-import { UsageLogsView } from '../src/lib/db/repos/usage-logs-view.mjs'
+import { openDatabase, closeDatabase } from '../legacy/node/src/lib/db/database.mjs'
+import { UsageLogsRepo } from '../legacy/node/src/lib/db/repos/usage-logs-repo.mjs'
+import { UsageLogsView } from '../legacy/node/src/lib/db/repos/usage-logs-view.mjs'
 
 // Exercise the real log table and detail dialog with offline database fixtures.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')

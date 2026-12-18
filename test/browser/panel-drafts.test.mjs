@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import test from 'node:test'
 import { chromium } from 'playwright-core'
-import { buildUiFixture } from '../helpers/build-ui-fixture.mjs'
+import { buildUiFixture } from '../../legacy/node/test/helpers/build-ui-fixture.mjs'
 
 test('account and pool forms keep operator input across inventory refreshes', { timeout: 100_000 }, async (t) => {
   assert.ok(process.env.UI_BROWSER_EXE, 'UI_BROWSER_EXE must point to the test Chromium binary')

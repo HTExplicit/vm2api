@@ -301,7 +301,12 @@ function WindowsCard({
     isRestrictedSchedule(vm) || vm.schedule_state === 'unschedulable'
       ? vm.restriction_text || vm.unschedulable_text || poolStatus(vm).text
       : null
-  const windows = vmWindows(vm)
+  // The detail view labels a full historical sample explicitly while waiting for a refresh.
+  const windows = vmWindows(vm, now).map((w) => {
+    if (w.note !== '待刷新') return w
+    const sample = vmWindows(vm).find((row) => row.key === w.key)
+    return sample?.pct === 100 ? sample : w
+  })
   const geminiGroups =
     vm.gemini?.auth_method === 'oauth'
       ? (vm.gemini.account?.quota_groups ?? [])

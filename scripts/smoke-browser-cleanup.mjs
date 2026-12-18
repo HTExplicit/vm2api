@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createBrowserFixture } from './browser-fixture.mjs'
-import { SlotBrowserManager } from '../src/lib/browser/slot-browser-manager.mjs'
+import { SlotBrowserManager } from '../legacy/node/src/lib/browser/slot-browser-manager.mjs'
 
 // A real child exit must notify the production manager and release its queue.
 // The scenario never manually closes the crashed slot to advance the next one.

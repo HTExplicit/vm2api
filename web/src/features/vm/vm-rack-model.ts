@@ -2,7 +2,8 @@ import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { codexQuotaDisplayVm, hasCustomCodexWindows } from '@/lib/codex-quota-display'
-import { usedPctOf } from '@/lib/format'
+import { expiresAtToMs } from '@/lib/fable-status'
+import { pct } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
 import { isCodexVm } from '@/lib/vm-kind'
 import {
@@ -12,7 +13,11 @@ import {
   vmCredDead,
   type FleetGroup,
 } from '@/lib/vm-status'
-import { vmCostLedger, type VmLedgerRow } from '@/lib/vm-usage'
+import {
+  sumVmLifetimeUsage,
+  vmCostLedger,
+  type VmLedgerRow,
+} from '@/lib/vm-usage'
 import { fableRow } from '@/features/vm/usage-meter'
 
 /**
@@ -89,76 +94,50 @@ function clampCodexPercent(value: unknown): number | null {
 }
 
 /** 5H → 7D → Fable；Codex 若含非 5h/7d 实际周期（如 24h）则按实际窗口展示；Gemini API Key 无订阅窗口。 */
-export function vmWindows(vm: Vm): WindowReadout[] {
+export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
+  if (vm.gemini?.auth_method === 'api_key') return []
   const display = codexQuotaDisplayVm(vm)
-  const codex = isCodexVm(vm)
-  const durationOf = (id: '5h' | '7d') => {
-    const minutes = display.codex_usage?.windows?.find(
-      (window) => window.id === id
-    )?.window_minutes
-    return typeof minutes === 'number' &&
-      Number.isFinite(minutes) &&
-      minutes > 0
-      ? minutes * 60_000
-      : null
+  const codex = isCodexVm(vm) ? display.codex_usage : undefined
+  const read = (w: WindowReadout): WindowReadout => {
+    const reset = expiresAtToMs(w.reset)
+    if (w.pct != null && reset > 0 && reset <= now) {
+      return { ...w, pct: null, reset: null, note: '待刷新' }
+    }
+    return w
   }
-  if (vm.gemini) {
-    if (vm.gemini.auth_method === 'api_key') return []
-    const probed = (w: '5h' | '7d') =>
-      vm.has_token && windowProbed(vm, w) ? usedPctOf(vm, w) : null
-    return [
-      {
-        key: '5h',
-        label: '5H',
-        pct: probed('5h'),
-        note: null,
-        reset: vm.reset_5h,
-      },
-      {
-        key: '7d',
-        label: '7D',
-        pct: probed('7d'),
-        note: null,
-        reset: vm.reset_7d,
-      },
-    ]
-  }
-  if (codex && hasCustomCodexWindows(display.codex_usage?.windows)) {
-    return (display.codex_usage?.windows || []).map((w) => {
+  if (hasCustomCodexWindows(codex?.windows)) {
+    return (codex?.windows || []).map((w) => {
       const id = String(w.id || w.label || 'window')
-      const pct = vm.has_token ? clampCodexPercent(w.used_percent) : null
-      return {
+      return read({
         key: id,
         label: String(w.label || id).toUpperCase(),
-        pct,
+        pct: vm.has_token ? clampCodexPercent(w.used_percent) : null,
         note: null,
         reset:
           w.reset_at ??
           (id === '5h' ? vm.reset_5h : id === '7d' ? vm.reset_7d : null),
         durationMs: w.window_minutes != null && w.window_minutes > 0 ? w.window_minutes * 60_000 : null,
-      }
+      })
     })
   }
-  const probed = (w: '5h' | '7d') =>
-    vm.has_token && windowProbed(display, w) ? usedPctOf(display, w) : null
-  const windows: WindowReadout[] = [
-    {
-      key: '5h',
-      label: '5H',
-      pct: probed('5h'),
+  const windows = (['5h', '7d'] as const).map((key) => {
+    const row = codex?.windows?.find((w) => w.id === key)
+    const ratio =
+      codex?.quota?.[`utilization_${key}`] ?? display[`utilization_${key}`]
+    const percent =
+      clampCodexPercent(row?.used_percent) ??
+      (ratio != null && Number.isFinite(ratio) ? pct(ratio) : null)
+    return read({
+      key,
+      ...(isCodexVm(vm) ? {durationMs: row?.window_minutes != null && row.window_minutes > 0 ? row.window_minutes * 60_000 : null} : {}),
+      label: key.toUpperCase(),
+      pct: vm.has_token ? percent : null,
       note: null,
-      reset: display.reset_5h,
-      ...(codex ? { durationMs: durationOf('5h') } : {}),
-    },
-    {
-      key: '7d',
-      label: '7D',
-      pct: probed('7d'),
-      note: null,
-      reset: display.reset_7d,
-      ...(codex ? { durationMs: durationOf('7d') } : {}),
-    },
-  ]
+      reset:
+        row?.reset_at ?? codex?.quota?.[`reset_${key}`] ?? display[`reset_${key}`],
+    })
+  })
+  if (vm.gemini || isCodexVm(vm)) return windows
   const fable = fableRow(vm)
   if (fable) {
     windows.push({
@@ -296,7 +275,6 @@ export function rackTotals(
     seatsUnknown: 0,
     ledger: [],
   }
-  const seenAccounts = new Set<string>()
   for (const vm of vms) {
     t.groups[fleetGroup(vm)] += 1
     const capacity = rackCapacity(vm)
@@ -305,23 +283,21 @@ export function rackTotals(
       t.seatsUsed += capacity.used ?? 0
       t.seatsMax += capacity.max
     }
-    const rows = vmCostLedger(vm, accounts)
-    const accountKey = isCodexVm(vm)
-      ? `openai:${vm.org_uuid || vm.id}`
-      : vm.account_uuid || vm.id
-    const countTotal = !vm.lifetime_usage || !seenAccounts.has(accountKey)
-    if (vm.lifetime_usage) seenAccounts.add(accountKey)
-    const mixed = rows.map(({ note: _note, ...r }) =>
-      r.key === 'total' ? { ...r, label: '总费用' } : r
-    )
+    const mixed = vmCostLedger(vm, accounts).slice(0, 2)
     t.ledger = t.ledger.length
       ? t.ledger.map((r, i) => ({
           ...r,
-          cost: r.cost + (r.key === 'total' && !countTotal ? 0 : mixed[i].cost),
-          tokens:
-            r.tokens + (r.key === 'total' && !countTotal ? 0 : mixed[i].tokens),
+          cost: r.cost + mixed[i].cost,
+          tokens: r.tokens + mixed[i].tokens,
         }))
       : mixed
+  }
+  if (vms.length) {
+    t.ledger.push({
+      key: 'total',
+      label: '总费用',
+      ...sumVmLifetimeUsage(vms, accounts),
+    })
   }
   return t
 }

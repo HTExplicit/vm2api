@@ -53,7 +53,7 @@ test('billing measurements track each historical schema without a stale migratio
     '4d9b05b93066e5eb2e817a8f9fd5594c9d662588',
     '91ab636e7d2f90a44d46cc1e41a47f03ee00c541',
   ]
-  const path = 'src/lib/db/migrations'
+  const path = 'legacy/node/src/lib/db/migrations'
   function count(ref) {
     const script = file(ref, 'scripts/benchmark-billing-aggregation.mjs')
     assert.match(script, /applyMigrations\(db\)/)
@@ -116,7 +116,7 @@ test('4156ed23b the ordered pair of index migrations remains valid after appendi
   assert.match(file(fix + '^', target), /first\.at\(-1\), mig014/)
   assert.match(current, /first\.filter\(\(name\) => name === mig011 \|\| name === mig014\)/)
   const keys = [...current.matchAll(/const mig(?:011|014) = '([^']+)'/g)].map((m) => m[1])
-  const all = ls(fix, 'src/lib/db/pg/pg-migrations')
+  const all = ls(fix, 'legacy/node/src/lib/db/pg/pg-migrations')
     .filter((p) => p.endsWith('.sql'))
     .sort()
   assert.equal(keys.length, 2)

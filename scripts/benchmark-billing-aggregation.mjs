@@ -5,9 +5,9 @@
  */
 import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
-import { UsageLogsRepo as Candidate } from '../src/lib/db/repos/usage-logs-repo.mjs'
+import { UsageLogsRepo as Candidate } from '../legacy/node/src/lib/db/repos/usage-logs-repo.mjs'
 import { ReferenceBillingRepo as Original } from '../test/fixtures/billing-stats-028-reference.mjs'
-import { openTestDatabase } from '../test/lib/pg-test-db.mjs'
+import { openTestDatabase } from '../legacy/node/test/lib/pg-test-db.mjs'
 import { localTestUrl, median } from './benchmark-helpers.mjs'
 import { HOUR, DAY, iso, vmId, billingWindows, seedBilling } from './benchmark-billing-fixture.mjs'
 

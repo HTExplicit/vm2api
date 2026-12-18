@@ -5,10 +5,10 @@
  * network or Git history. Only billing helpers and read methods are retained;
  * billingStats always computes a fresh snapshot for cache comparisons.
  */
-import { emptyCostBucket, shanghaiDayStartIso, sumCostBuckets as sumCostColumns, UNPRICED_MODEL } from '../../src/lib/admin/pricing.mjs'
-import { cacheHitStats } from '../../src/lib/admin/cache-metrics.mjs'
-import { extraWindowSince, WINDOW_5H_MS, WINDOW_7D_MS } from '../../src/lib/pool/quota-window.mjs'
-import { SLA_SUCCESS_PRED, SLA_ERROR_PRED, PROMPT_TOKENS_SQL, TOTAL_TOKENS_SQL, totalTokens } from '../../src/lib/db/repos/usage-log-preds.mjs'
+import { emptyCostBucket, shanghaiDayStartIso, sumCostBuckets as sumCostColumns, UNPRICED_MODEL } from '../../legacy/node/src/lib/admin/pricing.mjs'
+import { cacheHitStats } from '../../legacy/node/src/lib/admin/cache-metrics.mjs'
+import { extraWindowSince, WINDOW_5H_MS, WINDOW_7D_MS } from '../../legacy/node/src/lib/pool/quota-window.mjs'
+import { SLA_SUCCESS_PRED, SLA_ERROR_PRED, PROMPT_TOKENS_SQL, TOTAL_TOKENS_SQL, totalTokens } from '../../legacy/node/src/lib/db/repos/usage-log-preds.mjs'
 
 const PRUNED_THROUGH_KEY = 'usage_logs_pruned_through'
 const vmIdentity = `CASE WHEN lower(via) IN ('craggemini', 'gemini_api_key', 'gemini-images')

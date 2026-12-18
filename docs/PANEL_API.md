@@ -114,7 +114,7 @@ GPT 订阅主动刷新仅管理员，普通 user 不可调用；其他普通租�
 | GET/PUT/DELETE | `/vms/:id/test-schedule` | 每 VM 一条真实对话定时计划，回 `{ schedule }`。PUT 保存结构化调度 `{ enabled?, mode?, auto_renew?, frequency, minute?, time?, weekdays?, timezone, model, prompt, max_tokens?, reasoning_effort? }`（`frequency`=`hourly`/`daily`/`weekly`；`mode`=`test`/`preheat`，`auto_renew` 仅 `preheat` 可为 `true`；服务端内部编译五字段 cron，响应不回 `cron` 字符串）。`enabled` 缺省 `false`；Claude 用 `max_tokens`，Codex 用 `reasoning_effort`。GET/PUT 含最近结果、下次运行时间与运行状态；到点 `runVmTestChat` 并计用量；重启恢复计划但不补跑停机错过；删 VM 时清计划。租户可读写自己槽的计划 |
 | GET/PUT | `/test-schedule/default` | 全局默认调度模板（时间结构 + 可选 `mode`/`auto_renew`）。GET 所有已登录角色可读；**PUT 仅 admin/master**（body `{ schedule: { frequency, …, mode?, auto_renew? } }`，非法组合与单槽 PUT 一样 400；`schedule: null` 清除） |
 | POST | `/test-schedule/sync` | 覆盖写调度：`{ scope: "all" \| "ids", vm_ids?, schedule, test? }`。**`scope=ids`**：同步 `schedule` 中的时间结构与显式提供的 `mode`/`auto_renew`（未提供则保留槽内原值），**不同步** prompt、模型、token·effort、`enabled`。**`scope=all`** 且带 `test`：另同步 `enabled`、模型/Prompt/token·effort（同类槽）及显式 `test.mode`/`test.auto_renew`；异类槽（Claude↔Codex）仍保留本槽模型与 Prompt，但同步开关、时间与 `mode`/`auto_renew`。无计划槽创建且 `enabled=false`（模型/Prompt 取该槽已有计划或 test-chat 默认）。租户 `scope=all` 仅自己的槽；逐槽权限同 test-schedule |
-| POST | `/vms/:id/count-tokens` | Setup Token / Console API Key 经槽回环 `/v1/messages/count_tokens` 计数（受 `routing.compatibility.count_tokens_mode` 控制）。body `{ model, messages, system?, tools? }`。完整 OAuth 400 `count_tokens_unsupported`。成功 `{ input_tokens, model, credential_mode, vm_id }`。受 `routing.compatibility.count_tokens` 控制，**默认开**（显式设为 `false` 时返回 404 `not_found`，与公开入口同一个开关） |
+| POST | `/vms/:id/count-tokens` | Setup Token / Console API Key 经回环 `/v1/messages/count_tokens` 执行本地计数（固定 `local` 本地估算，不发起真实上游请求、不选号、不绑定 sticky、不计费；`count_tokens_mode` 历史值兼容并在保存时归一化为 `local`）。body `{ model, messages, system?, tools? }`。完整 OAuth 仍返回 400 `count_tokens_unsupported`。成功 `{ input_tokens, model, credential_mode, vm_id }`。受 `routing.compatibility.count_tokens` 控制，**默认开**（仅显式设为 `false` 时返回 404 `not_found`，与公开入口同一个开关） |
 | POST | `/vms/:id/oauth/refresh` | 只转发 worker `Ensure`，不回 token |
 | POST | `/vms/:id/oauth/to-setup-token` | 把当前完整 OAuth 活票改成 Setup Token（保留 refresh/过期）。已是 setup-token 则幂等 |
 | POST | `/vms/:id/oauth/generate-auth-url` | CAI / Setup Token PKCE 授权链接；要求绑定可用出口。`claude_code` 返回 409 `native_login_required`，请使用专用终端 |
@@ -211,7 +211,9 @@ KVM 的 CRAG 切核使用此入口；既有 PATCH、槽策略和 `/dataplane` �
 - `restriction_scope: "new_session"`：只拦新会话，已入座会话照常（`seats_full` 会话占位已满、`sessions_full` GPT 窗口已满、`gate_5h_draining` / `gate_7d_draining` 临近闸线、`daily_session_limit` 今日新会话上限）。
 - `restriction_soft: true`：全池没有 `on` 的槽时新会话仍可落上来（只有临近闸线）。
 
-`restrict_reasons` 取值：`seats_full`、`concurrency_full`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。`concurrency_full`（同时请求数已满，slot 级）表示在跑请求数已达同时请求数上限、席位簿本身未满；此前这类饱和与席位满共用 `seats_full`，按 `seats_full` 判断「席位用完」的调用方需要一并识别 `concurrency_full`。
+`restrict_reasons` 取值包括 `seats_full`、`concurrency_full`、`sessions_full`、`rpm_full`、`kernel_busy`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。调度器按 `!has_free_slot()` 的各项条件逐条报因。`concurrency_full`（同时请求数已满，slot 级）表示在跑请求数达上限。`sessions_full`（对话窗口满，new_session 级）表示活跃会话达上限。`rpm_full`（每分钟请求数已满，slot 级）表示 RPM 触顶。`seats_full`（会话占位已满，new_session 级）表示主会话数达 `max_primary_sessions`。**多种饱和可同时上报**。
+
+`kernel_busy`（内核会话槽已满）在 wrap 内核仅因 `kernel_ready_slots=0` 满载时限制新会话，已驻留会话可续轮。内核整体忙、恢复中或同时命中其他整槽限制时，`restriction_scope` 为 `slot`。槽视图的 `kernel_ready_slots` 是探针报告的空闲进程槽数，未上报、撤销或过期时为 `null`。有效期沿用健康门的六倍 TTL，默认 30 秒。
 
 优先级：`off` > `unschedulable` > `restricted`（额度 → 熔断 → 冷却 → 临近闸线 → 会话占位已满）> `on`。调度关的槽若同时有不可调度原因，仍显示调度关，原因保留在 `unschedulable_*`。
 
@@ -522,6 +524,10 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 
 `codex.quota` 为 `null`、数组、未知字段、字符串数字或超范围值，返回 400 `invalid_openai_quota`，消息定位字段，校验失败前不落盘。新增限额不接受 OpenAI 并发 0；历史存储 0 仍按原有效值 2 执行和展示。
 
+`codex.quota.new_session_ratio` 可选，0 或省略关闭，启用范围 0.3–1。任一有效窗口达到该比例时，只有调度器识别为本槽续聊的请求仍可接入。已有的 5h、7d 停用线（含单槽覆盖）优先，达到停用线后续聊也会停止。此项只作用于 Codex VM，不影响 API 端点。单号场景下，新任务可能必须等到窗口重置。
+
+`codex.quota.daily_session_limit` 可选，整数 0–100000，省略或 0 关闭。各 Codex 账号独立应用同一上限；有 ChatGPT 账号 ID 的槽共享该账号账本，否则按节点分开。日界沿用 Claude 日限时区（无策略时 UTC）。按调用密钥 ID 隔离的稳定会话首次提交才计数，已知续聊沿用账本历史。随机、内容推导或未解析的响应引用不扣名额，满额时同样不能凭未知标识放行。临时探测除外。它不替代 RPM 或并发限制。多实例独立调度时不提供跨进程原子预留。
+
 旧配置缺少自有 `codex.quota` 时，启动迁移先保存 OpenAI 槽的有效非默认值为覆盖，再原子保存规范化 routing；重启/中断续跑保持幂等。既有异常大对话上限保留为历史本槽值，不截断。升级前备份 routing 与 VM 记录；代码回退不自动恢复旧配置语义。不要用仓内默认配置覆盖部署上的 routing/VM/凭证数据。
 
 控制台账号池、配额、粘性均采用摘要→配置弹窗：取消/Escape/外部关闭丢弃弹窗临时改动；“应用到草稿”只合并该弹窗的字段，“保存”才持久化全局设置。保存失败保留草稿。配额切换平台保留双方草稿；VM 调度弹窗直接 PATCH，本槽保存独立于全局保存。Sticky 开关/TTL/出站 session 由两个平台共享，Claude 会话占位与 OpenAI 对话窗口不共享容量。
@@ -545,7 +551,7 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 | DELETE | `/refusal-session-blocks` | **双表对称解封**：`{ "session_id" }` 同时移除 `refusal_session_blocks` 中的全局根会话封锁与 `refusal_device_blocks` 中 `subject_kind='session'` 的租户隔离会话记录（不伤及同设备 `subject_kind='device'` 封禁）；`{ "confirm": true }` 清空 `refusal_session_blocks` 及 `refusal_device_blocks` 中全部 `subject_kind='session'` 记录 |
 | DELETE | `/refusal-device-blocks` | `{ "device_id" }` 按记录键（含租户隔离哈希键）解封单条设备或会话封禁（若该记录为会话封禁且关联 `session_id`，会同步移除对应根会话封锁）；`{ "confirm": true }` **级联清空** `refusal_device_blocks` 与 `refusal_session_blocks`（包含所有设备封禁与根会话封锁）。空 device、短于 8 字符的值不会入库 |
 
-`PUT { enabled }` 写入数据库 `settings.refusal_guard_enabled`；同接口支持更新 `similarity_enabled`、`similarity`、`device_block_enabled`、`session_block_enabled`、`gemini_429_block_enabled` 与 `risk_audit`。环境变量 `REFUSAL_GUARD=0` 仍强制关闭拒答缓存。与蒸馏拦截独立：0 注入跳过普通蒸馏针，本缓存仍生效。`count_tokens` 同样在 peek / worker hop 之前拦截。device 取入站 `metadata.user_id.device_id`，否则显式 `device_id` / `x-kin-device-id`，再否则 `machine_id` / `x-kin-machine-id` / `x-machine-id`，不用 IP、UA 或 API key；密钥 `device_id_trust` 为 `untrusted` 时以上都不取（device 为空）。仅 admin。
+`PUT { enabled }` 写入数据库 `settings.refusal_guard_enabled`；同接口支持更新 `similarity_enabled`、`similarity`、`device_block_enabled`、`session_block_enabled`、`gemini_429_block_enabled` 与 `risk_audit`。环境变量 `REFUSAL_GUARD=0` 仍强制关闭拒答缓存。与蒸馏拦截独立：0 注入跳过普通蒸馏针，本缓存仍生效。`count_tokens` 同样在本地估算短路之前拦截，不触发选槽与上游请求。device 取入站 `metadata.user_id.device_id`，否则显式 `device_id` / `x-kin-device-id`，再否则 `machine_id` / `x-kin-machine-id` / `x-machine-id`，不用 IP、UA 或 API key；密钥 `device_id_trust` 为 `untrusted` 时以上都不取（device 为空）。仅 admin。
 
 ## 决策模型与硬正则
 
@@ -568,7 +574,7 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 
 `GET /jev-usage` 保留 `total` / `today` 汇总、`rows` 和游标分页，新增 `keys[]`：`number`、`masked_key`（长 key 仅前四后四位）、`key_fingerprint`、`retired`、`requests`、`successful`、`estimated_cost_nano_usd`、`unknown_cost_requests`、`status`、`last_request_at`、`last_http_status`。只列当前配置的 key，不回完整 key 或地址；逐 key 按保留明细汇总（`detail_retention_days: 30`），不同于 `total` 的生命周期累计。`status` 为 `normal` / `insufficient_balance` / `auth_error` / `rate_limited` / `request_error` / `paused` / `unrequested`。费用是本系统调用估算，不是账号余额或官方账单。
 
-账号范围（`account_platform_plans[]`、`account_ids[]`，都可为空）把关卡收窄到部分槽位。每一项是 `平台:套餐`，例如 `claude:max`、`gpt:plus`、`gpt:business`；`none` 是没标注套餐。Claude 的 Max/Pro 与虚拟机列表相同（usage 里有 Fable 就是 Max，盖过落盘的 Pro）。指定账号收槽位 id、邮箱或名称，和勾选取并集，全空 = 所有账号都进关卡。所有公网推理入口已统一在选槽前基于候选账号做静态范围预判，不再等待具体槽位（仅 `count_tokens` 保留选槽后判定）；一旦配置了账号范围，候选槽位均不命中范围的请求直接跳过关卡。没有范围时 GPT 看 `openai_platform_enabled`（默认关），Google / Gemini 看 `google_platform_enabled`（默认关）。`GET` / `PUT` 都回 `account_scope.account_platform_plan_options`（带当前槽位数）和槽位清单（每条有 `scope_key`）。旧的 `account_types` 不再参与判断；只写过 `account_plan_types`、还没有 `account_platform_plans` 的配置会收成对应的 GPT 套餐（`none` 同时包含两边的未标注）。
+账号范围（`account_platform_plans[]`、`account_ids[]`，都可为空）把关卡收窄到部分槽位。每一项是 `平台:套餐`，例如 `claude:max`、`gpt:plus`、`gpt:business`；`none` 是没标注套餐。Claude 的 Max/Pro 与虚拟机列表相同（usage 里有 Fable 就是 Max，盖过落盘的 Pro）。指定账号收槽位 id、邮箱或名称，和勾选取并集，全空 = 所有账号都进关卡。所有公网推理入口已统一在选槽前基于候选账号做静态范围预判，不再等待具体槽位（`count_tokens` 亦在本地估算短路前完成前置风控拦截，不再选槽）；一旦配置了账号范围，候选槽位均不命中范围的请求直接跳过关卡。没有范围时 GPT 看 `openai_platform_enabled`（默认关），Google / Gemini 看 `google_platform_enabled`（默认关）。`GET` / `PUT` 都回 `account_scope.account_platform_plan_options`（带当前槽位数）和槽位清单（每条有 `scope_key`）。旧的 `account_types` 不再参与判断；只写过 `account_plan_types`、还没有 `account_platform_plans` 的配置会收成对应的 GPT 套餐（`none` 同时包含两边的未标注）。
 
 
 ## 密钥 / 日志

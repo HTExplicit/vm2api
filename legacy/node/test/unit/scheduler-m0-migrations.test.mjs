@@ -1,0 +1,605 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import pg from 'pg'
+import {
+  MIGRATION_TABLES,
+  migrateSqliteToPostgres,
+  preflightSqliteToPostgres,
+} from '../../../scripts/migrate-sqlite-to-pg.mjs'
+import { openTestConnections } from '../lib/pg-test-db.mjs'
+import { createFrozenSqliteDatabase, seedMockSqlite } from '../../../scripts/seed-mock-sqlite.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
+import { applyPgMigrations, listPgMigrationFiles, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { splitSqlStatements, translateSqliteToPg } from '../../src/lib/db/pg/sql-compat.mjs'
+import {
+  DEFAULT_ANTHROPIC_PRESET_POOLS,
+  SchedulerPoolsRepo,
+  bootstrapSchedulerPools,
+} from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+// The six SQLite-only cases, including the original CLI check, run against
+// the last SQLite release in test/history/sqlite-last.property.mjs.
+const PG_URL = process.env.VM2API_TEST_PG_URL || ''
+
+const NEW_TABLES = [
+  'scheduler_pools',
+  'scheduler_pool_members',
+  'api_key_pool_bindings',
+  'scheduler_sticky_bindings',
+  'scheduler_node_penalties',
+]
+
+test('migrate-sqlite-to-pg MIGRATION_TABLES, preflight FK checks, and seedMockSqlite cover all 5 new tables', async (t) => {
+  for (const tbl of NEW_TABLES) {
+    assert.ok(MIGRATION_TABLES.includes(tbl), `MIGRATION_TABLES missing ${tbl}`)
+  }
+  // FK-safe ordering: scheduler_pools must precede children
+  const idxPools = MIGRATION_TABLES.indexOf('scheduler_pools')
+  assert.ok(idxPools < MIGRATION_TABLES.indexOf('scheduler_pool_members'))
+  assert.ok(idxPools < MIGRATION_TABLES.indexOf('api_key_pool_bindings'))
+  assert.ok(MIGRATION_TABLES.indexOf('api_keys') < MIGRATION_TABLES.indexOf('api_key_pool_bindings'))
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-preflight-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true }))
+
+  const mockPath = path.join(tmpDir, 'mock.db')
+  const seeded = seedMockSqlite({ outPath: mockPath, usageCount: 20 })
+  for (const tbl of NEW_TABLES) {
+    assert.ok(seeded.tableCounts[tbl] >= 1, `seedMockSqlite should seed ${tbl}`)
+  }
+  const okReport = await preflightSqliteToPostgres({ sqlitePath: mockPath })
+  assert.equal(okReport.ok, true, JSON.stringify(okReport.blockingIssues))
+  assert.deepEqual(okReport.unmappedTables, [])
+
+  // Preflight must catch FK orphan rows in scheduler_pool_members and api_key_pool_bindings
+  const orphanPath = path.join(tmpDir, 'orphan.db')
+  const db = createFrozenSqliteDatabase(orphanPath)
+  db.exec('PRAGMA foreign_keys = OFF')
+  const now = new Date().toISOString()
+  db.prepare(
+    'INSERT INTO scheduler_pool_members (pool_id, node_type, node_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+  ).run('pool_missing', 'claude_vm', 'vm-99', now, now)
+  db.prepare('INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) VALUES (?, ?, ?, ?)').run(
+    'key_x',
+    'pool_missing',
+    1,
+    now,
+  )
+  db.close()
+
+  const badReport = await preflightSqliteToPostgres({ sqlitePath: orphanPath })
+  assert.equal(badReport.ok, false)
+  assert.equal(badReport.hazards.fkOrphans['scheduler_pool_members.pool_id'], 1)
+  assert.equal(badReport.hazards.fkOrphans['api_key_pool_bindings.pool_id'], 1)
+})
+
+test('SchedulerPoolsRepo CRUD, multi-pool membership (D1), prompt provider guard, bindings, sticky & penalties', async (t) => {
+  const { db } = await openTestConnections(t, 'scheduler_m0')
+  const repo = new SchedulerPoolsRepo(db)
+
+  // OpenAI & Google (including 'gemini' alias) lock system_prompt_mode to 'passthrough'
+  assert.throws(
+    () => repo.insert({ name: 'Bad OpenAI', provider_scope: 'openai', system_prompt_mode: 'official' }),
+    (err) => err.code === 'pool_prompt_unsupported_provider',
+  )
+  assert.throws(
+    () => repo.insert({ name: 'Bad Gemini', provider_scope: 'gemini', system_prompt_mode: 'zero_inject' }),
+    (err) => err.code === 'pool_prompt_unsupported_provider',
+  )
+
+  const gPool = repo.insert({ name: 'Gemini Ultra Pool', provider_scope: 'gemini', plan_tags: ['gemini_ultra'] })
+  assert.equal(gPool.provider_scope, 'google')
+  assert.equal(gPool.system_prompt_mode, 'passthrough')
+  assert.deepEqual(gPool.plan_tags, ['gemini_ultra'])
+  assert.equal(gPool.exclusive_members, false)
+  assert.equal(gPool.session_overflow_policy, 'spill_immediately')
+  assert.equal(gPool.session_busy_wait_ms, 0)
+
+  const oPool = repo.insert({ name: 'Codex Default Pool', provider_scope: 'openai' })
+  assert.equal(oPool.provider_scope, 'openai')
+  assert.equal(oPool.system_prompt_mode, 'passthrough')
+
+  const aDefault = repo.insert({ name: 'Anthropic Default Pool', provider_scope: 'anthropic' })
+  assert.equal(aDefault.system_prompt_mode, 'inherit_global')
+  const mDefault = repo.insert({ name: 'Mixed Default Pool' })
+  assert.equal(mDefault.provider_scope, 'mixed')
+  assert.equal(mDefault.system_prompt_mode, 'inherit_global')
+  const apiDefault = repo.insert({ name: 'API Default Pool', provider_scope: 'api' })
+  assert.equal(apiDefault.system_prompt_mode, 'inherit_global')
+  const aExplicitPassthrough = repo.insert({
+    name: 'Anthropic Explicit Passthrough',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'passthrough',
+  })
+  assert.equal(aExplicitPassthrough.system_prompt_mode, 'passthrough')
+
+  const aOfficial = repo.insert({
+    name: 'Anthropic Official',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'official',
+    pool_role: 'primary',
+  })
+  const aZero = repo.insert({
+    name: 'Anthropic Zero',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'zero_inject',
+  })
+
+  // Case-insensitive slug & name uniqueness
+  assert.throws(
+    () => repo.insert({ name: 'anthropic official', slug: 'other-slug' }),
+    (err) => err.code === 'scheduler_pool_name_taken',
+  )
+  assert.throws(
+    () => repo.insert({ name: 'Other Name', slug: aOfficial.slug.toUpperCase() }),
+    (err) => err.code === 'scheduler_pool_slug_taken',
+  )
+
+  // Update bumps config_version
+  const updated = repo.update(aOfficial.id, { machine_ttl_seconds: 1_209_600 })
+  assert.equal(updated.machine_ttl_seconds, 1_209_600)
+  assert.equal(updated.config_version, 2)
+  assert.equal(repo.getBySlug(aOfficial.slug).id, aOfficial.id)
+
+  // D1: Same Anthropic CRAG VM can join both Official and Zero pools (no UNIQUE(vm_id) lock)
+  repo.setMembers(aOfficial.id, [{ node_type: 'claude_vm', node_id: 'vm-01', weight_tier_override: 9 }])
+  repo.setMembers(aZero.id, [{ node_type: 'claude_vm', node_id: 'vm-01', weight_tier_override: 5 }])
+  assert.equal(repo.get(aOfficial.id).members.length, 1)
+  assert.equal(repo.get(aZero.id).members.length, 1)
+  assert.equal(repo.get(aOfficial.id).members[0].weight_tier_override, 9)
+
+  // API key bindings + ON DELETE RESTRICT
+  const now = new Date().toISOString()
+  db.prepare('INSERT INTO api_keys (id, name, key, status, created_at) VALUES (?, ?, ?, ?, ?)').run(
+    'key_1',
+    'Key 1',
+    'sk-key-1',
+    'active',
+    now,
+  )
+  repo.setKeyBindings('key_1', [aOfficial.id, aZero.id], {
+    defaultPoolId: aOfficial.id,
+    bindingMode: 'strict_pool',
+  })
+  assert.equal(repo.countKeys(aOfficial.id), 1)
+  assert.equal(repo.listBindingsByKey('key_1').length, 2)
+  const kRow = db.prepare('SELECT default_pool_id, pool_binding_mode FROM api_keys WHERE id = ?').get('key_1')
+  assert.equal(kRow.default_pool_id, aOfficial.id)
+  assert.equal(kRow.pool_binding_mode, 'strict_pool')
+
+  // Deleting pool with bound key fails (ON DELETE RESTRICT)
+  assert.throws(
+    () => repo.remove(aOfficial.id),
+    (err) => err.code === 'scheduler_pool_in_use',
+  )
+
+  // Clearing bindings allows deletion and cascades members
+  repo.setKeyBindings('key_1', [])
+  assert.equal(repo.remove(aOfficial.id), true)
+  assert.equal(repo.get(aOfficial.id), null)
+  assert.equal(repo.listMembers(aOfficial.id).length, 0)
+  // vm-01 remains in aZero
+  assert.equal(repo.listMembers(aZero.id).length, 1)
+
+  // Sticky bindings round-trip + purge
+  const baseMs = 1_760_000_000_000
+  repo.upsertStickyBinding({
+    scope_kind: 'machine',
+    pool_id: aZero.id,
+    model_family: 'claude',
+    identity_id: 'mach-1',
+    node_type: 'claude_vm',
+    node_id: 'vm-01',
+    machine_id: 'mach-1',
+    bound_at_ms: baseMs,
+    last_seen_ms: baseMs + 1000,
+    expires_at_ms: baseMs + 604_800_000,
+    hits: 3,
+    generation: 2,
+  })
+  repo.upsertStickyBinding({
+    scope_kind: 'session',
+    pool_id: aZero.id,
+    model_family: 'claude',
+    identity_id: '22222222-2222-4222-8222-222222222222',
+    node_type: 'claude_vm',
+    node_id: 'vm-01',
+    bound_at_ms: baseMs - 10_000,
+    last_seen_ms: baseMs - 5_000,
+    expires_at_ms: baseMs - 1,
+    hits: 1,
+  })
+  const liveSticky = repo.listLiveStickyBindings(baseMs)
+  assert.equal(liveSticky.length, 1)
+  assert.equal(liveSticky[0].identity_id, 'mach-1')
+  assert.equal(liveSticky[0].expires_at_ms, baseMs + 604_800_000)
+  assert.equal(repo.purgeExpiredStickyBindings(baseMs), 1)
+
+  // Node penalties round-trip + purge
+  repo.upsertNodePenalty({
+    node_type: 'claude_vm',
+    node_id: 'vm-01',
+    model_scope: 'claude-opus-4-5',
+    reason: 'quota_5h',
+    cooldown_until_ms: baseMs + 300_000,
+    ladder_step: 2,
+  })
+  repo.upsertNodePenalty({
+    node_type: 'gemini_env',
+    node_id: 'gem-1',
+    model_scope: '*',
+    reason: 'expired_429',
+    cooldown_until_ms: baseMs - 10,
+    ladder_step: 1,
+  })
+  const activePenalties = repo.listActiveNodePenalties(baseMs)
+  assert.equal(activePenalties.length, 1)
+  assert.equal(activePenalties[0].reason, 'quota_5h')
+  assert.equal(repo.purgeExpiredNodePenalties(baseMs), 1)
+})
+
+test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=true, backfills legacy data, and is idempotent without overwriting manual edits', async (t) => {
+  // 1. Standby guard must execute ZERO DB statements
+  const trapDb = {
+    prepare() {
+      throw new Error('standby must not prepare SQL')
+    },
+    exec() {
+      throw new Error('standby must not exec SQL')
+    },
+  }
+  const skipped = bootstrapSchedulerPools({ db: trapDb, isStandby: true })
+  assert.deepEqual(skipped, {
+    skipped: true,
+    reason: 'standby',
+    pools: 0,
+    members: 0,
+    bindings: 0,
+    apiKeysUpdated: 0,
+  })
+
+  // 2. Seed legacy vm_pools, vm_pool_members, and api_keys
+  const { db } = await openTestConnections(t, 'scheduler_m0')
+  const now = '2026-11-27T08:00:00.000Z'
+
+  db.prepare('INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+    'pool_a1b2c3d4',
+    'Alpha Pool',
+    1,
+    now,
+    now,
+  )
+  db.prepare('INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+    'pool_slug_dup',
+    'Alpha-Pool',
+    1,
+    now,
+    now,
+  )
+  db.prepare('INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+    'pool_zh01',
+    '官方提示词池',
+    0,
+    now,
+    now,
+  )
+
+  db.prepare('INSERT INTO vm_pool_members (pool_id, vm_id, created_at) VALUES (?, ?, ?)').run(
+    'pool_a1b2c3d4',
+    'vm-01',
+    now,
+  )
+  db.prepare('INSERT INTO vm_pool_members (pool_id, vm_id, created_at) VALUES (?, ?, ?)').run(
+    'pool_a1b2c3d4',
+    'vm-02',
+    now,
+  )
+  db.prepare('INSERT INTO vm_pool_members (pool_id, vm_id, created_at) VALUES (?, ?, ?)').run('pool_zh01', 'vm-03', now)
+
+  const insKey = db.prepare(
+    'INSERT INTO api_keys (id, name, key, status, vm_pool_id, default_pool_id, created_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  )
+  insKey.run('key_active', 'Active Bound', 'sk-a', 'active', 'pool_a1b2c3d4', null, now, null)
+  insKey.run('key_deleted', 'Deleted Bound', 'sk-d', 'disabled', 'pool_a1b2c3d4', null, now, now)
+  insKey.run('key_dangling', 'Dangling Pool', 'sk-x', 'active', 'pool_deleted_999', null, now, null)
+  insKey.run('key_unbound', 'Unbound', 'sk-u', 'active', null, null, now, null)
+
+  // Standby run against real DB must still leave everything untouched
+  const standbyReal = bootstrapSchedulerPools({ db, isStandby: true })
+  assert.equal(standbyReal.skipped, true)
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM scheduler_pools').get().n, 0)
+  assert.equal(db.prepare('SELECT default_pool_id FROM api_keys WHERE id = ?').get('key_active').default_pool_id, null)
+
+  // 3. First Leader bootstrap
+  const r1 = bootstrapSchedulerPools({ db, isStandby: false })
+  assert.deepEqual(r1, {
+    skipped: false,
+    reason: null,
+    pools: 3,
+    members: 3,
+    bindings: 1,
+    apiKeysUpdated: 1,
+    presetPoolsCreated: DEFAULT_ANTHROPIC_PRESET_POOLS.length,
+  })
+
+  const repo = new SchedulerPoolsRepo(db)
+  const pAlpha = repo.get('pool_a1b2c3d4')
+  assert.equal(pAlpha.provider_scope, 'anthropic')
+  assert.equal(pAlpha.system_prompt_mode, 'inherit_global')
+  assert.equal(pAlpha.slug, 'alpha-pool')
+  assert.equal(pAlpha.enabled, true)
+  assert.equal(pAlpha.exclusive_members, false)
+  assert.equal(pAlpha.session_overflow_policy, 'spill_immediately')
+  assert.equal(pAlpha.session_busy_wait_ms, 0)
+  assert.equal(pAlpha.machine_ttl_seconds, 604800)
+  assert.equal(pAlpha.session_ttl_seconds, 86400)
+  assert.deepEqual(
+    pAlpha.members.map((m) => [m.node_type, m.node_id]),
+    [
+      ['claude_vm', 'vm-01'],
+      ['claude_vm', 'vm-02'],
+    ],
+  )
+
+  const pDup = repo.get('pool_slug_dup')
+  assert.notEqual(pDup.slug, pAlpha.slug)
+  assert.equal(pDup.provider_scope, 'anthropic')
+  assert.equal(pDup.system_prompt_mode, 'inherit_global')
+
+  const pZh = repo.get('pool_zh01')
+  assert.equal(pZh.enabled, false)
+  assert.equal(pZh.slug, 'pool_zh01')
+  assert.equal(pZh.provider_scope, 'anthropic')
+  assert.equal(pZh.system_prompt_mode, 'inherit_global')
+
+  // Only active key with valid pool is backfilled
+  const kActive = db.prepare('SELECT default_pool_id, pool_binding_mode FROM api_keys WHERE id = ?').get('key_active')
+  assert.equal(kActive.default_pool_id, 'pool_a1b2c3d4')
+  assert.equal(kActive.pool_binding_mode, 'legacy_scope')
+  assert.equal(repo.listBindingsByKey('key_active').length, 1)
+  assert.equal(repo.listBindingsByKey('key_active')[0].is_default, true)
+  assert.equal(repo.listBindingsByKey('key_deleted').length, 0)
+  assert.equal(repo.listBindingsByKey('key_dangling').length, 0)
+  assert.equal(
+    db.prepare('SELECT default_pool_id FROM api_keys WHERE id = ?').get('key_dangling').default_pool_id,
+    null,
+  )
+
+  // 4. Re-running bootstrap is a pure no-op
+  const r2 = bootstrapSchedulerPools({ db, isStandby: false })
+  assert.deepEqual(r2, {
+    skipped: false,
+    reason: null,
+    pools: 0,
+    members: 0,
+    bindings: 0,
+    apiKeysUpdated: 0,
+    presetPoolsCreated: 0,
+  })
+
+  // 5. Operator manually edits backfilled records -> subsequent bootstrap MUST NOT overwrite manual values
+  repo.update('pool_a1b2c3d4', {
+    name: 'Alpha Renamed',
+    system_prompt_mode: 'zero_inject',
+    machine_ttl_seconds: 1_209_600,
+  })
+  db.prepare(
+    "UPDATE scheduler_pool_members SET weight_tier_override = 10 WHERE pool_id = 'pool_a1b2c3d4' AND node_id = 'vm-01'",
+  ).run()
+  const manualPool = repo.insert({ name: 'Manual Pool', provider_scope: 'anthropic' })
+  repo.setKeyBindings('key_active', [manualPool.id], { defaultPoolId: manualPool.id })
+
+  const r3 = bootstrapSchedulerPools({ db, isStandby: false })
+  assert.deepEqual(r3, {
+    skipped: false,
+    reason: null,
+    pools: 0,
+    members: 0,
+    bindings: 0,
+    apiKeysUpdated: 0,
+    presetPoolsCreated: 0,
+  })
+
+  const afterPool = repo.get('pool_a1b2c3d4')
+  assert.equal(afterPool.name, 'Alpha Renamed')
+  assert.equal(afterPool.system_prompt_mode, 'zero_inject')
+  assert.equal(afterPool.machine_ttl_seconds, 1_209_600)
+  assert.equal(afterPool.members.find((m) => m.node_id === 'vm-01').weight_tier_override, 10)
+  assert.equal(
+    db.prepare('SELECT default_pool_id FROM api_keys WHERE id = ?').get('key_active').default_pool_id,
+    manualPool.id,
+  )
+  assert.deepEqual(
+    repo.listBindingsByKey('key_active').map((b) => b.pool_id),
+    [manualPool.id],
+  )
+})
+
+test('SQL translation for SchedulerPoolsRepo queries produces valid PostgreSQL SQL and server.mjs wires Leader-only bootstrap', () => {
+  const sampleQueries = [
+    'SELECT * FROM scheduler_pools WHERE LOWER(slug) = LOWER(?)',
+    `INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, system_prompt_mode, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'anthropic', 'inherit_global', ?, ?) ON CONFLICT (id) DO NOTHING`,
+    `UPDATE api_keys SET default_pool_id = ? WHERE id = ? AND (default_pool_id IS NULL OR TRIM(default_pool_id) = '')`,
+  ]
+  for (const q of sampleQueries) {
+    const { sql } = translateSqliteToPg(q)
+    assert.doesNotMatch(sql, /\?/)
+    assert.doesNotMatch(sql, /COLLATE\s+NOCASE/i)
+  }
+
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'src/server.mjs'), 'utf8')
+  assert.match(
+    serverSrc,
+    /import\s*\{\s*bootstrapSchedulerPools\s*\}\s*from\s*'\.\/lib\/db\/repos\/scheduler-pools-repo\.mjs'/,
+  )
+  assert.match(
+    serverSrc,
+    /runAtActivation\(\s*'scheduler-pools-bootstrap'[\s\S]*?bootstrapSchedulerPools\(\{\s*db:\s*getDb\(\),\s*isStandby:\s*!standbyActive\s*\}\)/,
+  )
+})
+
+test('PostgreSQL 008 migration, SchedulerPoolsRepo, bootstrapSchedulerPools, and sqlite-to-pg --verify parity', {
+  skip: !PG_URL,
+}, async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-pg-'))
+  const schema = `vm2api_m0_${Date.now()}_${Math.floor(Math.random() * 1e6)}`
+  const admin = new pg.Client({ connectionString: PG_URL })
+  await admin.connect()
+  await admin.query(`CREATE SCHEMA "${schema}"`)
+  await admin.end()
+
+  const u = new URL(PG_URL)
+  u.searchParams.set('options', `-c search_path=${schema}`)
+  const schemaUrl = u.toString()
+
+  t.after(async () => {
+    fs.rmSync(tmpDir, { recursive: true })
+    const cleanup = new pg.Client({ connectionString: PG_URL })
+    await cleanup.connect()
+    await cleanup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    await cleanup.end()
+  })
+
+  // Seed SQLite with all tables including 076 scheduler tables and migrate with --verify
+  const sqlitePath = path.join(tmpDir, 'mock.db')
+  seedMockSqlite({ outPath: sqlitePath, usageCount: 20 })
+  const migResult = await migrateSqliteToPostgres({ sqlitePath, pgUrl: schemaUrl, verify: true })
+  assert.equal(migResult.ok, true)
+  assert.equal(migResult.verification.ok, true)
+  assert.equal(migResult.verification.mismatches, 0)
+  assert.equal(migResult.verification.aggregates.scheduler_pools.ok, true)
+
+  // Verify SchedulerPoolsRepo + bootstrapSchedulerPools directly on PgSyncDb
+  const syncDb = await createPgSyncDb(resolvePgConfig({ connectionString: schemaUrl }))
+  try {
+    const repo = new SchedulerPoolsRepo(syncDb)
+    assert.ok(repo.list().length >= 2)
+    const created = repo.insert({ name: 'PG Pool', provider_scope: 'anthropic', system_prompt_mode: 'zero_inject' })
+    assert.equal(created.exclusive_members, false)
+    assert.equal(created.session_overflow_policy, 'spill_immediately')
+    assert.equal(created.session_busy_wait_ms, 0)
+    const boot = bootstrapSchedulerPools({ db: syncDb, isStandby: false })
+    assert.equal(boot.skipped, false)
+  } finally {
+    syncDb.close()
+  }
+
+  // Re-applying PG migrations is idempotent
+  const pool = new pg.Pool({ connectionString: schemaUrl })
+  try {
+    const again = await applyPgMigrations(pool)
+    assert.deepEqual(again, [])
+  } finally {
+    await pool.end()
+  }
+})
+
+test('PostgreSQL 012 backfills body policies and 014 preserves the published ledger and later choices', {
+  skip: !PG_URL,
+}, async (t) => {
+  const oldDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-before011-'))
+  const migrationDir = PG_MIGRATIONS_DIR
+  for (const file of fs.readdirSync(migrationDir)) {
+    if (file.endsWith('.sql') && file < '011') fs.copyFileSync(path.join(migrationDir, file), path.join(oldDir, file))
+  }
+  const schema = `vm2api_policy_${process.pid}_${Date.now()}`
+  const admin = new pg.Client({ connectionString: PG_URL })
+  await admin.connect()
+  await admin.query(`CREATE SCHEMA "${schema}"`)
+  const url = new URL(PG_URL)
+  url.searchParams.set('options', `-c search_path=${schema}`)
+  const pool = new pg.Pool({ connectionString: url.toString() })
+  t.after(async () => {
+    await pool.end()
+    await admin.query(`DROP SCHEMA "${schema}" CASCADE`)
+    await admin.end()
+    fs.rmSync(oldDir, { recursive: true })
+  })
+
+  await applyPgMigrations(pool, { migrationsDir: oldDir })
+  await pool.query("INSERT INTO api_endpoints (id, name, base_url, body_policy) VALUES ('old', 'Old', 'https://example.test', 'persona')")
+  const publishedMigrations = [
+    '011_drop_duplicate_usage_logs_indexes.sql',
+    '012_api_endpoint_body_policy_backfill.sql',
+    '013_fork_api_log_metadata.sql',
+  ]
+  for (const file of publishedMigrations) fs.copyFileSync(path.join(migrationDir, file), path.join(oldDir, file))
+  assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: oldDir }), publishedMigrations)
+  const policies = async () => (await pool.query('SELECT id, body_policy FROM api_endpoints ORDER BY id')).rows
+  assert.deepEqual(await policies(), [{ id: 'old', body_policy: 'caller' }])
+
+  await pool.query("UPDATE api_endpoints SET body_policy = 'persona' WHERE id = 'old'")
+  await pool.query("INSERT INTO api_endpoints (id, name, base_url, body_policy) VALUES ('new', 'New', 'https://example.test', 'caller')")
+  const ledger = async () => (await pool.query("SELECT * FROM schema_migrations WHERE version <= '013' ORDER BY version")).rows
+  const before = await ledger()
+
+  await pool.query(`INSERT INTO scheduler_pools
+    (id, slug, name, provider_scope, session_queue_timeout_ms, created_at, updated_at)
+    VALUES ('a', 'a', 'a', 'openai', 120000, 'old', 'old'),
+           ('b', 'b', 'b', 'openai', 300000, 'old', 'old'),
+           ('c', 'c', 'c', 'mixed', 60000, 'old', 'old')`)
+  assert.deepEqual(await applyPgMigrations(pool), [
+    '014_optimize_usage_logs_and_attempts_indexes.sql',
+    '015_openai_session_queue_timeout.sql',
+    '016_siwc_completed_billing_tier.sql',
+    '017_siwc_allowance_pricing.sql',
+    '018_codex_slot_runtime.sql',
+    '019_scheduler_pool_required_capabilities.sql',
+    '020_pg_perf_indexes_notx.sql',
+    '021_dashboard_agg_metrics.sql',
+    '022_optimize_risk_and_jev_indexes.sql',
+    '023_vm_daily_session_creations.sql',
+    '024_slot_identities_and_credential_lifecycles.sql',
+    '025_refusal_evidence_logs.sql',
+    '026_notify_audit.sql',
+    '027_subscription_request_pricing.sql',
+    '028_usage_logs_scheduler_session.sql',
+    '029_evidence_files.sql',
+    '030_usage_logs_scheduler_session_index_notx.sql',
+    ...listPgMigrationFiles(migrationDir).filter((file) => file >= '031'),
+  ])
+  const schedulerIndex = await pool.query(
+    "SELECT indisvalid FROM pg_index WHERE indexrelid = 'idx_usage_logs_scheduler_session_created'::regclass",
+  )
+  assert.deepEqual(schedulerIndex.rows, [{ indisvalid: true }])
+  const quota = await pool.query('SELECT quota_sample_json FROM codex_slot_runtime LIMIT 0')
+  assert.equal(quota.fields[0].name, 'quota_sample_json')
+  const indexes = await pool.query(
+    'SELECT relname, indisvalid FROM pg_index JOIN pg_class ON indexrelid = pg_class.oid ' +
+      'WHERE relnamespace = current_schema()::regnamespace AND relname = ANY($1::text[]) ORDER BY relname',
+    [
+      [
+        'idx_notify_deliv_page',
+        'idx_notify_deliv_decision_page',
+        'idx_notify_deliv_exception_clock',
+        'idx_usage_logs_fable_fallback_created',
+        'idx_backup_archive_name',
+        'idx_backup_ok_recent',
+        'idx_usage_logs_preheader_created',
+      ],
+    ],
+  )
+  assert.equal(indexes.rowCount, 7)
+  assert.ok(indexes.rows.every((row) => row.indisvalid))
+  const column = await pool.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'usage_logs' AND column_name = 'completed_billing_tier'`)
+  assert.deepEqual(column.rows, [{ data_type: 'text', is_nullable: 'YES', column_default: null }])
+  assert.deepEqual(await applyPgMigrations(pool), [])
+  const waits = await pool.query('SELECT session_queue_timeout_ms, config_version::integer AS config_version FROM scheduler_pools ORDER BY id')
+  assert.deepEqual(waits.rows.map((row) => [row.session_queue_timeout_ms, row.config_version]), [
+    [300000, 2], [300000, 1], [60000, 1],
+  ])
+  assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: oldDir }), [])
+  assert.deepEqual(await ledger(), before)
+  assert.deepEqual(await policies(), [
+    { id: 'new', body_policy: 'caller' },
+    { id: 'old', body_policy: 'persona' },
+  ])
+})

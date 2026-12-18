@@ -188,7 +188,7 @@ source_environment_checkout_safe() (
 # Tracked defaults that the panel rewrites at runtime. A plain checkout refuses to switch when the
 # operator edited one of them and the release changed it too, so set the edit aside, let the checkout
 # take the release version, then put the edit back (the loader merges new defaults over it).
-OPERATOR_CONFIG_FILES='src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
+OPERATOR_CONFIG_FILES='config/routing.json config/intercept-rules.json config/distill-rules.json src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
 
 operator_config_set_aside() {
   for f in $OPERATOR_CONFIG_FILES; do
@@ -203,15 +203,29 @@ operator_config_set_aside() {
 operator_config_put_back() {
   for f in $OPERATOR_CONFIG_FILES; do
     [ -f "$SOURCE_SNAPSHOT/operator-config/$f" ] || continue
-    cp -p "$SOURCE_SNAPSHOT/operator-config/$f" "$f" || return 1
-    echo "Kept the operator-modified $f; the release also changed it." >&2
+    dest="$f"
+    case "$f" in
+      src/config/*)
+        migrated="config/${f#src/config/}"
+        if [ ! -f "$f" ] && [ -f "$migrated" ]; then dest="$migrated"; fi
+        ;;
+    esac
+    cp -p "$SOURCE_SNAPSHOT/operator-config/$f" "$dest" || return 1
+    echo "Kept the operator-modified $dest; the release also changed it." >&2
   done
 }
 
 operator_config_reset_to_index() {
   for f in $OPERATOR_CONFIG_FILES; do
     [ -f "$SOURCE_SNAPSHOT/operator-config/$f" ] || continue
-    git checkout -- "$f" || return 1
+    dest="$f"
+    case "$f" in
+      src/config/*)
+        migrated="config/${f#src/config/}"
+        if [ ! -f "$f" ] && [ -f "$migrated" ]; then dest="$migrated"; fi
+        ;;
+    esac
+    git checkout -- "$dest" || return 1
   done
 }
 
@@ -280,8 +294,8 @@ if [ -e .git ]; then
   [ -n "$SOURCE_REMOTE" ] || SOURCE_REMOTE=https://github.com/dofastted/vm2api.git
   git fetch --no-tags "$SOURCE_REMOTE" "refs/tags/$TAG"
   SOURCE_TARGET=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
-  if ! git diff --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json ||
-     ! git diff --cached --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json; then
+  if ! git diff --quiet -- config/claude-code-spec.json config/agy-acp-spec.json src/config/claude-code-spec.json src/config/agy-acp-spec.json ||
+     ! git diff --cached --quiet -- config/claude-code-spec.json config/agy-acp-spec.json src/config/claude-code-spec.json src/config/agy-acp-spec.json; then
     echo 'Release protocol specs have local changes; reconcile them before upgrading.' >&2
     exit 1
   fi
@@ -415,9 +429,15 @@ while [ "$attempt" -lt 45 ]; do
     # rebuilt slot image, then every slot restarts kin-worker/kin-egress.
     # Older control-plane images may not carry the helper yet; retry on the
     # next image update instead of invalidating an otherwise verified upgrade.
-    if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+    FLEET_SERVICES_SCRIPT=""
+    if docker exec "$CONTAINER" test -f /opt/vm2api/legacy/scripts/fleet-services.mjs >/dev/null 2>&1; then
+      FLEET_SERVICES_SCRIPT=/opt/vm2api/legacy/scripts/fleet-services.mjs
+    elif docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+      FLEET_SERVICES_SCRIPT=/opt/vm2api/scripts/fleet-services.mjs
+    fi
+    if [ -z "$FLEET_SERVICES_SCRIPT" ]; then
       echo "Slot refresh helper is not present in the control plane; retry after the next image update" >&2
-    elif ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fleet-services.mjs "$ROOT" 1; then
+    elif ! docker exec "$CONTAINER" node "$FLEET_SERVICES_SCRIPT" "$ROOT" 1; then
       echo "Slot payload/service refresh failed; inspect the per-slot report" >&2
       exit 1
     fi

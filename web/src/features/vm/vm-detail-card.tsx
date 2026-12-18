@@ -63,7 +63,10 @@ import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
 import { CodexCredentialFields } from '@/features/vm/codex-credential-fields'
 import { CredentialLifecycleStrip } from '@/features/vm/credential-lifecycle-panel'
-import { Field } from '@/features/vm/detail-section-primitives'
+import {
+  Field,
+  VmLifetimeMetric,
+} from '@/features/vm/detail-section-primitives'
 import { NodeChip } from '@/features/vm/node-chip'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
@@ -207,6 +210,11 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             7 天窗口 · 成功 / 失败
           </div>
         </Section>
+        <VmLifetimeMetric
+          vm={vm}
+          accounts={accounts}
+          className='rounded-lg border px-3 py-2.5 sm:col-span-2'
+        />
       </div>
 
       <div className='grid gap-2 sm:grid-cols-2'>

@@ -58,8 +58,6 @@ type VmAccountTabProps = {
   dash: { data: Dashboard | undefined }
   credType: CredType
   officialCc: boolean
-  u5: number
-  u7: number
   tierKey: string
   todayReadCache: number
   todayWriteCache: number

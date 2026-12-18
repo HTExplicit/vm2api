@@ -178,8 +178,6 @@ function render(surface: Surface) {
     dash: { data: undefined },
     credType: 'none',
     officialCc: false,
-    u5: 0,
-    u7: 0,
     tierKey: '',
     todayReadCache: 0,
     todayWriteCache: 0,

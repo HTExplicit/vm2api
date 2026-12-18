@@ -5,8 +5,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { BrowserStream } from '../src/lib/browser/browser-stream.mjs'
-import { verifyLocalBrowserPage } from '../src/lib/browser/local-browser-fixture.mjs'
+import { BrowserStream } from '../legacy/node/src/lib/browser/browser-stream.mjs'
+import { verifyLocalBrowserPage } from '../legacy/node/src/lib/browser/local-browser-fixture.mjs'
 import { createBrowserFixture } from './browser-fixture.mjs'
 
 async function completes(promise, message) {
