@@ -61,8 +61,15 @@ sync_config_dir() {
 }
 # Existing Compose installations may only mount src/config. Use one live
 # directory so bundled defaults cannot shadow an operator's routing rules.
-if [ ! -e "$ROOT/config" ] && [ -d "$ROOT/src/config" ]; then
-  ln -s src/config "$ROOT/config"
+# Only the image-owned directory carries this marker. A bind at config/
+# hides it, and wins even if a legacy directory is also present.
+if [ -d "$ROOT/src/config" ] && [ ! -L "$ROOT/config" ]; then
+  if [ -f "$ROOT/config/.image-defaults" ] && [ ! -e "$ROOT/config.factory" ]; then
+    mv "$ROOT/config" "$ROOT/config.factory"
+  fi
+  if [ ! -e "$ROOT/config" ]; then
+    ln -s src/config "$ROOT/config"
+  fi
 fi
 mkdir -p "$ROOT/config"
 if [ -d /opt/vm2api/image-config ]; then

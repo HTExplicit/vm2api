@@ -80,7 +80,7 @@ RUN npm ci --omit=dev
 COPY --from=browser-helper /src/generated/shardbrowser ./generated/shardbrowser
 COPY legacy/node/src ./legacy/node/src
 COPY legacy/scripts ./legacy/scripts
-COPY config/ /opt/vm2api/image-config/
+COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 RUN rm -rf scripts/shard-helper
@@ -103,6 +103,8 @@ COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
   && /opt/vm2api/image-bin/kin-proxy --version \
   && rm -f /opt/vm2api/legacy/node/src/lib/oauth/auth.js \
+  && cp -a /opt/vm2api/config /opt/vm2api/image-config \
+  && touch /opt/vm2api/config/.image-defaults \
   && mkdir -p /opt/vm2api/src/lib/db/pg \
   && ln -s /opt/vm2api/migrations /opt/vm2api/src/lib/db/pg/pg-migrations \
   && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share

@@ -50,6 +50,14 @@ test('entrypoint preserves operator routing with old and new Compose mounts', { 
     fs.mkdirSync(path.join(dir, mount), { recursive: true })
     fs.mkdirSync(path.join(dir, 'image-config'))
     fs.writeFileSync(path.join(dir, mount, 'routing.json'), 'operator')
+    if (mount === 'src/config') {
+      fs.mkdirSync(path.join(dir, 'config'))
+      fs.writeFileSync(path.join(dir, 'config/.image-defaults'), '')
+      fs.writeFileSync(path.join(dir, 'config/routing.json'), 'default')
+    } else {
+      fs.mkdirSync(path.join(dir, 'src/config'), { recursive: true })
+      fs.writeFileSync(path.join(dir, 'src/config/routing.json'), 'old')
+    }
     fs.writeFileSync(path.join(dir, 'image-config/routing.json'), 'default')
     fs.writeFileSync(path.join(dir, 'image-config/claude-code-spec.json'), 'new-spec')
     for (let n = 0; n < 2; n++) {
