@@ -314,7 +314,7 @@ function verifyLegacyMigration({ db }) {
     put.run(id, raw)
     return raw
   })
-  const migration = '../../src/lib/db/pg/pg-migrations/041p05_codex_runtime_quota_sample.sql'
+  const migration = '../../../../migrations/041p05_codex_runtime_quota_sample.sql'
   db.exec(fs.readFileSync(new URL(migration, import.meta.url), 'utf8'))
   const rows = db.prepare('SELECT vm_id, extra_json, quota_sample_json FROM codex_slot_runtime ORDER BY vm_id').all()
   assert.deepEqual(

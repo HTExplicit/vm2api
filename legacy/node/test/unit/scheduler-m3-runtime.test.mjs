@@ -1149,7 +1149,7 @@ test('M3 review fixes: dotted protocol inferModelFamily, panel JEV/refusal-guard
   assert.ok(syncReasons.includes('PUT:/api/panel/jev-intercept'), `expected jev-intercept sync, got ${syncReasons}`)
 
   // M2 + Minor #2: server.mjs handoverLeadership drains before demoteToStandby, and uses matchEndpoints
-  const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server.mjs'), 'utf8')
+  const serverSrc = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
   const handoverBlock = serverSrc.slice(
     serverSrc.indexOf('async function handoverLeadership()'),
     serverSrc.indexOf('const panelStreams = new Set()'),
@@ -2192,7 +2192,7 @@ test('M3 runtime + DailySessionGate: releasing daily reservation preserves activ
 })
 
 test('server.mjs production wiring instantiates, hydrates, and injects dailySessionGate into all consumers', () => {
-  const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server.mjs'), 'utf8')
+  const serverSrc = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
   assert.match(serverSrc, /import\s*\{\s*createDailySessionGate\s*\}\s*from\s*'\.\/lib\/pool\/daily-session-gate\.mjs'/)
   assert.match(serverSrc, /dailySessionGate\s*=\s*createDailySessionGate\(\{/)
   assert.match(serverSrc, /await\s+dailySessionGate\.hydrateAsync\(\)/)
@@ -2401,6 +2401,7 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
   const { db, close: closeBan } = await openTestDatabase({ prefix: 'm3_gem_ban' })
   const environment = {
     id: 'gem-ban',
+    auth_method: 'oauth',
     enabled: true,
     healthy: true,
     schedulable: true,
@@ -2512,13 +2513,13 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
   assert.equal(penalties().length, 0)
   const lease = await acquire(ctx, 'after-operator')
   assert.equal(lease.selected_node.node_id, 'gem-ban')
-  // An OAuth environment admits one active turn regardless of max_concurrency.
-  assert.equal((await nodeOf(ctx)).max_concurrency, 1)
+  // The scheduler now applies the configured concurrency to both OAuth and API key environments.
+  assert.equal((await nodeOf(ctx)).max_concurrency, environment.max_concurrency)
+  const leases = [lease]
+  for (let i = 1; i < environment.max_concurrency; i++) leases.push(await acquire(ctx, 'oauth-' + i))
   await assert.rejects(() => acquire(ctx, 'oauth-at-cap'), { code: 'pool_exhausted' })
-  await ctx.runtime.releaseLease(lease.lease_id, { outcome: 'success' })
+  for (const active of leases) await ctx.runtime.releaseLease(active.lease_id, { outcome: 'success' })
 
-  // The overlap below needs two live leases. Only API key environments
-  // accept an explicit concurrency limit in this scheduler version.
   await ctx.runtime.shutdown({ drain: true, stopProcess: true })
   environment.auth_method = 'api_key'
   ctx = await boot('c')

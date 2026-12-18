@@ -1809,10 +1809,7 @@ fn parse_responses_input_items(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        if matches!(
-                            eff.to_ascii_lowercase().as_str(),
-                            "none" | "off" | "disabled" | "0"
-                        ) {
+                        if matches!(eff.to_ascii_lowercase().as_str(), "none" | "off" | "0") {
                             req.params.thinking = ThinkingMode::Disabled;
                             req.params.effort = Some(CompactString::const_new("none"));
                         } else {
@@ -1829,10 +1826,7 @@ fn parse_responses_input_items(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    if matches!(
-                        eff.to_ascii_lowercase().as_str(),
-                        "none" | "off" | "disabled" | "0"
-                    ) {
+                    if matches!(eff.to_ascii_lowercase().as_str(), "none" | "off" | "0") {
                         req.params.thinking = ThinkingMode::Disabled;
                         req.params.effort = Some(CompactString::const_new("none"));
                     } else {
@@ -5115,6 +5109,25 @@ mod tests {
     use super::*;
     use gateway_ir::{DirectiveOrigin, FlatResultCollector};
     use http::HeaderValue;
+
+    #[test]
+    fn configuration_update_preserves_persistent_effort_on_rebuilt_turns() {
+        for update in [
+            json!({"type":"configuration_update","reasoning":{"effort":"disabled"}}),
+            json!({"type":"configuration_update","reasoning_effort":"disabled"}),
+        ] {
+            let body = json!({
+                "model": "gpt-6.3-astra",
+                "reasoning": {"effort":"high"},
+                "input": [update, {"type":"message","role":"user","content":"test"}]
+            });
+            let req = OpenAiResponsesWireParser
+                .parse(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+                .unwrap();
+            assert_eq!(req.params.effort.as_deref(), Some("disabled"));
+            assert_ne!(req.params.thinking, ThinkingMode::Disabled);
+        }
+    }
 
     #[test]
     fn persistent_wire_effort_survives_responses_parsing() {

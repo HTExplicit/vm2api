@@ -2582,28 +2582,14 @@ fn build_codex_reasoning(
 
     let extra = &draft.passthrough().extra_fields;
     if draft.params().thinking == ThinkingMode::Disabled {
-        // The inbound parser folds `none`, `off`, `0` and the official persistent tier
-        // `disabled` into `ThinkingMode::Disabled`. Only `disabled` stays on the wire, and
-        // only for the native Responses dialect; everything else still omits `reasoning`.
+        // Explicit off/none overrides a previous persistent tier in a rebuilt turn.
+        // Keep unrelated native options, such as a requested summary.
         if draft.facts().inbound_proto != WireProtocol::OpenAiResponses {
             return None;
         }
-        let obj = extra.get("reasoning").and_then(Value::as_object)?;
-        let persistent = obj
-            .get("effort")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|effort| effort.eq_ignore_ascii_case(PERSISTENT_CODEX_REASONING_EFFORT));
-        let mut obj = obj.clone();
-        if !persistent {
-            obj.remove("effort");
-            return (!obj.is_empty()).then_some(Value::Object(obj));
-        }
-        obj.insert(
-            "effort".to_owned(),
-            Value::String(PERSISTENT_CODEX_REASONING_EFFORT.to_owned()),
-        );
-        return Some(Value::Object(obj));
+        let mut obj = extra.get("reasoning").and_then(Value::as_object)?.clone();
+        obj.remove("effort");
+        return (!obj.is_empty()).then_some(Value::Object(obj));
     }
 
     let raw_effort = draft
@@ -2626,9 +2612,11 @@ fn build_codex_reasoning(
     // Persistent is a native Responses wire value, never a ranked Chat effort.
     let effort = if draft.shared_base().facts.inbound_proto
         == gateway_ir::WireProtocol::OpenAiResponses
-        && raw_effort.is_some_and(|v| v.trim().eq_ignore_ascii_case("disabled"))
-    {
-        "disabled"
+        && raw_effort.is_some_and(|v| {
+            v.trim()
+                .eq_ignore_ascii_case(PERSISTENT_CODEX_REASONING_EFFORT)
+        }) {
+        PERSISTENT_CODEX_REASONING_EFFORT
     } else {
         normalize_codex_reasoning_effort(raw_effort)?
     };
@@ -5323,8 +5311,21 @@ mod tests {
             build_codex_function_tools(&draft, None, "test", false).unwrap(),
             vec![json!({"type":"clock"})]
         );
-        let (_, input) = build_responses_instructions_and_input(&draft, true);
-        assert!(input.contains(&raw["input"][0]));
+        // Native wire updates retain their position. The normalized path above
+        // folds them into the effective generation parameters for rebuilt turns.
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-persistent");
+        let out = CodexOAuthBuilder::new()
+            .with_envelope_config(CodexKernelEnvelopeConfig {
+                raw_inbound_body: Some(raw.clone()),
+                ..CodexKernelEnvelopeConfig::default()
+            })
+            .fill(&draft, &ctx)
+            .unwrap();
+        assert!(out.payload.is_raw_passthrough());
+        let envelope = out.transport_envelope.unwrap();
+        assert_eq!(envelope["body"]["input"][0], raw["input"][0]);
+        assert_eq!(envelope["body"]["reasoning"], raw["reasoning"]);
+        assert_eq!(envelope["body"]["tools"], raw["tools"]);
     }
 
     #[test]

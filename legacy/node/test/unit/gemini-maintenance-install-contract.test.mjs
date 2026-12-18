@@ -174,7 +174,9 @@ original_is_dir = pathlib.Path.is_dir
 def fixture_lstat(p, *args, **kwargs):
     info = list(original_lstat(p, *args, **kwargs))
     info[4] = 1000 if str(p) == untrusted_owner else 0
-    if p == fixture.parent:
+    # Isolated runners nest their temporary directory under /tmp. Only model
+    # ancestors outside the fixture as trusted, leaving the test paths intact.
+    if p in fixture.parents:
         info[0] &= ~0o022
     return os.stat_result(info)
 def fixture_read_bytes(p):

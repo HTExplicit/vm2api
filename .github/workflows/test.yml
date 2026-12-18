@@ -285,7 +285,7 @@ jobs:
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
           KIN_SCHEDULER_BIN: ${{ github.workspace }}/bin/kin-scheduler
         run: |
-          node --test legacy/node/test/unit/codex-siwc.test.mjs legacy/node/test/unit/codex-client-catalog.test.mjs legacy/node/test/unit/scheduler-m3-parity-session-home.test.mjs legacy/node/test/unit/sqlite-to-pg-migration.test.mjs
+          node --test legacy/node/test/unit/kernel-catalog.test.mjs legacy/node/test/unit/codex-siwc.test.mjs legacy/node/test/unit/codex-client-catalog.test.mjs legacy/node/test/unit/scheduler-m3-parity-session-home.test.mjs legacy/node/test/unit/sqlite-to-pg-migration.test.mjs
       - name: Node formatting check
         if: inputs.full
         run: npx biome format
