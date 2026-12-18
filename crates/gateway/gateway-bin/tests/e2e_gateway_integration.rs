@@ -1223,7 +1223,7 @@ async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streaming_concurre
         .unwrap();
     assert_eq!(dis_resp.status(), StatusCode::FORBIDDEN);
 
-    // 2. Blocked client (OpenClaw tool) -> 403 blocked_client
+    // 2. Blocked client (OpenClaw tool) -> 403 client_blocked
     let blk_resp = app
         .clone()
         .oneshot(
@@ -1242,7 +1242,7 @@ async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streaming_concurre
     assert_eq!(blk_resp.status(), StatusCode::FORBIDDEN);
     let blk_json: Value =
         serde_json::from_slice(&blk_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(blk_json["error"]["code"], "blocked_client");
+    assert_eq!(blk_json["error"]["code"], "client_blocked");
 
     // 3. Open streaming request #1 (max_concurrency=1) -> holds both InflightGuard AND ConcurrencyPermit
     let resp1 = app
@@ -2672,7 +2672,7 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
     )
     .unwrap();
 
-    // 1. Mock JEV `/v1/systemone` HTTP server verifying live `ReqwestJevTransport`
+    // The temporary project uses the fallback `safety` question without external JEV builtins.
     let jev_calls = Arc::new(AtomicUsize::new(0));
     let jev_calls_srv = Arc::clone(&jev_calls);
     let mock_jev = Router::new().route(
@@ -2682,7 +2682,7 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let txt = String::from_utf8_lossy(&body);
-                let nsfw_score = if txt.contains("FORBIDDEN_JEV_TRIGGER") {
+                let safety_score = if txt.contains("FORBIDDEN_JEV_TRIGGER") {
                     0.01
                 } else {
                     0.99
@@ -2690,7 +2690,8 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
                 Json(json!({
                     "answers": {
                         "usage_policy": { "noul": 0.99 },
-                        "nsfw": { "noul": nsfw_score },
+                        "safety": { "noul": safety_score },
+                        "nsfw": { "noul": safety_score },
                         "abuse": { "noul": 0.99 },
                         "distill": { "noul": 0.99 }
                     }
@@ -2786,6 +2787,7 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
     let jev_cfg_str = json!({
         "enabled": true,
+        "policy_mode": "enforce",
         "openai_platform_enabled": true,
         "base_url": format!("http://{jev_addr}"),
         "api_key": "jev-secret-k1",
@@ -2935,7 +2937,7 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
 
     assert_responses_ws_close_reply(tcp).await;
 
-    // B) Live `RemoteHttpJevClassifier` over `ReqwestJevTransport` blocks unsafe prompt before slot acquire!
+    // B) The wired review gate blocks the mock trigger before slot acquisition.
     let all_app = build_gateway_router(ws_state);
     let jev_blocked = all_app
         .oneshot(
@@ -2958,7 +2960,7 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
     );
     assert!(
         jev_calls.load(Ordering::SeqCst) >= 1,
-        "ReqwestJevTransport must have called mock /v1/systemone"
+        "the review gate must have called mock /v1/systemone"
     );
     assert_eq!(
         codex_turn_bodies.lock().unwrap().len(),
