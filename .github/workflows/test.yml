@@ -213,11 +213,23 @@ jobs:
           RUSTUP_TOOLCHAIN: '1.98.0'
         with:
           workspaces: .
+      - name: verify release asset paths and provenance
+        if: needs.changes.outputs.backend == 'true'
+        run: node --test legacy/node/test/unit/release-assets.test.mjs
       - name: pinned payload
         if: needs.changes.outputs.packaging == 'true'
         run: |
           node scripts/fetch-payload.mjs --skip-os
           node scripts/fetch-payload.mjs --check --skip-os
+      - name: verify signed CRAG archive against the pinned factory
+        if: needs.changes.outputs.packaging == 'true' && needs.changes.outputs.backend == 'true'
+        run: |
+          node scripts/fetch-payload.mjs --skip-os --stage "$RUNNER_TEMP/release-assets"
+          node --input-type=module <<'JS'
+          import { verifyCragArchive } from './scripts/release-assets.mjs'
+          import manifest from './deploy/payload.json' with { type: 'json' }
+          verifyCragArchive(manifest, process.env.RUNNER_TEMP + '/release-assets')
+          JS
       - name: native CLI & PG installer unit tests
         if: needs.changes.outputs.packaging == 'true'
         run: |

@@ -193,7 +193,7 @@
       "release": "payload-2026.12.19-crag-6.0.39"
     },
     {
-      "path": "dist/crag-v2-licensed-amd64.tar.gz",
+      "path": "share/crag/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
       "size": 169089093,
       "sha256": "b4f9573ce558b351375fcfe58f0d0af30f73b41c3a43f9625c9a4d318cfbb689",
