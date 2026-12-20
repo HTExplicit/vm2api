@@ -177,13 +177,35 @@ impl DailySessionLedger {
         reset_tz: &str,
         now_ms: u64,
     ) -> u32 {
+        let (used, pending) = self.usage_counts(account_key, node_telemetry_used, reset_tz, now_ms);
+        used.saturating_add(pending)
+    }
+
+    /// Return `(committed_or_baseline_used, pending_distinct)` for panel observability.
+    pub fn usage_counts(
+        &self,
+        account_key: &str,
+        node_telemetry_used: u32,
+        reset_tz: &str,
+        now_ms: u64,
+    ) -> (u32, u32) {
         let bucket = day_bucket_id(now_ms, reset_tz);
         let Some(entry) = self.accounts.get(account_key) else {
-            return node_telemetry_used;
+            return (node_telemetry_used, 0);
         };
         let mut st = entry.lock();
         st.ensure_day(bucket, now_ms);
-        st.effective_used().max(node_telemetry_used)
+        let base = st
+            .telemetry_baseline
+            .max(st.committed_sessions.len() as u32)
+            .max(node_telemetry_used);
+        let mut pending_distinct: HashSet<&str> = HashSet::new();
+        for sid in st.pending_leases.values() {
+            if !st.committed_sessions.contains(sid) {
+                pending_distinct.insert(sid.as_str());
+            }
+        }
+        (base, pending_distinct.len() as u32)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -450,6 +472,24 @@ impl DailySessionLedger {
             st.pending_leases.remove(lease_id);
         }
     }
+
+    /// Prune expired continuation history beyond the 7-day retention window so long-running
+    /// processes do not retain unbounded `session_index` / `committed_history` entries.
+    pub fn prune_expired(&self, now_ms: u64) -> usize {
+        let cutoff = now_ms.saturating_sub(DAILY_HISTORY_RETENTION_MS);
+        let mut removed = 0usize;
+        self.session_index.retain(|_, entries| {
+            let before = entries.len();
+            entries.retain(|rec| rec.created_at_ms >= cutoff);
+            removed += before.saturating_sub(entries.len());
+            !entries.is_empty()
+        });
+        for entry in self.accounts.iter() {
+            let mut st = entry.value().lock();
+            st.committed_history.retain(|_, &mut ts| ts >= cutoff);
+        }
+        removed
+    }
 }
 
 /// Civil date string (`YYYY-MM-DD`) in `reset_tz` using Howard Hinnant's civil-from-days algorithm.
@@ -531,4 +571,52 @@ pub fn next_day_reset_ms(now_ms: u64, reset_tz: &str) -> u64 {
     let offset_ms = (timezone_offset_minutes(reset_tz) as i64) * 60_000;
     let bucket = day_bucket_id(now_ms, reset_tz) as i64;
     ((bucket + 1) * 86_400_000 - offset_ms).max(now_ms as i64 + 1_000) as u64
+}
+
+#[cfg(test)]
+mod daily_gate_prune_tests {
+    use super::*;
+
+    #[test]
+    fn prune_expired_removes_stale_session_index_entries() {
+        let ledger = DailySessionLedger::new();
+        let acc = CompactString::from("acct-1");
+        let old_sid = CompactString::from("sess-old");
+        let fresh_sid = CompactString::from("sess-fresh");
+        let old_ms = 1_700_000_000_000u64;
+        let fresh_ms = old_ms + DAILY_HISTORY_RETENTION_MS + 60_000;
+
+        let _ = ledger.commit_with_record(
+            "anthropic",
+            &acc,
+            "vm-1",
+            &LeaseId::from("l1"),
+            &old_sid,
+            "UTC",
+            old_ms,
+        );
+        let _ = ledger.commit_with_record(
+            "anthropic",
+            &acc,
+            "vm-1",
+            &LeaseId::from("l2"),
+            &fresh_sid,
+            "UTC",
+            fresh_ms,
+        );
+
+        let removed = ledger.prune_expired(fresh_ms);
+        assert_eq!(removed, 1);
+        assert!(
+            ledger
+                .committed_entries_for_session(&old_sid, None, fresh_ms)
+                .is_empty()
+        );
+        assert_eq!(
+            ledger
+                .committed_entries_for_session(&fresh_sid, None, fresh_ms)
+                .len(),
+            1
+        );
+    }
 }

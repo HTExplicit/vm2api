@@ -137,6 +137,22 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub quota_reset_7d_at_ms: Option<Option<u64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub quota_reset_fable_7d_at_ms: Option<Option<u64>>,
+    /// Bounded scheduling expiry for a rejected 5h/7d/7d_oi reading that lacked a real upstream
+    /// window reset timestamp (#4590). Applied only when no valid future `quota_reset_*_at_ms`
+    /// exists so real upstream window resets (and `Auto7dReset` weight tiers) are strictly
+    /// preserved while a cold-started or restarted slot cannot remain permanently bricked at 100%.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_5h_fallback_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_7d_fallback_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_fable_7d_fallback_expires_at_ms: Option<u64>,
     /// True when the quota fields of this update come from the official `/usage` probe
     /// (an admission fact), not from a passive response-header observation. The node
     /// state keeps such readings out of the passive `quota_samples` cache: a probe
@@ -144,6 +160,38 @@ pub struct NodeTelemetryUpdate {
     /// and suppress every later probe for that window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_official_probe: Option<bool>,
+    /// Epoch ms at which an official probe reading was sampled upstream (not when it is
+    /// pushed). With it, each of the 5h / 7d / credits fields that already holds a newer
+    /// reading for the node's current account (a traffic response's ingress time, or another
+    /// official reading's sample time) keeps that reading: a probe that started before a traffic
+    /// response, or a probe answer that arrives after a later one, must not overwrite it.
+    /// Without it the probe applies unconditionally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_sampled_at_ms: Option<u64>,
+    /// Per-window clocks for control-plane snapshots assembled from several Codex samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_window_sampled_at_ms: Option<[Option<u64>; 2]>,
+    /// Older producers date resets with the corresponding window utilization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_reset_sampled_at_ms: Option<[Option<u64>; 2]>,
+    /// Epoch ms at which the credits reading in this update was fetched upstream (an official
+    /// probe's credits, or the vm.json / runtime-row credits a control-plane tick re-reads). With
+    /// it the credits fields are ordered against the node's current credits reading by this time,
+    /// like the windows by `quota_sampled_at_ms`: a "none spendable" reading has no expiry but
+    /// still has a fetch time. An official reading without it orders its credits by
+    /// `quota_sampled_at_ms`; a control-plane tick without it keeps the expiry comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_credits_sampled_at_ms: Option<u64>,
+    /// Local restart/promotion seed only: the persisted per-field future high-water marks
+    /// (indexed by `QuotaField`). The producer clock never determines a field's order or TTL.
+    #[serde(skip)]
+    pub codex_quota_future: [Option<crate::codex_quota::FutureClamp>; 5],
+    /// Local restart/promotion seed only: the update re-enters the committed reading (vm.json and
+    /// the runtime row). At an equal sample time it replaces a held official copy, as a cold
+    /// start would pick it, but never a passive frame this node took itself and may not have
+    /// flushed yet.
+    #[serde(skip)]
+    pub codex_persisted_seed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to
@@ -187,6 +235,10 @@ pub struct NodeTelemetryUpdate {
     pub kernel_ready_slots_ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities: Option<BTreeMap<String, bool>>,
+    /// Atomic additive runtime-capability delta merged under the node lock: inserts `cap -> true`
+    /// only when absent, never overwriting explicit `false` entries or concurrently pushed caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_capabilities_add: Option<BTreeMap<String, bool>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -379,6 +431,9 @@ pub struct AcquireRequest {
     #[serde(default)]
     pub api_key_scope: ApiKeyScope,
     pub model: CompactString,
+    /// True when the request contains input audio and requires audio-capable Codex nodes.
+    #[serde(default)]
+    pub input_audio: bool,
     #[serde(default)]
     pub model_family: ModelFamily,
     #[serde(default)]
@@ -473,6 +528,7 @@ impl Default for AcquireRequest {
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope::default(),
             model: CompactString::default(),
+            input_audio: false,
             model_family: ModelFamily::default(),
             protocol: CompactString::default(),
             machine_id: None,
@@ -561,6 +617,11 @@ pub struct QuotaHeaders {
     pub reset_7d_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_fable_7d_at_ms: Option<u64>,
+    /// When true, this payload carries failure-classification metadata only (rejection flags and
+    /// cooldown reset timestamps); live utilization/reset telemetry was already ingested in real
+    /// time by a stream tap and MUST NOT be replayed onto live `NodeRuntimeState` (#4590).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_live_telemetry: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -879,6 +940,8 @@ pub struct LiveNodeSnapshot {
     /// used to project onto every member.
     #[serde(default)]
     pub session_queue_depth: u32,
+    #[serde(default)]
+    pub recent_rpm: u32,
     pub weight_tier: u16,
     pub sub_weight: u16,
     pub quota_util_5h_pct: f32,

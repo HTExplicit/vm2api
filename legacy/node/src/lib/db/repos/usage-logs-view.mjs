@@ -992,9 +992,59 @@ function sessionFilterIds(value) {
   return uniq([raw, ...raw.split(',').map((id) => id.trim())])
 }
 
-function liveSessionIds(filters) {
-  const value = filters.session_ids?.length ? filters.session_ids : filters.session_id ?? filters.session_key
-  return value ? new Set(sessionFilterIds(value)) : null
+function sessionSelector(filters) {
+  return filters.session_ids?.length ? filters.session_ids : filters.session_id ?? filters.session_key
+}
+
+// A VM owner can see multiple users. Keep learned aliases scoped to the request
+// principal even when the caller is an admin or owns the shared VM.
+const SESSION_SCOPE_SQL = `COALESCE('u:' || NULLIF(user_id, ''), 'k:' || NULLIF(api_key_id, ''), 'v:' || NULLIF(vm_owner_user_id, ''), 'platform')`
+
+function sessionScope(row) {
+  if (row.user_id) return `u:${row.user_id}`
+  if (row.api_key_id) return `k:${row.api_key_id}`
+  if (row.vm_owner_user_id) return `v:${row.vm_owner_user_id}`
+  if (row.owner_user_id) return `u:${row.owner_user_id}`
+  return 'platform'
+}
+
+function liveClientId(row) {
+  return row.session_id ?? (row.in_flight && row.session_key !== row.outbound_session_id ? row.session_key : null)
+}
+
+function resolveSessions(filters, history, live = [], ownerKeys = null) {
+  const direct = new Set(sessionFilterIds(sessionSelector(filters)))
+  const clients = new Map()
+  const outbound = new Map()
+  const learn = (aliases, id, row) => {
+    if (!aliases.has(id)) aliases.set(id, new Set())
+    aliases.get(id).add(sessionScope(row))
+  }
+  for (const rows of [history, live]) {
+    for (const row of rows) {
+      if (rows === live && (!row?.request_id || !entryBelongsToOwner(row, filters.owner_user_id, ownerKeys)))
+        continue
+      const client = liveClientId(row)
+      const out = row.outbound_session_id
+      if (!clientSessionIdOf(client) || !clientSessionIdOf(out) || client === out) continue
+      // Never re-parse a learned id as a comma-separated list or expand it transitively.
+      if (direct.has(out)) learn(clients, client, row)
+      if (direct.has(client)) learn(outbound, out, row)
+    }
+  }
+  return { direct, clients, outbound }
+}
+
+function sessionLookup(filters, pg) {
+  const { where, params } = buildFilter(
+    { owner_user_id: filters.owner_user_id, session_id: sessionSelector(filters) },
+    [],
+    { pg },
+  )
+  const sql = `SELECT DISTINCT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+    FROM usage_logs ${whereSql(where)} AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL
+    AND session_id <> outbound_session_id`
+  return { sql, params }
 }
 
 // The sync PG bridge uses question-mark binds but still needs PostgreSQL time arithmetic.
@@ -1029,9 +1079,9 @@ function buildFilter(filters, defaultMuted, { splitOr = false, pg = false, postg
   eq('user_id', filters.user_id)
   eq('api_key_id', filters.key_id)
   eq('vm_id', filters.vm_id)
-  if (filters.session_ids?.length || filters.session_id) {
+  if (sessionSelector(filters)) {
     // Either side of the mapping finds the conversation.
-    const ids = sessionFilterIds(filters.session_ids?.length ? filters.session_ids : filters.session_id)
+    const ids = sessionFilterIds(sessionSelector(filters))
     // An explicit selector emptied by normalization matches no session.
     if (!ids.length) where.push('FALSE')
     else {
@@ -1042,7 +1092,20 @@ function buildFilter(filters, defaultMuted, { splitOr = false, pg = false, postg
         match = `IN (${placeholders(ids)})`
         params.push(...ids, ...ids)
       }
-      where.push(`(outbound_session_id ${match} OR session_id ${match})`)
+      const terms = [`outbound_session_id ${match} OR session_id ${match}`]
+      const sessions = filters._sessions
+      for (const [column, aliases] of [
+        ['session_id', sessions?.clients],
+        ['outbound_session_id', sessions?.outbound],
+      ]) {
+        if (!aliases?.size) continue
+        const keys = [...aliases.keys()]
+        const match = pg ? `= ANY(${bind(keys)}::text[])` : `IN (${keys.map(key => bind(key)).join(',')})`
+        const scopes = Object.fromEntries([...aliases].map(([key, values]) => [key, [...values]]))
+        const pairs = bind(JSON.stringify(scopes))
+        terms.push(`(${column} ${match} AND jsonb_exists(${pairs}::jsonb -> ${column}, ${SESSION_SCOPE_SQL}))`)
+      }
+      where.push(`(${terms.join(' OR ')})`)
     }
   }
   eq('path', filters.endpoint)
@@ -1433,16 +1496,23 @@ function normalizeLiveRawEntry(entry, now) {
  * Returns the normalized (and enriched) row on match so callers can reuse it without
  * running `normalizeLiveRawEntry` / `enrichLogRow` twice, or `null` when filtered out.
  */
-function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now(), ownerKeys = null, sessions = liveSessionIds(filters), sourceAttempts = [] } = {}) {
+function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now(), ownerKeys = null, sessions = filters._sessions, sourceAttempts = [] } = {}) {
   if (!rawEntry || typeof rawEntry !== 'object' || !rawEntry.request_id) return null
   if (!entryBelongsToOwner(rawEntry, filters.owner_user_id, ownerKeys)) return null
 
-  if (sessions && ![rawEntry.outbound_session_id, rawEntry.session_id, rawEntry.session_key].some(id => sessions.has(String(id || '')))) {
-    return null
-  }
-
   const inFlight = rawEntry.in_flight === true
   const row = normalizeLiveRawEntry(rawEntry, now)
+  if (sessions) {
+    const direct = [row.outbound_session_id, row.session_id, rawEntry.session_key].some((id) => sessions.direct.has(id))
+    const scope = sessionScope(row)
+    if (
+      !direct &&
+      !sessions.clients.get(row.session_id)?.has(scope) &&
+      !sessions.outbound.get(row.outbound_session_id)?.has(scope)
+    )
+      return null
+  }
+
 
   if (filters.source_account_id && row.source_account_id !== filters.source_account_id) {
     // A live row's created_at is its start. The stored row instead uses completion time.
@@ -2031,7 +2101,28 @@ export class UsageLogsView {
    * that cap is hit before `limit` matches, the cursor points at the last
    * scanned row and `hasMore` stays true so the client keeps paging.
    */
+  _sessionHistory(filters, pool) {
+    const { sql, params } = sessionLookup(filters, Boolean(pool))
+    if (pool) return pool.query(sql, params).then((res) => res.rows)
+    return this.db.prepare(sql).all(...params)
+  }
+
+  _storedFilters(filters) {
+    if (!sessionSelector(filters) || filters._sessions || this.db.engine !== 'postgres') return filters
+    return { ...filters, _sessions: resolveSessions(filters, this._sessionHistory(filters, null)) }
+  }
+
+  async withSessionMappings(filters, { pool = this._resolvePgPool(), cache = this._cache, now = Date.now(), limit = 0 } = {}) {
+    if (!sessionSelector(filters) || filters._sessions) return filters
+    const [history, { entries, ownerKeys }] = await Promise.all([
+      this._sessionHistory(filters, pool),
+      this._liveEntries(filters, pool, cache, now, limit),
+    ])
+    return { ...filters, _sessions: resolveSessions(filters, history, entries, ownerKeys) }
+  }
+
   listBatch(filters = {}) {
+    filters = this._storedFilters(filters)
     // Healthy projected rows have no derived error fields. The display mapper
     // supplies explicit nulls, while raw worker callers still need enrichment.
     const project = this.db.engine === 'postgres' && filters._rawRows !== true
@@ -2100,33 +2191,12 @@ export class UsageLogsView {
    * - Resolves display names via `EntityCache.getEntityNames` (L1 + Redis L2, 60s TTL),
    *   collapsing 5s polling from 6+ PG queries down to 1–2.
    */
-  async listBatchAsync(
-    filters = {},
-    { baseLoader = null, cache = this._cache, now = Date.now(), pgPool = this._pgPool } = {},
-  ) {
-    const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
-    const customLoader = typeof baseLoader === 'function'
-    if (this.db?.isTransaction && !customLoader) {
-      // Use the writer for the page, attempts, debug details and names together.
-      const page = this.listBatch({ ...filters, _rawRows: false })
-      for (const log of page.logs) log.in_flight = log.inFlight = false
-      return page
-    }
-    const hasCursor = Boolean(filters.cursor_created_at && filters.cursor_id)
+  async _liveEntries(filters, pool, cache, now, limit) {
     const ownerUserId = filters.owner_user_id ? String(filters.owner_user_id).trim() : null
     const runtime = resolveCacheRuntime(cache)
     const liveLogs = runtime?.liveLogs
-    const pool = this._resolvePgPool(pgPool)
-
-    const loadBase = async () => {
-      const rawFilters = { ...filters, _rawRows: true }
-      if (customLoader) return baseLoader(rawFilters)
-      if (pool) return this._listBatchPgAsync(pool, rawFilters)
-      return this.listBatch(rawFilters)
-    }
-
     const loadLive = async () => {
-      if (hasCursor || !liveLogs || typeof liveLogs.listLiveAndRecent !== 'function') return []
+      if (!liveLogs || typeof liveLogs.listLiveAndRecent !== 'function') return []
       try {
         // Fetch unscoped live/recent rows and apply authoritative 4-way tenant isolation
         // (`user_id` / `owner_user_id` / `vm_owner_user_id` / `ownerKeyIds`) below so
@@ -2146,12 +2216,41 @@ export class UsageLogsView {
       }
     }
 
-    const liveEntries = loadLive()
-    const [baseRes, rawLiveEntries, ownerKeys] = await Promise.all([
-      loadBase(),
-      liveEntries,
-      ownerUserId && liveEntries.then(entries => liveOwnerKeys(this.db, entries, ownerUserId, cache, pool)),
-    ])
+    const entries = await loadLive()
+    const ownerKeys = ownerUserId && await liveOwnerKeys(this.db, entries, ownerUserId, cache, pool)
+    return { entries, ownerKeys }
+  }
+
+  async listBatchAsync(
+    filters = {},
+    { baseLoader = null, cache = this._cache, now = Date.now(), pgPool = this._pgPool } = {},
+  ) {
+    const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
+    const customLoader = typeof baseLoader === 'function'
+    if (this.db?.isTransaction && !customLoader) {
+      // Use the writer for the page, attempts, debug details and names together.
+      const page = this.listBatch({ ...filters, _rawRows: false })
+      for (const log of page.logs) log.in_flight = log.inFlight = false
+      return page
+    }
+    const hasCursor = Boolean(filters.cursor_created_at && filters.cursor_id)
+    const ownerUserId = filters.owner_user_id ? String(filters.owner_user_id).trim() : null
+    const pool = this._resolvePgPool(pgPool)
+    const filtered = Boolean(sessionSelector(filters))
+    const pendingLive = hasCursor && !filtered ? Promise.resolve({ entries: [] })
+      : this._liveEntries(filters, pool, cache, now, limit)
+    const mapped = filtered && !filters._sessions
+      ? Promise.all([this._sessionHistory(filters, pool), pendingLive]).then(([history, { entries, ownerKeys }]) =>
+          resolveSessions(filters, history, entries, ownerKeys))
+      : Promise.resolve(filters._sessions)
+    const loadBase = async (sessions) => {
+      const rawFilters = { ...filters, _rawRows: true, ...(sessions && { _sessions: sessions }) }
+      if (customLoader) return baseLoader(rawFilters)
+      if (pool) return this._listBatchPgAsync(pool, rawFilters)
+      return this.listBatch(rawFilters)
+    }
+    const [baseRes, { entries, ownerKeys }, sessions] = await Promise.all([mapped.then(loadBase), pendingLive, mapped])
+    const rawLiveEntries = hasCursor ? [] : entries
 
     const raw = baseRes?._rawRows === true
     const baseRows = raw ? baseRes.rows : baseRes?.logs
@@ -2162,7 +2261,6 @@ export class UsageLogsView {
       ? new Set(stored.map((r) => String((raw ? r?.request_id : r?.requestId || r?.request_id) || '')))
       : null
     const live = []
-    const sessions = rawLiveEntries.length ? liveSessionIds(filters) : null
     const sourceHistory = seen && filters.source_account_id ? await liveSourceAttempts(
       this.db, pool, String(filters.source_account_id),
       rawLiveEntries.filter(e => e && !seen.has(String(e.request_id)) && entryBelongsToOwner(e, ownerUserId, ownerKeys)),
@@ -2244,6 +2342,7 @@ export class UsageLogsView {
    * SUMMARY_SCAN_CAP rows after JS classification.
    */
   summary(filters = {}) {
+    filters = this._storedFilters(filters)
     const { where, params, keep, sqlOnlySummary } = buildFilter(filters, this.mutedErrorClasses, {
       postgres: this.db.engine === 'postgres',
     })
@@ -2276,6 +2375,7 @@ export class UsageLogsView {
   }
 
   async summaryAsync(filters = {}, { baseLoader = null, pgPool = this._pgPool } = {}) {
+    filters = await this.withSessionMappings(filters, { pool: this._resolvePgPool(pgPool) })
     if (typeof baseLoader === 'function') return baseLoader(filters)
     const pool = this._resolvePgPool(pgPool)
     if (pool) return this._summaryPgAsync(pool, filters)
@@ -2289,6 +2389,7 @@ export class UsageLogsView {
    * before the table did.
    */
   exportRows(filters = {}) {
+    filters = this._storedFilters(filters)
     const limit = clampInt(filters.limit, 1, EXPORT_LIMIT_MAX, EXPORT_LIMIT_DEFAULT)
     const { where, params, keep, sqlOnlySummary } = buildFilter(filters, this.mutedErrorClasses, {
       postgres: this.db.engine === 'postgres',

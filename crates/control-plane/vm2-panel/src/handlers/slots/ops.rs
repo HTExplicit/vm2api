@@ -1733,6 +1733,10 @@ pub async fn create_options(State(state): State<PanelState>) -> Response {
     if let Value::Object(m) = rt.afo_view() {
         data.extend(m);
     }
+    // The shared hand-filled specs and shared computer database the slot may be built from.
+    if let Value::Object(m) = crate::handlers::computer_specs::create_options_sources(&state) {
+        data.extend(m);
+    }
     ok(Value::Object(data))
 }
 
@@ -1974,6 +1978,9 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
         }
     }
     let n = items.len();
+    if n > 0 && (hw || hl || sessions.is_some()) {
+        rt.scheduler_config_changed("pool_policy");
+    }
     ok(json!({ "updated": n, "missing": missing, "failed": failed, "items": items }))
 }
 

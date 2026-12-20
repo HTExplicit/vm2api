@@ -141,6 +141,14 @@ test('billingStats and billingStatsAsync push aligned windows and healthBuckets 
     if (/\bAS slot_idx\b/i.test(sql)) groupedHealth.push({ sql, params, rows })
     return rows
   }
+  // The rollup and health reads run with `jit = off` on their own client.
+  const origReadHeavyRowsAsync = logs._readHeavyRowsAsync.bind(logs)
+  logs._readHeavyRowsAsync = async (pool, sql, params = [], opts) => {
+    executedSql.push(String(sql))
+    const rows = await origReadHeavyRowsAsync(pool, sql, params, opts)
+    if (/\bAS slot_idx\b/i.test(sql)) groupedHealth.push({ sql, params, rows })
+    return rows
+  }
 
   const syncStats = logs.billingStats({ now, accountWindows })
   const asyncStats = await logs.billingStatsAsync({ now, accountWindows })

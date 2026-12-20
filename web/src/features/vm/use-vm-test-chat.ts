@@ -12,7 +12,7 @@ import type { TestChatResult } from '@/features/vm/test-chat-types'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
 /** 详情页测试 Tab 与列表弹窗共用：模型列表、参数、发送与结果。 */
-export function useVmTestChat(vm: Vm) {
+export function useVmTestChat(vm: Vm, enabled = true) {
   const id = vm.id
   const qc = useQueryClient()
   const permissions = useVmPerms()
@@ -20,7 +20,7 @@ export function useVmTestChat(vm: Vm) {
   const defaults = useQuery(testChatDefaultsQueryOptions(permissions.test))
   const testModels = useQuery({
     ...testModelsQueryOptions(id),
-    enabled: canTest && !!id,
+    enabled: enabled && canTest && !!id,
   })
   const [prompt, setPrompt] = useState('hello')
   const [model, setModel] = useState('')

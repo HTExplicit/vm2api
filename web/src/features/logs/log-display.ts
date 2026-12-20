@@ -136,6 +136,28 @@ export function isCommittedFailure(
   )
 }
 
+export function statusTooltip(
+  row: Pick<
+    UsageLogRow,
+    'statusCode' | 'finalState' | 'errorCode' | 'errorLabel'
+  >,
+  inFlight: boolean,
+  live: Pick<ResolvedLiveMeta, 'phase' | 'attemptCount'> | null
+): string | null {
+  if (inFlight) {
+    const phaseText = livePhaseLabel(live?.phase)
+    return live?.attemptCount != null && live.attemptCount > 1
+      ? `请求进行中 · ${phaseText}（第 ${live.attemptCount} 次尝试）`
+      : `请求进行中 · ${phaseText}`
+  }
+  return statusBadgeTooltip(
+    row.statusCode,
+    row.finalState,
+    row.errorCode,
+    row.errorLabel
+  )
+}
+
 export function isSuccessStatus(statusCode: number | null): boolean {
   return statusCode != null && statusCode >= 200 && statusCode < 300
 }
@@ -579,11 +601,97 @@ export function multiplierBadgeClass(multiplier: number): string {
 
 // ---------- 模型 ----------
 
+const GEMINI_MODEL_PREFIX_RE = /^gemini-/i
+const GEMINI_PAREN_EFFORT_RE = /\(([^()]+)\)$/
+const GEMINI_TIER_SUFFIX_RE =
+  /-(minimal|low|medium|high|xhigh|extra-high|extra_high|max|ultra)$/i
+
+function normalizeGeminiTierToken(raw: string): string | null {
+  const s = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^thinking_level_/, '')
+  if (!s) return null
+  if (s === 'none' || s === 'off' || s === 'disabled' || s === '0')
+    return 'none'
+  if (s === 'minimal' || s === 'min') return 'minimal'
+  if (s === 'low') return 'low'
+  if (s === 'medium' || s === 'med' || s === 'auto' || s === 'adaptive')
+    return 'medium'
+  if (s === 'high') return 'high'
+  if (
+    s === 'xhigh' ||
+    s === 'extra_high' ||
+    s === 'extra-high' ||
+    s === 'max' ||
+    s === 'ultra'
+  )
+    return 'xhigh'
+  if (/^\d+$/.test(s)) {
+    const n = Number(s)
+    if (n === 0) return 'none'
+    if (n <= 1024) return 'minimal'
+    if (n <= 4096) return 'low'
+    if (n <= 12288) return 'medium'
+    if (n <= 24576) return 'high'
+    return 'xhigh'
+  }
+  return null
+}
+
+function parseGeminiModelForAudit(
+  raw: string
+): { base: string; effort: string | null } | null {
+  let work = raw.trim().split('/').filter(Boolean).pop() ?? ''
+  if (!work) return null
+  work = work.replace(/\[1m\]$/i, '').toLowerCase()
+  if (!GEMINI_MODEL_PREFIX_RE.test(work)) return null
+  let effort: string | null = null
+  const paren = GEMINI_PAREN_EFFORT_RE.exec(work)
+  if (paren && paren.index > 0) {
+    const parsed = normalizeGeminiTierToken(paren[1])
+    if (parsed) {
+      effort = parsed
+      work = work.slice(0, paren.index)
+    }
+  }
+  work = work.replace(/-thinking$/i, '')
+  const suffix = GEMINI_TIER_SUFFIX_RE.exec(work)
+  if (suffix && suffix.index > 0) {
+    if (!effort) effort = normalizeGeminiTierToken(suffix[1])
+    work = work.slice(0, suffix.index)
+  }
+  work = work.replace(/-thinking$/i, '')
+  if (work === 'gemini-4-helium') work = 'gemini-helium'
+  return { base: work, effort }
+}
+
+/**
+ * Gemini 请求通常带思考档位后缀（如 `gemini-4-neon-high` / `gemini-4-neon(high)`），
+ * 上游 `modelVersion` 只回显基础模型名（`gemini-4-neon`）。基础模型一致且未出现显式
+ * 档位冲突（如 `high` 降成 `low`）时视为同一模型，不作为响应模型不一致告警。
+ */
 export function isGeminiTierEquivalentModel(
   requested: string | null | undefined,
   actual: string | null | undefined
 ): boolean {
-  return modelMismatch(requested, actual) === 0
+  if (!requested || !actual) return false
+  const norm = (m: string) =>
+    (m.trim().split('/').filter(Boolean).pop() ?? '')
+      .replace(/\[1m\]$/i, '')
+      .toLowerCase()
+  const normReq = norm(requested)
+  const normAct = norm(actual)
+  if (normReq === normAct) return true
+  const reqGemini = parseGeminiModelForAudit(normReq)
+  const actGemini = parseGeminiModelForAudit(normAct)
+  if (!reqGemini || !actGemini || reqGemini.base !== actGemini.base)
+    return false
+  return (
+    !reqGemini.effort ||
+    !actGemini.effort ||
+    reqGemini.effort === actGemini.effort
+  )
 }
 
 export type ModelAuditDisplay = {
@@ -599,8 +707,8 @@ export function resolveModelAuditDisplay(row: {
   actualResponseModel: string | null
 }): ModelAuditDisplay {
   return {
-    hasRedirect: row.originalModel !== row.model && modelMismatch(row.originalModel, row.model) === 1,
-    hasActualMismatch: row.sentModel !== row.actualResponseModel && modelMismatch(row.sentModel, row.actualResponseModel) === 1,
+    hasRedirect: !isGeminiTierEquivalentModel(row.originalModel, row.model) && modelMismatch(row.originalModel, row.model) === 1,
+    hasActualMismatch: !isGeminiTierEquivalentModel(row.sentModel, row.actualResponseModel) && modelMismatch(row.sentModel, row.actualResponseModel) === 1,
   }
 }
 
@@ -898,12 +1006,42 @@ export function finalProviderName(row: UsageLogRow): string {
   return row.sourceEmail || slotCodeFromLog(row)
 }
 
-/** 首次尝试的实测队列等待。历史总调度时间不能当作排队。 */
+/** Aggregate measured scheduling time across every attempt, including failed retries.
+ * Older Rust rows omit waitMs and store the inclusive total in schedulingMs.
+ */
+export function chainTimings(chain: readonly ProviderChainItem[]) {
+  const timings = chain.map((item) => {
+    const wait = measuredNonNeg(item.waitMs)
+    const queue = measuredNonNeg(item.queueWaitMs)
+    const scheduling = measuredNonNeg(item.schedulingMs)
+    if (wait == null) {
+      return {
+        waitMs: scheduling ?? queue,
+        queueWaitMs: queue,
+        schedulingMs:
+          scheduling != null && queue != null && scheduling >= queue
+            ? scheduling - queue
+            : null,
+      }
+    }
+    return { waitMs: wait, queueWaitMs: queue, schedulingMs: scheduling }
+  })
+  const sum = (key: 'waitMs' | 'queueWaitMs' | 'schedulingMs') => {
+    if (!timings.length || timings.some((t) => t[key] == null)) return null
+    return timings.reduce((total, t) => total + t[key]!, 0)
+  }
+  return {
+    waitMs: sum('waitMs'),
+    queueWaitMs: sum('queueWaitMs'),
+    schedulingMs: sum('schedulingMs'),
+  }
+}
+
+/** Actual queue residence across retries; missing measurements stay unknown. */
 export function queueWaitMs(
   chain: readonly ProviderChainItem[]
 ): number | null {
-  const wait = chain[0]?.queueWaitMs
-  return wait != null && wait >= 0 ? wait : null
+  return chainTimings(chain).queueWaitMs
 }
 
 // ---------- 延迟分解 ----------
@@ -953,11 +1091,18 @@ export function latencySegments(input: {
   if (firstByteMs != null && ttftMs != null && ttftMs < firstByteMs) return null
 
   const cap = firstByteMs ?? ttftMs
-  const wait = waitMs != null && cap != null && waitMs <= cap ? waitMs : 0
   const queue = measuredNonNeg(input.queueWaitMs)
   const scheduling = measuredNonNeg(input.schedulingMs)
+  const measuredWait =
+    waitMs ?? (queue != null && scheduling != null ? queue + scheduling : null)
+  const wait =
+    measuredWait != null && cap != null && measuredWait <= cap
+      ? measuredWait
+      : 0
   const split =
-    queue != null && scheduling != null && queue + scheduling <= wait + 1
+    queue != null &&
+    scheduling != null &&
+    Math.abs(queue + scheduling - wait) <= 1
   const prefill = firstByteMs != null ? firstByteMs - wait : 0
   const tokenWait =
     firstByteMs != null && ttftMs != null
@@ -985,7 +1130,7 @@ export function latencySegments(input: {
   const generationLabel =
     firstByteMs != null && ttftMs != null ? '内容输出' : '上游输出时间'
   const parts: Array<[LatencySegment['key'], string, number, string]> = [
-    ['scheduling', '调度处理', split ? scheduling : 0, 'bg-indigo-500'],
+    ['scheduling', '调度与容量等待', split ? scheduling : 0, 'bg-indigo-500'],
     [
       'wait',
       split ? '排队等待' : '调度与排队（未拆分）',

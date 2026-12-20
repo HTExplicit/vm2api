@@ -1,6 +1,7 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { ChevronRight, Inbox } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { TableSkeleton } from '@/components/page-skeletons'
 import { clientSessionLabel } from '@/features/logs/log-display'
 import { RelativeTime } from '@/features/logs/relative-time'
 import { EmptyNotice } from './blocks'
@@ -47,10 +48,8 @@ export function RiskFeed({
 }) {
   if (loading) {
     return (
-      <div className='space-y-2 p-4' aria-busy='true'>
-        {Array.from({ length: 5 }).map((_, i) => (
-          <div key={i} className='h-11 animate-pulse rounded-lg bg-muted/60' />
-        ))}
+      <div className='p-4' aria-busy='true'>
+        <TableSkeleton rows={6} columns={5} rowHeightClassName='h-7' />
       </div>
     )
   }
@@ -81,6 +80,10 @@ export function RiskFeed({
         const u400Action =
           typeof row.errorDetails?.upstream_400_action === 'string'
             ? row.errorDetails.upstream_400_action
+            : ''
+        const autoRuleId =
+          typeof row.errorDetails?.auto_rule_id === 'string'
+            ? row.errorDetails.auto_rule_id
             : ''
         const clientSession = clientSessionLabel(row)
         const showIdentity =
@@ -126,13 +129,18 @@ export function RiskFeed({
                     title={
                       u400Action
                         ? formatUpstream400ActionLabel(
-                          u400Action,
-                          row.errorDetails
-                        )
+                            u400Action,
+                            row.errorDetails
+                          )
                         : undefined
                     }
                   >
                     {upstream400CategoryLabel(u400Category)}
+                  </span>
+                ) : null}
+                {autoRuleId ? (
+                  <span className='w-fit rounded-md bg-select-surface px-1.5 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap text-select-fg'>
+                    自动规则 {autoRuleId}
                   </span>
                 ) : null}
               </span>

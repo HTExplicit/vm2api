@@ -18,6 +18,7 @@ import {
   hasSession,
   sessionRevision,
   sessionToken,
+  storedUser,
 } from '@/lib/session'
 
 export type PanelErrorMetadata = {
@@ -179,6 +180,7 @@ export async function panelFetch(
 ): Promise<Response> {
   const base = apiBase()
   const token = sessionToken()
+  const user = storedUser()
   const revision = sessionRevision()
   const url = `${base || ''}${path}`
   const res = await fetch(url, {
@@ -188,7 +190,8 @@ export async function panelFetch(
   })
   if (
     revision !== sessionRevision() ||
-    token !== sessionToken() ||
+    user !== storedUser() ||
+    (token !== sessionToken() && (!user || !sessionToken() || !token)) ||
     base !== apiBase()
   ) {
     throw new ApiError('登录状态已变更，请重试', 0, 'session_changed')
@@ -205,8 +208,14 @@ export async function api<T = unknown>(
   const revision = sessionRevision()
   const res = await panelFetch(path, opts)
   const responseRevision = sessionRevision()
+  const responseUser = storedUser()
+  const responseToken = sessionToken()
   const json = (await res.json().catch(() => ({}))) as Json
-  if (responseRevision !== sessionRevision()) {
+  if (
+    responseRevision !== sessionRevision() ||
+    responseUser !== storedUser() ||
+    (responseToken !== sessionToken() && (!responseUser || !sessionToken() || !responseToken))
+  ) {
     throw new ApiError('登录状态已变更，请重试', 0, 'session_changed')
   }
   if (res.status === 401) {

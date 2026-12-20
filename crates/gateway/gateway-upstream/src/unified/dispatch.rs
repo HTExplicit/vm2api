@@ -70,6 +70,7 @@ impl FailoverRunner {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -186,6 +187,7 @@ impl FailoverRunner {
         turn_session: Option<&str>,
         expected_profile: Option<&crate::codex_uds::PersistentProfile>,
         pre_commit_deadline: Option<Instant>,
+        mut inflight: Option<&mut super::UnifiedInflightGuard>,
     ) -> Result<
         (
             StatusCode,
@@ -196,6 +198,27 @@ impl FailoverRunner {
         ),
         GatewayError,
     > {
+        use gateway_platform::gemini_native::GeminiPromptPayload;
+        // The upstream can take minutes to send headers. Publish the built request's
+        // identity now, then let the response refine it (notably on Gemini).
+        let mut publish_session = |session: Option<&str>| {
+            if let (Some(guard), Some(id)) = (inflight.as_deref_mut(), session) {
+                guard.update_phase(|meta| meta.outbound_session_id = Some(CompactString::from(id)));
+            }
+        };
+        let gemini_prompt_audit = |payload| {
+            if super::request_prep::resolve_effective_gemini_prompt_mask_enabled(
+                slot_ctx,
+                draft.facts().client_origin.is_agy_cli(),
+                prompt_policy,
+                vm_rec,
+                routing_raw,
+            ) {
+                gateway_platform::gemini_native::build_gemini_persona_mask_audit(draft, payload)
+            } else {
+                (None, None)
+            }
+        };
         let inbound_val = if slot_ctx.channel == TargetChannel::GeminiCrag {
             None
         } else {
@@ -379,6 +402,7 @@ impl FailoverRunner {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| session_id_for_log(Some(s)))
                 });
+                publish_session(outbound_session_id.as_deref());
                 let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
                     outbound.payload.output_config.as_ref(),
                     Some(&outbound.payload.messages),
@@ -448,6 +472,7 @@ impl FailoverRunner {
                         outbound_max_tokens: Some(outbound.payload.max_tokens),
                         persona_hide: attempt_persona_hide.clone(),
                         persona_mask: attempt_persona_mask.clone(),
+                        codex_interrupt_transport: None,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -549,6 +574,7 @@ impl FailoverRunner {
                     outbound_max_tokens: Some(outbound.payload.max_tokens),
                     persona_hide: attempt_persona_hide,
                     persona_mask: attempt_persona_mask,
+                    codex_interrupt_transport: None,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -803,7 +829,8 @@ impl FailoverRunner {
                         .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
                 let upstream_model = outbound.payload.model.clone();
-                let envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                *hop_request_id = envelope.request_id.as_deref().and_then(correlation_id);
                 let outbound_session_id = session_id_for_log(
                     envelope
                         .session
@@ -811,6 +838,7 @@ impl FailoverRunner {
                         .as_deref()
                         .or(envelope.body.prompt_cache_key.as_deref()),
                 );
+                publish_session(outbound_session_id.as_deref());
                 let active_effort = inbound_val.and_then(crate::log_fields::responses_effort);
                 let reasoning_effort =
                     if active_effort.is_some_and(|v| v.eq_ignore_ascii_case("disabled")) {
@@ -842,26 +870,17 @@ impl FailoverRunner {
                             })
                     };
                 let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
-                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
-                    body: serde_json::to_value(&envelope.body).ok(),
-                    body_source: Some(if envelope.body.is_raw_passthrough() {
-                        "passthrough"
-                    } else {
-                        "gateway"
-                    }),
-                    headers: Some(envelope.headers.clone()),
-                    cli_final_headers: None,
-                });
-                let attempt_meta = DispatchedAttemptMeta {
+                let mut attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
                     actual_reasoning_effort: reasoning_effort,
                     has_tools,
-                    outbound_capture,
+                    outbound_capture: None,
                     effective_cache_ttl: None,
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    codex_interrupt_transport: None,
                 };
 
                 let default_vm;
@@ -876,10 +895,51 @@ impl FailoverRunner {
                         &default_vm
                     }
                 };
+                let direct_ws_cancel = crate::codex_ws::CancelToken::new();
                 let resp = self
                     .codex_client()
-                    .dispatch_responses(vm, &envelope, false, fb_timeout, idle_timeout)
+                    .dispatch_responses_in_place(
+                        vm,
+                        &mut envelope,
+                        false,
+                        fb_timeout,
+                        idle_timeout,
+                        Some(direct_ws_cancel.clone()),
+                    )
                     .await?;
+                attempt_meta.outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::to_value(&envelope.body).ok(),
+                    body_source: Some(if envelope.body.is_raw_passthrough() {
+                        "passthrough"
+                    } else {
+                        "gateway"
+                    }),
+                    headers: Some(envelope.headers),
+                    cli_final_headers: None,
+                });
+                let x_codex_transport = resp
+                    .headers
+                    .get("x-codex-transport")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                attempt_meta.codex_interrupt_transport = if x_codex_transport.starts_with("ws-") {
+                    Some(super::stream_tasks::CodexInterruptTransport::DirectWs {
+                        upstream_cancel: direct_ws_cancel,
+                    })
+                } else if x_codex_transport == "http-sse" {
+                    None
+                } else {
+                    let interrupt_advertised = !resp
+                        .headers
+                        .get("x-tap-interrupt")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("unavailable"));
+                    Some(super::stream_tasks::CodexInterruptTransport::KernelUds {
+                        client: Arc::clone(self.codex_client()),
+                        vm: Arc::new(vm.clone()),
+                        interrupt_advertised,
+                    })
+                };
                 Ok((
                     resp.status,
                     resp.headers,
@@ -901,6 +961,8 @@ impl FailoverRunner {
                             e.to_string(),
                         ))
                     })?;
+                let (persona_hide, persona_mask) =
+                    gemini_prompt_audit(GeminiPromptPayload::Crag(&outbound.payload));
                 // Internal per-request kernel policy from the live `routing.gemini.pool` (the
                 // inbound `gateway_policy` key is stripped at parse time, so it is never the
                 // caller's). The kernel's first-byte deadline sits just below ours, so the kernel
@@ -927,6 +989,7 @@ impl FailoverRunner {
                     .and_then(|env| env.get("conversation_id"))
                     .and_then(Value::as_str)
                     .and_then(|s| session_id_for_log(Some(s)));
+                publish_session(envelope_conv_id.as_deref());
                 let reasoning_effort = resolve_gemini_logged_reasoning_effort(
                     outbound.payload.generation_config.as_ref(),
                     None,
@@ -1037,8 +1100,9 @@ impl FailoverRunner {
                     outbound_capture,
                     effective_cache_ttl: None,
                     outbound_max_tokens: None,
-                    persona_hide: None,
-                    persona_mask: None,
+                    persona_hide,
+                    persona_mask,
+                    codex_interrupt_transport: None,
                 };
                 Ok((
                     resp.status,
@@ -1082,6 +1146,8 @@ impl FailoverRunner {
                     headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
+                let outbound_session_id = session_id_for_log(fallback_session_seed);
+                publish_session(outbound_session_id.as_deref());
                 let resp = gap_client
                     .dispatch_interactions(
                         slot_ctx.slot_id.as_str(),
@@ -1094,16 +1160,19 @@ impl FailoverRunner {
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
                     .with_account_id(slot_ctx.account_id.clone());
+                let (persona_hide, persona_mask) =
+                    gemini_prompt_audit(GeminiPromptPayload::Plan(&gap_cfg, &outbound.payload));
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
-                    outbound_session_id: session_id_for_log(fallback_session_seed),
+                    outbound_session_id,
                     actual_reasoning_effort: reasoning_effort,
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
                     outbound_max_tokens: None,
-                    persona_hide: None,
-                    persona_mask: None,
+                    persona_hide,
+                    persona_mask,
+                    codex_interrupt_transport: None,
                 };
                 Ok((
                     resp.status,
@@ -1191,7 +1260,9 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
+                        publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
                             .dispatch_api_direct_http(
                                 ep,
@@ -1268,7 +1339,9 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
+                        publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
                             .dispatch_api_direct_http(
                                 ep,
@@ -1356,7 +1429,9 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
+                        publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
                             .dispatch_api_direct_http(
                                 ep,
@@ -1426,7 +1501,9 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
+                        publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
                             .dispatch_api_direct_http(
                                 ep,

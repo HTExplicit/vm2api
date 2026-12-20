@@ -1247,6 +1247,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1254,11 +1255,13 @@ name = "gateway-risk"
 version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "aho-corasick",
  "arc-swap",
  "async-trait",
  "base64 0.22.1",
  "chrono",
  "compact_str",
+ "dashmap",
  "ed25519-dalek 2.2.0",
  "gateway-ir",
  "gateway-store",
@@ -1314,6 +1317,7 @@ dependencies = [
  "dashmap",
  "deadpool-postgres",
  "flate2",
+ "gateway-ir",
  "hex",
  "notify",
  "parking_lot",
@@ -4105,6 +4109,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "regex",
+ "reqwest",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -4214,18 +4219,22 @@ dependencies = [
 name = "vm2-monitors"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "gateway-proto",
  "http",
  "parking_lot",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
  "vm2-core",
  "vm2-oauth",
  "vm2-panel",
  "vm2-sched-helpers",
  "vm2-slot",
  "vm2-slotjobs",
+ "vm2-store",
 ]
 
 [[package]]
@@ -4263,6 +4272,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "vm2-sched-helpers",
 ]
 
 [[package]]
@@ -4280,6 +4290,7 @@ dependencies = [
  "futures-util",
  "gateway-ir",
  "gateway-sanitize",
+ "gateway-store",
  "getrandom 0.2.17",
  "hex",
  "hmac 0.12.1",

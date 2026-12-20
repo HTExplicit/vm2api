@@ -322,7 +322,19 @@ impl CredentialHealthTracker {
         let retry_at_ms = failure
             .quota_headers
             .as_ref()
-            .and_then(|q| q.resets_at_ms)
+            .and_then(|q| {
+                let r = q.resets_at_ms?;
+                let matches_rejected = (q.rejected_5h && q.reset_5h_at_ms == Some(r))
+                    || (q.rejected_7d && q.reset_7d_at_ms == Some(r))
+                    || (q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+                let matches_allowed = (!q.rejected_5h && q.reset_5h_at_ms == Some(r))
+                    || (!q.rejected_7d && q.reset_7d_at_ms == Some(r))
+                    || (!q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+                if matches_allowed && !matches_rejected {
+                    return None;
+                }
+                Some(r)
+            })
             .or_else(|| {
                 failure
                     .retry_after_sec
@@ -362,6 +374,14 @@ impl CredentialHealthTracker {
                     _ => Some("quota_exhausted".to_owned()),
                 },
                 ErrorClass::KernelBusy => Some("runtime_queue_full".to_owned()),
+                // The gateway masks host configuration errors with the same public
+                // code as an invalid seat. Only the latter is an AuthError.
+                ErrorClass::Client4xx
+                    if node_type == NodeType::GeminiEnv
+                        && sig.as_deref() == Some("crag_license_denied") =>
+                {
+                    None
+                }
                 ErrorClass::Timeout => Some("upstream_timeout".to_owned()),
                 ErrorClass::Transport => match sig.as_deref() {
                     Some("proxy_error" | "proxy_not_ready" | "proxy_edge_403") => sig,

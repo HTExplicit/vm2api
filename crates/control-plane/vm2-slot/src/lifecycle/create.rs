@@ -18,6 +18,9 @@
 
 use std::collections::BTreeSet;
 
+use crate::identity::custom_spec::{
+    ComputerSource, ComputerSpecStore, SourceRequest, SpecError, database_empty, database_supports,
+};
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::kind::{VmKind, is_crag_debian13_kernel, normalize_vm_kind, stamp_vm_kind};
 use crate::machine_spec::{
@@ -56,6 +59,8 @@ pub struct BuiltRecord {
     pub host_codex: bool,
     /// Explicit geo hint (`body.geo` or `{ timezone, locale }`) for Codex unified identity.
     pub explicit_geo: Option<JsValue>,
+    /// `vms/<id>/` did not exist before this create built the computer in it.
+    pub fresh_slot_dir: bool,
 }
 
 /// Builds the new record (Node create route lines 8893-9337), after the id is reserved.
@@ -78,6 +83,15 @@ pub trait RecordFactory: Send + Sync {
     ) -> BoxFut<'a, Result<BuiltRecord, StepError>> {
         let _ = cluster;
         self.build(id, index, live)
+    }
+
+    /// Undo what [`Self::build`] made on disk outside the record (the computer) when the
+    /// record write fails afterwards.
+    fn discard(&self, _id: &str, _built: &BuiltRecord) {}
+
+    /// Write the slot's guest machine-id file (after the record).
+    fn write_machine_id(&self, path: &str, machine_id: &str) -> std::io::Result<()> {
+        crate::protocols::write_guest_machine_id(path, machine_id)
     }
 }
 
@@ -131,6 +145,10 @@ pub trait CreateEnv: Send + Sync {
     }
     /// `slotRegistry.syncSlotMetadata({ rawId, provider, displayName })`.
     fn sync_slot_display_name(&self, _id: &str, _provider: &str, _display_name: &str) {}
+    /// Give back the registry row [`Self::ensure_slot_for_provider`] activated for a create
+    /// that was rolled back (`slotRegistry.markSlotInactive(id, provider)`): the code stays
+    /// with the id, and a retry under the same id reactivates it.
+    fn release_slot(&self, _id: &str, _provider: &str) {}
     /// `ensureVmSlotMachineProfile(vm, { timezoneHint })` for a new Claude slot that chose a
     /// computer system: its profile is drawn at create time, so the first kernel.json already
     /// carries it. Hosts without the identity half leave the record as it is.
@@ -140,6 +158,33 @@ pub trait CreateEnv: Send + Sync {
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool>;
     /// The machine identity draws.
     fn random(&self) -> &dyn MachineRandom;
+    /// The `/specs` store a non-builtin `computer_source` resolves and pins through. `None` =
+    /// this host cannot build from user specs (the create is refused, never downgraded).
+    fn computer_specs(&self) -> Option<ComputerSpecStore> {
+        None
+    }
+    /// Whether `vms/<id>/` exists (asked before a create builds the computer).
+    fn slot_dir_exists(&self, _id: &str) -> bool {
+        false
+    }
+    /// Remove the computer a failed create built for `id`: its fingerprint directory, and the
+    /// whole `vms/<id>/` when the create made it (`slot_dir_existed == false`).
+    fn discard_computer(&self, _id: &str, _slot_dir_existed: bool) {}
+}
+
+/// Removes the computer a create built when the create fails before it returns the record.
+struct ComputerGuard<'a> {
+    env: Option<&'a dyn CreateEnv>,
+    id: String,
+    slot_dir_existed: bool,
+}
+
+impl Drop for ComputerGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(env) = self.env {
+            env.discard_computer(&self.id, self.slot_dir_existed);
+        }
+    }
 }
 
 /// Who calls (`panelIdentity(req)` + the request flags the route reads).
@@ -208,6 +253,62 @@ pub fn kernel_for_index(i: u64) -> &'static str {
 }
 
 const INVALID_COMPUTER_OS: &str = "computer_os 必须是 macos、linux、windows 或 auto";
+const INVALID_COMPUTER_SOURCE: &str = "computer_source 必须是 builtin、user_db（共享真机数据库，别名 shared_db）、merged_prefer_user 或 custom_spec";
+
+fn spec_error(e: SpecError) -> StepError {
+    StepError::new(e.status, e.code, &e.message)
+}
+
+fn trimmed_id(v: Option<&JsValue>) -> Option<String> {
+    v.and_then(JsValue::as_str)
+        .map(|s| js_trim(s).to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// `computer_source` + `computer_spec_id` (`custom_spec`) / optional `computer_db_id` (database
+/// sources: the shared database, so absent or `shared`) of a create body (absent = builtin).
+pub fn parse_source_request(body: &JsObject) -> Result<SourceRequest, StepError> {
+    let source = match body.get("computer_source") {
+        None | Some(JsValue::Null) => ComputerSource::Builtin,
+        Some(JsValue::String(s)) if js_trim(s).is_empty() => ComputerSource::Builtin,
+        Some(JsValue::String(s)) => ComputerSource::parse(s)
+            .ok_or_else(|| bad(400, "invalid_computer_source", INVALID_COMPUTER_SOURCE))?,
+        Some(_) => return Err(bad(400, "invalid_computer_source", INVALID_COMPUTER_SOURCE)),
+    };
+    let req = SourceRequest {
+        source,
+        db_id: trimmed_id(body.get("computer_db_id")),
+        spec_id: trimmed_id(body.get("computer_spec_id")),
+    };
+    match source {
+        ComputerSource::CustomSpec if req.spec_id.is_none() => Err(bad(
+            400,
+            "computer_spec_required",
+            "所选规格来源需要 computer_spec_id（自定义规格）",
+        )),
+        _ => Ok(req),
+    }
+}
+
+/// Removes a slot's pinned spec copy unless the create got as far as the record.
+struct PinGuard {
+    store: Option<ComputerSpecStore>,
+    id: String,
+}
+
+impl PinGuard {
+    fn disarm(&mut self) {
+        self.store = None;
+    }
+}
+
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        if let Some(s) = &self.store {
+            s.unpin_slot(&self.id);
+        }
+    }
+}
 
 /// The concrete system of an `auto` slot: the 3-OS draw of its account-less
 /// machine profile (`fallbackSeed = id`), so the computer and the profile agree.
@@ -269,6 +370,10 @@ impl RecordFactory for BodyFactory<'_> {
         cluster: Option<&'a dyn super::ClusterPort>,
     ) -> BoxFut<'a, Result<BuiltRecord, StepError>> {
         Box::pin(async move { self.assemble(id, idx, live, cluster).await })
+    }
+
+    fn discard(&self, id: &str, built: &BuiltRecord) {
+        self.discard_built(id, built);
     }
 }
 
@@ -408,7 +513,48 @@ impl BodyFactory<'_> {
             ),
             Some(_) => return Err(bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)),
         };
+        // `computer_source`: builtin (default, unchanged behaviour) or a user spec / database the
+        // caller may see. Resolved before the system so a spec's own `os` decides it.
+        let source_req = parse_source_request(body)?;
+        let custom = source_req.source != ComputerSource::Builtin;
+        let mut source_doc: Option<(ComputerSpecStore, serde_json::Value)> = None;
+        if custom {
+            if codex_create {
+                return Err(bad(
+                    400,
+                    "computer_source_unsupported",
+                    "GPT (Codex) 槽位只使用内置计算机，不支持自定义规格 / 共享真机数据库",
+                ));
+            }
+            let store = self.env.computer_specs().ok_or_else(|| {
+                bad(
+                    503,
+                    "computer_source_unavailable",
+                    "本机未启用自定义规格 / 共享真机数据库",
+                )
+            })?;
+            let doc = store.resolve(&source_req).map_err(spec_error)?;
+            source_doc = Some((store, doc));
+        }
+        let spec_os: Option<&'static str> = source_doc
+            .as_ref()
+            .filter(|_| source_req.source == ComputerSource::CustomSpec)
+            .and_then(|(_, d)| {
+                normalize_computer_os(d.get("os").and_then(serde_json::Value::as_str))
+            });
+        if let (Some(chosen), Some(spec)) = (computer_os_choice, spec_os) {
+            if chosen != "auto" && chosen != spec {
+                return Err(bad(
+                    400,
+                    "computer_os_mismatch",
+                    "模拟计算机系统与所选自定义规格的系统不一致",
+                ));
+            }
+        }
         let computer_os: Option<(&'static str, &'static str)> = (!codex_create).then(|| {
+            if let Some(os) = spec_os {
+                return (os, os);
+            }
             let mode = computer_os_choice
                 .or_else(|| normalize_computer_os(Some(&vm_cfg.default_computer_os)))
                 .unwrap_or(DEFAULT_COMPUTER_OS);
@@ -419,6 +565,13 @@ impl BodyFactory<'_> {
             };
             (mode, target)
         });
+        // `user_db` needs templates for the system; `merged_prefer_user` falls back to the
+        // bundled pool and records that (`computer_spec_snapshot.entries = 0`).
+        if let (Some((_, doc)), Some((_, target))) = (&source_doc, computer_os) {
+            if source_req.source == ComputerSource::UserDb && !database_supports(doc, target) {
+                return Err(spec_error(database_empty(target)));
+            }
+        }
         let requested_node_id = body
             .get("node_id")
             .filter(|v| v.truthy())
@@ -439,6 +592,15 @@ impl BodyFactory<'_> {
                     400,
                     "remote_unsupported",
                     "宿主机模式 Codex 槽位不支持放到集群节点，请改用 docker 运行时",
+                ));
+            }
+            if custom {
+                // Node agents build computers with their own kin-computer and no copy of the
+                // user's spec; refusing beats a builtin computer the caller did not ask for.
+                return Err(bad(
+                    400,
+                    "remote_unsupported",
+                    "集群节点暂不支持自定义规格 / 共享真机数据库，请在本机创建或改用内置真机池",
                 ));
             }
             let Some(cluster_port) = cluster else {
@@ -519,18 +681,49 @@ impl BodyFactory<'_> {
                 ));
             }
         }
+        // A custom spec's preset fills what the request leaves out: explicit slot value > spec
+        // preset > global default (Codex round 1 P2-4). Builtin slots have no preset.
+        let preset = |k: &str| -> Option<String> {
+            source_doc
+                .as_ref()
+                .filter(|_| source_req.source == ComputerSource::CustomSpec)
+                .and_then(|(_, doc)| doc.get("preset"))
+                .and_then(|p| p.get(k))
+                .and_then(serde_json::Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
         let tz = crate::machine_profile::valid_timezone(
             &body
                 .get("timezone")
                 .filter(|v| v.truthy())
                 .map(JsValue::to_js_string)
+                .or_else(|| preset("timezone"))
                 .unwrap_or_default(),
         );
+        // A custom-spec create leaves `locale` out when the user did not pick one: the preset,
+        // then the global `vm.default_locale` (a builtin create always sends it, as before).
+        let fallback_locale = || {
+            preset("locale").unwrap_or_else(|| {
+                if source_req.source == ComputerSource::CustomSpec {
+                    self.routing
+                        .get("vm")
+                        .and_then(|v| v.get("default_locale"))
+                        .and_then(JsValue::as_str)
+                        .filter(|l| SLOT_LOCALES.contains(l))
+                        .unwrap_or("en_US.UTF-8")
+                        .to_string()
+                } else {
+                    "en_US.UTF-8".into()
+                }
+            })
+        };
         let locale = match body.get("locale") {
-            None | Some(JsValue::Null) => "en_US.UTF-8".to_string(),
-            Some(JsValue::String(s)) if s.is_empty() => "en_US.UTF-8".to_string(),
+            None | Some(JsValue::Null) => fallback_locale(),
+            Some(JsValue::String(s)) if s.is_empty() => fallback_locale(),
             Some(v) => v.to_js_string(),
         };
+        let preset_theme = preset("theme");
         if !SLOT_LOCALES.contains(&locale.as_str()) {
             return Err(bad(
                 400,
@@ -548,18 +741,112 @@ impl BodyFactory<'_> {
                 crate::slot_code::parse_vm_display_name(body.get("name").unwrap_or(&JsValue::Null))
                     .map_err(|m| bad(400, "invalid_name", m))?;
         }
+        let has_conc = has(body, "max_concurrency") || has(body, "maxConcurrency");
+        let has_rpm = has(body, "max_rpm") || has(body, "maxRpm") || has(body, "rpm_limit");
+        let has_sess = has(body, "max_sessions") || has(body, "maxSessions");
+        let raw_conc = if has(body, "max_concurrency") {
+            body.get("max_concurrency")
+        } else {
+            body.get("maxConcurrency")
+        };
+        let raw_rpm = if has(body, "max_rpm") {
+            body.get("max_rpm")
+        } else if has(body, "maxRpm") {
+            body.get("maxRpm")
+        } else {
+            body.get("rpm_limit")
+        };
+        let raw_sess = if has(body, "max_sessions") {
+            body.get("max_sessions")
+        } else {
+            body.get("maxSessions")
+        };
+        let invalid = |v: Option<&JsValue>, min: f64, max: f64| {
+            !matches!(v, Some(JsValue::Null)) && !strict_int(v, min, max)
+        };
+        // Every check that can refuse the create runs before anything is pinned or built
+        // (Codex round 1 P1-4): a refusal leaves no spec copy and no computer behind.
+        let schedule_bad = if codex_create {
+            (has_conc && invalid(raw_conc, 1.0, 256.0))
+                || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
+                || (has_sess && invalid(raw_sess, 0.0, 256.0))
+        } else {
+            (has_conc && invalid(raw_conc, 0.0, 256.0))
+                || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
+                || has(body, "max_sessions")
+        };
+        if schedule_bad {
+            return Err(bad(
+                400,
+                "invalid_create_schedule",
+                if codex_create {
+                    "OpenAI scheduling values must be finite integers in range"
+                } else {
+                    "Claude scheduling values are invalid or unsupported"
+                },
+            ));
+        }
+        if preinstall_both {
+            // The kernel preflight reads the slot's id, runtime and placement only.
+            let mut probe = JsObject::new();
+            probe.set("id", id);
+            probe.set("runtime", JsObject::new().with("type", runtime.as_str()));
+            if let Some(ref nid) = node_id {
+                probe.set("node_id", nid.as_str());
+            }
+            self.env.preflight_kernels(&probe).map_err(|c| {
+                bad(
+                    409,
+                    if c.is_empty() {
+                        "kernel_package_missing"
+                    } else {
+                        &c
+                    },
+                    "请在「内核」页拉取可信内核包后重试。",
+                )
+            })?;
+        }
+        // Pin the chosen spec / corpus for this slot before its computer is built from it.
+        let mut pin_guard = PinGuard {
+            store: None,
+            id: id.to_string(),
+        };
+        let mut source_snapshot: Option<JsValue> = None;
+        if let (Some((store, doc)), Some((_, target))) = (&source_doc, computer_os) {
+            let snap = store
+                .pin_for_slot(id, source_req.source, doc, target, &now_iso)
+                .map_err(spec_error)?;
+            pin_guard.store = Some(ComputerSpecStore::new(store.root()));
+            source_snapshot = Some(crate::json_bridge::from_serde(&snap));
+        }
+        // A computer this create builds is removed again when the create fails afterwards; the
+        // slot directory too when this create made it.
+        let slot_dir_existed = self.env.slot_dir_exists(id);
+        let mut computer_guard = ComputerGuard {
+            env: None,
+            id: id.to_string(),
+            slot_dir_existed,
+        };
         let generated: Option<JsObject> = if host_codex_create {
             None
         } else {
+            computer_guard.env = Some(self.env);
             let mut probe = JsObject::new();
             probe.set("id", id);
             probe.set("kernel", want_kernel.as_deref().unwrap_or(""));
             probe.set("timezone", tz.as_str());
             probe.set("locale", locale.as_str());
+            if let Some(theme) = &preset_theme {
+                probe.set("seed_policy", JsObject::new().with("theme", theme.as_str()));
+            }
             probe.set("runtime", JsObject::new().with("type", runtime.as_str()));
             if let Some((_, target)) = computer_os {
                 probe.set("computer_os", target);
                 probe.set("target_computer_os", target);
+            }
+            if let Some(snap) = &source_snapshot {
+                probe.set("computer_source", source_req.source.as_str());
+                probe.set("computer_spec_snapshot", snap.clone());
             }
             Some(self.env.computer_pack(&probe, live).map_err(|(c, m)| {
                 bad(
@@ -703,7 +990,12 @@ impl BodyFactory<'_> {
             .get("telemetry")
             .and_then(|t| t.get("default_enabled"))
             == Some(&JsValue::Bool(true));
-        vm.set("seed_policy", standard_seed_policy(telemetry_default));
+        let mut seed_policy = standard_seed_policy(telemetry_default);
+        if let Some(theme) = &preset_theme {
+            // Persisted: a reset rebuilds with the spec's theme, not `dark`.
+            seed_policy.set("theme", theme.as_str());
+        }
+        vm.set("seed_policy", seed_policy);
         vm.set("runtime", JsObject::new().with("type", runtime.as_str()));
         if let Some(ref nid) = node_id {
             vm.set("node_id", nid.as_str());
@@ -716,6 +1008,20 @@ impl BodyFactory<'_> {
             vm.set("target_computer_os", target);
             // The profile follows the computer system from the first boot on.
             self.env.ensure_profile(&mut vm);
+        }
+        // Builtin records stay exactly as before (no new keys).
+        if let Some(snap) = &source_snapshot {
+            vm.set("computer_source", source_req.source.as_str());
+            match source_req.source {
+                ComputerSource::CustomSpec => {
+                    vm.set(
+                        "computer_spec_id",
+                        source_req.spec_id.as_deref().unwrap_or(""),
+                    );
+                }
+                _ => vm.set("computer_db_id", crate::identity::custom_spec::SHARED_DB_ID),
+            }
+            vm.set("computer_spec_snapshot", snap.clone());
         }
         if role == "user" {
             let o = owner_of(
@@ -755,40 +1061,7 @@ impl BodyFactory<'_> {
             // Do not publish a running record before the selected CRAG has passed licensing.
             vm.set("status", "stopped");
         }
-        let has_conc = has(body, "max_concurrency") || has(body, "maxConcurrency");
-        let has_rpm = has(body, "max_rpm") || has(body, "maxRpm") || has(body, "rpm_limit");
-        let has_sess = has(body, "max_sessions") || has(body, "maxSessions");
-        let raw_conc = if has(body, "max_concurrency") {
-            body.get("max_concurrency")
-        } else {
-            body.get("maxConcurrency")
-        };
-        let raw_rpm = if has(body, "max_rpm") {
-            body.get("max_rpm")
-        } else if has(body, "maxRpm") {
-            body.get("maxRpm")
-        } else {
-            body.get("rpm_limit")
-        };
-        let raw_sess = if has(body, "max_sessions") {
-            body.get("max_sessions")
-        } else {
-            body.get("maxSessions")
-        };
-        let invalid = |v: Option<&JsValue>, min: f64, max: f64| {
-            !matches!(v, Some(JsValue::Null)) && !strict_int(v, min, max)
-        };
         if codex_create {
-            if (has_conc && invalid(raw_conc, 1.0, 256.0))
-                || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
-                || (has_sess && invalid(raw_sess, 0.0, 256.0))
-            {
-                return Err(bad(
-                    400,
-                    "invalid_create_schedule",
-                    "OpenAI scheduling values must be finite integers in range",
-                ));
-            }
             let (def_conc, def_rpm, def_sess) = openai_quota_defaults(&self.routing);
             let conc_override = has_conc && !matches!(raw_conc, Some(JsValue::Null));
             let rpm_override = has_rpm && !matches!(raw_rpm, Some(JsValue::Null));
@@ -823,16 +1096,6 @@ impl BodyFactory<'_> {
                 p.set("sessionsOverride", sess_override);
             }
         } else {
-            if (has_conc && invalid(raw_conc, 0.0, 256.0))
-                || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
-                || has(body, "max_sessions")
-            {
-                return Err(bad(
-                    400,
-                    "invalid_create_schedule",
-                    "Claude scheduling values are invalid or unsupported",
-                ));
-            }
             let conc_default = crate::engine::js_number(
                 self.routing
                     .get("concurrency")
@@ -867,19 +1130,6 @@ impl BodyFactory<'_> {
                 );
                 p.set("rpmOverride", has_rpm);
             }
-        }
-        if preinstall_both {
-            self.env.preflight_kernels(&vm).map_err(|c| {
-                bad(
-                    409,
-                    if c.is_empty() {
-                        "kernel_package_missing"
-                    } else {
-                        &c
-                    },
-                    "请在「内核」页拉取可信内核包后重试。",
-                )
-            })?;
         }
         let display = explicit_name.then(|| label.clone());
         let create_provider = if codex_create { "openai" } else { "anthropic" };
@@ -916,6 +1166,8 @@ impl BodyFactory<'_> {
         } else {
             None
         };
+        pin_guard.disarm();
+        computer_guard.env = None;
         Ok(BuiltRecord {
             record: vm,
             machine_id,
@@ -929,7 +1181,108 @@ impl BodyFactory<'_> {
             display_name: display,
             host_codex: host_codex_create,
             explicit_geo,
+            fresh_slot_dir: !slot_dir_existed,
         })
+    }
+
+    fn discard_built(&self, id: &str, built: &BuiltRecord) {
+        if !built.host_codex {
+            self.env.discard_computer(id, !built.fresh_slot_dir);
+        }
+        // Every create activated the id's registry row (`ensure_slot_for_provider`).
+        self.env
+            .release_slot(id, SlotLifecycle::provider_of(&built.record));
+    }
+}
+
+/// Rolls a create back once its record is built, until it is handed to the slot's queue job:
+/// on an error ([`Self::run`]) and when the create future is dropped at any await (`Drop`). No
+/// record, no PG row, no computer, no pinned copy, no exit, no active registry row is left, and
+/// the id is free again afterwards.
+struct CreateUndo<'a> {
+    lc: std::sync::Arc<SlotLifecycle>,
+    factory: &'a dyn RecordFactory,
+    built: &'a BuiltRecord,
+    reservation: Reservation<'a>,
+    /// `vms/<id>.json` may exist (this create holds the slot's queue, so it is its own).
+    wrote: bool,
+    /// The PG row may exist.
+    mirrored: bool,
+    armed: bool,
+}
+
+impl CreateUndo<'_> {
+    /// Everything but the PG row (synchronous, so `Drop` can run it).
+    fn undo_local(&self) {
+        let id = self.reservation.id.as_str();
+        if self.wrote {
+            let _ = std::fs::remove_file(self.lc.deps.store.record_path(id));
+        }
+        self.factory.discard(id, self.built);
+        if self.built.record.contains_key("computer_spec_snapshot") {
+            ComputerSpecStore::new(crate::identity::custom_spec::computer_specs_root(
+                &self.lc.deps.project_root,
+                &self.lc.deps.env,
+            ))
+            .unpin_slot(id);
+        }
+        self.lc.deps.exit.release_create(id);
+    }
+
+    /// The rollback of a step that failed.
+    async fn run(mut self) {
+        if self.mirrored {
+            if self
+                .lc
+                .deps
+                .mirror
+                .delete(&self.reservation.id)
+                .await
+                .is_err()
+            {
+                self.lc
+                    .mirror_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.mirrored = false;
+        }
+        self.undo_local();
+        self.armed = false;
+        self.reservation.release();
+    }
+
+    /// The record and the machine-id are written: the queue job owns the slot from here.
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.reservation.release();
+    }
+}
+
+impl Drop for CreateUndo<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.undo_local();
+        if !self.mirrored {
+            return;
+        }
+        // The PG delete is async: it runs on the runtime, and the id stays reserved until it
+        // is done, so a retry under the same id cannot have its fresh row deleted.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let lc = self.lc.clone();
+            let id = self.reservation.id.clone();
+            self.reservation.held = false;
+            rt.spawn(async move {
+                if lc.deps.mirror.delete(&id).await.is_err() {
+                    lc.mirror_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Ok(mut s) = lc.reserved.lock() {
+                    s.remove(&id);
+                }
+            });
+        }
     }
 }
 
@@ -1043,34 +1396,90 @@ impl SlotLifecycle {
             id: id.clone(),
             held: true,
         };
+        // The whole create runs on the slot's queue (Codex round 3 P1-4, round 4 P2-1): the
+        // job is queued first and holds the queue while this future builds the record (the
+        // computer, the pinned spec copy, the slot-code registry row), writes it and the
+        // machine-id, then runs the steps after them. A queue that refuses the job (an
+        // exclusive job owns the id), or a caller that goes away while it waits, refuses the
+        // create before anything is built: nothing is left to clean up. `build_with_cluster`
+        // never submits to this slot's queue itself (no deadlock).
+        let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<AfterWrite>();
+        let job = {
+            let this = self.clone();
+            let id2 = id.clone();
+            let exec = self.exec.clone();
+            tokio::spawn(async move {
+                let id3 = id2.clone();
+                exec.run(&id3, move || async move {
+                    let _ = in_tx.send(());
+                    // A dropped sender: the writes failed and were rolled back; the queue moves on.
+                    match go_rx.await {
+                        Ok(spec2) => Some(this.create_after_write(&id2, &spec2).await),
+                        Err(_) => None,
+                    }
+                })
+                .await
+            })
+        };
+        let slot_job_failed =
+            |e: &dyn std::fmt::Display| StepError::new(500, "slot_job_failed", &e.to_string());
+        if in_rx.await.is_err() {
+            reservation.release();
+            return Err(match job.await {
+                Ok(Err(e)) => slot_job_failed(&e),
+                Ok(Ok(_)) => slot_job_failed(&"slot job ended before the create"),
+                Err(e) => slot_job_failed(&e),
+            });
+        }
+        // A build that fails (or is cancelled) undoes its own steps (`PinGuard`,
+        // `ComputerGuard`); dropping `go_tx` lets the queued job end.
         let live = self.live_records();
         let built = factory
             .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
             .await?;
+        // From here every failure, and the caller dropping this future at any await, rolls the
+        // create back (round 4 P2-1): no record (nor its PG row), no computer, no exit, no
+        // pinned spec copy, no active registry row; the id is free again. Disarmed only when
+        // the record and the machine-id are written, right before the hand-over.
+        let mut undo = CreateUndo {
+            lc: self.clone(),
+            factory,
+            built: &built,
+            reservation,
+            wrote: false,
+            mirrored: false,
+            armed: true,
+        };
+        // `write` stores the record, then mirrors it: either may be done when it is cancelled.
+        undo.wrote = true;
+        undo.mirrored = true;
         if let Err(e) = self.write(&id, &built.record).await {
-            // Roll back: no record, no exit, id free again.
-            let _ = std::fs::remove_file(self.deps.store.record_path(&id));
-            self.deps.exit.release_create(&id);
-            reservation.release();
+            // The record write failed before the mirror was reached.
+            undo.mirrored = false;
+            undo.run().await;
             return Err(e);
         }
-        reservation.release();
-        drop(reservation);
         if let Some(mid) = &built.machine_id {
             let p = crate::naming::guest_machine_id_path(&self.deps.project_root, &id);
-            crate::protocols::write_guest_machine_id(&p, mid)
-                .map_err(|e| StepError::new(500, "machine_id_write_failed", &e.to_string()))?;
+            if let Err(e) = factory.write_machine_id(&p, mid) {
+                undo.run().await;
+                return Err(StepError::new(
+                    500,
+                    "machine_id_write_failed",
+                    &e.to_string(),
+                ));
+            }
         }
-        let this = self.clone();
-        let id2 = id.clone();
-        let spec2 = merge_spec(&spec, &built);
-        let r = self
-            .exec
-            .run(&id, move || async move {
-                this.create_after_write(&id2, &spec2).await
-            })
-            .await;
-        r.unwrap_or_else(|e| Err(StepError::new(500, "slot_job_failed", &e.to_string())))
+        undo.disarm();
+        // `create_after_write` answers 200 with `start_error` when only the boot failed.
+        let _ = go_tx.send(merge_spec(&spec, &built));
+        match job.await {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) => Err(slot_job_failed(&"slot job ended before the create")),
+            Ok(Err(e)) => Err(slot_job_failed(&e)),
+            Err(e) => Err(slot_job_failed(&e)),
+        }
     }
 
     async fn create_after_write(&self, id: &str, spec: &AfterWrite) -> Result<Done, StepError> {
@@ -1416,7 +1825,7 @@ fn merge_spec(spec: &CreateSpec, built: &BuiltRecord) -> AfterWrite {
 }
 
 #[cfg(test)]
-mod codex_lifecycle_tests {
+pub(crate) mod codex_lifecycle_tests {
     use super::*;
     use crate::env::SlotEnv;
     use crate::exit_control::{BootKind, ControlError, ExitAudit};
@@ -1434,12 +1843,14 @@ mod codex_lifecycle_tests {
     struct TestCreateEnv {
         providers: Mutex<Vec<String>>,
         probes: Mutex<Vec<JsObject>>,
+        specs_root: Option<std::path::PathBuf>,
     }
     impl TestCreateEnv {
         fn new() -> Self {
             Self {
                 providers: Mutex::new(Vec::new()),
                 probes: Mutex::new(Vec::new()),
+                specs_root: None,
             }
         }
     }
@@ -1498,15 +1909,28 @@ mod codex_lifecycle_tests {
         fn random(&self) -> &dyn MachineRandom {
             &SystemRandom
         }
+        fn computer_specs(&self) -> Option<ComputerSpecStore> {
+            self.specs_root.as_ref().map(ComputerSpecStore::new)
+        }
     }
 
-    struct StubRuntime {
-        ops: Mutex<Vec<String>>,
+    pub(crate) struct StubRuntime {
+        pub(crate) ops: Mutex<Vec<String>>,
+        /// `seed_fresh_home` fails (a reset step after the record write).
+        pub(crate) fail_seed: std::sync::atomic::AtomicBool,
+        /// `start_ready` fails (a reset's boot after the rebuild).
+        pub(crate) fail_start: std::sync::atomic::AtomicBool,
+        /// With `fail_start`: this record path becomes a directory, so writing the old record
+        /// back fails (no chmod: tests may run as root).
+        pub(crate) break_record_on_start: Mutex<Option<String>>,
     }
     impl StubRuntime {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 ops: Mutex::new(Vec::new()),
+                fail_seed: std::sync::atomic::AtomicBool::new(false),
+                fail_start: std::sync::atomic::AtomicBool::new(false),
+                break_record_on_start: Mutex::new(None),
             }
         }
     }
@@ -1517,7 +1941,22 @@ mod codex_lifecycle_tests {
             let mut rt = JsObject::new();
             rt.set("type", "host");
             rt.set("stopped", false);
+            let fail = self.fail_start.load(std::sync::atomic::Ordering::SeqCst);
+            if fail {
+                if let Some(path) = self.break_record_on_start.lock().unwrap().as_deref() {
+                    let _ = std::fs::remove_file(path);
+                    std::fs::create_dir_all(path).unwrap();
+                }
+            }
             Box::pin(async move {
+                if fail {
+                    return Boot {
+                        ok: false,
+                        code: Some("runtime_start_failed".into()),
+                        error: Some("boom".into()),
+                        ..Boot::default()
+                    };
+                }
                 Boot {
                     ok: true,
                     runtime: Some(rt),
@@ -1573,7 +2012,14 @@ mod codex_lifecycle_tests {
         fn seed_fresh_home<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
             let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
             self.ops.lock().unwrap().push(format!("seed:{id}"));
-            Box::pin(async { Ok(()) })
+            let fail = self.fail_seed.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(StepError::new(500, "seed_failed", "seed failed"))
+                } else {
+                    Ok(())
+                }
+            })
         }
         fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
             Ok(())
@@ -1586,8 +2032,8 @@ mod codex_lifecycle_tests {
         }
     }
 
-    struct StubExit {
-        store: Arc<VmStore>,
+    pub(crate) struct StubExit {
+        pub(crate) store: Arc<VmStore>,
     }
     impl ExitPort for StubExit {
         fn boot(
@@ -1649,7 +2095,7 @@ mod codex_lifecycle_tests {
         }
     }
 
-    struct NoopMirror;
+    pub(crate) struct NoopMirror;
     impl VmPgMirror for NoopMirror {
         fn upsert<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
@@ -1659,16 +2105,16 @@ mod codex_lifecycle_tests {
         }
     }
 
-    struct NoopEvents;
+    pub(crate) struct NoopEvents;
     impl LifecycleSink for NoopEvents {
         fn record_event(&self, _event: JsObject) {}
         fn credential_state_change(&self, _event: JsObject) {}
         fn credential_ended(&self, _event: JsObject) {}
     }
 
-    struct RecordingScheduler {
-        sticky_deleted: Mutex<Vec<(String, String)>>,
-        inactive: Mutex<Vec<(String, String)>>,
+    pub(crate) struct RecordingScheduler {
+        pub(crate) sticky_deleted: Mutex<Vec<(String, String)>>,
+        pub(crate) inactive: Mutex<Vec<(String, String)>>,
     }
     impl SchedulerPort for RecordingScheduler {
         fn unrest_node(&self, _node_key: &str) {}
@@ -1694,7 +2140,7 @@ mod codex_lifecycle_tests {
         }
     }
 
-    struct NoopWatchdog;
+    pub(crate) struct NoopWatchdog;
     impl WatchdogPort for NoopWatchdog {
         fn hold(&self, _vm_id: &str, _tag: &str) {}
         fn release(&self, _vm_id: &str, _tag: &str) {}
@@ -1704,7 +2150,7 @@ mod codex_lifecycle_tests {
         fn release_install_hold(&self, _vm_id: &str) {}
     }
 
-    struct StubCreds;
+    pub(crate) struct StubCreds;
     impl CredentialPort for StubCreds {
         fn has_schedulable_credential(&self, vm: &JsObject) -> bool {
             vm.get("codex")
@@ -1714,7 +2160,7 @@ mod codex_lifecycle_tests {
         fn invalidate_live_cache(&self) {}
     }
 
-    struct NoopPanel;
+    pub(crate) struct NoopPanel;
     impl PanelPort for NoopPanel {
         fn supplier_tag_remove(&self, _vm_id: &str) {}
         fn test_schedule_remove(&self, _vm_id: &str) {}
@@ -2497,6 +2943,532 @@ mod codex_lifecycle_tests {
                 .and_then(JsValue::as_str),
             Some(new_inst.trim())
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ------------------------------------------------------------ computer_source on create
+
+    async fn build_as(
+        env: &TestCreateEnv,
+        role: &str,
+        user: Option<&str>,
+        body: JsObject,
+    ) -> Result<BuiltRecord, StepError> {
+        let f = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: role.into(),
+                user_id: user.map(str::to_string),
+                ..Default::default()
+            },
+            env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        f.build("vm-a-07", 7, &[]).await
+    }
+
+    #[tokio::test]
+    async fn create_records_each_computer_source_and_keeps_builtin_unchanged() {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-slot-create-src-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let mut env = TestCreateEnv::new();
+        env.specs_root = Some(root.clone());
+        let store = ComputerSpecStore::new(&root);
+        let now = "2026-01-01T00:00:00.000Z";
+        let pc: &str =
+            include_str!("../../tests/fixtures/computer-corpus/pc_dmi_profiles.sample.json");
+        let mac: &str =
+            include_str!("../../tests/fixtures/computer-corpus/macos_machine_profiles.sample.json");
+        // User A fills in a spec; nothing is in the shared database yet.
+        let (spec, _) = store
+            .create_spec(
+                Some("u-a"),
+                &serde_json::json!({ "name": "Dell", "os": "windows", "hardware": {
+                    "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
+                    "cpu_model": "i5-13500", "ram_gb": 16 } }),
+                now,
+            )
+            .unwrap();
+        let id = |v: &serde_json::Value| v["id"].as_str().unwrap().to_string();
+        let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
+
+        // builtin (absent or explicit) writes none of the new keys and pins nothing.
+        let plain = build_as(&env, "user", Some("u-a"), JsObject::new())
+            .await
+            .unwrap();
+        let explicit = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new().with("computer_source", "builtin"),
+        )
+        .await
+        .unwrap();
+        for b in [&plain, &explicit] {
+            for k in [
+                "computer_source",
+                "computer_spec_id",
+                "computer_db_id",
+                "computer_spec_snapshot",
+            ] {
+                assert!(b.record.get(k).is_none(), "{k} on a builtin record");
+            }
+        }
+        // Same record shape (random machine draws and the slot counter aside).
+        let keys = |o: &JsObject| o.keys().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(keys(&plain.record), keys(&explicit.record));
+        assert!(!root.join("slots").exists());
+
+        // The shared database is empty: user_db is a clear 400, merged falls back to builtin and
+        // records that it did.
+        let e = build_as(
+            &env,
+            "user",
+            Some("u-b"),
+            JsObject::new()
+                .with("computer_source", "user_db")
+                .with("computer_os", "linux"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "computer_db_empty"));
+        let built = build_as(
+            &env,
+            "user",
+            Some("u-b"),
+            JsObject::new()
+                .with("computer_source", "merged_prefer_user")
+                .with("computer_os", "linux"),
+        )
+        .await
+        .unwrap();
+        let snap = built.record.get("computer_spec_snapshot").unwrap();
+        assert_eq!(snap.get("entries").and_then(JsValue::as_f64), Some(0.0));
+        assert!(snap.get("file").is_some_and(JsValue::is_null));
+
+        // A imports PC templates and B (another account) imports Mac templates: one database.
+        store
+            .import_database(Some("u-a"), &serde_json::json!({ "content": pc }), now)
+            .unwrap();
+        store
+            .import_database(Some("u-b"), &serde_json::json!({ "content": mac }), now)
+            .unwrap();
+
+        // custom_spec: B builds from A's spec; the spec's own system wins over the default.
+        let built = build_as(
+            &env,
+            "user",
+            Some("u-b"),
+            JsObject::new()
+                .with("computer_source", "custom_spec")
+                .with("computer_spec_id", id(&spec).as_str()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s(&built.record, "computer_source").as_deref(),
+            Some("custom_spec")
+        );
+        assert_eq!(s(&built.record, "computer_spec_id"), Some(id(&spec)));
+        assert_eq!(
+            s(&built.record, "target_computer_os").as_deref(),
+            Some("windows")
+        );
+        let snap = built.record.get("computer_spec_snapshot").unwrap();
+        assert_eq!(
+            snap.get("file").and_then(JsValue::as_str),
+            Some("spec.json")
+        );
+        assert!(root.join("slots/vm-a-07/spec.json").exists());
+        let probe = env.probes.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(s(&probe, "computer_source").as_deref(), Some("custom_spec"));
+        // A conflicting explicit system is refused.
+        let e = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new()
+                .with("computer_source", "custom_spec")
+                .with("computer_spec_id", id(&spec).as_str())
+                .with("computer_os", "macos"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "computer_os_mismatch"));
+
+        // user_db (and its shared_db alias) / merged_prefer_user against the shared database,
+        // with or without `computer_db_id: "shared"`.
+        let built = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new()
+                .with("computer_source", "shared_db")
+                .with("computer_os", "macos"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s(&built.record, "computer_source").as_deref(),
+            Some("user_db")
+        );
+        assert_eq!(
+            s(&built.record, "computer_db_id").as_deref(),
+            Some("shared")
+        );
+        let snap = built.record.get("computer_spec_snapshot").unwrap();
+        assert_eq!(
+            snap.get("corpus_mode").and_then(JsValue::as_str),
+            Some("replace")
+        );
+        assert_eq!(
+            snap.get("file").and_then(JsValue::as_str),
+            Some("macos-corpus.json")
+        );
+        assert!(
+            !root.join("slots/vm-a-07/spec.json").exists(),
+            "the previous pin is replaced"
+        );
+        let built = build_as(
+            &env,
+            "admin",
+            None,
+            JsObject::new()
+                .with("computer_source", "merged_prefer_user")
+                .with("computer_db_id", "shared")
+                .with("computer_os", "linux"),
+        )
+        .await
+        .unwrap();
+        let snap = built.record.get("computer_spec_snapshot").unwrap();
+        assert_eq!(
+            snap.get("corpus_mode").and_then(JsValue::as_str),
+            Some("merge_prefer_custom")
+        );
+        assert_eq!(
+            snap.get("file").and_then(JsValue::as_str),
+            Some("pc-corpus.json")
+        );
+        assert_eq!(snap.get("entries").and_then(JsValue::as_f64), Some(3.0));
+
+        // Validation and placement.
+        for (body, status, code) in [
+            (
+                JsObject::new().with("computer_source", "nope"),
+                400,
+                "invalid_computer_source",
+            ),
+            (
+                JsObject::new().with("computer_source", 1.0),
+                400,
+                "invalid_computer_source",
+            ),
+            (
+                JsObject::new().with("computer_source", "custom_spec"),
+                400,
+                "computer_spec_required",
+            ),
+            (
+                JsObject::new()
+                    .with("computer_source", "user_db")
+                    .with("computer_db_id", "../x"),
+                404,
+                "not_found",
+            ),
+            (
+                JsObject::new()
+                    .with("computer_source", "custom_spec")
+                    .with("computer_spec_id", "../../x"),
+                404,
+                "not_found",
+            ),
+        ] {
+            let e = build_as(&env, "user", Some("u-a"), body).await.unwrap_err();
+            assert_eq!((e.status, e.code.as_str()), (status, code));
+        }
+        let e = build_as(
+            &env,
+            "admin",
+            None,
+            JsObject::new()
+                .with("computer_source", "user_db")
+                .with("computer_os", "linux")
+                .with("node_id", "node-2"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "remote_unsupported"));
+        let e = build_as(
+            &env,
+            "admin",
+            None,
+            JsObject::new()
+                .with("platform", "openai")
+                .with("runtime_type", "docker")
+                .with("computer_source", "user_db"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, "computer_source_unsupported");
+        // A host without the store refuses instead of building a builtin computer.
+        let bare = TestCreateEnv::new();
+        let e = build_as(
+            &bare,
+            "user",
+            Some("u-a"),
+            JsObject::new()
+                .with("computer_source", "custom_spec")
+                .with("computer_spec_id", id(&spec).as_str()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str()),
+            (503, "computer_source_unavailable")
+        );
+        // Emptying the database leaves the pinned copy of the slot (last built: pc) alone.
+        store.clear_database(Some("u-a"), "all", now).unwrap();
+        assert!(root.join("slots/vm-a-07/pc-corpus.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn restart_clears_stopped_schedule_off_preserves_manual_off_and_enforces_credentials() {
+        use crate::schedule_state::{apply_schedule_off, apply_unschedulable};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-restart-sched-{}",
+            super::super::power::uuid_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let (lc, _rt, _sched) = make_lifecycle(&tmp);
+        let now = 1_700_000_000_000_i64;
+
+        let seed_slot = |id: &str, status: &str, has_cred: bool| {
+            let mut rec = JsObject::new();
+            rec.set("id", id);
+            rec.set("platform", "openai");
+            rec.set("runtime_type", "host");
+            rec.set("status", status);
+            rec.set("schedulable", true);
+            rec.set("schedule_manual", false);
+            rec.set("schedule_disabled_reason", JsValue::Null);
+            let mut codex = JsObject::new();
+            codex.set("has_access", has_cred);
+            rec.set("codex", codex);
+            let mut runtime = JsObject::new();
+            runtime.set("stopped", status == "stopped");
+            rec.set("runtime", runtime);
+            rec
+        };
+
+        // Case A: running + schedulable slot restarted via restart_route stays running & schedulable.
+        let id_a = "vm-restart-a";
+        lc.deps
+            .store
+            .write(id_a, &seed_slot(id_a, "running", true))
+            .unwrap();
+        let res_a = lc
+            .execute(
+                id_a,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case A");
+        let vm_a = res_a.vm.expect("vm_a");
+        assert_eq!(
+            vm_a.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_a.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert_ne!(vm_a.get("schedule_off"), Some(&JsValue::Bool(true)));
+        assert!(vm_a.get("schedule_off_reason").is_none());
+        assert_eq!(vm_a.get("schedule_manual"), Some(&JsValue::Bool(false)));
+        assert_eq!(vm_a.get("schedule_disabled_reason"), Some(&JsValue::Null));
+
+        // Case B1: slot manually turned off with explicit reason (`manual`) preserves manual off across restart.
+        let id_b1 = "vm-restart-b-manual";
+        let mut rec_b1 = seed_slot(id_b1, "running", true);
+        apply_schedule_off(&mut rec_b1, true, Some("manual"), now, true);
+        lc.deps.store.write(id_b1, &rec_b1).unwrap();
+        let res_b1 = lc
+            .execute(
+                id_b1,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case B1");
+        let vm_b1 = res_b1.vm.expect("vm_b1");
+        assert_eq!(
+            vm_b1.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_b1.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert_eq!(vm_b1.get("schedule_off"), Some(&JsValue::Bool(true)));
+        assert_eq!(
+            vm_b1.get("schedule_off_reason").and_then(JsValue::as_str),
+            Some("manual")
+        );
+        assert_eq!(
+            vm_b1
+                .get("schedule_disabled_reason")
+                .and_then(JsValue::as_str),
+            Some("manual")
+        );
+
+        // Case B2: slot manually turned off via default panel toggle (no reason -> `disabled`) preserves off across restart.
+        let id_b2 = "vm-restart-b-disabled";
+        let mut rec_b2 = seed_slot(id_b2, "running", true);
+        apply_schedule_off(&mut rec_b2, true, None, now, true);
+        lc.deps.store.write(id_b2, &rec_b2).unwrap();
+        let res_b2 = lc
+            .execute(
+                id_b2,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case B2");
+        let vm_b2 = res_b2.vm.expect("vm_b2");
+        assert_eq!(
+            vm_b2.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_b2.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert_eq!(vm_b2.get("schedule_off"), Some(&JsValue::Bool(true)));
+        assert!(vm_b2.get("schedule_off_reason").is_none());
+        assert_eq!(
+            vm_b2
+                .get("schedule_disabled_reason")
+                .and_then(JsValue::as_str),
+            Some("disabled")
+        );
+
+        // Case C1: stopped slot (`schedule_off_reason = "stopped"`) becomes schedulable on both Start and Restart.
+        let id_c1_start = "vm-restart-c1-start";
+        let mut rec_c1_start = seed_slot(id_c1_start, "stopped", true);
+        apply_schedule_off(&mut rec_c1_start, true, Some("stopped"), now, true);
+        lc.deps.store.write(id_c1_start, &rec_c1_start).unwrap();
+        let vm_c1_start = lc
+            .execute(
+                id_c1_start,
+                SlotCmd::Start {
+                    by: StartBy::Start,
+                    bind_subscription: false,
+                    actor: "admin".into(),
+                },
+            )
+            .await
+            .expect("start Case C1")
+            .vm
+            .expect("vm_c1_start");
+        assert_eq!(
+            vm_c1_start.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c1_start.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert!(vm_c1_start.get("schedule_off").is_none());
+        assert_eq!(
+            vm_c1_start.get("schedule_disabled_reason"),
+            Some(&JsValue::Null)
+        );
+
+        let id_c1_restart = "vm-restart-c1-restart";
+        let mut rec_c1_restart = seed_slot(id_c1_restart, "stopped", true);
+        apply_schedule_off(&mut rec_c1_restart, true, Some("stopped"), now, true);
+        lc.deps.store.write(id_c1_restart, &rec_c1_restart).unwrap();
+        let vm_c1_restart = lc
+            .execute(
+                id_c1_restart,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case C1")
+            .vm
+            .expect("vm_c1_restart");
+        assert_eq!(
+            vm_c1_restart.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c1_restart.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert!(vm_c1_restart.get("schedule_off").is_none());
+        assert_eq!(
+            vm_c1_restart.get("schedule_disabled_reason"),
+            Some(&JsValue::Null)
+        );
+
+        // Case C2: stopped slot without credentials stays unschedulable (`no_credential`) after restart.
+        let id_c2 = "vm-restart-c2-nocred";
+        let mut rec_c2 = seed_slot(id_c2, "stopped", false);
+        apply_schedule_off(&mut rec_c2, true, Some("stopped"), now, true);
+        lc.deps.store.write(id_c2, &rec_c2).unwrap();
+        let vm_c2 = lc
+            .execute(
+                id_c2,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case C2")
+            .vm
+            .expect("vm_c2");
+        assert_eq!(
+            vm_c2.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c2.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert!(vm_c2.get("schedule_off").is_none());
+        assert_eq!(
+            vm_c2
+                .get("unschedulable")
+                .and_then(|u| u.get("reason"))
+                .and_then(JsValue::as_str),
+            Some("no_credential")
+        );
+        assert_eq!(
+            vm_c2
+                .get("schedule_disabled_reason")
+                .and_then(JsValue::as_str),
+            Some("no_credential")
+        );
+
+        // Case C3: slot with `unschedulable.reason = "runtime_start_failed"` and credentials recovers cleanly on restart.
+        let id_c3 = "vm-restart-c3-start-failed";
+        let mut rec_c3 = seed_slot(id_c3, "stopped", true);
+        apply_unschedulable(&mut rec_c3, "runtime_start_failed", None, now).unwrap();
+        lc.deps.store.write(id_c3, &rec_c3).unwrap();
+        let vm_c3 = lc
+            .execute(
+                id_c3,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case C3")
+            .vm
+            .expect("vm_c3");
+        assert_eq!(
+            vm_c3.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c3.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert!(vm_c3.get("unschedulable").is_none());
+        assert_eq!(vm_c3.get("schedule_disabled_reason"), Some(&JsValue::Null));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

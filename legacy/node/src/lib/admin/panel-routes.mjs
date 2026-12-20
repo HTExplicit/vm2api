@@ -2,6 +2,7 @@
  * /admin and /api/panel routes. Login / logout / me and { ok, data }
  * envelopes are unchanged; slot start/reload go through startSlotReady.
  */
+import { supportsLegacyKeyPolicy } from './api-keys.mjs'
 import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
 import { formatNodeKey, validateCredentialHealthRoutingPatch } from '../scheduler/scheduler-runtime.mjs'
 import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
@@ -1409,7 +1410,8 @@ export function createPanelHandler(ctx) {
   const routingConfigPath = ctx.routingConfigPath
   const stickyRouter = ctx.stickyRouter
   const accountQuota = ctx.accountQuota
-  const quotaFeed = createQuotaFeed(() => getCacheRuntime()?.dashboard?.invalidateNamespace('panel-vms'))
+  // Quota windows reach the panel over the pool stream; the list only needs a background refresh.
+  const quotaFeed = createQuotaFeed(() => getCacheRuntime()?.dashboard?.markNamespaceStale?.('panel-vms'))
   // `onWindowUpdate` is a single-slot callback assignment, not an event subscription: the last
   // `createPanelHandler` to run wins. Production builds exactly one handler (`src/server.mjs`),
   // so this stays a 1:1 binding; tests that build several handlers share one store and therefore
@@ -4216,6 +4218,9 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && p === '/api/panel/api-keys') {
         const body = await readBody(req, API_KEY_BODY_MAX).catch(() => ({}))
+        if (!supportsLegacyKeyPolicy(body)) {
+          return json(res, 400, { ok: false, error: { code: 'unsupported_key_mode', message: '图片专用密钥需要原生网关' } })
+        }
         const ident = panelIdentity(req)
         if (ident.role !== 'admin' && normalizeGroupType(body?.group_type) === 'gemini') {
           return json(res, 403, {
@@ -4423,6 +4428,9 @@ export function createPanelHandler(ctx) {
         const id = p.split('/').pop()
         if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
         const body = await readBody(req, API_KEY_BODY_MAX).catch(() => ({}))
+        if (!supportsLegacyKeyPolicy(body)) {
+          return json(res, 400, { ok: false, error: { code: 'unsupported_key_mode', message: '图片专用密钥需要原生网关' } })
+        }
         const ident = panelIdentity(req)
         const currentRec =
           typeof apiKeyStore.getByIdAsync === 'function' ? await apiKeyStore.getByIdAsync(id) : apiKeyStore.getById(id)
@@ -5082,9 +5090,9 @@ export function createPanelHandler(ctx) {
           status_code: listed.status_code || (/^\d+$/.test(legacyStatus || '') ? legacyStatus : null),
           errors_only: listed.errors_only || legacyStatus === 'error',
         }
-        const exported =
-          (await readUsage('view', 'exportRows', [filters])) ||
-          new UsageLogsView(getDb(), { mutedErrorClasses: requestLog?.mutedErrorClasses }).exportRows(filters)
+        const view = new UsageLogsView(getDb(), { mutedErrorClasses: requestLog?.mutedErrorClasses })
+        const exportFilters = await view.withSessionMappings(filters)
+        const exported = (await readUsage('view', 'exportRows', [exportFilters])) || view.exportRows(exportFilters)
         const { items, total, capped } = exported
         const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')
         const body = format === 'csv' ? logsToCsv(items) : logsToJsonl(items)
@@ -5342,7 +5350,7 @@ export function createPanelHandler(ctx) {
             return panel.ok(
               useNativePgView() && typeof view.summaryAsync === 'function'
                 ? await view.summaryAsync(filters)
-                : await readView('summary', filters),
+                : await readView('summary', await view.withSessionMappings(filters)),
             )
           },
           { ttlMs: 15_000, bypass },

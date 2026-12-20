@@ -4,6 +4,7 @@ import { UPGRADE_COMMAND } from '@/config/repo'
 import { ArrowUpCircle, Copy, ExternalLink, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiError, api, isApiError } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -17,9 +18,6 @@ import {
   type ReleaseStatus,
 } from '@/features/settings/queries'
 
-async function copyText(text: string) {
-  await navigator.clipboard.writeText(text)
-}
 
 // How long a failing version poll still counts as "the control plane is restarting" during an in-panel upgrade.
 const UPGRADE_RESTART_GRACE_MS = 5 * 60 * 1000
@@ -139,7 +137,7 @@ export function AboutPane() {
   return (
     <div className='space-y-3'>
       <Card>
-        <CardHeader className='flex flex-row items-center justify-between space-y-0'>
+        <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0'>
           <CardTitle>版本</CardTitle>
           <Button
             size='sm'
@@ -267,7 +265,8 @@ export function AboutPane() {
               className='inline-flex items-center gap-1 text-sm text-primary hover:underline'
             >
               GitHub Release
-              <ExternalLink className='size-3.5' />
+              <span className='sr-only'>（在新标签页打开）</span>
+              <ExternalLink className='size-3.5' aria-hidden='true' />
             </a>
           ) : null}
         </CardContent>
@@ -290,14 +289,14 @@ export function AboutPane() {
             <Button
               size='sm'
               variant='outline'
-              onClick={() => {
+              onClick={async () => {
                 const command = data?.upgrade_command || UPGRADE_COMMAND
-                copyText(command)
-                  .then(() => toast.success('已复制'))
-                  .catch(() => toast.error('复制失败'))
+                const ok = await copyText(command)
+                if (ok) toast.success('已复制')
+                else toast.error('复制失败')
               }}
             >
-              <Copy />
+              <Copy aria-hidden='true' />
               复制命令
             </Button>
             <Button

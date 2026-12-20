@@ -21,8 +21,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 /// Default Interactions API base URL (official Google AI Ultra plan partner endpoint).
@@ -92,8 +90,6 @@ const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
     "accept-encoding",
 ];
 
-static INTERACTION_ID_SEQ: AtomicU64 = AtomicU64::new(1);
-
 static DAILY_MESSAGE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)reached today's .*? limit").unwrap());
 static PER_DAY_MESSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -124,6 +120,14 @@ pub struct GoogleAiPlanModelSpec {
 }
 
 pub const GOOGLE_AI_PLAN_MODELS: &[GoogleAiPlanModelSpec] = &[
+    GoogleAiPlanModelSpec {
+        id: "gemini-helium",
+        display_name: "Gemini Helium",
+        context_window: 1_048_576,
+        max_tokens: 65_536,
+        thinking_levels: &["minimal", "low", "medium", "high", "xhigh"],
+        input_modalities: &["text", "image"],
+    },
     GoogleAiPlanModelSpec {
         id: "gemini-4-hydrogen",
         display_name: "Gemini 4 Hydrogen",
@@ -173,6 +177,11 @@ pub fn resolve_google_ai_plan_model(
         .or_else(|| trimmed.strip_prefix("google-ai-plan/"))
         .unwrap_or(trimmed);
     let lower = without_prefix.to_ascii_lowercase();
+    let lower = lower
+        .strip_prefix("gemini-4-helium")
+        .filter(|rest| rest.is_empty() || rest.starts_with('-'))
+        .map(|rest| format!("gemini-helium{rest}"))
+        .unwrap_or(lower);
 
     // Direct match first.
     if let Some(spec) = GOOGLE_AI_PLAN_MODELS.iter().find(|m| m.id == lower) {
@@ -966,7 +975,7 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             .unwrap_or_else(|| draft.effective_model());
         let (spec, implied_effort) = resolve_google_ai_plan_model(raw_model).ok_or_else(|| {
             BuildError::InvalidDraft(format!(
-                "{raw_model} is not available on the Google AI Ultra plan. Supported models: gemini-4-hydrogen, gemini-4-neon, gemini-4-carbon, gemini-3.5-flash-lite"
+                "{raw_model} is not available on the Google AI Ultra plan. Supported models: gemini-helium, gemini-4-hydrogen, gemini-4-neon, gemini-4-carbon, gemini-3.5-flash-lite"
             ))
         })?;
 
@@ -1602,6 +1611,7 @@ enum OpenStepState {
 /// Fails closed in `finish()` if the stream closes before receiving `interaction.completed`.
 #[derive(Debug)]
 pub struct GoogleInteractionsUpstreamEventDecoder {
+    ids: gateway_proto::wire::ResponseIds,
     model: String,
     account_id: Option<CompactString>,
     message_started: bool,
@@ -1614,6 +1624,7 @@ pub struct GoogleInteractionsUpstreamEventDecoder {
 impl GoogleInteractionsUpstreamEventDecoder {
     pub fn new(model: impl Into<String>) -> Self {
         Self {
+            ids: Default::default(),
             model: model.into(),
             account_id: None,
             message_started: false,
@@ -1641,11 +1652,9 @@ impl GoogleInteractionsUpstreamEventDecoder {
             return;
         }
         self.message_started = true;
-        let msg_id = interaction_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(generate_interaction_message_id);
+        let msg_id = self
+            .ids
+            .resolve(interaction_id.unwrap_or_default(), "msg_gap_", 0);
         out.push(FlatStreamEvent::MessageStart {
             message_id: msg_id,
             model: self.model.clone(),
@@ -1819,12 +1828,8 @@ impl GoogleInteractionsUpstreamEventDecoder {
                     "function_call" => {
                         let block_index = self.next_block_index;
                         self.next_block_index += 1;
-                        let call_id = step
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("call_{step_index}_{block_index}"));
+                        let raw_id = step.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let call_id = self.ids.resolve(raw_id, "call_", block_index as usize);
                         let name = step
                             .get("name")
                             .and_then(Value::as_str)
@@ -2071,14 +2076,6 @@ impl GoogleInteractionsUpstreamEventDecoder {
         }));
         Ok(())
     }
-}
-
-fn generate_interaction_message_id() -> String {
-    let seq = INTERACTION_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    format!("msg_gap_{nanos:x}_{seq}")
 }
 
 // ============================================================================
@@ -2484,6 +2481,37 @@ mod tests {
         );
 
         assert!(resolve_google_ai_plan_model("gemini-2.5-pro").is_none());
+
+        for (raw, expected_eff) in [
+            ("gemini-helium", None),
+            ("gemini-Helium", None),
+            ("gemini-4-helium", None),
+            ("gemini-4-Helium", None),
+            ("models/gemini-4-Helium", None),
+            ("google-ai-plan/gemini-4-helium-high", Some("high")),
+            ("gemini-4-Helium-thinking-xhigh", Some("xhigh")),
+            ("gemini-helium-minimal", Some("minimal")),
+        ] {
+            let (helium, eff) = resolve_google_ai_plan_model(raw).expect(raw);
+            assert_eq!(helium.id, "gemini-helium");
+            assert_eq!(eff, expected_eff);
+            assert_eq!(
+                clamp_google_ai_plan_thinking_level(helium, Some("off")),
+                "minimal"
+            );
+            assert_eq!(
+                clamp_google_ai_plan_thinking_level(helium, Some("minimal")),
+                "minimal"
+            );
+            assert_eq!(
+                clamp_google_ai_plan_thinking_level(helium, Some("xhigh")),
+                "xhigh"
+            );
+            assert_eq!(
+                clamp_google_ai_plan_thinking_level(helium, Some("max")),
+                "xhigh"
+            );
+        }
     }
 
     #[test]

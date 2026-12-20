@@ -9,6 +9,7 @@
 
 use compact_str::CompactString;
 use parking_lot::Mutex;
+use scheduler_proto::codex_quota::{FutureClamp, incoming_wins, quota_account};
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
     NodeQuotaOverride, NodeTelemetryUpdate, RestrictReason, ScopedSessionKey, TelemetrySource,
@@ -119,6 +120,7 @@ pub struct AtomicNodeFast {
     pub quota_5h_bps: AtomicU32,
     pub quota_7d_bps: AtomicU32,
     pub quota_fable_7d_bps: AtomicU32,
+    pub quota_reset_5h_at_ms: AtomicU64,
     pub quota_reset_7d_at_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
@@ -146,6 +148,7 @@ impl Default for AtomicNodeFast {
             quota_5h_bps: AtomicU32::new(0),
             quota_7d_bps: AtomicU32::new(0),
             quota_fable_7d_bps: AtomicU32::new(0),
+            quota_reset_5h_at_ms: AtomicU64::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
@@ -264,11 +267,34 @@ impl AtomicNodeFast {
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
             recent_rpm: self.rpm_count.load(Ordering::Acquire),
             max_rpm: cap.max_rpm.unwrap_or(0),
-            quota_util_5h_pct: (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0,
-            quota_util_7d_pct: (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0,
-            soonest_reset_at_ms: match self.soonest_reset_at_ms.load(Ordering::Acquire) {
-                0 => None,
-                ts => Some(ts),
+            quota_util_5h_pct: {
+                let reset_5h = self.quota_reset_5h_at_ms.load(Ordering::Acquire);
+                if reset_5h > 0 && reset_5h <= now_ms {
+                    0.0
+                } else {
+                    (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0
+                }
+            },
+            quota_util_7d_pct: {
+                let reset_7d = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
+                if reset_7d > 0 && reset_7d <= now_ms {
+                    0.0
+                } else {
+                    (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0
+                }
+            },
+            soonest_reset_at_ms: {
+                let stored_soonest = self.soonest_reset_at_ms.load(Ordering::Acquire);
+                if stored_soonest > now_ms {
+                    Some(stored_soonest)
+                } else {
+                    let reset_5h = self.quota_reset_5h_at_ms.load(Ordering::Acquire);
+                    let reset_7d = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
+                    [reset_5h, reset_7d]
+                        .into_iter()
+                        .filter(|&ts| ts > now_ms)
+                        .min()
+                }
             },
             sink_seq: effective_sink_seq_at(
                 self.sink_seq.load(Ordering::Acquire),
@@ -301,6 +327,11 @@ pub struct NodeMutable {
     /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
     /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
     pub dataplane_locked_unschedulable: bool,
+    /// Repeated writes of the same reason must invalidate an in-flight success verdict.
+    pub credential_lock_generation: u64,
+    /// An operator stop can precede or follow a concurrent inference rejection.
+    /// Keep its reason independently while the data plane owns the displayed lock.
+    pub gemini_operator_stop: Option<CompactString>,
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
@@ -308,8 +339,24 @@ pub struct NodeMutable {
     pub quota_fable_util_7d_pct: f32,
     pub quota_reset_5h_at_ms: Option<u64>,
     pub quota_reset_7d_at_ms: Option<u64>,
+    pub quota_reset_fable_7d_at_ms: Option<u64>,
+    /// Bounded fallback expiry for a rejected 5h/7d/7d_oi reading that lacked a real upstream
+    /// window reset timestamp (#4590). Never replaces a real future `quota_reset_*_at_ms`.
+    pub quota_5h_fallback_expires_at_ms: Option<u64>,
+    pub quota_7d_fallback_expires_at_ms: Option<u64>,
+    pub quota_fable_7d_fallback_expires_at_ms: Option<u64>,
     pub quota_sample_account: Option<CompactString>,
     pub quota_samples: [Option<QuotaSample>; 2],
+    /// Sample time of the 5h / 7d / credits reading installed for `quota_sample_account`: a
+    /// traffic reading's ingress time or an official reading's upstream sample time. An official
+    /// reading sampled before it does not replace that field.
+    pub quota_reading_sampled_ms: [Option<u64>; 5],
+    /// The last future sample time clamped per field (`codex_quota::FutureClamp`): the same
+    /// skewed reading re-sent keeps the time it got the first time.
+    pub quota_future_clamps: [Option<FutureClamp>; 5],
+    /// Whether the field's `quota_reading_sampled_ms` came from a passive traffic frame this node
+    /// observed itself (a persisted seed does not replace it on a tie).
+    pub quota_reading_passive: [bool; 5],
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub daily_sessions_used: u32,
@@ -333,6 +380,9 @@ pub struct NodeMutable {
     pub model_allowlist_live_authoritative: bool,
     pub model_group_quotas: BTreeMap<CompactString, ModelGroupQuotaTelemetry>,
     pub dataplane_reported_model_group_quotas: bool,
+    pub dataplane_reported_quota_5h: bool,
+    pub dataplane_reported_quota_7d: bool,
+    pub dataplane_reported_quota_fable: bool,
     pub has_spendable_credits_live: Option<bool>,
     pub codex_credits_expires_at_ms: Option<u64>,
     pub codex_credits_balance: Option<CompactString>,
@@ -364,6 +414,9 @@ pub struct NodeMutable {
     pub rpm_ring: VecDeque<u64>,
     /// Bounded top-4 most recent distinct sticky sessions on this node (for O(1) idle-first check).
     pub recent_sessions: SmallVec<[RecentStickSlot; 4]>,
+    /// Bounded per-node read-only index of recently served OpenAI (`codex_vm`) conversations
+    /// (`session_id -> held_until_ms`), avoiding O(|session_sticks|) scans in `live_snapshot()`.
+    pub codex_recent_sessions: HashMap<CompactString, u64>,
 
     // Health / cooldown / sink state
     pub sink_seq: u64,
@@ -381,6 +434,8 @@ pub struct NodeMutable {
     /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
     pub anti_avalanche_soft_sinks: u32,
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
+    /// Checked only for audio, independent of node health and rate-limit probes.
+    pub codex_audio_unsupported_until: HashMap<CompactString, u64>,
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
@@ -399,6 +454,13 @@ pub struct NodeMutable {
     /// `None` inside the original 30s window.
     pub transient_ban_wait: Option<&'static str>,
 }
+
+/// Idle conversation retention window for OpenAI (`codex_vm`) session occupancy visibility
+/// (matches `sessions.idle_min = 5` on the VM panel). Strictly read-only observability: does not
+/// alter admission or `unbound_idle_first_window_seconds` routing behavior.
+pub const CODEX_RECENT_SESSION_WINDOW_MS: u64 = 5 * 60 * 1_000;
+/// Cap on per-node retained OpenAI recent session entries for observability.
+const CODEX_RECENT_SESSION_MAX_ENTRIES: usize = 256;
 
 /// Fixed transient ban for Timeout / Server5xx (ted, design §13.2: "ban 30秒").
 pub const TRANSIENT_BAN_MS: u64 = 30_000;
@@ -437,6 +499,8 @@ impl Default for NodeMutable {
             schedulable: true,
             unschedulable_reason: None,
             dataplane_locked_unschedulable: false,
+            credential_lock_generation: 0,
+            gemini_operator_stop: None,
             active_hours_ok: true,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
@@ -444,8 +508,15 @@ impl Default for NodeMutable {
             quota_fable_util_7d_pct: 0.0,
             quota_reset_5h_at_ms: None,
             quota_reset_7d_at_ms: None,
+            quota_reset_fable_7d_at_ms: None,
+            quota_5h_fallback_expires_at_ms: None,
+            quota_7d_fallback_expires_at_ms: None,
+            quota_fable_7d_fallback_expires_at_ms: None,
             quota_sample_account: None,
             quota_samples: [None; 2],
+            quota_reading_sampled_ms: [None; 5],
+            quota_future_clamps: [None; 5],
+            quota_reading_passive: [false; 5],
             host_memory_pressure: false,
             new_sessions_blocked: false,
             daily_sessions_used: 0,
@@ -465,6 +536,9 @@ impl Default for NodeMutable {
             model_allowlist_live_authoritative: false,
             model_group_quotas: BTreeMap::new(),
             dataplane_reported_model_group_quotas: false,
+            dataplane_reported_quota_5h: false,
+            dataplane_reported_quota_7d: false,
+            dataplane_reported_quota_fable: false,
             has_spendable_credits_live: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
@@ -488,6 +562,7 @@ impl Default for NodeMutable {
             held_seats: HashMap::new(),
             rpm_ring: VecDeque::new(),
             recent_sessions: SmallVec::new(),
+            codex_recent_sessions: HashMap::new(),
             sink_seq: 0,
             sink_is_rate_limit: false,
             sink_expires_at_ms: 0,
@@ -499,6 +574,7 @@ impl Default for NodeMutable {
             consecutive_failures: 0,
             anti_avalanche_soft_sinks: 0,
             model_cooldowns: HashMap::new(),
+            codex_audio_unsupported_until: HashMap::new(),
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
             last_probe_at_ms: 0,
@@ -513,6 +589,33 @@ impl Default for NodeMutable {
 }
 
 impl NodeMutable {
+    pub(crate) fn audio_unsupported(&self, model: &str, now_ms: u64) -> bool {
+        self.codex_audio_unsupported_until
+            .get(model)
+            .is_some_and(|until| *until > now_ms)
+    }
+
+    /// Clearing a credential restriction must leave a separate operator stop in force.
+    pub(crate) fn clear_credential_lock(&mut self) {
+        self.dataplane_locked_unschedulable = false;
+        self.schedulable = self.gemini_operator_stop.is_none();
+        self.unschedulable_reason = self.gemini_operator_stop.clone();
+    }
+
+    /// Only telemetry latches observed before the verdict can recover on success.
+    pub(crate) fn recover_gemini_inference_lock(&mut self, generation: u64) {
+        if self.credential_lock_generation == generation
+            && self.dataplane_locked_unschedulable
+            && !self.permanent_unschedulable
+            && matches!(
+                self.unschedulable_reason.as_deref(),
+                Some("auth_dead" | "auth_error")
+            )
+        {
+            self.clear_credential_lock();
+        }
+    }
+
     /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
     pub fn apply_transient_ban(&mut self, cause: TransientBanCause, now_ms: u64) {
         self.transient_ban_until_ms = now_ms.saturating_add(TRANSIENT_BAN_MS).max(1);
@@ -665,6 +768,9 @@ impl NodeMutable {
             || self.active_hours_window_live.is_some()
             || self.transient_ban_until_ms != 0
             || self.has_spendable_credits_live == Some(true)
+            || self.quota_5h_fallback_expires_at_ms.is_some()
+            || self.quota_7d_fallback_expires_at_ms.is_some()
+            || self.quota_fable_7d_fallback_expires_at_ms.is_some()
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -725,6 +831,8 @@ impl NodeMutable {
             (self.quota_fable_util_7d_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
             Ordering::Release,
         );
+        fast.quota_reset_5h_at_ms
+            .store(self.quota_reset_5h_at_ms.unwrap_or(0), Ordering::Release);
         fast.quota_reset_7d_at_ms
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
@@ -820,6 +928,47 @@ impl NodeMutable {
             fast.last_recent_session_ms
                 .store(max_recent, Ordering::Release);
         }
+        self.codex_recent_sessions.remove(session_id);
+    }
+
+    pub fn record_codex_recent_session(
+        &mut self,
+        session_id: &str,
+        held_until_ms: u64,
+        now_ms: u64,
+    ) {
+        let session_id = session_id.trim();
+        if session_id.is_empty() || held_until_ms <= now_ms {
+            return;
+        }
+        if self.codex_recent_sessions.len() >= 32 {
+            self.codex_recent_sessions
+                .retain(|_, until| *until > now_ms);
+        }
+        if let Some(prev) = self.codex_recent_sessions.get_mut(session_id) {
+            *prev = (*prev).max(held_until_ms);
+            return;
+        }
+        if self.codex_recent_sessions.len() >= CODEX_RECENT_SESSION_MAX_ENTRIES {
+            if let Some(oldest_key) = self
+                .codex_recent_sessions
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| k.clone())
+            {
+                self.codex_recent_sessions.remove(&oldest_key);
+            }
+        }
+        self.codex_recent_sessions
+            .insert(CompactString::from(session_id), held_until_ms);
+    }
+
+    pub fn remove_codex_recent_session(&mut self, session_id: &str) {
+        self.codex_recent_sessions.remove(session_id);
+    }
+
+    pub fn clear_codex_recent_sessions(&mut self) {
+        self.codex_recent_sessions.clear();
     }
 
     pub fn apply_telemetry(&mut self, upd: &NodeTelemetryUpdate) -> bool {
@@ -846,6 +995,34 @@ impl NodeMutable {
         let prev_eff_sched = self.effective_schedulable();
         let prev_eff_lic = self.effective_crag_license_ok();
 
+        if source != TelemetrySource::DataPlane && upd.node_key.starts_with("gemini_env:") {
+            if upd.schedulable == Some(true) {
+                self.gemini_operator_stop = None;
+            } else if upd.schedulable == Some(false) {
+                let reason = upd
+                    .unschedulable_reason
+                    .as_ref()
+                    .and_then(|r| r.as_deref())
+                    .unwrap_or("schedulable_false");
+                if matches!(
+                    reason,
+                    "manual_off"
+                        | "manual_disabled"
+                        | "schedulable_false"
+                        | "disabled"
+                        | "account_suspended"
+                        | "account_tos_disabled"
+                ) || reason.contains("ban")
+                {
+                    self.gemini_operator_stop = Some(reason.into());
+                }
+            }
+        }
+
+        // A telemetry refresh cannot replace an explicit Reauth with a recoverable latch.
+        let reauth_locked = self.dataplane_locked_unschedulable
+            && self.unschedulable_reason.as_deref() == Some("reauth_required")
+            && upd.node_key.starts_with("gemini_env:");
         if control_plane_only {
             // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
             // set the hard-unschedulable lock. A ControlPlane-written auth reason such as
@@ -866,7 +1043,7 @@ impl NodeMutable {
                     self.unschedulable_reason = reason.clone();
                 }
             }
-        } else {
+        } else if !reauth_locked {
             if let Some(v) = upd.schedulable {
                 if v && !self.schedulable {
                     became_freer = true;
@@ -885,6 +1062,11 @@ impl NodeMutable {
                     self.dataplane_locked_unschedulable = false;
                 }
             }
+            if self.dataplane_locked_unschedulable
+                && (upd.schedulable == Some(false) || upd.unschedulable_reason.is_some())
+            {
+                self.credential_lock_generation = self.credential_lock_generation.wrapping_add(1);
+            }
         }
 
         if let Some(v) = upd.active_hours_ok {
@@ -893,34 +1075,96 @@ impl NodeMutable {
             }
             self.active_hours_ok = v;
         }
-        if !control_plane_only {
+        let has_5h_quota_upd = upd.quota_util_5h_pct.is_some()
+            || upd.quota_reset_5h_at_ms.is_some()
+            || upd.quota_5h_fallback_expires_at_ms.is_some();
+        let has_7d_quota_upd = upd.quota_util_7d_pct.is_some()
+            || upd.quota_reset_7d_at_ms.is_some()
+            || upd.quota_7d_fallback_expires_at_ms.is_some();
+        let has_fable_quota_upd = upd.quota_fable_util_7d_pct.is_some()
+            || upd.quota_reset_fable_7d_at_ms.is_some()
+            || upd.quota_fable_7d_fallback_expires_at_ms.is_some();
+        if source == TelemetrySource::DataPlane {
+            if has_5h_quota_upd {
+                self.dataplane_reported_quota_5h = true;
+            }
+            if has_7d_quota_upd {
+                self.dataplane_reported_quota_7d = true;
+            }
+            if has_fable_quota_upd {
+                self.dataplane_reported_quota_fable = true;
+            }
+        }
+        let is_gemini = upd.node_key.starts_with("gemini_env:");
+        let allow_5h = !control_plane_only || (is_gemini && !self.dataplane_reported_quota_5h);
+        let allow_7d = !control_plane_only || (is_gemini && !self.dataplane_reported_quota_7d);
+        let allow_fable =
+            !control_plane_only || (is_gemini && !self.dataplane_reported_quota_fable);
+        if allow_5h {
             if let Some(v) = upd.quota_util_5h_pct {
                 if v < self.quota_util_5h_pct {
                     became_freer = true;
                 }
                 self.quota_util_5h_pct = v.clamp(0.0, 100.0);
+                self.quota_5h_fallback_expires_at_ms = None;
             }
             if let Some(limited) = upd.codex_quota_limited {
                 became_freer |= self.codex_quota_limited == Some(true) && !limited;
                 self.codex_quota_limited = Some(limited);
             }
+            if let Some(v) = &upd.quota_reset_5h_at_ms {
+                self.quota_reset_5h_at_ms = *v;
+                if v.is_some() {
+                    self.quota_5h_fallback_expires_at_ms = None;
+                }
+            }
+            if let Some(exp) = upd.quota_5h_fallback_expires_at_ms.filter(|&e| e > 0)
+                && !self.quota_reset_5h_at_ms.is_some_and(|r| r > now_ms)
+            {
+                self.quota_reset_5h_at_ms = None;
+                self.quota_5h_fallback_expires_at_ms = Some(exp);
+            }
+        }
+        if allow_7d {
             if let Some(v) = upd.quota_util_7d_pct {
                 if v < self.quota_util_7d_pct {
                     became_freer = true;
                 }
                 self.quota_util_7d_pct = v.clamp(0.0, 100.0);
+                self.quota_7d_fallback_expires_at_ms = None;
             }
+            if let Some(v) = &upd.quota_reset_7d_at_ms {
+                self.quota_reset_7d_at_ms = *v;
+                if v.is_some() {
+                    self.quota_7d_fallback_expires_at_ms = None;
+                }
+            }
+            if let Some(exp) = upd.quota_7d_fallback_expires_at_ms.filter(|&e| e > 0)
+                && !self.quota_reset_7d_at_ms.is_some_and(|r| r > now_ms)
+            {
+                self.quota_reset_7d_at_ms = None;
+                self.quota_7d_fallback_expires_at_ms = Some(exp);
+            }
+        }
+        if allow_fable {
             if let Some(v) = upd.quota_fable_util_7d_pct {
                 if v < self.quota_fable_util_7d_pct {
                     became_freer = true;
                 }
                 self.quota_fable_util_7d_pct = v.clamp(0.0, 100.0);
+                self.quota_fable_7d_fallback_expires_at_ms = None;
             }
-            if let Some(v) = &upd.quota_reset_5h_at_ms {
-                self.quota_reset_5h_at_ms = *v;
+            if let Some(v) = &upd.quota_reset_fable_7d_at_ms {
+                self.quota_reset_fable_7d_at_ms = *v;
+                if v.is_some() {
+                    self.quota_fable_7d_fallback_expires_at_ms = None;
+                }
             }
-            if let Some(v) = &upd.quota_reset_7d_at_ms {
-                self.quota_reset_7d_at_ms = *v;
+            if let Some(exp) = upd.quota_fable_7d_fallback_expires_at_ms.filter(|&e| e > 0)
+                && !self.quota_reset_fable_7d_at_ms.is_some_and(|r| r > now_ms)
+            {
+                self.quota_reset_fable_7d_at_ms = None;
+                self.quota_fable_7d_fallback_expires_at_ms = Some(exp);
             }
         }
         if let Some(v) = upd.host_memory_pressure {
@@ -1040,16 +1284,33 @@ impl NodeMutable {
             || upd.codex_credits_expires_at_ms.is_some()
             || upd.codex_credits_balance.is_some()
         {
-            let incoming_expires = upd.codex_credits_expires_at_ms.flatten().unwrap_or(0);
-            let current_expires = self.codex_credits_expires_at_ms.unwrap_or(0);
+            // Older tick producers only sent an expiry for spendable credits.
+            let fetched = |expires: Option<u64>| {
+                expires.and_then(|ms| ms.checked_sub(scheduler_proto::CODEX_CREDITS_TTL_MS))
+            };
+            let cp_raw = (source == TelemetrySource::ControlPlane)
+                .then(|| {
+                    upd.codex_credits_sampled_at_ms
+                        .or_else(|| fetched(upd.codex_credits_expires_at_ms.flatten()))
+                })
+                .flatten();
+            // A heartbeat re-reads storage. Its first future stamp has no reliable
+            // ordering against an already observed data-plane answer.
+            let skewed_tick =
+                cp_raw.is_some_and(|at| at > now_ms) && self.dataplane_reported_codex_credits;
+            let cp_credits_at =
+                cp_raw.map(|at| FutureClamp::apply(&mut self.quota_future_clamps[2], at, now_ms));
             let allow_credits = if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_codex_credits = true;
                 true
-            } else if !control_plane_only || !self.dataplane_reported_codex_credits {
-                true
+            } else if let Some(at) = cp_credits_at {
+                let held = self.quota_reading_sampled_ms[2]
+                    .or_else(|| fetched(self.codex_credits_expires_at_ms));
+                !skewed_tick && incoming_wins(Some(at), held, now_ms)
             } else {
-                // Allow a newer control-plane `/wham/usage` probe to refresh older dataplane state.
-                incoming_expires > current_expires
+                !control_plane_only
+                    || (!self.dataplane_reported_codex_credits
+                        && self.quota_reading_sampled_ms[2].is_none())
             };
             if allow_credits {
                 let prev_spendable = self.has_spendable_credits_live == Some(true);
@@ -1061,6 +1322,14 @@ impl NodeMutable {
                 }
                 if let Some(v) = &upd.codex_credits_balance {
                     self.codex_credits_balance = v.clone();
+                }
+                if let Some(at) = cp_credits_at {
+                    self.quota_reading_sampled_ms[2] = Some(at);
+                    self.quota_reading_passive[2] = false;
+                    if self.codex_credits_expires_at_ms.is_some() {
+                        self.codex_credits_expires_at_ms =
+                            Some(at.saturating_add(scheduler_proto::CODEX_CREDITS_TTL_MS));
+                    }
                 }
                 if !prev_spendable
                     && self.has_spendable_credits_live == Some(true)
@@ -1084,6 +1353,14 @@ impl NodeMutable {
                 became_freer = true;
             }
             self.runtime_capabilities = caps.clone();
+        }
+        if let Some(add_caps) = &upd.runtime_capabilities_add {
+            for (k, &v) in add_caps {
+                if v && !self.runtime_capabilities.contains_key(k) {
+                    self.runtime_capabilities.insert(k.clone(), true);
+                    became_freer = true;
+                }
+            }
         }
         if let Some(v) = &upd.runtime_max_concurrency {
             if source == TelemetrySource::DataPlane {
@@ -1299,10 +1576,31 @@ impl NodeMutable {
         }
     }
 
+    pub fn effective_quota_5h_reset_at_ms(&self) -> Option<u64> {
+        self.quota_reset_5h_at_ms
+            .filter(|&r| r > 0)
+            .or_else(|| self.quota_5h_fallback_expires_at_ms.filter(|&e| e > 0))
+    }
+
+    pub fn effective_quota_7d_reset_at_ms(&self) -> Option<u64> {
+        self.quota_reset_7d_at_ms
+            .filter(|&r| r > 0)
+            .or_else(|| self.quota_7d_fallback_expires_at_ms.filter(|&e| e > 0))
+    }
+
+    pub fn effective_quota_fable_7d_reset_at_ms(&self) -> Option<u64> {
+        self.quota_reset_fable_7d_at_ms
+            .filter(|&r| r > 0)
+            .or_else(|| {
+                self.quota_fable_7d_fallback_expires_at_ms
+                    .filter(|&e| e > 0)
+            })
+    }
+
     pub fn effective_quota_5h_pct(&self, now_ms: u64) -> f32 {
         if self
-            .quota_reset_5h_at_ms
-            .is_some_and(|reset| reset > 0 && reset <= now_ms)
+            .effective_quota_5h_reset_at_ms()
+            .is_some_and(|reset| reset <= now_ms)
         {
             0.0
         } else {
@@ -1312,12 +1610,23 @@ impl NodeMutable {
 
     pub fn effective_quota_7d_pct(&self, now_ms: u64) -> f32 {
         if self
-            .quota_reset_7d_at_ms
-            .is_some_and(|reset| reset > 0 && reset <= now_ms)
+            .effective_quota_7d_reset_at_ms()
+            .is_some_and(|reset| reset <= now_ms)
         {
             0.0
         } else {
             self.quota_util_7d_pct
+        }
+    }
+
+    pub fn effective_quota_fable_7d_pct(&self, now_ms: u64) -> f32 {
+        if self
+            .effective_quota_fable_7d_reset_at_ms()
+            .is_some_and(|reset| reset <= now_ms)
+        {
+            0.0
+        } else {
+            self.quota_fable_util_7d_pct
         }
     }
 
@@ -1337,9 +1646,13 @@ impl NodeMutable {
 
     pub fn compute_soonest_reset_at(&self, now_ms: u64) -> Option<u64> {
         let mut best: Option<u64> = None;
-        for ts in [self.quota_reset_5h_at_ms, self.quota_reset_7d_at_ms]
-            .into_iter()
-            .flatten()
+        for ts in [
+            self.effective_quota_5h_reset_at_ms(),
+            self.effective_quota_7d_reset_at_ms(),
+            self.effective_quota_fable_7d_reset_at_ms(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if ts > now_ms {
                 best = Some(match best {
@@ -1486,20 +1799,154 @@ impl NodeRuntimeState {
         account: Option<&CompactString>,
     ) -> bool {
         let mut st = self.inner.lock();
-        let freer = st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms);
+        let official = upd.quota_official_probe == Some(true);
+        let codex = upd.node_key.as_str().starts_with("codex_vm:");
+        let dataplane = source == TelemetrySource::DataPlane && account.is_some();
+        let passive = dataplane && !official;
+        let mut switched = false;
+        if let Some(account) = account
+            && (codex || passive)
+            && st.quota_sample_account.as_ref() != Some(account)
+        {
+            // Learning a real account for an unkeyed slot retains its traffic history.
+            switched = codex
+                && st
+                    .quota_sample_account
+                    .as_deref()
+                    .and_then(quota_account)
+                    .is_some();
+            if switched || !codex {
+                st.quota_samples = [None; 2];
+                st.quota_reading_sampled_ms = [None; 5];
+                st.quota_future_clamps = [None; 5];
+                st.quota_reading_passive = [false; 5];
+            }
+            if switched {
+                st.quota_util_5h_pct = 0.0;
+                st.quota_util_7d_pct = 0.0;
+                st.quota_reset_5h_at_ms = None;
+                st.quota_reset_7d_at_ms = None;
+                st.quota_5h_fallback_expires_at_ms = None;
+                st.quota_7d_fallback_expires_at_ms = None;
+                st.has_spendable_credits_live = None;
+                st.codex_credits_balance = None;
+                st.codex_credits_expires_at_ms = None;
+                st.dataplane_reported_codex_credits = false;
+            }
+            st.quota_sample_account = Some(account.clone());
+        }
+
+        let present = [
+            upd.quota_util_5h_pct.is_some() || (!codex && upd.quota_reset_5h_at_ms.is_some()),
+            upd.quota_util_7d_pct.is_some() || (!codex && upd.quota_reset_7d_at_ms.is_some()),
+            upd.has_spendable_credits.is_some()
+                || upd.codex_credits_expires_at_ms.is_some()
+                || upd.codex_credits_balance.is_some(),
+            codex && upd.quota_reset_5h_at_ms.is_some(),
+            codex && upd.quota_reset_7d_at_ms.is_some(),
+        ];
+        let mut stamps = if passive {
+            [Some(now_ms); 5]
+        } else if codex && dataplane && official {
+            let at = upd.quota_sampled_at_ms;
+            let [r5, r7] = upd.codex_reset_sampled_at_ms.unwrap_or([at, at]);
+            [at, at, upd.codex_credits_sampled_at_ms.or(at), r5, r7]
+        } else if codex && !control_plane_only {
+            let [five, seven] = upd.codex_window_sampled_at_ms.unwrap_or_default();
+            let [r5, r7] = upd.codex_reset_sampled_at_ms.unwrap_or([five, seven]);
+            [five, seven, None, r5, r7] // Control-plane credits are ordered by apply_telemetry_scoped_at.
+        } else {
+            [None; 5]
+        };
+        let order = if passive {
+            scheduler_proto::codex_quota::SampleOrder::PassiveFrame
+        } else {
+            scheduler_proto::codex_quota::SampleOrder::Timestamp
+        };
+        if codex && official {
+            for (memo, stored) in st
+                .quota_future_clamps
+                .iter_mut()
+                .zip(upd.codex_quota_future)
+            {
+                FutureClamp::restore(memo, stored);
+            }
+        }
+        let mut skip = [false; 5];
+        for (i, stamp) in stamps.iter_mut().enumerate() {
+            if !present[i] {
+                continue;
+            }
+            // Legacy probes describe a single window sample. A rejected utilization
+            // cannot supply its paired reset unless the producer dated it independently.
+            if i >= 3 && official && upd.codex_reset_sampled_at_ms.is_none() && skip[i - 3] {
+                skip[i] = true;
+                continue;
+            }
+            let Some(raw) = *stamp else { continue };
+            let at = if passive {
+                raw
+            } else {
+                FutureClamp::apply(&mut st.quota_future_clamps[i], raw, now_ms)
+            };
+            // A cold start picks the committed reading on a tie, so the seed replaces a held
+            // official copy of the same time; it never replaces this node's own passive frame.
+            let field_order = if upd.codex_persisted_seed && !st.quota_reading_passive[i] {
+                scheduler_proto::codex_quota::SampleOrder::PassiveFrame
+            } else {
+                order
+            };
+            if codex && !field_order.accepts(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
+                skip[i] = true;
+                continue;
+            }
+            *stamp = Some(at);
+            st.quota_reading_sampled_ms[i] = Some(at);
+            st.quota_reading_passive[i] = passive;
+        }
+        let mut trimmed;
+        let upd = if skip.contains(&true) {
+            trimmed = upd.clone();
+            if skip[0] {
+                trimmed.quota_util_5h_pct = None;
+                trimmed.quota_5h_fallback_expires_at_ms = None;
+            }
+            if skip[1] {
+                trimmed.quota_util_7d_pct = None;
+                trimmed.quota_7d_fallback_expires_at_ms = None;
+            }
+            if skip[3] {
+                trimmed.quota_reset_5h_at_ms = None;
+            }
+            if skip[4] {
+                trimmed.quota_reset_7d_at_ms = None;
+            }
+            if skip[2] {
+                trimmed.has_spendable_credits = None;
+                trimmed.codex_credits_expires_at_ms = None;
+                trimmed.codex_credits_balance = None;
+            }
+            &trimmed
+        } else {
+            upd
+        };
+        let freer =
+            st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms) || switched;
+        if !skip[2]
+            && let Some(at) = stamps[2]
+            && upd.codex_credits_expires_at_ms.flatten().is_some()
+            && codex
+            && official
+        {
+            st.codex_credits_expires_at_ms =
+                Some(at.saturating_add(scheduler_proto::CODEX_CREDITS_TTL_MS));
+        }
         // Only timestamp the response at ingress. The same headers can be replayed
         // at lease release, after a later official query has already completed.
         // Official probe batches are admission facts, not traffic observations: keep them
         // out of the passive sample cache (they would merge back into `unified.headers`,
         // look newer than the probe itself, and suppress every later probe).
-        if source == TelemetrySource::DataPlane
-            && !upd.quota_official_probe.unwrap_or(false)
-            && let Some(account) = account
-        {
-            if st.quota_sample_account.as_ref() != Some(account) {
-                st.quota_samples = [None; 2];
-                st.quota_sample_account = Some(account.clone());
-            }
+        if passive {
             let windows = [
                 (upd.quota_util_5h_pct, upd.quota_reset_5h_at_ms),
                 (upd.quota_util_7d_pct, upd.quota_reset_7d_at_ms),
@@ -1792,6 +2239,363 @@ fn is_quota_park_reason(reason: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
+mod official_probe_ordering_tests {
+    use super::*;
+    use scheduler_proto::NodeKey;
+
+    const KEY: &str = "codex_vm:vm-a";
+    const T0: u64 = 1_800_000_000_000;
+
+    fn passive(pct_5h: f32, pct_7d: f32) -> NodeTelemetryUpdate {
+        NodeTelemetryUpdate {
+            node_key: NodeKey::from(KEY),
+            quota_util_5h_pct: Some(pct_5h),
+            quota_util_7d_pct: Some(pct_7d),
+            ..Default::default()
+        }
+    }
+
+    fn probe(pct_5h: f32, pct_7d: f32, sampled_at_ms: u64) -> NodeTelemetryUpdate {
+        NodeTelemetryUpdate {
+            node_key: NodeKey::from(KEY),
+            quota_util_5h_pct: Some(pct_5h),
+            quota_util_7d_pct: Some(pct_7d),
+            quota_reset_5h_at_ms: Some(Some(T0 + 3_600_000)),
+            quota_official_probe: Some(true),
+            quota_sampled_at_ms: Some(sampled_at_ms),
+            ..Default::default()
+        }
+    }
+
+    fn apply(rt: &NodeRuntimeState, upd: &NodeTelemetryUpdate, at: u64, account: &str) {
+        rt.apply_telemetry_scoped_synced_at(
+            upd,
+            false,
+            TelemetrySource::DataPlane,
+            at,
+            Some(&CompactString::from(account)),
+        );
+    }
+
+    fn reading(rt: &NodeRuntimeState) -> (f32, f32, Option<u64>) {
+        let st = rt.inner.lock();
+        (
+            st.quota_util_5h_pct,
+            st.quota_util_7d_pct,
+            st.quota_reset_5h_at_ms,
+        )
+    }
+
+    /// The probe sampled 30% before a traffic response reported 100%, and is pushed after it:
+    /// the newer traffic reading keeps the gate closed.
+    #[test]
+    fn an_older_probe_reading_does_not_overwrite_a_newer_traffic_reading() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0), T0 + 9_000, "acct");
+
+        assert_eq!(reading(&rt), (100.0, 40.0, None));
+    }
+
+    /// A probe sampled after the last traffic response wins.
+    #[test]
+    fn a_newer_probe_reading_replaces_an_older_traffic_reading() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0, "acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 5_000), T0 + 9_000, "acct");
+
+        assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
+    }
+
+    /// Windows are judged independently: only the window with a newer traffic sample is kept.
+    #[test]
+    fn only_the_window_with_a_newer_traffic_sample_is_kept() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(10.0, 40.0), T0, "acct");
+        apply(
+            &rt,
+            &NodeTelemetryUpdate {
+                node_key: NodeKey::from(KEY),
+                quota_util_5h_pct: Some(100.0),
+                ..Default::default()
+            },
+            T0 + 5_000,
+            "acct",
+        );
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 2_000), T0 + 9_000, "acct");
+
+        let (u5, u7, reset5) = reading(&rt);
+        assert_eq!(u5, 100.0, "5h traffic sample is newer than the probe");
+        assert_eq!(reset5, None, "the kept window keeps its own reset");
+        assert_eq!(u7, 12.0, "7d traffic sample is older than the probe");
+    }
+
+    /// Traffic samples of a previous credential do not outrank a probe of the current one.
+    #[test]
+    fn traffic_samples_of_a_previous_account_do_not_block_the_probe() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "old-acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0), T0 + 9_000, "new-acct");
+
+        assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
+    }
+
+    /// An official reading without a sample time (Claude probe push, restart seeds) keeps the
+    /// unconditional behaviour.
+    #[test]
+    fn a_probe_without_a_sample_time_applies_unconditionally() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "acct");
+        let mut upd = probe(30.0, 12.0, T0);
+        upd.quota_sampled_at_ms = None;
+
+        apply(&rt, &upd, T0 + 9_000, "acct");
+
+        assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
+    }
+
+    fn credits(spendable: bool, fetched_at_ms: u64) -> NodeTelemetryUpdate {
+        NodeTelemetryUpdate {
+            node_key: NodeKey::from(KEY),
+            has_spendable_credits: Some(spendable),
+            codex_credits_expires_at_ms: Some(spendable.then_some(fetched_at_ms + 600_000)),
+            codex_credits_balance: Some(None),
+            ..Default::default()
+        }
+    }
+
+    fn spendable(rt: &NodeRuntimeState) -> Option<bool> {
+        rt.inner.lock().has_spendable_credits_live
+    }
+
+    /// A traffic response reported no spendable credits after the probe read `credits=true`:
+    /// the probe pushed later must not turn the credits back on (they would waive the gate).
+    #[test]
+    fn an_older_probe_credits_reading_does_not_overwrite_newer_traffic_credits() {
+        let rt = NodeRuntimeState::new();
+        let mut traffic = passive(100.0, 40.0);
+        traffic.has_spendable_credits = Some(false);
+        traffic.codex_credits_expires_at_ms = Some(None);
+        apply(&rt, &traffic, T0 + 5_000, "acct");
+        let mut upd = probe(30.0, 12.0, T0);
+        let c = credits(true, T0);
+        upd.has_spendable_credits = c.has_spendable_credits;
+        upd.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+
+        apply(&rt, &upd, T0 + 9_000, "acct");
+
+        assert_eq!(spendable(&rt), Some(false));
+        assert_eq!(reading(&rt), (100.0, 40.0, None));
+    }
+
+    /// Credits are ordered on their own: a traffic response without credits headers leaves the
+    /// probe's newer credits reading in charge.
+    #[test]
+    fn probe_credits_apply_when_traffic_carried_no_credits() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "acct");
+        let mut upd = probe(30.0, 12.0, T0);
+        let c = credits(true, T0);
+        upd.has_spendable_credits = c.has_spendable_credits;
+        upd.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+
+        apply(&rt, &upd, T0 + 9_000, "acct");
+
+        assert_eq!(spendable(&rt), Some(true));
+        assert_eq!(reading(&rt), (100.0, 40.0, None));
+    }
+
+    fn apply_control_plane(rt: &NodeRuntimeState, upd: &NodeTelemetryUpdate, at: u64) {
+        rt.apply_telemetry_scoped_synced_at(
+            upd,
+            true,
+            TelemetrySource::ControlPlane,
+            at,
+            Some(&CompactString::from("acct")),
+        );
+    }
+
+    /// The control-plane telemetry tick re-reads vm.json credits the refresh persisted
+    /// (`credits=true`, fetched before a traffic response said none are spendable): that older
+    /// reading must not turn the credits back on either.
+    #[test]
+    fn an_older_control_plane_credits_reading_does_not_overwrite_newer_traffic_credits() {
+        let rt = NodeRuntimeState::new();
+        let mut traffic = passive(100.0, 40.0);
+        traffic.has_spendable_credits = Some(false);
+        traffic.codex_credits_expires_at_ms = Some(None);
+        apply(&rt, &traffic, T0 + 5_000, "acct");
+
+        apply_control_plane(&rt, &credits(true, T0), T0 + 9_000);
+
+        assert_eq!(spendable(&rt), Some(false));
+    }
+
+    /// A control-plane credits reading fetched after the last traffic response still refreshes
+    /// the dataplane state (#4403).
+    #[test]
+    fn a_newer_control_plane_credits_reading_replaces_older_traffic_credits() {
+        let rt = NodeRuntimeState::new();
+        let mut traffic = passive(100.0, 40.0);
+        traffic.has_spendable_credits = Some(false);
+        traffic.codex_credits_expires_at_ms = Some(None);
+        apply(&rt, &traffic, T0 + 5_000, "acct");
+
+        apply_control_plane(&rt, &credits(true, T0 + 10_000), T0 + 12_000);
+
+        assert_eq!(spendable(&rt), Some(true));
+    }
+
+    /// The credits fields one control-plane tick writes for a slot whose vm.json / runtime row
+    /// credits were fetched at `fetched_at_ms`, decoded from the tick's JSON (the shape
+    /// `vm2_schedcfg::codex::codex_telemetry_update` emits).
+    fn control_plane_credits(
+        spendable: bool,
+        fetched_at_ms: u64,
+        sampled: bool,
+    ) -> NodeTelemetryUpdate {
+        let mut upd = credits(spendable, fetched_at_ms);
+        if sampled {
+            upd.codex_credits_sampled_at_ms = Some(fetched_at_ms);
+        }
+        upd
+    }
+
+    /// P1-2 (#4635 review): the control plane read a newer `credits=false` (fetched at t2) and
+    /// installed it first; the official `credits=true` sampled at t1 < t2 lands afterwards and
+    /// must not replace it. Sending the control-plane reading again keeps it.
+    #[test]
+    fn a_late_official_credits_reading_does_not_overwrite_newer_control_plane_credits() {
+        let rt = NodeRuntimeState::new();
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 6_000,
+        );
+        assert_eq!(spendable(&rt), Some(false));
+        let mut late = probe(30.0, 12.0, T0);
+        let c = credits(true, T0);
+        late.has_spendable_credits = c.has_spendable_credits;
+        late.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+        late.codex_credits_sampled_at_ms = Some(T0);
+
+        apply(&rt, &late, T0 + 9_000, "acct");
+
+        assert_eq!(
+            spendable(&rt),
+            Some(false),
+            "the older official credits reading must not replace the newer control-plane one"
+        );
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 12_000,
+        );
+        assert_eq!(spendable(&rt), Some(false));
+    }
+
+    /// P1-2: the official `credits=true` (t1) is installed first; a control-plane tick then reads
+    /// the newer `credits=false` (t2 > t1). It has no expiry, but its fetch time is newer: it
+    /// replaces the official reading, and the next tick that sends it again keeps it.
+    #[test]
+    fn a_newer_control_plane_credits_false_replaces_an_older_official_true() {
+        let rt = NodeRuntimeState::new();
+        let mut official = probe(30.0, 12.0, T0);
+        let c = credits(true, T0);
+        official.has_spendable_credits = c.has_spendable_credits;
+        official.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+        official.codex_credits_sampled_at_ms = Some(T0);
+        apply(&rt, &official, T0 + 1_000, "acct");
+        assert_eq!(spendable(&rt), Some(true));
+
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 6_000,
+        );
+        assert_eq!(
+            spendable(&rt),
+            Some(false),
+            "newer control-plane false wins"
+        );
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 12_000,
+        );
+        assert_eq!(spendable(&rt), Some(false), "a repeated send keeps it");
+    }
+
+    /// P2-2 (#4635 review): an official reading stamped a day ahead (skewed clock) must not keep
+    /// outranking the normal readings sampled after it.
+    #[test]
+    fn a_future_stamped_official_reading_does_not_block_later_readings() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &probe(100.0, 40.0, T0 + 86_400_000), T0, "acct");
+        assert_eq!(reading(&rt).0, 100.0);
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 60_000), T0 + 61_000, "acct");
+
+        let (u5, u7, _) = reading(&rt);
+        assert_eq!(
+            (u5, u7),
+            (30.0, 12.0),
+            "a reading sampled after the skewed one replaces it"
+        );
+    }
+
+    /// P2-2: a control-plane credits reading stamped a day ahead must not block the official
+    /// reading sampled after it either.
+    #[test]
+    fn a_future_stamped_control_plane_credits_reading_does_not_block_later_ones() {
+        let rt = NodeRuntimeState::new();
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 86_400_000, true),
+            T0,
+        );
+        let mut later = probe(30.0, 12.0, T0 + 60_000);
+        let c = credits(true, T0 + 60_000);
+        later.has_spendable_credits = c.has_spendable_credits;
+        later.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+        later.codex_credits_sampled_at_ms = Some(T0 + 60_000);
+
+        apply(&rt, &later, T0 + 61_000, "acct");
+
+        assert_eq!(spendable(&rt), Some(true));
+    }
+
+    /// Two official readings pushed in reverse order (the first probe's answer arrives last, or a
+    /// deferred startup seed lands after a promotion seed): the newer sample stays.
+    #[test]
+    fn an_older_probe_reading_does_not_overwrite_a_newer_probe_reading() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &probe(100.0, 40.0, T0 + 2_000), T0 + 5_000, "acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 1_000), T0 + 9_000, "acct");
+
+        let (u5, u7, _) = reading(&rt);
+        assert_eq!((u5, u7), (100.0, 40.0));
+    }
+
+    /// The same two readings in send order: the newer one replaces the older one.
+    #[test]
+    fn a_newer_probe_reading_replaces_an_older_probe_reading() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &probe(30.0, 12.0, T0 + 1_000), T0 + 5_000, "acct");
+
+        apply(&rt, &probe(100.0, 40.0, T0 + 2_000), T0 + 9_000, "acct");
+
+        let (u5, u7, _) = reading(&rt);
+        assert_eq!((u5, u7), (100.0, 40.0));
+    }
+}
+
+#[cfg(test)]
 mod saturation_split_tests {
     use super::*;
     use scheduler_proto::RestrictReason;
@@ -2000,5 +2804,57 @@ mod saturation_split_tests {
         .build();
         assert!(m.has_free_slot());
         assert!(reasons(&m).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fast_snapshot_quota_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_metrics_fast_decays_expired_quotas_and_unexpired_soonest_reset() {
+        let cap = NodeCapacityConfig {
+            max_concurrency: 4,
+            ..Default::default()
+        };
+        let fast = AtomicNodeFast::default();
+        let node = NodeMutable {
+            quota_util_5h_pct: 82.5,
+            quota_util_7d_pct: 64.0,
+            quota_reset_5h_at_ms: Some(10_000),
+            quota_reset_7d_at_ms: Some(50_000),
+            ..Default::default()
+        };
+        node.sync_fast(&fast);
+
+        // Both windows unexpired: keep reported usage and soonest 5h reset.
+        let before = fast.snapshot_metrics_fast(&cap, 5_000);
+        assert_eq!(before.quota_util_5h_pct, 82.5);
+        assert_eq!(before.quota_util_7d_pct, 64.0);
+        assert_eq!(before.soonest_reset_at_ms, Some(10_000));
+
+        // At 5h boundary (`reset_5h <= now_ms`), 5h usage decays to 0 and soonest advances to 7d.
+        let at_5h_reset = fast.snapshot_metrics_fast(&cap, 10_000);
+        assert_eq!(at_5h_reset.quota_util_5h_pct, 0.0);
+        assert_eq!(at_5h_reset.quota_util_7d_pct, 64.0);
+        assert_eq!(at_5h_reset.soonest_reset_at_ms, Some(50_000));
+
+        // Once 7d also expires (`reset_7d <= now_ms`), both windows decay and soonest clears.
+        let after_both = fast.snapshot_metrics_fast(&cap, 50_000);
+        assert_eq!(after_both.quota_util_5h_pct, 0.0);
+        assert_eq!(after_both.quota_util_7d_pct, 0.0);
+        assert_eq!(after_both.soonest_reset_at_ms, None);
+
+        // Missing reset timestamps (`0`) never trigger spurious expiry decay.
+        let unset_resets = NodeMutable {
+            quota_util_5h_pct: 45.0,
+            quota_util_7d_pct: 30.0,
+            ..Default::default()
+        };
+        unset_resets.sync_fast(&fast);
+        let unset = fast.snapshot_metrics_fast(&cap, 50_000);
+        assert_eq!(unset.quota_util_5h_pct, 45.0);
+        assert_eq!(unset.quota_util_7d_pct, 30.0);
+        assert_eq!(unset.soonest_reset_at_ms, None);
     }
 }

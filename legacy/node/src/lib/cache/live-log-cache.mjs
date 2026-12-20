@@ -1230,7 +1230,10 @@ export class LiveLogCache {
         ...recentIds.map((id) => this.cache.redisKey(`${RECENT_REQ_PREFIX}${id}`)),
       ]
 
-      const rawValues = allKeys.length ? await this.cache.redis.mget(...allKeys) : []
+      const rawValues = []
+      for (let start = 0; start < allKeys.length; start += 1000) {
+        rawValues.push(...(await this.cache.redis.mget(...allKeys.slice(start, start + 1000))))
+      }
       const inflightItems = []
       const recentItems = []
 
@@ -1284,13 +1287,17 @@ export class LiveLogCache {
    */
   async listLiveAndRecent({
     limit = 50,
+    sessionScan = false,
     maxAgeMs = this.reqTtlMs,
     ownerUserId = null,
     ownerKeyIds = null,
     includeRecent = true,
     now = Date.now(),
   } = {}) {
-    const cap = Math.max(1, Math.min(500, Number(limit) || 50))
+    // Older streams and their mapping rows must survive until the session filter runs.
+    const cap = sessionScan
+      ? this.maxLocalInflight + this.recentMaxEntries
+      : Math.max(1, Math.min(500, Number(limit) || 50))
     const ageLimit = Math.max(1_000, Number(maxAgeMs) || this.reqTtlMs)
     const ownerFilter = ownerUserId != null && ownerUserId !== '' ? String(ownerUserId).trim() || null : null
     const ownerKeySet =
@@ -1345,10 +1352,10 @@ export class LiveLogCache {
       }
     }
 
-    // Local fallback when Redis is unconfigured or errored
-    if (inflightItems === null) {
+    // Include locally sampled-out requests and phase changes that Redis has not seen yet.
+    if (inflightItems === null || sessionScan) {
       this._pruneLocalInflight(ageLimit, now)
-      inflightItems = []
+      inflightItems = [...(inflightItems || [])]
       for (const entry of this._localInflight.values()) {
         if (now - (Number(entry.started_at) || 0) <= ageLimit) {
           const formatted = formatInflightEntry(entry, now)
@@ -1356,7 +1363,7 @@ export class LiveLogCache {
         }
       }
       this._pruneLocalRecent(now)
-      recentItems = []
+      recentItems = [...(recentItems || [])]
       if (includeRecent) {
         for (const item of this._localRecent.values()) {
           if (now - item.completedAt <= this.recentTtlMs) {

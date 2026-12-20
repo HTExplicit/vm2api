@@ -1,4 +1,4 @@
-// Every file of migrations/ (001..044), embedded byte for byte from the single
+// Every file of migrations/ (001..048), embedded byte for byte from the single
 // source of truth. build.rs fails the build when this list and that directory disagree.
 pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("001_init.sql", include_str!("../../../../migrations/001_init.sql")),
@@ -52,4 +52,8 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("042_api_keys_device_id_trust.sql", include_str!("../../../../migrations/042_api_keys_device_id_trust.sql")),
     ("043_client_policy_and_device_cooldowns.sql", include_str!("../../../../migrations/043_client_policy_and_device_cooldowns.sql")),
     ("044_codex_overload_window_notx.sql", include_str!("../../../../migrations/044_codex_overload_window_notx.sql")),
+    ("045_plugins.sql", include_str!("../../../../migrations/045_plugins.sql")),
+    ("046_risk_dynamic_rules.sql", include_str!("../../../../migrations/046_risk_dynamic_rules.sql")),
+    ("047_billing_split_and_penalty_indexes_notx.sql", include_str!("../../../../migrations/047_billing_split_and_penalty_indexes_notx.sql")),
+    ("048_api_keys_image_policy.sql", include_str!("../../../../migrations/048_api_keys_image_policy.sql")),
 ];

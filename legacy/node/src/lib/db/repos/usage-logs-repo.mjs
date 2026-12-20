@@ -243,6 +243,84 @@ function buildAlignedWindowJoins(windows, { fiveHStart, sevenDStart, pgNative = 
   }
 }
 
+// Hourly rollup rows replaced by their raw `usage_logs` rows (`split_keys`) are excluded from the
+// rollup branch by their full primary key.
+const SPLIT_KEY_ANTI_JOIN_SQL =
+  'NOT EXISTS (SELECT 1 FROM split_keys k WHERE k.k_bucket = r.bucket_start AND k.k_acc = r.account_id AND k.k_vm = r.vm_id AND k.k_life = r.lifetime_account_id AND k.k_fable = r.is_fable)'
+
+// A raw `usage_logs u` row of hour `sh` belongs to a replaced rollup tuple; the key expressions are
+// the aggregator's (`dashboard-aggregator.mjs` hourly accounts insert), so every raw row maps onto
+// exactly the rollup row that summed it.
+const SPLIT_KEY_MATCH_SQL = `EXISTS (SELECT 1 FROM split_keys k WHERE k.k_bucket = sh.bucket_start \
+AND k.k_acc = COALESCE(NULLIF(u.final_account_id, ''), NULLIF(u.account_id, ''), u.vm_id, '—') \
+AND k.k_vm = COALESCE(${canonicalUsageVmIdSql('u.vm_id', 'u.via')}, '') \
+AND k.k_life = COALESCE(${LIFETIME_ACCOUNT_SQL}, '') \
+AND k.k_fable = CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END)`
+
+const hourIsoSql = (e) => `to_char(${e} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+
+/**
+ * `split_keys` / `split_hours` / `split_hours_novm`: the hourly rollup tuples whose own effective
+ * window boundary (resolved through the same `win_exact` / `win_acc` / `win_vm` joins as `scoped`)
+ * falls strictly inside their hour, plus aligned negative tuples. Only those tuples are recomputed
+ * from `usage_logs`; every other account keeps its hourly row, so one account's mid-hour reset no
+ * longer re-reads the whole hour of every account. Mirrors Rust `billing_stats::split_ctes`.
+ */
+function buildSplitCtes({ splitHoursPh, negative, sealedTsPh, unprunedTsPh, winJoinSql, bounds, repairLegacy }) {
+  const scope = []
+  const keep = []
+  if (splitHoursPh) {
+    scope.push(`r.bucket_start = ANY(${splitHoursPh}::timestamptz[])`)
+    const inside = (e) => `((${e}) > base.lo_iso AND (${e}) < base.hi_iso)`
+    const [today, w5, w7, wf] = bounds
+    const any = [today, w5, w7].filter(Boolean).map(inside)
+    if (wf) any.push(`(base.k_fable = 1 AND ${inside(wf)})`)
+    // Every effective boundary is one of the instants the split hours were built from, so a boundary
+    // strictly inside a scoped tuple's hour implies that hour is a split hour.
+    keep.push(`(${any.join(' OR ')})`)
+  }
+  if (negative) {
+    const c = ['has_negative = 1', `bucket_start < ${sealedTsPh}`]
+    if (unprunedTsPh) c.push(`bucket_start >= ${unprunedTsPh}`)
+    scope.push(`(${c.map((x) => `r.${x}`).join(' AND ')})`)
+    keep.push(`(${c.map((x) => `base.${x}`).join(' AND ')})`)
+  }
+  return [
+    `split_keys(k_bucket, k_acc, k_vm, k_life, k_fable) AS MATERIALIZED (
+        SELECT DISTINCT base.bucket_start, base.k_acc, base.k_vm, base.k_life, base.k_fable
+        FROM (
+          SELECT
+            r.bucket_start,
+            r.has_negative,
+            r.account_id,
+            NULLIF(r.vm_id, '') AS vm_id,
+            r.account_id AS k_acc,
+            r.vm_id AS k_vm,
+            r.lifetime_account_id AS k_life,
+            r.is_fable AS k_fable,
+            ${hourIsoSql('r.bucket_start')} AS lo_iso,
+            ${hourIsoSql("(r.bucket_start + INTERVAL '1 hour')")} AS hi_iso
+          FROM usage_dashboard_hourly_accounts r
+          WHERE (${scope.join(' OR ')})
+            ${repairLegacy ? 'AND NOT EXISTS (SELECT 1 FROM legacy_hours lh WHERE lh.b = r.bucket_start)' : ''}
+        ) base${winJoinSql}
+        WHERE ${keep.join(' OR ')}
+      )`,
+    `split_hours(bucket_start, lo_iso, hi_iso, vm_ids) AS MATERIALIZED (
+        SELECT k.k_bucket, ${hourIsoSql('k.k_bucket')}, ${hourIsoSql("(k.k_bucket + INTERVAL '1 hour')")}, array_agg(DISTINCT v.vm)
+        FROM split_keys k
+        CROSS JOIN LATERAL (VALUES (k.k_vm), (CASE WHEN k.k_vm LIKE 'gemini:%' THEN substr(k.k_vm, 8) END)) v(vm)
+        WHERE v.vm IS NOT NULL AND v.vm <> ''
+        GROUP BY k.k_bucket
+      )`,
+    `split_hours_novm(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
+        SELECT DISTINCT k.k_bucket, ${hourIsoSql('k.k_bucket')}, ${hourIsoSql("(k.k_bucket + INTERVAL '1 hour')")}
+        FROM split_keys k
+        WHERE k.k_vm = ''
+      )`,
+  ]
+}
+
 // Input projection and decoding share a fixed, ordered list of metrics.
 // SQL inputs include signed corrections. Only aligned amounts are clamped.
 const TOKEN_FIELDS = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens']
@@ -2044,6 +2122,40 @@ export class UsageLogsRepo {
     return this.db?.[DB_INSTANCE_ID] || 'isolated'
   }
 
+  /**
+   * A billing aggregate read with `jit = off` (Rust `BillingStats::compute`): the aligned rollup's
+   * row estimate crosses `jit_*_above_cost`, and PostgreSQL then spends far longer LLVM-compiling
+   * the plan than running it. JIT is decided after planning, so rows and sums are unchanged.
+   * `SET LOCAL` needs its own client in a read-only transaction; it never leaks into the pool.
+   * `sql` is PostgreSQL text with `$n` placeholders (or SQLite text when `translate` is set).
+   */
+  async _readHeavyRowsAsync(pgPool, sql, params = [], { translate = false } = {}) {
+    let text = sql
+    if (translate) {
+      const translated = translateSqliteToPg(sql)
+      if (translated.special?.kind === 'noop') return []
+      if (translated.special?.kind === 'static') return translated.special.rows
+      text = translated.sql
+    }
+    const values = translate ? sanitizePgParams(params) : params
+    if (typeof pgPool?.connect !== 'function') return (await pgPool.query(text, values)).rows
+    const client = await pgPool.connect()
+    try {
+      await client.query('BEGIN READ ONLY')
+      await client.query('SET LOCAL jit = off')
+      const res = await client.query(text, values)
+      await client.query('COMMIT')
+      return res.rows
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK')
+      } catch {}
+      throw err
+    } finally {
+      client.release?.()
+    }
+  }
+
   async _readRowsAsync(sql, params = []) {
     if (this.db?.engine === 'postgres') {
       const pgPool = this._resolvePgPool()
@@ -2244,40 +2356,37 @@ export class UsageLogsRepo {
 
     const ctes = [...win.ctes]
     const sealedRange = `created_at < ${sealedTextPh}${headUpperTextPh ? ' AND created_at >= ' + headUpperTextPh : ''}`
-    const splitParts = []
-    if (splitHourIsos.length > 0) {
-      splitParts.push(`SELECT unnest(${addParam(splitHourIsos)}::timestamptz[]) AS b`)
-    }
-    if (aligned) {
-      const negConds = ['has_negative = 1', `bucket_start < ${sealedTsPh}`]
-      if (unprunedTsPh) negConds.push(`bucket_start >= ${unprunedTsPh}`)
-      splitParts.push(
-        `SELECT DISTINCT bucket_start AS b FROM usage_dashboard_hourly_accounts WHERE ${negConds.join(' AND ')}`,
-      )
-    }
+    const needSplitCte = splitHourIsos.length > 0 || aligned
+    const repairLegacy = wantFable || checkPreheader
     // A legacy writer may have used a different Fable flag. Revisit those
     // hours only when the flag matters for a window or a count correction.
-    if (wantFable || checkPreheader) {
+    if (repairLegacy) {
       const match = []
       if (wantFable) match.push(`created_at >= ${addParam(new Date(win.earliestFableMs).toISOString())}::text`)
       if (checkPreheader) match.push(OUTCOME_CANDIDATES_SQL)
-      splitParts.push(`SELECT DISTINCT date_trunc('hour', created_at::timestamptz, 'UTC') AS b
+      ctes.push(`legacy_hours AS MATERIALIZED (SELECT DISTINCT date_trunc('hour', created_at::timestamptz, 'UTC') AS b
         FROM usage_logs WHERE ${LEGACY_FABLE_FALLBACK_SQL} AND (${match.join(' OR ')})
-          AND ${sealedRange} AND ${VALID_ISO_TS_SQL} AND pg_input_is_valid(created_at, 'timestamptz')`)
+          AND ${sealedRange} AND ${VALID_ISO_TS_SQL} AND pg_input_is_valid(created_at, 'timestamptz'))`)
     }
-    if (splitParts.length) ctes.push(`split_hours(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
-      SELECT
-        b AS bucket_start,
-        to_char(b AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lo_iso,
-        to_char((b + INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS hi_iso
-      FROM (
-        ${splitParts.join('\n          UNION\n          ')}
-      ) s(b)
-    )`)
+    const winJoinSql = win.joins.length ? `\n        ${win.joins.join('\n        ')}` : ''
+    if (needSplitCte) {
+      ctes.push(
+        ...buildSplitCtes({
+          splitHoursPh: splitHourIsos.length > 0 ? addParam(splitHourIsos) : null,
+          negative: aligned,
+          sealedTsPh,
+          unprunedTsPh,
+          winJoinSql,
+          bounds: [todayTextPh, win.w5Expr, win.w7Expr, win.wfExpr],
+          repairLegacy,
+        }),
+      )
+    }
 
     const rollupConds = [`r.bucket_start < ${sealedTsPh}`]
-    if (splitParts.length) rollupConds.push('NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)')
+    if (needSplitCte) rollupConds.push(SPLIT_KEY_ANTI_JOIN_SQL)
 
+    if (repairLegacy) rollupConds.push('NOT EXISTS (SELECT 1 FROM legacy_hours lh WHERE lh.b = r.bucket_start)')
     const rawSelect = (where, options) => billingSource(wantFable, where, options)
 
     // Older writers skipped failures before headers. For a sealed group, the
@@ -2319,10 +2428,24 @@ export class UsageLogsRepo {
         ${checkPreheader ? 'LEFT JOIN outcome_gaps g USING (bucket_start, account_id, vm_id, lifetime_account_id, is_fable)' : ''}
         WHERE ${rollupConds.join(' AND ')}`,
     ]
-    if (splitParts.length) baseBranches.push(`
-      SELECT s.*
-      FROM split_hours sh
-      CROSS JOIN LATERAL (${rawSelect('u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso')}) s`)
+    if (needSplitCte) {
+      // Only the raw rows of the replaced `(hour, account, vm, lifetime, fable)` tuples, read
+      // through `idx_reqlog_vm (vm_id, created_at)` per replaced (hour, slot).
+      for (const [from, vmPred] of [
+        ['split_hours sh', 'u.vm_id = ANY(sh.vm_ids)'],
+        ['split_hours_novm sh', "(u.vm_id IS NULL OR u.vm_id = '')"],
+      ]) {
+        baseBranches.push(`
+        SELECT s.*
+        FROM ${from}
+        CROSS JOIN LATERAL (${rawSelect(`u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso AND ${vmPred} AND ${SPLIT_KEY_MATCH_SQL}`)}
+        ) s`)
+      }
+    }
+    // A legacy Fable flag can change the tuple key. Replace the whole affected hour once.
+    if (repairLegacy) baseBranches.push(`
+      SELECT s.* FROM legacy_hours lh
+      CROSS JOIN LATERAL (${rawSelect(`u.created_at >= ${hourIsoSql('lh.b')} AND u.created_at < ${hourIsoSql("(lh.b + INTERVAL '1 hour')")}`)}) s`)
     baseBranches.push(rawSelect(`u.created_at >= ${sealedTextPh}`))
     if (headUpperTextPh) {
       baseBranches.push(rawSelect(`u.created_at < ${headUpperTextPh}`, { inAll: false }))
@@ -2359,13 +2482,13 @@ export class UsageLogsRepo {
   }
 
   async _readAccountRollup(pool, options, query) {
-    const rows = (await pool.query(query.sql, query.params)).rows
+    const rows = await this._readHeavyRowsAsync(pool, query.sql, query.params)
     if (options.checkPreheader || !rows.some(row => row.recheck_outcomes !== false)) return rows
     // Keep only a temporary preference for the complete query. Never reuse
     // the probe's amounts, totals or row set after a possible undercount.
     this._preferFullRollupUntil = performance.now() + FULL_ROLLUP_RECHECK_MS
     const full = this._billingRollupFromAccountAggQuery({ ...options, checkPreheader: true })
-    return (await pool.query(full.sql, full.params)).rows
+    return this._readHeavyRowsAsync(pool, full.sql, full.params)
   }
 
   _unpackBillingRollupRows(rows, { aligned = false, wantFable = false } = {}) {
@@ -2649,8 +2772,11 @@ export class UsageLogsRepo {
         : this._readRowAsync('SELECT value FROM settings WHERE key = ?', [PRUNED_THROUGH_KEY])
 
     let readPeriods
+    const pgPool = this.db?.engine === 'postgres' ? this._resolvePgPool() : null
+    const readHeavy = (sql, params) => pgPool
+      ? this._readHeavyRowsAsync(pgPool, sql, params, { translate: true })
+      : this._readRowsAsync(sql, params)
     if (useSqlRollup) {
-      const pgPool = this.db?.engine === 'postgres' ? this._resolvePgPool() : null
       const preferFull = this._preferFullRollupUntil > performance.now()
       const rollupState = pgPool ? await readDashboardRollupStateAsync(pgPool, { billing: !preferFull }) : null
       const options = {
@@ -2663,7 +2789,7 @@ export class UsageLogsRepo {
       const rollup = aggRollup || this._billingRollupQuery(options)
       readPeriods = async () => {
         const rows = aggRollup ? await this._readAccountRollup(pgPool, options, rollup)
-          : await this._readRowsAsync(rollup.sql, rollup.params)
+          : await readHeavy(rollup.sql, rollup.params)
         return this._unpackBillingRollupRows(rows, { aligned, wantFable: rollup.wantFable })
       }
     } else {
@@ -2684,7 +2810,7 @@ export class UsageLogsRepo {
     const [lifetimeRows, periods, healthRows, originRow, schemaRow, prunedRow] = await Promise.all([
       this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
       readPeriods(),
-      this._readRowsAsync(healthQuery.sql, healthQuery.params),
+      readHeavy(healthQuery.sql, healthQuery.params),
       readOriginRow(),
       readSchemaRow(),
       readPrunedRow(),

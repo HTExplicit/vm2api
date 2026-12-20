@@ -5,6 +5,7 @@ pub mod auth;
 pub mod backups;
 pub mod cluster;
 pub mod cluster_manager;
+pub mod computer_specs;
 pub mod crag;
 pub mod dbmetrics;
 pub mod integration;
@@ -15,6 +16,7 @@ pub mod keyscope;
 pub mod logs;
 pub mod onboarding;
 pub mod p7util;
+pub mod plugins;
 pub mod pricing;
 pub mod proxies;
 pub mod proxy_view;
@@ -94,5 +96,7 @@ pub fn registry() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     out.extend(scheduler_pools::handlers());
     out.extend(crate::p10::handlers());
     out.extend(slots::handlers());
+    out.extend(computer_specs::handlers());
+    out.extend(plugins::handlers());
     out
 }

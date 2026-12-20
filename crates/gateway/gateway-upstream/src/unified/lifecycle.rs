@@ -4,14 +4,15 @@ use super::{
     Arc, AttemptDiagnostics, BillingDelta, Bytes, BytesMut, CanonicalStreamError,
     ClientStreamEncoder, ClientWireOptions, CompactString, DebugResponseCapture, Duration,
     ExtraBillingUsage, FailoverConfig, FlatStreamEvent, FlatUsage, HeaderMap, HeartbeatRequest,
-    InboundEndpointKind, InflightMeta, Instant, LogSink, PersonaHideConfig, PriceCatalog,
-    PricingChannelContext, ProtoCacheTtl, RequestAttemptRow, ResolvedRequestLog, SchedulerEngine,
-    SidebandObservabilitySink, SseStreamProcessor, TargetChannel, UnifiedPricingInput,
-    UnifiedRequestContext, UsageLogRow, Value, api_key_kind_for_log,
-    apply_persona_hide_to_flat_usage, build_client_stream_encoder, compute_model_mismatch,
-    emit_sideband_observability, extract_image_tool_model_from_inbound, extract_inbound_facts,
-    group_id_for_log, mpsc, session_id_for_log, should_force_sync_flush_for_request,
-    sse_frame_is_substantive_progress, target_channel_auth_method, target_channel_via,
+    InboundEndpointKind, InflightMeta, Instant, LogSink, ParsedInbound, PersonaHideConfig,
+    PriceCatalog, PricingChannelContext, ProtoCacheTtl, RawAttemptTelemetry, RequestAttemptRow,
+    ResolvedRequestLog, SchedulerEngine, SidebandObservabilitySink, SseStreamProcessor,
+    TargetChannel, UnifiedPricingInput, UnifiedRequestContext, UsageLogRow, Value,
+    api_key_kind_for_log, apply_persona_hide_to_flat_usage, build_client_stream_encoder,
+    compute_model_mismatch, emit_sideband_observability, extract_image_tool_model_from_inbound,
+    extract_inbound_facts, group_id_for_log, mpsc, scheduler_wait_ms, session_id_for_log,
+    should_force_sync_flush_for_request, sse_frame_is_substantive_progress,
+    target_channel_auth_method, target_channel_via,
 };
 
 /// RAII guard for unified data-plane live inflight tracking (`vm2api:live:inflight` +
@@ -19,50 +20,32 @@ use super::{
 /// Tracks `routing` -> `acquiring` -> `streaming` phase transitions and guarantees
 /// `LogSink::clear_inflight` on completion, error, abort, or task drop.
 pub(super) struct UnifiedInflightGuard {
-    pub(super) log_sink: Arc<dyn LogSink>,
-    pub(super) request_id: CompactString,
-    pub(super) meta: InflightMeta,
-    pub(super) cleared: bool,
+    log_sink: Arc<dyn LogSink>,
+    meta: Arc<parking_lot::Mutex<Option<InflightMeta>>>,
 }
 
 impl UnifiedInflightGuard {
     pub(super) fn start(log_sink: Arc<dyn LogSink>, meta: InflightMeta) -> Self {
-        let request_id = meta.request_id.clone();
         let skipped = meta.log_mode.as_deref() == Some("off");
         if !skipped {
-            log_sink.mark_inflight(request_id.as_str(), &meta);
+            log_sink.mark_inflight(meta.request_id.as_str(), &meta);
         }
         Self {
             log_sink,
-            request_id,
-            meta,
-            cleared: skipped,
+            meta: Arc::new(parking_lot::Mutex::new((!skipped).then_some(meta))),
         }
     }
 
     pub(super) fn update_phase(&mut self, mutate: impl FnOnce(&mut InflightMeta)) {
-        if self.cleared {
-            return;
+        if let Some(meta) = self.meta.lock().as_mut() {
+            mutate(meta);
+            self.log_sink.mark_inflight(meta.request_id.as_str(), meta);
         }
-        mutate(&mut self.meta);
-        self.log_sink
-            .mark_inflight(self.request_id.as_str(), &self.meta);
-    }
-
-    pub(super) fn snapshot_meta(&self) -> Option<(Arc<dyn LogSink>, CompactString, InflightMeta)> {
-        (!self.cleared).then(|| {
-            (
-                Arc::clone(&self.log_sink),
-                self.request_id.clone(),
-                self.meta.clone(),
-            )
-        })
     }
 
     pub(super) fn clear_now(&mut self) {
-        if !self.cleared {
-            self.cleared = true;
-            self.log_sink.clear_inflight(self.request_id.as_str());
+        if let Some(meta) = self.meta.lock().take() {
+            self.log_sink.clear_inflight(meta.request_id.as_str());
         }
     }
 }
@@ -83,8 +66,11 @@ impl ActiveLeaseHeartbeatGuard {
     pub(super) fn spawn(
         engine: Arc<SchedulerEngine>,
         lease_id: scheduler_proto::LeaseId,
-        inflight_refresh: Option<(Arc<dyn LogSink>, CompactString, InflightMeta)>,
+        inflight: Option<&UnifiedInflightGuard>,
     ) -> Self {
+        // Serialize refresh with updates and clear. A pre-dispatch snapshot would
+        // erase the outbound ID on every heartbeat or resurrect a finished row.
+        let refresh = inflight.map(|guard| (Arc::clone(&guard.log_sink), Arc::clone(&guard.meta)));
         let interval_dur = stream_lease_heartbeat_interval(engine.lease_ttl_ms());
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval_dur);
@@ -99,8 +85,10 @@ impl ActiveLeaseHeartbeatGuard {
                 if resp.renewed == 0 {
                     break;
                 }
-                if let Some((ref sink, ref req_id, ref meta)) = inflight_refresh {
-                    sink.mark_inflight(req_id.as_str(), meta);
+                if let Some((sink, current)) = &refresh {
+                    if let Some(meta) = current.lock().as_ref() {
+                        sink.mark_inflight(meta.request_id.as_str(), meta);
+                    }
                 }
             }
         });
@@ -316,6 +304,8 @@ pub struct PreCommitKeepalivePlan {
     pub delay: Duration,
     pub interval: Duration,
     pub frame: Bytes,
+    /// Set by ingress before sending the first heartbeat, which commits HTTP 200.
+    pub committed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// `None` when the client cannot be kept alive before the first byte: non-streaming,
@@ -362,6 +352,7 @@ pub fn plan_pre_commit_keepalive(
         delay: Duration::from_millis(delay_ms),
         interval: Duration::from_millis(interval_ms),
         frame,
+        committed: Arc::default(),
     })
 }
 
@@ -390,18 +381,62 @@ pub(super) struct ClientCancelDropState {
     pub(super) requested_model: String,
     pub(super) stream: bool,
     pub(super) session_key: Option<String>,
+    pub(super) parsed_inbound: Option<Arc<ParsedInbound>>,
     pub(super) dispatched: bool,
     pub(super) logged_vm_id: Option<String>,
     pub(super) account_id: Option<String>,
     pub(super) logged_usage_account_id: Option<String>,
     pub(super) upstream_model: Option<String>,
     pub(super) via_str: Option<&'static str>,
+    pub(super) target_channel: Option<TargetChannel>,
     pub(super) attempt_count: i32,
     pub(super) attempt_has_tools: bool,
     pub(super) outbound_session_id: Option<String>,
     pub(super) scheduler_session_id: Option<String>,
     pub(super) inbound_device_id: Option<String>,
     pub(super) reasoning_effort: Option<String>,
+    pub(super) observed_usage: FlatUsage,
+    pub(super) extra_billing: ExtraBillingUsage,
+    pub(super) persona_hide: Option<PersonaHideConfig>,
+    pub(super) cache_ttl: Option<ProtoCacheTtl>,
+    pub(super) fast_mode: bool,
+    pub(super) observed_service_tier: Option<String>,
+}
+
+impl ClientCancelDropState {
+    pub(super) fn reset_attempt_observed_billing(&mut self) {
+        self.observed_usage = FlatUsage::default();
+        self.extra_billing = ExtraBillingUsage::default();
+        self.observed_service_tier = None;
+    }
+
+    pub(super) fn observe_usage(&mut self, usage: &FlatUsage) {
+        self.observed_usage.merge_from(usage);
+    }
+
+    pub(super) fn observe_service_tier(&mut self, tier: Option<&str>) {
+        if let Some(st) = tier.map(str::trim).filter(|s| !s.is_empty()) {
+            self.observed_service_tier = Some(st.to_owned());
+        }
+    }
+
+    pub(super) fn sync_from_raw_telemetry(&mut self, telemetry: &RawAttemptTelemetry) {
+        self.observed_usage = telemetry.observed_usage;
+        self.extra_billing = telemetry.observed_extra_billing.clone();
+        self.observed_service_tier = telemetry.observed_service_tier.clone();
+    }
+
+    /// Marks the request as already committed to a final usage/billing write so a
+    /// drop during post-enqueue async flush awaits cannot emit a duplicate 499 row.
+    pub(super) fn mark_finalized(&mut self) {
+        self.dispatched = false;
+    }
+}
+
+pub(super) struct ClientCancelBillingDeps {
+    pub(super) auth_store: Arc<dyn gateway_store::AuthStore>,
+    pub(super) price_catalog: Arc<PriceCatalog>,
+    pub(super) inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 pub(super) struct ClientCancelDropGuard {
@@ -409,6 +444,7 @@ pub(super) struct ClientCancelDropGuard {
     pub(super) engine: Arc<SchedulerEngine>,
     pub(super) log_sink: Arc<dyn LogSink>,
     pub(super) observability: Option<Arc<dyn SidebandObservabilitySink>>,
+    pub(super) billing_deps: Option<ClientCancelBillingDeps>,
     pub(super) ctx: UnifiedRequestContext,
     pub(super) started_at: Instant,
     pub(super) state: ClientCancelDropState,
@@ -427,6 +463,7 @@ impl ClientCancelDropGuard {
             engine,
             log_sink,
             observability,
+            billing_deps: None,
             ctx: ctx.clone(),
             started_at,
             state: ClientCancelDropState {
@@ -434,20 +471,42 @@ impl ClientCancelDropGuard {
                 requested_model: String::new(),
                 stream: false,
                 session_key: None,
+                parsed_inbound: None,
                 dispatched: false,
                 logged_vm_id: None,
                 account_id: None,
                 logged_usage_account_id: None,
                 upstream_model: None,
                 via_str: None,
+                target_channel: None,
                 attempt_count: 0,
                 attempt_has_tools: false,
                 outbound_session_id: None,
                 scheduler_session_id: None,
                 inbound_device_id: None,
                 reasoning_effort: None,
+                observed_usage: FlatUsage::default(),
+                extra_billing: ExtraBillingUsage::default(),
+                persona_hide: None,
+                cache_ttl: None,
+                fast_mode: false,
+                observed_service_tier: None,
             },
         }
+    }
+
+    pub(super) fn with_billing(
+        mut self,
+        auth_store: Arc<dyn gateway_store::AuthStore>,
+        price_catalog: Arc<PriceCatalog>,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
+        self.billing_deps = Some(ClientCancelBillingDeps {
+            auth_store,
+            price_catalog,
+            inflight_token,
+        });
+        self
     }
 
     pub(super) fn state_mut(&mut self) -> &mut ClientCancelDropState {
@@ -464,7 +523,38 @@ impl Drop for ClientCancelDropGuard {
         if !self.armed || !self.state.dispatched {
             return;
         }
-        let _ = enqueue_client_cancelled_usage_log(
+        let inbound_json = self
+            .state
+            .parsed_inbound
+            .as_deref()
+            .and_then(ParsedInbound::raw_json);
+        let req_service_tier = inbound_json.and_then(|v| {
+            v.get("service_tier")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let eff_tier = self
+            .state
+            .observed_service_tier
+            .as_deref()
+            .or(req_service_tier.as_deref());
+        let billing = match (&self.billing_deps, self.state.target_channel) {
+            (Some(deps), Some(target_channel)) => Some(CancelledUsageBilling {
+                auth_store: &deps.auth_store,
+                price_catalog: &deps.price_catalog,
+                inbound_json,
+                target_channel,
+                observed_usage: Some(&self.state.observed_usage),
+                extra_billing: Some(&self.state.extra_billing),
+                persona_hide: self.state.persona_hide.as_ref(),
+                cache_ttl: self.state.cache_ttl,
+                fast_mode: self.state.fast_mode,
+                service_tier: eff_tier,
+                upstream_service_tier: self.state.observed_service_tier.as_deref(),
+            }),
+            _ => None,
+        };
+        if let Some((delta, staged)) = enqueue_client_cancelled_usage_log(
             Some(self.engine.as_ref()),
             &self.log_sink,
             self.observability.as_ref(),
@@ -488,8 +578,21 @@ impl Drop for ClientCancelDropGuard {
             self.state.reasoning_effort.clone(),
             self.state.inbound_device_id.clone(),
             self.state.attempt_has_tools,
-            None,
-        );
+            billing,
+        ) {
+            if let Some(deps) = &self.billing_deps
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let auth_store = Arc::clone(&deps.auth_store);
+                let inflight_token = deps.inflight_token.clone();
+                handle.spawn(async move {
+                    let _inflight = inflight_token;
+                    let _ = auth_store
+                        .record_billing_delta_with_stage(delta, staged)
+                        .await;
+                });
+            }
+        }
     }
 }
 
@@ -787,6 +890,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
             terminal_state: row.final_state.clone(),
             ttft_ms: first_byte_ms,
             latency_ms: Some(now_ms.saturating_sub(committed.started_ms) as i64),
+            wait_ms: scheduler_wait_ms(committed.queue_wait_ms, committed.scheduling_ms),
             queue_wait_ms: committed.queue_wait_ms,
             scheduling_ms: committed.scheduling_ms,
             error_code: row.error_code.clone(),

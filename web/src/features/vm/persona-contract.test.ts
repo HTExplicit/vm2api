@@ -16,6 +16,7 @@ vi.mock('@/lib/session', () => ({
   clearSession: vi.fn(),
   hasSession: () => true,
   sessionToken: () => '',
+  storedUser: () => 'admin',
   sessionRevision: () => 0,
 }))
 

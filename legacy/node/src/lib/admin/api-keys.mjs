@@ -273,6 +273,18 @@ async function ensureBillingAppliedOpsTable(pgPool) {
   BILLING_OPS_TABLE_POOLS.add(pgPool)
 }
 
+// Only the native gateway enforces image-specific routing and pricing.
+export function supportsLegacyKeyPolicy(record) {
+  return (record?.key_mode == null || record.key_mode === 'standard') && record?.image_billing == null
+}
+
+function requireLegacyKeyPolicy(record) {
+  if (!supportsLegacyKeyPolicy(record)) {
+    throw Object.assign(new Error('图片专用密钥需要原生网关'), { code: 'unsupported_key_mode' })
+  }
+}
+
+
 export class ApiKeyStore {
   constructor({
     dataDir,
@@ -667,6 +679,7 @@ export class ApiKeyStore {
       apiKeyCache.putSync(cacheKey, rec)
       if (!rec) return { ok: false, reason: 'invalid' }
     }
+    if (!supportsLegacyKeyPolicy(rec)) return { ok: false, reason: 'invalid' }
     const owner = rec.user_id ? this._loadOwnerSync(rec.user_id) : null
     if (rec.user_id && (!owner || owner.status !== 'active')) {
       return { ok: false, reason: 'user_disabled' }
@@ -696,6 +709,7 @@ export class ApiKeyStore {
     const rawRec = await apiKeyCache.get(cacheKey, () => this._loadByTokenOrHashAsync(token, hash))
     if (!rawRec) return { ok: false, reason: 'invalid' }
     const rec = this._mergePendingSnapshot(rawRec)
+    if (!supportsLegacyKeyPolicy(rec)) return { ok: false, reason: 'invalid' }
     const owner = rec.user_id ? await this._loadOwnerAsync(rec.user_id) : null
     if (rec.user_id && (!owner || owner.status !== 'active')) {
       return { ok: false, reason: 'user_disabled' }
@@ -714,6 +728,7 @@ export class ApiKeyStore {
   }
 
   _buildCreateRecord(input = {}) {
+    requireLegacyKeyPolicy(input)
     const name =
       String(input.name || 'default')
         .trim()
@@ -807,6 +822,8 @@ export class ApiKeyStore {
   }
 
   _applyUpdatePatch(id, rec, patch = {}) {
+    requireLegacyKeyPolicy(rec)
+    requireLegacyKeyPolicy(patch)
     if (patch.name != null) rec.name = String(patch.name).trim().slice(0, 100) || rec.name
     if (patch.status != null) {
       const st = String(patch.status).toLowerCase()
