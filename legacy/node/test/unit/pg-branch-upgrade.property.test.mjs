@@ -64,6 +64,10 @@ test('apply once from empty, 041, 041p06, 041p07 or 044, preserve existing data 
           if (installed.length) {
             assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: fixture(t, installed) }), installed)
             before = await ledger()
+            if (installed.at(-1).startsWith('044_')) {
+              await pool.query(`INSERT INTO api_keys (id, name, key, key_hash, allowed_models, quota_used)
+                VALUES ('pre-upgrade', 'fixture', 'old', 'old-hash', 'legacy-model-list', 1.25)`)
+            }
             await pool.query(
               'INSERT INTO codex_slot_runtime (vm_id, extra_json, updated_at) SELECT ord::text, v, now()::text FROM unnest($1::text[]) WITH ORDINALITY AS x(v, ord)',
               [values],
@@ -72,6 +76,13 @@ test('apply once from empty, 041, 041p06, 041p07 or 044, preserve existing data 
           assert.deepEqual(await applyPgMigrations(pool), files.slice(installed.length))
           const after = await ledger()
           assert.deepEqual(after.slice(-7).map((r) => r.version), ['042', '043', '044', '045', '046', '047', '048'])
+          if (before.at(-1)?.version === '044') {
+            const keys = await pool.query("SELECT key_mode, image_billing, allowed_models, quota_used FROM api_keys WHERE id = 'pre-upgrade'")
+            assert.deepEqual(keys.rows, [{ key_mode: 'standard', image_billing: null, allowed_models: 'legacy-model-list', quota_used: 1.25 }])
+            const indexes = await pool.query(`SELECT indexrelid FROM pg_index WHERE indisvalid AND indisready AND indexrelid IN
+              (to_regclass('idx_usage_dash_hr_acct_negative'), to_regclass('idx_sched_penalties_cooldown_until'))`)
+            assert.equal(indexes.rowCount, 2)
+          }
           const overload = await pool.query(`SELECT indisvalid, indisready FROM pg_index
             WHERE indexrelid = to_regclass('idx_request_attempt_codex_overload_end')`)
           assert.deepEqual(overload.rows, [{ indisvalid: true, indisready: true }])

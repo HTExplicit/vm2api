@@ -266,12 +266,13 @@ export function PoolFormDialog({
             defaultSessionQueueTimeoutMs(merged.provider_scope) }
         })
         const prior = new Set(previousKeys.current)
-        previousKeys.current = initial.members.map(m => `${m.node_type}:${m.node_id}`)
+        const incomingMembers = initial.members ?? []
+        previousKeys.current = incomingMembers.map(m => `${m.node_type}:${m.node_id}`)
         setSelectedNodeKeys((selected) => {
           const edits = new Map<string, boolean>()
           for (const key of selected) if (!prior.has(key)) edits.set(key, true)
           for (const key of prior) if (!selected.includes(key)) edits.set(key, false)
-          return [...selectedPoolMembers(initial.members, edits)]
+          return [...selectedPoolMembers(incomingMembers, edits)]
         })
         const before = numTextsFromDraft(previous)
         const after = numTextsFromDraft(incoming)
