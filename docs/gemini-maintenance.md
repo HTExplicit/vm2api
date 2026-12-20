@@ -20,7 +20,7 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 - **安装运行环境**：通过已初始化的维护服务执行固定安装动作，不接收浏览器提供的命令或目录。
 - **修复安装 / 恢复推理环境**：修复可验证的宿主输入并启动 Gemini 服务；apt 宿主缺少运行工具时，只安装固定的 nodejs/python3/iproute2/nftables/util-linux/bubblewrap/curl/kbd 包。非 apt 宿主需先按诊断补齐工具。不重启控制面、不换绑代理、不修改 Google 资格或全局转发策略。完成后选择已有环境，在下方拉取模型并显式发送一次短文本试聊。
 - **仅更新 CLI**：只允许与所选签名清单及已安装原生组件相容的 CLI。不能任意执行 `agy update` 或把最新官方 CLI 直接覆盖到受信路径。
-- **Antigravity CLI（agy）版本**由宿主已验证的本地载荷决定。协议规格以 1.5.27 标定，最低版本为 1.5.20。维护诊断会提示低于最低版本或无法识别的 CLI。切换前校验来源、签名、文件摘要及既有授权兼容性。仅升级控制面会保留原有 CLI。
+- **Antigravity CLI（agy）版本**由宿主已验证的本地载荷决定。当前仓库协议规格的标定与最低版本均为 1.6.0。维护诊断会提示低于最低版本或无法识别的 CLI。切换前校验来源、签名、文件摘要及既有授权兼容性。仅升级控制面会保留原有 CLI。
 - **更新 CRAGGemini / 回滚上一版**：当前不再提供公开发版载荷目录，版本更新需通过 `--gemini-payload-source DIR` 提供本地签名载荷。维护服务仍支持本地载荷的诊断、修复、恢复和回滚；缺少发版目录时，发版更新返回 `gemini_maintenance_local_payload_source_required`，不会下载载荷。
 - **默认联网搜索（Google Search）**：即时保存的全局开关（对应 `PUT /api/panel/routing` 中的 `gemini.default_google_search`，默认开启）。开启后，经由 CRAGGemini 通道的任意入站协议请求（Gemini 原生、Anthropic Messages、OpenAI Chat、OpenAI Responses，含已携带客户端工具的请求）均默认追加 `{"googleSearch": {}}`（自动去重），从而激活原生 `search_web` 联网搜索；仅跳过 `compact` 压缩回合与 `tool_choice: none` / 指定单个强制工具的请求，不影响 Gemini API Direct 或 Google AI Plan 通道。
 

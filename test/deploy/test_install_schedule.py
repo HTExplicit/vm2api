@@ -80,31 +80,35 @@ docker() {
                             self.assertEqual(result.returncode, int(should_refresh and failed), result.stderr)
                             lines = trace.read_text().splitlines() if trace.exists() else []
                             self.assertEqual(lines, [
-                                "exec vm2api node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api 4"
+                                "exec vm2api node /opt/vm2api/legacy/scripts/fleet-services.mjs /opt/vm2api 4"
                             ] if should_refresh else [])
                             if should_refresh and failed:
                                 self.assertNotIn("安装完成", result.stdout)
                                 self.assertNotIn("已更新到", result.stdout)
 
     def test_crag_update_uses_existing_host_or_container_without_compose_restart(self):
-        for container in (False, True):
-            with self.subTest(container=container), tempfile.TemporaryDirectory() as tmp:
+        for container, layout in ((False, ''), (True, 'legacy/'), (True, '')):
+            with self.subTest(container=container, layout=layout), tempfile.TemporaryDirectory() as tmp:
                 trace = Path(tmp) / "trace"
                 mock = r'''
 need_root() { :; }
 docker() {
   if [ "$1" = inspect ]; then echo "$CONTAINER"; return; fi
+  if [ "$3" = test ]; then
+    [ "$5" = "/opt/vm2api/${LAYOUT}scripts/update-crag.mjs" ]
+    return
+  fi
   printf 'docker:%s\n' "$*" >> "$TRACE"
 }
 node() { printf 'node:%s\n' "$*" >> "$TRACE"; }
 '''
                 result = run_installer(
                     'INSTALL_DIR=/test-root; CRAG_TARGET_VERSION=v2.0.1; cmd_update_crag',
-                    mock=mock, extra_env={"TRACE": str(trace), "CONTAINER": str(container).lower()},
+                    mock=mock, extra_env={"TRACE": str(trace), "CONTAINER": str(container).lower(), "LAYOUT": layout},
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 expected = (
-                    'docker:exec vm2api node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api v2.0.1'
+                    f'docker:exec vm2api node /opt/vm2api/{layout}scripts/update-crag.mjs /opt/vm2api v2.0.1'
                     if container else 'node:/test-root/scripts/update-crag.mjs /test-root v2.0.1'
                 )
                 self.assertEqual(trace.read_text().strip(), expected)
