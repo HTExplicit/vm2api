@@ -494,6 +494,7 @@ _BLOCKED_UPSTREAM_MODEL_RE = re.compile(r"(?:^tab_|(?:-disabled)\Z)", re.I)
 _PREFERRED_SESSION_MODEL_PATTERNS = (
     re.compile(r"^gemini-3\.8-flash-medium\Z", re.I),
     re.compile(r"^gemini-3\.8-flash(?:-(?:low|medium|high))?\Z", re.I),
+    re.compile(r"^gemini-(?:4-)?helium(?:-(?:minimal|low|medium|high|xhigh))?\Z", re.I),
     re.compile(
         r"^gemini-4-(?:neon|hydrogen|argon|carbon)(?:-(?:low|medium|high|xhigh))?\Z",
         re.I,
@@ -2324,41 +2325,254 @@ _SAFE_ERROR_SECRET_RE = re.compile(
     r'''|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password)[\\"']*\s*[:=]\s*.*''',
     re.IGNORECASE,
 )
-_SAFE_VALIDATION_ACTION_URL_RE = re.compile(
-    r"https://accounts\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,2000}\Z"
+_SAFE_URL_SECRET_RE = re.compile(
+    r"Bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s\"'<>]*|postgres(?:ql)?://[^\s\"'<>]+"
+    r"|[a-z][a-z0-9+.-]*://[^\s/\"'<>]*@[^\s\"'<>]*",
+    re.IGNORECASE,
 )
-_SAFE_APPEAL_ACTION_URL_RE = re.compile(
-    r"https://(?:forms\.gle/[A-Za-z0-9_-]{6,64}|support\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,1800})\Z"
+_SAFE_ACTION_ORIGIN_RE = re.compile(
+    r"https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)\Z"
 )
+_SAFE_ACTION_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]+\Z")
+_SAFE_CONTINUE_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]*\Z")
+_SAFE_QUERY_KEY_RAW_RE = re.compile(r"[A-Za-z0-9._~+%-]+\Z")
+_SAFE_QUERY_VAL_RAW_RE = re.compile(r"[A-Za-z0-9._~:/?@!$'()*+,;=%-]+\Z")
+_SAFE_QUERY_KEY_DECODED_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}\Z")
+_SAFE_FORMS_PATH_RE = re.compile(r"/[A-Za-z0-9_-]{6,64}\Z")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9a-fA-F]{4}")
+_FORBIDDEN_ACTION_QUERY_KEYS = frozenset({
+    "code",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "password",
+    "token",
+    "oauth_token",
+    "redirect_uri",
+    "redirect",
+    "redirect_url",
+    "return_to",
+    "next",
+    "dest",
+    "destination",
+    "url",
+    "target",
+    "callback",
+    "post_logout_redirect_uri",
+})
+
+
+def _percent_decode_once_strict(text):
+    out = bytearray()
+    i = 0
+    raw = text.encode("utf-8")
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 0x25:  # '%'
+            if i + 2 >= n:
+                return None
+            hex_bytes = raw[i + 1 : i + 3]
+            try:
+                val = int(hex_bytes, 16)
+            except ValueError:
+                return None
+            if len(hex_bytes) != 2 or not all(
+                0x30 <= h <= 0x39 or 0x41 <= h <= 0x46 or 0x61 <= h <= 0x66 for h in hex_bytes
+            ):
+                return None
+            if val <= 0x1F or val == 0x7F:
+                return None
+            out.append(val)
+            i += 3
+        else:
+            out.append(b)
+            i += 1
+    try:
+        decoded = out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in decoded):
+        return None
+    return decoded
+
+
+def _has_url_secret_or_bad_encoding(value):
+    cur = value
+    for _ in range(3):
+        if _SAFE_URL_SECRET_RE.search(cur):
+            return True
+        nxt = _percent_decode_once_strict(cur)
+        if nxt is None:
+            return True
+        if nxt == cur:
+            break
+        cur = nxt
+    return bool(_SAFE_URL_SECRET_RE.search(cur))
+
+
+def _is_google_continue_host(host):
+    h = (host or "").lower()
+    return h == "google.com" or h.endswith(".google.com") or h.endswith(".google")
+
+
+def _validate_google_action_query(query, depth):
+    if not query:
+        return True
+    for segment in query.split("&"):
+        if "=" not in segment:
+            if segment.lower() == "authuser":
+                continue
+            return False
+        raw_key, raw_val = segment.split("=", 1)
+        if not raw_val:
+            if raw_key.lower() == "authuser":
+                continue
+            return False
+        if not raw_key:
+            return False
+        if not _SAFE_QUERY_KEY_RAW_RE.fullmatch(raw_key):
+            return False
+        if not _SAFE_QUERY_VAL_RAW_RE.fullmatch(raw_val):
+            return False
+        decoded_key = raw_key
+        for _ in range(3):
+            nxt = _percent_decode_once_strict(decoded_key)
+            if nxt is None:
+                return False
+            if nxt == decoded_key:
+                break
+            decoded_key = nxt
+        if not _SAFE_QUERY_KEY_DECODED_RE.fullmatch(decoded_key):
+            return False
+        lower_key = decoded_key.lower()
+        if lower_key in _FORBIDDEN_ACTION_QUERY_KEYS:
+            return False
+        if lower_key in ("continue", "followup"):
+            if depth >= 2:
+                return False
+            target = _percent_decode_once_strict(raw_val)
+            if target is None:
+                return False
+            if (
+                not target
+                or "#" in target
+                or any(ch.isspace() or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in target)
+                or _UNICODE_ESCAPE_RE.search(target)
+            ):
+                return False
+            try:
+                sub = urlsplit(target)
+            except ValueError:
+                return False
+            if (
+                sub.scheme != "https"
+                or not sub.netloc
+                or "@" in sub.netloc
+                or ":" in sub.netloc
+                or sub.username
+                or sub.password
+                or sub.port is not None
+                or sub.fragment
+                or not _is_google_continue_host(sub.hostname)
+            ):
+                return False
+            sub_path = sub.path or ""
+            if sub_path:
+                if (
+                    not _SAFE_CONTINUE_PATH_RE.fullmatch(sub_path)
+                    or "//" in sub_path
+                    or "\\" in sub_path
+                    or ".." in sub_path.split("/")
+                ):
+                    return False
+            if _has_url_secret_or_bad_encoding(target):
+                return False
+            if not _validate_google_action_query(sub.query, depth + 1):
+                return False
+        else:
+            rounds = [raw_val]
+            cur = raw_val
+            for _ in range(3):
+                nxt = _percent_decode_once_strict(cur)
+                if nxt is None:
+                    return False
+                rounds.append(nxt)
+                if nxt == cur:
+                    break
+                cur = nxt
+            for item in rounds:
+                lower_item = item.lower()
+                if (
+                    "http://" in lower_item
+                    or "https://" in lower_item
+                    or "//" in lower_item
+                    or "javascript:" in lower_item
+                    or "data:" in lower_item
+                    or _SAFE_URL_SECRET_RE.search(item)
+                ):
+                    return False
+    return True
 
 
 def _safe_error_action_url(value):
-    if not isinstance(value, str) or len(value) > 2048:
+    if not isinstance(value, str):
         return None
     candidate = value.strip()
-    if not candidate or "#" in candidate:
-        return None
-    if not (
-        _SAFE_VALIDATION_ACTION_URL_RE.fullmatch(candidate)
-        or _SAFE_APPEAL_ACTION_URL_RE.fullmatch(candidate)
+    if (
+        not candidate
+        or len(candidate) > 2048
+        or "#" in candidate
+        or any(ch.isspace() or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in candidate)
+        or _UNICODE_ESCAPE_RE.search(candidate)
     ):
         return None
-    # Only passive Google challenge/support parameters. Reject encoded delimiters,
-    # nested redirects and credentials before either persisting or rendering a link.
-    parts = urlsplit(candidate)
-    if not re.fullmatch(r"/[A-Za-z0-9._~/-]+", parts.path) or _SAFE_ERROR_SECRET_RE.search(candidate):
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
         return None
-    if parts.query and not all(
-        re.fullmatch(
-            r"(?:(?:plt|sarp|scc|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+"
-            r"|authuser"
-            r"|continue=https://developers\.google\.com/gemini-code-assist/auth/[A-Za-z0-9._~/-]+)",
-            item,
-        )
-        for item in parts.query.split("&")
+    if (
+        parts.scheme != "https"
+        or not parts.netloc
+        or "@" in parts.netloc
+        or ":" in parts.netloc
+        or parts.username
+        or parts.password
+        or parts.port is not None
+        or parts.fragment
     ):
+        return None
+    origin = f"{parts.scheme}://{parts.netloc.lower()}"
+    if not _SAFE_ACTION_ORIGIN_RE.fullmatch(origin):
+        return None
+    if (
+        not parts.path
+        or parts.path.lower().startswith("/o/oauth2/")
+        or not _SAFE_ACTION_PATH_RE.fullmatch(parts.path)
+        or "//" in parts.path
+        or "\\" in parts.path
+        or ".." in parts.path.split("/")
+    ):
+        return None
+    if origin == "https://forms.gle" and (not _SAFE_FORMS_PATH_RE.fullmatch(parts.path) or parts.query):
+        return None
+    if _has_url_secret_or_bad_encoding(candidate):
+        return None
+    if not _validate_google_action_query(parts.query, 0):
         return None
     return candidate
+
+
+def _action_url_fields(value):
+    safe = _safe_error_action_url(value)
+    if not safe:
+        return {}
+    if safe.startswith("https://accounts.google.com/"):
+        return {"validation_url": safe}
+    if safe.startswith("https://support.google.com/") or safe.startswith("https://forms.gle/"):
+        return {"appeal_url": safe}
+    return {}
 
 
 def _normalize_error_reason(value):
@@ -3203,11 +3417,17 @@ def read_account(
     skew_seconds=None,
     force=False,
     platform=None,
+    model=None,
+    project_id=None,
 ):
     payload = {"proxy_url": proxy_url, "api_key": api_key, "oauth_token": oauth_token}
     if isinstance(platform, str) and platform.strip():
         payload["platform"] = platform.strip().lower()
-    if method in ("oauth_refresh_import", "oauth", "oauth-models", "oauth-token-refresh"):
+    if isinstance(model, str) and model.strip():
+        payload["model"] = model.strip()
+    if isinstance(project_id, str) and project_id.strip():
+        payload["project_id"] = project_id.strip()
+    if method in ("oauth_refresh_import", "oauth", "oauth-models", "oauth-token-refresh", "oauth-validation-url"):
         oauth_clients = _resolve_host_oauth_clients(agy_path=agy_path)
         if oauth_clients:
             payload["oauth_clients"] = oauth_clients
@@ -5645,10 +5865,18 @@ class NativeAgy(Agy):
             self, final=terminal, include_advisory=terminal
         )
         if diagnostic is not None:
+            diag_url = _safe_error_action_url(
+                native_module().poll_diagnostic_url(
+                    getattr(self, "native_diagnostic", None), final=terminal
+                )
+            )
             return {
                 "state": "failed",
                 "text": "",
-                "error": {"code": diagnostic},
+                "error": {
+                    "code": diagnostic,
+                    **_action_url_fields(diag_url),
+                },
             }
         if result["state"] != "running":
             return result
@@ -6925,7 +7153,19 @@ class ResidentTestChatRun:
         diagnostic = session_diagnostic(self.session, include_advisory=False)
         if diagnostic is not None:
             self._done = True
-            return {"state": "failed", "text": "", "error": {"code": diagnostic}}
+            diag_url = _safe_error_action_url(
+                native_module().poll_diagnostic_url(
+                    getattr(self.session, "native_diagnostic", None), final=True
+                )
+            )
+            return {
+                "state": "failed",
+                "text": "",
+                "error": {
+                    "code": diagnostic,
+                    **_action_url_fields(diag_url),
+                },
+            }
         result = self._invocation.poll()
         if result["state"] != "running":
             self._done = True
@@ -6937,7 +7177,19 @@ class ResidentTestChatRun:
             elif result["state"] == "failed" and self.session.native_diagnostic is not None:
                 final_diag = self.session.native_diagnostic.poll(final=True)
                 if final_diag is not None:
-                    return {"state": "failed", "text": "", "error": {"code": final_diag}}
+                    diag_url = _safe_error_action_url(
+                        native_module().poll_diagnostic_url(
+                            self.session.native_diagnostic, final=True
+                        )
+                    )
+                    return {
+                        "state": "failed",
+                        "text": "",
+                        "error": {
+                            "code": final_diag,
+                            **_action_url_fields(diag_url),
+                        },
+                    }
             return result
         if not self.session.is_alive():
             self._done = True
@@ -7358,6 +7610,7 @@ class Host:
         self.state_file = self.directory / "environments.json"
         self.policy_file = self.directory / "runtime-policy.json"
         self.lock = threading.RLock()
+        self._admission_lock = threading.Lock()
         self._spawner = _Spawner()
         self.terminals = {}
         self.runs = {}
@@ -7380,6 +7633,7 @@ class Host:
         self.active_infers = {}
         self.last_inference = {}
         self._maintenance_draining = False
+        self._admission_change = None
         self._active_ops = 0
         self.runtime_policy = self._load_runtime_policy()
         self.network_scope = os.stat("/proc/self/ns/net").st_ino
@@ -9476,56 +9730,280 @@ class Host:
         self._schedule_warm_locked(identifier, force=True)
         return True
 
-    def _extract_validation_url_from_cli_logs(self, env):
+    @staticmethod
+    def _extract_action_urls_from_raw_log(raw):
+        if not isinstance(raw, str) or not raw:
+            return None
+        json_pat = re.compile(
+            r'(?:\\)?"(?:validation_url|validationUrl|verification_url|verificationUrl|appeal_url|appealUrl)(?:\\)?"\s*:\s*(?:\\)?"([^"\r\n]+?)(?:\\)?"'
+        )
+        bare_pat = re.compile(
+            r"https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)/(?:\\u00[0-9a-fA-F]{2}|\\/|[^\s\"'<>\\])+"
+        )
+        best_validation = None
+        best_appeal = None
+        for pat, grp in ((json_pat, 1), (bare_pat, 0)):
+            for match in pat.finditer(raw):
+                candidate = (
+                    match.group(grp)
+                    .replace(r"\u0026", "&")
+                    .replace(r"\u003d", "=")
+                    .replace(r"\/", "/")
+                    .replace(r"\"", '"')
+                    .rstrip("\\")
+                    .strip()
+                )
+                safe = _safe_error_action_url(candidate)
+                if not safe:
+                    continue
+                if safe.startswith("https://accounts.google.com/"):
+                    best_validation = safe
+                elif best_appeal is None or not safe.startswith("https://accounts.google.com/"):
+                    best_appeal = safe
+        return best_validation or best_appeal
+
+    def _collect_cli_log_dirs(self, env, *, session=None):
+        dirs = []
+        seen = set()
+
+        def add_dir(path):
+            if path is None:
+                return
+            key = str(path)
+            if key in seen:
+                return
+            seen.add(key)
+            dirs.append(Path(path))
+
+        env_id = env.get("id") if isinstance(env, dict) else None
+        profile_name = env.get("profile") if isinstance(env, dict) else None
+        host_dir = getattr(self, "directory", None)
+        if host_dir is not None and isinstance(env_id, str) and env_id:
+            if isinstance(profile_name, str) and profile_name:
+                add_dir(Path(host_dir) / env_id / profile_name / "home" / ".gemini" / "antigravity-cli" / "log")
+            shards_root = Path(host_dir) / "_shards"
+            try:
+                if shards_root.is_dir() and not shards_root.is_symlink():
+                    for shard_dir in shards_root.iterdir():
+                        try:
+                            if shard_dir.is_symlink() or not shard_dir.is_dir():
+                                continue
+                            add_dir(shard_dir / "accounts" / env_id / "home" / ".gemini" / "antigravity-cli" / "log")
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+        shards = getattr(self, "daemon_shards", None)
+        if isinstance(shards, dict) and isinstance(env_id, str) and env_id:
+            for shard in list(shards.values()):
+                acc_root = getattr(shard, "accounts_root", None)
+                if acc_root is not None:
+                    add_dir(Path(acc_root) / env_id / "home" / ".gemini" / "antigravity-cli" / "log")
+        if session is not None:
+            sess_dir = getattr(session, "directory", None)
+            if sess_dir is not None:
+                add_dir(Path(sess_dir) / "home" / ".gemini" / "antigravity-cli" / "log")
+            native_dir = getattr(session, "native_dir", None)
+            if native_dir is not None:
+                add_dir(Path(native_dir))
+                add_dir(Path(native_dir) / "acc")
+        return dirs
+
+    def _extract_validation_url_from_cli_logs(self, env, *, session=None):
         if not isinstance(env, dict):
             return None
         env_id = env.get("id")
-        profile_name = env.get("profile")
-        if not isinstance(env_id, str) or not env_id or not isinstance(profile_name, str) or not profile_name:
-            return None
-        log_dir = self.directory / env_id / profile_name / "home" / ".gemini" / "antigravity-cli" / "log"
-        try:
-            dir_stat = log_dir.lstat()
-            if not stat.S_ISDIR(dir_stat.st_mode):
-                return None
-            candidates = []
-            for entry in log_dir.iterdir():
-                if not entry.name.startswith("cli-") or not entry.name.endswith(".log"):
-                    continue
+        active_session = session
+        if active_session is None and isinstance(env_id, str) and env_id:
+            native_sessions = getattr(self, "native_sessions", None)
+            if isinstance(native_sessions, dict):
+                active_session = native_sessions.get(env_id)
+        if active_session is not None:
+            diag = getattr(active_session, "native_diagnostic", None)
+            if diag is not None:
                 try:
-                    info = entry.lstat()
-                except OSError:
+                    diag_url = _safe_error_action_url(
+                        native_module().poll_diagnostic_url(diag, final=True)
+                    )
+                    if diag_url:
+                        return diag_url
+                except Exception:
+                    pass
+        candidates = []
+        for log_dir in self._collect_cli_log_dirs(env, session=active_session):
+            try:
+                if log_dir.is_symlink():
                     continue
-                if stat.S_ISREG(info.st_mode):
-                    candidates.append((info.st_mtime_ns, entry))
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            for _, log_path in candidates[:2]:
-                fd = None
-                try:
-                    fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW)
-                    info = os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode):
-                        continue
-                    size = info.st_size
-                    if size <= 0:
-                        continue
-                    tail_bytes = min(size, 65536)
-                    if size > tail_bytes:
-                        os.lseek(fd, size - tail_bytes, os.SEEK_SET)
-                    raw = os.read(fd, tail_bytes).decode("utf-8", "replace")
-                except OSError:
+                dir_stat = log_dir.lstat()
+                if not stat.S_ISDIR(dir_stat.st_mode):
                     continue
-                finally:
-                    if fd is not None:
-                        os.close(fd)
-                matches = re.findall(r'"validation_url"\s*:\s*"([^"\\]+)"', raw)
-                for candidate in reversed(matches):
-                    safe = _safe_error_action_url(candidate)
-                    if safe:
-                        return safe
-        except OSError:
-            return None
+                for entry in log_dir.iterdir():
+                    if not entry.name.endswith(".log"):
+                        continue
+                    try:
+                        info = entry.lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        candidates.append((info.st_mtime_ns, entry))
+            except OSError:
+                continue
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _, log_path in candidates[:6]:
+            fd = None
+            try:
+                fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                size = info.st_size
+                if size <= 0:
+                    continue
+                tail_bytes = min(size, 65536)
+                if size > tail_bytes:
+                    os.lseek(fd, size - tail_bytes, os.SEEK_SET)
+                raw = os.read(fd, tail_bytes).decode("utf-8", "replace")
+            except OSError:
+                continue
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            safe = self._extract_action_urls_from_raw_log(raw)
+            if safe:
+                return safe
         return None
+
+    def _resolve_verification_action_urls(
+        self,
+        env,
+        *,
+        proxy_url=None,
+        model=None,
+        session=None,
+        error_code=None,
+        timeout=10,
+        allow_network_probe=True,
+    ):
+        if not isinstance(env, dict):
+            return {}
+        fields = {}
+
+        def _merge(val):
+            for k, v in _action_url_fields(val).items():
+                fields.setdefault(k, v)
+
+        _merge(self._extract_validation_url_from_cli_logs(env, session=session))
+        account = env.get("account") if isinstance(env.get("account"), dict) else {}
+        _merge(account.get("validation_url"))
+        _merge(account.get("appeal_url"))
+        eff_error_code = (
+            error_code
+            if isinstance(error_code, str) and error_code
+            else account.get("error_code")
+        )
+        if not eff_error_code:
+            ob = env.get("onboarding")
+            steps = ob.get("steps") if isinstance(ob, dict) else None
+            if isinstance(steps, dict):
+                cur = ob.get("current_step")
+                cur_step = steps.get(cur) if isinstance(cur, str) else None
+                if isinstance(cur_step, dict) and cur_step.get("status") == "failed":
+                    eff_error_code = cur_step.get("error_code")
+        if eff_error_code == "gemini_account_suspended":
+            has_needed_urls = "appeal_url" in fields
+        elif eff_error_code == "gemini_account_ineligible":
+            has_needed_urls = bool(fields)
+        else:
+            has_needed_urls = "validation_url" in fields
+        if has_needed_urls or not allow_network_probe:
+            return fields
+        env_id = env.get("id")
+        profile_name = env.get("profile")
+        if (
+            not isinstance(env_id, str)
+            or not env_id
+            or not isinstance(profile_name, str)
+            or not profile_name
+            or env.get("auth_method", "oauth") != "oauth"
+            or env.get("oauth_imported")
+        ):
+            return fields
+        eff_proxy = proxy_url if isinstance(proxy_url, str) and proxy_url.strip() else None
+        if eff_proxy is None:
+            entry = self._runtime_proxy_entry(env_id)
+            if entry and entry[0] == env.get("proxy_id"):
+                eff_proxy = entry[1]
+        if not eff_proxy:
+            return fields
+        now_mono = time.monotonic()
+        eff_timeout = max(5, min(16, int(timeout)))
+        probe_cache = getattr(self, "_validation_url_probe_at", None)
+        if probe_cache is None:
+            probe_cache = {}
+            self._validation_url_probe_at = probe_cache
+        probe_key = (env_id, eff_error_code or "")
+        last_entry = probe_cache.get(probe_key)
+        if isinstance(last_entry, tuple) and len(last_entry) == 2:
+            last_probe, prev_timeout = last_entry
+        elif isinstance(last_entry, (int, float)):
+            last_probe, prev_timeout = last_entry, 0
+        else:
+            last_probe, prev_timeout = None, 0
+        if (
+            isinstance(last_probe, (int, float))
+            and now_mono - last_probe < 2.0
+            and eff_timeout < prev_timeout + 4
+        ):
+            return fields
+        host_dir = getattr(self, "directory", None)
+        if host_dir is None:
+            return fields
+        self._heal_env_dir_perms(env)
+        profile_dir = Path(host_dir) / env_id / profile_name
+        env_platform = env_computer_platform(env)
+        try:
+            res = read_account(
+                self.env_uid(env),
+                eff_proxy,
+                "oauth-validation-url",
+                profile=profile_dir,
+                timeout=eff_timeout,
+                agy_path=self._agy_path(),
+                platform=env_platform,
+                model=model,
+                project_id=account.get("project_id"),
+            )
+        except (Failure, OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+            probe_cache[probe_key] = (time.monotonic(), eff_timeout)
+            return fields
+        if isinstance(res, dict):
+            _merge(res.get("validation_url"))
+            _merge(res.get("appeal_url"))
+        if fields:
+            probe_cache.pop(probe_key, None)
+        else:
+            probe_cache[probe_key] = (time.monotonic(), eff_timeout)
+        return fields
+
+    def _resolve_verification_action_url(
+        self,
+        env,
+        *,
+        proxy_url=None,
+        model=None,
+        session=None,
+        timeout=10,
+        allow_network_probe=True,
+    ):
+        fields = self._resolve_verification_action_urls(
+            env,
+            proxy_url=proxy_url,
+            model=model,
+            session=session,
+            timeout=timeout,
+            allow_network_probe=allow_network_probe,
+        )
+        return fields.get("validation_url") or fields.get("appeal_url")
 
     def _clear_eligibility_verified_on_failure_locked(
         self,
@@ -9849,6 +10327,7 @@ class Host:
         detail=None,
         upstream_reason=None,
         validation_url=None,
+        appeal_url=None,
     ):
         if state == "failed" and code == "gemini_inference_cancelled":
             state = "cancelled"
@@ -9857,9 +10336,6 @@ class Host:
         )
         safe_reason = (
             _normalize_error_reason(upstream_reason) if state == "failed" else None
-        )
-        safe_url = (
-            _safe_error_action_url(validation_url) if state == "failed" else None
         )
         evidence.update(
             state=state,
@@ -9878,15 +10354,17 @@ class Host:
             evidence["upstream_reason"] = safe_reason
         else:
             evidence.pop("upstream_reason", None)
-        if safe_url:
-            if safe_url.startswith("https://accounts.google.com/"):
-                evidence["validation_url"] = safe_url
-                evidence.pop("appeal_url", None)
-            else:
-                evidence["appeal_url"] = safe_url
-                evidence.pop("validation_url", None)
+        action_fields = {}
+        if state == "failed":
+            action_fields.update(_action_url_fields(validation_url))
+            action_fields.update(_action_url_fields(appeal_url))
+        if "validation_url" in action_fields:
+            evidence["validation_url"] = action_fields["validation_url"]
         else:
             evidence.pop("validation_url", None)
+        if "appeal_url" in action_fields:
+            evidence["appeal_url"] = action_fields["appeal_url"]
+        else:
             evidence.pop("appeal_url", None)
 
     def touch_environment(self, env, *, invalidate_business=True):
@@ -10629,6 +11107,12 @@ class Host:
             "latency_ms": round((time.monotonic() - started) * 1000),
         }
 
+    def _get_admission_lock(self):
+        lock = self.__dict__.get("_admission_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_admission_lock", threading.Lock())
+        return lock
+
     def save_environment(self, env, updated):
         if self.business_evidence_identity(env) != self.business_evidence_identity(
             updated
@@ -10636,8 +11120,11 @@ class Host:
             updated = {**updated, "business_evidence_generation": secrets.token_hex(16)}
         private_json(self.state_file, {**self.environments, env["id"]: updated})
         self.last_inference.pop(env["id"], None)
-        env.clear()
-        env.update(updated)
+        # Keep the object identity used by live workers. Admission must see
+        # either version, never the empty mapping between these two operations.
+        with self._get_admission_lock():
+            env.clear()
+            env.update(updated)
 
     def _sync_account_meta_into_computer_profile(self, env, *, fallback_account=None):
         cp = env.get("computer_profile")
@@ -11262,11 +11749,20 @@ class Host:
                 url = _safe_error_action_url(outcome.get("validation_url"))
                 if url and url.startswith("https://accounts.google.com/"):
                     record["validation_url"] = url
+                    acc = env.setdefault("account", {})
+                    if isinstance(acc, dict):
+                        acc["validation_url"] = url
                 elif url:
                     record["appeal_url"] = url
+                    acc = env.setdefault("account", {})
+                    if isinstance(acc, dict):
+                        acc["appeal_url"] = url
                 appeal = _safe_error_action_url(outcome.get("appeal_url"))
                 if appeal:
                     record["appeal_url"] = appeal
+                    acc = env.setdefault("account", {})
+                    if isinstance(acc, dict):
+                        acc["appeal_url"] = appeal
                 ob.update(status="failed", current_step=step)
             ob["updated_at"] = ts
             self.touch_environment(env, invalidate_business=False)
@@ -11533,23 +12029,37 @@ class Host:
         except native_module().NativeFailure as err:
             timed_out = time.monotonic() >= deadline
             code = "gemini_inference_timeout" if timed_out else err.code
-            resolved_validation_url = _safe_error_action_url(err.validation_url)
-            if resolved_validation_url is None and code == "gemini_account_verification_required":
-                resolved_validation_url = self._extract_validation_url_from_cli_logs(env)
+            action_fields = _action_url_fields(err.validation_url)
+            if code in (
+                "gemini_account_verification_required",
+                "gemini_account_ineligible",
+                "gemini_account_suspended",
+            ):
+                resolved_fields = self._resolve_verification_action_urls(
+                    snapshot,
+                    proxy_url=proxy_url,
+                    model=model,
+                    session=session,
+                    error_code=code,
+                    timeout=max(4, min(10, int(max(1.0, deadline - time.monotonic())))),
+                )
+                for k, v in resolved_fields.items():
+                    action_fields.setdefault(k, v)
             self.finish_inference(
                 evidence,
                 "failed",
                 code,
                 detail=err.message,
                 upstream_reason=err.upstream_reason,
-                validation_url=resolved_validation_url,
+                validation_url=action_fields.get("validation_url"),
+                appeal_url=action_fields.get("appeal_url"),
             )
             return {
                 "ok": False,
                 "error_code": code if code in ONBOARDING_ERROR_CODES else "gemini_inference_failed",
                 "error_message": err.message,
                 "upstream_reason": err.upstream_reason,
-                "validation_url": resolved_validation_url,
+                **action_fields,
                 "model": model,
                 "_evidence": (evidence, proxy_digest),
             }
@@ -11561,8 +12071,33 @@ class Host:
                 if isinstance(err, Failure) and err.code in ONBOARDING_ERROR_CODES
                 else "gemini_inference_failed"
             )
-            self.finish_inference(evidence, "failed", code)
-            return {"ok": False, "error_code": code, "model": model}
+            action_fields = {}
+            if code in (
+                "gemini_account_verification_required",
+                "gemini_account_ineligible",
+                "gemini_account_suspended",
+            ):
+                action_fields = self._resolve_verification_action_urls(
+                    snapshot,
+                    proxy_url=proxy_url,
+                    model=model,
+                    session=session,
+                    error_code=code,
+                    timeout=max(4, min(10, int(max(1.0, deadline - time.monotonic())))),
+                )
+            self.finish_inference(
+                evidence,
+                "failed",
+                code,
+                validation_url=action_fields.get("validation_url"),
+                appeal_url=action_fields.get("appeal_url"),
+            )
+            return {
+                "ok": False,
+                "error_code": code,
+                **action_fields,
+                "model": model,
+            }
         finally:
             if conn is not None:
                 conn.close()
@@ -13311,6 +13846,74 @@ class Host:
             "ttl_ms": 30000,
         }
 
+    def resolve_validation_url_request(self, body):
+        self._reject_if_maintenance_draining()
+        identifier = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(identifier, str) or not ID.fullmatch(identifier):
+            raise Failure(400)
+        with self.lock:
+            env = self.environments.get(identifier)
+            if env is None:
+                raise Failure(404)
+            proxy_url = body.get("proxy_url") if isinstance(body, dict) else None
+            if proxy_url is not None:
+                if body.get("proxy_id") != env["proxy_id"]:
+                    raise Failure(409)
+                proxy_config(proxy_url)
+                verify_proxy_sha256(body, proxy_url)
+                egress_opts = normalize_egress_options(body.get("egress_options"))
+                self._remember_runtime_proxy(env, proxy_url, egress_opts)
+            snapshot = dict(env)
+            binding = self.business_evidence_identity(env)
+            model = body.get("model") if isinstance(body, dict) and isinstance(body.get("model"), str) else None
+        action_fields = self._resolve_verification_action_urls(
+            snapshot,
+            proxy_url=proxy_url,
+            model=model,
+            timeout=15,
+        )
+        with self.lock:
+            current = self.environments.get(identifier)
+            if current is None:
+                raise Failure(404)
+            if action_fields and self.business_evidence_identity(current) == binding:
+                changed = False
+                acc = current.get("account")
+                if not isinstance(acc, dict):
+                    acc = {}
+                    current["account"] = acc
+                for field_key in ("validation_url", "appeal_url"):
+                    val = action_fields.get(field_key)
+                    if val and acc.get(field_key) != val:
+                        acc[field_key] = val
+                        changed = True
+                ob = current.get("onboarding")
+                steps = ob.get("steps") if isinstance(ob, dict) else None
+                if isinstance(steps, dict):
+                    for step in steps.values():
+                        if not isinstance(step, dict) or step.get("status") != "failed":
+                            continue
+                        if step.get("error_code") not in (
+                            "gemini_account_verification_required",
+                            "gemini_account_suspended",
+                            "gemini_account_ineligible",
+                        ):
+                            continue
+                        for field_key in ("validation_url", "appeal_url"):
+                            val = action_fields.get(field_key)
+                            if val and not step.get(field_key):
+                                step[field_key] = val
+                                changed = True
+                if changed:
+                    self.touch_environment(current, invalidate_business=False)
+                    self.save()
+            return {
+                "validation_url": action_fields.get("validation_url"),
+                "appeal_url": action_fields.get("appeal_url"),
+                "onboarding": self.onboarding_view(current),
+                "environment": self.view(current),
+            }
+
     def token_refresh_request(self, body, *, locked=False):
         self._reject_if_maintenance_draining()
         identifier = body.get("id") if isinstance(body, dict) else None
@@ -14098,16 +14701,15 @@ class Host:
 
     def request(self, operation, body):
         if operation == "infer-admit":
-            with self.lock:
-                self._reject_if_maintenance_draining()
-                self._check_admission_locked(self.environments.get(body.get("id")))
-                return {"allowed": True}
+            return self._infer_admit(body.get("id"))
         if operation == "infer-target":
             return self._resolve_infer_target(body)
         if operation == "usage-probe":
             return self.usage_probe_request(body, locked=False)
         if operation == "token-refresh":
             return self.token_refresh_request(body, locked=False)
+        if operation == "resolve-validation-url":
+            return self.resolve_validation_url_request(body)
         if operation == "onboarding-step":
             # Takes the lock only around its own state reads/writes (long network work), and
             # holds the shared maintenance lock like every mutating operation.
@@ -14138,7 +14740,39 @@ class Host:
             if env_to_warm is not None:
                 self._prewarm_license_cache_unlocked([env_to_warm], allow_swr=False)
         with self.lock:
-            return self._locked_request(operation, body)
+            # These operations can stop a worker before changing auth_state. Writers
+            # are serialized here, so only the affected environment needs a fence.
+            if operation not in ("logout", "delete", "disable", "authorize-rt", "onboarding-reset", "license-clear", "proxy-bind"):
+                return self._locked_request(operation, body)
+            with self._get_admission_lock():
+                self._admission_change = body.get("id")
+            try:
+                return self._locked_request(operation, body)
+            finally:
+                with self._get_admission_lock():
+                    self._admission_change = None
+
+    def _infer_admit(self, identifier):
+        # Cleanup can spend 500 ms per worker in health I/O under the global lock.
+        # Sample only the live gates. Reject a concurrent environment replacement or
+        # onboarding reset instead of caching an authorization across requests.
+        started = time.monotonic()
+        try:
+            if not isinstance(identifier, str):
+                raise Failure(409, "gemini_environment_conflict")
+            with self._get_admission_lock():
+                self._reject_if_maintenance_draining()
+                if getattr(self, "_admission_change", None) == identifier:
+                    raise Failure(409, "gemini_operation_busy")
+                env = self.environments.get(identifier)
+                self._check_admission_locked(env)
+                if self.environments.get(identifier) is not env:
+                    raise Failure(409, "gemini_environment_conflict")
+            return {"allowed": True}
+        finally:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if elapsed_ms >= 100:
+                print(f"Gemini host op=infer-admit reason=slow_admission elapsed_ms={elapsed_ms}", file=sys.stderr)
 
     def _reject_if_maintenance_draining(self):
         if getattr(self, "_maintenance_draining", False):
@@ -14174,7 +14808,8 @@ class Host:
         }
 
     def _maintenance_drain(self, active=True):
-        self._maintenance_draining = bool(active)
+        with self._get_admission_lock():
+            self._maintenance_draining = bool(active)
         stopped_idle = 0
         if self._maintenance_draining:
             active_infers_map = getattr(self, "active_infers", {}) or {}
@@ -14207,7 +14842,8 @@ class Host:
         }
 
     def _maintenance_interrupt(self):
-        self._maintenance_draining = True
+        with self._get_admission_lock():
+            self._maintenance_draining = True
         interrupted_infers = 0
         interrupted_runs = 0
         interrupted_terminals = 0
@@ -15406,6 +16042,7 @@ class Host:
         failoverable=None,
         upstream_status=None,
         validation_url=None,
+        appeal_url=None,
         limit=None,
         actual=None,
     ):
@@ -15424,8 +16061,10 @@ class Host:
             extra["failoverable"] = failoverable
         if type(upstream_status) is int and 400 <= upstream_status <= 599:
             extra["upstream_status"] = upstream_status
-        if isinstance(validation_url, str) and validation_url.strip():
-            extra["validation_url"] = validation_url.strip()
+        for key, value in _action_url_fields(validation_url).items():
+            extra[key] = value
+        for key, value in _action_url_fields(appeal_url).items():
+            extra[key] = value
         if (
             type(limit) is int
             and type(actual) is int
@@ -15832,9 +16471,21 @@ class Host:
             else:
                 safe_msg = None
             upstream_reason = None if diagnostic is not None else getattr(error, "upstream_reason", None)
-            validation_url = None if diagnostic is not None else _safe_error_action_url(getattr(error, "validation_url", None))
-            if validation_url is None and code == "gemini_account_verification_required":
-                validation_url = self._extract_validation_url_from_cli_logs(ctx.get("env"))
+            action_fields = _action_url_fields(getattr(error, "validation_url", None))
+            if code in (
+                "gemini_account_verification_required",
+                "gemini_account_ineligible",
+                "gemini_account_suspended",
+            ):
+                resolved_fields = self._resolve_verification_action_urls(
+                    ctx.get("env") or {},
+                    proxy_url=ctx.get("proxy_url"),
+                    model=ctx.get("model"),
+                    session=session,
+                    error_code=code,
+                )
+                for k, v in resolved_fields.items():
+                    action_fields.setdefault(k, v)
             limit = None if diagnostic is not None else getattr(error, "limit", None)
             actual = None if diagnostic is not None else getattr(error, "actual", None)
             if code in (
@@ -15852,7 +16503,7 @@ class Host:
             ctx["error_meta"] = {
                 "detail": safe_msg,
                 "upstream_reason": upstream_reason,
-                "validation_url": validation_url,
+                **action_fields,
             }
             self._emit_json_error(
                 handler,
@@ -15866,7 +16517,8 @@ class Host:
                 retryable=getattr(error, "retryable", None),
                 failoverable=getattr(error, "failoverable", None),
                 upstream_status=getattr(error, "upstream_status", None),
-                validation_url=validation_url,
+                validation_url=action_fields.get("validation_url"),
+                appeal_url=action_fields.get("appeal_url"),
                 limit=limit,
                 actual=actual,
             )
@@ -16072,6 +16724,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "onboarding-get",
                 "onboarding-reset",
                 "onboarding-step",
+                "resolve-validation-url",
             }:
                 raise Failure(404)
             if operation == "onboarding-step":

@@ -246,6 +246,7 @@ export function SystemPromptPage() {
       extra={
         <SlidingTabs
           variant='segmented'
+          idPrefix='system-brand'
           ariaLabel='服务商'
           items={BRAND_TABS}
           value={brand}
@@ -283,6 +284,9 @@ export function SystemPromptPage() {
           skeleton={<SettingsSkeleton />}
         >
           <div
+            id='system-brand-panel-anthropic'
+            role='tabpanel'
+            aria-labelledby='system-brand-tab-anthropic'
             hidden={brand !== 'anthropic'}
             className={
               brand === 'anthropic'
@@ -310,6 +314,9 @@ export function SystemPromptPage() {
             />
           </div>
           <div
+            id='system-brand-panel-google'
+            role='tabpanel'
+            aria-labelledby='system-brand-tab-google'
             hidden={brand !== 'google'}
             className={brand === 'google' ? 'animate-prompt-pane-in' : 'hidden'}
           >
@@ -325,6 +332,9 @@ export function SystemPromptPage() {
             />
           </div>
           <div
+            id='system-brand-panel-openai'
+            role='tabpanel'
+            aria-labelledby='system-brand-tab-openai'
             hidden={brand !== 'openai'}
             className={brand === 'openai' ? 'animate-prompt-pane-in' : 'hidden'}
           >

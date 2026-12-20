@@ -2,8 +2,10 @@
 //! (`src/lib/protocol/log-fields.mjs`, `src/lib/protocol/thinking.mjs`,
 //! `src/lib/identity/identity-rewrite.mjs`, `src/lib/admin/request-log.mjs`).
 
+use compact_str::CompactString;
 use gateway_ir::FlatStopReason;
 use gateway_store::ApiKeyAuthRecord;
+use http::HeaderMap;
 use serde_json::Value;
 
 /// Maximum length persisted in `usage_logs.{session_id, outbound_session_id, scheduler_session_id, inbound_device_id}`.
@@ -125,6 +127,80 @@ pub fn extract_device_id_from_body(body: Option<&Value>) -> Option<String> {
     meta.get("device_id")
         .and_then(Value::as_str)
         .and_then(|s| session_id_for_log(Some(s)))
+}
+
+/// Caller identity for scheduling and audit only. Codex egress uses the selected slot's installation.
+pub struct CodexInboundIdentity {
+    pub machine_id: Option<CompactString>,
+    pub device_id: Option<CompactString>,
+}
+
+impl CodexInboundIdentity {
+    pub fn resolve(headers: &HeaderMap, body: &Value, device: Option<&str>) -> Self {
+        fn id(raw: &str) -> Option<CompactString> {
+            let value = raw.trim();
+            (!value.is_empty()
+                && value.len() <= SESSION_ID_MAX
+                && !value.contains(char::is_control))
+            .then(|| CompactString::from(value))
+        }
+        fn field(obj: &Value, keys: &[&str]) -> Option<CompactString> {
+            keys.iter().find_map(|key| id(obj.get(*key)?.as_str()?))
+        }
+        fn turn_installation(raw: &[u8]) -> Option<CompactString> {
+            field(&serde_json::from_slice(raw).ok()?, &["installation_id"])
+        }
+        let header = |name: &str| id(headers.get(name)?.to_str().ok()?);
+        let meta = &body["metadata"];
+        let client = &body["client_metadata"];
+        let user = &meta["user_id"];
+        let parsed_user = user
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let sources = [parsed_user.as_ref().unwrap_or(user), meta, body, client];
+        let machine = header("x-machine-id")
+            .or_else(|| header("x-kin-machine-id"))
+            .or_else(|| {
+                sources.iter().find_map(|v| {
+                    field(v, &["machine_id", "machineId", "meachine_id", "meachineId"])
+                })
+            });
+        let device = device
+            .and_then(id)
+            .or_else(|| header("x-device-id"))
+            .or_else(|| header("x-kin-device-id"))
+            .or_else(|| {
+                sources
+                    .iter()
+                    .find_map(|v| field(v, &["device_id", "deviceId"]))
+            })
+            .or_else(|| header("x-codex-installation-id"))
+            .or_else(|| {
+                field(
+                    client,
+                    &[
+                        "x-codex-installation-id",
+                        "installation_id",
+                        "installationId",
+                        "ws_request_header_x_codex_installation_id",
+                    ],
+                )
+            })
+            .or_else(|| {
+                ["x-codex-turn-metadata", "turn_metadata", "turnMetadata"]
+                    .iter()
+                    .find_map(|key| {
+                        let turn = client.get(*key)?;
+                        field(turn, &["installation_id"])
+                            .or_else(|| turn_installation(turn.as_str()?.as_bytes()))
+                    })
+            })
+            .or_else(|| turn_installation(headers.get("x-codex-turn-metadata")?.as_bytes()));
+        Self {
+            machine_id: machine.clone().or_else(|| device.clone()),
+            device_id: device.or(machine),
+        }
+    }
 }
 
 /// Extract outbound `session_id` from a full Anthropic body JSON (`body.metadata.user_id`).
@@ -696,6 +772,9 @@ fn parse_gemini_model_for_audit(raw: &str) -> Option<(String, Option<&'static st
     if let Some(stripped) = work.strip_suffix("-thinking") {
         work = stripped.to_owned();
     }
+    if work == "gemini-4-helium" {
+        work = "gemini-helium".to_owned();
+    }
     Some((work, effort))
 }
 
@@ -709,7 +788,9 @@ pub fn compute_model_mismatch(requested: &str, upstream: &str) -> Option<i32> {
     }
     let norm = |m: &str| {
         let last = m.split('/').rfind(|s| !s.is_empty()).unwrap_or(m);
-        strip_1m_suffix(last).to_ascii_lowercase()
+        gateway_proto::normalize_claude_dotted_model_alias(strip_1m_suffix(last))
+            .as_ref()
+            .to_ascii_lowercase()
     };
     let norm_req = norm(req_trim);
     let norm_up = norm(up_trim);
@@ -1084,6 +1165,22 @@ mod tests {
             Some(0)
         );
         assert_eq!(
+            compute_model_mismatch("claude-opus-5.5", "claude-opus-5-5"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("claude-opus-5.5[1m]", "claude-opus-5-5"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("claude-sonnet-4.6", "claude-sonnet-4-6"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("claude-opus-5.5", "claude-sonnet-5-5"),
+            Some(1)
+        );
+        assert_eq!(
             compute_model_mismatch("claude-opus-5-5", "claude-sonnet-5-5"),
             Some(1)
         );
@@ -1097,6 +1194,18 @@ mod tests {
         );
         assert_eq!(
             compute_model_mismatch("gemini-4-neon-high", "gemini-4-neon-low"),
+            Some(1)
+        );
+        assert_eq!(
+            compute_model_mismatch("gemini-4-helium", "gemini-helium"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("gemini-4-Helium-high", "gemini-helium"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("gemini-4-helium-high", "gemini-helium-low"),
             Some(1)
         );
         assert_eq!(compute_model_mismatch("", "claude-opus-5-5"), None);

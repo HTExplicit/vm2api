@@ -209,7 +209,7 @@ subprocess.run = record_execution
   })
 }
 
-test('gemini-host.py and gemini-maintenance.py enforce min_agy_version 1.5.20, pass through /status capabilities, and serialize validation_url in send_json_error', () => {
+test('gemini-host.py and gemini-maintenance.py enforce min_agy_version 1.6.0, pass through /status capabilities, and serialize validation_url in send_json_error', () => {
   const pyCheck = `
 import importlib.util, io, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -222,9 +222,9 @@ def load_mod(name, rel):
     return mod
 
 host_mod = load_mod('gemini_host_contract', 'scripts/gemini-host.py')
-assert host_mod.MIN_AGY_VERSION == '1.5.20', host_mod.MIN_AGY_VERSION
-assert host_mod.agy_version_meets_min('1.5.20') is True
-assert host_mod.agy_version_meets_min('1.5.21') is True
+assert host_mod.MIN_AGY_VERSION == '1.6.0', host_mod.MIN_AGY_VERSION
+assert host_mod.agy_version_meets_min('1.6.0') is True
+assert host_mod.agy_version_meets_min('1.5.21') is False
 assert host_mod.agy_version_meets_min('1.5.9') is False
 
 # ControlHandler.send_json_error accepts validation_url without TypeError and emits it in JSON
@@ -247,9 +247,9 @@ assert captured['status'] == 403
 assert body['validation_url'] == 'https://forms.gle/test123', body
 
 maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
-assert maint_mod.MIN_AGY_VERSION == '1.5.20', maint_mod.MIN_AGY_VERSION
+assert maint_mod.MIN_AGY_VERSION == '1.6.0', maint_mod.MIN_AGY_VERSION
 assert maint_mod.version_order('1.5.9') < maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
-assert maint_mod.version_order('1.5.20') >= maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
+assert maint_mod.version_order('1.6.0') >= maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
 print('PY_CONTRACT_OK')
 `
   const res = spawnSync('python3', ['-c', pyCheck, root], {

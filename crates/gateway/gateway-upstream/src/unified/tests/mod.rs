@@ -425,8 +425,24 @@ async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() {
 }
 
 #[tokio::test]
+async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_memory_reverse_map() {
+    billing_crag_and_audit::stage3_crag_guest_home_fingerprint_username_and_win32_sse_memory_reverse_map()
+        .await;
+}
+
+#[tokio::test]
 async fn execute_unified_codex_astra_responses_lite_passthrough_1to1() {
-    session_identity_and_codex::execute_unified_codex_astra_responses_lite_passthrough_1to1().await;
+    session_identity_and_codex::run_codex_astra_stream(false).await;
+}
+
+#[tokio::test]
+async fn codex_committed_eof_allows_immediate_next_request() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session_identity_and_codex::run_codex_astra_stream(true),
+    )
+    .await
+    .expect("Codex EOF must not block a new request for the 30s server_5xx ban");
 }
 
 #[test]
@@ -463,5 +479,38 @@ fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_on_truncatio
 #[tokio::test]
 async fn record_usage_and_billing_writes_image_columns_and_upstream_service_tier() {
     billing_crag_and_audit::record_usage_and_billing_writes_image_columns_and_upstream_service_tier()
+        .await;
+}
+
+#[test]
+fn raw_attempt_telemetry_extracts_usage_after_comment_or_id_prefix_lines() {
+    billing_crag_and_audit::raw_attempt_telemetry_extracts_usage_after_comment_or_id_prefix_lines();
+}
+
+#[tokio::test]
+async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_reset_and_finalize() {
+    billing_crag_and_audit::client_cancel_drop_guard_bills_with_persona_hide_and_honors_reset_and_finalize()
+        .await;
+}
+
+#[tokio::test]
+async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pre_commit_verified() {
+    billing_crag_and_audit::crag_uds_cancel_billing_non_stream_native_and_decoded_and_pre_commit_verified()
+        .await;
+}
+
+#[tokio::test]
+async fn craggemini_cancel_billing_stream_and_non_stream() {
+    billing_crag_and_audit::craggemini_cancel_billing_stream_and_non_stream().await;
+}
+
+#[tokio::test]
+async fn intercept_propagates_across_all_four_usage_log_paths() {
+    billing_crag_and_audit::intercept_propagates_across_all_four_usage_log_paths().await;
+}
+
+#[tokio::test]
+async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store() {
+    failover_and_routing::upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store()
         .await;
 }

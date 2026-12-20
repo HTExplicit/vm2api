@@ -9,7 +9,7 @@ COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
 COPY legacy/node/src/lib/protocol/model-audit.* legacy/node/src/lib/protocol/log-fields.mjs /src/legacy/node/src/lib/protocol/
-RUN pnpm build
+RUN pnpm build && node scripts/compress-dist.mjs
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS helpers
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64

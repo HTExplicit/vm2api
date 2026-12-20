@@ -308,20 +308,54 @@ fn is_account_level_403_auth_error(failure: &FailureReport) -> bool {
     ACCOUNT_AUTH_TOKENS.iter().any(|tok| hay.contains(tok))
 }
 
+/// Return `resets_at_ms` when it represents a rate-limit / rejected-window reset rather than an
+/// allowed 5h/7d/7d_oi rolling window reset timestamp that leaked into `resets_at_ms`.
+fn effective_rate_limit_reset_ms(q: &QuotaHeaders) -> Option<u64> {
+    let r = q.resets_at_ms?;
+    let matches_rejected = (q.rejected_5h && q.reset_5h_at_ms == Some(r))
+        || (q.rejected_7d && q.reset_7d_at_ms == Some(r))
+        || (q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+    let matches_allowed = (!q.rejected_5h && q.reset_5h_at_ms == Some(r))
+        || (!q.rejected_7d && q.reset_7d_at_ms == Some(r))
+        || (!q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+    if matches_allowed && !matches_rejected {
+        return None;
+    }
+    Some(r)
+}
+
 /// Apply upstream quota response headers to a node's runtime state.
 pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
     if let Some(p5) = headers.quota_util_5h_pct {
         st.quota_util_5h_pct = p5.clamp(0.0, 100.0);
+        st.quota_5h_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_5h = true;
     }
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
+        st.quota_7d_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_7d = true;
     }
     if let Some(r5) = headers.reset_5h_at_ms.filter(|&ts| ts > 0) {
         st.quota_reset_5h_at_ms = Some(r5);
+        st.quota_5h_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_5h = true;
     }
     if let Some(r7) = headers.reset_7d_at_ms.filter(|&ts| ts > 0) {
         st.quota_reset_7d_at_ms = Some(r7);
+        st.quota_7d_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_7d = true;
+    }
+    if let Some(pf) = headers.quota_util_fable_7d_pct {
+        st.quota_fable_util_7d_pct = pf.clamp(0.0, 100.0);
+        st.quota_fable_7d_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_fable = true;
+    }
+    if let Some(rf) = headers.reset_fable_7d_at_ms.filter(|&ts| ts > 0) {
+        st.quota_reset_fable_7d_at_ms = Some(rf);
+        st.quota_fable_7d_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_fable = true;
     }
     st.sync_fast(&node_rt.fast);
 }
@@ -352,11 +386,14 @@ pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Opti
     for mc in st.model_group_cooldowns.values() {
         consider(mc.until_ms);
     }
-    if let Some(r5) = st.quota_reset_5h_at_ms {
+    if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
         consider(r5);
     }
-    if let Some(r7) = st.quota_reset_7d_at_ms {
+    if let Some(r7) = st.effective_quota_7d_reset_at_ms() {
         consider(r7);
+    }
+    if let Some(rf) = st.effective_quota_fable_7d_reset_at_ms() {
+        consider(rf);
     }
     for q in st.model_group_quotas.values() {
         if let Some(p) = q.paused_until_ms {
@@ -493,6 +530,22 @@ pub fn apply_failure(
     // 1. Classify non-node faults that MUST NOT penalize or cool down the node.
     //    Infer first so callers that omit `error_class` (e.g. plain 400/404/413/422) are exempt too.
     let effective_class = infer_error_class(failure);
+    // Keep this a request fault for quality, credential health and sticky bindings.
+    // A successful text request on the same model cannot prove audio recovered.
+    if lease.node_type == NodeType::CodexVm
+        && lease.input_audio
+        && !lease.committed
+        && failure.http_status == 400
+        && failure.error_signature.as_deref() == Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE)
+        && let Some(node) = nodes.get(&lease.node_key)
+    {
+        let mut state = node.inner.lock();
+        let marks = &mut state.codex_audio_unsupported_until;
+        marks.retain(|_, until| *until > now_ms);
+        let until = marks.entry(lease.model.clone()).or_default();
+        *until = (*until).max(now_ms.saturating_add(CODEX_AUDIO_UNSUPPORTED_TTL_MS));
+        return FailureVerdict::Recorded;
+    }
     if is_request_scoped_failure(lease.node_type, failure) {
         return FailureVerdict::Recorded;
     }
@@ -507,7 +560,22 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     };
 
-    if let Some(qh) = &failure.quota_headers {
+    if gemini_environment_conflict(lease.node_type, failure) {
+        // A stale host snapshot can advertise a removed or onboarding environment.
+        // Give discovery time to catch up without treating it as a revoked account.
+        let mut st = node_rt.inner.lock();
+        let until = now_ms.saturating_add(3_000);
+        if st.node_cooldown_until_ms < until {
+            st.node_cooldown_until_ms = until;
+            st.node_cooldown_reason = Some(CompactString::const_new("gemini_environment_conflict"));
+            st.sync_fast(&node_rt.fast);
+        }
+        return FailureVerdict::Recorded;
+    }
+
+    if let Some(qh) = &failure.quota_headers
+        && !qh.skip_live_telemetry
+    {
         apply_quota_headers(&node_rt, qh);
     }
 
@@ -660,7 +728,7 @@ pub fn apply_failure(
                 let header_reset_ms = failure
                     .quota_headers
                     .as_ref()
-                    .and_then(|q| q.resets_at_ms)
+                    .and_then(effective_rate_limit_reset_ms)
                     .filter(|&r| r > now_ms)
                     .map(|r| r.saturating_sub(now_ms).max(1_000));
                 let retry_ms = header_reset_ms
@@ -677,7 +745,16 @@ pub fn apply_failure(
                     || failure
                         .retry_after_sec
                         .is_some_and(|s| s >= ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC);
-                let wants_cooldown = api_endpoint_timed_cooldown
+                // A Gemini group suppresses the node-wide sink even when Google
+                // supplies neither RetryInfo nor a reset. Use its scoped ladder.
+                let gemini_group = lease.node_type == NodeType::GeminiEnv
+                    && lease
+                        .quota_group
+                        .as_deref()
+                        .and_then(format_quota_group_scope)
+                        .is_some();
+                let wants_cooldown = gemini_group
+                    || api_endpoint_timed_cooldown
                     || failure.cooldown_scope.is_some()
                     || header_reset_ms.is_some()
                     || retry_ms.is_some_and(|ms| ms >= 2_000)
@@ -723,11 +800,7 @@ pub fn apply_failure(
                         .error_signature
                         .as_deref()
                         .is_some_and(|sig| sig.trim().eq_ignore_ascii_case("fable_rate_limited"))
-                    || (lease.node_type == NodeType::GeminiEnv
-                        && lease
-                            .quota_group
-                            .as_deref()
-                            .is_some_and(|g| format_quota_group_scope(g).is_some()));
+                    || gemini_group;
                 if api_endpoint_timed_cooldown {
                     st.sink_seq = 0;
                     st.sink_is_rate_limit = false;
@@ -872,7 +945,7 @@ pub fn apply_failure(
                 let deterministic_overload = failure
                     .quota_headers
                     .as_ref()
-                    .and_then(|q| q.resets_at_ms)
+                    .and_then(effective_rate_limit_reset_ms)
                     .is_some_and(|r| r > now_ms)
                     || failure
                         .retry_after_sec
@@ -1041,7 +1114,7 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(effective_rate_limit_reset_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
@@ -1067,7 +1140,7 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(effective_rate_limit_reset_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
@@ -1116,7 +1189,7 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(effective_rate_limit_reset_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
@@ -1148,24 +1221,34 @@ pub fn apply_failure(
             }
             ErrorClass::AuthError => {
                 let reason = CompactString::const_new("auth_error");
-                let step = if lease.is_probe_one {
-                    st.node_cooldown_step
-                } else {
-                    let s = st.node_cooldown_step;
+                // Start at the first durable step, advancing the stored cursor as
+                // well as the duration so consecutive denials reach 300s and 600s.
+                let durable = gemini_durable_auth_penalty(lease.node_type, failure);
+                let mut step = st.node_cooldown_step as usize;
+                if durable {
+                    step = step.max(
+                        NODE_COOLDOWN_LADDER_MS
+                            .partition_point(|&ms| ms <= LONG_COOLDOWN_PERSIST_THRESHOLD_MS),
+                    );
+                }
+                step = step.min(NODE_COOLDOWN_LADDER_MS.len() - 1);
+                if !lease.is_probe_one {
                     st.node_cooldown_step =
-                        (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                    s
-                };
+                        (step + 1).min(NODE_COOLDOWN_LADDER_MS.len() - 1) as u32;
+                }
+                let ladder_ms = NODE_COOLDOWN_LADDER_MS[step];
                 let dur_ms = failure
                     .quota_headers
                     .as_ref()
-                    .and_then(|q| q.resets_at_ms)
+                    .and_then(effective_rate_limit_reset_ms)
                     .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
-                    .unwrap_or(
-                        NODE_COOLDOWN_LADDER_MS
-                            [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
-                    );
+                    .unwrap_or(ladder_ms);
+                let dur_ms = if durable {
+                    dur_ms.max(ladder_ms)
+                } else {
+                    dur_ms
+                };
                 let target_until = now_ms.saturating_add(dur_ms);
                 if st.node_cooldown_until_ms <= now_ms || target_until >= st.node_cooldown_until_ms
                 {
@@ -1411,7 +1494,9 @@ pub fn apply_failure(
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
         && effective_class != ErrorClass::Overloaded529
         && !(effective_class == ErrorClass::AuthError
-            && (failure.http_status != 403 || is_account_level_403_auth_error(failure)))
+            && (failure.http_status != 403
+                || is_account_level_403_auth_error(failure)
+                || gemini_durable_auth_penalty(lease.node_type, failure)))
         && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 
@@ -1639,6 +1724,8 @@ const ACCOUNT_MODEL_UNSUPPORTED_TEXT: &str =
 /// Signature the gateway stamps on that failure and the cooldown reason the scheduler stores
 /// for it, so operators can tell it apart from a generic 400.
 pub const ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE: &str = "account_model_unsupported";
+pub const CODEX_AUDIO_UNSUPPORTED_SIGNATURE: &str = "codex_audio_unsupported";
+const CODEX_AUDIO_UNSUPPORTED_TTL_MS: u64 = 5 * 60_000;
 
 /// `true` when `text` carries the Codex account-model-unsupported wording (case-insensitive).
 pub fn is_account_model_unsupported_text(text: &str) -> bool {
@@ -1649,6 +1736,24 @@ pub fn is_account_model_unsupported_text(text: &str) -> bool {
 /// `true` when an HTTP 400 upstream message carries that wording.
 pub fn is_account_model_unsupported_400(http_status: u16, message: &str) -> bool {
     http_status == 400 && is_account_model_unsupported_text(message)
+}
+
+fn gemini_durable_auth_penalty(node_type: NodeType, failure: &FailureReport) -> bool {
+    node_type == NodeType::GeminiEnv
+        && !failure.html_or_edge_403
+        && !failure.wording_only_ban
+        && (failure.http_status == 401
+            || (failure.http_status == 403
+                && failure.error_signature.as_deref().is_some_and(|code| {
+                    matches!(code, "upstream_403" | "upstream_403_empty")
+                        || credential_health::adapters::gemini::is_auth_rejection(code)
+                })))
+}
+
+fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> bool {
+    node_type == NodeType::GeminiEnv
+        && failure.error_class == ErrorClass::KernelBusy
+        && failure.error_signature.as_deref() == Some("gemini_environment_conflict")
 }
 
 /// `true` when a failure report carries the Codex account-level "model not supported" 400.
@@ -1668,6 +1773,9 @@ fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
 /// node/model-scoped and [`apply_failure`] cools that model on that node. The wording is
 /// Codex-specific, so it is only honoured for `NodeType::CodexVm`.
 pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool {
+    if gemini_environment_conflict(node_type, f) {
+        return false;
+    }
     if node_type == NodeType::CodexVm && is_account_model_unsupported_failure(f) {
         return false;
     }
@@ -1765,7 +1873,12 @@ pub fn record_healthy_recovery(
         if is_probe_one {
             st.last_probe_at_ms = 0;
         }
-        if is_probe_one || st.node_cooldown_until_ms <= now_ms {
+        // A committed stream may still end in 403. Preserve the ladder until
+        // the turn actually succeeds, including on the first turn after expiry.
+        let awaiting_gemini_result = node_key.starts_with("gemini_env:")
+            && st.node_cooldown_reason.as_deref() == Some("auth_error")
+            && committed_lease_id.is_some();
+        if !awaiting_gemini_result && (is_probe_one || st.node_cooldown_until_ms <= now_ms) {
             if st.node_cooldown_until_ms > now_ms {
                 cleared_active_cooldown = true;
             }
@@ -1901,12 +2014,10 @@ pub fn unrest_node(
                                 st.unschedulable_reason.as_deref(),
                             ))
                     {
-                        st.dataplane_locked_unschedulable = false;
                         if !st.schedulable {
-                            st.schedulable = true;
-                            st.unschedulable_reason = None;
                             cleared_cooldowns += 1;
                         }
+                        st.clear_credential_lock();
                     }
                     st.consecutive_failures = 0;
                     st.anti_avalanche_soft_sinks = 0;
@@ -1970,6 +2081,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("p1"),
             model: CompactString::const_new("m"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
@@ -1977,6 +2089,7 @@ mod tests {
             node_type: NodeType::ClaudeVm,
             node_id: CompactString::const_new("n1"),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Claude, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2108,6 +2221,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("p1"),
             model: CompactString::const_new("gpt-6.2-sol"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Openai,
             quota_group: None,
             provider: Provider::Openai,
@@ -2115,6 +2229,7 @@ mod tests {
             node_type,
             node_id: CompactString::const_new("n1"),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Openai, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2333,9 +2448,11 @@ mod tests {
             provider: Provider::Anthropic,
             model: CompactString::const_new("claude-sonnet-4"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Claude,
             quota_group: None,
             session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2542,6 +2659,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("p1"),
             model: CompactString::const_new("gemini-2.5-pro"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
@@ -2549,6 +2667,7 @@ mod tests {
             node_type: NodeType::GeminiEnv,
             node_id: CompactString::from(id),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Gemini, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2676,6 +2795,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("p1"),
             model: CompactString::const_new("gemini-4-carbon"),
             model_group: Some(CompactString::const_new("carbon_group")),
+            input_audio: false,
             model_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
@@ -2683,6 +2803,7 @@ mod tests {
             node_type: NodeType::GeminiEnv,
             node_id: CompactString::const_new("g_step"),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Gemini, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2839,6 +2960,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("pool_anth"),
             model: CompactString::const_new("claude-sonnet-4-6"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
@@ -2846,6 +2968,7 @@ mod tests {
             node_type: NodeType::ApiEndpoint,
             node_id: CompactString::const_new("anth-097"),
             session_key: ScopedSessionKey::new("pool_anth", ModelFamily::Claude, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,

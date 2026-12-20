@@ -21,6 +21,58 @@ import {
   thinkingEffortBadgeClass,
 } from './log-display'
 
+export const LOG_FOCUS_RING =
+  'focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+
+export function TooltipButton({
+  delayDuration,
+  side,
+  align,
+  content,
+  contentClassName,
+  buttonClassName,
+  dataSlot,
+  onClick,
+  children,
+}: {
+  delayDuration?: number
+  side?: 'top' | 'right' | 'bottom' | 'left'
+  align?: 'start' | 'center' | 'end'
+  content: React.ReactNode
+  contentClassName?: string
+  buttonClassName?: string
+  dataSlot?: string
+  onClick?: () => void
+  children: React.ReactNode
+}) {
+  const btn = (
+    <button
+      type='button'
+      data-slot={dataSlot}
+      onClick={onClick}
+      className={
+        buttonClassName ??
+        `inline-flex cursor-help rounded-xs ${LOG_FOCUS_RING}`
+      }
+    >
+      {children}
+    </button>
+  )
+  if (!content) return btn
+  return (
+    <Tooltip delayDuration={delayDuration ?? 250}>
+      <TooltipTrigger asChild>{btn}</TooltipTrigger>
+      <TooltipContent
+        side={side}
+        align={align}
+        className={contentClassName ?? 'max-w-xs text-xs'}
+      >
+        {content}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
 export function LogStatusBadge({
   row,
   live,

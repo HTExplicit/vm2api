@@ -6,23 +6,23 @@
 
 use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, BTreeMap, Bytes, CanonicalStreamError, CcIdentity,
-    ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse, CompactString,
-    DebugOutboundCapture, DebugResponseCapture, ExtraBillingUsage, FailoverRunner, FlatBlock,
-    FlatStopReason, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry,
+    ClientCancelDropState, ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse,
+    CompactString, DebugOutboundCapture, DebugResponseCapture, ExtraBillingUsage, FailoverRunner,
+    FlatBlock, FlatStopReason, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry,
     GeminiTurnLogAction, HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant,
     MAX_UPSTREAM_JSON_BYTES, NormalizedFlatRequest, ParsedInbound, PersonaHideConfig,
     PersonaResponseMaskConfig, ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog,
     RiskPrincipal, SlotContext, SseCollectionDeadline, SseEventData, StatusCode, TargetChannel,
     ToolContinuationRecord, UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, Value,
     WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
-    apply_persona_hide_to_flat_usage, assemble_native_anthropic_message_from_sse,
+    apply_persona_hide_to_flat_usage, assemble_native_anthropic_message_from_sse_with_id_map,
     build_client_response_renderer, collect_response_custom_call_ids,
     collect_response_namespaced_tools, finalize_gemini_tool_continuation,
-    finalize_native_anthropic_json, flat_stop_reason_to_log, flatten_headers_lowercase,
+    finalize_native_anthropic_json_with_id_map, flat_stop_reason_to_log, flatten_headers_lowercase,
     hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
     mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
-    record_session_last_message_id, resolve_risk_session_id, response_history_directives,
-    session_id_for_log,
+    observe_sse_billing_frame, record_session_last_message_id, resolve_risk_session_id,
+    response_history_directives, session_id_for_log,
 };
 
 pub(super) struct NativeAnthropicRestoreCtx<'a> {
@@ -30,6 +30,7 @@ pub(super) struct NativeAnthropicRestoreCtx<'a> {
     pub(super) effective_tool_id_seed: Option<&'a str>,
     pub(super) tool_id_restore: &'a BTreeMap<String, String>,
     pub(super) tool_name_restore: &'a BTreeMap<String, String>,
+    pub(super) text_path_restore: Option<&'a gateway_ir::AttemptIdMap>,
 }
 
 pub(super) async fn collect_native_anthropic_non_stream(
@@ -37,6 +38,7 @@ pub(super) async fn collect_native_anthropic_non_stream(
     upstream_is_sse: bool,
     collection: &mut SseCollectionDeadline,
     diagnostics: &mut AttemptDiagnostics,
+    cancel_state: &mut ClientCancelDropState,
     restore: NativeAnthropicRestoreCtx<'_>,
 ) -> Result<gateway_proto::wire::anthropic::NativeAnthropicMessageResult, CanonicalStreamError> {
     let NativeAnthropicRestoreCtx {
@@ -44,6 +46,7 @@ pub(super) async fn collect_native_anthropic_non_stream(
         effective_tool_id_seed,
         tool_id_restore,
         tool_name_restore,
+        text_path_restore,
     } = restore;
     if !upstream_is_sse {
         match tokio::time::timeout_at(
@@ -56,12 +59,13 @@ pub(super) async fn collect_native_anthropic_non_stream(
                 if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
                     diagnostics.observe_body(&body);
                 }
-                finalize_native_anthropic_json(
+                finalize_native_anthropic_json_with_id_map(
                     &bytes,
                     Some(account_id),
                     effective_tool_id_seed,
                     (!tool_id_restore.is_empty()).then_some(tool_id_restore),
                     (!tool_name_restore.is_empty()).then_some(tool_name_restore),
+                    text_path_restore,
                 )
             }
             Ok(Err(e)) => Err(CanonicalStreamError {
@@ -110,6 +114,14 @@ pub(super) async fn collect_native_anthropic_non_stream(
                     collection.observe_sse(&batch);
                     for (name, data) in &batch {
                         diagnostics.observe_frame(name.as_deref(), data);
+                        observe_sse_billing_frame(
+                            name.as_deref(),
+                            data,
+                            &mut cancel_state.observed_usage,
+                            &mut cancel_state.extra_billing,
+                            &mut cancel_state.observed_service_tier,
+                            &mut None,
+                        );
                     }
                     frames.extend(batch);
                 }
@@ -134,12 +146,13 @@ pub(super) async fn collect_native_anthropic_non_stream(
             Err(err)
         } else {
             frames.extend(framer.finish_events());
-            assemble_native_anthropic_message_from_sse(
+            assemble_native_anthropic_message_from_sse_with_id_map(
                 &frames,
                 Some(account_id),
                 effective_tool_id_seed,
                 (!tool_id_restore.is_empty()).then_some(tool_id_restore),
                 (!tool_name_restore.is_empty()).then_some(tool_name_restore),
+                text_path_restore,
             )
         }
     }
@@ -176,6 +189,7 @@ pub(super) struct NativeAnthropicFinalizeArgs<'a> {
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
     pub(super) jev_state: &'a Option<String>,
+    pub(super) intercept: &'a Option<String>,
     pub(super) started_at: Instant,
     pub(super) deadline: Instant,
     pub(super) inflight_token: &'a Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -222,6 +236,7 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
     pub(super) jev_state: &'a Option<String>,
+    pub(super) intercept: &'a Option<String>,
     pub(super) started_at: Instant,
     pub(super) deadline: Instant,
     pub(super) inflight_token: &'a Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -233,6 +248,7 @@ impl FailoverRunner {
     pub(super) async fn finalize_native_anthropic_non_stream_response(
         &self,
         mut native: gateway_proto::wire::anthropic::NativeAnthropicMessageResult,
+        cancel_state: &mut ClientCancelDropState,
         args: NativeAnthropicFinalizeArgs<'_>,
     ) -> RenderedClientResponse {
         let NativeAnthropicFinalizeArgs {
@@ -266,6 +282,7 @@ impl FailoverRunner {
             effective_cache_ttl,
             effective_fast_mode,
             jev_state,
+            intercept,
             started_at,
             deadline,
             inflight_token,
@@ -318,9 +335,9 @@ impl FailoverRunner {
                     inflight_token.clone(),
                 )
                 .await;
-            if self.pre_dispatch().has_vm2_engine() {
+            {
                 let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
                 self.remember_vm2_upstream_refusal_bounded(
                     inbound_body_json.clone(),
                     flatten_headers_lowercase(&ctx.headers),
@@ -405,6 +422,7 @@ impl FailoverRunner {
                 log_cfg.max_debug_body_chars,
             )
         });
+        cancel_state.mark_finalized();
         self.record_unified_usage_and_billing(
             ctx,
             parsed_inbound.raw_json(),
@@ -447,6 +465,7 @@ impl FailoverRunner {
                 log_cfg,
                 outbound_capture: attempt_outbound_capture,
                 response_capture,
+                intercept: intercept.clone(),
             },
         )
         .await;
@@ -459,6 +478,7 @@ impl FailoverRunner {
         up_service_tier: Option<CompactString>,
         extra_billing: ExtraBillingUsage,
         decoder: &mut AnyUpstreamDecoder,
+        cancel_state: &mut ClientCancelDropState,
         args: CollectedNonStreamFinalizeArgs<'_>,
     ) -> Result<RenderedClientResponse, GatewayError> {
         let CollectedNonStreamFinalizeArgs {
@@ -500,6 +520,7 @@ impl FailoverRunner {
             effective_cache_ttl,
             effective_fast_mode,
             jev_state,
+            intercept,
             started_at,
             deadline,
             inflight_token,
@@ -508,17 +529,16 @@ impl FailoverRunner {
         } = args;
         if !is_official_aux
             && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
-            && !collected.message_id.is_empty()
+            && let (Some(sk), Some(mid)) = (facts.session_key.as_deref(), decoder.last_message_id())
         {
-            if let Some(sk) = facts.session_key.as_deref() {
-                record_session_last_message_id(
-                    sk,
-                    slot_ctx.account_id.as_str(),
-                    slot_ctx.slot_id.as_str(),
-                    attempt_outbound_epoch,
-                    collected.message_id.as_str(),
-                );
-            }
+            // Only an upstream Anthropic ID can be sent back as previous_message_id.
+            record_session_last_message_id(
+                sk,
+                slot_ctx.account_id.as_str(),
+                slot_ctx.slot_id.as_str(),
+                attempt_outbound_epoch,
+                mid,
+            );
         }
 
         let custom_tool_names = shared_flat.effective_custom_tool_names();
@@ -536,7 +556,7 @@ impl FailoverRunner {
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&namespaced_tools, &collected);
             self.previous_responses().record_turn(
-                collected.message_id.clone(),
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
                 response_history_directives(shared_flat),
                 full_items,
                 shared_flat.tools.clone(),
@@ -584,9 +604,9 @@ impl FailoverRunner {
                     inflight_token.clone(),
                 )
                 .await;
-            if self.pre_dispatch().has_vm2_engine() {
+            {
                 let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
                 self.remember_vm2_upstream_refusal_bounded(
                     inbound_body_json.clone(),
                     flatten_headers_lowercase(&ctx.headers),
@@ -706,6 +726,7 @@ impl FailoverRunner {
                         log_cfg.max_debug_body_chars,
                     )
                 });
+                cancel_state.mark_finalized();
                 self.record_unified_usage_and_billing(
                     ctx,
                     parsed_inbound.raw_json(),
@@ -754,6 +775,7 @@ impl FailoverRunner {
                         log_cfg,
                         outbound_capture: attempt_outbound_capture,
                         response_capture,
+                        intercept: intercept.clone(),
                     },
                 )
                 .await;
@@ -763,6 +785,7 @@ impl FailoverRunner {
                 conversation_id,
                 tools,
             } => {
+                cancel_state.mark_finalized();
                 rendered.headers.insert(
                     HeaderName::from_static("x-vm2api-local-tool-drain"),
                     HeaderValue::from_static("1"),
@@ -786,6 +809,7 @@ impl FailoverRunner {
                 }
             }
             GeminiTurnLogAction::SkipLog => {
+                cancel_state.mark_finalized();
                 rendered.headers.insert(
                     HeaderName::from_static("x-vm2api-local-tool-drain"),
                     HeaderValue::from_static("1"),

@@ -260,23 +260,73 @@ fn chat_sse_data_to_completion_frame(
     Some(format!("data: {serialized}\n\n"))
 }
 
+fn transform_chat_sse_line(line: &str, cmpl_id: &str, fallback_model: &str) -> Option<Bytes> {
+    let data = line.strip_prefix("data:")?;
+    chat_sse_data_to_completion_frame(data, cmpl_id, fallback_model).map(Bytes::from)
+}
+
+fn spawn_completions_sse_bridge(resp_body: Body, cmpl_id: String, fallback_model: String) -> Body {
+    let mut upstream_stream = resp_body.into_data_stream();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
+    tokio::spawn(async move {
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(next) = upstream_stream.next().await {
+            let Ok(chunk) = next else {
+                break;
+            };
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=pos).collect();
+                let trimmed = raw_line.strip_suffix(b"\n").unwrap_or(&raw_line);
+                let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+                let line = String::from_utf8_lossy(trimmed);
+                if let Some(out) = transform_chat_sse_line(&line, &cmpl_id, &fallback_model)
+                    && tx.send(out).await.is_err()
+                {
+                    return;
+                }
+            }
+        }
+        if !buf.is_empty() {
+            let trailing_str = String::from_utf8_lossy(&buf);
+            let trailing = trailing_str.trim();
+            if !trailing.is_empty()
+                && let Some(out) = transform_chat_sse_line(trailing, &cmpl_id, &fallback_model)
+            {
+                let _ = tx.send(out).await;
+            }
+        }
+    });
+    let out_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|bytes| (Ok::<Bytes, Infallible>(bytes), rx))
+    });
+    Body::from_stream(out_stream)
+}
+
 /// Native Rust handler for `POST /v1/completions` (and alias `/completions`).
 pub async fn handle_openai_completions_http(
     state: &GatewayHttpState,
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    // A rewrite into Chat must never grant the legacy completions endpoint bridge access.
+    if req
+        .extensions()
+        .get::<gateway_store::ApiKeyAuthRecord>()
+        .is_some_and(|key| {
+            !crate::proxy::authorize_key_operation(key, crate::proxy::KeyOperation::Other)
+        })
+    {
+        return crate::proxy::image_forbidden();
+    }
     let req_id = resolve_request_id(req.headers());
     let (mut parts, body) = req.into_parts();
     let raw_bytes = match axum::body::to_bytes(body, state.max_body_bytes).await {
         Ok(b) => b,
         Err(e) => {
-            let resp = localized_error_response(
-                WireProtocol::OpenAiChat,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
-            );
+            let resp = crate::proxy::body_read_error_response(WireProtocol::OpenAiChat, e);
             return stamp_dataplane_response(resp, Some(WireProtocol::OpenAiChat), req_id.as_str())
                 .await;
         }
@@ -387,46 +437,8 @@ pub async fn handle_openai_completions_http(
     if is_sse {
         resp_parts.headers.remove(header::CONTENT_LENGTH);
         let cmpl_id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());
-        let fallback_model = requested_model;
-        let mut upstream_stream = resp_body.into_data_stream();
-        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
-        tokio::spawn(async move {
-            let mut buf = String::new();
-            while let Some(next) = upstream_stream.next().await {
-                let Ok(chunk) = next else {
-                    break;
-                };
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim_end_matches('\r').to_owned();
-                    buf.drain(..=pos);
-                    if let Some(data) = line.strip_prefix("data:") {
-                        if let Some(frame) =
-                            chat_sse_data_to_completion_frame(data, &cmpl_id, &fallback_model)
-                        {
-                            if tx.send(Bytes::from(frame)).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            if !buf.trim().is_empty() {
-                if let Some(data) = buf.trim().strip_prefix("data:") {
-                    if let Some(frame) =
-                        chat_sse_data_to_completion_frame(data, &cmpl_id, &fallback_model)
-                    {
-                        let _ = tx.send(Bytes::from(frame)).await;
-                    }
-                }
-            }
-        });
-        let out_stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv()
-                .await
-                .map(|bytes| (Ok::<Bytes, Infallible>(bytes), rx))
-        });
-        return Response::from_parts(resp_parts, Body::from_stream(out_stream));
+        let body = spawn_completions_sse_bridge(resp_body, cmpl_id, requested_model);
+        return Response::from_parts(resp_parts, body);
     }
 
     let bytes = match resp_body.collect().await {
@@ -1532,7 +1544,10 @@ fn check_codex_key_scope(
     default_model: &str,
 ) -> Result<String, Response> {
     let group_type = api_key.effective_group_type();
-    if !api_key.is_master_session() && !matches!(group_type, "all" | "openai") {
+    if !api_key.is_master_session()
+        && !api_key.has_pool_binding()
+        && !matches!(group_type, "all" | "openai")
+    {
         return Err(localized_error_response(
             WireProtocol::OpenAiResponses,
             403,
@@ -1598,11 +1613,9 @@ async fn read_bounded_decompressed_body(
     let raw = match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, max_bytes)).await {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
-            return Err(localized_error_response(
+            return Err(crate::proxy::body_read_error_response(
                 WireProtocol::OpenAiResponses,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
+                e,
             ));
         }
         Err(_) => {
@@ -1986,6 +1999,7 @@ async fn handle_codex_files_upload_inner(
             &parts.headers,
             crate::p2_routes::ActionAcquireSpec {
                 request_id: req_id.clone(),
+                codex_body: None,
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol: "openai.files",
@@ -2404,6 +2418,7 @@ async fn handle_codex_realtime_create_inner(
             &parts.headers,
             crate::p2_routes::ActionAcquireSpec {
                 request_id: req_id.clone(),
+                codex_body: None,
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol: "openai.realtime",
@@ -3288,5 +3303,29 @@ mod tests {
             crate::p2_routes::encode_base64_std(&audio)
         );
         assert_eq!(gem["generationConfig"]["temperature"], 0.3);
+    }
+
+    #[tokio::test]
+    async fn completions_sse_bridge_preserves_split_multibyte_utf8_across_chunks() {
+        let payload = concat!(
+            "data: {\"id\":\"chat-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好🚀世界\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let chunks = payload
+            .as_bytes()
+            .iter()
+            .map(|&b| Ok::<Bytes, Infallible>(Bytes::copy_from_slice(&[b])))
+            .collect::<Vec<_>>();
+        let body = Body::from_stream(futures_util::stream::iter(chunks));
+        let bridged =
+            spawn_completions_sse_bridge(body, "cmpl-test".to_owned(), "gpt-4o".to_owned());
+        let collected = bridged.collect().await.unwrap().to_bytes();
+        let out = std::str::from_utf8(&collected).unwrap();
+        assert!(
+            !out.contains('\u{FFFD}'),
+            "unexpected replacement char in {out:?}"
+        );
+        assert!(out.contains("你好🚀世界"));
+        assert!(out.contains("data: [DONE]\n\n"));
     }
 }

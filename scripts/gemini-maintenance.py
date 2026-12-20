@@ -131,10 +131,9 @@ DEFAULT_MIN_AGY_VERSION = "1.5.20"
 
 
 def _load_min_agy_version(bundle_dir=None):
-    candidates = []
-    if bundle_dir is not None:
-        candidates.append(Path(bundle_dir) / "src/config/agy-acp-spec.json")
-    candidates.append(Path(__file__).resolve().parents[1] / "src/config/agy-acp-spec.json")
+    roots = [Path(bundle_dir)] if bundle_dir is not None else []
+    roots.append(Path(__file__).resolve().parents[1])
+    candidates = [root / rel for root in roots for rel in ("config/agy-acp-spec.json", "src/config/agy-acp-spec.json")]
     for spec_path in candidates:
         try:
             data = json.loads(spec_path.read_text(encoding="utf-8"))

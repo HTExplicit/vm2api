@@ -179,6 +179,7 @@ function HeadCell({
 }) {
   return (
     <div
+      role='columnheader'
       data-col={col}
       style={style}
       className={cn('relative flex h-full items-center px-1.5', className)}
@@ -306,6 +307,7 @@ function LogRow({
   return (
     <>
       <div
+        role='cell'
         data-col='time'
         style={columnStyles.time}
         className='logs-text-mono truncate pr-1.5 pl-3 font-mono'
@@ -314,6 +316,7 @@ function LogRow({
       </div>
       {hidden('user') ? null : (
         <div
+          role='cell'
           data-col='user'
           style={columnStyles.user}
           className='logs-text-body truncate px-1.5'
@@ -324,6 +327,7 @@ function LogRow({
       )}
       {hidden('key') ? null : (
         <div
+          role='cell'
           data-col='key'
           style={columnStyles.key}
           className='logs-text-mono truncate px-1.5 font-mono'
@@ -334,6 +338,7 @@ function LogRow({
       )}
       {hidden('sessionId') ? null : (
         <div
+          role='cell'
           data-col='sessionId'
           style={columnStyles.sessionId}
           className='px-1.5'
@@ -369,6 +374,7 @@ function LogRow({
       )}
       {hidden('ip') ? null : (
         <div
+          role='cell'
           data-col='ip'
           style={columnStyles.ip}
           className='overflow-hidden px-1.5'
@@ -391,6 +397,7 @@ function LogRow({
       )}
       {hidden('provider') ? null : (
         <div
+          role='cell'
           data-col='provider'
           style={columnStyles.provider}
           className='logs-text-body px-1.5'
@@ -404,6 +411,7 @@ function LogRow({
         </div>
       )}
       <div
+        role='cell'
         data-col='model'
         style={columnStyles.model}
         className='logs-text-mono px-1.5 font-mono'
@@ -424,6 +432,7 @@ function LogRow({
       </div>
       {hidden('reasoningEffort') ? null : (
         <div
+          role='cell'
           data-col='reasoningEffort'
           style={columnStyles.reasoningEffort}
           className='logs-text-mono relative z-20 overflow-visible px-1.5 font-mono'
@@ -437,6 +446,7 @@ function LogRow({
       )}
       {hidden('tokens') ? null : (
         <div
+          role='cell'
           data-col='tokens'
           style={columnStyles.tokens}
           className='logs-text-mono px-1.5 text-right font-mono'
@@ -493,6 +503,7 @@ function LogRow({
       )}
       {hidden('cache') ? null : (
         <div
+          role='cell'
           data-col='cache'
           style={columnStyles.cache}
           className='logs-text-mono px-1.5 text-right font-mono'
@@ -553,6 +564,7 @@ function LogRow({
       )}
       {hidden('cost') ? null : (
         <div
+          role='cell'
           data-col='cost'
           style={columnStyles.cost}
           className='logs-text-mono px-1.5 text-right font-mono'
@@ -578,6 +590,7 @@ function LogRow({
       )}
       {hidden('performance') ? null : (
         <div
+          role='cell'
           data-col='performance'
           style={columnStyles.performance}
           className='logs-text-mono px-1.5 text-right font-mono'
@@ -638,6 +651,7 @@ function LogRow({
         </div>
       )}
       <div
+        role='cell'
         data-col='status'
         style={columnStyles.status}
         className='logs-text-body truncate pr-3 pl-1.5'
@@ -914,7 +928,7 @@ export function VirtualizedLogsTable({
     shouldPoll: () => autoRefreshEnabled && !scrolledDownRef.current,
   })
   const query = useInfiniteQuery(batchQueryOptions)
-  const { data, fetchNextPage, hasNextPage, isFetchingNextPage } = query
+  const { data, fetchNextPage, hasNextPage, isFetchingNextPage, isPlaceholderData } = query
   const allLogs = useMemo(
     () => dedupeUsageLogs(data?.pages.flatMap((page) => page.logs) ?? []),
     [data]
@@ -1179,11 +1193,13 @@ export function VirtualizedLogsTable({
   return (
     <div
       data-logs-table=''
+      data-placeholder={isPlaceholderData ? 'true' : undefined}
       data-logs-font-size={appearance.fontSize}
       data-resizing={resizingCol ? 'true' : undefined}
       data-layout={isMobile ? 'mobile-cards' : 'table'}
       className={cn(
         'space-y-2 md:space-y-4',
+        isPlaceholderData && 'opacity-60 transition-opacity motion-reduce:transition-none',
         getLogsThemeClass(appearance.colorTheme)
       )}
     >
@@ -1201,7 +1217,7 @@ export function VirtualizedLogsTable({
               </button>
             ) : null}
           </div>
-          {isFetchingNextPage ? (
+          {isPlaceholderData ? <span role='status'>更新中...</span> : isFetchingNextPage ? (
             <span className='flex items-center gap-1.5'>
               <Loader2 className='h-3 w-3 animate-spin' />
               加载更多中...
@@ -1216,11 +1232,11 @@ export function VirtualizedLogsTable({
         </div>
       )}
       <div className={cn(!isMobile && 'overflow-x-auto overscroll-y-auto')}>
-        <div style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}>
+        <div role={isMobile ? 'list' : 'table'} style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}>
           {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
           {isMobile ? null : (
             <div
-              data-logs-header=''
+              data-logs-header='' role='row'
               className='sticky top-0 z-10 [scrollbar-gutter:stable] overflow-y-hidden border-b'
             >
               <div className='logs-text-meta flex h-8 items-center font-medium tracking-wide'>
@@ -1458,7 +1474,7 @@ export function VirtualizedLogsTable({
                   <div
                     key={rowKey}
                     style={style}
-                    role='button'
+                    role={isMobile ? 'listitem' : 'row'}
                     tabIndex={0}
                     data-logs-row=''
                     data-row-even={

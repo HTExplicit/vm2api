@@ -1,3 +1,4 @@
+import { Skeleton } from '@/components/ui/skeleton'
 import {
   memo,
   useCallback,
@@ -504,24 +505,8 @@ function KeyLimitsEditor({
                     请确认{inventoryLabel}后保存。
                   </p>
                 ) : null}
-                <div className='max-h-40 space-y-1 overflow-y-auto rounded-md border p-2'>
-                  {listed.length === 0 ? (
-                    <p className='text-xs text-muted-foreground'>
-                      {apiAccounts
-                        ? '尚无已配置 API key 的账号'
-                        : '该分组下没有 VM'}
-                    </p>
-                  ) : (
-                    <VmChoices
-                      rows={listed}
-                      selectedIds={selection.ids}
-                      retainedIds={retainedIds}
-                      apiAccounts={apiAccounts}
-                      disabled={!vmsReady}
-                      onToggle={toggleSlot}
-                    />
-                  )}
-                </div>
+                <KeyLimitsVmList listed={listed} selectedIds={selection.ids} retainedIds={retainedIds}
+                  apiAccounts={apiAccounts} vmsReady={vmsReady} vmsError={vmsError} onToggle={toggleSlot} />
                 {apiAccounts ? (
                   <p className='text-xs text-muted-foreground'>
                     显示已配置 API key 的账号，余额不限制选择和调用。
@@ -593,6 +578,35 @@ type ChoiceControls = {
   apiAccounts: boolean
   disabled: boolean
   onToggle: (id: string, checked: boolean) => void
+}
+
+export function KeyLimitsVmList({
+  uid, listed, selectedIds, vmsReady, vmsError, retainedIds = [], apiAccounts = false, onToggle,
+}: {
+  uid?: string
+  listed: Vm[]
+  selectedIds: string[]
+  retainedIds?: string[]
+  apiAccounts?: boolean
+  vmsReady: boolean
+  vmsError: boolean
+  onToggle: ChoiceControls['onToggle']
+}) {
+  if (!vmsReady && !vmsError && !listed.length) {
+    return <div aria-busy='true' aria-label='正在加载账号'><Skeleton className='h-12 w-full' /></div>
+  }
+  return (
+    <div id={uid} className='max-h-40 space-y-1 overflow-y-auto rounded-md border p-2'>
+      {!listed.length ? (
+        <p className='text-xs text-muted-foreground'>
+          {vmsError ? '账号列表加载失败' : apiAccounts ? '尚无已配置 API key 的账号' : '该分组下没有 VM'}
+        </p>
+      ) : (
+        <VmChoices rows={listed} selectedIds={selectedIds} retainedIds={retainedIds}
+          apiAccounts={apiAccounts} disabled={!vmsReady} onToggle={onToggle} />
+      )}
+    </div>
+  )
 }
 
 const VmChoices = memo(function VmChoices({

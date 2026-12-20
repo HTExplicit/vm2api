@@ -327,19 +327,23 @@ test('an uncertain hourly result is discarded as a unit and a failed full read n
       delete state.rows[0].recent_gaps
       return state
     }
+    return query(sql, params)
+  })
+  const readHeavy = repo._readHeavyRowsAsync.bind(repo)
+  t.mock.method(repo, '_readHeavyRowsAsync', async (pool, sql, params, opts) => {
     if (/AS recheck_outcomes/.test(sql)) {
-      const probe = await query(sql, params)
+      const probe = { rows: await readHeavy(pool, sql, params, opts) }
       assert.equal(probe.rows.length, 2)
       assert.equal(probe.rows.filter((r) => r.recheck_outcomes === true).length, fail ? 1 : 0)
       if (fail) for (const row of probe.rows) row.all_input_tokens = 9999
       calls.push('probe')
-      return probe
+      return probe.rows
     }
     if (/outcome_gaps AS/.test(sql)) {
       calls.push('full')
       if (fail) throw failure
     }
-    return query(sql, params)
+    return readHeavy(pool, sql, params, opts)
   })
   await assert.rejects(repo.billingStatsAsync({}), (error) => error === failure)
   fail = false
@@ -415,13 +419,18 @@ test('the first corrected read uses a single fresh result when a write lands bet
   t.mock.method(pgPool, 'query', async (sql, params) => {
     const result = await query(sql, params)
     if (/AS recent_gaps/.test(sql)) result.rows[0].recent_gaps = false
+    return result
+  })
+  const readHeavy = repo._readHeavyRowsAsync.bind(repo)
+  t.mock.method(repo, '_readHeavyRowsAsync', async (pool, sql, params, opts) => {
+    const result = { rows: await readHeavy(pool, sql, params, opts) }
     if (/AS recheck_outcomes/.test(sql)) {
       assert.equal(result.rows[0].recheck_outcomes, true)
       assert.equal(Number(result.rows[0].all_requests), 2)
       await insert('new-tail', iso(now + 1), 200, null, 7)
       writes++
     }
-    return result
+    return result.rows
   })
   const { total, accounts } = await repo.billingStatsAsync({ now })
   assert.equal(writes, 1)

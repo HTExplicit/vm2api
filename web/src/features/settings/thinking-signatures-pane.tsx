@@ -58,6 +58,7 @@ export function ThinkingSignaturesPane({
   const anthropicKeep = compat.preserve_thinking_signatures === true
   const googleKeep = compat.craggemini_preserve_thought_signatures === true
   const repairEnabled = failover.signature_repair === true
+
   const dropForeignMode = cragDropForeignThinkingFromCompat(compat)
 
   const previewRows = [
@@ -94,7 +95,6 @@ export function ThinkingSignaturesPane({
         })}
 
         <div
-          aria-live='polite'
           data-testid='thinking-signature-live-preview'
           className='space-y-3 rounded-lg border bg-muted/30 p-3'
         >
@@ -109,12 +109,23 @@ export function ThinkingSignaturesPane({
 
           <div className='overflow-x-auto'>
             <table className='w-full text-left text-xs'>
+              <caption className='sr-only'>
+                当前设置下各协议思考签名状态示范
+              </caption>
               <thead>
                 <tr className='border-b text-[11px] text-muted-foreground'>
-                  <th className='pr-3 pb-1.5 font-medium'>协议</th>
-                  <th className='pr-3 pb-1.5 font-medium'>第 2 轮入站</th>
-                  <th className='pr-3 pb-1.5 font-medium'>切槽重试</th>
-                  <th className='pb-1.5 font-medium'>模型回传</th>
+                  <th scope='col' className='pr-3 pb-1.5 font-medium'>
+                    协议
+                  </th>
+                  <th scope='col' className='pr-3 pb-1.5 font-medium'>
+                    第 2 轮入站
+                  </th>
+                  <th scope='col' className='pr-3 pb-1.5 font-medium'>
+                    切槽重试
+                  </th>
+                  <th scope='col' className='pb-1.5 font-medium'>
+                    模型回传
+                  </th>
                 </tr>
               </thead>
               <tbody className='divide-y'>
@@ -147,7 +158,10 @@ export function ThinkingSignaturesPane({
             </table>
           </div>
 
-          <div className='space-y-1 border-t pt-2 text-[11px] leading-5 text-muted-foreground'>
+          <div
+            aria-live='polite'
+            className='space-y-1 border-t pt-2 text-[11px] leading-5 text-muted-foreground'
+          >
             <p>
               示范（多轮对话第 2 轮带入上轮签名）：发给上游时 Anthropic{' '}
               <span className='font-medium text-foreground'>

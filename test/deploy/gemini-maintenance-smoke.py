@@ -763,12 +763,15 @@ def main():
         )
     os.umask(0o077)
     sys.dont_write_bytecode = True
+    spec = json.loads((REPO / "config/agy-acp-spec.json").read_bytes())
+    assert spec["min_agy_version"] == spec["calibrated_agy_version"] == "1.6.0"
     with tempfile.TemporaryDirectory(prefix="gemini-maint-", dir="/opt") as temp:
         root = Path(temp)
         root.chmod(0o755)  # non-root credential tests need to reach the socket
         # Native tools are not executed by this offline signed-data fixture.
         # Model their presence without invoking an OS package manager in tests.
         broker = load_broker()
+        assert broker._load_min_agy_version(REPO) == spec["min_agy_version"]
         tools = root / "fixture-tools"
         tools.mkdir()
         for name in ("ip", "nft", "setpriv", "bwrap", "curl", "openvt"):

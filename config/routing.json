@@ -61,6 +61,7 @@
     "mode": "normal",
     "retain_days": 7,
     "debug_retain_days": 3,
+    "debug_body_chars": null,
     "max_mb": 2048
   },
   "pool": {
@@ -142,7 +143,7 @@
       "google.gemini.session": { "mode": "native", "enabled": true }
     },
     "pool": {
-      "strategy": "balanced",
+      "strategy": null,
       "accounts_per_daemon": 50,
       "daemon_fault_isolation": true,
       "max_concurrency_per_account": 10,

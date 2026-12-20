@@ -80,31 +80,35 @@ docker() {
                             self.assertEqual(result.returncode, int(should_refresh and failed), result.stderr)
                             lines = trace.read_text().splitlines() if trace.exists() else []
                             self.assertEqual(lines, [
-                                "exec vm2api node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api 4"
+                                "exec vm2api node /opt/vm2api/legacy/scripts/fleet-services.mjs /opt/vm2api 4"
                             ] if should_refresh else [])
                             if should_refresh and failed:
                                 self.assertNotIn("安装完成", result.stdout)
                                 self.assertNotIn("已更新到", result.stdout)
 
     def test_crag_update_uses_existing_host_or_container_without_compose_restart(self):
-        for container in (False, True):
-            with self.subTest(container=container), tempfile.TemporaryDirectory() as tmp:
+        for container, layout in ((False, ''), (True, 'legacy/'), (True, '')):
+            with self.subTest(container=container, layout=layout), tempfile.TemporaryDirectory() as tmp:
                 trace = Path(tmp) / "trace"
                 mock = r'''
 need_root() { :; }
 docker() {
   if [ "$1" = inspect ]; then echo "$CONTAINER"; return; fi
+  if [ "$3" = test ]; then
+    [ "$5" = "/opt/vm2api/${LAYOUT}scripts/update-crag.mjs" ]
+    return
+  fi
   printf 'docker:%s\n' "$*" >> "$TRACE"
 }
 node() { printf 'node:%s\n' "$*" >> "$TRACE"; }
 '''
                 result = run_installer(
                     'INSTALL_DIR=/test-root; CRAG_TARGET_VERSION=v2.0.1; cmd_update_crag',
-                    mock=mock, extra_env={"TRACE": str(trace), "CONTAINER": str(container).lower()},
+                    mock=mock, extra_env={"TRACE": str(trace), "CONTAINER": str(container).lower(), "LAYOUT": layout},
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 expected = (
-                    'docker:exec vm2api node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api v2.0.1'
+                    f'docker:exec vm2api node /opt/vm2api/{layout}scripts/update-crag.mjs /opt/vm2api v2.0.1'
                     if container else 'node:/test-root/scripts/update-crag.mjs /test-root v2.0.1'
                 )
                 self.assertEqual(trace.read_text().strip(), expected)
@@ -473,6 +477,54 @@ TARGET_VERSION=v1.4.304
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(trace.read_text().splitlines(), ["start_stack", "db_migrate "])
             self.assertIn("VM2API_DB_DRIVER=sqlite", (root / ".env").read_text())
+
+    def test_fetch_release_files_and_sync_crag_protocol_spec_align_to_21348(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock = r'''
+fetch_file() {
+  local tag="$1" rel="$2" dest="$3"
+  if [ "$rel" = "config/claude-code-spec.json" ]; then
+    printf '{"schema_version":1,"claude_version":"2.1.348","spec_revision":"2026-12-19.2"}\n' > "$dest"
+  else
+    printf 'upstream %s %s\n' "$tag" "$rel" > "$dest"
+  fi
+}
+'''
+            res_fetch = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; fetch_release_files v2.0.234',
+                mock=mock,
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res_fetch.returncode, 0, res_fetch.stderr)
+            self.assertTrue((root / "config" / "claude-code-spec.json").is_file())
+
+            # 1. Fresh install writes Tier-2 protocol-spec.json at 2.1.348.
+            res_fresh = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res_fresh.returncode, 0, res_fresh.stderr)
+            proto_spec = root / "share" / "crag" / "kernels" / "v2" / "protocol-spec.json"
+            self.assertIn('"2.1.348"', proto_spec.read_text())
+
+            # 2. Upgrade overwrites a stale 2.1.337 Tier-2 protocol-spec.json with 2.1.348.
+            proto_spec.write_text('{"schema_version":1,"claude_version":"2.1.337"}\n')
+            res_upgrade = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res_upgrade.returncode, 0, res_upgrade.stderr)
+            self.assertIn('"2.1.348"', proto_spec.read_text())
+
+            # 3. Monotonic guard: a strictly newer cloud spec (2.1.360) is never downgraded.
+            proto_spec.write_text('{"schema_version":1,"claude_version":"2.1.360"}\n')
+            res_keep = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res_keep.returncode, 0, res_keep.stderr)
+            self.assertIn('"2.1.360"', proto_spec.read_text())
 
 
 if __name__ == "__main__":

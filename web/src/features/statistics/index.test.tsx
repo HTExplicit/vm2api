@@ -70,12 +70,9 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
           error: null,
         }
       }
-      if (queryKey[0] === 'panel' && queryKey[1] === 'statistics') {
-        return { data: EMPTY_STATISTICS, isLoading: false, error: null }
-      }
       if (
         queryKey[0] === 'panel' &&
-        queryKey[1] === 'usage-logs' &&
+        queryKey[1] === 'statistics' &&
         queryKey[2] === 'overview'
       ) {
         return {
@@ -98,6 +95,9 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
           isLoading: false,
           error: null,
         }
+      }
+      if (queryKey[0] === 'panel' && queryKey[1] === 'statistics') {
+        return { data: EMPTY_STATISTICS, isLoading: false, error: null }
       }
       return {
         data: { entries: [], active: [] },
@@ -135,7 +135,7 @@ describe('statistics duration card', () => {
     overviewState.todayAvgDurationMs = null
     overviewState.yesterdayAvgDurationMs = null
     const card = responseCard(renderToStaticMarkup(<StatisticsPage />))
-    expect(card).toContain('>—</h3>')
+    expect(card).toContain('>—</p>')
     expect(card).not.toContain('0ms')
   })
 
@@ -144,7 +144,7 @@ describe('statistics duration card', () => {
     overviewState.yesterdayAvgDurationMs = null
     const card = responseCard(renderToStaticMarkup(<StatisticsPage />))
     expect(card).toContain('>0ms<')
-    expect(card).not.toContain('>—</h3>')
+    expect(card).not.toContain('>—</p>')
   })
 
   it('keeps a real decrease pointed down', () => {
@@ -175,15 +175,15 @@ describe('statistics query polling and cache unification', () => {
     }
   })
 
-  it('shares overview and active-sessions queryKeys with logs/queries and slices active sessions to limit', () => {
+  it('uses independent overview and active-sessions queryKeys from logs/queries and slices active sessions to limit', () => {
     const statsOverview = usageOverviewQueryOptions('Asia/Shanghai')
     const logsOverview = usageLogsOverviewQueryOptions('Asia/Shanghai', 15_000)
-    expect(statsOverview.queryKey).toEqual(logsOverview.queryKey)
+    expect(statsOverview.queryKey).not.toEqual(logsOverview.queryKey)
     expect(statsOverview.refetchIntervalInBackground).toBe(false)
 
     const statsSessions = activeSessionsQueryOptions(5, 12)
     const logsSessions = logsActiveSessionsQueryOptions(true, 5000)
-    expect(statsSessions.queryKey).toEqual(logsSessions.queryKey)
+    expect(statsSessions.queryKey).not.toEqual(logsSessions.queryKey)
     expect(statsSessions.refetchIntervalInBackground).toBe(false)
 
     const select = statsSessions.select as

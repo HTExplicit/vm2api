@@ -39,7 +39,6 @@ function render(patch: Partial<Vm> = {}) {
           id={vm.id}
           vm={vm}
           acc={{}}
-          dash={{ data: undefined }}
           credType='none'
           officialCc={false}
           tierKey='none'

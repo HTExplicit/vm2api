@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import {
@@ -11,6 +12,7 @@ import {
 import { SettingRow } from '@/components/setting-row'
 import { settleInt, typingInt } from './int-input'
 import {
+  DEBUG_BODY_CHARS_MAX,
   LOGGING_MAX_MB_MAX,
   LOGGING_MAX_MB_MIN,
   LOGGING_RETAIN_DAYS_MAX,
@@ -24,11 +26,14 @@ const DEFAULT_MAX_MB = 2048
 
 type LogsPaneProps = {
   value: Record<string, unknown>
+  debugCharsFallback?: number
   onChange: (next: Record<string, unknown>) => void
 }
 
 function BoundedLogIntInput({
+  id,
   ariaLabel,
+  describedBy,
   value,
   fallback,
   min,
@@ -37,7 +42,9 @@ function BoundedLogIntInput({
   clampOnBlur = false,
   onChange,
 }: {
+  id?: string
   ariaLabel: string
+  describedBy?: string
   value: unknown
   fallback: number
   min: number
@@ -54,8 +61,10 @@ function BoundedLogIntInput({
   }, [display])
   return (
     <Input
+      id={id}
       aria-label={ariaLabel}
       aria-invalid={invalid}
+      aria-describedby={describedBy}
       className='w-28 tabular-nums'
       type='number'
       inputMode='numeric'
@@ -88,8 +97,15 @@ function BoundedLogIntInput({
   )
 }
 
-export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
+export function LogsPane({
+  value: logging,
+  debugCharsFallback = 200_000,
+  onChange,
+}: LogsPaneProps) {
   const validation = validateLoggingDraft(logging)
+  const chars = logging.debug_body_chars ?? null
+  const setChars = (debug_body_chars: number | string | null) =>
+    onChange({ ...logging, debug_body_chars })
   return (
     <Card>
       <CardHeader>
@@ -121,6 +137,11 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
           >
             <BoundedLogIntInput
               ariaLabel='保留天数'
+              describedBy={
+                validation.retainDaysError
+                  ? 'logs-retain-days-error'
+                  : undefined
+              }
               value={logging.retain_days}
               fallback={DEFAULT_RETAIN_DAYS}
               min={LOGGING_RETAIN_DAYS_MIN}
@@ -130,7 +151,11 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
             />
           </SettingRow>
           {validation.retainDaysError ? (
-            <p role='alert' className='text-xs text-destructive'>
+            <p
+              id='logs-retain-days-error'
+              aria-live='polite'
+              className='text-xs text-destructive'
+            >
               {validation.retainDaysError}
             </p>
           ) : null}
@@ -142,6 +167,11 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
           >
             <BoundedLogIntInput
               ariaLabel='Debug 保留天数'
+              describedBy={
+                validation.debugRetainDaysError
+                  ? 'logs-debug-retain-days-error'
+                  : undefined
+              }
               value={logging.debug_retain_days}
               fallback={DEFAULT_DEBUG_RETAIN_DAYS}
               min={LOGGING_RETAIN_DAYS_MIN}
@@ -153,11 +183,74 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
             />
           </SettingRow>
           {validation.debugRetainDaysError ? (
-            <p role='alert' className='text-xs text-destructive'>
+            <p
+              id='logs-debug-retain-days-error'
+              aria-live='polite'
+              className='text-xs text-destructive'
+            >
               {validation.debugRetainDaysError}
             </p>
           ) : null}
         </div>
+        <SettingRow
+          label='单条 Debug 字符上限'
+          htmlFor='logs-debug-body-chars'
+          desc='入站请求体、出站请求体和响应体各自保留前 1000–500000 个字符。留空使用 KIN_REQUEST_LOG_DEBUG_CHARS（默认 20 万）。保存后对新请求生效，整条记录仍受数据库字节上限约束（默认 4 MiB）。'
+        >
+          <div className='flex w-56 flex-col gap-2'>
+            <Input
+              id='logs-debug-body-chars'
+              type='text'
+              inputMode='numeric'
+              placeholder={`自动（${debugCharsFallback}）`}
+              value={chars == null ? '' : String(chars)}
+              aria-invalid={!!validation.debugBodyCharsError}
+              aria-describedby={
+                validation.debugBodyCharsError ? 'logs-chars-error' : undefined
+              }
+              onChange={({ currentTarget }) => {
+                // Number inputs expose incomplete values like "1e" as an empty string.
+                const raw = currentTarget.value
+                if (raw === '') {
+                  setChars(null)
+                  return
+                }
+                const parsed = Number(raw)
+                setChars(
+                  /^\d+$/.test(raw) && Number.isSafeInteger(parsed)
+                    ? parsed
+                    : raw
+                )
+              }}
+            />
+            <div className='flex justify-between gap-1'>
+              {[null, 50_000, 100_000, 200_000, DEBUG_BODY_CHARS_MAX].map(
+                (preset) => (
+                  <Button
+                    key={preset ?? 'auto'}
+                    type='button'
+                    size='sm'
+                    className='px-1.5 text-xs'
+                    variant={chars === preset ? 'default' : 'outline'}
+                    aria-pressed={chars === preset}
+                    onClick={() => setChars(preset)}
+                  >
+                    {preset === null ? '自动' : `${preset / 10000} 万`}
+                  </Button>
+                )
+              )}
+            </div>
+            {validation.debugBodyCharsError && (
+              <p
+                id='logs-chars-error'
+                aria-live='polite'
+                className='text-xs text-destructive'
+              >
+                {validation.debugBodyCharsError}
+              </p>
+            )}
+          </div>
+        </SettingRow>
         <div className='space-y-1 py-3'>
           <SettingRow
             label='Debug 载荷上限 (MiB)'
@@ -165,6 +258,9 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
           >
             <BoundedLogIntInput
               ariaLabel='Debug 载荷上限 (MiB)'
+              describedBy={
+                validation.maxMbError ? 'logs-max-mb-error' : undefined
+              }
               value={logging.max_mb}
               fallback={DEFAULT_MAX_MB}
               min={LOGGING_MAX_MB_MIN}
@@ -175,7 +271,11 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
             />
           </SettingRow>
           {validation.maxMbError ? (
-            <p role='alert' className='text-xs text-destructive'>
+            <p
+              id='logs-max-mb-error'
+              aria-live='polite'
+              className='text-xs text-destructive'
+            >
               {validation.maxMbError}
             </p>
           ) : null}

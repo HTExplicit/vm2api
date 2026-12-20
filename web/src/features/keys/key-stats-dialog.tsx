@@ -39,15 +39,24 @@ import { summarizeUsageStats } from '@/features/vm/vm-stats-model'
 export function KeyStatsDialog({
   item,
   vms,
+  vmsLoading = false,
   onOpenChange,
+  onCloseAutoFocus,
 }: {
   item: ApiKeyItem | null
   vms: Vm[]
+  vmsLoading?: boolean
   onOpenChange: (open: boolean) => void
+  onCloseAutoFocus?: React.ComponentProps<
+    typeof DialogContent
+  >['onCloseAutoFocus']
 }) {
   return (
     <Dialog open={item != null} onOpenChange={onOpenChange}>
-      <DialogContent className='flex max-h-[92vh] flex-col gap-3 sm:max-w-4xl'>
+      <DialogContent
+        className='flex max-h-[92vh] flex-col gap-3 sm:max-w-4xl'
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle className='text-base'>
             查看统计
@@ -59,15 +68,59 @@ export function KeyStatsDialog({
             近 30 天该密钥的用量、费用与分布
           </DialogDescription>
         </DialogHeader>
-        <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
-          {item ? <StatsBody key={item.id} item={item} vms={vms} /> : null}
+        <div
+          tabIndex={0}
+          role='region'
+          aria-label='密钥用量统计'
+          className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'
+        >
+          {item ? (
+            <StatsBody
+              key={item.id}
+              item={item}
+              vms={vms}
+              vmsLoading={vmsLoading}
+            />
+          ) : null}
         </div>
       </DialogContent>
     </Dialog>
   )
 }
 
-function StatsBody({ item, vms }: { item: ApiKeyItem; vms: Vm[] }) {
+export function KeyStatsVmDistribution({
+  rows,
+  vmsLoading,
+}: {
+  rows: VmUsageStatsRank[]
+  vmsLoading?: boolean
+}) {
+  if (vmsLoading && rows.length > 0) {
+    return (
+      <div
+        data-slot='key-stats-vm-skeleton'
+        aria-busy='true'
+        aria-label='正在加载 VM 名称'
+        className='space-y-2 py-2'
+      >
+        {Array.from({ length: Math.min(rows.length, 5) }).map((_, index) => (
+          <Skeleton key={index} className='h-6 w-full' />
+        ))}
+      </div>
+    )
+  }
+  return <EndpointBars rows={rows} />
+}
+
+function StatsBody({
+  item,
+  vms,
+  vmsLoading,
+}: {
+  item: ApiKeyItem
+  vms: Vm[]
+  vmsLoading?: boolean
+}) {
   const q = useQuery(keyStatsQueryOptions(item.id))
   const usage = q.data?.usage_stats ?? null
   const view = summarizeUsageStats(usage)
@@ -102,7 +155,10 @@ function StatsBody({ item, vms }: { item: ApiKeyItem; vms: Vm[] }) {
           <Skeleton className='h-64 rounded-xl' />
         </div>
       ) : q.isError && !view ? (
-        <div className='grid h-40 place-items-center rounded-xl border text-sm text-destructive'>
+        <div
+          role='alert'
+          className='grid h-40 place-items-center rounded-xl border text-sm text-destructive'
+        >
           密钥统计加载失败
         </div>
       ) : !view ? (
@@ -276,7 +332,7 @@ function StatsBody({ item, vms }: { item: ApiKeyItem; vms: Vm[] }) {
             />
           </ChartCard>
           <ChartCard title='VM 分布' meta='按请求数'>
-            <EndpointBars rows={vmRows} />
+            <KeyStatsVmDistribution rows={vmRows} vmsLoading={vmsLoading} />
           </ChartCard>
         </>
       )}

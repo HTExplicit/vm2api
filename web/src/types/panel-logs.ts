@@ -196,7 +196,3 @@ export type ErrorCollection = {
 export type RequestLogDetailPayload = {
   item?: RequestLogItem
 }
-
-export type RequestLogAttemptsPayload = {
-  attempts?: RequestAttempt[]
-}

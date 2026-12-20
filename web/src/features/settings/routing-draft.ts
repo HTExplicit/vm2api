@@ -41,6 +41,7 @@ export const READONLY_ROUTING_KEYS = new Set([
   'sessions',
   'max_body_bytes',
   'max_body_mib',
+  'debug_body_chars_fallback',
 ])
 
 /** 与后端 DEFAULT_POOL_ROUTING 及 config/routing.json 预置默认值一致。 */
@@ -123,6 +124,8 @@ export const LOGGING_RETAIN_DAYS_MIN = 1
 export const LOGGING_RETAIN_DAYS_MAX = 90
 export const LOGGING_MAX_MB_MIN = 0
 export const LOGGING_MAX_MB_MAX = 102400
+export const DEBUG_BODY_CHARS_MIN = 1000
+export const DEBUG_BODY_CHARS_MAX = 500_000
 
 const DEFAULT_RETAIN_DAYS = 7
 const DEFAULT_DEBUG_RETAIN_DAYS = 3
@@ -330,6 +333,7 @@ export type LoggingValidation = {
   blockingError: string | null
   retainDaysError: string | null
   debugRetainDaysError: string | null
+  debugBodyCharsError: string | null
   maxMbError: string | null
 }
 
@@ -346,6 +350,15 @@ export function validateLoggingDraft(logging: Obj): LoggingValidation {
     DEFAULT_DEBUG_RETAIN_DAYS
   )
   const maxMb = strictIntOf(logging.max_mb, DEFAULT_MAX_MB)
+  const chars = logging.debug_body_chars
+  const debugBodyCharsError =
+    chars != null &&
+    (typeof chars !== 'number' ||
+      !Number.isInteger(chars) ||
+      chars < DEBUG_BODY_CHARS_MIN ||
+      chars > DEBUG_BODY_CHARS_MAX)
+      ? `单条 Debug 字符上限须为 ${DEBUG_BODY_CHARS_MIN}–${DEBUG_BODY_CHARS_MAX} 的整数，或留空使用自动值`
+      : null
 
   const retainDaysError =
     retain === null ||
@@ -372,9 +385,13 @@ export function validateLoggingDraft(logging: Obj): LoggingValidation {
 
   return {
     blockingError:
-      retainDaysError || debugRetainDaysError || maxMbError || null,
+      retainDaysError ||
+      debugRetainDaysError ||
+      debugBodyCharsError ||
+      maxMbError,
     retainDaysError,
     debugRetainDaysError,
+    debugBodyCharsError,
     maxMbError,
   }
 }
@@ -685,7 +702,7 @@ export function buildRoutingSavePayload(
         ...gemini,
         pool: {
           ...geminiPool,
-          strategy: normalizeMainPoolStrategy(geminiPool.strategy),
+          strategy: normalizeOptionalMainPoolStrategy(geminiPool.strategy),
         },
       }
     }
@@ -934,20 +951,25 @@ export type SettingsPendingCards = {
     rpm: boolean
     sessions: boolean
   }
+  gemini: {
+    strategy: boolean
+  }
 }
 
 export function normalizeMainPoolStrategy(
   raw: unknown
 ): 'balanced' | 'fill' | 'cache_first' {
-  if (raw === 'fill' || raw === 'cache_first') return raw
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (value === 'fill' || value === 'cache_first') return value
   return 'balanced'
 }
 
 export function normalizeOptionalMainPoolStrategy(
   raw: unknown
 ): 'balanced' | 'fill' | 'cache_first' | null {
-  if (raw == null || String(raw).trim() === '') return null
-  return normalizeMainPoolStrategy(raw)
+  const value = raw == null ? '' : String(raw).trim()
+  if (!value || value.toLowerCase() === 'inherit') return null
+  return normalizeMainPoolStrategy(value)
 }
 
 export const normalizePoolStrategy = normalizeMainPoolStrategy
@@ -974,6 +996,9 @@ export function computePendingCards(
         concurrency: false,
         rpm: false,
         sessions: false,
+      },
+      gemini: {
+        strategy: false,
       },
     }
   }
@@ -1104,6 +1129,15 @@ export function computePendingCards(
       concurrency: dqOpenai.max_concurrency !== sqOpenai.max_concurrency,
       rpm: dqOpenai.max_rpm !== sqOpenai.max_rpm,
       sessions: dqOpenai.max_sessions !== sqOpenai.max_sessions,
+    },
+    gemini: {
+      strategy:
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(draft, 'gemini').pool).strategy
+        ) !==
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(server, 'gemini').pool).strategy
+        ),
     },
   }
 }

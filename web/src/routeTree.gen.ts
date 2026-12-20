@@ -30,6 +30,7 @@ import { Route as AuthenticatedModelsRouteImport } from './routes/_authenticated
 import { Route as AuthenticatedOpenaiApikeyRouteImport } from './routes/_authenticated/openai-apikey'
 import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticated/overview'
 import { Route as AuthenticatedPelicanRouteImport } from './routes/_authenticated/pelican'
+import { Route as AuthenticatedPluginsRouteImport } from './routes/_authenticated/plugins'
 import { Route as AuthenticatedProxiesRouteImport } from './routes/_authenticated/proxies'
 import { Route as AuthenticatedRiskRouteImport } from './routes/_authenticated/risk'
 import { Route as AuthenticatedSpecsRouteImport } from './routes/_authenticated/specs'
@@ -150,6 +151,11 @@ const AuthenticatedPelicanRoute = AuthenticatedPelicanRouteImport.update({
   path: '/pelican',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedPluginsRoute = AuthenticatedPluginsRouteImport.update({
+  id: '/plugins',
+  path: '/plugins',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedProxiesRoute = AuthenticatedProxiesRouteImport.update({
   id: '/proxies',
   path: '/proxies',
@@ -240,6 +246,7 @@ export interface FileRoutesByFullPath {
   '/openai-apikey': typeof AuthenticatedOpenaiApikeyRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/pelican': typeof AuthenticatedPelicanRoute
+  '/plugins': typeof AuthenticatedPluginsRoute
   '/proxies': typeof AuthenticatedProxiesRoute
   '/risk': typeof AuthenticatedRiskRoute
   '/specs': typeof AuthenticatedSpecsRoute
@@ -274,6 +281,7 @@ export interface FileRoutesByTo {
   '/openai-apikey': typeof AuthenticatedOpenaiApikeyRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/pelican': typeof AuthenticatedPelicanRoute
+  '/plugins': typeof AuthenticatedPluginsRoute
   '/proxies': typeof AuthenticatedProxiesRoute
   '/risk': typeof AuthenticatedRiskRoute
   '/specs': typeof AuthenticatedSpecsRoute
@@ -311,6 +319,7 @@ export interface FileRoutesById {
   '/_authenticated/openai-apikey': typeof AuthenticatedOpenaiApikeyRoute
   '/_authenticated/overview': typeof AuthenticatedOverviewRoute
   '/_authenticated/pelican': typeof AuthenticatedPelicanRoute
+  '/_authenticated/plugins': typeof AuthenticatedPluginsRoute
   '/_authenticated/proxies': typeof AuthenticatedProxiesRoute
   '/_authenticated/risk': typeof AuthenticatedRiskRoute
   '/_authenticated/specs': typeof AuthenticatedSpecsRoute
@@ -349,6 +358,7 @@ export interface FileRouteTypes {
     | '/openai-apikey'
     | '/overview'
     | '/pelican'
+    | '/plugins'
     | '/proxies'
     | '/risk'
     | '/specs'
@@ -383,6 +393,7 @@ export interface FileRouteTypes {
     | '/openai-apikey'
     | '/overview'
     | '/pelican'
+    | '/plugins'
     | '/proxies'
     | '/risk'
     | '/specs'
@@ -419,6 +430,7 @@ export interface FileRouteTypes {
     | '/_authenticated/openai-apikey'
     | '/_authenticated/overview'
     | '/_authenticated/pelican'
+    | '/_authenticated/plugins'
     | '/_authenticated/proxies'
     | '/_authenticated/risk'
     | '/_authenticated/specs'
@@ -592,6 +604,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedPelicanRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/plugins': {
+      id: '/_authenticated/plugins'
+      path: '/plugins'
+      fullPath: '/plugins'
+      preLoaderRoute: typeof AuthenticatedPluginsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/proxies': {
       id: '/_authenticated/proxies'
       path: '/proxies'
@@ -702,6 +721,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedOpenaiApikeyRoute: typeof AuthenticatedOpenaiApikeyRoute
   AuthenticatedOverviewRoute: typeof AuthenticatedOverviewRoute
   AuthenticatedPelicanRoute: typeof AuthenticatedPelicanRoute
+  AuthenticatedPluginsRoute: typeof AuthenticatedPluginsRoute
   AuthenticatedProxiesRoute: typeof AuthenticatedProxiesRoute
   AuthenticatedRiskRoute: typeof AuthenticatedRiskRoute
   AuthenticatedSpecsRoute: typeof AuthenticatedSpecsRoute
@@ -734,6 +754,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedOpenaiApikeyRoute: AuthenticatedOpenaiApikeyRoute,
   AuthenticatedOverviewRoute: AuthenticatedOverviewRoute,
   AuthenticatedPelicanRoute: AuthenticatedPelicanRoute,
+  AuthenticatedPluginsRoute: AuthenticatedPluginsRoute,
   AuthenticatedProxiesRoute: AuthenticatedProxiesRoute,
   AuthenticatedRiskRoute: AuthenticatedRiskRoute,
   AuthenticatedSpecsRoute: AuthenticatedSpecsRoute,

@@ -175,7 +175,6 @@ function render(surface: Surface) {
     id: vm.id,
     vm,
     acc: {},
-    dash: { data: undefined },
     credType: 'none',
     officialCc: false,
     tierKey: '',

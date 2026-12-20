@@ -34,18 +34,37 @@ pub(super) fn resolve_unified_scheduler_identity(
     ctx: &UnifiedRequestContext,
     facts: &gateway_ir::RoutingFacts,
     origin_pool_id: &PoolId,
-    effective_device_id: Option<&CompactString>,
+    machine_id: Option<&CompactString>,
     inbound_body_json: &Value,
     inbound_parent_session_id: Option<&CompactString>,
     is_anthropic_count_tokens: bool,
 ) -> UnifiedSchedulerIdentityResolution {
+    // Responses facts may contain the previous response ID. Let the identity resolver
+    // prefer the caller's session so an uncached ID still follows its slot binding.
+    let mut metadata_session = facts.session_key.as_deref().unwrap_or("");
+    if ctx.endpoint_kind.wire_protocol() == WireProtocol::OpenAiResponses {
+        let (body, outer) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
+        if body
+            .get("previous_response_id")
+            .or_else(|| outer.and_then(|o| o.get("previous_response_id")))
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.trim() == metadata_session)
+            && super::attempt_prep::request_contains_input_audio(
+                body,
+                WireProtocol::OpenAiResponses,
+            )
+        {
+            metadata_session = "";
+        }
+    }
     let resolved = resolve_scheduler_session_identity_with_model(
         &SessionIdentityInput {
             request_id: ctx.request_id.as_str(),
             pool_id: origin_pool_id.as_str(),
             api_key_id: ctx.api_key.id.as_str(),
-            machine_id: effective_device_id.map(CompactString::as_str),
-            explicit_metadata_session_id: facts.session_key.as_deref().unwrap_or(""),
+            machine_id: machine_id.map(CompactString::as_str),
+            explicit_metadata_session_id: metadata_session,
             explicit_parent_session_id: inbound_parent_session_id.map(CompactString::as_str),
             headers: &ctx.headers,
             body_json: inbound_body_json,
@@ -318,67 +337,6 @@ pub fn classify_model_family_and_virtual_pool(
     None
 }
 
-pub(super) fn pool_is_gemini_oauth_scoped(routing_raw: &Value, pool_id: &str) -> bool {
-    if pool_id.is_empty() {
-        return false;
-    }
-    if pool_id == "__virtual_gemini__" {
-        return true;
-    }
-    let check_entry = |entry: &Value| -> bool {
-        if entry
-            .get("group_type")
-            .or_else(|| entry.get("platform"))
-            .and_then(Value::as_str)
-            .is_some_and(|g| g.trim().eq_ignore_ascii_case("gemini"))
-        {
-            return true;
-        }
-        let has_gemini_envs = entry
-            .get("gemini_env_ids")
-            .or_else(|| entry.get("allowed_gemini_envs"))
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let has_vms = entry
-            .get("vm_ids")
-            .or_else(|| entry.get("allowed_vms"))
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        has_gemini_envs && !has_vms
-    };
-    match routing_raw.get("pools") {
-        Some(Value::Array(arr)) => arr.iter().any(|p| {
-            p.get("id").and_then(Value::as_str).unwrap_or("") == pool_id && check_entry(p)
-        }),
-        Some(Value::Object(map)) => map.get(pool_id).is_some_and(check_entry),
-        _ => false,
-    }
-}
-
-pub(super) fn is_gemini_oauth_scoped_request(
-    api_key: &ApiKeyAuthRecord,
-    explicit_pool_id: Option<&str>,
-    routing_raw: &Value,
-) -> bool {
-    if api_key.effective_category() == "api" {
-        return false;
-    }
-    if api_key.effective_group_type() == "gemini" {
-        return true;
-    }
-    if let Some(pid) = explicit_pool_id {
-        if pool_is_gemini_oauth_scoped(routing_raw, pid) {
-            return true;
-        }
-    }
-    if api_key.allowed_pool_ids.len() == 1
-        && pool_is_gemini_oauth_scoped(routing_raw, api_key.allowed_pool_ids[0].as_str())
-    {
-        return true;
-    }
-    false
-}
-
 pub(super) fn push_unique_node_key(keys: &mut Vec<NodeKey>, nk: NodeKey) {
     if !keys.contains(&nk) {
         keys.push(nk);
@@ -444,6 +402,82 @@ pub(super) fn effective_target_model_family(
         WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => ModelFamily::Openai,
         WireProtocol::Gemini => ModelFamily::Gemini,
     })
+}
+
+fn member_supports_model_family(
+    snap: &scheduler_core::snapshot::IndexedSnapshot,
+    member: &scheduler_proto::PoolMemberConfig,
+    want_family: ModelFamily,
+    fleet_store: &dyn FleetSnapshotStore,
+) -> bool {
+    if !member.enabled {
+        return false;
+    }
+    match member.node_type {
+        NodeType::ClaudeVm => want_family == ModelFamily::Claude,
+        NodeType::CodexVm => want_family == ModelFamily::Openai,
+        NodeType::GeminiEnv => want_family == ModelFamily::Gemini,
+        NodeType::ApiEndpoint => {
+            if let Some(node) = snap.get_node(member.node_key.as_str()) {
+                if let Some(proto) = node.protocol.as_deref() {
+                    if let Some(fam) = api_endpoint_protocol_family(proto) {
+                        return fam == want_family;
+                    }
+                }
+                return match node.provider {
+                    scheduler_proto::Provider::Anthropic => want_family == ModelFamily::Claude,
+                    scheduler_proto::Provider::Openai => want_family == ModelFamily::Openai,
+                    scheduler_proto::Provider::Google => want_family == ModelFamily::Gemini,
+                    scheduler_proto::Provider::ApiCustom => true,
+                };
+            }
+            fleet_store
+                .get_api_endpoint(member.node_id.as_str())
+                .is_some_and(|ep| {
+                    api_endpoint_protocol_family(ep.protocol.as_str()) == Some(want_family)
+                })
+        }
+    }
+}
+
+/// Returns `true` when `start_pool` or any authorized fallback pool in its chain (max depth 3,
+/// matching `SchedulerEngine::plan_and_reserve_holding_gate`) contains at least one enabled member
+/// capable of serving `want_family`.
+pub(super) fn pool_chain_supports_model_family(
+    snap: &scheduler_core::snapshot::IndexedSnapshot,
+    start_pool: &scheduler_proto::PoolConfig,
+    scope: &scheduler_proto::ApiKeyScope,
+    want_family: ModelFamily,
+    fleet_store: &dyn FleetSnapshotStore,
+) -> bool {
+    if want_family == ModelFamily::Other {
+        return true;
+    }
+    let mut visited: Vec<&str> = Vec::with_capacity(3);
+    let mut cur = start_pool;
+    loop {
+        visited.push(cur.id.as_str());
+        if cur
+            .members
+            .iter()
+            .any(|m| member_supports_model_family(snap, m, want_family, fleet_store))
+        {
+            return true;
+        }
+        let Some(next_id) = cur.fallback_pool_id.as_deref() else {
+            return false;
+        };
+        if visited.len() >= 3 || visited.contains(&next_id) {
+            return false;
+        }
+        let Ok(next_pool) = snap.resolve_authorized_pool(next_id, scope) else {
+            return false;
+        };
+        if !snap.fallback_prompt_allowed(cur, next_pool) {
+            return false;
+        }
+        cur = next_pool;
+    }
 }
 
 pub(super) fn api_endpoint_matches_request(
@@ -647,12 +681,16 @@ pub(crate) fn model_matches_allowlist_entry(model: &str, allowed: &[CompactStrin
     if allowed.is_empty() {
         return true;
     }
-    let a = model.trim().to_ascii_lowercase();
+    let a = gateway_proto::normalize_claude_dotted_model_alias(model.trim())
+        .as_ref()
+        .to_ascii_lowercase();
     if a.is_empty() {
         return false;
     }
     for entry in allowed {
-        let b = entry.trim().to_ascii_lowercase();
+        let b = gateway_proto::normalize_claude_dotted_model_alias(entry.trim())
+            .as_ref()
+            .to_ascii_lowercase();
         if b.is_empty() {
             continue;
         }
@@ -687,6 +725,12 @@ pub(crate) fn collect_model_gated_nodes_for_request(
     now_ms: u64,
 ) -> Vec<NodeKey> {
     let mut out = Vec::new();
+    let normalized_model = if model_family == ModelFamily::Claude {
+        gateway_proto::normalize_claude_dotted_model_alias(model)
+    } else {
+        std::borrow::Cow::Borrowed(model)
+    };
+    let effective_model = normalized_model.as_ref();
     for vm in fleet.list_vms() {
         if explicit_pin_node_key == Some(&vm.node_key) {
             continue;
@@ -703,8 +747,9 @@ pub(crate) fn collect_model_gated_nodes_for_request(
             continue;
         }
         let gated = vm.is_model_denied_or_cooling(model, now_ms)
+            || (effective_model != model && vm.is_model_denied_or_cooling(effective_model, now_ms))
             || (!vm.allowed_models.is_empty()
-                && !model_matches_allowlist_entry(model, &vm.allowed_models));
+                && !model_matches_allowlist_entry(effective_model, &vm.allowed_models));
         if gated && !out.contains(&vm.node_key) {
             out.push(vm.node_key.clone());
         }
@@ -838,6 +883,11 @@ pub(crate) fn resolve_gemini_model_group(
     }
     s = strip_gemini_or_anti_prefix(s);
     let cleaned = s.trim().to_ascii_lowercase();
+    let cleaned = cleaned
+        .strip_prefix("gemini-4-helium")
+        .filter(|rest| rest.is_empty() || rest.starts_with('-'))
+        .map(|rest| format!("gemini-helium{rest}"))
+        .unwrap_or(cleaned);
     if cleaned.is_empty() {
         return None;
     }
@@ -1004,24 +1054,22 @@ pub(super) fn estimate_anthropic_large_cold(
     }
 }
 
-/// Request-scoped model family classifier (#70 B2 fix):
-/// Unprefixed 3P `claude-*` / `gpt-*` models ONLY route into `GeminiEnv` when the caller's
-/// `api_key.group_type == "gemini"` or the request is explicitly bound to a Gemini OAuth pool;
-/// otherwise model names strictly govern family selection regardless of inbound wire protocol!
+/// Request-scoped model family classifier:
+/// Model names strictly govern family selection regardless of inbound wire protocol or API key
+/// `group_type`. Explicit Antigravity 3P models (`anti-claude-*`, `ag-gpt-*`, `ag-*`,
+/// `nano-banana-*`) already classify as `(ModelFamily::Gemini, "__virtual_gemini__")` inside
+/// `classify_model_family_and_virtual_pool`, whereas bare `claude-*` and `gpt-*` / `codex*` /
+/// `o1`/`o3`/`o4` MUST NEVER silently redirect into `__virtual_gemini__` on `group_type == "gemini"`
+/// keys (they must keep their true family so `group_type` / pool checks reject mismatches with 403
+/// and `strict_pool` OpenAI pools with stale `group_type == "gemini"` still match `codex_vm` nodes).
 pub fn classify_model_family_for_request(
     endpoint_kind: &InboundEndpointKind,
     model: &str,
-    api_key: &ApiKeyAuthRecord,
-    explicit_pool_id: Option<&str>,
-    routing_raw: &Value,
+    _api_key: &ApiKeyAuthRecord,
+    _explicit_pool_id: Option<&str>,
+    _routing_raw: &Value,
 ) -> Option<(ModelFamily, &'static str)> {
-    let base = classify_model_family_and_virtual_pool(endpoint_kind, model)?;
-    if base.0 == ModelFamily::Openai
-        && is_gemini_oauth_scoped_request(api_key, explicit_pool_id, routing_raw)
-    {
-        return Some((ModelFamily::Gemini, "__virtual_gemini__"));
-    }
-    Some(base)
+    classify_model_family_and_virtual_pool(endpoint_kind, model)
 }
 
 pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
@@ -1407,21 +1455,8 @@ pub(super) fn resolve_effective_prompt_mask_enabled(
     if is_official_cc || is_official_aux || effective_official_passthrough {
         return false;
     }
-    match prompt_policy.prompt_mask_mode {
-        PromptMaskMode::On => return true,
-        PromptMaskMode::Off => return false,
-        PromptMaskMode::Inherit => {}
-    }
-    if let Some(vm_override) = vm_rec
-        .and_then(|v| v.prompt_mask_override.as_deref())
-        .map(str::trim)
-    {
-        if vm_override.eq_ignore_ascii_case("on") {
-            return true;
-        }
-        if vm_override.eq_ignore_ascii_case("off") {
-            return false;
-        }
+    if let Some(enabled) = prompt_mask_override(prompt_policy, vm_rec) {
+        return enabled;
     }
     let preset_key = normalize_cc_slot_preset(resolved_persona_preset)
         .or_else(|| {
@@ -1446,6 +1481,50 @@ pub(super) fn resolve_effective_prompt_mask_enabled(
                 .flatten()
         })
         .unwrap_or(false)
+}
+
+fn prompt_mask_override(
+    policy: &ResolvedPromptPolicy,
+    vm: Option<&gateway_store::VmRuntimeRecord>,
+) -> Option<bool> {
+    match policy.prompt_mask_mode {
+        PromptMaskMode::On => Some(true),
+        PromptMaskMode::Off => Some(false),
+        PromptMaskMode::Inherit => match vm?.prompt_mask_override.as_deref()?.trim() {
+            value if value.eq_ignore_ascii_case("on") => Some(true),
+            value if value.eq_ignore_ascii_case("off") => Some(false),
+            _ => None,
+        },
+    }
+}
+
+pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
+    slot: &SlotContext,
+    is_official_agy: bool,
+    policy: &ResolvedPromptPolicy,
+    vm: Option<&gateway_store::VmRuntimeRecord>,
+    routing: &Value,
+) -> bool {
+    if !matches!(
+        slot.channel,
+        TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
+    ) || (is_official_agy && slot.official_passthrough)
+    {
+        return false;
+    }
+    if let Some(enabled) = prompt_mask_override(policy, vm) {
+        return enabled;
+    }
+    let compat = &routing["compatibility"];
+    // Existing conversations may have a frozen preset; the switches themselves are live.
+    let preset = normalize_frozen_gemini_preset(
+        slot.persona_preset
+            .as_deref()
+            .or_else(|| compat["craggemini_persona_preset"].as_str())
+            .or_else(|| compat["persona_preset"].as_str())
+            .or_else(|| compat["preset"].as_str()),
+    );
+    compat["craggemini_usage_passthrough_presets"][preset.as_str()].as_bool() == Some(true)
 }
 
 /// Apply `PersonaHideConfig` deductions in-place on `FlatUsage` for unified logging & billing.
@@ -1473,12 +1552,12 @@ pub(super) fn apply_persona_hide_to_flat_usage(
             }
         }
     }
-    let has_upstream_cache = usage.cache_read_input_tokens.unwrap_or(0) > 0
-        || usage.cache_creation_input_tokens.unwrap_or(0) > 0;
     let mut total_input_hide = cfg.input_hide;
     if cfg.cache_hide > 0 && !cfg.wipe_cache {
-        if has_upstream_cache {
-            let mut rem = cfg.cache_hide;
+        if let Some(mut rem) = cfg.cached_deduction(
+            usage.cache_read_input_tokens.unwrap_or(0),
+            usage.cache_creation_input_tokens.unwrap_or(0),
+        ) {
             if let Some(ref mut r) = usage.cache_read_input_tokens {
                 if rem > 0 && *r > 0 {
                     let take = (*r).min(rem);
@@ -1573,7 +1652,10 @@ pub(super) fn resolve_slot_prompt_flags(
 ) -> (Option<CompactString>, bool, bool) {
     let pool_mode = prompt_policy.mode;
 
-    if target_channel == TargetChannel::GeminiCrag {
+    if matches!(
+        target_channel,
+        TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
+    ) {
         let preset = match pool_mode {
             SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
                 Some(CompactString::const_new("zero"))
@@ -1592,11 +1674,13 @@ pub(super) fn resolve_slot_prompt_flags(
                 .map(CompactString::from)
                 .or_else(|| prompt_policy.preset.clone()),
         };
-        let gemini_passthrough = match pool_mode {
-            SystemPromptMode::ZeroInject | SystemPromptMode::Override => false,
-            SystemPromptMode::Passthrough => true,
-            _ => is_official_agy && gemini_official_passthrough_enabled,
-        };
+        // ProviderExempt's passthrough refers to pool template selection only.
+        let gemini_passthrough = is_official_agy
+            && gemini_official_passthrough_enabled
+            && !matches!(
+                pool_mode,
+                SystemPromptMode::ZeroInject | SystemPromptMode::Override
+            );
         return (preset, gemini_passthrough, false);
     }
 
@@ -1709,17 +1793,6 @@ pub(super) fn pool_prompt_mode_str(mode: SystemPromptMode) -> &'static str {
         SystemPromptMode::InheritGlobal => "inherit_global",
         SystemPromptMode::Custom => "custom",
     }
-}
-
-pub(super) fn insert_leading_directive_tail(
-    directives: &mut Vec<SystemDirective>,
-    dir: SystemDirective,
-) {
-    let idx = directives
-        .iter()
-        .rposition(|d| d.position == DirectivePos::Leading)
-        .map_or(0, |pos| pos + 1);
-    directives.insert(idx, dir);
 }
 
 pub(super) fn make_pool_custom_directive(text: &str) -> SystemDirective {
@@ -1934,49 +2007,46 @@ pub(super) fn apply_pool_prompt_policy_to_draft(
             Value::String(pool_prompt_mode_str(policy.mode).to_owned()),
         );
     }
-    match policy.mode {
-        SystemPromptMode::Override => {
-            let merge_policy = policy
-                .client_system_policy
-                .unwrap_or(ClientSystemPolicy::PrependPool);
-            if merge_policy == ClientSystemPolicy::ReplaceClient {
-                draft.directives_mut().retain(|d| {
-                    !(d.position == DirectivePos::Leading
-                        && matches!(d.origin, DirectiveOrigin::CustomSystem))
-                });
-            }
-            let txt = policy.text.as_deref().unwrap_or("").trim();
-            if !txt.is_empty() {
-                draft
-                    .passthrough_mut()
-                    .extra_fields
-                    .insert("pool_prompt_text".to_owned(), Value::String(txt.to_owned()));
-                let dir = make_pool_custom_directive(txt);
-                match merge_policy {
-                    ClientSystemPolicy::AppendPool => {
-                        insert_leading_directive_tail(draft.directives_mut(), dir);
-                    }
-                    ClientSystemPolicy::PrependPool | ClientSystemPolicy::ReplaceClient => {
-                        draft.directives_mut().insert(0, dir);
-                    }
-                }
-            }
-        }
-        SystemPromptMode::Append => {
-            let txt = policy.text.as_deref().unwrap_or("").trim();
-            if !txt.is_empty() {
-                draft
-                    .passthrough_mut()
-                    .extra_fields
-                    .insert("pool_prompt_text".to_owned(), Value::String(txt.to_owned()));
-                insert_leading_directive_tail(
-                    draft.directives_mut(),
-                    make_pool_custom_directive(txt),
-                );
-            }
-        }
-        _ => {}
+    let merge = match policy.mode {
+        SystemPromptMode::Override => policy
+            .client_system_policy
+            .unwrap_or(ClientSystemPolicy::PrependPool),
+        SystemPromptMode::Append => ClientSystemPolicy::AppendPool,
+        _ => return,
+    };
+    if merge == ClientSystemPolicy::ReplaceClient {
+        draft.retain_directives_mut(|d| {
+            !(d.position == DirectivePos::Leading
+                && matches!(d.origin, DirectiveOrigin::CustomSystem))
+        });
     }
+    let Some(text) = policy
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let index = if merge == ClientSystemPolicy::AppendPool {
+        draft
+            .directives()
+            .iter()
+            .rposition(|d| d.position == DirectivePos::Leading)
+            .map_or(0, |pos| pos + 1)
+    } else {
+        0
+    };
+    draft.passthrough_mut().extra_fields.insert(
+        "pool_prompt_text".to_owned(),
+        Value::String(text.to_owned()),
+    );
+    draft
+        .directives_mut()
+        .insert(index, make_pool_custom_directive(text));
+    // The pool policy runs once per fresh attempt. Text alone cannot identify its origin
+    // after harness stripping, or distinguish an identical caller directive on cache hits.
+    draft.gateway_injected_system_indices.push(index);
 }
 
 pub(super) fn proto_to_ir_cache_ttl(ttl: ProtoCacheTtl) -> gateway_ir::CacheTtl {
@@ -2251,7 +2321,14 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     compute_policy_digest(&v)
                 })
                 .unwrap_or_default();
-            Some((ch, "gemini", scoped_key, pol_digest))
+            // Session hits deliberately ignore policy reloads. Scope both the session
+            // (including turn one) and shared segments by the post-freeze WAF preset.
+            let namespace = if gemini_attempt_is_zero_mode(slot_ctx, draft, gemini_cfg) {
+                "gemini:zero"
+            } else {
+                "gemini:official_full"
+            };
+            Some((ch, namespace, scoped_key, pol_digest))
         }
         TargetChannel::CodexOAuth
         | TargetChannel::GoogleAiPlan
@@ -2280,12 +2357,31 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             .then(|| serde_json::to_value(draft.tools()).ok())
             .flatten();
         let raw_turns = group_draft_items_by_turn(draft.items());
-        let sys_digest = raw_sys.as_ref().map(compute_segment_digest);
+        let sys_digest = raw_sys.as_ref().map(|system| {
+            let digest = compute_segment_digest(system);
+            if target_channel == TargetChannel::GeminiCrag
+                && !draft.gateway_injected_system_indices.is_empty()
+            {
+                compute_segment_digest(&serde_json::json!([
+                    digest,
+                    draft.gateway_injected_system_indices
+                ]))
+            } else {
+                digest
+            }
+        });
         let tools_digest = raw_tools.as_ref().map(compute_segment_digest);
-        let turn_digests: Vec<String> = raw_turns
+        let mut turn_digests: Vec<String> = raw_turns
             .iter()
             .map(|(_, v, _)| compute_segment_digest(v))
             .collect();
+        // Gemini may attach caller directives to turn one. Its frozen prefix must
+        // follow the same source boundary as the system segment.
+        if target_channel == TargetChannel::GeminiCrag
+            && let (Some(system), Some(first)) = (&sys_digest, turn_digests.first_mut())
+        {
+            *first = compute_segment_digest(&serde_json::json!([system, first]));
+        }
         let prepared = cache_mutex.lock().unwrap().prepare_for_channel(
             *ch,
             ns,
@@ -2358,12 +2454,15 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             let mat = materialize_cached_segment(Some(hit), raw_s);
             if let Ok(frozen_dirs) = serde_json::from_value::<Vec<SystemDirective>>(mat) {
                 *draft.directives_mut() = frozen_dirs;
+                draft.gateway_injected_system_indices =
+                    hit.gateway_injected_system_indices.to_vec();
             }
         } else if let Ok(san_sys) = serde_json::to_value(draft.directives()) {
             let mut input = BuildSegmentRecordInput::new(s_dig, &san_sys);
             input.raw_value = Some(raw_s);
             input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
-            let rec = cache.build_segment_record(input);
+            let rec = cache
+                .build_segment_record_with_origins(input, &draft.gateway_injected_system_indices);
             prepared.commit_builder.set_system(rec, true);
         }
     }
@@ -2577,6 +2676,24 @@ pub(crate) fn vm_supports_count_tokens_prompt_spec(
             vm.supports_count_tokens_prompt_spec_with_runtime(&rt.inner.lock().runtime_capabilities)
         }
         None => vm.supports_count_tokens_prompt_spec(),
+    }
+}
+
+/// True when this slot is a CRAG kernel advertising `caller_cwd_memory_align_v1` in record or
+/// live scheduler runtime capabilities.
+pub(crate) fn vm_supports_caller_cwd_memory_align(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => {
+            vm.supports_caller_cwd_memory_align_with_runtime(&rt.inner.lock().runtime_capabilities)
+        }
+        None => vm.supports_caller_cwd_memory_align_with_runtime(&BTreeMap::new()),
     }
 }
 

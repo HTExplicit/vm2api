@@ -6,7 +6,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { LogsPane } from './logs-pane'
 import { SETTINGS_NAV_GROUPS, settingsTabId } from './navigation'
 import { OpenaiPane } from './openai-pane'
+import { PersonaTemplateEditor, VarsHint } from './persona-editors'
 import { PoolLivePanel } from './pool-live-panel'
+import { PoolPane } from './pool-pane'
 import { ProtocolPane } from './protocol-pane'
 import { PlatformAccountList } from './quota-controls'
 import { QuotaTierPane, RequestSizePane } from './quota-tier-pane'
@@ -39,6 +41,12 @@ import {
   validateLoggingDraft,
   validateRedactionDraft,
 } from './routing-draft'
+import {
+  ChipGroup,
+  DraftIntInput,
+  SliderSetting,
+  handleRovingKeyDown,
+} from './scheduler-controls'
 import { SettingsNav } from './settings-nav'
 import { StickyPane } from './sticky-pane'
 import { ThinkingSignaturesPane } from './thinking-signatures-pane'
@@ -498,6 +506,30 @@ describe('P2-06 & P2-07: QuotaTierPane exhaustion ordering and KIN_MAX_BODY ceil
     expect(html).toContain('KIN_MAX_BODY 上限（32 MiB）')
     expect(html).toContain('codex-kernel 在下次空闲请求时应用新上限')
   })
+
+  it.each([
+    [128, 128, true],
+    [128, undefined, true],
+    [128, 64, false],
+    [64, 128, false],
+  ] as const)(
+    'shows the CRAG SHM limit only above 64 MiB (setting %s, process %s)',
+    (configured, ceiling, visible) => {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <RequestSizePane
+            failover={{ max_request_mib: configured }}
+            maxBodyMib={ceiling}
+            onFailoverChange={() => {}}
+          />
+        </QueryClientProvider>
+      )
+      expect(html.includes('Claude CRAG 的 SHM 传输上限为 64 MiB')).toBe(
+        visible
+      )
+      if (visible) expect(html).toContain('128 MiB')
+    }
+  )
 })
 
 describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallback', () => {
@@ -877,6 +909,64 @@ describe('P1-04 & P2-10: RedactionPane empty policy, empty rule, and limit valid
 })
 
 describe('P2-13: LogsPane MiB labeling and retention/size validation', () => {
+  it('keeps the Debug character presets and environment fallback separate from MiB', () => {
+    const logging = { debug_body_chars: null, max_mb: 128 }
+    const html = renderToStaticMarkup(
+      <LogsPane
+        value={logging}
+        debugCharsFallback={75000}
+        onChange={() => {}}
+      />
+    )
+    expect(html).toContain('自动（75000）')
+    for (const preset of ['5 万', '10 万', '20 万', '50 万']) {
+      expect(html).toContain(preset)
+    }
+    expect(validateLoggingDraft(logging).blockingError).toBeNull()
+    expect(
+      computeSettingsBlockedReason(
+        { logging: { debug_body_chars: 500001 } },
+        new Set(['logging'])
+      )
+    ).toContain('单条 Debug 字符上限')
+    const draft = {
+      logging: { ...logging, debug_body_chars: 50000 },
+      debug_body_chars_fallback: 75000,
+    }
+    expect(buildRoutingSavePayload(draft, { logging }).body).toEqual({
+      logging: draft.logging,
+    })
+    const onChange = vi.fn()
+    const tree = LogsPane({ value: draft.logging, onChange })
+    type InputProps = {
+      id?: string
+      type?: string
+      children?: ReactNode
+      onChange?: (event: { currentTarget: { value: string } }) => void
+    }
+    function findInput(node: ReactNode): InputProps | undefined {
+      if (Array.isArray(node)) return node.map(findInput).find(Boolean)
+      if (!isValidElement<InputProps>(node)) return
+      if (node.props.id === 'logs-debug-body-chars') return node.props
+      return findInput(node.props.children)
+    }
+    const input = findInput(tree)
+    expect(input?.type).toBe('text')
+    input?.onChange?.({ currentTarget: { value: '1e' } })
+    const invalid = { logging: onChange.mock.calls[0][0] }
+    const { changedSections } = buildRoutingSavePayload(invalid, draft)
+    expect(computeSettingsBlockedReason(invalid, changedSections)).toContain(
+      '单条 Debug 字符上限'
+    )
+    expect(
+      renderToStaticMarkup(
+        <LogsPane value={invalid.logging} onChange={onChange} />
+      )
+    ).toContain('id="logs-chars-error"')
+    input?.onChange?.({ currentTarget: { value: '' } })
+    expect(onChange).toHaveBeenLastCalledWith(logging)
+  })
+
   it('validates retain_days, debug_retain_days <= retain_days, and max_mb <= 102400', () => {
     expect(
       validateLoggingDraft({
@@ -993,6 +1083,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         rpm: false,
         sessions: false,
       },
+      gemini: {
+        strategy: false,
+      },
     })
 
     // Editing only codex.quota.max_sessions must ONLY flip openai.sessions
@@ -1017,6 +1110,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         concurrency: false,
         rpm: false,
         sessions: true,
+      },
+      gemini: {
+        strategy: false,
       },
     })
 
@@ -1054,6 +1150,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         concurrency: false,
         rpm: false,
         sessions: false,
+      },
+      gemini: {
+        strategy: false,
       },
     })
 
@@ -1474,6 +1573,63 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
       ).strategy
     ).toBe('balanced')
 
+    // Clearing Gemini strategy back to inherit emits explicit null, flips gemini.strategy pending, and marks Gemini tab dirty
+    const geminiOverrideServer = {
+      ...server,
+      gemini: { pool: { strategy: 'cache_first', accounts_per_daemon: 50 } },
+    }
+    const geminiResetDraft = {
+      ...geminiOverrideServer,
+      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
+    }
+    expect(
+      computePendingCards(geminiResetDraft, geminiOverrideServer).gemini
+        .strategy
+    ).toBe(true)
+    expect(
+      dirtySettingsTabLabels(geminiResetDraft, geminiOverrideServer)
+    ).toContain('Gemini')
+    const { body: geminiResetBody } = buildRoutingSavePayload(
+      geminiResetDraft,
+      geminiOverrideServer
+    )
+    expect(
+      (
+        (geminiResetBody.gemini as Record<string, unknown>).pool as Record<
+          string,
+          unknown
+        >
+      ).strategy
+    ).toBeNull()
+
+    // Inheriting on both draft (null / '' / 'inherit') and server (null / omitted) keeps gemini.strategy clean
+    const geminiBothInherit = computePendingCards(
+      { ...server, gemini: { pool: { strategy: 'inherit' } } },
+      { ...server, gemini: { pool: { strategy: null } } }
+    )
+    expect(geminiBothInherit.gemini.strategy).toBe(false)
+
+    // Setting explicit override from null server marks gemini.strategy dirty and preserves value
+    const geminiSetDraft = {
+      ...server,
+      gemini: { pool: { strategy: 'fill', accounts_per_daemon: 50 } },
+    }
+    const geminiNullServer = {
+      ...server,
+      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
+    }
+    expect(
+      computePendingCards(geminiSetDraft, geminiNullServer).gemini.strategy
+    ).toBe(true)
+    expect(
+      (
+        (
+          buildRoutingSavePayload(geminiSetDraft, geminiNullServer).body
+            .gemini as Record<string, unknown>
+        ).pool as Record<string, unknown>
+      ).strategy
+    ).toBe('fill')
+
     const openaiHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <OpenaiPane
@@ -1624,5 +1780,178 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
     expect(html).toContain('不可用 2')
     expect(html).toContain('可用 3')
     expect(html).toContain('可用 2（含受限 1）')
+  })
+
+  it('wires all LogsPane SettingRow labels to their controls', () => {
+    const html = renderToStaticMarkup(
+      <LogsPane
+        value={{
+          mode: 'normal',
+          retain_days: 7,
+          debug_retain_days: 3,
+          max_mb: 2048,
+        }}
+        onChange={() => undefined}
+      />
+    )
+    const labels = [
+      ...html.matchAll(/<label[^>]*for="([^"]+)"[^>]*>([^<]+)<\/label>/g),
+    ]
+    expect(labels.map((m) => m[2])).toEqual([
+      '记录模式',
+      '保留天数',
+      'Debug 保留天数',
+      '单条 Debug 字符上限',
+      'Debug 载荷上限 (MiB)',
+    ])
+    for (const [, targetId] of labels) {
+      expect(html).toContain(`id="${targetId}"`)
+    }
+  })
+
+  it('wires SliderSetting thumb id/labelledby, ChipGroup roving tabIndex, and handleRovingKeyDown arrows', () => {
+    const sliderHtml = renderToStaticMarkup(
+      <SliderSetting
+        id='slider-test'
+        label='测试阈值'
+        value={30}
+        min={10}
+        max={60}
+        format={(v) => `${v}s`}
+        onChange={() => {}}
+      />
+    )
+    expect(sliderHtml).toContain('id="slider-test-label"')
+    expect(sliderHtml).toMatch(
+      /data-slot="slider-thumb"[^>]*id="slider-test"[^>]*aria-labelledby="slider-test-label"/
+    )
+
+    const chipHtml = renderToStaticMarkup(
+      <ChipGroup
+        label='模式选择'
+        value='b'
+        options={[
+          ['a', '选项 A'],
+          ['b', '选项 B'],
+          ['c', '选项 C'],
+        ]}
+        onChange={() => {}}
+      />
+    )
+    expect(chipHtml).toContain('role="radiogroup"')
+    expect(chipHtml).toMatch(
+      /aria-checked="true"[^>]*tabindex="0"|tabindex="0"[^>]*aria-checked="true"/
+    )
+    expect(chipHtml).toMatch(
+      /aria-checked="false"[^>]*tabindex="-1"|tabindex="-1"[^>]*aria-checked="false"/
+    )
+
+    const selected: string[] = []
+    const focusFirst = vi.fn()
+    const focusLast = vi.fn()
+    const mkEvent = (key: string) =>
+      ({
+        key,
+        preventDefault: vi.fn(),
+        currentTarget: {
+          closest: () => ({
+            querySelectorAll: () => [
+              { focus: focusFirst },
+              { focus: vi.fn() },
+              { focus: focusLast },
+            ],
+          }),
+        },
+      }) as unknown as React.KeyboardEvent<HTMLElement>
+
+    const evRight = mkEvent('ArrowRight')
+    handleRovingKeyDown(evRight, ['a', 'b', 'c'], 1, (v) => selected.push(v))
+    expect(evRight.preventDefault).toHaveBeenCalled()
+    expect(selected[0]).toBe('c')
+    expect(focusLast).toHaveBeenCalled()
+
+    const evWrap = mkEvent('ArrowLeft')
+    handleRovingKeyDown(evWrap, ['a', 'b', 'c'], 0, (v) => selected.push(v))
+    expect(selected[1]).toBe('c')
+  })
+
+  it('renders VarsHint as a definition list, binds PersonaBlockCard switches, and secures QuotaTierPane & PoolPane controls', () => {
+    const varsHtml = renderToStaticMarkup(
+      <VarsHint vars={[['billing', '账单占位']]} />
+    )
+    expect(varsHtml).toContain('<dl')
+    expect(varsHtml).toContain('{{billing}}')
+    expect(varsHtml).toContain('账单占位')
+    expect(varsHtml).not.toContain('title="账单占位"')
+
+    const editorHtml = renderToStaticMarkup(
+      <PersonaTemplateEditor
+        text='[{"id":"b1","type":"text","text":"hi"}]'
+        blocks={[{ id: 'b1', type: 'text', text: 'hi' }]}
+        hasErrors={false}
+        onTextChange={() => {}}
+        onBlocksChange={() => {}}
+      />
+    )
+    expect(editorHtml).toContain('border-destructive/45')
+    expect(editorHtml).toMatch(/<label[^>]*for="[^"]+-hide"[^>]*>遮罩<\/label>/)
+    expect(editorHtml).toMatch(/<label[^>]*for="[^"]+-drop"[^>]*>空丢<\/label>/)
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const poolHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <PoolPane
+          pool={{ strategy: 'balanced', idle_first_window_seconds: 15 }}
+          failover={{}}
+          inference={{}}
+          onPoolChange={() => {}}
+          onFailoverChange={() => {}}
+          onInferenceChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    const quotaHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <QuotaTierPane
+          tiers={{}}
+          quota={{}}
+          onChange={() => {}}
+          onQuotaChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    qc.clear()
+    expect(poolHtml).toContain('会话占位容量')
+    expect(poolHtml).toContain('排队等待')
+    expect(poolHtml).toContain('min-h-11')
+
+    const draftInputHtml = renderToStaticMarkup(
+      <DraftIntInput
+        id='pool-idle-first-window'
+        min={0}
+        max={86400}
+        fallback={0}
+        value={15}
+        onCommit={() => {}}
+      />
+    )
+    expect(draftInputHtml).toContain('id="pool-idle-first-window"')
+    expect(draftInputHtml).toContain('value="15"')
+
+    expect(quotaHtml).toContain('每日新会话闸门')
+    expect(quotaHtml).toContain('min-h-11')
+
+    const reqSizeHtml = renderToStaticMarkup(
+      <RequestSizePane
+        failover={{}}
+        maxBodyMib={16}
+        onFailoverChange={() => {}}
+      />
+    )
+    expect(reqSizeHtml).toContain(
+      '<legend class="sr-only">请求体上限设置</legend>'
+    )
   })
 })

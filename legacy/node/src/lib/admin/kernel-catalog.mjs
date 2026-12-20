@@ -51,8 +51,36 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.19-crag-6.0.39',
+    label: '6.0.39（推荐）绑定 CC 2.1.348、内置版本锚定 Repair-First 门禁与 vm2api 协议全对齐（crag#131），密钥零轮换',
+    size: 169089093,
+    manifestSha256: '85368a96ec373584706f92dd898e0ac6cd25592d74843a84f13f7448c5315197',
+    sha256: 'b4f9573ce558b351375fcfe58f0d0af30f73b41c3a43f9625c9a4d318cfbb689',
+  },
+  {
+    tag: 'payload-2026.12.19-crag-6.0.36',
+    label: '6.0.36 自举 AOT SHM 内存全接管、16MiB Bulk Arena 与 SHM count_tokens 辅助契约对齐（crag#127），密钥零轮换',
+    size: 205151325,
+    manifestSha256: 'dbc935bc5860751c27f61535d26fca72ce9fd3ca1461bb3f6574787676b21931',
+    sha256: '39f81745affccadd68d681e3cd04e2fbc5ba565a318b0f00805b9aa3849eaa7e',
+  },
+  {
+    tag: 'payload-2026.12.19-crag-6.0.35',
+    label: '6.0.35 同步 manifest caller_cwd 能力并对齐 # Memory 目录路径',
+    size: 204594252,
+    manifestSha256: '5f7f3adfc3ac59c397fca4a3aece84d40e55233a8bac4a15d7456655c38d791d',
+    sha256: '5f12583319da4f11287836f2ea6f2d85168d3c2bc6b33965387bac5f7ee789b7',
+  },
+  {
+    tag: 'payload-2026.12.18-crag-6.0.34',
+    label: '6.0.34 macOS 槽位对 Claude Code 和遥测按 macOS 呈现，修复语言环境告警',
+    size: 204591824,
+    manifestSha256: '5d627c7f4bdae520bbdcd65e3cee118c99c2bcd9fadfc0108fd4380393c0fdc7',
+    sha256: 'ff2c2a64d6166eacd11c9a4b81ae64075331b656b9114b037a7afd8ff3a4fa85',
+  },
+  {
     tag: 'payload-2026.12.18-crag-6.0.33',
-    label: '6.0.33（推荐）保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求',
+    label: '6.0.33 保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求',
     size: 204534772,
     manifestSha256: 'c7b59918717498d10ca7b107b0c37fd223133e068f308a163d9b8b9b4db07ba9',
     sha256: '82469721640508cfd05b06bc4fbe4a4df376efdc22bd0f9d3f6ec5a42c788249',

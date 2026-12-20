@@ -29,6 +29,7 @@ import { PlatformChip } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { SettingRow } from '@/components/setting-row'
 import { StatusMark } from '@/components/status-mark'
+import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import {
@@ -58,6 +59,8 @@ import {
   type VmMemoryOption,
 } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
+import { ComputerDatabaseManager } from './computer-database-manager'
+import { CustomSpecManager } from './custom-spec-manager'
 
 /*
 THESIS: 规格 is the factory sheet every new slot is stamped from; the guest's own view of its hardware proves it.
@@ -89,6 +92,16 @@ function localeLabel(id: string): string {
   return row ? `${row[1]} (${row[0].replace('.UTF-8', '')})` : id
 }
 
+function SubLabel({ children }: { children: string }) {
+  return (
+    <span className='block text-sm leading-none font-medium'>{children}</span>
+  )
+}
+
+function errProps(id: string, err?: string) {
+  return err ? ({ 'aria-invalid': true, 'aria-describedby': id } as const) : {}
+}
+
 function Group({
   title,
   desc,
@@ -113,18 +126,20 @@ function Group({
       onOpenChange={setOpen}
       className='border-t first:border-t-0'
     >
-      <CollapsibleTrigger className='flex w-full cursor-pointer items-baseline gap-1.5 rounded-sm py-3 text-left outline-none focus-visible:ring-[3px] focus-visible:ring-select-border/40 data-[state=open]:[&_svg]:rotate-90'>
-        <ChevronRight className='size-3.5 shrink-0 translate-y-px text-muted-foreground transition-transform duration-150' />
-        <span className='text-sm font-semibold'>{title}</span>
-        <span
-          className={cn(
-            'min-w-0 truncate text-sm font-normal text-muted-foreground tabular-nums',
-            open && 'sr-only'
-          )}
-        >
-          {summary}
-        </span>
-      </CollapsibleTrigger>
+      <h3 className='text-sm font-semibold'>
+        <CollapsibleTrigger className='flex w-full cursor-pointer items-baseline gap-1.5 rounded-sm py-3 text-left outline-none focus-visible:ring-[3px] focus-visible:ring-select-border/40 data-[state=open]:[&_svg]:rotate-90'>
+          <ChevronRight className='size-3.5 shrink-0 translate-y-px text-muted-foreground transition-transform duration-150' />
+          <span className='text-sm font-semibold'>{title}</span>
+          <span
+            className={cn(
+              'min-w-0 truncate text-sm font-normal text-muted-foreground tabular-nums',
+              open && 'sr-only'
+            )}
+          >
+            {summary}
+          </span>
+        </CollapsibleTrigger>
+      </h3>
       <CollapsibleContent className='space-y-4 pb-6'>
         {desc ? (
           <p className='max-w-[60ch] text-xs leading-relaxed text-muted-foreground'>
@@ -137,9 +152,13 @@ function Group({
   )
 }
 
-function FieldError({ text }: { text?: string }) {
+function FieldError({ id, text }: { id?: string; text?: string }) {
   if (!text) return null
-  return <p className='text-xs text-[color:var(--status-bad)]'>{text}</p>
+  return (
+    <p id={id} role='alert' className='text-xs text-[color:var(--status-bad)]'>
+      {text}
+    </p>
+  )
 }
 
 /** 宿主 KVM 的一句话状态：create-options 的探测是按已保存配置跑的。 */
@@ -237,7 +256,7 @@ function GuestReadout({ cfg }: { cfg: VmRoutingConfig }) {
   )
 }
 
-export function SpecsPage() {
+function AdminDefaults() {
   const routing = useQuery(routingQueryOptions())
   const options = useQuery(vmCreateOptionsQueryOptions())
   const qc = useQueryClient()
@@ -321,10 +340,7 @@ export function SpecsPage() {
   const systemEnvSummary = `${kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel} · ${computerOsLabel(computerOs)} · ${regionLabel(cfg.default_region)} · ${cfg.default_locale.replace('.UTF-8', '')}`
 
   return (
-    <PageHeader
-      title={VIEW_TITLES.specs}
-      description='新建与导入槽位的默认平台、形态、系统、环境与硬件。创建时可逐槽覆盖；已建的槽不受影响。'
-    >
+    <>
       <QueryGate
         loading={routing.isLoading}
         error={routing.error}
@@ -332,6 +348,7 @@ export function SpecsPage() {
       >
         <div className='grid max-w-6xl items-start gap-x-12 gap-y-8 lg:grid-cols-[minmax(0,1fr)_20rem]'>
           <div className='min-w-0 space-y-0'>
+            <h2 className='sr-only'>默认规格配置</h2>
             <Group
               title='默认形态'
               summary={
@@ -369,7 +386,7 @@ export function SpecsPage() {
             >
               <div className='space-y-4'>
                 <div className='space-y-2'>
-                  <Label>平台</Label>
+                  <SubLabel>平台</SubLabel>
                   <ChoiceTiles
                     label='默认平台'
                     value={cfg.default_platform}
@@ -403,7 +420,7 @@ export function SpecsPage() {
                 </div>
                 {cfg.default_platform === 'anthropic' ? (
                   <div className='space-y-2'>
-                    <Label>推理内核</Label>
+                    <SubLabel>推理内核</SubLabel>
                     <ChoiceTiles
                       label='默认推理内核'
                       value={cragOs ? 'crag' : cfg.default_dataplane}
@@ -448,7 +465,7 @@ export function SpecsPage() {
             >
               <div className='space-y-4'>
                 <div className='space-y-2'>
-                  <Label>客体系统</Label>
+                  <SubLabel>客体系统</SubLabel>
                   <ChoiceTiles
                     label='默认客体系统'
                     value={cfg.default_kernel}
@@ -582,7 +599,11 @@ export function SpecsPage() {
                       value={String(cfg.vcpus)}
                       onValueChange={(next) => set({ vcpus: Number(next) })}
                     >
-                      <SelectTrigger className='w-28' aria-label='默认 vCPU'>
+                      <SelectTrigger
+                        className='w-28'
+                        aria-label='默认 vCPU'
+                        {...errProps('specs-vcpus-error', errors.vcpus)}
+                      >
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -593,7 +614,7 @@ export function SpecsPage() {
                         ))}
                       </SelectContent>
                     </Select>
-                    <FieldError text={errors.vcpus} />
+                    <FieldError id='specs-vcpus-error' text={errors.vcpus} />
                   </div>
                 </SettingRow>
                 <SettingRow
@@ -612,12 +633,12 @@ export function SpecsPage() {
                           const raw = e.target.value
                           set({ disk_gb: raw === '' ? raw : Number(raw) })
                         }}
-                        aria-invalid={!!errors.disk_gb}
+                        {...errProps('specs-disk-error', errors.disk_gb)}
                         aria-label='默认磁盘 GB'
                       />
                       <span className='text-sm text-muted-foreground'>GB</span>
                     </div>
-                    <FieldError text={errors.disk_gb} />
+                    <FieldError id='specs-disk-error' text={errors.disk_gb} />
                   </div>
                 </SettingRow>
               </div>
@@ -662,10 +683,10 @@ export function SpecsPage() {
                       placeholder='52:54:00'
                       value={macValue}
                       onChange={(e) => set({ mac_oui: e.target.value })}
-                      aria-invalid={!!errors.mac_oui}
+                      {...errProps('specs-mac-error', errors.mac_oui)}
                       aria-label='MAC 前缀'
                     />
-                    <FieldError text={errors.mac_oui} />
+                    <FieldError id='specs-mac-error' text={errors.mac_oui} />
                   </div>
                 </SettingRow>
               </div>
@@ -712,9 +733,9 @@ export function SpecsPage() {
 
           <aside className='space-y-6 lg:sticky lg:top-20'>
             <section className='space-y-2'>
-              <h4 className='text-xs font-medium text-muted-foreground'>
+              <h3 className='text-xs font-medium text-muted-foreground'>
                 本机宿主
-              </h4>
+              </h3>
               <div className='flex items-center gap-2'>
                 <StatusMark tone={tone} variant='pill' />
               </div>
@@ -733,9 +754,9 @@ export function SpecsPage() {
             </section>
             <section className='space-y-3 border-t pt-5'>
               <div className='space-y-0.5'>
-                <h4 className='text-xs font-medium text-muted-foreground'>
+                <h3 className='text-xs font-medium text-muted-foreground'>
                   客户机读到的硬件
-                </h4>
+                </h3>
                 <p className='text-xs text-muted-foreground'>
                   按当前草稿预览 dmidecode 与网卡。
                 </p>
@@ -744,9 +765,9 @@ export function SpecsPage() {
             </section>
             <section className='space-y-3 border-t pt-5'>
               <div className='space-y-0.5'>
-                <h4 className='text-xs font-medium text-muted-foreground'>
+                <h3 className='text-xs font-medium text-muted-foreground'>
                   新建 / 导入默认预选
-                </h4>
+                </h3>
                 <p className='text-xs text-muted-foreground'>
                   打开新建弹窗或导入流程时自动填入。
                 </p>
@@ -764,6 +785,67 @@ export function SpecsPage() {
           onDiscard={() => setDraft(server ? { ...server } : {})}
         />
       ) : null}
+    </>
+  )
+}
+
+function SpecSection({
+  title,
+  desc,
+  children,
+}: {
+  title: string
+  desc: string
+  children: ReactNode
+}) {
+  return (
+    <section className='max-w-6xl space-y-3 border-t pt-6'>
+      <div className='space-y-0.5'>
+        <h2 className='text-sm font-medium'>{title}</h2>
+        <p className='text-xs text-muted-foreground'>{desc}</p>
+      </div>
+      {children}
+    </section>
+  )
+}
+
+/**
+ * 规格页（全部已登录成员可见）。管理员：全局默认（routing.vm）+ 共享自定义规格 + 共享真机数据库；
+ * 非管理员（user / super）：只有两个共享区，不请求管理员专属的 /api/panel/routing。
+ */
+export function SpecsPage() {
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin'
+  return (
+    <PageHeader
+      title={VIEW_TITLES.specs}
+      description={
+        isAdmin
+          ? '新建与导入槽位的默认平台、形态、系统、环境与硬件，以及全员共享的自定义规格与真机数据库。'
+          : '全员共享的自定义规格与真机数据库：任何成员填写或导入后，所有人建槽时都能在「规格来源」里选用。'
+      }
+    >
+      <QueryGate
+        loading={me.isLoading}
+        error={me.error}
+        skeleton={<SectionSkeleton titleWidth='w-24' rows={6} />}
+      >
+        <div className='space-y-8'>
+          {isAdmin ? <AdminDefaults /> : null}
+          <SpecSection
+            title='自定义规格（全员共享）'
+            desc='手动填写一台真机的公开硬件规格。序列号、UUID、MAC 后三字节等由每个槽独立随机派生。'
+          >
+            <CustomSpecManager />
+          </SpecSection>
+          <SpecSection
+            title='共享真机数据库'
+            desc='系统唯一的一份真机库，按 macOS / PC 分类保存脱敏后的模板，所有成员共同维护。'
+          >
+            <ComputerDatabaseManager />
+          </SpecSection>
+        </div>
+      </QueryGate>
     </PageHeader>
   )
 }

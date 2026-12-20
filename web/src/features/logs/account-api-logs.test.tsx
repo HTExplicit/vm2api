@@ -93,7 +93,7 @@ describe('account API source log links', () => {
     )
     expect(html).toContain('账号 API 来源')
     expect(html).toContain('saved@example.test')
-    expect(html).toContain('aria-label="移除筛选"')
+    expect(html).toContain('aria-label="移除账号 API 来源筛选"')
   })
 })
 

@@ -1041,3 +1041,15 @@ test('PATCH updateAsync and rotateAsync use partial column UPDATEs and never clo
     assert.ok(!hasSetCol(resetUpdate.sql, col), `reset_quota must not overwrite ${col}: ${resetUpdate.sql}`)
   }
 })
+
+test('legacy auth never upgrades an image-only key to unrestricted access', async (t) => {
+  const store = await tmpStore(t)
+  assert.throws(() => store.create({ key_mode: 'image_only' }), { code: 'unsupported_key_mode' })
+  const rec = store.create({ name: 'image-policy' })
+  assert.equal(rec.key_mode, 'standard')
+  assert.throws(() => store.update(rec.id, { image_billing: { mode: 'actual' } }), { code: 'unsupported_key_mode' })
+  store.repo.db.prepare(`UPDATE api_keys SET key_mode = 'image_only', image_billing = '{"mode":"actual"}',
+    pool_binding_mode = 'strict_pool', default_pool_id = 'pool', allowed_models = '["image"]' WHERE id = ?`).run(rec.id)
+  assert.equal(store.authenticate(rec.key).ok, false)
+  assert.equal((await store.authenticateAsync(rec.key)).ok, false)
+})
