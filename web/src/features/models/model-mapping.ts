@@ -18,7 +18,7 @@ export const ALIAS_PROBLEM_TEXT: Record<AliasProblem, string> = {
   whitespace: '别名不能包含空白',
   duplicate: '别名重复',
   anthropic: 'Anthropic 模型名会劫持 Claude 请求',
-  image_tool: '图像模型不能映射',
+  image_tool: '请在图像模型区域设置转发目标',
 }
 
 /** codex-auto-review first and fixed; the rest in stored order. */

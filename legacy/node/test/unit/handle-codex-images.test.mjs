@@ -202,6 +202,7 @@ test('default image mapping reaches generation and edit without overwriting the 
     assert.deepEqual(calls, [[kind === 'edits' ? CODEX_IMAGE_EDITS_URL : CODEX_IMAGE_GENERATIONS_URL,
       { ...body, model: 'gpt-image-2.6-sunburst' }]])
     assert.equal(result.logBag.sent_model, 'gpt-image-2.6-sunburst')
+    assert.equal(result.logBag.upstream_model, result.logBag.sent_model)
     assert.equal(result.logBag.image_model, 'gpt-image-2.6-sunburst')
     assert.equal(result.logBag.upstream_response_model, 'gpt-image-2-codex')
     assert.equal(result.res.body.model, 'gpt-image-2-codex')

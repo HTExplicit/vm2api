@@ -3332,6 +3332,7 @@ async function runCodexJson({
         ...(last.upstreamSent ? { upstreamSent: last.upstreamSent } : {}),
       }
       logBag.sent_model = outbound.model || null
+      if (!search) logBag.upstream_model = logBag.sent_model
       logBag.upstream_response_model = reportedModel(payload) || (!search && reportedModel(payload?.data?.[0])) || null
       ingestCodexHop(projectRoot, vm.id, hopResult, codex.quota, last.auth)
       const hold = codexFailureHold(hopResult)
