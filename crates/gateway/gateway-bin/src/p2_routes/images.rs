@@ -1115,6 +1115,7 @@ async fn execute_images_authorized(
     }
     // Enforce `gpt_model_policy.image_tools` (`handle-codex.mjs:2665-2676`) across both
     // `/v1/images/*` and `image-model-bridge` (`/v1/chat/completions`, `/v1/responses`).
+    let mut sent_model = raw_model.clone();
     if !raw_model.is_empty() && gateway_ir::canonical_image_tool_model(&raw_model).is_some() {
         let gpt_policy = match tokio::time::timeout_at(
             action_deadline,
@@ -1127,9 +1128,14 @@ async fn execute_images_authorized(
                 tracing::warn!(
                     error = %err,
                     model = %raw_model,
-                    "failed to read gpt_model_policy for Codex image gate; failing open"
+                    "failed to load Codex image mapping"
                 );
-                None
+                return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                    error_proto,
+                    503,
+                    "image_policy_unavailable",
+                    "Image model policy unavailable",
+                ));
             }
             Err(_) => {
                 return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
@@ -1140,12 +1146,25 @@ async fn execute_images_authorized(
                 ));
             }
         };
-        if gateway_ir::is_image_tool_model_enabled(gpt_policy.as_ref(), &raw_model) == Some(false) {
+        sent_model = gateway_ir::mapped_image_model(gpt_policy.as_ref(), &raw_model).to_owned();
+        if !api_key.is_master_session()
+            && !is_model_allowed_by_key(&api_key.allowed_models, &sent_model)
+        {
+            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                error_proto,
+                403,
+                "model_not_allowed",
+                format!("此密钥不允许调用模型 {sent_model}"),
+            ));
+        }
+        if let Some(disabled) = [&raw_model, &sent_model].into_iter().find(|m| {
+            gateway_ir::is_image_tool_model_enabled(gpt_policy.as_ref(), m) == Some(false)
+        }) {
             return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
                 error_proto,
                 400,
                 "model_disabled",
-                format!("image model '{raw_model}' is disabled by gateway GPT model policy"),
+                format!("image model '{disabled}' is disabled by gateway GPT model policy"),
             ));
         }
     }
@@ -1231,7 +1250,7 @@ async fn execute_images_authorized(
         &parts.headers,
         &req_id,
         "openai.images",
-        &raw_model,
+        &sent_model,
         "__virtual_codex__",
         &body,
         action_deadline,
@@ -1243,6 +1262,9 @@ async fn execute_images_authorized(
     };
 
     let mut outbound = body.clone();
+    if sent_model != raw_model {
+        outbound["model"] = json!(sent_model);
+    }
     let (redaction_enabled, id_map) =
         match prepare_redacted_action_body(&routing.raw, &mut outbound) {
             Ok(v) => v,
@@ -1264,7 +1286,7 @@ async fn execute_images_authorized(
                 request_id: &req_id,
                 op,
                 protocol: "openai.images",
-                model: &raw_model,
+                model: &sent_model,
                 outbound_body: &outbound,
                 jev_downgrade_pool_id,
                 exclude_nodes: free_excluded_nodes,
@@ -1293,6 +1315,7 @@ async fn execute_images_authorized(
         let req_path_bg = parts.uri.path().to_owned();
         let req_id_bg = req_id.clone();
         let raw_model_bg = raw_model.clone();
+        let sent_model_bg = sent_model.clone();
         let inbound_bg = body.clone();
         let outbound_bg = outbound.clone();
         let mut conc_bg = conc.take();
@@ -1300,6 +1323,7 @@ async fn execute_images_authorized(
         tokio::spawn(async move {
             let mut line_buf: Vec<u8> = Vec::new();
             let mut captured_usage: Option<Value> = None;
+            let mut reported_model = None;
             let mut stream_had_error = false;
             let mut transport_err: Option<String> = None;
 
@@ -1315,9 +1339,12 @@ async fn execute_images_authorized(
                                     .strip_prefix("data:")
                                     .or_else(|| trimmed.strip_prefix("data: "))
                                 {
-                                    if let Some((u, has_err)) =
+                                    if let Some((u, has_err, reported)) =
                                         extract_codex_image_stream_usage(data)
                                     {
+                                        if reported.is_some() {
+                                            reported_model = reported;
+                                        }
                                         if let Some(u) = u {
                                             captured_usage = Some(u);
                                         }
@@ -1340,9 +1367,12 @@ async fn execute_images_authorized(
                                     .strip_prefix("data:")
                                     .or_else(|| trimmed.strip_prefix("data: "))
                                 {
-                                    if let Some((u, has_err)) =
+                                    if let Some((u, has_err, reported)) =
                                         extract_codex_image_stream_usage(data)
                                     {
+                                        if reported.is_some() {
+                                            reported_model = reported;
+                                        }
                                         if let Some(u) = u {
                                             captured_usage = Some(u);
                                         }
@@ -1399,7 +1429,7 @@ async fn execute_images_authorized(
                     protocol: "openai.images",
                     via: "codex-images-sse",
                     req_model: &raw_model_bg,
-                    up_model: &raw_model_bg,
+                    up_model: &sent_model_bg,
                     vm_id: Some(&vm_id),
                     account_id: Some(&account_id),
                     status: status.as_u16(),
@@ -1409,7 +1439,7 @@ async fn execute_images_authorized(
                     is_images: true,
                     inbound_val: Some(&inbound_bg),
                     outbound_val: Some(&outbound_bg),
-                    response_val: None,
+                    response_val: reported_model.map(|model| json!({"model":model})).as_ref(),
                     response_headers: Some(&up_headers_bg),
                     error_code: transport_err
                         .as_ref()
@@ -1446,7 +1476,7 @@ async fn execute_images_authorized(
                 request_id: &req_id,
                 op,
                 protocol: "openai.images",
-                model: &raw_model,
+                model: &sent_model,
                 outbound_body: &outbound,
                 jev_downgrade_pool_id,
                 exclude_nodes: free_excluded_nodes,
@@ -1503,7 +1533,7 @@ async fn execute_images_authorized(
             protocol: "openai.images",
             via: "codex-images",
             req_model: &raw_model,
-            up_model: &raw_model,
+            up_model: &sent_model,
             vm_id: Some(&vm_id),
             account_id: Some(&account_id),
             status: status.as_u16(),

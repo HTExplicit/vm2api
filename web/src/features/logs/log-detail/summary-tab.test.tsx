@@ -91,6 +91,25 @@ function baseRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
 }
 
 describe('SummaryTab structured error diagnostics (#1845)', () => {
+  it('distinguishes the selected image target from an absent or different upstream echo', () => {
+    const sentModel = 'gpt-image-2.6-sunburst'
+    for (const actualResponseModel of [null, 'gpt-image-2-codex', sentModel]) {
+      const row = baseRow({
+        protocol: 'openai.images',
+        originalModel: 'gpt-image-2',
+        sentModel,
+        actualResponseModel,
+      })
+      const html = renderToStaticMarkup(
+        <TooltipProvider>
+          <SummaryTab row={row} scrollToRedirect={false} />
+        </TooltipProvider>
+      )
+      expect(html).toContain(sentModel)
+      expect(html.includes('上游未确认目标型号')).toBe(actualResponseModel !== sentModel)
+    }
+  })
+
   it('renders upstreamType and #1705 errorDetails badges in normal mode', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>

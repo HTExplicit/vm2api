@@ -2489,6 +2489,47 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
 }
 
 #[cfg(unix)]
+use gateway_store::{ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, StoreError};
+
+#[cfg(unix)]
+struct PolicyOverlayAuth {
+    inner: Arc<dyn AuthStore>,
+    gpt_policy: Value,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl AuthStore for PolicyOverlayAuth {
+    async fn authenticate_api_key(
+        &self,
+        raw_key: &str,
+    ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+        self.inner.authenticate_api_key(raw_key).await
+    }
+
+    async fn acquire_concurrency(
+        &self,
+        api_key_id: &str,
+        max_concurrency: u32,
+    ) -> Result<ConcurrencyPermit, StoreError> {
+        self.inner
+            .acquire_concurrency(api_key_id, max_concurrency)
+            .await
+    }
+
+    async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+        self.inner.record_billing_delta(delta).await
+    }
+
+    async fn read_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
+        if key == "gpt_model_policy" {
+            return Ok(Some(self.gpt_policy.clone()));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(unix)]
 pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_headers_without_postgres()
  {
     use axum::routing::post;
@@ -2633,6 +2674,12 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
             ..Default::default()
         },
     );
+    // The test intentionally has no database. Supply the pre-upgrade policy
+    // explicitly so we exercise default mapping, not a settings-read outage.
+    dp.auth_store = Arc::new(PolicyOverlayAuth {
+        inner: dp.auth_store,
+        gpt_policy: json!({}),
+    });
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::All,
@@ -2722,57 +2769,20 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
     assert_eq!(ops.len(), 2);
     assert_eq!(ops[0].0, "images_generate");
     assert_eq!(ops[1].0, "images_edit");
+    for (_, envelope) in ops.iter() {
+        assert_eq!(envelope["body"]["model"], "gpt-image-2.6-sunburst");
+    }
 
     codex_task.abort();
 }
 
 #[cfg(unix)]
 pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_and_bridge() {
-    use async_trait::async_trait;
     use axum::routing::post;
     use gateway_bin::DataplanePlatforms;
-    use gateway_store::{
-        ApiKeyAuthRecord, AuthStore, AuthStoreConfig, BillingDelta, ConcurrencyPermit,
-        GatewayAuthStore, StoreError,
-    };
+    use gateway_store::{AuthStoreConfig, GatewayAuthStore};
     use hyper_util::rt::TokioIo;
     use std::sync::Mutex;
-
-    struct PolicyOverlayAuth {
-        inner: Arc<dyn AuthStore>,
-        gpt_policy: Value,
-    }
-
-    #[async_trait]
-    impl AuthStore for PolicyOverlayAuth {
-        async fn authenticate_api_key(
-            &self,
-            raw_key: &str,
-        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
-            self.inner.authenticate_api_key(raw_key).await
-        }
-
-        async fn acquire_concurrency(
-            &self,
-            api_key_id: &str,
-            max_concurrency: u32,
-        ) -> Result<ConcurrencyPermit, StoreError> {
-            self.inner
-                .acquire_concurrency(api_key_id, max_concurrency)
-                .await
-        }
-
-        async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
-            self.inner.record_billing_delta(delta).await
-        }
-
-        async fn read_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
-            if key == "gpt_model_policy" {
-                return Ok(Some(self.gpt_policy.clone()));
-            }
-            Ok(None)
-        }
-    }
 
     let tmp = TempDir::new("gpt-img-policy-gate");
     let data_dir = tmp.path.join("data");

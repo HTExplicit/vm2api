@@ -19,6 +19,30 @@ import {
 } from '../../src/lib/protocol/gpt-model-policy.mjs'
 
 let database
+
+test('image mapping survives catalog refresh and supports explicit opt-out and reset', () => {
+  const defaults = { 'gpt-image-2': 'gpt-image-2.6-sunburst' }
+  assert.deepEqual(getGptModelPolicy().image_model_mappings, defaults)
+  const changed = { 'gpt-image-2': 'gpt-image-2.6-flare' }
+  saveGptModelPolicy({ image_model_mappings: changed })
+  syncGptIdsIntoPolicy(['gpt-6.1-sol'])
+  saveGptModelPolicy({ models: { 'gpt-6.1-sol': { enabled: true } } })
+  assert.deepEqual(loadGptModelPolicy({ force: true }).image_model_mappings, changed)
+  for (const image_model_mappings of [
+    { 'gpt-image-2': 'gpt-6.1-sol' },
+    { 'gpt-image-2': 'gpt-image-2.6-flare', 'gpt-image-2.6-flare': 'gpt-image-2' },
+    { 'gpt-image-2-2026-04-21': 'gpt-image-2.6-flare' },
+    { 'gpt-image-2': 'gpt-image-2' },
+    null,
+    [],
+  ]) {
+    assert.throws(() => saveGptModelPolicy({ image_model_mappings }), { code: 'invalid_image_model_mappings' })
+  }
+  assert.deepEqual(getGptModelPolicy().image_model_mappings, changed)
+  saveGptModelPolicy({ image_model_mappings: {} })
+  assert.deepEqual(loadGptModelPolicy({ force: true }).image_model_mappings, {})
+  assert.deepEqual(resetGptModelPolicy().image_model_mappings, defaults)
+})
 beforeEach(async () => {
   database = await openTestDatabase({ global: true })
   loadGptModelPolicy({ force: true })

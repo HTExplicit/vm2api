@@ -174,7 +174,14 @@ pub fn normalize_gpt_policy_image_tools(policy: &mut Value) -> bool {
         return false;
     };
     let normalized = normalize_image_tools(obj.get("image_tools"), None);
-    if obj.get("image_tools") == Some(&normalized) {
+    let missing_mappings = !obj.contains_key("image_model_mappings");
+    if missing_mappings {
+        obj.insert(
+            "image_model_mappings".into(),
+            gateway_ir::default_image_mappings(),
+        );
+    }
+    if !missing_mappings && obj.get("image_tools") == Some(&normalized) {
         return false;
     }
     obj.insert("image_tools".into(), normalized);
@@ -213,6 +220,7 @@ pub fn seed_gpt_policy() -> Value {
         "platform": "openai",
         "models": models,
         "image_tools": normalize_image_tools(None, None),
+        "image_model_mappings": gateway_ir::default_image_mappings(),
     })
 }
 

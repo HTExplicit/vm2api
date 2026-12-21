@@ -116,7 +116,7 @@ end
 return next
 "#;
 
-/// Exact 78 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
+/// PostgreSQL usage columns, in the same order as the UNNEST parameters.
 pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("id", "text"),
     ("request_id", "text"),
@@ -196,6 +196,8 @@ pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("advisor_cost", "double precision"),
     ("upstream_type", "text"),
     ("error_details", "text"),
+    ("sent_model", "text"),
+    ("upstream_response_model", "text"),
 ];
 
 /// Exact 29 columns matching `REQUEST_ATTEMPT_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
@@ -2385,6 +2387,8 @@ async fn exec_usage_unnest_pg(
     let mut cache_creation_1h_tokens = Vec::with_capacity(n);
     let mut requested_model = Vec::with_capacity(n);
     let mut upstream_model = Vec::with_capacity(n);
+    let mut sent_model = Vec::with_capacity(n);
+    let mut upstream_response_model = Vec::with_capacity(n);
     let mut model_mismatch = Vec::with_capacity(n);
     let mut first_token_ms = Vec::with_capacity(n);
     let mut first_byte_ms = Vec::with_capacity(n);
@@ -2480,6 +2484,8 @@ async fn exec_usage_unnest_pg(
         cache_creation_1h_tokens.push(r.cache_creation_1h_tokens);
         requested_model.push(strip_nul_opt(&r.requested_model));
         upstream_model.push(strip_nul_opt(&r.upstream_model));
+        sent_model.push(strip_nul_opt(&r.sent_model));
+        upstream_response_model.push(strip_nul_opt(&r.upstream_response_model));
         model_mismatch.push(r.model_mismatch);
         first_token_ms.push(r.first_token_ms);
         first_byte_ms.push(r.first_byte_ms);
@@ -2529,7 +2535,7 @@ async fn exec_usage_unnest_pg(
         error_details.push(strip_nul_opt(&r.error_details));
     }
 
-    let params: [&(dyn ToSql + Sync); 78] = [
+    let params: [&(dyn ToSql + Sync); USAGE_LOG_COLUMNS.len()] = [
         &id,
         &request_id,
         &created_at,
@@ -2608,6 +2614,8 @@ async fn exec_usage_unnest_pg(
         &advisor_cost,
         &upstream_type,
         &error_details,
+        &sent_model,
+        &upstream_response_model,
     ];
     client.execute(&stmt, &params).await?;
     Ok(())

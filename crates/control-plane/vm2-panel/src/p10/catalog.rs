@@ -173,6 +173,27 @@ async fn policy_put(
         .unwrap_or(&body)
         .clone();
     let c = need!(d.models, "model_catalog_unavailable");
+    if p == Platform::OpenAi
+        && let Some(mappings) = next.get("image_model_mappings")
+    {
+        let mut policy = c.policy(p);
+        if let Some(changes) = next.get("image_tools").and_then(Value::as_object) {
+            for (id, row) in changes {
+                if let (Some(key), Some(enabled)) = (
+                    gateway_ir::canonical_image_tool_model(id),
+                    gateway_ir::extract_image_tool_enabled(row),
+                ) {
+                    policy["image_tools"][key] = json!({"enabled":enabled});
+                }
+            }
+        }
+        if let Err(message) = gateway_ir::validate_image_mappings(mappings, &policy) {
+            return json(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok":false,"error":{"code":"invalid_image_model_mappings","message":message}}),
+            );
+        }
+    }
     let saved = c.save_policy(p, &next);
     if p == Platform::Anthropic {
         // seedModelCatalog() + syncClaudeKernelConfigs(project, routing)

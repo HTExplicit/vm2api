@@ -686,15 +686,15 @@ pub(super) fn enqueue_client_cancelled_usage_log(
 
         if has_observed_usage {
             let resolved_image_model = extra.image.as_ref().and_then(|img| {
-                img.model
+                extra
+                    .mapped_image_model
                     .clone()
+                    .or_else(|| img.model.clone())
                     .or_else(|| extract_image_tool_model_from_inbound(b.inbound_json))
             });
             let pricing_image = extra.image.as_ref().map(|img| {
                 let mut cloned = img.clone();
-                if cloned.model.is_none() {
-                    cloned.model = resolved_image_model.clone();
-                }
+                cloned.model = resolved_image_model.clone();
                 cloned
             });
             let channel_via = target_channel_via(b.target_channel);

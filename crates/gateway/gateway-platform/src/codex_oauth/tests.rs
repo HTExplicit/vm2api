@@ -1,4 +1,26 @@
 use super::*;
+
+#[test]
+fn image_mapping_keeps_outer_model_and_client_functions() {
+    let value = json!({"model":"gpt-6.1-sol","tools":[
+        {"type":"image_generation","model":"gpt-image-2","quality":"high"},
+        {"type":"function","model":"gpt-image-2","name":"noop"}
+    ]});
+    let mut payload: CodexOAuthPayload = serde_json::from_value(value.clone()).unwrap();
+    payload.raw_passthrough = value.as_object().cloned();
+    payload.map_image_tools(&[(
+        "gpt-image-2".to_owned(),
+        "gpt-image-2.6-sunburst".to_owned(),
+    )]);
+    assert_eq!(payload.tools[0]["model"], "gpt-image-2.6-sunburst");
+    assert_eq!(payload.tools[0]["quality"], "high");
+    assert_eq!(payload.tools[1]["model"], "gpt-image-2");
+    assert_eq!(payload.model, "gpt-6.1-sol");
+    assert_eq!(
+        payload.raw_passthrough.unwrap()["tools"][0],
+        payload.tools[0]
+    );
+}
 use crate::{DecodeError, UpstreamEventDecoder};
 use gateway_ir::{
     FlatItem, FlatResultCollector, FlatStopReason, FlatStreamEvent, NormalizedFlatRequest,

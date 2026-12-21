@@ -821,6 +821,10 @@ export function ModelsPage({
                 <ImageToolSection
                   models={imageTools}
                   enabled={draft.image_tools}
+                  mappings={draft.image_model_mappings}
+                  onMap={(image_model_mappings) =>
+                    setDraft((prev) => ({ ...prev, image_model_mappings }))
+                  }
                   pricing={pricingQ.data?.policy}
                   onToggle={setImageTool}
                 />

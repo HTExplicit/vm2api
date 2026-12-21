@@ -453,6 +453,8 @@ pub(super) fn body_has_gif_data_url(body: &Value) -> bool {
 /// allocating strings or DOM nodes.
 #[derive(serde::Deserialize)]
 struct CodexImageStreamEnvelope {
+    #[serde(default)]
+    model: Option<String>,
     #[serde(rename = "type", default)]
     kind: Option<String>,
     #[serde(default)]
@@ -461,8 +463,10 @@ struct CodexImageStreamEnvelope {
     error: Option<serde::de::IgnoredAny>,
 }
 
-/// Extract `(usage, has_error)` from a single SSE `data:` JSON payload without allocating `b64_json`.
-pub(crate) fn extract_codex_image_stream_usage(data: &str) -> Option<(Option<Value>, bool)> {
+/// Extract `(usage, has_error, model)` from a single SSE `data:` JSON payload without allocating `b64_json`.
+pub(crate) fn extract_codex_image_stream_usage(
+    data: &str,
+) -> Option<(Option<Value>, bool, Option<String>)> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
         return None;
@@ -474,8 +478,8 @@ pub(crate) fn extract_codex_image_stream_usage(data: &str) -> Option<(Option<Val
             .as_deref()
             .is_some_and(|k| k.ends_with(".failed") || k == "error");
     let usage = env.usage.filter(Value::is_object);
-    if usage.is_some() || has_error {
-        Some((usage, has_error))
+    if usage.is_some() || has_error || env.model.is_some() {
+        Some((usage, has_error, env.model))
     } else {
         None
     }

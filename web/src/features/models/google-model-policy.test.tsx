@@ -10,12 +10,39 @@ import { describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { GoogleThirdPartyToggleCard, ModelsPage } from './index'
+import { ImageToolSection } from './image-tool-section'
 import { ModelRow } from './model-row'
 import {
   geminiDefaultEffort,
   hydratePolicy,
   preferredGeminiDefaultEffort,
 } from './policy'
+
+describe('OpenAI image model policy', () => {
+  it('distinguishes a disabled default target from explicit passthrough', () => {
+    const render = (mappings?: Record<string, string>) =>
+      renderToStaticMarkup(
+        <ImageToolSection
+          models={['gpt-image-2', 'gpt-image-2.6-sunburst'].map((id, sort) => ({
+            id,
+            sort,
+            display_name: id,
+            enabled: sort === 0,
+            snapshots: [],
+            upstream_default: false,
+          }))}
+          enabled={undefined}
+          pricing={undefined}
+          mappings={mappings}
+          onToggle={vi.fn()}
+          onMap={vi.fn()}
+        />
+      )
+    expect(render()).toContain('目标已停用')
+    expect(render({})).not.toContain('目标已停用')
+    expect(render({})).toContain('恢复默认映射')
+  })
+})
 
 const modelsHarness = vi.hoisted(() => ({
   hooks: null as null | {

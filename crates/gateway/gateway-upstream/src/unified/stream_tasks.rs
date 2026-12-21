@@ -512,6 +512,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         let mut eb = ExtraBillingUsage {
             image: telemetry.observed_extra_billing.image.clone(),
             image_usage_json: telemetry.observed_extra_billing.image_usage_json.clone(),
+            mapped_image_model: telemetry.observed_extra_billing.mapped_image_model.clone(),
             stop_details_category: telemetry
                 .observed_extra_billing
                 .stop_details_category

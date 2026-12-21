@@ -2193,6 +2193,24 @@ async function hopCodex({ root, stickyRouter, routing = {}, headers = {}, body, 
   return { out, envelopes, res, logBag }
 }
 
+test('hosted image tools map once on Responses and replay without mutating tool history', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-images-'))
+  t.after(() => fs.rmSync(root, { recursive: true }))
+  writeGptVm(root, 'vm-gpt-a')
+  const tools = [{ type: 'image_generation', model: 'gpt-image-2', quality: 'low' }]
+  for (const requestContext of [{}, { _kinResponsesWs: { replayExpanded: true } }]) {
+    const { envelopes, logBag } = await hopCodex({
+      root, requestContext,
+      body: { model: 'gpt-6.1-sol', input: 'a tree', tools, stream: false },
+    })
+    assert.equal(envelopes.length, 1)
+    assert.equal(envelopes[0].body.model, 'gpt-6.1-sol')
+    assert.deepEqual(envelopes[0].body.tools, [{ ...tools[0], model: 'gpt-image-2.6-sunburst' }])
+    assert.equal(logBag.image_model, 'gpt-image-2.6-sunburst')
+    assert.equal(tools[0].model, 'gpt-image-2')
+  }
+})
+
 test('a rejected Codex continuation logs pairing evidence without retrying or retaining tool content', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-history-'))
   t.after(() => fs.rmSync(root, { recursive: true }))

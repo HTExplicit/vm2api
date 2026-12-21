@@ -11710,7 +11710,13 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 2 * 1024 * 1024)
         const platform = String(body.platform || url.searchParams.get('platform') || '').toLowerCase()
         if (platform === 'openai' || platform === 'gpt' || platform === 'codex') {
-          const saved = saveGptModelPolicy(body.policy || body)
+          let saved
+          try {
+            saved = saveGptModelPolicy(body.policy || body)
+          } catch (error) {
+            if (error.code !== 'invalid_image_model_mappings') throw error
+            return json(res, 400, { ok: false, error: { code: error.code, message: error.message } })
+          }
           const models = listGptPolicyModels()
           return json(
             res,
