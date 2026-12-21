@@ -88,6 +88,7 @@ import {
   refreshCodexAccessToken,
 } from './codex-models.mjs'
 import { effortDenied, persistentCapability, persistentError } from './codex-persistent.mjs'
+import { sdkCodexBody } from './codex-sdk-persistent.mjs'
 import { nativePersistentModels, persistentGroup, slotPersistentCatalog, withPersistentCatalogs } from './codex-persistent-catalog.mjs'
 import { codexScopedSlots } from './codex-client-catalog.mjs'
 import {
@@ -112,7 +113,7 @@ import {
   uuidFromSeed,
 } from '../identity/identity-rewrite.mjs'
 import { clientIp } from '../pool/sticky-router.mjs'
-import { holdOpenAIAccount } from '../pool/openai-account-runtime.mjs'
+import { beginSiwcFeedback, finishSiwcFeedback, holdOpenAIAccount, siwcModelCooldown } from '../pool/openai-account-runtime.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
 import { queueAllowedByHeaders } from './queue-hint.mjs'
 import {
@@ -520,7 +521,10 @@ function liveCodexAdmissionBlock(projectRoot, vmId, routing, nativeOAuth = false
   if (tier && !siwcAllowsServiceTier(slot, model, tier)) return siwcSpeedError(model, tier)
   if (nativeOAuth && (!hasCodexOAuthCredential(slot, now) || openaiAuthBlock(slot))) return { error: 'credential_blocked' }
   if (nativeOAuth && slot.schedulable === false && !isLeftoverQuotaScheduleOff(slot)) return { error: 'no_codex_vm' }
-  return codexAdmissionBlock(slot, now, normalizeCodexRouting(routing.codex).quota)
+  const block = codexAdmissionBlock(slot, now, normalizeCodexRouting(routing.codex).quota)
+  if (block || nativeOAuth || !slot.codex_siwc?.enabled) return block
+  const until = siwcModelCooldown(vmId, model, now)
+  return until ? { error: 'capacity_unavailable', reason: 'model_cooldown', retryAt: until } : null
 }
 
 async function checkSiwcSpeed(slots, model, tier, siwcOnly, siwc) {
@@ -668,13 +672,16 @@ function persistCodexSlotFailure(
 
 function buildCodexFailureReport(result, classification = null) {
   const httpStatus = Number(result?.status) || 0
+  if (result?.staleFeedback) return { http_status: httpStatus, error_class: 'request_protocol' }
   const code = String(result?.body?.error?.code || result?.error_code || result?.error || '').trim()
   const msg = String(result?.body?.error?.message || result?.error || '').trim()
   const signature = classification?.reason === CODEX_AUDIO_UNSUPPORTED
     ? CODEX_AUDIO_UNSUPPORTED
     : code === CODEX_AUDIO_UNSUPPORTED ? 'invalid_request' : code
   let errorClass
-  if (signature === CODEX_AUDIO_UNSUPPORTED) {
+  if (result?.cooldown) {
+    errorClass = 'rate_limit429'
+  } else if (signature === CODEX_AUDIO_UNSUPPORTED) {
     errorClass = classification.errorClass
   } else if (result?.grantDead === true || isCodexGrantDead(result)) {
     errorClass = 'permanent_ban'
@@ -698,15 +705,17 @@ function buildCodexFailureReport(result, classification = null) {
     ...(signature ? { error_signature: signature.slice(0, 128) } : {}),
     ...(msg ? { error_message: msg.slice(0, 300) } : {}),
     ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
+    ...(result?.cooldown && { cooldown_scope: result.cooldown.scope === 'model' ? result.cooldownModel : '*' }),
   }
 }
 
 function failedLease(report, error_class = report.error_class) {
-  const { http_status, error_signature, error_message, retry_after_sec } = report
+  const { http_status, error_signature, error_message, retry_after_sec, cooldown_scope } = report
   return {
     outcome: report.error_class === 'timeout' ? 'timeout' : 'error',
     http_status: http_status || undefined,
-    error_class, error_signature, error_message, retry_after_sec,
+    error_class: cooldown_scope ? report.error_class : error_class, error_signature, error_message, retry_after_sec,
+    ...(cooldown_scope && { cooldown_scope }),
   }
 }
 
@@ -1065,7 +1074,7 @@ export async function handleCodexProtocol({
   })
   if (!preCheck.ok) return preCheck.response
   if (preCheck.pin) {
-    const block = liveCodexAdmissionBlock(projectRoot, preCheck.pin, routing)
+    const block = liveCodexAdmissionBlock(projectRoot, preCheck.pin, routing, false, converted.body.model)
     if (block) return rejectCodexAdmission({ res, json, stats, logBag, picked: block, model: converted.body.model })
   }
 
@@ -1250,10 +1259,11 @@ export async function handleCodexProtocol({
   let lastAudioRejection = false
   const overloadedOwners = [...(retryRoute?.owners || [])]
   const retryExclusions = () => {
-    if (!overloadedOwners.length) return [...excludedNodeKeys]
     const keys = new Set(excludedNodeKeys)
     for (const vm of rt.inventoryVms ?? listVms(projectRoot)) {
       if (!vm.codex_siwc?.enabled) continue
+      if (siwcModelCooldown(vm.id, converted.body.model)) keys.add(formatNodeKey('codex_vm', vm.id))
+      if (!overloadedOwners.length) continue
       const owner = readCodexSiwc(projectRoot, vm.id)?.owner
       if (overloadedOwners.some((failed) => sameSiwcOwner(failed, owner))) keys.add(formatNodeKey('codex_vm', vm.id))
     }
@@ -1282,10 +1292,14 @@ export async function handleCodexProtocol({
     const ready = scoped.filter((vm) => isCodexSlotReady(vm) && !vm.unschedulable)
     const rows = await withPersistentCatalogs(ready, projectRoot, siwc, codex.catalog_client_version)
     const matched = rows.filter((vm) => codexSlotAllowsModel(vm, model, speedTier))
-    const group = persistentGroup(matched, model, null, groupId)
+    const candidates = reasoning.sdk ? matched.filter((slot) =>
+      slotPersistentCatalog(slot, model)?.experimental_supported_tools?.includes('clock')) : matched
+    const group = persistentGroup(candidates, model, null, groupId)
     if (!group) {
       const unknown = rows.some((vm) => vm.persistentUnknown || (!vm.codex_siwc?.enabled && !vm.nativePersistentModels))
-      return persistentError(unknown || Boolean(groupId) || (!ready.length && scoped.length > 0))
+      const error = persistentError(unknown || Boolean(groupId) || (!ready.length && scoped.length > 0))
+      if (reasoning.sdk && error.param) error.param = reasoning.param
+      return error
     }
     // Retained by acquire, overload advice and switchNode. Empty lists mean allow-all in Rust.
     if (!group.clock && converted.body.tools?.some?.((tool) => tool?.type === 'clock')) {
@@ -1321,6 +1335,8 @@ export async function handleCodexProtocol({
   let commitPromise = null
   let last = null
   let siwcFailover = null
+  let staleFeedback = false
+  let lastSiwcLimit
   let websocketRecoveryTried = false
   let hops = 0
   let attempts = retryRoute?.attempts || 0
@@ -1337,7 +1353,7 @@ export async function handleCodexProtocol({
     activeLeaseId = null
     if (!lid) return
     try {
-      await rt.releaseLease(lid, payload)
+      await rt.releaseLease(lid, staleFeedback ? { outcome: 'aborted' } : payload)
     } catch {}
   }
 
@@ -1526,6 +1542,7 @@ export async function handleCodexProtocol({
       const vm = getVm(projectRoot, activeVmId)
       const useSiwc = vm && readCodexSiwc(projectRoot, vm.id)?.enabled === true
       const nativeResponses = !useSiwc && protocol === 'openai.responses'
+      staleFeedback = false
       const wsSession = req._kinResponsesWs?.siwcSocket
       const useSiwcWs = useSiwc && wsSession && computedUpstreamTransport(routing) === 'prefer_websocket'
       if (wsSession && !useSiwcWs) wsSession.close()
@@ -1738,7 +1755,7 @@ export async function handleCodexProtocol({
         outboundSessionId,
         sessionMode,
       )
-      const outboundEffort = reasoning?.effort || reasoningEffortOf(outboundBody)
+      const outboundEffort = reasoning?.sdk ? (useSiwc ? null : 'disabled') : reasoning?.effort || reasoningEffortOf(outboundBody)
       if (outboundEffort) {
         logBag.actual_reasoning_effort = outboundEffort
       } else if (logBag.reasoning_effort === 'none') {
@@ -1761,10 +1778,12 @@ export async function handleCodexProtocol({
           const denied = effortDenied(nativePersistentModels(projectRoot, vm.id), outboundBody.model, reasoning)
           if (denied) return blockedCodexResult(denied)
         }
+        let persistentMeta
         if (persistent) {
           const live = useSiwc ? { codex_siwc: siwc.view(vm.id) } : { nativePersistentModels: nativePersistentModels(projectRoot, vm.id) }
+          persistentMeta = slotPersistentCatalog(live, outboundBody.model)
           if (!baseAcquireParams.allowedNodeKeys.includes(formatNodeKey('codex_vm', vm.id)) ||
-              persistentCapability(slotPersistentCatalog(live, outboundBody.model))?.id !== groupId) {
+              persistentCapability(persistentMeta)?.id !== groupId) {
             return blockedCodexResult(persistentError())
           }
         }
@@ -1780,7 +1799,8 @@ export async function handleCodexProtocol({
           const remaining = siwcDeadline - Date.now()
           if (remaining <= 0) return blockedCodexResult({ error: 'siwc_deadline_exhausted' })
           if (req._kinResponsesWs) req._kinResponsesWs.siwcTurn = true
-          return (ops.streamSiwcResponses || streamSiwcResponses)({
+          let feedback
+          const outcome = await (ops.streamSiwcResponses || streamSiwcResponses)({
             ...args,
             timeoutMs: remaining,
             siwc,
@@ -1789,6 +1809,10 @@ export async function handleCodexProtocol({
             persistentGroupId: groupId,
             reasoningConfig: reasoning,
             excludedSiwcOwners: overloadedOwners,
+            onDispatch(owner) {
+              siwcAttemptOwner = owner
+              feedback = beginSiwcFeedback(vm.id, outboundBody.model)
+            },
             reserveHistoryRetry() {
               // An explicit history miss rejected the create. Charge its full replay to
               // the same request budget as account switches and transport recovery.
@@ -1807,6 +1831,19 @@ export async function handleCodexProtocol({
               publishSession()
             },
           })
+          if (feedback) {
+            outcome.staleFeedback = !finishSiwcFeedback(feedback, outcome, siwc.inUse(vm.id, outcome.siwcRevision))
+            if (outcome.cooldown) outcome.cooldownModel = outboundBody.model
+          }
+          return outcome
+        }
+        if (reasoning?.sdkSeen) {
+          const translated = sdkCodexBody(args.body, reasoning, persistentMeta?.model_messages, [
+            projectRoot, req.apiKeyRecord?.id || req.apiKeyKind, preCheck.owner?.userId, resolvedOriginPoolId,
+            baseAcquireParams.jevDowngradePoolId, callerSession || wsChainSessionId || siwcCacheKey || '',
+          ])
+          args = { ...args, body: translated, envelope: { ...args.envelope, body: translated } }
+          if (captureOutbound) logBag.outbound_body = translated
         }
         logBag.sent_model = args.body.model || null
         const account = readCodexAccounts(projectRoot, vm.id)[0] || {}
@@ -1940,7 +1977,7 @@ export async function handleCodexProtocol({
               options: {
                 ...codexKernelRequestOptions(routing, vm, { codexIdentity: effectiveSlotIdentity }),
                 ...(effectiveSlotIdentity.deviceId ? { installation_id: effectiveSlotIdentity.deviceId } : {}),
-                ...(wsReplay && !recoverExpiredConnection && { ws_replay: wsReplay }),
+                ...(wsReplay && !recoverExpiredConnection && !reasoning?.sdkSeen && { ws_replay: wsReplay }),
                 ...(recoverExpiredConnection && { upstream_transport: 'http' }),
               },
             },
@@ -2181,15 +2218,13 @@ export async function handleCodexProtocol({
       }
       logBag.upstream_response_model ||= reportedModel(result?.body)
       const siwcOverload = useSiwc && siwcModelOverloaded(result)
+      staleFeedback = useSiwc && result?.staleFeedback === true
       if (!useSiwc) {
         const hold = codexFailureHold(result)
         if (hold && codexQuotaFailure(result) === 'rate_limited') holdOpenAIAccount(vm.id, hold)
         ingestCodexHop(projectRoot, vm.id, result, codex.quota, hopAuth)
-      } else if (result?.status === 429 && siwcProviderStatus(result) != null) {
-        if (siwc?.inUse(vm.id, result.siwcRevision)) {
-          const hold = codexFailureHold({ ...result, committed: false })
-          if (hold) holdOpenAIAccount(vm.id, { ...hold, reason: 'siwc_rate_limited' })
-        }
+      } else if (result?.cooldown) {
+        lastSiwcLimit = { ...result.cooldown, attempt: logBag.attempt_count, code: sanitizeErrorToken(result.body.error.code) }
       }
       if (result?.failureDiagnostics) logBag.failure_diagnostics = { ...result.failureDiagnostics, kernelRunId }
       if (!useSiwc && (scheduler.switchReason || isToolContinuation)) {
@@ -2201,6 +2236,8 @@ export async function handleCodexProtocol({
         logBag.failure_diagnostics = {
           component: 'codex-siwc',
           scheduler,
+          ...(staleFeedback && { staleFeedback }),
+          ...(lastSiwcLimit && { cooldown: { ...lastSiwcLimit, switched: lastSiwcLimit.attempt < logBag.attempt_count } }),
           ...(result?.siwcPhase && { phase: result.siwcPhase, delivery: result.siwcDelivery }),
           ...(siwcReselection && { ...siwcReselection }),
           ...(siwcReconnect && { ...siwcReconnect, reconnectSucceeded: result?.terminalState === 'verified' }),
@@ -2215,6 +2252,7 @@ export async function handleCodexProtocol({
           ...(result?.siwcTransport && { transport: { inbound: req._kinResponsesWs ? 'websocket' : 'http', ...result.siwcTransport } }),
           ...(Number.isFinite(result?.firstOutputTextAt) && { firstOutputTextMs: Math.max(0, result.firstOutputTextAt - requestStartedAt) }),
           ...(result?.responseErrorStatus && { responseErrorStatus: result.responseErrorStatus }),
+          ...(Number.isInteger(result?.originalEventStatus) && { originalEventStatus: result.originalEventStatus }),
           ...(result?.upstreamErrorEventType && { upstreamErrorEventType: result.upstreamErrorEventType }),
           ...(result?.lastEventType && {
             lastEventType: sanitizeErrorToken(result.lastEventType),
@@ -2225,7 +2263,7 @@ export async function handleCodexProtocol({
           reason: result?.failureReason || result?.body?.error?.code || null,
           ...(retryRoute && { retryAfterOverload: true }),
         }
-        if (siwcOverload) {
+        if (siwcOverload || result?.cooldown) {
           excludedNodeKeys.add(formatNodeKey('codex_vm', vm.id))
           if (siwcAttemptOwner) overloadedOwners.push(siwcAttemptOwner)
         }
