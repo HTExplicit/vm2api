@@ -105,13 +105,13 @@ function upstream(status, payload, { raw = null, headers = {} } = {}) {
   return { status, headers: new Map(Object.entries(headers)), text: async () => raw ?? JSON.stringify(payload) }
 }
 
-async function images({ kind = 'generations', body, headers = {}, ops = {} } = {}) {
+async function images({ kind = 'generations', body, headers = {}, ops = {}, allowed = [], master = false } = {}) {
   await syncProjectVms()
   const res = { statusCode: 0, body: null, setHeader() {} }
   const logBag = {}
   const stats = { errors: 0, requests: 0, by_route: {} }
   await handleCodexImages({
-    req: { headers: { 'user-agent': 'codex_exec/0.163.0', ...headers } },
+    req: { headers: { 'user-agent': 'codex_exec/0.163.0', ...headers }, apiKeyRecord: { allowed_models: allowed }, apiKeyKind: master ? 'master' : 'managed' },
     res,
     kind,
     body: body ?? { model: 'gpt-image-2.5-flare', prompt: 'a cat', size: '1024x1024' },
@@ -180,6 +180,47 @@ test('generations posts the JSON body to the Codex Images endpoint as the slot',
   assert.equal(res.body.model, 'image-returned')
   assert.deepEqual(logBag.image_usage, USAGE)
   assert.equal(stats.by_route['openai.images'], 1)
+})
+
+test('default image mapping reaches generation and edit without overwriting the caller or upstream echo', async () => {
+  writeGptVm('vm-a')
+  for (const kind of ['generations', 'edits']) {
+    const body = { model: 'gpt-image-2', prompt: 'a tree', quality: 'low', size: 'auto' }
+    if (kind === 'edits') body.images = [{ image_url: 'data:image/png;base64,AA==' }]
+    const calls = []
+    const result = await images({
+      kind,
+      body,
+      ops: {
+        fetchImpl: async (url, init) => {
+          calls.push([url, JSON.parse(init.body)])
+          return upstream(200, { model: 'gpt-image-2-codex', data: [{ b64_json: 'AAEC' }], usage: USAGE })
+        },
+      },
+    })
+    assert.equal(body.model, 'gpt-image-2')
+    assert.deepEqual(calls, [[kind === 'edits' ? CODEX_IMAGE_EDITS_URL : CODEX_IMAGE_GENERATIONS_URL,
+      { ...body, model: 'gpt-image-2.6-sunburst' }]])
+    assert.equal(result.logBag.sent_model, 'gpt-image-2.6-sunburst')
+    assert.equal(result.logBag.image_model, 'gpt-image-2.6-sunburst')
+    assert.equal(result.logBag.upstream_response_model, 'gpt-image-2-codex')
+    assert.equal(result.res.body.model, 'gpt-image-2-codex')
+  }
+})
+
+test('an image target cannot bypass permissions or activation, and a cleared mapping stays direct', async () => {
+  writeGptVm('vm-a')
+  const body = { model: 'gpt-image-2', prompt: 'a tree' }
+  const sent = []
+  const ops = { fetchImpl: async (_url, init) => (sent.push(JSON.parse(init.body).model), upstream(200, {})) }
+  const limited = await images({ body, ops, allowed: ['gpt-image-2'] })
+  assert.equal(limited.res.statusCode, 400)
+  saveGptModelPolicy({ image_tools: { 'gpt-image-2.6-sunburst': { enabled: false } } })
+  assert.equal((await images({ body, ops })).res.body.error.code, 'model_disabled')
+  assert.deepEqual(sent, [])
+  saveGptModelPolicy({ image_model_mappings: {} })
+  assert.equal((await images({ body, ops })).logBag.upstream_response_model, null)
+  assert.deepEqual(sent, ['gpt-image-2'])
 })
 
 test('edits go to the edits endpoint', async () => {
@@ -267,6 +308,36 @@ test('a missing or unknown model reaches the upstream unchanged', async () => {
     assert.equal(res.statusCode, 200)
     assert.deepEqual(sent, [body])
   }
+})
+
+test('switching slots keeps the original per-request image mapping', async () => {
+  writeGptVm('vm-a')
+  writeGptVm('vm-b')
+  const sent = []
+  const { res } = await images({
+    body: { model: 'gpt-image-2', prompt: 'a tree' },
+    ops: { fetchImpl: async (_url, init) => {
+      sent.push(JSON.parse(init.body).model)
+      saveGptModelPolicy({ image_model_mappings: {} })
+      return sent.length === 1 ? upstream(429, { error: { code: 'usage_limit_reached' } }) : upstream(200, { data: [] })
+    } },
+  })
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(sent, ['gpt-image-2.6-sunburst', 'gpt-image-2.6-sunburst'])
+})
+
+test('a pinned image diagnostic never retries a refused upstream call', async () => {
+  writeGptVm('vm-a')
+  writeGptVm('vm-b')
+  let calls = 0
+  const { res } = await images({
+    master: true,
+    headers: { 'x-kin-pin-vm': 'vm-a' },
+    body: { model: 'gpt-image-2', prompt: 'a tree' },
+    ops: { fetchImpl: async () => (calls++, upstream(429, { error: { code: 'usage_limit_reached' } })) },
+  })
+  assert.equal(res.statusCode, 429)
+  assert.equal(calls, 1)
 })
 
 test('a 429 moves to the next slot', async () => {
@@ -402,7 +473,7 @@ test('the images route converts a multipart edit and logs without base64', async
   const rows = []
   const { handleImages } = protocolHarness(rows)
   const form = new FormData()
-  form.append('model', 'gpt-image-2.5-flare')
+  form.append('model', 'gpt-image-2')
   form.append('prompt', 'make it night')
   form.append('image[]', new Blob([PNG]), 'a.png')
   const encoded = new Request('http://local/', { method: 'POST', body: form })
@@ -416,7 +487,8 @@ test('the images route converts a multipart edit and logs without base64', async
   assert.equal(rows.length, 1)
   assert.equal(rows[0].protocol, 'openai.images')
   assert.equal(rows[0].via, 'codex-images')
-  assert.equal(rows[0].model, 'gpt-image-2.5-flare')
+  assert.equal(rows[0].model, 'gpt-image-2')
+  assert.equal(rows[0].image_model, 'gpt-image-2.6-sunburst')
   assert.doesNotMatch(JSON.stringify(rows[0].inbound_summary), /base64/)
 })
 

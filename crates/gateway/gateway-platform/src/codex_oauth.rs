@@ -221,6 +221,38 @@ impl Serialize for CodexOAuthPayload {
 }
 
 impl CodexOAuthPayload {
+    /// Only touch model fields on hosted image tools, after passthrough/IR selection.
+    pub fn map_image_tools(&mut self, rewrites: &[(String, String)]) {
+        let apply = |tools: &mut [Value]| {
+            for tool in tools {
+                if matches!(
+                    tool.get("type").and_then(Value::as_str),
+                    Some("image_generation" | "image_gen")
+                ) && let Some(source) = tool.get("model").and_then(Value::as_str)
+                    && let Some((_, target)) =
+                        rewrites.iter().find(|(from, _)| from == source.trim())
+                {
+                    tool["model"] = Value::String(target.clone());
+                }
+            }
+        };
+        apply(&mut self.tools);
+        if let Some(raw) = &mut self.raw_passthrough {
+            if let Some(tools) = raw.get_mut("tools").and_then(Value::as_array_mut) {
+                apply(tools);
+            }
+            if let Some(input) = raw.get_mut("input").and_then(Value::as_array_mut) {
+                for item in input {
+                    if item.get("type").and_then(Value::as_str) == Some("additional_tools")
+                        && let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut)
+                    {
+                        apply(tools);
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     pub fn is_raw_passthrough(&self) -> bool {
         self.raw_passthrough.is_some()

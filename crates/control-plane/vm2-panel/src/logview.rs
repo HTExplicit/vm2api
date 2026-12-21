@@ -915,7 +915,13 @@ pub fn to_usage_log_row(
     o.insert("vmDisplayName".into(), sv.vm_display_name);
     o.insert("model".into(), or_null(row, "model"));
     o.insert("originalModel".into(), or_null(row, "requested_model"));
-    o.insert("actualResponseModel".into(), or_null(row, "upstream_model"));
+    o.insert("sentModel".into(), or_null(row, "sent_model"));
+    let reported = if row.get("sent_model").is_some_and(Value::is_string) {
+        or_null(row, "upstream_response_model")
+    } else {
+        or_null(row, "upstream_model")
+    };
+    o.insert("actualResponseModel".into(), reported);
     o.insert("modelMismatch".into(), effective_model_mismatch(row));
     o.insert("endpoint".into(), or_null(row, "path"));
     o.insert("protocol".into(), or_null(row, "protocol"));

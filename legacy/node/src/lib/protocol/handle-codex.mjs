@@ -99,8 +99,9 @@ import {
 import { CLIENT_POOL_BUSY_MESSAGE, CLIENT_POOL_UNAVAILABLE_MESSAGE, ErrorCode, makeClientOverload429Error, retryAfterSeconds, sanitizeErrorToken } from '../core/errors.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { appendOpenAiSystemPrompt } from './openai-system-prompt.mjs'
-import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
-import { isGptModelEnabled, isImageToolModelEnabled, resolveGptSpeedAlias } from './gpt-model-policy.mjs'
+import { canonicalImageToolModel, imageGenerationTools, mappedImageModel } from './image-tool-models.mjs'
+import { getGptModelPolicy, isGptModelEnabled, isImageToolModelEnabled, resolveGptSpeedAlias } from './gpt-model-policy.mjs'
+import { keyModelError } from '../admin/key-models.mjs'
 import { reasoningEffortOf, sessionIdForLog } from './log-fields.mjs'
 import { redactHeaders } from '../admin/request-log.mjs'
 import {
@@ -580,14 +581,17 @@ export function imageGenUsageFromSseLine(line, event = sseFieldEvent(line, 'tool
   return usage && typeof usage === 'object' ? usage : null
 }
 
-function disabledImageTool(body, logBag) {
-  for (const tool of imageGenerationTools(body)) {
-    const model = typeof tool.model === 'string' ? tool.model.trim() : ''
-    if (!model) continue
-    logBag.image_model = canonicalImageToolModel(model) || model
-    if (isImageToolModelEnabled(model) === false) return model
+function resolveImageRequest(req, source) {
+  const target = mappedImageModel(source, getGptModelPolicy().image_model_mappings)
+  for (const model of new Set([source, target])) {
+    if (isImageToolModelEnabled(model) === false) {
+      return { error: { type: 'invalid_request_error', code: 'model_disabled',
+        message: `image model '${model}' is disabled by gateway GPT model policy` } }
+    }
+    const denied = keyModelError(req, model)
+    if (denied) return { error: denied.body.error }
   }
-  return null
+  return { target }
 }
 
 function clientGoneSignal(req, res) {
@@ -1000,18 +1004,20 @@ export async function handleCodexProtocol({
     converted: converted.converted,
     outboundBody: converted.body,
   })
-  const disabledImage = disabledImageTool(converted.body, logBag)
-  if (disabledImage) {
-    stats.errors++
-    logBag.via = 'codex-kernel'
-    logBag.error_code = 'model_disabled'
-    return json(res, 400, {
-      error: {
-        type: 'invalid_request_error',
-        code: 'model_disabled',
-        message: `image_generation model '${disabledImage}' is disabled by gateway GPT model policy`,
-      },
-    })
+  // Keep the original declarations for continuation storage and SIWC. Resolve once per turn.
+  const mappedTools = new Map()
+  for (const tool of imageGenerationTools(converted.body)) {
+    const source = typeof tool.model === 'string' ? tool.model.trim() : ''
+    if (!source) continue
+    const { target, error } = resolveImageRequest(req, source)
+    if (error) {
+      stats.errors++
+      logBag.via = 'codex-kernel'
+      logBag.error_code = error.code
+      return json(res, 400, { error })
+    }
+    logBag.image_model = canonicalImageToolModel(target) || target
+    if (target !== source) mappedTools.set(tool, { ...tool, model: target })
   }
 
   // Enforce pre-dispatch JEV BEFORE Rust `acquireNode` so blocked requests reserve zero slots.
@@ -1107,6 +1113,16 @@ export async function handleCodexProtocol({
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
   const promptedBody = appendOpenAiSystemPrompt(converted.body, routing.compatibility?.openai_system_prompt)
+  const nativeImageFields = {}
+  if (mappedTools.size) {
+    const rewrite = (tools) => tools.map((tool) => mappedTools.get(tool) || tool)
+    if (Array.isArray(promptedBody.tools)) nativeImageFields.tools = rewrite(promptedBody.tools)
+    if (Array.isArray(promptedBody.input)) {
+      nativeImageFields.input = promptedBody.input.map((item) =>
+        item?.type === 'additional_tools' && Array.isArray(item.tools) ? { ...item, tools: rewrite(item.tools) } : item,
+      )
+    }
+  }
   const hop = ops.streamCodexKernel || streamCodexKernel
   const writeCfg = ops.writeCodexKernelConfig || writeCodexKernelConfig
   const ensure = ops.ensureCodexKernel || ensureCodexKernel
@@ -1751,7 +1767,7 @@ export async function handleCodexProtocol({
       publishSession()
       // OpenAI / Codex nodes strictly enforce passthrough (zero Anthropic prompt injection).
       let outboundBody = applyCodexRebuildBody(
-        { ...promptedBody, ...(!useSiwc && compatibleTools && { tools: compatibleTools }), stream: true },
+        { ...promptedBody, ...(!useSiwc && nativeImageFields), ...(!useSiwc && compatibleTools && { tools: compatibleTools }), stream: true },
         outboundSessionId,
         sessionMode,
       )
@@ -2688,6 +2704,7 @@ function plainHeaders(headers) {
 }
 
 async function postCodexJson({
+  singleAttempt = false,
   url,
   timeoutMs,
   projectRoot,
@@ -2756,6 +2773,7 @@ async function postCodexJson({
   }
   if (!creds.access && !creds.refresh) return { status: 0, error: 'no_oauth_token' }
   let out = creds.access ? await send(creds.access) : { status: 401 }
+  if (singleAttempt) return out
   const failure = classifyCodexFailure({ status: out.status, body: parseJson(out.text), error: out.error })
   if ((out.status === 401 || out.status === 403) && !failure?.grantDead && !failure?.organizationDisabled && !failure?.refusal && !failure?.proxyEdgeForbidden) {
     const recovered = await refreshSearchAccess(projectRoot, vm, creds.access, { proxyUrl, fetchImpl, refresh, auth, userAgent })
@@ -3041,18 +3059,10 @@ export async function handleCodexImages({
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return reject(400, 'invalid_request_error', 'invalid_request', 'Images request body must be a JSON object')
   }
-  const model = typeof body.model === 'string' ? body.model.trim() : ''
-  if (model) {
-    logBag.image_model = canonicalImageToolModel(model) || model
-    if (isImageToolModelEnabled(model) === false) {
-      return reject(
-        400,
-        'invalid_request_error',
-        'model_disabled',
-        `image model '${model}' is disabled by gateway GPT model policy`,
-      )
-    }
-  }
+  const source = typeof body.model === 'string' ? body.model.trim() : ''
+  const { target: model, error } = source ? resolveImageRequest(req, source) : { target: source }
+  if (error) return reject(400, error.type, error.code, error.message)
+  if (model) logBag.image_model = canonicalImageToolModel(model) || model
   const preCheck = validateCodexPreconditions({
     projectRoot,
     req,
@@ -3124,7 +3134,8 @@ export async function handleCodexImages({
         session: String(req.headers?.['x-session-id'] || ''),
       }
     : null
-  const outboundBody = redaction ? await maskJson(body, redaction) : body
+  const mappedBody = model === source ? body : { ...body, model }
+  const outboundBody = redaction ? await maskJson(mappedBody, redaction) : mappedBody
   const post = ops.postCodexJson || postCodexJson
 
   const baseAcquireParams = jsonAcquireParams({
@@ -3185,7 +3196,8 @@ async function runCodexJson({
   let last = null
   let payload
   let attempts = 0
-  const maxSwitches = codexFailoverBudget(routing).maxSwitches
+  // A pinned image diagnostic must not turn a single test into multiple charged generations.
+  const maxSwitches = !search && preCheck.pin ? 0 : codexFailoverBudget(routing).maxSwitches
 
   const releaseActiveLeaseNow = async (payload) => {
     const lid = activeLeaseId
@@ -3288,6 +3300,7 @@ async function runCodexJson({
           (await post({
             ...(!search && {
               url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
+              singleAttempt: Boolean(preCheck.pin),
               timeoutMs,
               routing,
               extraHeaders,
@@ -3319,7 +3332,7 @@ async function runCodexJson({
         ...(last.upstreamSent ? { upstreamSent: last.upstreamSent } : {}),
       }
       logBag.sent_model = outbound.model || null
-      logBag.upstream_response_model = reportedModel(payload)
+      logBag.upstream_response_model = reportedModel(payload) || (!search && reportedModel(payload?.data?.[0])) || null
       ingestCodexHop(projectRoot, vm.id, hopResult, codex.quota, last.auth)
       const hold = codexFailureHold(hopResult)
       if (hold && codexQuotaFailure(hopResult) === 'rate_limited') holdOpenAIAccount(vm.id, hold)

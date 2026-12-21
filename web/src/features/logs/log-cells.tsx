@@ -11,6 +11,7 @@ import { GptRouteBadge } from '@/components/gpt-route-badge'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import {
   copyText,
+  imageMappingStatus,
   type ResolvedLiveMeta,
   livePhaseBadgeClass,
   livePhaseLabel,
@@ -277,6 +278,7 @@ export function ThinkingEffortDisplay({
 
 export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
   const requestedModel = row.originalModel ?? row.model
+  const mappedImage = imageMappingStatus(row)
   const hasAttempt = Boolean(row.vmId && (row.attemptCount ?? 0) > 0)
   const via =
     row.via === 'siwc-prewarm' || (row.via === 'codex-siwc' && row.vmId)
@@ -304,6 +306,14 @@ export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
           请求：{requestedModel ?? '未知'}
         </span>
         {via ? <GptRouteBadge via={via} /> : null}
+        {mappedImage === 'unconfirmed' && (
+          <span
+            className='shrink-0 text-xs text-amber-700 dark:text-amber-400'
+            title={`已发送 ${row.sentModel}，上游未确认该型号`}
+          >
+            型号未确认
+          </span>
+        )}
       </div>
       <span
         className={cn(
@@ -315,7 +325,7 @@ export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
           if (row.actualResponseModel) void copyText(row.actualResponseModel)
         }}
       >
-        上游返回：{row.actualResponseModel ?? '未知'}
+        {mappedImage && `发送：${row.sentModel} · `}上游返回：{row.actualResponseModel ?? '未知'}
       </span>
     </div>
   )

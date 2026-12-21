@@ -41,6 +41,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) panel_diagnostics: bool,
     pub(super) codex_mapped_model: Option<String>,
+    pub(super) image_rewrites: Vec<(String, String)>,
     pub(super) codex_responses: bool,
     pub(super) model_family: ModelFamily,
     pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
@@ -623,6 +624,7 @@ impl FailoverRunner {
             }
         }
 
+        let mut image_rewrites = Vec::new();
         // Step 1c1e: Enforce `gpt_model_policy.image_tools` on Codex requests carrying an
         // `image_generation` / `image_gen` builtin tool (`handle-codex.mjs:456-464, 920-932`),
         // including continuation turns that omit `tools` and inherit them from `PreviousResponseStore`.
@@ -655,27 +657,62 @@ impl FailoverRunner {
                         Err(err) => {
                             tracing::warn!(
                                 error = %err,
-                                "failed to read gpt_model_policy for image_generation tool check; failing open"
+                                "failed to load Codex image tool mapping"
                             );
-                            None
+                            let err = CanonicalStreamError {
+                                code: CompactString::const_new("image_policy_unavailable"),
+                                message: "Image model policy unavailable".to_owned(),
+                                status: 503,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            };
+                            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                                UnifiedExecutionOutcome::Immediate(write_error_as(
+                                    inbound_proto,
+                                    &err,
+                                )),
+                            ));
                         }
                     };
-                    if let Some(disabled_model) = known_models.into_iter().find(|m| {
-                        gateway_ir::is_image_tool_model_enabled(gpt_policy.as_ref(), m)
-                            == Some(false)
-                    }) {
-                        let err = CanonicalStreamError {
-                            code: CompactString::const_new("model_disabled"),
-                            message: format!(
-                                "image_generation model '{disabled_model}' is disabled by gateway GPT model policy"
-                            ),
-                            status: 400,
-                            retryable: false,
-                            is_context_length_exceeded: false,
-                        };
-                        return Ok(PreDispatchIngressOutcome::ShortCircuit(
-                            UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
-                        ));
+                    for source in known_models {
+                        let target = gateway_ir::mapped_image_model(gpt_policy.as_ref(), &source);
+                        for model in [source.as_str(), target] {
+                            let disabled =
+                                gateway_ir::is_image_tool_model_enabled(gpt_policy.as_ref(), model)
+                                    == Some(false);
+                            let denied = !ctx.api_key.allows_model(model);
+                            if !disabled && !denied {
+                                continue;
+                            }
+                            let err = CanonicalStreamError {
+                                code: if disabled {
+                                    CompactString::const_new("model_disabled")
+                                } else {
+                                    CompactString::const_new("model_not_allowed")
+                                },
+                                message: if disabled {
+                                    format!(
+                                        "image_generation model '{model}' is disabled by gateway GPT model policy"
+                                    )
+                                } else {
+                                    format!(
+                                        "image_generation model '{model}' is not allowed by this key"
+                                    )
+                                },
+                                status: if disabled { 400 } else { 403 },
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            };
+                            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                                UnifiedExecutionOutcome::Immediate(write_error_as(
+                                    inbound_proto,
+                                    &err,
+                                )),
+                            ));
+                        }
+                        if target != source {
+                            image_rewrites.push((source.clone(), target.to_owned()));
+                        }
                     }
                 }
             }
@@ -1297,6 +1334,7 @@ impl FailoverRunner {
                 log_cfg,
                 panel_diagnostics,
                 codex_mapped_model,
+                image_rewrites,
                 codex_responses: inbound_proto == WireProtocol::OpenAiResponses
                     && model_family == ModelFamily::Openai
                     && !prefer_virtual_api_pool

@@ -1099,7 +1099,7 @@ pub struct RoutingSnapshot {
     pub raw: serde_json::Value,
 }
 
-/// 78-column `usage_logs` row aligned 1:1 with `src/lib/db/pg/pg-log-writer.mjs` (`USAGE_LOG_COLUMN_SPECS`).
+/// Usage row written by the gateway.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageLogRow {
     pub id: String,
@@ -1133,6 +1133,8 @@ pub struct UsageLogRow {
     pub cache_creation_1h_tokens: i64,
     pub requested_model: Option<String>,
     pub upstream_model: Option<String>,
+    pub sent_model: Option<String>,
+    pub upstream_response_model: Option<String>,
     pub model_mismatch: Option<i32>,
     pub first_token_ms: Option<i64>,
     pub first_byte_ms: Option<i64>,

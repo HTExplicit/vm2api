@@ -43,7 +43,7 @@
 
 ## 本 fork 的发布来源
 
-本仓库为 [HTExplicit/vm2api](https://github.com/HTExplicit/vm2api)，主分支为 `main`，当前维护版 `v2.0.23503` 基于官方 `v2.0.235`（`945ea85`），版本与升级说明见[最新 Release](https://github.com/HTExplicit/vm2api/releases/latest)与 [CHANGELOG.md](CHANGELOG.md)。首版 `v1.4.2801` 基于 [dofastted/vm2api 的 1.4.028](https://github.com/dofastted/vm2api/tree/77b72613c90f2eda0f90165d524d7a247b9d1974)，改进健康检查、账单统计和面板升级；`v1.4.2802` 修正 GPT 槽位的升级收尾任务适用范围。后续按上游正式 Release 审阅合入，不自动跟随上游 `main` 部署；同一 028 基线使用 2801、2802 等修订号，合入 029 后从 2901 开始，合入 031 后从 3101 开始，合入 032 后从 3201 开始，合入 036 后从 3601 开始，合入 038 后从 3801 开始，合入 041 后从 4101 开始。
+本仓库为 [HTExplicit/vm2api](https://github.com/HTExplicit/vm2api)，主分支为 `main`，当前维护版 `v2.0.23504` 基于官方 `v2.0.235`（`945ea85`），版本与升级说明见[最新 Release](https://github.com/HTExplicit/vm2api/releases/latest)与 [CHANGELOG.md](CHANGELOG.md)。首版 `v1.4.2801` 基于 [dofastted/vm2api 的 1.4.028](https://github.com/dofastted/vm2api/tree/77b72613c90f2eda0f90165d524d7a247b9d1974)，改进健康检查、账单统计和面板升级；`v1.4.2802` 修正 GPT 槽位的升级收尾任务适用范围。后续按上游正式 Release 审阅合入，不自动跟随上游 `main` 部署；同一 028 基线使用 2801、2802 等修订号，合入 029 后从 2901 开始，合入 031 后从 3101 开始，合入 032 后从 3201 开始，合入 036 后从 3601 开始，合入 038 后从 3801 开始，合入 041 后从 4101 开始。
 
 旧 `maint` 分支仅保留已发布版本的安装链接兼容；新开发、PR 和 CI 统一使用 `main`。
 
@@ -64,6 +64,8 @@ Claude Code 默认使用槽内原生授权终端生成链接并处理回调。CA
 GPT 登录与 OpenAI Platform 共用 [ShardBrowser](https://github.com/ProxyShard/ShardBrowser) 和 Puppeteer Core。管理员在「设置 → OpenAI → 账号浏览器」安装内核，无需浏览器授权 key；公开镜像只含控制组件、独立安装助手和系统依赖，内核在部署端从官方获取。采用有头浏览器、虚拟显示和软件图形渲染，全局一次一个窗口。每槽首次选择 Linux 指纹模板并保留原生 profile，固定英文，时区跟随绑定代理的已检测位置；关闭时仅导出 Billing 所需的 Cookie。面板独立检查和更新内核及组件，更新前关闭当前窗口；安装仅核对文件和实际版本，不运行页面自检，失败由管理员重试。升级到 1.4.8402 会清除旧 CloakBrowser 网页状态及其授权 key，保留 OAuth 凭据、Platform API key、账号和业务记录，相关网页按需重新登录；后续应用升级保留新内核缓存与 profile。
 
 已登录的 GPT 槽位可在凭据面板绑定 [Sign in with ChatGPT（SIWC）](https://developers.openai.com/siwc/token-sharing-open-source)。管理员选择槽位浏览器或手动回调，成功后立即用该槽的 ChatGPT 计划。这条路径支持 Responses、Chat Completions、Messages 和 Responses WebSocket，按槽位出口调用并沿用额度调度。切回普通 Codex 后，运行中的槽位仍会自动续期 SIWC。停机或禁用槽位会暂停新续期，本地解绑会清除槽位的 SIWC 令牌。面板区分已绑定、自动续期已验证和等待恢复。备份时须连同槽位凭据保留 `vms/.siwc-renewals/`，不要删除待确认的换票记录来强制重试。仅从历史归档恢复且缺少在线凭据时，应在访问令牌到期前重新绑定。详见[持续推理与续期](docs/API.md#codex-持续推理)。
+
+Codex 生图默认将 `gpt-image-2` 转发为 `gpt-image-2.6-sunburst`。管理员可更换目标或恢复直通，详见[图像模型映射](docs/API.md#图像模型映射)。
 
 ## 目录
 - [💡 项目概览](#-项目概览)

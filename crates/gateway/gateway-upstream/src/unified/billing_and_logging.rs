@@ -49,6 +49,7 @@ pub(super) struct ExtraBillingUsage {
     pub(super) advisor_usage_json: Option<String>,
     pub(super) image: Option<ImageUsageInput>,
     pub(super) image_usage_json: Option<String>,
+    pub(super) mapped_image_model: Option<String>,
     pub(super) stop_details_category: Option<String>,
 }
 
@@ -374,15 +375,15 @@ pub(super) async fn record_usage_and_billing_impl(
         .unwrap_or(0);
     let via_str = target_channel_via(target_channel);
     let resolved_image_model = extra_billing.image.as_ref().and_then(|img| {
-        img.model
+        extra_billing
+            .mapped_image_model
             .clone()
+            .or_else(|| img.model.clone())
             .or_else(|| extract_image_tool_model_from_inbound(inbound_json))
     });
     let pricing_image = extra_billing.image.as_ref().map(|img| {
         let mut cloned = img.clone();
-        if cloned.model.is_none() {
-            cloned.model = resolved_image_model.clone();
-        }
+        cloned.model = resolved_image_model.clone();
         cloned
     });
     let pricing_in = UnifiedPricingInput {

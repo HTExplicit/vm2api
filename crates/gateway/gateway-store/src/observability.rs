@@ -2169,6 +2169,12 @@ pub(crate) fn live_recent_row(
     insert_opt(&mut m, "model", row.model.as_deref());
     insert_opt(&mut m, "requested_model", row.requested_model.as_deref());
     insert_opt(&mut m, "upstream_model", row.upstream_model.as_deref());
+    insert_opt(&mut m, "sent_model", row.sent_model.as_deref());
+    insert_opt(
+        &mut m,
+        "upstream_response_model",
+        row.upstream_response_model.as_deref(),
+    );
     insert_opt(&mut m, "model_mismatch", row.model_mismatch);
     insert_opt(&mut m, "stream", row.stream);
     insert_opt(&mut m, "has_tools", row.has_tools);

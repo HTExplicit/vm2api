@@ -5,7 +5,7 @@
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { siwcCatalogSupportsTier } from '../vm/codex-siwc-store.mjs'
 import { catalogIndexes, isGptSeriesId, isPublishedGptUltrafastModel, isSyncableGptCatalogId } from './gpt-ids.mjs'
-import { IMAGE_TOOL_MODELS, canonicalImageToolModel } from './image-tool-models.mjs'
+import { DEFAULT_IMAGE_MAPPINGS, IMAGE_TOOL_MODELS, canonicalImageToolModel, imageMappingProblem } from './image-tool-models.mjs'
 
 const SETTINGS_KEY = 'gpt_model_policy'
 
@@ -200,6 +200,7 @@ export function seedGptPolicy() {
     platform: 'openai',
     models,
     image_tools: normalizeImageTools(null),
+    image_model_mappings: { ...DEFAULT_IMAGE_MAPPINGS },
   }
 }
 
@@ -273,6 +274,9 @@ export function loadGptModelPolicy({ force = false } = {}) {
         ]),
       )
       policy.image_tools = normalizeImageTools(stored.image_tools)
+      policy.image_model_mappings = imageMappingProblem(stored.image_model_mappings)
+        ? { ...DEFAULT_IMAGE_MAPPINGS }
+        : stored.image_model_mappings
       policy.source = policy.source || 'settings'
       if (applySeedAdditions(stored)) persist()
     } else {
@@ -292,6 +296,13 @@ export function getGptModelPolicy() {
 }
 
 export function saveGptModelPolicy(next) {
+  const current = getGptModelPolicy()
+  const imageTools = normalizeImageTools(next?.image_tools, current.image_tools)
+  const mappings = Object.hasOwn(next || {}, 'image_model_mappings') ? next.image_model_mappings : current.image_model_mappings
+  const problem = imageMappingProblem(mappings, imageTools)
+  if (problem && Object.hasOwn(next || {}, 'image_model_mappings')) {
+    throw Object.assign(new Error(problem), { code: 'invalid_image_model_mappings' })
+  }
   const seed = seedGptPolicy()
   const models = { ...(seed.models || {}) }
   if (next?.models && typeof next.models === 'object') {
@@ -314,12 +325,12 @@ export function saveGptModelPolicy(next) {
       if (catalog) models[id].catalog = catalog
     }
   }
-  const currentImageTools = policy.image_tools
   policy = {
     ...seed,
     ...next,
     models,
-    image_tools: normalizeImageTools(next?.image_tools, currentImageTools),
+    image_tools: imageTools,
+    image_model_mappings: { ...mappings },
     platform: 'openai',
     // The panel body may carry a stale marker; a save never un-applies a seed generation.
     seed_version: GPT_SEED_VERSION,

@@ -13,6 +13,15 @@ import { geminiAuditEffort, modelMismatch } from '../../../../legacy/node/src/li
 import { formatTokenAmount } from '@/lib/usage-format'
 import { parseSlotCode } from '@/lib/vm-name'
 
+export function imageMappingStatus(row: UsageLogRow) {
+  if (
+    row.protocol !== 'openai.images' ||
+    !row.sentModel?.startsWith('gpt-image-') ||
+    row.sentModel === (row.originalModel ?? row.model)
+  ) return null
+  return row.sentModel === row.actualResponseModel ? 'confirmed' : 'unconfirmed'
+}
+
 export async function copyText(text: string) {
   try {
     await navigator.clipboard.writeText(text)

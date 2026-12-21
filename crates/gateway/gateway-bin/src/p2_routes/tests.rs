@@ -829,10 +829,16 @@ fn codex_image_stream_usage_extraction_and_quota_header_forwarding() {
     let event_json = format!(
         r#"{{"type":"image_generation.completed","b64_json":"{big_b64}","usage":{{"input_tokens":120,"output_tokens":340,"total_tokens":460,"input_tokens_details":{{"text_tokens":20,"image_tokens":100}},"output_tokens_details":{{"image_tokens":340}}}}}}"#
     );
-    let (usage_opt, has_err) =
+    let (usage_opt, has_err, _) =
         extract_codex_image_stream_usage(&event_json).expect("usage extracted");
     assert!(!has_err);
     let usage = usage_opt.expect("usage object");
+    assert_eq!(
+        extract_codex_image_stream_usage(
+            r#"{"type":"image_generation.completed","model":"gpt-image-2-codex"}"#
+        ),
+        Some((None, false, Some("gpt-image-2-codex".to_owned())))
+    );
     assert_eq!(usage["input_tokens_details"]["image_tokens"], 100);
     assert_eq!(usage["output_tokens_details"]["image_tokens"], 340);
 

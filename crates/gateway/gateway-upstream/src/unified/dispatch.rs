@@ -51,6 +51,7 @@ impl FailoverRunner {
     > {
         self.dispatch_built_attempt_with_sub_key(
             &mut None,
+            &[],
             ctx,
             inbound,
             draft,
@@ -168,6 +169,7 @@ impl FailoverRunner {
     pub(super) async fn dispatch_built_attempt_with_sub_key(
         &self,
         hop_request_id: &mut Option<String>,
+        image_rewrites: &[(String, String)],
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -829,6 +831,9 @@ impl FailoverRunner {
                         .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
                 let upstream_model = outbound.payload.model.clone();
+                if !image_rewrites.is_empty() {
+                    outbound.payload.map_image_tools(image_rewrites);
+                }
                 let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
                 *hop_request_id = envelope.request_id.as_deref().and_then(correlation_id);
                 let outbound_session_id = session_id_for_log(

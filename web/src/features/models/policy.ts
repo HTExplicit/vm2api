@@ -125,6 +125,7 @@ export type ModelPolicy = {
   models?: Record<string, Omit<ModelEntry, 'id'>>
   aliases?: Record<string, string>
   image_tools?: Record<string, { enabled: boolean }>
+  image_model_mappings?: Record<string, string>
 }
 
 export type PolicyPayload = {

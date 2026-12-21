@@ -87,7 +87,14 @@ SIWC 和原生 Codex OAuth 按请求档位折算订阅费用。速度别名等�
 
 vm2api 先选模型的上下文价格档，再将订阅倍率应用于输入、输出、缓存读取和缓存写入的单价，分组倍率另计。日志保留上游回显和当时的计价依据。价格面板中的美元为网关折算金额。
 
-图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
+### 图像模型映射
+
+图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`。Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
+
+管理员在「模型管理 → OpenAI → 图像模型」选择转发目标并保存策略。`PUT /api/panel/model-policy` 的 `platform` 为 `openai` 时，`policy.image_model_mappings` 整表替换。首次升级或重置使用 `{"gpt-image-2":"gpt-image-2.6-sunburst"}`，保存 `{}` 全部直通，更新时省略字段保留当前配置。仅支持已登记的 GPT 图片型号，禁止循环，来源和目标须同时获准。一次只改写一跳，省略型号和日期快照保持原样。
+
+映射适用于生成、编辑、下述图片桥接及 Codex Responses 的显式图片工具，不改外层文本模型。图片按发送目标与用量计价。Images 日志分别展示请求、发送和返回型号。上游可能回显 `gpt-image-2-codex` 或不提供型号，此时无法确认底层版本。网关保留成功结果，不因回显差异重试或转付费 API。
+
 `/v1/models` 列出的图像模型也可直接用在 `/v1/chat/completions` 与 `/v1/responses`：网关取最后一条 user 消息的文本作 prompt，经内置 Images 通道调用（该消息带 `image_url` / `input_image` 时走 `/images/edits`，否则 `/images/generations`）；顶层 `size`、`quality`、`background`、`output_format`、`output_compression`、`moderation`、`n`、`input_fidelity` 原样带上。Chat 返回 Markdown 图片（`![image 1](data:image/png;base64,…)`），Responses 返回 `image_generation_call` 输出项；`stream: true` 时等待期间发 SSE 注释保活。日志按 Images 行（`openai.images`）计费。此入口不拼接 system/developer、历史对话或 Responses instructions。`OpenAI(apikey)` 的聊天目录不包含图像模型，返回 `404 model_not_found`，不改走 OAuth Images。
 
 别名路径（无 `/v1` 前缀）与上表相同处理函数。

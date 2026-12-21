@@ -48,6 +48,7 @@ import {
   isInFlightLog,
   isSuccessfulRequest,
   isCommittedFailure,
+  imageMappingStatus,
   resolveLiveMeta,
   resolveModelAuditDisplay,
   stopReasonLabel,
@@ -916,6 +917,9 @@ export function SummaryTab({
             ['请求模型', row.originalModel],
             ['发送模型', row.sentModel],
             ['上游返回模型', row.actualResponseModel],
+            ...(imageMappingStatus(row) === 'unconfirmed'
+              ? [['图像映射', '上游未确认目标型号'] as [string, string]]
+              : []),
           ].map(([label, value]) => (
             <div key={label} className='flex items-start gap-2'>
               <span className='min-w-[6rem] shrink-0 text-xs text-muted-foreground'>

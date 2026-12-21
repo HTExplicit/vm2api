@@ -193,6 +193,9 @@ impl GptPolicyCache {
             }
         }
         let prev_image_tools = merged_obj.get("image_tools").cloned();
+        if let Some(mappings) = next.get("image_model_mappings") {
+            merged_obj.insert("image_model_mappings".into(), mappings.clone());
+        }
         let next_image_tools = next.as_object().and_then(|o| o.get("image_tools"));
         merged_obj.insert(
             "image_tools".into(),

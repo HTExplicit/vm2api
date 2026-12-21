@@ -1303,8 +1303,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         serde_json::from_str(&truncated).expect("truncated debug payload must be valid JSON");
     assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
 
-    // Verify PG UNNEST SQL column counts match 78 / 29 / 3 exactly.
-    assert_eq!(USAGE_LOG_COLUMNS.len(), 78);
+    // Verify PG UNNEST SQL column counts match 80 / 29 / 3 exactly.
+    assert_eq!(USAGE_LOG_COLUMNS.len(), 80);
     assert_eq!(REQUEST_ATTEMPT_COLUMNS.len(), 29);
     assert_eq!(REQUEST_DEBUG_COLUMNS.len(), 3);
     let usage_sql = build_unnest_insert_sql(
@@ -1312,7 +1312,7 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         USAGE_LOG_COLUMNS,
         "ON CONFLICT (request_id) DO NOTHING",
     );
-    assert!(usage_sql.contains("$78::text[]"));
+    assert!(usage_sql.contains("$80::text[]"));
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 

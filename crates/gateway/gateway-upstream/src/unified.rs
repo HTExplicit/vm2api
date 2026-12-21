@@ -384,6 +384,7 @@ impl FailoverRunner {
             log_cfg,
             panel_diagnostics,
             codex_mapped_model,
+            image_rewrites,
             codex_responses,
             model_family,
             gemini_transport_override,
@@ -1658,6 +1659,7 @@ impl FailoverRunner {
                     tokio::time::Instant::from_std(deadline),
                     self.dispatch_built_attempt_with_sub_key(
                         &mut diagnostics.hop_request_id,
+                        &image_rewrites,
                         &ctx,
                         &parsed_inbound,
                         &draft,
@@ -3548,7 +3550,11 @@ impl FailoverRunner {
                     }
 
                     match collected_res {
-                        Ok((collected, up_service_tier, extra_billing)) => {
+                        Ok((collected, up_service_tier, mut extra_billing)) => {
+                            if target_channel == TargetChannel::CodexOAuth {
+                                extra_billing.mapped_image_model =
+                                    image_rewrites.first().map(|(_, target)| target.clone());
+                            }
                             if let Some(read) = pending_read {
                                 read.finish(collected.usage);
                             }
@@ -4938,7 +4944,14 @@ impl FailoverRunner {
                             generic_persona_hide,
                             record_prev,
                             initial_events,
-                            initial_extra_billing,
+                            initial_extra_billing: ExtraBillingUsage {
+                                mapped_image_model: if target_channel == TargetChannel::CodexOAuth {
+                                    image_rewrites.first().map(|(_, target)| target.clone())
+                                } else {
+                                    None
+                                },
+                                ..initial_extra_billing
+                            },
                             decoder,
                             encoder,
                             client_output_limiter,

@@ -1157,6 +1157,19 @@ pub(super) async fn record_action_billing_and_log(
         model: (!req_model.is_empty()).then(|| req_model.to_owned()),
         requested_model: (!req_model.is_empty()).then(|| req_model.to_owned()),
         upstream_model: (!up_model.is_empty()).then(|| up_model.to_owned()),
+        sent_model: (is_images && !up_model.is_empty()).then(|| up_model.to_owned()),
+        image_model: (is_images && !up_model.is_empty()).then(|| up_model.to_owned()),
+        upstream_response_model: response_val
+            .filter(|_| is_images)
+            .and_then(|v| {
+                v.get("model")
+                    .or_else(|| v.pointer("/data/0/model"))
+                    .or_else(|| v.pointer("/response/model"))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         model_mismatch: compute_model_mismatch(req_model, up_model),
         stream: Some(0),
         status: Some(status as i32),
