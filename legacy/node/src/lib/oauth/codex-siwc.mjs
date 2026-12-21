@@ -16,7 +16,7 @@ import {
   writeCodexSiwc,
 } from '../vm/codex-siwc-store.mjs'
 import { readCodexAccounts } from '../vm/codex-slot.mjs'
-import { clearOpenAIAccountHold, openAIAccountHold } from '../pool/openai-account-runtime.mjs'
+import { resetSiwcFeedback } from '../pool/openai-account-runtime.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { sanitizeCodexCatalogMetadata } from '../protocol/codex-models.mjs'
 import { withVmLock } from '../vm/vm-file.mjs'
@@ -429,7 +429,7 @@ export class CodexSiwcService {
   }
 
   clearSiwcHold(vmId) {
-    if (openAIAccountHold(vmId)?.reason === 'siwc_rate_limited') clearOpenAIAccountHold(vmId)
+    resetSiwcFeedback(vmId)
   }
 
   async setEnabled(vmId, enabled) {

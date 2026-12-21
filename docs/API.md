@@ -57,6 +57,10 @@ x-api-key: sk-vm-…
 
 ### Codex 持续推理
 
+在 Node 兼容模式中，Responses SDK 可指定 `reasoning.experimental.persistent.deadline="24h"` 和 `tools: [{"type":"clock"}]`，同时省略 `reasoning.effort` 或设为 `null`。账号目录必须支持持续推理和时钟。配置冲突返回 400 `invalid_persistent_request`，`param` 指向对应字段。SIWC 转发托管时钟及顶层设置，无法等价传递的动态更新仍会被拒绝。
+
+Codex OAuth 将 SDK 设置转换为持续指令、截止时间和 UTC 时间提醒。普通同名函数保留。工具调用、追加指令和重试沿用本轮截止时间，最终答复后的新用户轮次重新计时。优先采用本轮最近的 UTC `reasoning_deadline`，否则按调用者、会话和当前轮次在进程内缓存，最多 4096 条，保存 24 小时。HTTP 需要重发完整历史、工具和设置，WebSocket 可在同一连接上通过已知 `previous_response_id` 续接。预热不会启动计时。
+
 Codex 0.177.0 起可通过带 `client_version` 的模型目录发现 `persistent`。只有调用者可访问的账号明确声明该模式并提供有效的 `model_messages.persistent_instructions` 和 `persistent_turn_budget` 时才显示。普通档位仍为默认值。客户端生成持续指令、时间预算和工具上下文，网关保留原生 Responses 的 `reasoning.effort=disabled`。旧客户端使用本地目录时，已构造好的原生请求同样按账号能力校验。
 
 带 `client_version` 的 Codex 模型目录通过 `supports_reasoning_effort_updates` 声明会话内切换推理档位的能力。仅当该模型或速度别名的所有候选账号都明确支持，且没有同名 API 路由时才为真。账号目录缺失或凭据已更换时，需等当前绑定的目录同步后再判断。支持动态更新的模型仍须单独满足「持续」的能力要求。
@@ -66,6 +70,8 @@ HTTP 和 WebSocket 使用最后一条非空 `configuration_update.reasoning.effo
 网关按权限、模型和速度筛选账号，再按持续指令、时间预算、时钟工具和动态档位能力分组。目录与首次调度优先选择独立账号最多的兼容组，同数时优先支持 `clock` 的组，再按能力摘要排序。换号和已记录的续接只使用原组，同时重新检查权限和目录。客户端应保持会话标识稳定。能力缓存限于当前进程，最多保留 4096 个会话，单条有效期 24 小时。已知不支持时返回 400 `model_persistent_unavailable`，暂时无法确认目录或恢复原组时返回 503 `persistent_catalog_unavailable`。
 
 ### SIWC 续期与恢复
+
+SIWC 在 HTTP、SSE 和 WebSocket 上将上游明确返回的额度耗尽和模型冷却归类为 429。已开始输出时以流内错误结束。优先使用有效的 `Retry-After`，其次读取 `resets_at`（Unix 秒）和 `resets_in_seconds`，均缺失时等待 60 秒。`model_cooldown` 只限制当前模型，账号额度耗尽限制整个槽位。日志的 `failure_diagnostics.cooldown` 记录范围、时间来源和换号结果，`staleFeedback` 标记未用于调度的过期反馈。
 
 运行中的槽位即使切回普通 Codex 也会保留已绑定授权的续期。停机、禁用和控制面交接时停止发起新续期。相同客户端与刷新令牌共享换票结果。控制面在请求前写入独占记录，成功后将加密结果保存到 `vms/.siwc-renewals/`，再原子更新匹配的槽位。保存失败只重试本地写入。重启后按记录恢复，重新绑定后的旧结果不得覆盖新凭据，同账号仍受已有 429 限制。若上游已消费令牌而成功结果未能持久化，只能使用仍有效的旧访问令牌并重新授权。
 

@@ -18,6 +18,7 @@ const feedback = new Map()
 // This is deliberately not the operator switch, which must not be flipped by
 // a transient 401/429/5xx. The hold expires on its own.
 const holds = new Map()
+const siwcFeedback = new Map()
 let roundRobinCursor = 0
 
 function slotOf(id) {
@@ -87,7 +88,67 @@ export function holdOpenAIAccount(id, { until, reason = 'upstream_error', now = 
 }
 
 export function clearOpenAIAccountHold(id) {
-  holds.delete(String(id || ''))
+  // Native OAuth recovery must not discard an active SIWC quota window.
+  const key = String(id || '')
+  if (holds.get(key)?.reason !== 'siwc_rate_limited') holds.delete(key)
+}
+
+// Each dispatch gets a position before I/O. A replaced state object is an
+// explicit reset, even if the same binding is subsequently enabled again.
+export function resetSiwcFeedback(id) {
+  siwcFeedback.delete(id)
+  if (holds.get(id)?.reason === 'siwc_rate_limited') holds.delete(id)
+}
+
+export function beginSiwcFeedback(id, model, now = Date.now()) {
+  let state = siwcFeedback.get(id)
+  if (!state) {
+    state = { sequence: 0, success: 0, limit: 0, until: 0, models: new Map() }
+    siwcFeedback.set(id, state)
+  }
+  for (const [name, entry] of state.models) {
+    if (!entry.active && entry.until <= now) state.models.delete(name)
+  }
+  let entry = state.models.get(model)
+  if (!entry) {
+    entry = { sequence: 0, until: 0, active: 0 }
+    state.models.set(model, entry)
+  }
+  entry.active++
+  return { id, state, entry, sequence: ++state.sequence, started: now }
+}
+
+export function siwcModelCooldown(id, model, now = Date.now()) {
+  const until = siwcFeedback.get(id)?.models.get(model)?.until
+  return until > now ? until : null
+}
+
+export function finishSiwcFeedback(attempt, result, current, now = Date.now()) {
+  const { id, state, entry, sequence, started } = attempt
+  entry.active--
+  if (!current || siwcFeedback.get(id) !== state) return false
+  if (result.status === 401 || result.status === 403) return true
+  const limit = result.cooldown
+  const accountLimit = limit?.scope === 'account'
+  if (sequence < state.limit || (!result.ok && sequence < (accountLimit ? state.success : entry.sequence))) return false
+  // Do not reopen an expired window with a delayed response. Concurrent
+  // limits may extend a live window; a success can never shorten it.
+  if (started < state.until && (!accountLimit || now >= state.until || limit.until <= state.until)) return false
+  if (!accountLimit && started < entry.until && (!limit || now >= entry.until || limit.until <= entry.until)) return false
+  if (result.ok && result.terminalState === 'verified') {
+    state.success = Math.max(state.success, sequence)
+    entry.sequence = Math.max(entry.sequence, sequence)
+  } else if (limit) {
+    if (accountLimit) {
+      state.limit = sequence
+      state.until = Math.max(state.until, limit.until)
+      holdOpenAIAccount(id, { reason: 'siwc_rate_limited', until: state.until, now })
+    } else {
+      entry.sequence = sequence
+      entry.until = Math.max(entry.until, limit.until)
+    }
+  }
+  return true
 }
 
 export function readOpenAICursor() {
@@ -195,7 +256,7 @@ export function waitForOpenAICapacity({ deadline, signal = null, accounts = null
 export function reportOpenAIAttempt(id, kind, firstOutputMs = null, now = Date.now()) {
   const key = String(id || '')
   if (!key) return
-  if (kind === 'succeeded' && holds.get(key)?.reason !== 'rate_limited') holds.delete(key)
+  if (kind === 'succeeded' && !['rate_limited', 'siwc_rate_limited'].includes(holds.get(key)?.reason)) holds.delete(key)
   const entry = feedback.get(key) || { value: 0, updatedAt: null, latency: null }
   const sample = kind === 'succeeded' ? 0 : 1
   const alpha = kind === 'capacity_rejected' ? CAPACITY_ALPHA : FAILURE_ALPHA
@@ -210,6 +271,7 @@ export function reportOpenAIAttempt(id, kind, firstOutputMs = null, now = Date.n
 }
 
 export function resetOpenAIAccountRuntime() {
+  siwcFeedback.clear()
   slots.clear()
   feedback.clear()
   holds.clear()

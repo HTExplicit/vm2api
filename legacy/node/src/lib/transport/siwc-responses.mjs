@@ -1,4 +1,5 @@
 import { raceWithSignal } from '../core/abortable.mjs'
+import { retryAfterSeconds } from '../core/errors.mjs'
 import { recordCompletedResponseItem, mergeCompletedResponseItems, responsesFailedEvent } from '../protocol/codex-convert.mjs'
 import { sameSiwcOwner, siwcCatalogSupportsTier, siwcModelAvailable, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
 import { codexReasoning, effortDenied, persistentCapability, persistentCatalogEntry, persistentError } from '../protocol/codex-persistent.mjs'
@@ -43,7 +44,6 @@ const OMIT_FIELDS = [
 const EVENT_STATUS = {
   previous_response_not_found: 400,
   server_is_overloaded: 503,
-  subscription_sharing_usage_limit_exceeded: 429,
   subscription_sharing_usage_unavailable: 503,
   subscription_sharing_user_unavailable: 503,
   subscription_sharing_invalid_user: 401,
@@ -136,7 +136,14 @@ function prepareSiwcBody(body, outboundSessionId) {
   if (Array.isArray(next.input)) {
     // SIWC accepts reasoning effort at the request level.
     const { update } = codexReasoning(next)
-    if (update) next.reasoning = { ...next.reasoning, effort: update }
+    if (update) {
+      next.reasoning = { ...next.reasoning, effort: update }
+      if (next.reasoning.experimental?.persistent) {
+        const { persistent, ...others } = next.reasoning.experimental
+        if (Object.keys(others).length) next.reasoning.experimental = others
+        else delete next.reasoning.experimental
+      }
+    }
     next.input = next.input
       .filter((item) => item?.type !== 'configuration_update')
       .map((item) => {
@@ -176,15 +183,70 @@ function failure(status, code, message, extras = {}) {
 
 function eventFailure(event) {
   if (event.type !== 'response.failed' && event.type !== 'response.error' && event.type !== 'error') return null
-  return event.response?.error || event.error || event
+  return event.response?.error || event.error || event.body?.error || event
 }
 
-function failureStatus(error, event) {
-  for (const value of [error.status_code, error.status, event.status_code, event.status]) {
+const LIMIT_CODES = new Set([
+  'usage_limit_reached', 'subscription_sharing_usage_limit_exceeded', 'model_cooldown',
+  'rate_limit_exceeded', 'rate_limit_error', 'insufficient_quota', 'credit_balance_exhausted',
+])
+
+function failureStatus(error, event, httpStatus) {
+  for (const value of [httpStatus, error.status_code, error.status, event.status_code, event.status]) {
     const status = Number(value)
     if (Number.isInteger(status) && status >= 400 && status < 600) return status
   }
   return Object.hasOwn(EVENT_STATUS, error.code) ? EVENT_STATUS[error.code] : 502
+}
+
+// Only upstream error objects are eligible. Text, local admission errors and
+// successful event envelopes must never put an account into cooldown.
+export function siwcFailureInfo(event, headers, httpStatus, now = Date.now()) {
+  const error = event.response?.error || event.error || event.body?.error || event
+  const rawStatus = failureStatus(error, event, httpStatus)
+  const limit = [error.code, event.code, error.type, error.error_type, event.error_type, event.type]
+    .map((field) => typeof field === 'string' ? field.trim().toLowerCase() : '')
+    .find((code) => LIMIT_CODES.has(code))
+  const responseHeaders = [headers, event.headers, error.headers, event.response?.headers]
+  let hint
+  let seconds
+  for (const source of responseHeaders) {
+    hint = source?.['retry-after'] ?? source?.['Retry-After']
+    seconds = retryAfterSeconds(hint, now)
+    if (seconds != null && Number.isSafeInteger(now + seconds * 1000)) break
+    seconds = null
+  }
+  if (seconds != null) headers['retry-after'] = String(hint)
+  // An explicit authentication rejection must still invalidate the active grant.
+  if (rawStatus !== 429 && (!limit || rawStatus === 401 || rawStatus === 403)) {
+    return { status: rawStatus, code: error.code || 'siwc_upstream_error' }
+  }
+  let source = 'retry-after'
+  if (seconds == null) {
+    for (const key of ['resets_at', 'resets_in_seconds']) {
+      for (const item of [error, event, event.response, event.body]) {
+        const value = item?.[key]
+        if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+(\.\d+)?$/.test(value))) continue
+        const delay = Math.ceil(Number(value) - (key === 'resets_at' ? now / 1000 : 0))
+        if (delay > 0 && Number.isSafeInteger(now + delay * 1000)) {
+          seconds = delay
+          source = key
+          break
+        }
+      }
+      if (seconds != null) break
+    }
+    if (seconds == null) {
+      seconds = 60
+      source = 'default'
+    }
+    headers['retry-after'] = String(seconds)
+  }
+  const code = limit || error.code || 'rate_limit_exceeded'
+  return {
+    status: 429, code,
+    cooldown: { scope: code === 'model_cooldown' ? 'model' : 'account', source, seconds, until: now + seconds * 1000 },
+  }
 }
 
 // Token renewal and catalog fetches are shared by callers. A disconnected caller
@@ -218,11 +280,11 @@ function createEventReader({ collaboration, timing, armIdle, headers, rejectAcce
     if (turn.firstOutputTextAt == null && hasOutputText(event)) turn.firstOutputTextAt = receivedAt
     const error = eventFailure(event)
     if (error) {
-      const status = failureStatus(error, event)
-      const advice = event.headers ?? error.headers
-      const hint = headers['retry-after'] ?? advice?.['retry-after'] ?? advice?.['Retry-After']
-      if (hint != null) headers['retry-after'] = String(hint)
-      turn.terminal = failure(status, error.code || 'siwc_upstream_error', error.message || 'SIWC 响应失败。', {
+      const { status, code, cooldown } = siwcFailureInfo(event, headers)
+      const hint = headers['retry-after']
+      turn.terminal = failure(status, code, error.message || 'SIWC 响应失败。', {
+        cooldown,
+        ...(cooldown && { originalEventStatus: error.status_code ?? error.status ?? event.status_code ?? event.status }),
         committed: turn.committed,
         responseErrorStatus: status,
         upstreamErrorEventType: event.type,
@@ -233,14 +295,14 @@ function createEventReader({ collaboration, timing, armIdle, headers, rejectAcce
       if (turn.committed) {
         const detail = event.response?.error || event.error || turn.terminal.body.error
         const addHint = hint != null && !detail.headers?.['retry-after'] && !detail.headers?.['Retry-After']
-        if (event.type === 'response.failed' && event.response?.error && !addHint) {
+        if (event.type === 'response.failed' && event.response?.error && !addHint && !cooldown) {
           await onEvent(line)
         } else {
           const wireError = addHint
             ? { ...detail, headers: { ...detail.headers, 'retry-after': String(hint) } }
             : detail
           const failed = responsesFailedEvent(
-            wireError,
+            cooldown ? { ...wireError, code, status_code: status } : wireError,
             turn.responseId,
             event.sequence_number ?? turn.nextSequence,
             event.response,
@@ -324,6 +386,7 @@ export async function streamSiwcResponses({
   redactionSession,
   onEvent,
   onUpstreamRequest,
+  onDispatch,
   excludedSiwcOwners,
   reserveHistoryRetry,
   persistentGroupId,
@@ -421,9 +484,10 @@ export async function streamSiwcResponses({
     }
     checkBinding()
     if (excludedSiwcOwners?.some((owner) => sameSiwcOwner(owner, used.owner))) {
-      return failure(503, 'siwc_mode_changed', '该槽位当前绑定的是本轮已过载的 SIWC 账号。')
+      return failure(503, 'siwc_mode_changed', '该槽位当前绑定的 SIWC 账号本轮已过载或限流。')
     }
     const cacheKey = outgoing.prompt_cache_key
+    onDispatch?.(used.owner)
     const sessionHeaders =
       typeof cacheKey === 'string' && /^[\x21-\x7e]+$/.test(cacheKey)
         ? { session_id: cacheKey, 'x-client-request-id': cacheKey }
@@ -443,13 +507,21 @@ export async function streamSiwcResponses({
       upstreamHttpStatus = status
       if (status === 401) await siwc.rejectAccess(vmId, used)
       const payload = redaction && raw ? await restoreJsonValue(raw, redaction) : raw
-      const error = payload?.error
+      const error = payload?.error || payload?.response?.error || payload?.body?.error
+      const info = siwcFailureInfo(payload || {}, headers, status)
       const out = failure(
-        status,
-        error?.code || 'siwc_upstream_error',
+        info.status,
+        info.code,
         error?.message || payload?.detail || 'OpenAI 未接受 SIWC 请求。',
+        { cooldown: info.cooldown },
       )
-      if (error && typeof error === 'object') Object.assign(out.body.error, error)
+      if (error && typeof error === 'object') {
+        Object.assign(out.body.error, error, { code: info.code })
+        if (info.cooldown) {
+          if (Object.hasOwn(error, 'status')) out.body.error.status = info.status
+          if (Object.hasOwn(error, 'status_code')) out.body.error.status_code = info.status
+        }
+      }
       return result(out)
     }
     const startTurn = () => {

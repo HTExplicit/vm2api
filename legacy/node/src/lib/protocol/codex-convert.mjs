@@ -501,6 +501,10 @@ export function toCodexResponses(protocol, body, convert = {}, alias) {
   const normalized = fast.body
   if (protocol === 'openai.responses') {
     const reasoning = codexReasoning(normalized)
+    if (reasoning.sdkError) return {
+      ok: false, code: 'invalid_persistent_request', param: reasoning.sdkError,
+      message: '持续推理需要完整输入、24h 截止设置和托管 clock 工具，不能同时指定推理档位。',
+    }
     if (reasoning.invalid) return {
       ok: false, code: 'invalid_reasoning_effort', param: reasoning.invalid, message: '无效的推理档位。',
     }

@@ -11,8 +11,14 @@ export function codexReasoning(body) {
   let param = 'reasoning.effort'
   let invalid
   let unsupported
+  let sdk = false
+  let sdkSeen = false
+  let sdkError
+  let deadline
+  let deadlineField
   function apply(value, field) {
     if (value == null || (typeof value === 'string' && !value.trim())) return
+    sdk = false
     const level = typeof value === 'string' ? value.trim().toLowerCase() : ''
     const persistent = level === 'disabled' && field !== 'reasoning_effort'
     if (!CODEX_EFFORTS.includes(level) && !persistent && level !== 'off') {
@@ -22,21 +28,37 @@ export function codexReasoning(body) {
     effort = level === 'off' ? 'none' : level
     param = field
   }
+  function applyReasoning(reasoning, prefix) {
+    const setting = reasoning?.experimental?.persistent
+    if (setting === undefined) return apply(reasoning?.effort, prefix + 'reasoning.effort')
+    sdkSeen = sdk = true
+    param = prefix + 'reasoning.experimental.persistent'
+    if (setting?.deadline !== '24h') sdkError ??= param + '.deadline'
+    if (reasoning.effort != null) sdkError ??= prefix + 'reasoning.effort'
+    if (!prefix && body.reasoning_effort != null) sdkError ??= 'reasoning_effort'
+    effort = ''
+  }
   // The legacy alias can select an ordinary level only. A nonempty native
   // setting takes precedence, matching the outbound Responses conversion.
   apply(body?.reasoning_effort, 'reasoning_effort')
-  apply(body?.reasoning?.effort, 'reasoning.effort')
+  applyReasoning(body?.reasoning, '')
   if (body?.reasoning != null && (typeof body.reasoning !== 'object' || Array.isArray(body.reasoning))) invalid = 'reasoning'
   const input = body?.input
   if (Array.isArray(input)) {
     for (const [i, item] of input.entries()) {
+      if (item?.type === 'reasoning_deadline') {
+        deadline = item.deadline
+        deadlineField = 'input[' + i + '].deadline'
+      } else if (item?.role === 'assistant' && item.phase !== 'commentary') {
+        deadline = deadlineField = undefined
+      }
       if (item?.type !== 'configuration_update') continue
       const prefix = 'input[' + i + ']'
       const reasoning = item.reasoning
       if (reasoning != null && (typeof reasoning !== 'object' || Array.isArray(reasoning))) {
         invalid ??= prefix + '.reasoning'
       }
-      apply(reasoning?.effort, prefix + '.reasoning.effort')
+      applyReasoning(reasoning, prefix + '.')
       if (param.startsWith('input[')) update = effort
       // SIWC cannot express configuration items on the wire. Never drop a
       // second setting while folding an effort update.
@@ -47,8 +69,19 @@ export function codexReasoning(body) {
       if (field) unsupported ??= prefix + '.' + field
     }
   }
-  const persistent = effort === 'disabled'
-  return { effort, update, param, invalid, unsupported, persistent, requested: persistent ? 'persistent' : effort }
+  if (sdk && deadlineField && (typeof deadline !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$/.test(deadline) ||
+      !Number.isFinite(Date.parse(deadline)) || new Date(deadline).toISOString().slice(0, 19) !== deadline.slice(0, 19))) {
+    sdkError ??= deadlineField
+  }
+  if (sdk && (!Array.isArray(body.tools) || !body.tools.some((tool) => tool?.type === 'clock'))) sdkError ??= unsupported || 'tools'
+  if (sdk && body.previous_response_id) sdkError ??= 'previous_response_id'
+  if (sdk && body.generate !== false && !Array.isArray(input) && typeof input !== 'string') sdkError ??= 'input'
+  const persistent = sdk || effort === 'disabled'
+  return {
+    effort, update, param, invalid, unsupported, persistent, requested: persistent ? 'persistent' : effort,
+    ...(sdkSeen && { sdk, sdkSeen, sdkError, deadline: sdk && deadlineField ? Date.parse(deadline) : undefined }),
+  }
 }
 
 export function effectiveCodexEffort(body) {
