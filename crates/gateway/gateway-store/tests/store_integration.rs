@@ -285,6 +285,8 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 cache_creation_1h_tokens BIGINT,
                 requested_model TEXT,
                 upstream_model TEXT,
+                sent_model TEXT,
+                upstream_response_model TEXT,
                 model_mismatch INTEGER,
                 first_token_ms BIGINT,
                 first_byte_ms BIGINT,
@@ -1264,6 +1266,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
             request_id: format!("u-{i}"),
             reasoning_effort: Some("ultra".to_owned()),
             actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
+            sent_model: (i == 0).then(|| "gpt-image-2.6-sunburst".to_owned()),
+            upstream_response_model: (i == 0).then(|| "gpt-image-2-codex".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1285,6 +1289,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
             request_id: format!("u-{i}"),
             reasoning_effort: Some("ultra".to_owned()),
             actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
+            sent_model: (i == 0).then(|| "gpt-image-2.6-sunburst".to_owned()),
+            upstream_response_model: (i == 0).then(|| "gpt-image-2-codex".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1325,12 +1331,14 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         let client = pg.pool.get().await.unwrap();
         let rows = client
             .query(
-                "SELECT reasoning_effort, actual_reasoning_effort FROM usage_logs ORDER BY id",
+                "SELECT reasoning_effort, actual_reasoning_effort, sent_model, upstream_response_model FROM usage_logs ORDER BY id",
                 &[],
             )
             .await
             .unwrap();
         assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].get::<_, String>(2), "gpt-image-2.6-sunburst");
+        assert_eq!(rows[0].get::<_, String>(3), "gpt-image-2-codex");
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("ultra"));
             assert_eq!(

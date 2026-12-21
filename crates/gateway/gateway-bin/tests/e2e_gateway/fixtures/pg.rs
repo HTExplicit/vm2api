@@ -254,6 +254,8 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
                 cache_creation_1h_tokens BIGINT,
                 requested_model TEXT,
                 upstream_model TEXT,
+                sent_model TEXT,
+                upstream_response_model TEXT,
                 model_mismatch INTEGER,
                 first_token_ms BIGINT,
                 first_byte_ms BIGINT,

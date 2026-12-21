@@ -375,6 +375,8 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
                 cache_creation_1h_tokens BIGINT,
                 requested_model TEXT,
                 upstream_model TEXT,
+                sent_model TEXT,
+                upstream_response_model TEXT,
                 model_mismatch INTEGER,
                 first_token_ms BIGINT,
                 first_byte_ms BIGINT,

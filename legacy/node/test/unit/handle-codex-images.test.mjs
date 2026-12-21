@@ -18,7 +18,7 @@ import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const REPO_ROOT = path.resolve(__dirname, '../..')
+const REPO_ROOT = path.resolve(__dirname, '../../../..')
 
 function resolveSchedulerBin() {
   for (const candidate of [
