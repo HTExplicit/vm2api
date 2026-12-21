@@ -1437,6 +1437,40 @@ test('SIWC handles a late failure after recovery and a late success after quota 
   }
 })
 
+test('SIWC ignores a late quota rejection across rebind and disable/enable without dropping an existing same-owner hold', async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  for (const rebind of [true, false]) {
+    const started = Promise.withResolvers()
+    const finish = Promise.withResolvers()
+    const releases = []
+    const schedulerRuntime = createMockSchedulerRuntime({ projectRoot: f.root, onRelease: ({ payload }) => releases.push(payload) })
+    f.setInference(async () => {
+      started.resolve()
+      await finish.promise
+      return sse([{ type: 'error', status: 429, error: { code: 'usage_limit_reached', resets_in_seconds: 300 } }])
+    })
+    const pending = infer(f, 'openai.responses', { input: 'prior request', stream: false }, { schedulerRuntime })
+    await started.promise
+    try {
+      if (rebind) await f.bind()
+      else {
+        await f.siwc.setEnabled(f.vm.id, false)
+        await f.siwc.setEnabled(f.vm.id, true)
+      }
+    } finally { finish.resolve() }
+    const result = await pending
+    assert.equal(result.status, 429)
+    assert.equal(result.logBag.failure_diagnostics.staleFeedback, true)
+    assert.equal(releases.at(-1).outcome, 'aborted')
+    assert.equal(openAIAccountHold(f.vm.id), null)
+  }
+  const until = Date.now() + 120000
+  holdOpenAIAccount(f.vm.id, { reason: 'siwc_rate_limited', until })
+  await f.bind()
+  assert.equal(openAIAccountHold(f.vm.id).until, until)
+})
+
 test('SIWC SDK Persistent requires a verified catalog and passes the hosted clock through unchanged', async (t) => {
   const f = fixture(t)
   await f.bind()
