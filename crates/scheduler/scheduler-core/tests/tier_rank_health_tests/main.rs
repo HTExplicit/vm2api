@@ -1,4 +1,5 @@
 mod anti_avalanche;
+mod codex_overload;
 mod cooldown_sink_and_probe_one;
 mod fixtures;
 mod gemini_pool_and_quota;

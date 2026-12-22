@@ -1,5 +1,6 @@
 import { raceWithSignal } from '../core/abortable.mjs'
 import { retryAfterSeconds } from '../core/errors.mjs'
+import { codexLimitCode, codexOverloadCode } from '../protocol/codex-overload-attempt.mjs'
 import { recordCompletedResponseItem, mergeCompletedResponseItems, responsesFailedEvent } from '../protocol/codex-convert.mjs'
 import { sameSiwcOwner, siwcCatalogSupportsTier, siwcModelAvailable, siwcSpeedError } from '../vm/codex-siwc-store.mjs'
 import { codexReasoning, effortDenied, persistentCapability, persistentCatalogEntry, persistentError } from '../protocol/codex-persistent.mjs'
@@ -186,11 +187,6 @@ function eventFailure(event) {
   return event.response?.error || event.error || event.body?.error || event
 }
 
-const LIMIT_CODES = new Set([
-  'usage_limit_reached', 'subscription_sharing_usage_limit_exceeded', 'model_cooldown',
-  'rate_limit_exceeded', 'rate_limit_error', 'insufficient_quota', 'credit_balance_exhausted',
-])
-
 function failureStatus(error, event, httpStatus) {
   for (const value of [httpStatus, error.status_code, error.status, event.status_code, event.status]) {
     const status = Number(value)
@@ -204,9 +200,8 @@ function failureStatus(error, event, httpStatus) {
 export function siwcFailureInfo(event, headers, httpStatus, now = Date.now()) {
   const error = event.response?.error || event.error || event.body?.error || event
   const rawStatus = failureStatus(error, event, httpStatus)
-  const limit = [error.code, event.code, error.type, error.error_type, event.error_type, event.type]
-    .map((field) => typeof field === 'string' ? field.trim().toLowerCase() : '')
-    .find((code) => LIMIT_CODES.has(code))
+  const fields = [error.code, event.code, error.type, error.error_type, event.error_type, event.type]
+  const limit = codexLimitCode(fields)
   const responseHeaders = [headers, event.headers, error.headers, event.response?.headers]
   let hint
   let seconds
@@ -217,6 +212,11 @@ export function siwcFailureInfo(event, headers, httpStatus, now = Date.now()) {
     seconds = null
   }
   if (seconds != null) headers['retry-after'] = String(hint)
+  const overload = !limit && codexOverloadCode(rawStatus, ...fields)
+  if (overload) {
+    const explicit = httpStatus ?? error.status_code ?? error.status ?? event.status_code ?? event.status
+    return { status: explicit == null ? 503 : rawStatus, code: overload }
+  }
   // An explicit authentication rejection must still invalidate the active grant.
   if (rawStatus !== 429 && (!limit || rawStatus === 401 || rawStatus === 403)) {
     return { status: rawStatus, code: error.code || 'siwc_upstream_error' }
@@ -295,14 +295,16 @@ function createEventReader({ collaboration, timing, armIdle, headers, rejectAcce
       if (turn.committed) {
         const detail = event.response?.error || event.error || turn.terminal.body.error
         const addHint = hint != null && !detail.headers?.['retry-after'] && !detail.headers?.['Retry-After']
-        if (event.type === 'response.failed' && event.response?.error && !addHint && !cooldown) {
+        const overload = !cooldown && codexOverloadCode(status, code)
+        if (event.type === 'response.failed' && event.response?.error && !addHint && !cooldown &&
+            (!overload || detail.code === code)) {
           await onEvent(line)
         } else {
           const wireError = addHint
             ? { ...detail, headers: { ...detail.headers, 'retry-after': String(hint) } }
             : detail
           const failed = responsesFailedEvent(
-            cooldown ? { ...wireError, code, status_code: status } : wireError,
+            cooldown ? { ...wireError, code, status_code: status } : overload ? { ...wireError, code } : wireError,
             turn.responseId,
             event.sequence_number ?? turn.nextSequence,
             event.response,

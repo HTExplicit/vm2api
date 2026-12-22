@@ -1373,6 +1373,30 @@ test('SIWC search respects the scheduler, slot model allowlist, and key and owne
   assert.equal((await searchOnSlot(f, { pin: f.vm.id })).payload.error.code, 'vm_stopped')
 })
 
+test('Codex overload ranking needs provider evidence and cannot override an unrelated failure', async () => {
+  const { codexUpstreamOverload } = await import('../../src/lib/protocol/codex-overload-attempt.mjs')
+  const { codexFailureHold } = await import('../../src/lib/protocol/handle-codex.mjs')
+  const failure = (status, error) => ({ status, ok: false, body: { error }, headers: { 'retry-after': '90' } })
+  const overload = failure(503, { code: 'server_is_overloaded' })
+  for (const result of [
+    failure(503, { message: 'server_is_overloaded' }),
+    failure(503, { code: 'runtime_queue_full', type: 'overloaded_error' }),
+    failure(429, { code: 'usage_limit_reached', type: 'overloaded_error' }),
+    failure(429, { code: 'model_cooldown' }),
+    failure(401, { code: 'overloaded' }),
+    { ...overload, admissionBlocked: true },
+    { ...overload, transportError: true },
+    { ...overload, terminalState: 'cancelled' },
+  ]) assert.equal(codexUpstreamOverload(result), null)
+  assert.equal(codexFailureHold(overload), null)
+  assert.equal(codexFailureHold(failure(529, {})), null)
+  assert.equal(codexFailureHold(failure(503, { code: 'server_error' }), 1000).until, 31000)
+  assert.equal(codexFailureHold(failure(429, { code: 'rate_limit_exceeded' }), 1000).until, 91000)
+  const wrapped = { ...failure(502, { code: 'upstream_status' }), upstreamError: { upstream_code: 'provider_overloaded' } }
+  assert.equal(codexUpstreamOverload(wrapped), 'provider_overloaded')
+  assert.equal(codexFailureHold(wrapped), null)
+})
+
 test('SIWC quota errors normalize HTTP and stream shapes while preserving the original status', async (t) => {
   const f = fixture(t)
   await f.bind()
@@ -2356,6 +2380,14 @@ test('a committed overload directs an HTTP retry to a different SIWC account onl
   const busyAgain = await runtime.acquireNode({ nodeTypes: ['codex_vm'], pinNodeKey: 'codex_vm:c-siwc', model })
   assert.equal((await post('another-session')).error.code, 'server_is_overloaded')
   assert.equal(seen.length, 5)
+  // The backup is busy, but an independent turn can still reach the original slot.
+  body.input = 'different turn'
+  f.setInference((_wire, id) => {
+    seen.push(id)
+    return sse([completion('original-slot')])
+  })
+  assert.equal((await post('another-session')).at(-1).response.id, 'original-slot')
+  assert.equal(seen.at(-1), f.vm.id)
   await runtime.releaseLease(busyAgain.lease_id, { outcome: 'ok' })
 })
 
@@ -2398,6 +2430,81 @@ test('successive client retries share the switch budget and exclude every overlo
   } finally { socket.terminate() }
 })
 
+test('Rust keeps a lone GPT slot selectable through 20 overloads on either credential', {
+  skip: !process.env.KIN_SCHEDULER_BIN, timeout: 30000,
+}, async (t) => {
+  for (const siwc of [true, false]) {
+    const f = fixture(t)
+    if (siwc) await f.bind()
+    const rt = rustScheduler(f)
+    try {
+      await rt.start({ waitMs: 5000, startLoops: false })
+      const headers = { 'retry-after': '120' }
+      let calls = 0
+      for (let i = 0; i < 20; i++) {
+        const [status, error] = [
+          [503, { code: 'server_is_overloaded' }],
+          [503, { type: 'overloaded_error' }],
+          [529, { message: 'busy' }],
+          [429, { code: 'provider_overloaded' }],
+          [503, { code: 'overloaded' }],
+        ][i % 5]
+        f.setInference(() => {
+          calls++
+          return new Response(JSON.stringify({ error }), { status, headers })
+        })
+        const out = await infer(f, 'openai.responses', { input: 'turn-' + i, stream: false }, {
+          pin: null, schedulerRuntime: rt,
+          native: async () => {
+            assert.equal(siwc, false)
+            calls++
+            return { ok: false, status, body: { error }, headers, upstreamSent: '1' }
+          },
+        })
+        assert.equal(calls, i + 1, JSON.stringify([siwc, i, out.payload?.error]))
+        assert.equal(out.status, status)
+        assert.equal(openAIAccountHold(f.vm.id), null)
+        assert.equal(out.headers['retry-after'], '120')
+      }
+      const snap = await rt.fetchLiveSnapshot({ force: true, allowStale: false })
+      const live = snap.nodes.find((node) => node.node_id === f.vm.id)
+      assert.ok(live.sink_seq > 0)
+      assert.equal(live.active_model_cooldowns, 0)
+      assert.equal(live.consecutive_failures, 0)
+      f.setInference(() => sse([completion()]))
+      const recovered = await infer(f, 'openai.responses', { input: 'healthy', stream: false }, {
+        schedulerRuntime: rt,
+        native: async () => ({ ok: true, status: 200, body: completion().response }),
+      })
+      assert.equal(recovered.status, 200)
+      const cleared = await rt.fetchLiveSnapshot({ force: true, allowStale: false })
+      assert.equal(cleared.nodes.find((node) => node.node_id === f.vm.id).sink_seq, 0)
+    } finally { await rt.shutdown({ drain: false, stopProcess: true }) }
+  }
+})
+
+test('SIWC committed overload cannot exclude the only slot on a new turn in the same session', { timeout: 8000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const host = await listenGateway(t, f)
+  let calls = 0
+  f.setInference(() => ++calls === 1 ? sse([
+    { type: 'response.output_text.delta', delta: 'partial' },
+    { type: 'response.failed', response: { error: { type: 'overloaded_error', message: 'busy' } } },
+  ], { 'retry-after': '90' }) : sse([completion('recovered')]))
+  const socket = new WebSocket('ws://' + host + '/v1/responses', { headers: { 'x-session-id': 'two-turns' } })
+  try {
+    await once(socket, 'open')
+    const first = await wsTurn(socket, { model, input: 'original' })
+    assert.deepEqual(first.map((e) => e.type), ['response.output_text.delta', 'response.failed'])
+    assert.equal(first.at(-1).response.error.headers['retry-after'], '90')
+    assert.equal(calls, 1)
+    const next = await wsTurn(socket, { model, input: 'new turn' })
+    assert.equal(next.at(-1).response?.id, 'recovered')
+    assert.equal(calls, 2)
+  } finally { socket.terminate() }
+})
+
 test('Rust moves a committed SIWC session to an entitled backup on a WebSocket reconnect', {
   skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
 }, async (t) => {
@@ -2432,8 +2539,12 @@ test('Rust moves a committed SIWC session to an entitled backup on a WebSocket r
     const frame = JSON.parse((await first.text()).trimEnd().split('\n').at(-1).slice(6))
     assert.equal(frame.type, 'response.failed')
     assert.equal(frame.response.error.headers['retry-after'], '1')
-    // The failed account is selectable again. The retry must still exclude it.
-    await rt.unrestNode('codex_vm:' + f.vm.id)
+    // The original slot stays eligible without an administrative reset.
+    const snapshot = await rt.fetchLiveSnapshot({ force: true, allowStale: false })
+    const original = snapshot.nodes.find((node) => node.node_id === f.vm.id)
+    assert.ok(original.sink_seq > 0)
+    assert.equal(original.active_model_cooldowns, 0)
+    assert.equal(original.consecutive_failures, 0)
     socket = new WebSocket('ws://' + host + '/v1/responses', { headers })
     await once(socket, 'open')
     for (let turn = 0; turn < 2; turn++) {

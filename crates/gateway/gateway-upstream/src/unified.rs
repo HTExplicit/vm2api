@@ -3099,9 +3099,14 @@ impl FailoverRunner {
                         } else {
                             class.error_class
                         };
+                    let overload_code = (target_channel == TargetChannel::CodexOAuth)
+                        .then(|| codex_overload::http_code(&err_bytes))
+                        .flatten();
                     let pending = PendingAttemptFailure {
                         scheduler_signature: if audio_unsupported {
                             Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
+                        } else if let Some(code) = overload_code {
+                            Some(code.into())
                         } else {
                             account_model_unsupported.then(|| {
                                 scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.into()
@@ -3145,7 +3150,7 @@ impl FailoverRunner {
                         upstream_body,
                     );
                     attempt_log.overload =
-                        codex_receipt.and_then(|receipt| receipt.http_error(&err_bytes));
+                        codex_receipt.and_then(|receipt| receipt.error(overload_code?));
                     let mut resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,

@@ -71,6 +71,8 @@ HTTP 和 WebSocket 使用最后一条非空 `configuration_update.reasoning.effo
 
 ### SIWC 续期与恢复
 
+GPT 槽位（含 SIWC 和原生 Codex OAuth）收到明确的上游过载码 `server_is_overloaded`、`overloaded`、`overloaded_error`、`provider_overloaded` 或上游 HTTP 529 时，仅降低同一优先级内的排序。槽位仍可立即接单，成功后恢复排序，最后一次过载满 5 分钟也会恢复。过载不累计熔断次数，不创建账号或模型冷却。上游 `Retry-After` 仍可提示客户端。SIWC 已输出后不自动重发，同一请求重连时可换至合格的备用账号，新输入不继承上一轮的排除列表。真实限流、额度耗尽、认证失败和普通 503 仍按原策略处理。
+
 SIWC 在 HTTP、SSE 和 WebSocket 上将上游明确返回的额度耗尽和模型冷却归类为 429。已开始输出时以流内错误结束。优先使用有效的 `Retry-After`，其次读取 `resets_at`（Unix 秒）和 `resets_in_seconds`，均缺失时等待 60 秒。`model_cooldown` 只限制当前模型，账号额度耗尽限制整个槽位。日志的 `failure_diagnostics.cooldown` 记录范围、时间来源和换号结果，`staleFeedback` 标记未用于调度的过期反馈。
 
 运行中的槽位即使切回普通 Codex 也会保留已绑定授权的续期。停机、禁用和控制面交接时停止发起新续期。相同客户端与刷新令牌共享换票结果。控制面在请求前写入独占记录，成功后将加密结果保存到 `vms/.siwc-renewals/`，再原子更新匹配的槽位。保存失败只重试本地写入。重启后按记录恢复，重新绑定后的旧结果不得覆盖新凭据，同账号仍受已有 429 限制。若上游已消费令牌而成功结果未能持久化，只能使用仍有效的旧访问令牌并重新授权。
