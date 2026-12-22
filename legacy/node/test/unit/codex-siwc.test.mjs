@@ -5785,6 +5785,138 @@ test('key speed uses credential-bound OAuth tiers for regular and persistent req
   assert.equal(seen.at(-1).reasoning.effort, 'disabled')
 })
 
+test('GPT-6.3 Astra Persistent sends priority on both SIWC WebSocket turns and records the separate echo', { timeout: 10000 }, async (t) => {
+  const astra = 'gpt-6.3-astra'
+  const f = fixture(t, {}, { catalogModel: astra })
+  f.setCatalog(() => jsonResponse({ models: [{ ...persistentModel(astra), service_tiers: [{ id: 'priority', name: 'Fast' }] }] }))
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_, i) => {
+    const end = completion('resp_astra_fast_' + i)
+    Object.assign(end.response, { model: astra, service_tier: 'default' })
+    return [end]
+  })
+  const logs = []
+  const client = await wireClient(await listenGateway(t, f, {
+    logs, upstreamTransport: 'prefer_websocket',
+    managedKey: { id: 'ws-astra', openai_speed_policy: fastestPolicy },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+  }))
+  try {
+    const first = (await wsTurn(client, { model: astra, input: 'start', reasoning: { effort: 'disabled' } })).at(-1)
+    assert.equal(first.type, 'response.completed', JSON.stringify(first))
+    const next = (await wsTurn(client, { model: astra, previous_response_id: first.response.id, input: 'continue' })).at(-1)
+    assert.equal(next.type, 'response.completed', JSON.stringify(next))
+    assert.deepEqual(upstream.requests.map(({ wire }) => [wire.model, wire.service_tier, wire.reasoning?.effort]),
+      [[astra, 'priority', 'disabled'], [astra, 'priority', 'disabled']])
+    assert.equal(upstream.requests[1].wire.previous_response_id, first.response.id)
+    assert.equal(logs.length, 2)
+    for (const log of logs) {
+      assert.equal(log.reasoning_effort, 'persistent')
+      assert.equal(log.openai_speed_trace.sent, 'priority')
+      assert.equal(log.completed_billing_tier, 'default')
+      assert.equal(log.subscription_billing_tier, 'fast')
+      assert.equal(log.subscription_allowance_multiplier, 2)
+    }
+  } finally { client.terminate() }
+})
+
+test('oversized SIWC history keeps the live parent for 100 Fast tool turns without retaining a partial replay', { timeout: 60000 }, async (t) => {
+  const astra = 'gpt-6.3-astra'
+  const f = fixture(t, {}, { catalogModel: astra })
+  f.setCatalog(() => jsonResponse({ models: [{ ...persistentModel(astra), service_tiers: [{ id: 'priority', name: 'Fast' }] }] }))
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_, i) => {
+    const end = completion('resp_large_' + i)
+    end.response.model = astra
+    end.response.output = [{ type: 'function_call', name: 'read', arguments: '{}', call_id: 'fc_' + i }]
+    return [end]
+  })
+  const logs = []
+  const key = { id: 'large-fast', openai_speed_policy: fastestPolicy }
+  const host = await listenGateway(t, f, {
+    logs, upstreamTransport: 'prefer_websocket', maxBodyBytes: 16 * 1024 * 1024, managedKey: key,
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+  })
+  const client = await wireClient(host)
+  const other = await wireClient(host)
+  const base = { model: astra, prompt_cache_key: 'stable' }
+  const follow = (i) => ({ ...base, previous_response_id: 'resp_large_' + i,
+    input: [{ type: 'function_call_output', call_id: 'fc_' + i, output: 'ok' }] })
+  try {
+    const first = await wsTurn(client, {
+      ...base, reasoning: { effort: 'high' }, tools: [{ type: 'function', name: 'read', parameters: { type: 'object' } }],
+      input: [{ type: 'configuration_update', reasoning: { effort: 'disabled' } },
+        { type: 'message', role: 'user', content: 'a'.repeat(9 * 1024 * 1024) }],
+    })
+    assert.equal(first.at(-1).type, 'response.completed')
+    assert.equal((await wsTurn(other, follow(1)))[0].error.code, 'previous_response_not_found')
+    for (let i = 1; i <= 100; ++i) {
+      const body = follow(i)
+      const terminal = (await wsTurn(client, body)).at(-1)
+      assert.equal(terminal.type, 'response.completed', JSON.stringify(terminal))
+      const { wire } = upstream.requests.at(-1)
+      assert.equal(wire.previous_response_id, body.previous_response_id)
+      assert.deepEqual(wire.input, body.input)
+      assert.equal(wire.service_tier, 'priority')
+      assert.equal(wire.reasoning.effort, 'disabled')
+      const transport = logs.at(-1).failure_diagnostics.transport
+      assert.equal(transport.snapshotExceeded, true)
+      assert.equal(transport.inputMode, 'incremental')
+      assert.equal(transport.connectionReused, true)
+      assert.ok(transport.inputBytes < 128)
+    }
+    assert.equal((await wsTurn(client, follow(100)))[0].error.code, 'previous_response_not_found')
+    assert.equal((await wsTurn(client, { ...follow(101), stream_id: 'other' }))[0].error.code, 'previous_response_not_found')
+    key.id = 'other-key'
+    assert.equal((await wsTurn(client, follow(101)))[0].error.code, 'previous_response_not_found')
+    key.id = 'large-fast'
+    const saved = f.siwc.read(f.vm.id)
+    writeCodexSiwc(f.root, f.vm.id, { ...saved, access_token: 'rotated-access' })
+    assert.equal((await wsTurn(client, follow(101)))[0].error.code, 'previous_response_not_found')
+    assert.equal(upstream.upgrades.length, 1)
+    assert.equal(upstream.requests.length, 101)
+  } finally { client.terminate(); other.terminate() }
+})
+
+test('the rolling SIWC prefix survives a live-only turn and never drops a revised transcript', { timeout: 30000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_, i) => [completion('large_prefix_' + i)])
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', maxBodyBytes: 16 * 1024 * 1024 }))
+  const user = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+  try {
+    const big = user('z'.repeat(9 * 1024 * 1024))
+    const first = (await wsTurn(client, { model, input: [big] })).at(-1).response
+    const delta = user('continue')
+    const second = (await wsTurn(client, { model, previous_response_id: first.id, input: [delta] })).at(-1).response
+    const full = [big, ...first.output, delta, ...second.output, user('next')]
+    const third = (await wsTurn(client, { model, input: full })).at(-1).response
+    assert.equal(upstream.requests[2].wire.previous_response_id, second.id)
+    assert.deepEqual(upstream.requests[2].wire.input, [user('next')])
+    const revised = [user('revision'), ...full.slice(1), ...third.output, user('last')]
+    await wsTurn(client, { model, input: revised })
+    assert.equal(upstream.requests[3].wire.previous_response_id, undefined)
+    assert.deepEqual(upstream.requests[3].wire.input, revised)
+    assert.equal(upstream.upgrades.length, 1)
+  } finally { client.terminate() }
+})
+
+test('oversized SIWC continuation never resends a delta as full history after upstream state loss', { timeout: 30000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_, i) => i === 1 ? [completion('big_parent')] :
+    [{ type: 'error', status: 400, error: { code: 'previous_response_not_found' } }])
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', maxBodyBytes: 16 * 1024 * 1024 }))
+  try {
+    const first = await wsTurn(client, { model, input: 'a'.repeat(9 * 1024 * 1024) })
+    assert.equal(first.at(-1).type, 'response.completed')
+    const next = await wsTurn(client, { model, previous_response_id: 'big_parent', input: 'continue' })
+    assert.equal(next.at(-1).error.code, 'previous_response_not_found')
+    assert.equal(upstream.requests.length, 2)
+    assert.equal(upstream.requests[1].wire.previous_response_id, 'big_parent')
+  } finally { client.terminate() }
+})
+
 test('key speed applies on WebSocket prewarm, generation, and the next turn after policy changes', { timeout: 10000 }, async (t) => {
   const f = fixture(t)
   f.setCatalog(() => jsonResponse({ models: [speedCatalog(['priority', 'ultrafast'])] }))

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { stableStringify } from '../cache/cache-client.mjs'
 import { raceWithSignal } from '../core/abortable.mjs'
 import { retryAfterSeconds } from '../core/errors.mjs'
 import { codexLimitCode, codexOverloadCode } from '../protocol/codex-overload-attempt.mjs'
@@ -125,7 +127,7 @@ export function siwcRequestProblem(body, nativeOnly = false) {
   return null
 }
 
-function prepareSiwcBody(body, outboundSessionId) {
+function prepareSiwcBody(body, outboundSessionId, inherited) {
   const next = { ...body, model: String(body.model).split('/').at(-1), stream: true, store: false }
   const tier = codexSpeedTier(next.service_tier)
   if (tier) next.service_tier = tier
@@ -156,15 +158,17 @@ function prepareSiwcBody(body, outboundSessionId) {
         }
       })
   }
+  let insertedTools = false
   if (Array.isArray(next.tools)) {
     const flat = next.tools.filter((tool) => tool?.type === 'function' || tool?.type === 'custom')
     if (flat.length) {
       next.tools = next.tools.filter((tool) => !flat.includes(tool))
+      insertedTools = true
       next.input = [{ type: 'additional_tools', role: 'developer', tools: flat }, ...(next.input || [])]
     }
   }
-  const collaboration = prepareSiwcCollaboration(next)
-  return { outgoing: next, collaboration }
+  const collaboration = prepareSiwcCollaboration(next, inherited)
+  return { outgoing: next, collaboration, insertedTools }
 }
 
 export function formatSiwcBody(body, outboundSessionId) {
@@ -410,6 +414,7 @@ export async function streamSiwcResponses({
   reasoningConfig,
   wsSession,
   previousId,
+  liveParent,
 }) {
   const { vmId } = exec
   const abort = new AbortController()
@@ -476,8 +481,14 @@ export async function streamSiwcResponses({
     const redaction = state.enabled
       ? { principal: redactionPrincipal, session: redactionSession, maxBodyBytes: state.maxBodyBytes }
       : null
-    const prepared = prepareSiwcBody(envelope?.body || body, envelope?.session?.session_id)
+    const prepared = prepareSiwcBody(envelope?.body || body, envelope?.session?.session_id, liveParent?.collaboration)
     const outgoing = redaction ? await maskJson(prepared.outgoing, redaction) : prepared.outgoing
+    // The converter prepends flat tools to the transcript. A direct delta must
+    // not re-append this synthetic item or change an existing namespace binding.
+    const contextDigest = wsSession && createHash('sha256').update(stableStringify([
+      redaction, prepared.insertedTools ? outgoing.input[0] : null, prepared.collaboration?.alias ?? null,
+    ])).digest('hex')
+    if (liveParent && prepared.insertedTools) outgoing.input = outgoing.input.slice(1)
     const config = reasoningConfig || codexReasoning(outgoing)
     const { persistent } = config
     const checkBinding = () => {
@@ -560,12 +571,27 @@ export async function streamSiwcResponses({
         upstreamSent, admissionBlocked: true, exitMismatch: true,
       }))
     }
+    const missingParent = (reason) => {
+      if (wsSession?.previous === liveParent && liveParent) wsSession.close()
+      transport = { upstream: 'websocket', snapshotExceeded: true, recovery: reason, inputBytes: 0 }
+      return result(failure(400, 'previous_response_not_found',
+        'The live SIWC parent is unavailable. Resend full input without previous_response_id.', { upstreamSent }))
+    }
+    if (liveParent && !wsSession) return missingParent('no_live_socket')
     if (wsSession) {
       armIdle()
       transport = { upstream: 'websocket', connectionReused: false, inputMode: null, inputBytes: 0 }
       phase = 'handshake'
       const exit = siwc.inferenceExit(vmId)
       if (acceptHandshakeExit?.(exit) === false) return exitChanged()
+      const reuseBlock = wsSession.reuseBlock(exit, used, authHeaders)
+      if (liveParent) {
+        if (reuseBlock) return missingParent(reuseBlock)
+        if (wsSession.previous !== liveParent || liveParent.contextDigest !== contextDigest ||
+            liveParent.model !== outgoing.model || liveParent.streamId !== outgoing.stream_id) {
+          return missingParent('context_changed')
+        }
+      }
       const connection = await wsSession.connect(
         siwc.responsesUrl,
         exit,
@@ -585,7 +611,8 @@ export async function streamSiwcResponses({
             if (acceptHandshakeExit?.(currentExit) === false) return exitChanged()
             throw Object.assign(new Error('SIWC exit changed before send'), { beforeSend: true, exitChanged: true })
           }
-          const frame = wsSession.frame(outgoing, previousId, recovery === 'previous_response_not_found')
+          const frame = wsSession.frame(outgoing, previousId, recovery === 'previous_response_not_found', liveParent)
+          if (!frame) return missingParent('context_changed')
           const restorer = startTurn()
           const doneItems = new Map()
           let output
@@ -595,6 +622,10 @@ export async function streamSiwcResponses({
             combined,
             () => {
               record('websocket', connection.reused || !!recovery, frame.wire)
+              if (liveParent) transport.snapshotExceeded = true
+              if (!frame.wire.previous_response_id && !recovery) {
+                transport.fullReason = reuseBlock || (previousId ? 'parent_or_prefix_changed' : 'full_input')
+              }
               phase = 'upload'
               upstreamSent = 'unknown'
             },
@@ -618,7 +649,7 @@ export async function streamSiwcResponses({
             for (const line of restorer.finish()) await turn.line(line, Date.now())
           }
           if (
-            !recovery &&
+            !liveParent && !recovery &&
             frame.wire.previous_response_id &&
             !turn.committed &&
             turn.terminal?.body?.error?.code === 'previous_response_not_found' &&
@@ -642,6 +673,14 @@ export async function streamSiwcResponses({
                 })
               : replay
             wsSession.remember(frame, turn.responseId, items)
+            const parent = wsSession.previous
+            if (parent) {
+              const defaults = collaboration && JSON.stringify(collaboration.defaults)
+              if (!defaults || Buffer.byteLength(defaults) <= 64 * 1024) {
+                parent.contextDigest = contextDigest
+                if (defaults) parent.collaboration = JSON.parse(defaults)
+              }
+            }
           } else {
             wsSession.close(socket)
           }

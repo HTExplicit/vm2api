@@ -42,6 +42,7 @@ export function completedBillingTier(raw) {
 const GPT62_ALLOWANCE = { standard: 1, fast: 2, ultrafast: 6 }
 const PRO_FAST_ALLOWANCE = { standard: 1, fast: 2.5 }
 export const SUBSCRIPTION_ALLOWANCE_RATES = new Map([
+  ['gpt-6.3-astra', { standard: 1, fast: 2 }],
   ['gpt-6.2-sol', GPT62_ALLOWANCE],
   ['gpt-6.2-astra', GPT62_ALLOWANCE],
   ['gpt-6-astra', { ...PRO_FAST_ALLOWANCE, ultrafast: 8 }],

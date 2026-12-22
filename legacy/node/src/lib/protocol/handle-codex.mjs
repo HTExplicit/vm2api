@@ -1279,10 +1279,16 @@ export async function handleCodexProtocol({
   const previousId = rawPreviousId || (!expanded && replayId)
   const hasPreviousResponseId = Boolean(rawPreviousId || replayId)
   const keyScopeId = JSON.stringify([req.apiKeyKind, req.apiKeyRecord?.id])
-  const responseOwner = previousId && (await lookupResponseOwner(projectRoot, previousId))
+  const liveParent = req._kinResponsesWs?.liveParent
+  const responseOwner = liveParent?.owner || (previousId && (await lookupResponseOwner(projectRoot, previousId)))
   const ownerNode = responseOwner && formatNodeKey('codex_vm', responseOwner.vmId)
   const rejectContinuation = () => {
     stats.errors++
+    if (liveParent) {
+      logBag.via = 'codex-siwc'
+      logBag.failure_diagnostics = { component: 'codex-siwc', responseCommitted: false,
+        transport: { upstream: 'websocket', recovery: 'live_parent_unavailable', snapshotExceeded: true } }
+    }
     logBag.error_code = hasPreviousResponseId ? 'previous_response_not_found' : 'state_reference_invalid'
     logBag.final_state = 'failed'
     return json(res, 400, {
@@ -1299,6 +1305,8 @@ export async function handleCodexProtocol({
     ? formatNodeKey('codex_vm', preCheck.pin)
     : resolvedAllowedNodeKeys?.length === 1 && resolvedAllowedNodeKeys[0]
   if (
+    (liveParent && (previousId !== liveParent.id || !liveParent.owner || req._kinResponsesWs.siwcSocket.previous !== liveParent ||
+      String(converted.body.model).split('/').at(-1) !== liveParent.model)) ||
     (previousId && !responseOwner && !(rawPreviousId && singleSlot)) ||
     (responseOwner &&
       (responseOwner.keyScopeId !== keyScopeId || (preCheck.pin && preCheck.pin !== responseOwner.vmId))) ||
@@ -1320,7 +1328,7 @@ export async function handleCodexProtocol({
     ? originalTier : null
   let speedTier = plan?.target ?? codexSpeedTier(clientTier)
   const serviceTier = speedTier || clientTier
-  const restrictedToSiwc = Boolean(ctx.siwcOnly || alias.siwcOnly)
+  const restrictedToSiwc = Boolean(liveParent || ctx.siwcOnly || alias.siwcOnly)
   const siwcOnly = restrictedToSiwc || isAstraUltrafast(converted.body.model, speedTier)
   const isToolContinuation = hasPreviousResponseId || hasTrailingToolResult(protocol, inbound || ctx.body)
   const input = Array.isArray(converted.body?.input) ? converted.body.input : []
@@ -1788,6 +1796,10 @@ export async function handleCodexProtocol({
       staleFeedback = false
       const wsSession = req._kinResponsesWs?.siwcSocket
       const useSiwcWs = useSiwc && wsSession && computedUpstreamTransport(routing) === 'prefer_websocket'
+      if (liveParent && (!useSiwcWs || vm.id !== responseOwner.vmId || wsSession.previous !== liveParent)) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        return rejectContinuation()
+      }
       if (wsSession && !useSiwcWs) wsSession.close()
       const modeChanged = vm && (baseAcquireParams.siwcOnly || siwcFailover) && !useSiwc
       const tierDenied = vm && speedTier &&
@@ -1962,6 +1974,7 @@ export async function handleCodexProtocol({
         if (protocol === 'openai.responses' && typeof id === 'string' && id.length > 0 && id.length <= 256) {
           const key = responseOwnerKey(projectRoot, id)
           const metadata = { vmId: vm.id, keyScopeId, principal, inputAudio }
+          if (useSiwcWs && principal && wsSession.previous?.id === id) wsSession.previous.owner = metadata
           codexResponseOwners.set(key, metadata, responseOwnerTtlMs)
           const cache = getCacheRuntime()?.stateClient
           if (cache?.hasRedis) await cache.set(key, metadata, { ttlMs: responseOwnerTtlMs })
@@ -2082,6 +2095,7 @@ export async function handleCodexProtocol({
             timeoutMs: remaining,
             siwc,
             wsSession: useSiwcWs ? wsSession : undefined,
+            liveParent,
             previousId: req._responsesWsReplay?.previous_response_id,
             persistentGroupId: groupId,
             reasoningConfig: reasoning,
@@ -2441,6 +2455,7 @@ export async function handleCodexProtocol({
       let sameAccountRetries = result?.transport_retried || result?.reasoning_history_retried ? 1 : 0
       while (
         !policyRefusal &&
+        !liveParent &&
         !egressFailover &&
         !(useSiwc && siwcModelOverloaded(result)) &&
         attempts < failoverBudget.maxAttempts &&

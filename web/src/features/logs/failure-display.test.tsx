@@ -6,6 +6,17 @@ import { StatusBadge } from './log-cells'
 import { FailureDiagnosticsPanel } from './log-detail/failure-diagnostics'
 
 describe('failure display', () => {
+  it('explains live SIWC continuation without an HTTP status or an upstream ID', () => {
+    const row = {
+      via: 'codex-siwc', failureDiagnostics: { component: 'codex-siwc', upstreamHttpStatus: null,
+        upstreamRequestId: null, responseCommitted: true,
+        transport: { upstream: 'websocket', connectionReused: true, inputMode: 'incremental',
+          inputBytes: 81, snapshotExceeded: true } },
+    } as UsageLogRow
+    const html = renderToStaticMarkup(<FailureDiagnosticsPanel row={row} />)
+    for (const label of ['WebSocket · 复用', '增量续接', '81 字节', '超过 8 MiB']) expect(html).toContain(label)
+  })
+
   it('distinguishes local SIWC validation from an upstream 200 with a failed SSE event', () => {
     const local = {
       via: 'codex-siwc', requestId: 'local', attemptCount: 0, errorCode: 'siwc_unsupported_capability',
