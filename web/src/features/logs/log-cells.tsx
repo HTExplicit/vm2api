@@ -278,6 +278,14 @@ export function ThinkingEffortDisplay({
 
 export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
   const requestedModel = row.originalModel ?? row.model
+  const codexDeg =
+    row.codexDegradation?.degraded === true ||
+    row.errorDetails?.codex_degraded === true
+  const codexDegDetail =
+    row.codexDegradation?.detail ||
+    (typeof row.errorDetails?.codex_degraded_detail === 'string'
+      ? row.errorDetails.codex_degraded_detail
+      : '上游响应命中模型降级指纹')
   const mappedImage = imageMappingStatus(row)
   const hasAttempt = Boolean(row.vmId && (row.attemptCount ?? 0) > 0)
   const via =
@@ -305,6 +313,22 @@ export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
         >
           请求：{requestedModel ?? '未知'}
         </span>
+        {codexDeg ? (
+          <TooltipButton
+            dataSlot='codex-degraded-badge'
+            contentClassName='max-w-xs text-xs'
+            content={codexDegDetail}
+            buttonClassName={`relative z-10 inline-flex shrink-0 cursor-help rounded-xs ${LOG_FOCUS_RING}`}
+          >
+            <Badge
+              variant='outline'
+              data-codex-degraded='true'
+              className='h-4 border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium whitespace-nowrap text-amber-800 dark:text-amber-300'
+            >
+              降级
+            </Badge>
+          </TooltipButton>
+        ) : null}
         {via ? <GptRouteBadge via={via} /> : null}
         {mappedImage === 'unconfirmed' && (
           <span

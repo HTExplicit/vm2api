@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
+import { useQuery } from '@tanstack/react-query'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { FileCode2, FileText, Gauge, GitBranch, XIcon } from 'lucide-react'
+import { isCodexVm } from '@/lib/vm-kind'
 import {
   Dialog,
   DialogDescription,
@@ -13,7 +15,9 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { LogStatusBadge } from '../log-cells'
 import { isInFlightLog, logRowKey, resolveLiveMeta } from '../log-display'
+import { vmQueryOptions } from '@/features/vm/queries'
 import type { DetailTab } from '../virtualized-logs-table'
+import { hasCodexDegradation, type CodexSignalSnapshot } from './codex-signal'
 import { LogicTraceTab } from './logic-trace-tab'
 import { PerformanceTab } from './performance-tab'
 import { RawDataTab } from './raw-data-tab'
@@ -29,6 +33,30 @@ export type DetailState = {
 const TAB_TRIGGER =
   'flex items-center gap-1.5 px-2 py-1.5 text-xs data-[state=active]:bg-background sm:text-sm'
 const TAB_ICON = 'h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4'
+
+/**
+ * 降智指纹日志：打开详情时读该槽位当前的降智信号计数。非 Codex 槽位、读不到
+ * 计数或读取失败时返回 null（卡片不显示这一行）。
+ */
+function useCodexSignal(
+  row: UsageLogRow | undefined
+): CodexSignalSnapshot | null {
+  const vmId =
+    row && hasCodexDegradation(row) && row.vmId ? String(row.vmId) : ''
+  const q = useQuery({ ...vmQueryOptions(vmId), enabled: Boolean(vmId) })
+  const vm = q.data?.vm
+  const deg = vm?.openai_degradation
+  if (!vmId || !vm || !isCodexVm(vm) || !deg) return null
+  if (typeof deg.consecutive_degraded !== 'number' || !deg.degraded_threshold) {
+    return null
+  }
+  return {
+    vmId,
+    count: deg.consecutive_degraded,
+    threshold: deg.degraded_threshold,
+    restricted: deg.restricted === true,
+  }
+}
 
 /** 请求详情弹窗：概览 / 决策链 / 性能 / 原始数据（debug 请求体与响应体）。 */
 export function LogDetailDialog({
@@ -46,6 +74,7 @@ export function LogDetailDialog({
   const row = state?.row
   const inFlight = row ? isInFlightLog(row) : false
   const live = row && inFlight ? resolveLiveMeta(row) : null
+  const codexSignal = useCodexSignal(row)
 
   return (
     <Dialog open={!!state} onOpenChange={(open) => !open && onClose()}>
@@ -98,6 +127,7 @@ export function LogDetailDialog({
                   <SummaryTab
                     row={row}
                     scrollToRedirect={!!state?.scrollToRedirect}
+                    codexSignal={codexSignal}
                   />
                 </TabsContent>
                 <TabsContent value='logic-trace' className='mt-0'>

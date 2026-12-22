@@ -14,6 +14,7 @@ export type RestrictReason =
   | 'quota_gate_reached'
   | 'new_sessions_blocked'
   | 'active_hours_rest'
+  | 'openai_degraded'
 
 export type UnavailableReason =
   | 'disabled'
@@ -59,6 +60,8 @@ export type MainPoolLiveSummary = {
     effective_sub_weight?: number
   }>
 }
+
+export type ForeignSessionMode = 'off' | 'observe' | 'enforce'
 
 export type SessionOverflowPolicy =
   'spill_immediately' | 'wait_then_spill' | 'strict'
@@ -175,6 +178,7 @@ export type PoolBoundKeySummary = {
 }
 
 export type SchedulerPool = {
+  reject_foreign_session?: ForeignSessionMode | null
   id: string
   slug: string
   name: string

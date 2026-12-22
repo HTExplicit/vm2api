@@ -1185,7 +1185,7 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     }
   })
 
-  it('normalizes pool intra_tier_strategy inherit/explicit values, preserves existing stored strategies, and shows idle window for inherit/cache_first', () => {
+  it('normalizes pool intra_tier_strategy inherit/explicit values, preserves existing stored strategies, and shows the idle window for all strategies', () => {
     expect(normalizeIntraTierStrategy(undefined)).toBe('inherit')
     expect(normalizeIntraTierStrategy(null)).toBe('inherit')
     expect(normalizeIntraTierStrategy('')).toBe('inherit')
@@ -1230,7 +1230,7 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     )
     expect(inheritHtml).toContain('id="pool-intra-strategy"')
     expect(inheritHtml).toContain('id="pool-idle-first-window"')
-    expect(inheritHtml).toContain('仅在生效策略为 cache_first 时生效')
+    expect(inheritHtml).toContain('所有策略')
 
     const cacheFirstHtml = renderToStaticMarkup(
       createElement(
@@ -1260,7 +1260,7 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
           })
         )
       )
-      expect(nonCacheHtml).not.toContain('id="pool-idle-first-window"')
+      expect(nonCacheHtml).toContain('id="pool-idle-first-window"')
     }
   })
 })

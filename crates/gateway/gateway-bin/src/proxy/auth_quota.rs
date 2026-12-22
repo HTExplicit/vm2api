@@ -293,9 +293,29 @@ pub(crate) async fn authenticate_and_peek_quota(
     uri: &Uri,
     proto: WireProtocol,
 ) -> Result<ApiKeyAuthRecord, Response> {
-    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, false)
-        .await
-        .map(|(rec, _)| rec)
+    let operation = if matches!(uri.path(), "/v1/models" | "/v1beta/models")
+        || ((uri.path().starts_with("/v1/models/") || uri.path().starts_with("/v1beta/models/"))
+            && !uri.path().contains('%')
+            && crate::p2_routes::parse_models_route(uri.path()).is_some())
+    {
+        KeyOperation::Models
+    } else {
+        KeyOperation::Other
+    };
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        false,
+        None,
+        None,
+        operation,
+        None,
+    )
+    .await
+    .map(|(rec, _)| rec)
 }
 
 pub(crate) async fn rollback_rpm_bounded(
@@ -379,6 +399,7 @@ pub(crate) async fn authenticate_and_gate_quota(
         None,
         None,
         KeyOperation::Other,
+        None,
     )
     .await
 }
@@ -405,6 +426,7 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
         Some((handover, deadline, timeout_msg)),
         None,
         KeyOperation::Other,
+        None,
     )
     .await
 }
@@ -420,6 +442,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
     pre_verified_api_key: Option<ApiKeyAuthRecord>,
     operation: KeyOperation,
+    ingress: Option<&str>,
 ) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
     if let Some((_, deadline, timeout_msg)) = &bound {
         if tokio::time::Instant::now() >= *deadline {
@@ -495,6 +518,9 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         }
     };
 
+    if let Some(request_id) = ingress {
+        tracing::debug!(target: "gateway_dispatch::authenticated", %request_id);
+    }
     if !authorize_key_operation(&api_key, operation) {
         return Err(image_forbidden());
     }
@@ -567,6 +593,9 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         }
     }
 
+    if let Some(request_id) = ingress {
+        tracing::debug!(target: "gateway_dispatch::rpm_start", %request_id);
+    }
     let rpm_limit = api_key.effective_rpm();
     let mut rpm_reservation = None;
     if rpm_limit > 0 {

@@ -446,6 +446,72 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
     pg.cleanup().await;
 }
 
+pub(crate) async fn migrated_cluster_node_without_a_live_link_is_offline() {
+    use vm2_cluster::repo::NodeRepo;
+    use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
+
+    let Some(pg) = TestPg::open("cluster_offline").await else {
+        return;
+    };
+    let tmp = TempDir::new("cluster-offline");
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir: tmp.path.join("data"),
+        routing_file: tmp.path.join("routing.json"),
+        database_url: Some(pg.url.clone()),
+        manage_node: false,
+        ..Default::default()
+    };
+    apply_migrations(
+        &cfg.to_store_config(),
+        &MigrateOptions {
+            source: MigrationSource::Embedded,
+            lock_scope: LockScope::Schema,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let client = pg.pool.get().await.unwrap();
+    client.batch_execute(
+        "INSERT INTO cluster_nodes (id, label, host, username, auth_type, host_key_alg,
+                                    host_key_sha256, created_at, updated_at)
+         VALUES ('remote', 'Remote', '127.0.0.1', 'test', 'key', 'ssh-ed25519', 'test', 'now', 'now')",
+    ).await.unwrap();
+    drop(client);
+    fs::create_dir_all(&cfg.data_dir).unwrap();
+    fs::create_dir_all(tmp.path.join("vms")).unwrap();
+    fs::write(&cfg.routing_file, "{}").unwrap();
+    fs::write(
+        tmp.path.join("vms/vm-1.json"),
+        json!({
+            "id": "vm-1", "status": "running", "node_id": "remote",
+            "proxy_cli_enabled": true, "proxy": { "scheme": "local" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut wired = WiredGatewayRuntime::open(&cfg, engine.clone())
+        .await
+        .unwrap();
+    let store = vm2_store::Store::from_gateway(&wired.store);
+    let repo = vm2_cluster::store_repo::StoreRepo::new(store);
+    let nodes = repo.list().await.unwrap();
+    assert_eq!(nodes[0].id(), "remote");
+    let live = engine.live_snapshot();
+    let slot = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "claude_vm:vm-1")
+        .unwrap();
+    assert!(!slot.schedulable);
+    assert_eq!(slot.unschedulable_reason.as_deref(), Some("node_offline"));
+    wired.stop_background_jobs();
+    drop(wired);
+    pg.cleanup().await;
+}
+
 /// Closure 1.2 E2E: `cluster_node_direct_links` DB load + hot cache-invalidation refresh into
 /// the shared `ClusterDirectDialer` wired across `CragUdsClient`, `CodexUdsClient`,
 /// `CragGeminiClient`, and `AgentSessionClient`.
@@ -797,6 +863,12 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-request-id"], "req_price_override_1");
+    let ingress = resp.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ingress, "req_price_override_1");
 
     wired
         .store
@@ -816,8 +888,8 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
         let r = client
             .query_one(
                 "SELECT input_cost, output_cost, web_search_cost, total_cost, price_source
-                 FROM usage_logs WHERE request_id = 'req_price_override_1'",
-                &[],
+                 FROM usage_logs WHERE request_id = $1",
+                &[&ingress],
             )
             .await
             .unwrap();
@@ -920,6 +992,14 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
         ..Default::default()
     };
 
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(super::fixtures::pg::SCHEDULER_HEALTH_SCHEMA)
+        .await
+        .unwrap();
+
     // Instance 1: boot, create sticky binding, persist via `finalize_sigterm_with_persistence`
     let engine1 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     let mut wired1 = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine1))
@@ -1006,6 +1086,7 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
             protocol: CompactString::const_new("anthropic.messages"),
             machine_id: None,
             session_id: CompactString::const_new("sess_durable_42"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -1394,6 +1475,12 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-request-id"], "req_agent_e2e_1");
+    let ingress = resp.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ingress, "req_agent_e2e_1");
     assert_eq!(
         resp.headers()
             .get("x-claude-code-session-id")
@@ -1436,8 +1523,8 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         let r = client
             .query_one(
                 "SELECT protocol, via, input_tokens, output_tokens, total_cost
-                 FROM usage_logs WHERE request_id = 'req_agent_e2e_1'",
-                &[],
+                 FROM usage_logs WHERE request_id = $1",
+                &[&ingress],
             )
             .await
             .unwrap();
@@ -2213,6 +2300,12 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         .await
         .unwrap();
     assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_resp.headers()["x-request-id"], "req_mp_503_obs");
+    let ingress = err_resp.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ingress, "req_mp_503_obs");
     assert!(err_resp.headers().contains_key(header::RETRY_AFTER));
     let err_body_bytes = err_resp.into_body().collect().await.unwrap().to_bytes();
     let err_json: Value = serde_json::from_slice(&err_body_bytes).unwrap();
@@ -2243,8 +2336,8 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         let r = client
             .query_one(
                 "SELECT status, error_code, user_id, error_details
-                 FROM usage_logs WHERE request_id = 'req_mp_503_obs'",
-                &[],
+                 FROM usage_logs WHERE request_id = $1",
+                &[&ingress],
             )
             .await
             .unwrap();
@@ -2972,6 +3065,7 @@ pub(crate) async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persi
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("sess-newly-committed"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("explicit")),
             parent_session_id: None,

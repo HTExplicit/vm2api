@@ -1,4 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
@@ -32,6 +40,7 @@ import {
   geminiInferenceLabel,
   geminiInferenceErrorLabel,
   geminiModelAvailability,
+  isGeminiQuotaUnprobeable,
   geminiUnschedulableLabel,
   safeGoogleAppealUrl,
   safeGoogleValidationUrl,
@@ -63,14 +72,11 @@ import {
 import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
-import { GoogleAiPlanAccountCard } from '@/features/settings/google-ai-plan-section'
 import { usersQueryOptions } from '@/features/users/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { geminiSlot } from '@/features/vm/gemini-slot'
-import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
-import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
@@ -116,7 +122,26 @@ import {
   useGeminiMutation,
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
-import { GeminiTestPanel } from './gemini-test-panel'
+
+// 这几块只在打开某个环境后才用到，不进导入页和环境弹窗的首次下载。
+const GoogleAiPlanAccountCard = lazy(() =>
+  import('@/features/settings/google-ai-plan-section').then((m) => ({
+    default: m.GoogleAiPlanAccountCard,
+  }))
+)
+const SubscriptionExpiryDialog = lazy(() =>
+  import('@/features/vm/subscription-expiry-dialog').then((m) => ({
+    default: m.SubscriptionExpiryDialog,
+  }))
+)
+const VmPackageDialog = lazy(() =>
+  import('@/features/vm/vm-package-dialog').then((m) => ({
+    default: m.VmPackageDialog,
+  }))
+)
+const GeminiTestPanel = lazy(() =>
+  import('./gemini-test-panel').then((m) => ({ default: m.GeminiTestPanel }))
+)
 
 type QuotaReading = {
   remaining_fraction: number | null
@@ -366,6 +391,11 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
       name: string
       windows: (QuotaReading & { id: string; period: '5h' | 'weekly' })[]
     }[]
+    usage_groups?: {
+      name: string
+      description?: string | null
+      buckets: unknown[]
+    }[]
     credits: { type: string; amount: string }[]
   } | null
 }
@@ -563,8 +593,15 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
     account?.state === 'error' ||
     account?.state === 'reauth_required' ||
     environment.quota_status?.snapshot_state === 'stale'
-  const groups = isOAuth ? (account?.quota_groups ?? []) : []
-  const modelAvailability = isOAuth
+  const unprobeable = isGeminiQuotaUnprobeable(environment)
+  const showQuota =
+    isOAuth &&
+    !unprobeable &&
+    environment.quota_status?.snapshot_state !== 'stale'
+  const groups = showQuota
+    ? (account?.quota_groups?.filter((group) => group.windows.length) ?? [])
+    : []
+  const modelAvailability = showQuota
     ? geminiModelAvailability(environment)
     : null
   const modelRows = modelAvailability?.models ?? []
@@ -579,7 +616,7 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
             <p role='status' className='text-sm text-muted-foreground'>
               {account.state === 'error' || account.state === 'reauth_required'
                 ? ACCOUNT_LABELS[account.state]
-                : '额度快照已过期，显示上次成功的数据'}{' '}
+                : '额度快照已过期，待刷新'}{' '}
               · 数据时间 {localTime(account.data_at || account.checked_at)}
             </p>
           ) : null}
@@ -607,7 +644,9 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
             </div>
           ) : (
             <p className='text-sm text-muted-foreground'>
-              共享额度窗口未提供。
+              {unprobeable
+                ? '当前计划不支持前置额度探测，额度可用性按实际请求上游返回判定。'
+                : '共享额度窗口未提供。'}
             </p>
           )}
           {modelRows.length ? (
@@ -669,7 +708,7 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
   )
 }
 
-function GeminiBasicPrefs({
+export function GeminiBasicPrefs({
   environment,
   busy,
 }: {
@@ -684,11 +723,11 @@ function GeminiBasicPrefs({
   })
   const belongingPools = buildNodePoolsIndex(poolsQ.data).get(environment.id)
   const [name, setName] = useState(environment.name || '')
-  const [concurrency, setConcurrency] = useState(
-    environment.max_concurrency != null
-      ? String(environment.max_concurrency)
-      : ''
+  const effectiveConcurrency = environment.effective_max_concurrency
+  const savedConcurrency = String(
+    environment.max_concurrency ?? effectiveConcurrency ?? ''
   )
+  const [concurrency, setConcurrency] = useState(savedConcurrency)
   const [weight, setWeight] = useState(
     environment.weight != null ? String(environment.weight) : ''
   )
@@ -705,11 +744,7 @@ function GeminiBasicPrefs({
 
   useEffect(() => {
     setName(environment.name || '')
-    setConcurrency(
-      environment.max_concurrency != null
-        ? String(environment.max_concurrency)
-        : ''
-    )
+    setConcurrency(savedConcurrency)
     setWeight(environment.weight != null ? String(environment.weight) : '')
     setLevelMode(
       environment.schedule_level_mode === 'manual' ? 'manual' : 'auto'
@@ -724,27 +759,24 @@ function GeminiBasicPrefs({
   }, [
     environment.id,
     environment.name,
-    environment.max_concurrency,
+    savedConcurrency,
     environment.weight,
     environment.schedule_level,
     environment.schedule_level_mode,
   ])
 
-  const isApiKeyEnv = environment.auth_method === 'api_key'
   const save = useGeminiMutation({
     mutationFn: async () => {
       const payload: Record<string, unknown> = {
         name: name.trim(),
         schedule_level: levelMode === 'manual' ? level : null,
       }
-      if (isApiKeyEnv && concurrency.trim() !== '') {
+      if (concurrency !== savedConcurrency) {
         const parsed = Number(concurrency.trim())
         if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 64) {
           throw new Error('同时请求数上限必须为 1 到 64 的整数')
         }
-        if (parsed !== environment.max_concurrency) {
-          payload.max_concurrency = parsed
-        }
+        payload.max_concurrency = parsed
       }
       if (weight.trim() === '') {
         if (environment.weight != null && environment.weight !== 10) {
@@ -806,9 +838,7 @@ function GeminiBasicPrefs({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              {isApiKeyEnv
-                ? '同时请求数上限（1–64）'
-                : '同时请求数上限（OAuth 固定）'}
+              同时请求数上限（1–64）
             </Label>
             <Input
               id={`gemini-pref-conc-${environment.id}`}
@@ -816,14 +846,15 @@ function GeminiBasicPrefs({
               min={1}
               max={64}
               step={1}
-              placeholder={isApiKeyEnv ? '默认（宿主配置）' : '1'}
-              value={isApiKeyEnv ? concurrency : '1'}
-              disabled={!isApiKeyEnv || busy || save.isPending}
+              placeholder={savedConcurrency ? '请输入 1–64' : '使用池默认值'}
+              value={concurrency}
+              disabled={busy || save.isPending}
               onChange={(e) => setConcurrency(e.target.value)}
             />
-            {!isApiKeyEnv ? (
+            {effectiveConcurrency != null &&
+            effectiveConcurrency !== environment.max_concurrency ? (
               <p className='text-[11px] text-muted-foreground'>
-                OAuth / Antigravity 单账号固定 1 在途隔离；多并发仅 API Key 生效
+                当前生效上限：{effectiveConcurrency}
               </p>
             ) : null}
           </div>
@@ -1102,11 +1133,13 @@ function EnvironmentData({
                 {subExpiry ? '修改' : '设置'}
               </Button>
               {subDialogOpen ? (
-                <SubscriptionExpiryDialog
-                  vm={envVm}
-                  open={subDialogOpen}
-                  onOpenChange={setSubDialogOpen}
-                />
+                <Suspense fallback={null}>
+                  <SubscriptionExpiryDialog
+                    vm={envVm}
+                    open={subDialogOpen}
+                    onOpenChange={setSubDialogOpen}
+                  />
+                </Suspense>
               ) : null}
             </>
           ) : null}
@@ -1475,10 +1508,12 @@ function GeminiDetails({
         value='test'
         className='pt-2 data-[state=inactive]:hidden'
       >
-        <GeminiTestPanel
-          key={JSON.stringify([environment.id, environment.proxy_id])}
-          environment={environment}
-        />
+        <Suspense fallback={null}>
+          <GeminiTestPanel
+            key={JSON.stringify([environment.id, environment.proxy_id])}
+            environment={environment}
+          />
+        </Suspense>
       </TabsContent>
     </Tabs>
   )
@@ -2056,10 +2091,12 @@ export function GeminiEnvironments({
   environmentId,
   initialTab,
   initialReauthOpen = false,
+  onDisable,
 }: {
   environmentId?: string
   initialTab?: 'account' | 'proxy' | 'test'
   initialReauthOpen?: boolean
+  onDisable?: (trigger: HTMLElement) => void
 }) {
   const isImport = !environmentId
   const client = useQueryClient()
@@ -2278,7 +2315,6 @@ export function GeminiEnvironments({
         | 'create'
         | 'authorize_rt'
         | 'download_json'
-        | 'disable'
         | 'enable'
         | 'delete'
         | 'refresh'
@@ -2434,8 +2470,6 @@ export function GeminiEnvironments({
         )
         return
       }
-      if (action.type === 'disable')
-        await api(`${resource}/disable`, { method: 'POST' })
       if (action.type === 'enable' && action.id) {
         const payload = await enableGeminiEnvironment(action.id)
         const updated = unwrapGeminiEnvironment(payload)
@@ -2588,7 +2622,8 @@ export function GeminiEnvironments({
             >
               {environment.oauth_imported
                 ? '完成官方 Google 授权'
-                : environment.auth_state === 'authorized'
+                : environment.auth_state === 'authorized' ||
+                    environment.auth_state === 'reauth_required'
                   ? '重新授权'
                   : 'Google 授权'}
             </Button>
@@ -2627,14 +2662,16 @@ export function GeminiEnvironments({
                 导出完整包
               </Button>
               {exportPackId === environment.id ? (
-                <VmPackageDialog
-                  kind='gemini'
-                  vmId={environment.id}
-                  open
-                  onOpenChange={(open) => {
-                    if (!open) setExportPackId(null)
-                  }}
-                />
+                <Suspense fallback={null}>
+                  <VmPackageDialog
+                    kind='gemini'
+                    vmId={environment.id}
+                    open
+                    onOpenChange={(open) => {
+                      if (!open) setExportPackId(null)
+                    }}
+                  />
+                </Suspense>
               ) : null}
             </>
           ) : null}
@@ -2757,17 +2794,17 @@ export function GeminiEnvironments({
               启用
             </Button>
           ) : null}
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            disabled={busy || environment.auth_state === 'disabled'}
-            onClick={() =>
-              operation.mutate({ type: 'disable', id: environment.id })
-            }
-          >
-            停用
-          </Button>
+          {onDisable ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={busy || environment.auth_state === 'disabled'}
+              onClick={(event) => onDisable(event.currentTarget)}
+            >
+              停用
+            </Button>
+          ) : null}
           <Button
             type='button'
             size='sm'
@@ -2826,7 +2863,16 @@ export function GeminiEnvironments({
         <AntigravityUsage environment={environment} />
         <GeminiBasicPrefs environment={environment} busy={busy} />
         {perms.admin ? (
-          <GoogleAiPlanAccountCard envId={environment.id} />
+          <Suspense fallback={null}>
+            <GoogleAiPlanAccountCard
+              envId={environment.id}
+              onRegularReauth={
+                environment.auth_method === 'oauth'
+                  ? () => setReauthOpen(true)
+                  : undefined
+              }
+            />
+          </Suspense>
         ) : null}
         {environment.auth_method === 'oauth' &&
         environment.auth_state === 'authorized' ? (

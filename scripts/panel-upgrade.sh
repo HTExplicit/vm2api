@@ -328,15 +328,10 @@ if [ -e .git ]; then
 else
   IMAGE_TAG=$TAG
   [ "$ARCH" != arm64 ] || IMAGE_TAG=$TAG-arm64
-  # Let Compose resolve the target for this pull before persisting the tag.
-  VM2API_IMAGE_TAG="$IMAGE_TAG" compose pull vm2api
-  touch .env
-  if grep -q '^VM2API_IMAGE_TAG=' .env; then
-    sed -i.bak "s|^VM2API_IMAGE_TAG=.*|VM2API_IMAGE_TAG=$IMAGE_TAG|" .env
-    rm -f .env.bak
-  else
-    printf '\nVM2API_IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
-  fi
+  # A release can be visible before its architecture-specific image exists.
+  # Stage the target for Compose without pinning a failed upgrade in .env.
+  export VM2API_IMAGE_TAG="$IMAGE_TAG"
+  compose pull vm2api
   # Image upgrades do not refresh Compose files. Add only the bind missing
   # from the effective configuration; leave operator files and mounts alone.
   CONFIG=$(compose config --format json vm2api)
@@ -366,6 +361,13 @@ services:
 EOF
     chmod 0644 "$CRAG_BIND_FILE"
     COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST:$CRAG_BIND_FILE"
+  fi
+  touch .env
+  if grep -q '^VM2API_IMAGE_TAG=' .env; then
+    sed -i.bak "s|^VM2API_IMAGE_TAG=.*|VM2API_IMAGE_TAG=$IMAGE_TAG|" .env
+    rm -f .env.bak
+  else
+    printf '\nVM2API_IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
   fi
 fi
 
@@ -415,6 +417,26 @@ fi
 attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
+    # Image installs keep deploy/install.sh on the host; refresh it with VERSION so host-side
+    # commands (prepare-gemini) never run an older installer under the new tag (#4773).
+    if [ ! -e .git ]; then
+      INSTALLER_URL="https://raw.githubusercontent.com/${VM2API_GITHUB_REPO:-HTExplicit/vm2api}/$TAG/deploy/install.sh"
+      INSTALLER_NEW=""
+      if mkdir -p deploy && INSTALLER_NEW=$(mktemp "deploy/.install.sh.XXXXXX") && docker exec "$CONTAINER" node -e '
+        fetch(process.argv[1], { signal: AbortSignal.timeout(60000) })
+          .then(async (res) => {
+            const body = await res.text()
+            if (!res.ok || !body.startsWith("#!/usr/bin/env bash")) throw new Error(`HTTP ${res.status}`)
+            process.stdout.write(body)
+          })
+          .catch((error) => { console.error(String(error)); process.exit(1) })
+      ' "$INSTALLER_URL" > "$INSTALLER_NEW" && chmod 755 "$INSTALLER_NEW" && mv -f "$INSTALLER_NEW" deploy/install.sh; then
+        echo "Refreshed deploy/install.sh to $TAG"
+      else
+        [ -z "$INSTALLER_NEW" ] || rm -f "$INSTALLER_NEW"
+        echo "WARNING: could not refresh deploy/install.sh to $TAG; download $INSTALLER_URL before running prepare-gemini" >&2
+      fi
+    fi
     # Sync pinned crag-debian13 OS assets into host-mounted share/os/crag-debian13 (#2784).
     if [ "$ARCH" = amd64 ] && docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
       if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then

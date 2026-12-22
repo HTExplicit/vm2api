@@ -5,13 +5,13 @@ import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
-import { isValidVmId, isVmRecordFile } from '../legacy/node/src/lib/vm/vm-file.mjs'
-import { cleanupVmFiles, findSlotResidue, slotResidueReferences } from '../legacy/node/src/lib/vm/slot-cleanup.mjs'
+import { isValidVmId, isVmRecordFile } from '../node/src/lib/vm/vm-file.mjs'
+import { cleanupVmFiles, findSlotResidue, slotResidueReferences } from '../node/src/lib/vm/slot-cleanup.mjs'
 
 const args = process.argv.slice(2)
 const apply = args.includes('--apply')
 const rootArg = args.indexOf('--project-root')
-const projectRoot = path.resolve(rootArg >= 0 ? args[rootArg + 1] : fileURLToPath(new URL('..', import.meta.url)))
+const projectRoot = path.resolve(rootArg >= 0 ? args[rootArg + 1] : fileURLToPath(new URL('../..', import.meta.url)))
 const vmsRoot = path.join(projectRoot, 'vms')
 const dataArg = args.indexOf('--data-dir')
 const dataDir =
@@ -133,8 +133,8 @@ async function main() {
   let stopped = 0
   const cleanedDb = { profiles: 0, accounts: 0, keys: 0, endpoints: 0 }
   if (apply) {
-    const { OpenaiApiRepo } = await import('../legacy/node/src/lib/db/repos/openai-api-repo.mjs')
-    const { SlotBrowserRepo } = await import('../legacy/node/src/lib/db/repos/slot-browser-repo.mjs')
+    const { OpenaiApiRepo } = await import('../node/src/lib/db/repos/openai-api-repo.mjs')
+    const { SlotBrowserRepo } = await import('../node/src/lib/db/repos/slot-browser-repo.mjs')
     for (const item of audit.candidates) {
       if (readRegistry().ids.has(item.vmId) || containers().includes(item.vmId))
         throw new Error('slot_became_registered')

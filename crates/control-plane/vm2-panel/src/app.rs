@@ -523,11 +523,12 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
     if let Some(ctx) = auth {
         req.extensions_mut().insert(ctx);
     }
-    // `panelStreams.add(res)` (server.mjs:2756-2763); the two stream handlers register themselves.
+    // `panelStreams.add(res)` (server.mjs:2756-2763); the dedicated stream handlers register themselves.
     let stream_ticket =
         (crate::sse::is_panel_stream_request(&path, headers.get("accept").unwrap_or(""))
             && path != "/api/panel/pool/stream"
-            && path != "/api/panel/scheduler/events")
+            && path != "/api/panel/scheduler/events"
+            && path != "/api/panel/usage-logs/stream")
             .then(|| state.streams.register());
     let mut res = next.run(req).await;
     if let Some(ticket) = stream_ticket {
@@ -536,6 +537,22 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
     }
 
     if res.status().as_u16() < 400 {
+        if method != "GET"
+            && (path == "/api/panel/logout"
+                || path.starts_with("/api/panel/users")
+                || path.starts_with("/api/panel/2fa"))
+        {
+            if let Some(u) = state.usage.as_ref() {
+                u.log_stream.bump_auth_revision();
+            }
+        }
+        if method != "GET"
+            && (path.starts_with("/api/panel/api-keys") || path.starts_with("/api/panel/keys"))
+        {
+            if let Some(u) = state.usage.as_ref() {
+                u.log_stream.notify_key_ownership_changed();
+            }
+        }
         if let Ok(plan) = mutation_plan(&method, &path) {
             let sync = should_sync_scheduler(&method, &path);
             if plan.is_some() || sync {
@@ -552,6 +569,14 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
             if let (Some(p), Some(slots)) = (plan.as_ref(), state.slots.as_ref()) {
                 if p.namespaces.contains(&"panel") {
                     slots.list_cache.invalidate();
+                }
+            }
+            // So does the `/dashboard` + `/usage` SWR. The panel refetches the dashboard right
+            // after a write; answered from the 5 s / 15 s old entry, a slot just created or an
+            // exit just bound still reads as missing.
+            if let (Some(p), Some(d)) = (plan.as_ref(), state.p10.as_ref()) {
+                if p.namespaces.contains(&"panel") {
+                    d.pool_cache.invalidate_namespace("panel");
                 }
             }
         }
@@ -735,4 +760,129 @@ async fn post_json(
         }
     }
     Response::from_parts(parts, Body::from(compressed))
+}
+
+#[cfg(test)]
+mod mutation_cache_tests {
+    use super::*;
+    use crate::config::{Env, PanelConfig};
+    use crate::p10::P10Deps;
+    use crate::routes::spec::Method;
+    use crate::state::PanelStateBuilder;
+    use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+    use axum::routing::post;
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    fn state() -> PanelState {
+        PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([
+                ("VM2API_API_KEY", "test-master-key"),
+                ("VM2API_ADMIN_USER", "admin"),
+                ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+            ])),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .p10(Arc::new(P10Deps::new(&std::env::temp_dir())))
+        .build()
+    }
+
+    /// The panel app with stand-ins for the write handlers under test: the post-write hooks only
+    /// look at the method, the path and the response status, and the real handlers need the slot
+    /// and proxy services a framework state does not have.
+    fn app_with_writes(state: PanelState, create: StatusCode, bind: StatusCode) -> axum::Router {
+        panel_app_with(
+            state,
+            vec![
+                (
+                    Method::Post,
+                    "/api/panel/vms/create",
+                    post(move || async move { create }),
+                ),
+                (
+                    Method::Post,
+                    "/api/panel/proxies/:id/bind",
+                    post(move || async move { bind }),
+                ),
+            ],
+            |r| r,
+        )
+    }
+
+    async fn send(app: &axum::Router, method: &str, uri: &str) -> Response {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-api-key", "test-master-key")
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    /// `x-snapshot-cache` of a `GET /api/panel/dashboard` answer: `miss` = rebuilt, `hit` = the
+    /// previously cached snapshot.
+    async fn dashboard_cache_status(app: &axum::Router) -> String {
+        let res = send(app, "GET", "/api/panel/dashboard").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        res.headers()
+            .get("x-snapshot-cache")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The panel refetches the dashboard right after a write. The snapshot the refetch gets must
+    /// be newer than the write: a slot created or an exit bound a moment ago may not read as
+    /// missing (`invalidateNamespaces(['panel', ...])` covered this in Node).
+    #[tokio::test]
+    async fn successful_write_drops_cached_dashboard_snapshot() {
+        let app = app_with_writes(state(), StatusCode::NO_CONTENT, StatusCode::NO_CONTENT);
+        assert_eq!(dashboard_cache_status(&app).await, "miss");
+        assert_eq!(dashboard_cache_status(&app).await, "hit");
+
+        assert_eq!(
+            send(&app, "POST", "/api/panel/vms/create").await.status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            dashboard_cache_status(&app).await,
+            "miss",
+            "the dashboard served after a slot write was still the pre-write snapshot"
+        );
+        assert_eq!(dashboard_cache_status(&app).await, "hit");
+
+        assert_eq!(
+            send(&app, "POST", "/api/panel/proxies/px-1/bind")
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            dashboard_cache_status(&app).await,
+            "miss",
+            "the dashboard served after a proxy write was still the pre-write snapshot"
+        );
+    }
+
+    /// Nothing changed on a refused write, so the cached snapshot stays usable.
+    #[tokio::test]
+    async fn refused_write_keeps_cached_dashboard_snapshot() {
+        let app = app_with_writes(state(), StatusCode::CONFLICT, StatusCode::CONFLICT);
+        assert_eq!(dashboard_cache_status(&app).await, "miss");
+        assert_eq!(dashboard_cache_status(&app).await, "hit");
+
+        assert_eq!(
+            send(&app, "POST", "/api/panel/vms/create").await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            send(&app, "POST", "/api/panel/proxies/px-1/bind")
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(dashboard_cache_status(&app).await, "hit");
+    }
 }

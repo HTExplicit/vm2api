@@ -33,7 +33,7 @@ SERVICE_NAME="vm2api"
 DEFAULT_PORT="${PORT:-8787}"
 TARGET_VERSION=""
 CRAG_TARGET_VERSION=""
-DEFAULT_CLAUDE_CODE_VERSION="2.1.348"
+DEFAULT_CLAUDE_CODE_VERSION="2.1.354"
 ASSUME_YES=0
 NO_START=0
 SYNC_WRAP=1
@@ -1976,7 +1976,7 @@ prepare_arch_env() {
   ensure_compose_file_includes "docker-compose.override.yml"
 }
 
-# ARM64 槽位是 linux/amd64 镜像，宿主需要固定版本的 qemu-x86_64 binfmt handler。
+# 兼容旧版辅助程序及非 CRAG 槽位。
 prepare_arm64_host() {
   local script="${INSTALL_DIR}/deploy/prepare-arm64.py"
   if [ "$HOST_ARCH" != arm64 ] || [ "$NO_START" = 1 ]; then
@@ -1986,7 +1986,7 @@ prepare_arm64_host() {
     err "ARM64 需要 python3 来准备 QEMU：apt-get install -y python3"
     exit 1
   fi
-  info "ARM64：准备 x86_64 QEMU handler（槽位镜像为 linux/amd64）"
+  info "ARM64：为 amd64 兼容组件准备 x86_64 QEMU handler"
   if ! python3 "$script" || ! python3 "$script" --check; then
     err "QEMU 准备失败，按上方提示处理，详见 docs/ARM64.md"
     exit 1
@@ -2778,7 +2778,7 @@ except Exception:
 
 # Keep Tier-2 share/crag/kernels/v2/protocol-spec.json aligned with the release's
 # config/claude-code-spec.json (monotonic: upgrades stale <= release specs such as
-# 2.1.337 -> 2.1.348, while preserving any strictly newer cloud-pushed spec).
+# 2.1.348 -> 2.1.354, while preserving any strictly newer cloud-pushed spec).
 sync_crag_protocol_spec() {
   local src="" tmp_src="" dest="${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json"
   local src_ver="" dst_ver="" tmp_dest=""
@@ -2849,9 +2849,13 @@ cmd_update_crag() {
 }
 
 update_default_crag() {
-  if [ "$HOST_ARCH" != amd64 ]; then
-    warn "CRAG 当前仅支持 amd64，已跳过 ${HOST_ARCH} 的 CRAG 自动获取"
-    return 0
+  if [ "$HOST_ARCH" = arm64 ]; then
+    if [ -z "$CRAG_TARGET_VERSION" ] && ! grep -Fq 'crag-v2-licensed-arm64.tar.gz' "${INSTALL_DIR}/deploy/payload.json" 2>/dev/null; then
+      warn "当前版本缺少 crag-v2-licensed-arm64.tar.gz，请在「内核」页选择提供 Linux ARM64 原生包的 CRAG 版本"
+      return 0
+    fi
+    cmd_update_crag
+    return
   fi
   refresh_kvm_runner_images
   # The ~338 MB OS image is optional for the control plane: a failed download must not turn an

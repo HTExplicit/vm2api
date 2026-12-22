@@ -26,7 +26,21 @@ pub const DEFAULT_ARTIFACT_BROKER_URL: &str = "https://dl.vm2api.org";
 pub const DEFAULT_GEMINI_AUTHORITY_URL: &str = "https://www.vm2api.org/gemini";
 
 pub const PRODUCTS: &[&str] = &["crag", "craggemini"];
-pub const CRAG_REQUIRED_ASSETS: &[&str] = &["crag-v2-licensed-amd64.tar.gz"];
+pub fn crag_asset() -> &'static str {
+    if vm2_core::crag_target::process_arch() == "arm64" {
+        crate::release_kernel::CRAG_ARM64_ASSET
+    } else {
+        crate::release_kernel::CRAG_AMD64_ASSET
+    }
+}
+
+fn artifact_arch(product: &str) -> &'static str {
+    if product == "crag" && vm2_core::crag_target::process_arch() == "arm64" {
+        "linux-arm64"
+    } else {
+        "linux-amd64"
+    }
+}
 pub const CRAG_OPTIONAL_ASSETS: &[&str] = &["manifest.json"];
 pub const CRAGGEMINI_REQUIRED_ASSETS: &[&str] = &[
     "craggemini",
@@ -119,7 +133,7 @@ pub fn is_valid_product(product: &str) -> bool {
 
 pub fn is_valid_asset(product: &str, asset: &str) -> bool {
     match product {
-        "crag" => asset == "crag-v2-licensed-amd64.tar.gz" || asset == "manifest.json",
+        "crag" => asset == crag_asset() || asset == "manifest.json",
         "craggemini" => CRAGGEMINI_REQUIRED_ASSETS.contains(&asset),
         _ => false,
     }
@@ -201,23 +215,16 @@ pub fn read_artifact_issuer(
     }
 
     let pem_sha = if product == "crag" {
+        let (key, arch) = if vm2_core::crag_target::process_arch() == "arm64" {
+            ("cragDefaultLinuxArm64", "arm64")
+        } else {
+            ("cragDefaultLinuxAmd64", "amd64")
+        };
         descriptor
-            .get("cragDefaultLinuxAmd64")
+            .get(key)
             .and_then(|v| v.get("issuer_public_key_sha256"))
             .and_then(Value::as_str)
-            .or_else(|| {
-                descriptor
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| {
-                        arr.iter().find(|f| {
-                            f.get("path").and_then(Value::as_str)
-                                == Some("share/crag/kernels/v2/amd64/crag-license-public.pem")
-                        })
-                    })
-                    .and_then(|f| f.get("sha256"))
-                    .and_then(Value::as_str)
-            })
+            .or_else(|| crate::package::issuer_pin(&descriptor, arch))
     } else {
         descriptor
             .get("geminiPublicKeyPin")
@@ -347,7 +354,7 @@ pub fn validate_artifact_grant_response(
     if v != 1
         || c_product != product
         || c_host != host_id
-        || c_arch != "linux-amd64"
+        || c_arch != artifact_arch(product)
         || !jti_ok
         || iat < 0
         || iat > now_s + 30
@@ -588,7 +595,7 @@ pub async fn get_purchased_artifact_broker(
         "artifact-grant",
         &host_id,
         Some(&cred),
-        json!({ "arch": "linux-amd64" }),
+        json!({ "arch": artifact_arch(product) }),
     )
     .await
     {
@@ -680,15 +687,14 @@ fn normalize_catalog_release(product: &str, row: &Value) -> Option<Value> {
             return None;
         }
         let ver_match = tag.split("-crag-").nth(1)?.to_owned();
-        for name in CRAG_REQUIRED_ASSETS {
-            let entry = raw_assets.get(*name)?.as_object()?;
-            let size = entry.get("size")?.as_i64()?;
-            let sha = entry.get("sha256")?.as_str()?;
-            if size <= 0 || !is_hex64(sha) {
-                return None;
-            }
-            assets.insert((*name).to_owned(), json!({ "size": size, "sha256": sha }));
+        let name = crag_asset();
+        let entry = raw_assets.get(name)?.as_object()?;
+        let size = entry.get("size")?.as_i64()?;
+        let sha = entry.get("sha256")?.as_str()?;
+        if size <= 0 || !is_hex64(sha) {
+            return None;
         }
+        assets.insert(name.to_owned(), json!({ "size": size, "sha256": sha }));
         for name in CRAG_OPTIONAL_ASSETS {
             if let Some(entry) = raw_assets.get(*name).and_then(Value::as_object) {
                 if let (Some(size), Some(sha)) = (
@@ -737,8 +743,10 @@ pub async fn list_purchased_artifact_releases(
     let broker = get_purchased_artifact_broker(project_root, data_dir, product, None).await?;
     let fetch = NodeFetch;
     let url = format!(
-        "{}/v1/catalog?product={}&arch=linux-amd64",
-        broker.broker_url, product
+        "{}/v1/catalog?product={}&arch={}",
+        broker.broker_url,
+        product,
+        artifact_arch(product)
     );
     let resp = fetch
         .fetch(FetchRequest {
@@ -773,7 +781,12 @@ pub async fn list_purchased_artifact_releases(
 
     let data: Value = serde_json::from_slice(&resp.body)
         .map_err(|_| ArtifactError::new("artifact_catalog_invalid", 502))?;
-    if data.get("ok") != Some(&Value::Bool(true)) {
+    if data.get("ok") != Some(&Value::Bool(true))
+        || data
+            .get("arch")
+            .is_some_and(|a| a != artifact_arch(product))
+        || data.get("product").is_some_and(|p| p != product)
+    {
         return Err(ArtifactError::new("artifact_catalog_invalid", 502));
     }
     let raw_releases = data
@@ -803,7 +816,7 @@ pub async fn list_purchased_artifact_releases(
 
     Ok(json!({
         "product": product,
-        "arch": "linux-amd64",
+        "arch": artifact_arch(product),
         "broker_url": broker.broker_url,
         "releases": releases,
     }))
@@ -838,7 +851,7 @@ async fn presign_with_broker(
     }
     let body = serde_json::to_vec(&json!({
         "product": product,
-        "arch": "linux-amd64",
+        "arch": artifact_arch(product),
         "tag": tag,
         "asset": asset,
         "ttl_seconds": ttl,
@@ -895,6 +908,12 @@ async fn presign_with_broker(
         .ok_or_else(|| ArtifactError::new("artifact_link_invalid", 502))?;
     let origin = parsed.origin().ascii_serialization();
     if data.get("ok") != Some(&Value::Bool(true))
+        || data
+            .get("arch")
+            .is_some_and(|a| a != artifact_arch(product))
+        || data.get("product").is_some_and(|p| p != product)
+        || data.get("asset").is_some_and(|a| a != asset)
+        || data.get("tag").is_some_and(|t| t != tag)
         || data.get("route").and_then(Value::as_str) != Some("worker_signed")
         || origin != broker.broker_url
         || !parsed.username().is_empty()
@@ -962,7 +981,7 @@ pub async fn create_purchased_artifact_bundle_links(
         .unwrap_or(Value::Null);
     Ok(json!({
         "product": product,
-        "arch": "linux-amd64",
+        "arch": artifact_arch(product),
         "tag": tag,
         "expires_at": expires_at,
         "files": files,
@@ -1061,6 +1080,59 @@ if [[ "${{EUID:-$(id -u)}}" -ne 0 ]]; then
   exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "错误: 安装 CRAGGemini 需要 python3（用于校验清单并对齐 Antigravity CLI）。" >&2
+  exit 1
+fi
+
+GEMINI_FETCHER=/usr/local/lib/vm2api-gemini/scripts/fetch-default-gemini.py
+
+# 按载荷 manifest.json 的 min_agy_version 准备 $1/agy（$2 为现有 agy）。对不齐时返回非零，
+# 绝不把新内核和不满足要求的旧 agy 装在一起。
+align_agy() {{
+  local stage="$1" current_agy="$2" min have=""
+  if [[ -f "$GEMINI_FETCHER" ]] && grep -Fq -- '--payload-manifest' "$GEMINI_FETCHER"; then
+    local -a args=(--agy-only --payload-manifest "$stage/manifest.json" --dest "$stage/agy")
+    if [[ -f "$current_agy" ]]; then
+      args+=(--reuse-agy "$current_agy")
+    fi
+    python3 -I "$GEMINI_FETCHER" "${{args[@]}}" || return 1
+    return 0
+  fi
+  min="$(python3 - "$stage/manifest.json" << 'PY'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+caps = m.get("protocol_capabilities") if isinstance(m.get("protocol_capabilities"), dict) else {{}}
+v = m.get("min_agy_version") or caps.get("min_agy_version") or ""
+print(v if isinstance(v, str) else "")
+PY
+)" || return 1
+  if [[ -n "$min" ]]; then
+    if [[ -x "$current_agy" ]]; then
+      have="$(AGY_CLI_DISABLE_AUTO_UPDATE=true "$current_agy" --version 2>/dev/null | head -n 1)" || have=""
+    fi
+    python3 - "$have" "$min" << 'PY' || return 1
+import re, sys
+# 与宿主 gemini_agy_patch.parse_agy_semver 一致：同号预发布版低于正式版。
+def parse(v):
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9._-]+))?", v.strip())
+    if not m:
+        return None
+    major, minor, patch, pre = m.groups()
+    return (int(major), int(minor), int(patch), pre is None, pre or "")
+have, need = parse(sys.argv[1]), parse(sys.argv[2])
+if need is None:
+    raise SystemExit(f"manifest.json 的 min_agy_version 无效: {{sys.argv[2]}}")
+if have is None or have < need:
+    raise SystemExit(f"现有 Antigravity CLI {{sys.argv[1] or '缺失'}} 低于载荷要求 {{sys.argv[2]}}")
+PY
+  fi
+  if [[ -f "$current_agy" ]]; then
+    cp -a "$current_agy" "$stage/agy" || return 1
+  fi
+  return 0
+}}
+
 SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
 for f in craggemini craggemini.payload.enc libagy_bridge.so crag-license-public.pem manifest.json; do
   if [[ ! -f "$SCRIPT_DIR/$f" ]]; then
@@ -1099,8 +1171,11 @@ install -m 0644 -o root -g root "$SCRIPT_DIR/craggemini.payload.enc" "$STAGE/cra
 install -m 0644 -o root -g root "$SCRIPT_DIR/crag-license-public.pem" "$STAGE/crag-license-public.pem"
 install -m 0644 -o root -g root "$SCRIPT_DIR/manifest.json" "$STAGE/manifest.json"
 
-if [[ -f "$TARGET/agy" ]]; then
-  cp -a "$TARGET/agy" "$STAGE/agy"
+if ! align_agy "$STAGE" "$TARGET/agy"; then
+  echo "错误: 无法按载荷要求（min_agy_version）准备 Antigravity CLI (agy)，现有安装未改动。" >&2
+  echo "请先同步宿主 Gemini 组件后重试（会按载荷自动下载并校验匹配的 agy）:" >&2
+  echo "  sudo bash $INSTALL_DIR/deploy/install.sh prepare-gemini --dir $INSTALL_DIR" >&2
+  exit 1
 fi
 
 if [[ -d "$TARGET" ]]; then
@@ -1132,8 +1207,12 @@ async fn download_broker_asset(
     max_bytes: usize,
 ) -> Result<Vec<u8>, ArtifactError> {
     let url = format!(
-        "{}/v1/download/{}/linux-amd64/{}/{}",
-        broker.broker_url, product, tag, asset
+        "{}/v1/download/{}/{}/{}/{}",
+        broker.broker_url,
+        product,
+        artifact_arch(product),
+        tag,
+        asset
     );
     let resp = fetch
         .fetch(FetchRequest {
@@ -1318,4 +1397,125 @@ pub fn random_hex_bytes(n: usize) -> String {
     let mut buf = vec![0u8; n];
     let _ = getrandom::getrandom(&mut buf);
     hex::encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    // #4773: the offline package used to copy the host's old agy next to a kernel that needs a
+    // newer one. Run the generated install.sh end to end against a fake agy (no host fetcher).
+    #[test]
+    fn offline_install_refuses_an_agy_below_the_payload_minimum() {
+        let mut script =
+            build_craggemini_install_script("payload-2026.12.20-gemini-0.6.52", "0.6.52");
+        // Run the real entry unprivileged: drop the root gate and root ownership, and
+        // leave no host fetcher so the script's own min_agy_version check decides.
+        for (from, to) in [
+            (
+                r#"if [[ "${EUID:-$(id -u)}" -ne 0 ]]"#,
+                r#"if false && [[ "${EUID:-$(id -u)}" -ne 0 ]]"#,
+            ),
+            (" -o root -g root ", " "),
+            (
+                "GEMINI_FETCHER=/usr/local/lib/vm2api-gemini/scripts/fetch-default-gemini.py",
+                "GEMINI_FETCHER=/nonexistent/fetch-default-gemini.py",
+            ),
+        ] {
+            assert!(script.contains(from), "generated install.sh lost {from:?}");
+            script = script.replace(from, to);
+        }
+        let dir = std::env::temp_dir().join(format!("vm2-crag-offline-agy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (pkg, bin, install) = (dir.join("pkg"), dir.join("bin"), dir.join("install"));
+        let gemini = install.join("share/gemini");
+        let current = gemini.join("current");
+        for d in [&pkg, &bin, &current] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let write_exec = |path: &Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // Exercise the complete platform gate even on ARM64 or macOS test hosts.
+        write_exec(
+            &bin.join("uname"),
+            "#!/bin/sh\ncase $1 in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 1 ;; esac\n",
+        );
+        // No systemd unit: the script ends with the "installed to $TARGET" branch.
+        write_exec(&bin.join("systemctl"), "#!/bin/sh\nexit 1\n");
+        write_exec(&pkg.join("install.sh"), &script);
+        let mut sha = serde_json::Map::new();
+        for name in ["craggemini", "craggemini.payload.enc", "libagy_bridge.so"] {
+            std::fs::write(pkg.join(name), format!("new {name}")).unwrap();
+            let digest = hex::encode(Sha256::digest(format!("new {name}").as_bytes()));
+            sha.insert(name.into(), Value::from(digest));
+        }
+        std::fs::write(pkg.join("crag-license-public.pem"), "pem").unwrap();
+        std::fs::write(
+            pkg.join("manifest.json"),
+            json!({"min_agy_version": "1.6.0", "sha256": sha}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(current.join("craggemini"), "old kernel").unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let entries = || {
+            let mut names: Vec<String> = std::fs::read_dir(&gemini)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let run = |agy_version: &str| {
+            write_exec(
+                &current.join("agy"),
+                &format!("#!/bin/sh\necho {agy_version}\n"),
+            );
+            Command::new("bash")
+                .arg(pkg.join("install.sh"))
+                .arg("--dir")
+                .arg(&install)
+                .env("PATH", &path)
+                .status()
+                .unwrap()
+                .success()
+        };
+        for stale in ["1.5.27", "1.6.0-rc.1"] {
+            assert!(
+                !run(stale),
+                "agy {stale} must not be paired with min_agy_version 1.6.0"
+            );
+            assert_eq!(entries(), ["current"], "agy {stale}: no swap, no leftovers");
+            assert_eq!(
+                std::fs::read_to_string(current.join("craggemini")).unwrap(),
+                "old kernel"
+            );
+            assert!(
+                std::fs::read_to_string(current.join("agy"))
+                    .unwrap()
+                    .contains(stale)
+            );
+        }
+        assert!(run("1.6.0"));
+        let after = entries();
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert!(after[1].starts_with("previous."), "{after:?}");
+        assert_eq!(
+            std::fs::read_to_string(current.join("craggemini")).unwrap(),
+            "new craggemini"
+        );
+        assert!(
+            std::fs::read_to_string(current.join("agy"))
+                .unwrap()
+                .contains("1.6.0")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

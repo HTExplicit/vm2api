@@ -6,7 +6,7 @@
  *   VM2API_DATABASE_URL / DATABASE_URL / DATABASE_HOST / PGHOST — PG connection
  */
 
-import { startPgReadPool, stopSqlitePool, usagePoolEnabled } from './sqlite-pool.mjs'
+import { startPgReadPool, stopPgReadPool, usagePoolEnabled } from './sqlite-pool.mjs'
 import { armWriteBehind, flushWrites } from './write-behind.mjs'
 import { resolveDbDriver, resolvePgConfig } from './pg/config.mjs'
 import { createPgPool } from './pg/pg-pool.mjs'
@@ -138,10 +138,6 @@ export function hasReadPool(database) {
   return database === _db && usagePoolEnabled()
 }
 
-export function getDbPath() {
-  return null
-}
-
 export function getDbEngine() {
   return 'postgres'
 }
@@ -158,7 +154,7 @@ export function closeDatabase() {
   flushWrites()
   armWriteBehind(null)
   stopDashboardAggregator()
-  stopSqlitePool()
+  stopPgReadPool()
   if (_db) {
     try {
       _db.close()
@@ -178,7 +174,7 @@ export async function closeDatabaseAsync() {
   flushWrites()
   armWriteBehind(null)
   stopDashboardAggregator()
-  await stopSqlitePool()
+  stopPgReadPool()
   await closeCacheRuntime().catch(() => {})
   if (_db) {
     try {

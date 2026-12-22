@@ -98,7 +98,10 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
           masked: maskApiKeyItem(item),
           status: item.status || 'active',
           isDefault: def === pool.id,
-          bindingMode: item.pool_binding_mode || 'strict_pool',
+          bindingMode:
+            item.pool_binding_mode === 'legacy_scope'
+              ? 'legacy_scope'
+              : 'strict_pool',
           maxConcurrency: Number(item.max_concurrency || 0),
           rpm: Number(item.rpm || 0),
           item,
@@ -111,7 +114,9 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
 
   const unboundKeys = useMemo(() => {
     const boundIds = new Set(boundKeys.map((k) => k.id))
-    return allKeys.filter((k) => !boundIds.has(k.id))
+    return allKeys.filter(
+      (k) => k.key_mode !== 'image_only' && !boundIds.has(k.id)
+    )
   }, [allKeys, boundKeys])
 
   const invalidateAll = async () => {
@@ -279,16 +284,24 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
                     · {row.rpm ? `RPM ${row.rpm}` : 'RPM 不限'}
                   </TableCell>
                   <TableCell className='text-right'>
-                    <Button
-                      size='sm'
-                      variant='destructive-outline'
-                      aria-label={`解绑 ${row.name || row.id}`}
-                      disabled={unbindMut.isPending}
-                      onClick={() => setUnbindTarget(row)}
-                    >
-                      <Unlink className='size-3.5' aria-hidden='true' />
-                      解绑
-                    </Button>
+                    {allKeys.some(
+                      (k) => k.id === row.id && k.key_mode === 'image_only'
+                    ) ? (
+                      <Link className='text-primary underline' to='/keys'>
+                        生图专属 · 前往密钥编辑
+                      </Link>
+                    ) : (
+                      <Button
+                        size='sm'
+                        variant='destructive-outline'
+                        aria-label={`解绑 ${row.name || row.id}`}
+                        disabled={unbindMut.isPending}
+                        onClick={() => setUnbindTarget(row)}
+                      >
+                        <Unlink className='size-3.5' aria-hidden='true' />
+                        解绑
+                      </Button>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}

@@ -14,6 +14,29 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait AuthStore: Send + Sync {
+    /// Only successful, locally started Claude conversations establish trust.
+    async fn claude_session_known(&self, _digest: &str, _days: i32) -> Result<bool, StoreError> {
+        Err(StoreError::NotImplemented("Claude session trust"))
+    }
+
+    async fn confirm_claude_session(&self, _digest: &str, _days: i32) -> Result<(), StoreError> {
+        Err(StoreError::NotImplemented("Claude session trust"))
+    }
+
+    /// A request-scoped billing handle. None means the last unit is already held or used.
+    /// Implementations without a durable arbiter must not grant a capped request.
+    async fn reserve_request_quota(
+        &self,
+        _key_id: &str,
+        _request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        Err(StoreError::NotImplemented("request quota reservations"))
+    }
+
+    fn image_billing_pool(&self) -> Option<&crate::PgPool> {
+        None
+    }
+
     async fn authenticate_api_key(
         &self,
         raw_key: &str,
@@ -124,6 +147,15 @@ pub trait AuthStore: Send + Sync {
         Ok(KeyRecentRequestsPage::default())
     }
 
+    async fn image_model_policies(
+        &self,
+    ) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), StoreError> {
+        Ok((
+            self.read_setting_json("gpt_model_policy").await?,
+            self.read_setting_json("gemini_model_policy").await?,
+        ))
+    }
+
     async fn read_setting_json(&self, _key: &str) -> Result<Option<serde_json::Value>, StoreError> {
         Ok(None)
     }
@@ -178,6 +210,12 @@ pub trait FleetSnapshotStore: Send + Sync {
         Vec::new()
     }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
+    /// Identity and plan of the account behind a node, as the panel's risk scope shows it
+    /// (`id`, `account_id`, `email`, `name`, `platform`, plan). `None` before the first topology
+    /// sync and for nodes without a slot.
+    fn scope_account(&self, _node_key: &str) -> Option<Arc<serde_json::Value>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -259,6 +297,10 @@ pub trait RiskDataStore: Send + Sync {
         _now_ms: u64,
     ) -> Result<bool, StoreError> {
         Ok(false)
+    }
+
+    async fn trip_chunk_guard(&self, _turn_sha256: &str) -> Result<(), StoreError> {
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

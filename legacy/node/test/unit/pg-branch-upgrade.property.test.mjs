@@ -49,10 +49,10 @@ test('migration prefixes stay distinct across released, local and future numeric
   assert.throws(() => listPgMigrationFiles(dir), /duplicate pg migration version prefix/)
 })
 
-test('apply once from empty, 041, 041p06, 041p07 or 044, preserve existing data and checksums, reject tampering', async (t) => {
+test('apply once from empty, 041, 041p06, 041p07, 044 or 048, preserve existing data and checksums, reject tampering', async (t) => {
   const prior = [...released, ...branch.slice(0, -1)]
   const expected = files.map((name) => ({ version: version(name), name, checksum: checksums(name) }))
-  for (const installed of [[], released, prior, [...released, ...branch], files.filter((name) => name < '045_')]) {
+  for (const installed of [[], released, prior, [...released, ...branch], files.filter((name) => name < '045_'), files.filter((name) => name < '049_')]) {
     await withPgTestSchema(
       async (schemaUrl) => {
         const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
@@ -64,7 +64,7 @@ test('apply once from empty, 041, 041p06, 041p07 or 044, preserve existing data 
           if (installed.length) {
             assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: fixture(t, installed) }), installed)
             before = await ledger()
-            if (installed.at(-1).startsWith('044_')) {
+            if (/^04[48]_/.test(installed.at(-1))) {
               await pool.query(`INSERT INTO api_keys (id, name, key, key_hash, allowed_models, quota_used)
                 VALUES ('pre-upgrade', 'fixture', 'old', 'old-hash', 'legacy-model-list', 1.25)`)
             }
@@ -75,8 +75,8 @@ test('apply once from empty, 041, 041p06, 041p07 or 044, preserve existing data 
           }
           assert.deepEqual(await applyPgMigrations(pool), files.slice(installed.length))
           const after = await ledger()
-          assert.deepEqual(after.slice(-7).map((r) => r.version), ['042', '043', '044', '045', '046', '047', '048'])
-          if (before.at(-1)?.version === '044') {
+          assert.deepEqual(after.slice(-25).map((r) => r.version), Array.from({ length: 25 }, (_, i) => String(i + 42).padStart(3, '0')))
+          if (['044', '048'].includes(before.at(-1)?.version)) {
             const keys = await pool.query("SELECT key_mode, image_billing, allowed_models, quota_used FROM api_keys WHERE id = 'pre-upgrade'")
             assert.deepEqual(keys.rows, [{ key_mode: 'standard', image_billing: null, allowed_models: 'legacy-model-list', quota_used: 1.25 }])
             const indexes = await pool.query(`SELECT indexrelid FROM pg_index WHERE indisvalid AND indisready AND indexrelid IN

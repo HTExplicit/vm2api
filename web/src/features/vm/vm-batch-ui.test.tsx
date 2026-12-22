@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { clearVmRestriction, restrictionTitle } from './clear-restriction'
 import { VmBatchBar } from './vm-batch-bar'
-import { batchActionPermissions } from './vm-batch-model'
+import { batchActionPermissions } from './vm-batch-selection'
 import { VmTable } from './vm-list-table'
 import { VmRack } from './vm-rack'
 
@@ -138,6 +138,25 @@ describe('VM batch UI components', () => {
     expect(userHtml).toContain('关闭调度 (1)')
     expect(userHtml).not.toContain('重置槽位')
     expect(userHtml).not.toContain('删除 (')
+  })
+
+  it('分页时区分本页与全部筛选结果，并提示其他页已选多少', () => {
+    const html = wrap(
+      <VmBatchBar
+        visibleVms={sampleVms}
+        pageIds={['vm-02']}
+        selectedVms={[sampleVms[0]]}
+        hiddenSelectedCount={0}
+        perms={batchActionPermissions('admin')}
+        onSelectIds={() => undefined}
+        onClear={() => undefined}
+        onTrigger={() => undefined}
+        onExit={() => undefined}
+      />
+    )
+    expect(html).toContain('本页 0 台，其他页 1 台')
+    expect(html).toContain('全选本页 (1)')
+    expect(html).toContain('全选全部筛选结果 (2)')
   })
 
   it('renders checkboxes in VmTable and VmRack only when selection mode is active', () => {

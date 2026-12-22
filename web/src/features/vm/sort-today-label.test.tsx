@@ -7,7 +7,7 @@ import {
   environmentManager,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import { useCreateExit } from './create-exit-field'
@@ -19,6 +19,7 @@ import {
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
 } from './queries'
+import { VmActionMenu } from './vm-action-menu'
 import { VmActionsProvider } from './vm-actions-provider'
 
 const recordedQueries = vi.hoisted(
@@ -46,6 +47,19 @@ const detailHarness = vi.hoisted(() => ({
   buttonClicks: [] as Array<{
     label: string
     onClick?: () => void
+    disabled?: boolean
+  }>,
+  navigateSpy: vi.fn(),
+  blockers: [] as Array<{
+    enableBeforeUnload?: boolean
+    shouldBlockFn: (args: {
+      current: { pathname: string; search: object }
+      next: { pathname: string; search: object }
+    }) => boolean
+  }>,
+  menuItems: [] as Array<{
+    label: string
+    onSelect?: () => void
     disabled?: boolean
   }>,
   inputs: [] as Array<{
@@ -230,14 +244,62 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/ui/dropdown-menu', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/ui/dropdown-menu')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    DropdownMenu: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => (
+      <>{children}</>
+    ),
+    DropdownMenuContent: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
+    DropdownMenuCheckboxItem: ({
+      children,
+      checked,
+    }: React.ComponentProps<typeof actual.DropdownMenuCheckboxItem>) => (
+      <div role='menuitemcheckbox' aria-checked={checked === true}>
+        {children}
+      </div>
+    ),
+    DropdownMenuItem: (
+      props: React.ComponentProps<typeof actual.DropdownMenuItem>
+    ) => {
+      detailHarness.menuItems.push({
+        label: textOf(props.children).trim(),
+        onSelect: props.onSelect as unknown as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return <div role='menuitem'>{props.children}</div>
+    },
+    DropdownMenuSeparator: () => <hr />,
+  }
+})
+
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return { ...actual, api: vi.fn() }
 })
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
-  useNavigate: () => vi.fn(),
+  useNavigate: () => detailHarness.navigateSpy,
   useParams: () => ({ id: 'vm-01' }),
+  useBlocker: (opts: (typeof detailHarness.blockers)[number]) => {
+    detailHarness.blockers.push(opts)
+  },
 }))
 vi.mock('@/features/vm/create-vm-dialog', () => ({
   CreateVmDialog: () => null,
@@ -266,6 +328,31 @@ vi.mock('@/components/ui/select', () => ({
 describe('VM today sort wording and query convergence', () => {
   beforeEach(() => {
     recordedQueries.length = 0
+  })
+
+  it('offers a retry button when the /vm list fails to load (review suggestion B)', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client
+      .getQueryCache()
+      .build(client, { queryKey: ['panel', 'vms'] })
+      .setState({
+        status: 'error',
+        error: new Error('upstream 500'),
+        fetchStatus: 'idle',
+      })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmListPage />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('加载失败')
+    expect(html).toContain('upstream 500')
+    expect(html).toMatch(
+      /<button[^>]*>(?:<span[^>]*>)?重试(?:<\/span>)?<\/button>/
+    )
   })
 
   it('names the Shanghai-calendar sort as Beijing time and does not poll /usage for admin', () => {
@@ -299,6 +386,118 @@ describe('VM today sort wording and query convergence', () => {
     expect(client.getQueryCache().find({ queryKey: ['panel', 'usage'] })).toBe(
       undefined
     )
+  })
+
+  // 离开列表页再回来（槽位详情的「虚拟机列表」、浏览器后退），视图接着上次离开时的样子：
+  // 搜索词、状态、平台、供应商、排序都从 sessionStorage 里存下的那份恢复。
+  describe('VM list view restore', () => {
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const ids = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => `vm-${pad(from + i)}`)
+    // 50 台：vm-01..25 是 GPT，vm-26..50 是 Claude；vm-03 不可用（默认排序沉底）；
+    // vm-10、vm-27 挂了号商 vendor-b。
+    const items = Array.from({ length: 50 }, (_, i) => ({
+      id: `vm-${pad(i + 1)}`,
+      name: `slot-${pad(i + 1)}`,
+      platform: i < 25 ? 'openai' : 'anthropic',
+      availability_state: i === 2 ? 'unavailable' : ('available' as const),
+      ...([9, 26].includes(i) ? { supplier_id: 'vendor-b' } : {}),
+    }))
+    const blank = {
+      q: '',
+      filter: 'all',
+      kind: 'all',
+      supplierFilter: 'all',
+      page: 1,
+      sort: 'slot',
+      dir: 'asc',
+    }
+    async function renderSaved(saved: Record<string, unknown> | null) {
+      const store = new Map<string, string>()
+      if (saved) {
+        store.set('kin.vm.list-view-state:alice', JSON.stringify(saved))
+      }
+      vi.stubGlobal('window', {
+        sessionStorage: { getItem: (k: string) => store.get(k) ?? null },
+      })
+      vi.stubGlobal('localStorage', {
+        getItem: (k: string) =>
+          k === 'kin_console_user'
+            ? 'alice'
+            : k === 'vm-list-view'
+              ? 'list'
+              : null,
+      })
+      detailHarness.inputs.length = 0
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      client.setQueryData(['panel', 'me'], { role: 'admin' })
+      client.setQueryData(['panel', 'vms'], { items })
+      // 列表视图按需加载，等流渲染完整后再取 HTML。
+      const stream = await renderToReadableStream(
+        <QueryClientProvider client={client}>
+          <VmListPage />
+        </QueryClientProvider>
+      )
+      await stream.allReady
+      const html = await new Response(stream).text()
+      return {
+        html,
+        rows: [...html.matchAll(/展开 (vm-\d+) 明细/g)].map((m) => m[1]),
+        search: detailHarness.inputs.find(
+          (input) => input.ariaLabel === '搜索槽位'
+        )?.value,
+      }
+    }
+    afterEach(() => vi.unstubAllGlobals())
+
+    it('starts from a blank view when nothing was saved', async () => {
+      const view = await renderSaved(null)
+      expect(view.search).toBe('')
+      // 虚拟表格只预渲染首批行，编号升序下 Claude 在前。
+      expect(view.rows.slice(0, 3)).toEqual(ids(26, 28))
+    })
+
+    it('restores the view the user left with', async () => {
+      const savedWith = (patch: Record<string, unknown>) => ({
+        ...blank,
+        ...patch,
+      })
+      const search = await renderSaved(savedWith({ q: 'vm-4' }))
+      expect(search.search).toBe('vm-4')
+      expect(search.rows).toEqual(ids(40, 49))
+      expect(
+        (await renderSaved(savedWith({ filter: 'unavailable' }))).rows
+      ).toEqual(['vm-03'])
+      expect((await renderSaved(savedWith({ kind: 'gpt' }))).rows).toEqual([
+        'vm-01',
+        'vm-02',
+        ...ids(4, 25),
+        'vm-03',
+      ])
+      expect(
+        (await renderSaved(savedWith({ supplierFilter: 'vendor-b' }))).rows
+      ).toEqual(['vm-27', 'vm-10'])
+      // 旧列表连续展示所有结果，先前的分页值不能截断列表。
+      expect((await renderSaved(savedWith({ page: 3 }))).rows).toEqual(
+        (await renderSaved(null)).rows
+      )
+      const newest = await renderSaved(savedWith({ sort: 'slot', dir: 'desc' }))
+      expect(newest.rows.slice(0, 3)).toEqual(['vm-25', 'vm-24', 'vm-23'])
+      expect(newest.html).toContain('当前降序，切到升序')
+    })
+
+    it('keeps the page usable when what was saved is no longer valid', async () => {
+      const view = await renderSaved({
+        q: 'vm-4',
+        filter: 'gone-with-an-update',
+        page: -1,
+        sort: 'no-such-sort',
+      })
+      expect(view.rows).toEqual(ids(40, 49))
+      expect(view.html).toContain('当前升序，切到降序')
+    })
   })
 
   it('uses non-polling vms list instead of dashboard polling on VmDetailPage for admin', () => {
@@ -435,7 +634,7 @@ describe('VM today sort wording and query convergence', () => {
     ).toContain('桌面')
   })
 
-  it('gates hidden account and desktop tab queries by active tab while keeping unified desktop queryKey', () => {
+  it('gates hidden account and desktop tab queries by active tab while keeping unified desktop queryKey', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -465,20 +664,19 @@ describe('VM today sort wording and query convergence', () => {
         <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
       </QueryClientProvider>
     )
-    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
-      false
-    )
-    expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
-      false
-    )
+    // 账号面板首次打开前尚未挂载，连禁用的订阅也不创建。
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
+    expect(findQuery(['panel', 'model-policy', 'anthropic'])).toBeUndefined()
     expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
 
     recordedQueries.length = 0
-    renderToStaticMarkup(
+    const account = await renderToReadableStream(
       <QueryClientProvider client={client}>
         <VmDetailBody id='vm-01' tab='account' onTabChange={() => {}} />
       </QueryClientProvider>
     )
+    await account.allReady
+    await account.cancel()
     expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
       true
     )
@@ -494,9 +692,7 @@ describe('VM today sort wording and query convergence', () => {
       </QueryClientProvider>
     )
     expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(true)
-    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
-      false
-    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
   })
 
   it('gates /api/panel/proxies in useCreateExit to admin users only', () => {
@@ -598,6 +794,52 @@ describe('VM today sort wording and query convergence', () => {
     expect(filteredEmpty).toContain('没有符合当前筛选的槽位。')
     expect(filteredEmpty).toContain('>清除筛选<')
     expect(filteredEmpty).not.toContain('>创建<')
+  })
+
+  it('only posts Gemini disable after confirming the VM menu action', () => {
+    const apiMock = vi.mocked(api).mockReset().mockResolvedValue({ ok: true })
+    const client = new QueryClient()
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    const vm = {
+      id: 'gemini-01',
+      name: 'Alpha',
+      gemini: { auth_method: 'oauth', auth_state: 'authorized' },
+    } as import('@/types/panel-vm').Vm
+    detailHarness.hooks = { values: [], cursor: 0 }
+    const renderMenu = () => {
+      detailHarness.hooks!.cursor = 0
+      detailHarness.menuItems.length = 0
+      detailHarness.confirmDialogs.length = 0
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmActionsProvider slots={[vm]}>
+            <VmActionMenu vm={vm} />
+          </VmActionsProvider>
+        </QueryClientProvider>
+      )
+    }
+
+    try {
+      renderMenu()
+      const disable = detailHarness.menuItems.find(
+        (item) => item.label === '停用'
+      )
+      expect(disable?.disabled).toBe(false)
+      disable?.onSelect?.()
+      renderMenu()
+      expect(apiMock).not.toHaveBeenCalled()
+      const dialog = detailHarness.confirmDialogs.find((item) => item.open)
+      expect(dialog?.title).toContain(vm.name)
+      expect(dialog?.confirmText).toBe('停用环境')
+      dialog?.handleConfirm?.()
+      expect(apiMock).toHaveBeenCalledExactlyOnceWith(
+        '/api/panel/gemini/environments/gemini-01/disable',
+        { method: 'POST' }
+      )
+    } finally {
+      detailHarness.hooks = null
+      client.clear()
+    }
   })
 
   it('requires typing the slot ID before deleting from VmDetailBody and disables confirm while isLoading', () => {
@@ -914,6 +1156,8 @@ async function setupStatefulQueryHarness(opts?: {
 }
 
 describe('OfficialCcCard cross-tab progress tracking', () => {
+  // 前面的用例渲染列表时会触发按需加载；等它们落定再重置模块，否则会混进未 mock 的 react。
+  beforeEach(() => vi.dynamicImportSettled())
   afterEach(() => {
     environmentManager.setIsServer(() => defaultIsServer)
     vi.useRealTimers()
@@ -1421,7 +1665,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         items: [{ id: 'vm-cache', name: 'from-cache' }],
       })
       const { VmActionsProvider } = await import('./vm-actions-provider')
-      const { VmDetailCard } = await import('./vm-detail-card')
       const findDetailCard = (
         node: ReactNode
       ): ReactElement<{ vm: { id: string; name?: string } | null }> | null => {
@@ -1437,7 +1680,9 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
           children?: ReactNode
           vm?: { id: string; name?: string } | null
         }>
-        if (el.type === VmDetailCard) return el as never
+        // 详情卡按需加载，按它独有的 props 识别：带 vm 且带 accounts。
+        if (el.props && 'vm' in el.props && 'accounts' in el.props)
+          return el as never
         return findDetailCard(el.props?.children)
       }
       try {
@@ -1517,7 +1762,104 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       h.unmount()
     }
   })
+
+  it('offers the new slot from the created toast without navigating on its own', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'vms', 'create-options'], {
+      vm: { default_runtime: 'docker' },
+      kvm: { available: false },
+    })
+    const { useCreateVmDraft } = await import('./create-vm-form')
+    let latestDraft: ReturnType<typeof useCreateVmDraft> = null!
+    function DraftProbe() {
+      latestDraft = useCreateVmDraft({})
+      return null
+    }
+    /** 提交一次，返回「已创建」提示上的按钮。 */
+    const createdToastAction = async () => {
+      h.toastMock.success.mockClear()
+      detailHarness.navigateSpy.mockClear()
+      latestDraft.create.mutate()
+      await vi.waitFor(() =>
+        expect(h.toastMock.success).toHaveBeenCalledTimes(1)
+      )
+      // 提示出现时还停在原页：去不去详情由用户点
+      expect(detailHarness.navigateSpy).not.toHaveBeenCalled()
+      return h.toastMock.success.mock.calls[0][1]?.action
+    }
+
+    try {
+      h.apiMock.mockResolvedValue({ id: 'vm-new' })
+      h.render(DraftProbe, {})
+      expect(h.toastMock.success.mock.calls).toHaveLength(0)
+      const action = await createdToastAction()
+      expect(h.toastMock.success.mock.calls[0][0]).toBe('已创建 vm-new')
+      action!.onClick()
+      expect(detailHarness.navigateSpy).toHaveBeenLastCalledWith({
+        to: '/vm/$id',
+        params: { id: 'vm-new' },
+      })
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('keeps the shortcut on the created-but-failed-to-start warning', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'vms', 'create-options'], {
+      vm: { default_runtime: 'docker' },
+      kvm: { available: false },
+    })
+    h.apiMock.mockResolvedValue({ id: 'vm-new', start_error: '开机超时' })
+    const { useCreateVmDraft } = await import('./create-vm-form')
+    let latestDraft: ReturnType<typeof useCreateVmDraft> = null!
+    function DraftProbe() {
+      latestDraft = useCreateVmDraft({})
+      return null
+    }
+    try {
+      h.render(DraftProbe, {})
+      latestDraft.create.mutate()
+      await vi.waitFor(() => expect(h.toastMock.warning).toHaveBeenCalled())
+      // 槽已经建出来了，开机失败也要能点过去看
+      const [message, options] = h.toastMock.warning.mock.calls[0]
+      expect(message).toBe('已创建 vm-new，开机失败：开机超时')
+      expect(h.toastMock.success).not.toHaveBeenCalled()
+      options.action.onClick()
+      expect(detailHarness.navigateSpy).toHaveBeenLastCalledWith({
+        to: '/vm/$id',
+        params: { id: 'vm-new' },
+      })
+    } finally {
+      h.unmount()
+    }
+  })
 })
+
+function findByText(
+  node: ReactNode,
+  label: string
+): ReactElement<{ onClick: () => void }> {
+  const walk = (n: ReactNode): ReactElement<{ onClick: () => void }> | null => {
+    if (Array.isArray(n)) {
+      for (const child of n) {
+        const hit = walk(child)
+        if (hit) return hit
+      }
+      return null
+    }
+    if (!n || typeof n !== 'object' || !('props' in n)) return null
+    const el = n as ReactElement<{ onClick: () => void; children?: ReactNode }>
+    return el.props.children === label && 'onClick' in el.props
+      ? el
+      : walk(el.props.children)
+  }
+  const hit = walk(node)
+  if (!hit) throw new Error(`没有找到按钮：${label}`)
+  return hit
+}
 
 describe('VM destructive action confirmations', () => {
   afterEach(() => {
@@ -1637,6 +1979,98 @@ describe('VM destructive action confirmations', () => {
       ;(retryDialog.props.handleConfirm as () => void)()
       await new Promise((r) => setTimeout(r, 0))
       expect(patchCount).toBe(2)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('keeps the dialog open and blocks leaving the page while a dialog write is in flight', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { VmRecoveryDialog } = await import('./vm-recovery-dialog')
+    const { VmWriteGuard } = await import('./vm-write-guard')
+    const { QueryClientProvider } = await vi.importActual<
+      typeof import('@tanstack/react-query')
+    >('@tanstack/react-query')
+    let finish!: (value: unknown) => void
+    h.apiMock.mockImplementation((path: string) =>
+      path.endsWith('/recover')
+        ? new Promise((resolve) => (finish = resolve))
+        : Promise.resolve({ ok: true, checks: [] })
+    )
+    const onOpenChange = vi.fn()
+    const dialog = () =>
+      h.render(VmRecoveryDialog, {
+        vm: { id: 'vm-01', name: 'Slot 01' } as never,
+        open: true,
+        onOpenChange,
+      }) as ReactElement<{ onOpenChange: (open: boolean) => void }>
+    const guard = () => {
+      detailHarness.blockers = []
+      renderToStaticMarkup(
+        <QueryClientProvider client={h.client}>
+          <VmWriteGuard />
+        </QueryClientProvider>
+      )
+      return detailHarness.blockers[0]
+    }
+    try {
+      expect(guard()).toBeUndefined()
+      findByText(dialog(), '恢复服务（关机→开机）').props.onClick()
+      await new Promise((r) => setTimeout(r, 0))
+
+      dialog().props.onOpenChange(false)
+      expect(onOpenChange).not.toHaveBeenCalled()
+      const blocker = guard()
+      const at = (pathname: string, search = {}) => ({ pathname, search })
+      expect(blocker.enableBeforeUnload).toBe(true)
+      expect(
+        blocker.shouldBlockFn({ current: at('/vm'), next: at('/pools') })
+      ).toBe(true)
+      expect(
+        blocker.shouldBlockFn({
+          current: at('/vm', { platform: 'claude' }),
+          next: at('/vm'),
+        })
+      ).toBe(true)
+      expect(
+        blocker.shouldBlockFn({ current: at('/vm'), next: at('/vm') })
+      ).toBe(false)
+
+      finish({ ok: true, vm_id: 'vm-01', duration_ms: 1, steps: [] })
+      await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
+      expect(guard()).toBeUndefined()
+      dialog().props.onOpenChange(false)
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('asks again instead of clearing a supplier tag that changed after the dialog opened', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { SupplierTagDialog } =
+      await import('@/features/afo/supplier-tag-dialog')
+    h.apiMock.mockResolvedValue({ ok: true })
+    const dialog = (supplier_id: string) =>
+      h.render(SupplierTagDialog, {
+        vm: { id: 'vm-01', supplier: { supplier_id } } as never,
+        open: true,
+        onOpenChange: vi.fn(),
+      })
+    const clear = (supplier: string) =>
+      findByText(dialog(supplier), '清除标记').props.onClick()
+    try {
+      dialog('sup-a')
+      clear('sup-b')
+      expect(h.apiMock).not.toHaveBeenCalled()
+      expect(h.toastMock.warning).toHaveBeenCalledWith(
+        '供应商标记已变更为 sup-b，请核对后重新操作。'
+      )
+
+      clear('sup-b')
+      await new Promise((r) => setTimeout(r, 0))
+      expect(h.apiMock).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(h.apiMock.mock.calls[0][1].body).supplier).toBeNull()
     } finally {
       h.unmount()
     }
@@ -1766,8 +2200,6 @@ describe('VM destructive action confirmations', () => {
       hList.client.setQueryData(['panel', 'me'], { role: 'admin' })
       hList.client.setQueryData(['panel', 'vms'], { items: [vm1, vm2] })
       hList.client.setQueryData(['panel', 'proxies'], { proxies: [] })
-      const { ConfirmDialog: ListConfirmDialog } =
-        await import('@/components/confirm-dialog')
       const { VmActionsProvider: ListActionsProvider } =
         await import('./vm-actions-provider')
       const { VmListPage } = await import('./list-page')
@@ -1787,13 +2219,13 @@ describe('VM destructive action confirmations', () => {
         listTree = hList.render(VmListPage, {})
         const resetDlg = findNodes(
           listTree,
-          (el) => el.type === ListConfirmDialog && el.props.open === true
+          (el) => el.props.target === vm1 && !!el.props.returnFocusRef
         )[0]
         expect(resetDlg).toBeDefined()
         expect(
           (resetDlg.props.returnFocusRef as { current: unknown })?.current
         ).toBe(row1Trigger)
-        ;(resetDlg.props.onOpenChange as (open: boolean) => void)(false)
+        ;(resetDlg.props.onClose as () => void)()
 
         listTree = hList.render(VmListPage, {})
         const providerEl2 = findNodes(
@@ -1809,7 +2241,7 @@ describe('VM destructive action confirmations', () => {
         listTree = hList.render(VmListPage, {})
         const delDlg = findNodes(
           listTree,
-          (el) => el.type === ListConfirmDialog && el.props.open === true
+          (el) => el.props.target === vm1 && !!el.props.returnFocusRef
         )[0]
         expect(delDlg).toBeDefined()
         expect(
@@ -2109,7 +2541,9 @@ describe('VM destructive action confirmations', () => {
     const h = await setupStatefulQueryHarness()
     h.client.setQueryData(['panel', 'me'], { role: 'admin' })
     const { VmActionsProvider } = await import('./vm-actions-provider')
-    const { VmPackageDialog } = await import('./vm-package-dialog')
+    // 打包弹窗按需加载，按它独有的 props 识别。
+    const isPackageDialog = (el: ReactElement<Record<string, unknown>>) =>
+      'vmId' in el.props && 'kind' in el.props
     try {
       const slots = Array.from({ length: 60 }, (_, idx) => ({
         id: `vm-${idx + 1}`,
@@ -2120,9 +2554,7 @@ describe('VM destructive action confirmations', () => {
         slots,
         children: null,
       })
-      expect(
-        findElements(providerTree, (el) => el.type === VmPackageDialog)
-      ).toHaveLength(0)
+      expect(findElements(providerTree, isPackageDialog)).toHaveLength(0)
 
       // 2) Calling openPackage mounts a single VmPackageDialog on demand for that slot
       const ctxValue = (
@@ -2141,10 +2573,7 @@ describe('VM destructive action confirmations', () => {
         slots,
         children: null,
       })
-      const dialogs = findElements(
-        providerTree,
-        (el) => el.type === VmPackageDialog
-      )
+      const dialogs = findElements(providerTree, isPackageDialog)
       expect(dialogs).toHaveLength(1)
       expect(dialogs[0].props.vmId).toBe('vm-43')
       expect(dialogs[0].props.kind).toBe('vm')
@@ -2156,9 +2585,7 @@ describe('VM destructive action confirmations', () => {
         slots,
         children: null,
       })
-      expect(
-        findElements(providerTree, (el) => el.type === VmPackageDialog)
-      ).toHaveLength(0)
+      expect(findElements(providerTree, isPackageDialog)).toHaveLength(0)
 
       // 4) VmActionMenu never mounts VmPackageDialog and registers zero extra ['panel','me'] observers
       const hMenu = await setupStatefulQueryHarness()

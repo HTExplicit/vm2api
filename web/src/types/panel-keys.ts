@@ -1,6 +1,33 @@
 import type { VmUsageStatsDay, VmUsageStatsRank } from '@/types/panel-vm'
 
+export type ImageBilling =
+  | { mode: 'actual' }
+  | {
+      mode: 'per_image' | 'per_request'
+      unit_price_usd?: number
+      model_prices_usd?: Record<string, number>
+    }
+
+/** all_resources = 全部可用资源（含内置虚拟池），不绑定账号池。 */
+export type ImagePoolBindingMode = 'all_resources' | 'strict_pool'
+
+export type ImagePolicy = {
+  key_mode: 'image_only'
+  permission_tier: 'platform' | 'tenant'
+  owner_id: string | null
+  group_id: number
+  pool_binding_mode: ImagePoolBindingMode
+  default_pool_id: string | null
+  allowed_pool_ids: string[]
+  allowed_models: string[]
+  image_billing: ImageBilling
+}
+
 export type ApiKeyItem = {
+  key_mode?: 'standard' | 'image_only'
+  image_config_version?: string
+  image_billing?: ImageBilling
+  group_id?: number
   id: string
   name?: string
   /** 旧字段别名。列表请用 `key_prefix` / `maskApiKeyItem()`。 */
@@ -41,7 +68,7 @@ export type ApiKeyItem = {
   group_type?: 'all' | 'anthropic' | 'openai' | 'openai_apikey' | 'gemini'
   allowed_vms?: string[]
   /** 新版统一分组池绑定字段（兼容旧 vm_pool_id / vm_pool_name）。 */
-  pool_binding_mode?: 'strict_pool' | 'legacy_scope'
+  pool_binding_mode?: 'strict_pool' | 'legacy_scope' | ImagePoolBindingMode
   default_pool_id?: string | null
   default_pool_name?: string | null
   allowed_pool_ids?: string[]
@@ -59,6 +86,7 @@ export type VmPool = {
 }
 
 export type ApiKeysPayload = {
+  image_keys_supported?: boolean
   keys?: ApiKeyItem[]
   total?: number
   active?: number

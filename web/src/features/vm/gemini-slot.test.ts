@@ -1,5 +1,8 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import { GeminiRowDetailQuota } from './gemini-account-quota'
 import {
   buildProxyMap,
   geminiQuotaWindows,
@@ -300,6 +303,28 @@ describe('Gemini quota window freshness', () => {
       fiveHour: { utilization: null, resetAt: null },
       weekly: { utilization: null, resetAt: null },
     })
+  })
+
+  it('hides stale model percentages in quick view even before reset', () => {
+    const env = environment()
+    env.quota_status!.state = 'available'
+    env.account!.quotas = [
+      { model: env.models[0], remaining_fraction: 0.35, reset_at: future },
+    ]
+    const render = () =>
+      renderToStaticMarkup(
+        createElement(GeminiRowDetailQuota, {
+          vm: geminiSlot(env),
+          now: Date.now(),
+        })
+      )
+    expect(render()).toContain('35%')
+
+    env.quota_status!.snapshot_state = 'stale'
+    const stale = render()
+    expect(stale).not.toContain('35%')
+    expect(stale).not.toContain('role="meter"')
+    expect(stale).toContain('额度快照已过期，待刷新')
   })
 
   it('retains last valid non-expired readings for a stale snapshot', () => {
@@ -660,5 +685,44 @@ describe('Gemini quota window freshness', () => {
     expect(
       geminiSlot(env, undefined, undefined, afterReset).utilization_5h
     ).toBeNull()
+  })
+
+  it('does not synthesize 5h/7d utilization from tab_* autocomplete quotas on Workspace Business plans', () => {
+    const env = environment()
+    env.account!.plan = 'Gemini Teams Premium'
+    env.account!.plan_id = 'ws-gemini-teams-premium-tier'
+    env.account!.quota_groups = []
+    env.account!.quotas = [
+      {
+        model: 'tab_flash_lite_preview',
+        remaining_fraction: 1,
+        reset_at: null,
+      },
+      {
+        model: 'tab_jump_flash_lite_preview',
+        remaining_fraction: 1,
+        reset_at: null,
+      },
+    ]
+    env.quota_status = {
+      state: 'unprobeable',
+      probe_supported: false,
+      model_count: 2,
+      exhausted_models: [],
+      unknown_count: 0,
+      reset_at: null,
+      checked_at: '2026-12-20T05:55:35Z',
+      snapshot_state: 'fresh',
+    }
+    const vm = geminiSlot(
+      env,
+      undefined,
+      undefined,
+      Date.parse('2026-12-20T06:00:00Z')
+    )
+    expect(vm.availability_state).toBe('available')
+    expect(vm.restricted).toBe(false)
+    expect(vm.utilization_5h).toBeNull()
+    expect(vm.utilization_7d).toBeNull()
   })
 })

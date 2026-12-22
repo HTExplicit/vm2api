@@ -97,6 +97,7 @@ import {
   isCodexSlotReady, siwcAllowsServiceTier,
 } from '../pool/codex-slot-pool.mjs'
 import { CLIENT_POOL_BUSY_MESSAGE, CLIENT_POOL_UNAVAILABLE_MESSAGE, ErrorCode, makeClientOverload429Error, retryAfterSeconds, sanitizeErrorToken } from '../core/errors.mjs'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { appendOpenAiSystemPrompt } from './openai-system-prompt.mjs'
 import { canonicalImageToolModel, imageGenerationTools, mappedImageModel } from './image-tool-models.mjs'
@@ -168,6 +169,26 @@ function codexKernelHeaders(reqHeaders = {}, body = {}, session = null) {
         : `model=${model}`
   }
   return headers
+}
+
+// A borrowed slot can own a response without owning the session's sticky pin.
+const codexResponseOwners = new BoundedLruCache(2048)
+const responseOwnerTtlMs = 30 * 60_000
+
+function responseOwnerKey(projectRoot, id) {
+  const digest = crypto
+    .createHash('sha256')
+    .update(JSON.stringify([projectRoot, id]))
+    .digest('hex')
+  return `sched:codex-response:${digest}`
+}
+
+async function lookupResponseOwner(projectRoot, id) {
+  const key = responseOwnerKey(projectRoot, id)
+  const local = codexResponseOwners.get(key)
+  if (local.hit) return local.value
+  const cache = getCacheRuntime()?.stateClient
+  if (cache?.hasRedis) return (await cache.get(key)).value
 }
 
 function sessionFrom(req, body) {
@@ -1195,18 +1216,51 @@ export async function handleCodexProtocol({
     resolvedSessionIdSource === 'derived_first_turn' ||
     resolvedSessionIdSource === 'derived_multi_turn' ||
     resolvedSessionIdSource === 'derived_digest'
-  const hasPreviousResponseId = [
-    body?.previous_response_id, inbound?.previous_response_id, inboundSession.previous_response_id,
-    req?._responsesWsReplay?.previous_response_id,
-  ].some((id) => typeof id === 'string' && id.trim())
+  const rawPreviousId = [inboundSession.previous_response_id, body?.previous_response_id, inbound?.previous_response_id]
+    .find((id) => typeof id === 'string' && id.trim())
+  // The connection-local replay store already verified and expanded this turn.
+  // Never send a replay hint for it to an unrelated account.
+  const expanded = !rawPreviousId && req._kinResponsesWs?.replayExpanded === true
+  const replayId = req?._responsesWsReplay?.previous_response_id
+  const previousId = rawPreviousId || (!expanded && replayId)
+  const hasPreviousResponseId = Boolean(rawPreviousId || replayId)
+  const keyScopeId = JSON.stringify([req.apiKeyKind, req.apiKeyRecord?.id])
+  const responseOwner = previousId && (await lookupResponseOwner(projectRoot, previousId))
+  const ownerNode = responseOwner && formatNodeKey('codex_vm', responseOwner.vmId)
+  const rejectContinuation = () => {
+    stats.errors++
+    logBag.error_code = hasPreviousResponseId ? 'previous_response_not_found' : 'state_reference_invalid'
+    logBag.final_state = 'failed'
+    return json(res, 400, {
+      error: {
+        type: 'invalid_request_error',
+        code: logBag.error_code,
+        message: 'Cannot resume the conversation on this slot.',
+      },
+    })
+  }
+  // Only an explicitly single-slot route can pass an unknown raw ID upstream.
+  // Session affinity can still point to A after a turn borrowed B.
+  const singleSlot = preCheck.pin
+    ? formatNodeKey('codex_vm', preCheck.pin)
+    : resolvedAllowedNodeKeys?.length === 1 && resolvedAllowedNodeKeys[0]
+  if (
+    (previousId && !responseOwner && !(rawPreviousId && singleSlot)) ||
+    (responseOwner &&
+      (responseOwner.keyScopeId !== keyScopeId || (preCheck.pin && preCheck.pin !== responseOwner.vmId))) ||
+    (ownerNode && resolvedAllowedNodeKeys && !resolvedAllowedNodeKeys.includes(ownerNode))
+  ) {
+    return rejectContinuation()
+  }
   const isToolContinuation = hasPreviousResponseId || hasTrailingToolResult(protocol, inbound || ctx.body)
   const input = Array.isArray(converted.body?.input) ? converted.body.input : []
   const isAudio = (part) => part?.type === 'input_audio' || part?.type === 'audio_url'
-  const inputAudio = input.some(
+  const currentAudio = input.some(
     (item) =>
       isAudio(item) ||
       ((!item?.type || item.type === 'message') && Array.isArray(item?.content) && item.content.some(isAudio)),
   )
+  const inputAudio = currentAudio || responseOwner?.inputAudio === true
   const boundFile = (part) =>
     part?.file_id ||
     part?.input_audio?.file_id ||
@@ -1215,7 +1269,7 @@ export async function handleCodexProtocol({
       (url) => typeof url === 'string' && url.startsWith('sediment://'),
     )
   const boundAudio =
-    inputAudio &&
+    currentAudio &&
     (hasPreviousResponseId ||
       Boolean(effectiveIdentity?.parentSessionId) ||
       input.some(
@@ -1233,7 +1287,8 @@ export async function handleCodexProtocol({
     apiKeyKind: req.apiKeyKind || null,
     poolAccess: effectivePoolAccess,
     ownerScope: preCheck.owner,
-    allowedNodeKeys: resolvedAllowedNodeKeys,
+    allowedNodeKeys: ownerNode ? [ownerNode] : resolvedAllowedNodeKeys,
+    codexResponseNode: ownerNode,
     // Rust checks the wire model. Carry this one authorized alias through its exact-ID check.
     ...(requestedAlias && keyModels.length && keyAllowsModel(keyModels, requestedAlias) &&
       { allowedModels: [converted.body.model] }),
@@ -1477,20 +1532,27 @@ export async function handleCodexProtocol({
     activeVmId = String(acquired.selected_node?.node_id || '')
     activeStoodIn = acquired.stood_in === true
     activeResetGeneration = Number(acquired.reset_generation) || 0
-    activeSlotSwitched = activeStoodIn || acquired.sticky_rebound === true ||
-      Boolean(acquired.prior_node_key && acquired.prior_node_key !== formatNodeKey('codex_vm', activeVmId))
-    if (boundAudio && activeSlotSwitched) {
+    const priorNodeKey = String(acquired.prior_node_key || acquired.parent_node_key || '').trim()
+    const selectedNodeKey = activeVmId ? formatNodeKey('codex_vm', activeVmId) : ''
+    activeSlotSwitched = Boolean(
+      activeStoodIn ||
+        acquired.sticky_rebound === true ||
+        (priorNodeKey && selectedNodeKey && priorNodeKey !== selectedNodeKey),
+    )
+    const unsafeRawId =
+      rawPreviousId &&
+      !responseOwner &&
+      (singleSlot !== selectedNodeKey ||
+        activeSlotSwitched ||
+        activeResetGeneration > 0 ||
+        acquired.sticky_generation > 1)
+    if (
+      (ownerNode && selectedNodeKey !== ownerNode) ||
+      unsafeRawId ||
+      (!ownerNode && boundAudio && activeSlotSwitched)
+    ) {
       await releaseActiveLeaseNow({ outcome: 'aborted' })
-      stats.errors++
-      logBag.error_code = hasPreviousResponseId ? 'previous_response_not_found' : 'state_reference_invalid'
-      logBag.final_state = 'failed'
-      return json(res, 400, {
-        error: {
-          type: 'invalid_request_error',
-          code: logBag.error_code,
-          message: 'Cannot resume the conversation on this slot.',
-        },
-      })
+      return rejectContinuation()
     }
     let scheduler = codexSchedulerDiagnostics(acquired, isToolContinuation || boundAudio)
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
@@ -1512,7 +1574,7 @@ export async function handleCodexProtocol({
       if (failureReport.error_signature === CODEX_AUDIO_UNSUPPORTED) modelGatedNodeKeys.add(failedNodeKey)
       switches += 1
       const release = { outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error', ...failureReport }
-      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin || boundAudio) {
+      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin || boundAudio || previousId) {
         await releaseActiveLeaseNow(release)
         return { ok: false, exhausted: true }
       }
@@ -1727,6 +1789,34 @@ export async function handleCodexProtocol({
       }
 
       hops += 1
+      // A VM label cannot establish ownership after an account has been replaced.
+      const siwcOwner = useSiwc && readCodexSiwc(projectRoot, vm.id)?.owner
+      const workspace = useSiwc ? siwcOwner?.workspace : searchCredentials(projectRoot, vm).accountId
+      const principal = workspace || siwcOwner?.subject
+        ? createHash('sha256').update(JSON.stringify([useSiwc, workspace, siwcOwner?.subject])).digest('hex')
+        : null
+      const latestOwner = previousId && codexResponseOwners.get(responseOwnerKey(projectRoot, previousId)).value
+      const owner = latestOwner || responseOwner
+      if (
+        owner &&
+        (!principal ||
+          owner.keyScopeId !== keyScopeId ||
+          owner.vmId !== vm.id ||
+          owner.principal !== principal ||
+          (owner.inputAudio && !inputAudio))
+      ) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        return rejectContinuation()
+      }
+      const rememberOwner = async (id) => {
+        if (protocol === 'openai.responses' && typeof id === 'string' && id.length > 0 && id.length <= 256) {
+          const key = responseOwnerKey(projectRoot, id)
+          const metadata = { vmId: vm.id, keyScopeId, principal, inputAudio }
+          codexResponseOwners.set(key, metadata, responseOwnerTtlMs)
+          const cache = getCacheRuntime()?.stateClient
+          if (cache?.hasRedis) await cache.set(key, metadata, { ttlMs: responseOwnerTtlMs })
+        }
+      }
       logBag.vm_id = vm.id
       if (!useSiwc) logBag.attempt_count += 1
       logBag.via = useSiwc ? 'codex-siwc' : 'codex-kernel'
@@ -1765,7 +1855,7 @@ export async function handleCodexProtocol({
       }
       const session = {
         session_id: outboundSessionId,
-        previous_response_id: inboundSession.previous_response_id,
+        previous_response_id: rawPreviousId || null,
       }
       logBag.outbound_session_id = sessionIdForLog(outboundSessionId)
       const liveRequestId = res?._kinRequestId || req?._kinRequestId
@@ -1939,8 +2029,10 @@ export async function handleCodexProtocol({
             }
           }
         : undefined
-      const wsReplay =
-        !useSiwc && typeof req?._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
+      // WS already expanded the connection history. Only pass an upstream replay hint to its owner.
+      const replayOwner = !useSiwc && expanded && replayId ? await lookupResponseOwner(projectRoot, replayId) : responseOwner
+      const wsReplay = !useSiwc && isResponsesWs && principal && replayOwner?.principal === principal &&
+        replayOwner.keyScopeId === keyScopeId && replayOwner.vmId === vm.id ? req._responsesWsReplay : undefined
       const recordTimingAttempt = (attemptResult, startedAt) => {
         if (routing.notify?.enabled === true && routing.notify.events?.account_upstream_error_burst === true) {
           recordCodexOverloadAttempt(attemptsRepo, attemptResult, {
@@ -2024,6 +2116,8 @@ export async function handleCodexProtocol({
             const event = parsed.event ?? null
             const responseModel = reportedModel(event)
             if (responseModel) logBag.upstream_response_model = responseModel
+            if (event?.type === 'response.completed' || event?.type === 'response.incomplete')
+              await rememberOwner(event.response?.id)
             const tier = serviceTierFromSseLine(line, event)
             if (tier) responseServiceTier = tier
             const seen = usageFromSseLine(line, event)
@@ -2362,6 +2456,7 @@ export async function handleCodexProtocol({
           persistentSessions.set(groupKey, { id: groupId, until: Date.now() + 86_400_000 })
         }
         if (retryRoute && siwcOverloadRetries.get(retryKey) === retryRoute) siwcOverloadRetries.delete(retryKey)
+        await rememberOwner(result.body?.response?.id || result.body?.id)
         logBag.final_state = result.terminalState || 'verified'
         logBag.stop_reason = result.body?.incomplete_details?.reason || null
         logBag.upstream_model = converted.body.model

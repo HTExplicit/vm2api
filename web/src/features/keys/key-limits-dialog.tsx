@@ -1,5 +1,7 @@
 import { Skeleton } from '@/components/ui/skeleton'
 import {
+  lazy,
+  Suspense,
   memo,
   useCallback,
   useId,
@@ -11,7 +13,7 @@ import {
   type ReactNode,
 } from 'react'
 import type { ApiEndpoint } from '@/types/panel-api-endpoints'
-import type { ApiKeyItem } from '@/types/panel-keys'
+import type { ApiKeyItem, ImagePolicy } from '@/types/panel-keys'
 import type { SchedulerPool } from '@/types/panel-pools'
 import {
   isPromptLockedProvider,
@@ -158,7 +160,14 @@ const NumSelect = memo(function NumSelect({
   )
 })
 
+const ImageKeyFields = lazy(() => import('./image-key-fields'))
+
 type KeyLimitsDialogProps = {
+  isAdmin?: boolean
+  imageSupported?: boolean
+  startImage?: boolean
+  saveError?: Error | null
+  onReissue?: () => void
   mode: 'create' | 'edit'
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -180,13 +189,18 @@ export function KeyLimitsDialog(props: KeyLimitsDialogProps) {
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
       <DialogContent>
-        <KeyLimitsEditor {...props} />
+        <KeyLimitsEditor key={props.initial?.id ?? String(props.startImage)} {...props} />
       </DialogContent>
     </Dialog>
   )
 }
 
 function KeyLimitsEditor({
+  isAdmin,
+  imageSupported,
+  startImage,
+  saveError,
+  onReissue,
   mode,
   open,
   onOpenChange,
@@ -210,6 +224,10 @@ function KeyLimitsEditor({
   const modelsInput = useRef<HTMLInputElement>(null)
   const fieldId = useId()
   const hasPools = pools !== undefined
+  const canIssueImages = isAdmin && imageSupported
+  const [image, setImage] = useState(initial?.key_mode === 'image_only' || !!startImage)
+  const [policy, setPolicy] = useState<ImagePolicy | null>(null)
+  const conflict = saveError && 'code' in saveError && saveError.code === 'image_config_conflict'
 
   useLayoutEffect(() => {
     if (!open) {
@@ -357,7 +375,7 @@ function KeyLimitsEditor({
       return next
     })
   }
-  const scopeBlocked =
+  const scopeBlocked = image ? !canIssueImages || !policy || !!conflict :
     (mode === 'edit' && !initial) ||
     (isApi
       ? !selectedChannel &&
@@ -397,7 +415,12 @@ function KeyLimitsEditor({
             />
           </Field>
         ) : null}
-        {pools ? (
+        {canIssueImages && mode === 'create' ? (
+          <SelectField label='用途' value={image ? 'image' : 'standard'}
+            options={[[ 'standard', '普通密钥' ], [ 'image', '生图专属密钥' ]]}
+            onValueChange={(v) => { setPolicy(null); setImage(v === 'image') }} />
+        ) : null}
+        {pools && !image ? (
           <SelectField
             label='分类'
             value={draft.category}
@@ -425,6 +448,17 @@ function KeyLimitsEditor({
         </Field>
         {preset('rpm')}
         {mode === 'create' ? preset('expires_in_days') : null}
+        {image ? (
+          <div className='space-y-2 sm:col-span-2'>
+            {canIssueImages ? (
+              <Suspense fallback={<Skeleton className='h-32' />}>
+                <ImageKeyFields initial={initial} pools={pools} poolsLoading={poolsLoading}
+                  poolsError={poolsError} onPolicy={setPolicy} />
+              </Suspense>
+            ) : <p>当前控制面不支持修改生图专属密钥。</p>}
+            {conflict ? <p role='alert'>配置已变更，请关闭后重新打开。</p> : null}
+          </div>
+        ) : <>
         {isApi ? (
           <div className='space-y-1 sm:col-span-2'>
             <SelectField
@@ -543,8 +577,14 @@ function KeyLimitsEditor({
             [1m] 后缀自动忽略），逗号分隔；名单外的模型直接返回 400。
           </p>
         </div>
+        </>}
       </div>
       <DialogFooter>
+        {mode === 'edit' && canIssueImages && onReissue ? (
+          <Button variant='outline' onClick={onReissue} disabled={pending}>
+            {image ? '另建普通密钥' : '另建生图专属密钥'}
+          </Button>
+        ) : null}
         <Button
           variant='outline'
           onClick={() => onOpenChange(false)}
@@ -557,6 +597,7 @@ function KeyLimitsEditor({
             if (!scopeBlocked)
               onSubmit({
                 ...draft,
+                ...(image && policy ? { image: policy, imageVersion: initial?.image_config_version } : {}),
                 allowed_vms: selection.ids,
                 allowed_models:
                   modelsInput.current?.value ?? draft.allowed_models,

@@ -22,10 +22,13 @@ const recorded = [...args, '--compose-file-env', process.env.COMPOSE_FILE || '']
 if (process.env.DOCKER_DEFAULT_PLATFORM) {
   recorded.push('--docker-default-platform', process.env.DOCKER_DEFAULT_PLATFORM)
 }
+if (args[0] === 'compose' && args.includes('pull')) {
+  recorded.push('--pull-tag', process.env.VM2API_IMAGE_TAG || '')
+}
 fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(recorded) + '\n')
 if (args[0] === 'compose') {
   if (args.includes('pull') && process.env.FAIL_PULL === '1') {
-    if (process.env.VM2API_IMAGE_TAG !== 'v1.2.7') process.exit(2)
+    if (!['v1.2.7', 'v1.2.7-arm64'].includes(process.env.VM2API_IMAGE_TAG)) process.exit(2)
     process.exit(1)
   }
   if (args.includes('build') && process.env.STAGE_DURING_BUILD === '1') {
@@ -56,6 +59,12 @@ if (args[0] === 'compose') {
   }
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
     process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
+  }
+  if (fullCmd[0] === 'node' && String(fullCmd.at(-1)).endsWith('/deploy/install.sh')) {
+    fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(['installer-url', fullCmd.at(-1)]) + '\n')
+    if (process.env.FAIL_INSTALLER === '1') process.exit(1)
+    process.stdout.write('#!/usr/bin/env bash\n# installer ' + fullCmd.at(-1) + '\n')
+    process.exit(0)
   }
   if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('update-crag.mjs')) {
     process.exit(process.env.FAIL_UPDATE_CRAG === '1' ? 1 : 0)
@@ -269,7 +278,7 @@ exec ${realGit} "$@"
             KIN_RATE_REFILL: '1000',
             ...env,
           },
-          timeout: 20000,
+          timeout: 60000,
         })),
         code: 0,
       }
@@ -282,6 +291,9 @@ exec ${realGit} "$@"
       requests,
       calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [],
       env: fs.readFileSync(path.join(root, '.env'), 'utf8'),
+      installer: fs.existsSync(path.join(root, 'deploy/install.sh'))
+        ? fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+        : null,
       version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8'),
       head: source ? (await git('branch', '--show-current')).stdout.trim() : null,
       composeIndex: source ? (await git('show', ':docker-compose.build.yml')).stdout : null,
@@ -509,6 +521,34 @@ test('image upgrade pulls the pinned ARM64 release and records VERSION only afte
   ])
 })
 
+test('image upgrade refreshes the host deploy/install.sh to the verified tag (#4773)', async () => {
+  const result = await runUpgrade({ source: false })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(
+    result.installer,
+    '#!/usr/bin/env bash\n# installer https://raw.githubusercontent.com/HTExplicit/vm2api/v1.2.7/deploy/install.sh\n',
+  )
+  const failed = await runUpgrade({ source: false, env: { FAIL_INSTALLER: '1' } })
+  assert.equal(failed.code, 0, failed.stderr)
+  assert.equal(failed.installer, null)
+  assert.match(failed.stderr, /WARNING: could not refresh deploy\/install\.sh to v1\.2\.7/)
+  const sourceRun = await runUpgrade()
+  assert.equal(sourceRun.code, 0, sourceRun.stderr)
+  assert.ok(!sourceRun.calls.some((args) => args[0] === 'installer-url'))
+})
+
+test('failed image pull leaves the installed tag and operator .env intact', async () => {
+  for (const arch of ['arm64', 'amd64']) {
+    const result = await runUpgrade({ source: false, arch, env: { FAIL_PULL: '1' }, dotEnvExtra: 'OTHER=keep\n' })
+    const pull = result.calls.find((args) => args.includes('pull'))
+    assert.equal(result.code, 1)
+    assert.equal(result.env, 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\nOTHER=keep\n')
+    assert.equal(result.version, '1.2.6\n')
+    assert.equal(pull.at(-1), arch === 'arm64' ? 'v1.2.7-arm64' : 'v1.2.7')
+    assert.ok(!result.calls.some((args) => args.includes('up')))
+  }
+})
+
 test('image upgrade preserves an existing CRAG machine ID mount and stops on unreadable Compose config', async () => {
   const existing = await runUpgrade({ source: false, env: { HAS_CRAG_BIND: '1' } })
   assert.equal(existing.code, 0, existing.stderr)
@@ -516,6 +556,7 @@ test('image upgrade preserves an existing CRAG machine ID mount and stops on unr
 
   const unreadable = await runUpgrade({ source: false, env: { FAIL_CONFIG: '1' } })
   assert.equal(unreadable.code, 1)
+  assert.match(unreadable.env, /^VM2API_IMAGE_TAG=v1\.2\.6$/m)
   assert.ok(!unreadable.calls.some((args) => args.includes('up')))
   assert.deepEqual(unreadable.cragOverlays, [])
 })

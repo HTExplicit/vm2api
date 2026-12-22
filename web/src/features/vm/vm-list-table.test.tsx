@@ -2,9 +2,8 @@ import fc from 'fast-check'
 import { type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { readFileSync } from 'node:fs'
-import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   classifyGeminiQuotaFamily,
   formatGeminiCredits,
@@ -19,6 +18,8 @@ import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
 import { VmThemeSwitch } from './list-page'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
+import { DEGRADATION_LABEL } from './openai-degradation-state'
+import { degradationTooltip } from './openai-degradation-tooltip'
 import { VmDetailCard } from './vm-detail-card'
 import { VmHeatmapMatrix } from './vm-heatmap-matrix'
 import {
@@ -65,8 +66,11 @@ import {
   isDefaultColOrder,
   moveCol,
   readColOrder,
+  readHiddenCols,
   sanitizeColOrder,
+  scopedColStorage,
   writeColOrder,
+  writeHiddenCols,
 } from './vm-table-columns'
 
 let mockIsMobile = false
@@ -133,6 +137,90 @@ function firstRowCells(html: string): string[] {
     .split(/<div role="cell"[^>]*>/)
     .slice(1)
 }
+
+describe('fleet today cost wording', () => {
+  it('names the Shanghai-calendar spend as Beijing time', () => {
+    const html = renderToStaticMarkup(
+      <FleetPulse
+        vms={[
+          {
+            id: 'vm-01',
+            account_uuid: 'same',
+            today_cost: 1.25,
+            window_7d_cost: 4.5,
+            lifetime_usage: { cost: 18.75, tokens: 200 },
+          },
+          {
+            id: 'vm-02',
+            account_uuid: 'same',
+            lifetime_usage: { cost: 18.75, tokens: 200 },
+          },
+        ]}
+        filter='all'
+        onFilter={() => undefined}
+      />
+    )
+
+    expect(html).toContain('今日消耗 · 北京时间')
+    expect(html).toContain('$1.25')
+    expect(html).not.toContain('>今日消耗<')
+    expect(html).toContain('7 天窗口余量')
+    expect(html).toContain('全周期总消耗 $18.75')
+    expect(html).not.toContain('$4.50')
+    expect(html).toContain('7 天窗口成败')
+    expect(html).not.toContain('7d 余量分布')
+    expect(html).not.toContain('7D 成败')
+  })
+
+  it('renders only two top-level zones (可用 / 不可用) with inline restricted count inside 可用', () => {
+    const html = renderToStaticMarkup(
+      <FleetPulse
+        vms={[
+          {
+            id: 'vm-ok',
+            has_token: true,
+            availability_state: 'available',
+            restricted: false,
+          } as Vm,
+          {
+            id: 'vm-res',
+            has_token: true,
+            availability_state: 'available',
+            restricted: true,
+            restrict_reasons: ['rate_limited_429'],
+          } as Vm,
+          {
+            id: 'vm-off',
+            has_token: true,
+            availability_state: 'unavailable',
+            schedule_state: 'off',
+            schedulable: false,
+          } as Vm,
+        ]}
+        filter='all'
+        onFilter={() => undefined}
+      />
+    )
+    expect(html).toContain('可用（含受限 1）')
+    expect(html).toContain('>不可用</span>')
+    expect(html).not.toContain('>受限</span>')
+    expect(html).not.toContain('>额度耗尽</span>')
+  })
+
+  it('uses a compact 2-column grid on mobile while keeping the xl 10-column layout', () => {
+    const html = renderToStaticMarkup(
+      <FleetPulse
+        vms={[{ id: 'vm-01', today_cost: 1.25 } as Vm]}
+        filter='all'
+        onFilter={() => undefined}
+      />
+    )
+    expect(html).toContain('grid-cols-2')
+    expect(html).toContain('xl:grid-cols-10')
+    expect(html).toContain('p-2.5')
+    expect(html).toContain('sm:p-3.5')
+  })
+})
 
 describe('VM table column layout', () => {
   it('sanitizes unknown and duplicate ids and appends missing ids in default order', () => {
@@ -374,23 +462,21 @@ describe('Claude account warm-up', () => {
 })
 
 describe('VM scheduling priority', () => {
-  it('groups the three Claude seat PATCH fields under one VM type check', () => {
-    const source = readFileSync(
-      new URL('./vm-scheduling-model.ts', import.meta.url),
-      'utf8'
-    )
-    const guards = [...source.matchAll(/if \(!isCodexVm\(vm\)\) \{([^}]+)\}/g)]
-    const fields = [
-      'session_slots',
-      'max_primary_sessions',
-      'max_subagents_per_session',
-    ]
-    expect(
-      guards.some(([, block]) =>
-        fields.every((field) => block.includes(`knob('${field}',`))
-      )
-    ).toBe(true)
-  })
+  it.each(['anthropic', 'openai'] as const)(
+    'patches family limits on %s and reserves physical slots for Claude',
+    (platform) => {
+      const vm: Vm = { id: 'example', platform }
+      const draft = draftOf(vm)
+      draft.seats = { own: true, value: 5 }
+      draft.primary = { own: true, value: 2 }
+      draft.subagents = { own: true, value: 0 }
+      expect(patchOf(vm, draft)).toEqual({
+        ...(platform === 'anthropic' ? { session_slots: 5 } : {}),
+        max_primary_sessions: 2,
+        max_subagents_per_session: 0,
+      })
+    }
+  )
 
   it.each(['anthropic', 'openai'] as const)(
     'shows and edits the same %s priority throughout the panel',
@@ -558,14 +644,14 @@ describe('VM row interaction and health', () => {
     )
     expect(block).toContain('主会话上限')
     expect(block).toContain('子代理 0/0 · 排队 2')
-    expect(block).toContain('当前实例单独指定；全局 关闭')
+    expect(block).toContain('当前实例单独指定；全局 不限')
     expect(
       renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <VmSchedulingBlock vm={{ id: 'legacy' }} />
         </QueryClientProvider>
       )
-    ).toContain('关闭(子代理各占一个会话占位)')
+    ).toContain('不限（共享主会话占位）')
     const editor = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <VmSchedulingEditor vm={vm} />
@@ -1095,7 +1181,7 @@ describe('Codex rack concurrency', () => {
 })
 
 describe('Gemini VM page full UI alignment', () => {
-  it('renders Gemini OAuth quota windows, health, seats, cost ledger, pulse, row detail, and sorting', () => {
+  it('renders Gemini OAuth quota windows, health, seats, cost ledger, pulse, row detail, and sorting', async () => {
     const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
       i === 47 ? [19, 1] : [0, 0]
     )
@@ -1210,7 +1296,7 @@ describe('Gemini VM page full UI alignment', () => {
       ['7d', 40],
     ])
     expect(gemini.seats_used).toBe(1)
-    expect(gemini.seats_max).toBe(1)
+    expect(gemini.seats_max).toBe(10)
 
     const renderNode = (node: ReactNode) =>
       renderToStaticMarkup(
@@ -1237,7 +1323,13 @@ describe('Gemini VM page full UI alignment', () => {
     expect(table).not.toContain('普通槽 24h')
 
     // 2. Grid L and S cards render aligned quota bars, cost ledger, seats, and Gemini stripe
-    const rackL = renderNode(<VmRack vms={[gemini]} filter='all' size='l' />)
+    const rackStream = await renderToReadableStream(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRack vms={[gemini]} filter='all' size='l' />
+      </QueryClientProvider>
+    )
+    await rackStream.allReady
+    const rackL = await new Response(rackStream).text()
     expect(rackL).toContain('--tier-gemini-solid')
     expect(rackL).toContain('75%')
     expect(rackL).toContain('40%')
@@ -2058,6 +2150,28 @@ describe('VM table first-column resize and Gemini presentation', () => {
     )
     expect(blockHtml).toContain('每日新会话上限')
     expect(blockHtml).toContain('>12/50</span>')
+    expect(blockHtml).not.toContain('每小时新会话')
+
+    const hourlyVm: Vm = {
+      ...baseVm,
+      daily_sessions: {
+        ...baseVm.daily_sessions!,
+        hourly_active: true,
+        hourly_used: 3,
+        hourly_limit: 3,
+        hourly_remaining: 0,
+        hourly_blocked: true,
+        hourly_release_at_ms: Date.now() + 600_000,
+      },
+    }
+    const hourlyHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmSchedulingBlock vm={hourlyVm} />
+      </QueryClientProvider>
+    )
+    expect(hourlyHtml).toContain('每小时新会话')
+    expect(hourlyHtml).toContain('>3/3</span>')
+    expect(hourlyHtml).toContain('>12/50</span>')
 
     // Per-VM override stays active even when global daily_session_gate.enabled is false
     const perVmActiveWhileGlobalOff: Vm = {
@@ -3590,13 +3704,16 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(gemMatch?.[2]).toContain('TOS_VIOLATION')
   })
 
-  it('renders degraded/normal badges on OpenAI slots and omits unprobed/non-OpenAI slots', () => {
-    const renderBadge = (vm: Vm, showUnknown = false) =>
+  it('renders one prioritized Chinese degradation badge on Codex slots only (review items 1/2/5/6/7/11)', () => {
+    const renderBadge = (vm: Vm, compact = true) =>
       renderToStaticMarkup(
         <TooltipProvider>
-          <OpenAiDegradationBadge vm={vm} compact showUnknown={showUnknown} />
+          <OpenAiDegradationBadge vm={vm} compact={compact} />
         </TooltipProvider>
       )
+    const mainLabel = (html: string) =>
+      html.match(/data-openai-degradation="[^"]*"[^>]*>([^<]*)/)?.[1]
+    const text = (html: string) => html.replace(/<[^>]+>/g, '')
 
     const degradedCodex: Vm = {
       id: 'vm-cx-deg',
@@ -3604,6 +3721,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       openai_degradation: {
         status: 'degraded',
         consecutive_degraded: 2,
+        degraded_threshold: 3,
         last_probe_detail: '400/AUDIO_REJECT (120ms)',
       },
     }
@@ -3613,6 +3731,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       openai_degradation: {
         status: 'normal',
         consecutive_degraded: 0,
+        degraded_threshold: 3,
         last_probe_detail: '200/OK (240ms)',
       },
     }
@@ -3638,25 +3757,111 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
         consecutive_degraded: 3,
       },
     }
+    const geminiVm: Vm = {
+      id: 'vm-gm-1',
+      platform: 'gemini',
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 3,
+      },
+    }
 
+    // Item 6: the trigger is a focusable button with an opaque focus ring.
     const degHtml = renderBadge(degradedCodex)
-    expect(degHtml).toContain('data-openai-degradation="degraded"')
-    expect(degHtml).toContain('degraded')
-    expect(degHtml).toContain('×2')
+    expect(degHtml).toMatch(
+      /<button type="button" data-openai-degradation="degraded"/
+    )
+    expect(degHtml).toContain('focus-visible:ring-ring')
+    expect(degHtml).not.toMatch(/focus-visible:ring-[a-z-]+\/\d+/)
+    // Item 2: Chinese main label and 「降智信号 x/3」, no English / ×N.
+    expect(mainLabel(degHtml)).toBe('降级')
+    expect(text(degHtml)).toContain('· 降智信号 2/3')
+    expect(degHtml).not.toContain('×')
+    expect(degHtml).not.toContain('>degraded')
+
+    // Item 1: restricted wins over degraded and over normal; never green.
+    const restrictedDegraded: Vm = {
+      id: 'vm-cx-res',
+      platform: 'openai',
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 3,
+        degraded_threshold: 3,
+        detection_source: 'passive',
+        restricted: true,
+        image_key_available: true,
+      },
+    }
+    const resHtml = renderBadge(restrictedDegraded)
+    expect(resHtml).toContain('data-openai-degradation="restricted"')
+    expect(mainLabel(resHtml)).toBe('受限')
+    expect(resHtml).toContain('text-amber-800')
+    // Item 5: 「生图可用」 tag next to the restricted badge.
+    expect(resHtml).toContain('data-openai-image-key="true"')
+    expect(resHtml).toContain('生图可用')
+
+    const restrictedNormalCleared: Vm = {
+      id: 'vm-cx-res-norm',
+      platform: 'openai',
+      openai_degradation: {
+        status: 'normal',
+        consecutive_degraded: 0,
+        degraded_threshold: 3,
+        restricted: true,
+      },
+    }
+    const resNormHtml = renderBadge(restrictedNormalCleared)
+    expect(resNormHtml).toContain('data-openai-degradation="restricted"')
+    expect(mainLabel(resNormHtml)).toBe('受限')
+    expect(resNormHtml).not.toContain('status-ok')
+    expect(resNormHtml).not.toContain('正常')
+    expect(text(resNormHtml)).toContain('· 降智信号 0/3')
+    // Round 3 item 3: 「降智信号 」 is a separate span so the phone list can hide it.
+    expect(resNormHtml).toContain(
+      '<span data-count-prefix="">降智信号 </span>0/3'
+    )
+    // Item 11: image key tag only when the field is explicitly true.
+    expect(resNormHtml).not.toContain('生图可用')
+    // Non-compact (detail page) spells out the cleared count; compact keeps it in the tooltip.
+    expect(resNormHtml).not.toContain('计数已清零')
+    expect(renderBadge(restrictedNormalCleared, false)).toContain(
+      '计数已清零，等待定时探针确认恢复'
+    )
+    const restrictedNoField = renderBadge({
+      ...restrictedNormalCleared,
+      openai_degradation: {
+        ...restrictedNormalCleared.openai_degradation!,
+        image_key_available: false,
+      },
+    })
+    expect(restrictedNoField).not.toContain('生图可用')
 
     const okHtml = renderBadge(normalCodex)
     expect(okHtml).toContain('data-openai-degradation="normal"')
-    expect(okHtml).toContain('normal')
+    expect(mainLabel(okHtml)).toBe('正常')
+    expect(okHtml).not.toContain('降智信号')
 
-    expect(renderBadge(unprobedCodex)).toBe('')
-    expect(renderBadge(unknownCodex)).toBe('')
-    expect(renderBadge(unknownCodex, true)).toContain(
-      'data-openai-degradation="unknown"'
+    // Item 7: unprobed Codex slots show a gray 「模型未探测」 (distinct from quota 「额度未探测」).
+    for (const vm of [unprobedCodex, unknownCodex]) {
+      const html = renderBadge(vm)
+      expect(html).toContain('data-openai-degradation="unknown"')
+      expect(mainLabel(html)).toBe('模型未探测')
+    }
+    // Round 3 item 2: the shared label is 「模型未探测」 and the tooltip doesn't double the prefix.
+    expect(DEGRADATION_LABEL.unknown).toBe('模型未探测')
+    const unknownTip = degradationTooltip(unknownCodex.openai_degradation)
+    expect(unknownTip.split('\n')[0]).toBe(
+      '模型未探测（unknown）：尚未完成有效降级探测'
     )
-    expect(renderBadge(unknownCodex, true)).toContain('未探测')
+    expect(degradationTooltip(null)).toBe(
+      '模型未探测：尚未执行 OpenAI 降级探测'
+    )
+    expect(unknownTip + degradationTooltip(null)).not.toContain('模型模型')
+    // Claude and Gemini never show a degradation badge.
     expect(renderBadge(claudeVm)).toBe('')
+    expect(renderBadge(geminiVm)).toBe('')
 
-    // Verify collapsed heatmap matrix cards also surface degraded/normal for Codex slots only
+    // Heatmap cards: every Codex slot (incl. unprobed) gets a badge, Claude none.
     const heatHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <TooltipProvider>
@@ -3669,7 +3874,146 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(heatHtml).toContain('data-vm-heat-card="vm-cx-deg"')
     expect(heatHtml).toContain('data-openai-degradation="degraded"')
     expect(heatHtml).toContain('data-openai-degradation="normal"')
-    expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(2)
+    expect(heatHtml).toContain('data-openai-degradation="unknown"')
+    expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(3)
+
+    // Tooltip: restricted first line, signal x/threshold, image key only when true, next scheduled check.
+    const now = Date.parse('2026-12-21T00:00:00.000Z')
+    const restrictedTip = degradationTooltip(
+      {
+        status: 'degraded',
+        consecutive_degraded: 3,
+        restricted: true,
+        degraded_threshold: 3,
+        image_key_available: true,
+        scheduled_eligible: true,
+        next_scheduled_probe_at: '2026-12-21T00:12:00.000Z',
+      },
+      now
+    )
+    expect(restrictedTip.split('\n')[0]).toContain('受限（restricted）')
+    expect(restrictedTip).toContain('降智信号 3/3')
+    expect(restrictedTip).toContain('生图专属密钥仍可用')
+    expect(restrictedTip).toContain('下次定时检测：12 分钟后')
+    expect(restrictedTip).not.toContain('需手动恢复')
+    expect(restrictedTip).not.toContain('计数已清零')
+
+    const clearedTip = degradationTooltip(
+      {
+        status: 'normal',
+        consecutive_degraded: 0,
+        restricted: true,
+        degraded_threshold: 3,
+        scheduled_eligible: true,
+        next_scheduled_probe_at: '2026-12-21T00:05:00.000Z',
+      },
+      now
+    )
+    expect(clearedTip.split('\n')[0]).toBe(
+      '受限（restricted）；最近探测：正常（normal）'
+    )
+    expect(clearedTip).not.toMatch(/^正常/)
+    expect(clearedTip).toContain('计数已清零，等待定时探针确认恢复')
+    // Item 11: missing image_key_available must not claim the key works.
+    expect(clearedTip).not.toContain('生图专属密钥仍可用')
+    expect(clearedTip).toContain('生图可用性未知')
+
+    const normalTip = degradationTooltip(
+      {
+        status: 'normal',
+        consecutive_degraded: 0,
+        degraded_threshold: 3,
+        scheduled_eligible: false,
+      },
+      now
+    )
+    expect(normalTip.split('\n')[0]).toMatch(/^正常（normal）/)
+    expect(normalTip).toContain('降智信号 0/3')
+    expect(normalTip).toContain('下次定时检测：仅手动')
+    expect(normalTip).not.toContain('生图')
+  })
+
+  it('shows the degradation badge first in the scheduling column so it is visible without horizontal scroll (review item 8)', () => {
+    const vm: Vm = {
+      id: 'vm-cx-sched',
+      platform: 'openai',
+      has_token: true,
+      schedulable: true,
+      schedule_level: 5,
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 1,
+        degraded_threshold: 3,
+      },
+    }
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[vm]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const cell = html.match(
+      /role="cell" data-col-id="sched"[^>]*>([\s\S]*?)<div role="cell"/
+    )?.[1]
+    expect(cell).toBeDefined()
+    const badgeAt = cell!.indexOf('data-openai-degradation="degraded"')
+    const switchAt = cell!.indexOf('role="switch"')
+    expect(badgeAt).toBeGreaterThanOrEqual(0)
+    expect(switchAt).toBeGreaterThan(badgeAt)
+    // Phone and desktop: shown in the sched column; tablet (md–lg, sidebar open): shown in the first column instead.
+    expect(cell).toMatch(
+      /data-degradation-in="sched" class="contents md:max-lg:hidden max-sm:\[&amp;_\[data-count-prefix\]\]:hidden"><button[^>]*data-openai-degradation="degraded"/
+    )
+    expect(html).toMatch(
+      /data-degradation-in="first" class="hidden shrink-0 items-center gap-1 md:max-lg:inline-flex"><button[^>]*data-openai-degradation="degraded"/
+    )
+    // Non-Codex rows get no first-column slot.
+    const claudeHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[{ id: 'vm-cl', platform: 'anthropic' }]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(claudeHtml).not.toContain('data-degradation-in="first"')
+  })
+
+  it('keeps the tablet first-column degradation badge undimmed on manually-off rows (round 3 item 1)', () => {
+    const offRestricted: Vm = {
+      id: 'vm-cx-off',
+      platform: 'openai',
+      has_token: true,
+      schedulable: false,
+      schedule_state: 'off',
+      availability_state: 'unavailable',
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 3,
+        degraded_threshold: 3,
+        restricted: true,
+        image_key_available: true,
+      },
+    }
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[offRestricted]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const firstCell = html.match(
+      /<div role="cell" class="([^"]*)"><span[^>]*aria-label="openai"/
+    )
+    expect(firstCell).not.toBeNull()
+    // Dims every other child, not the whole cell (which would also dim the badge and its focus ring).
+    expect(firstCell![1]).toContain(
+      '[&amp;&gt;*:not([data-degradation-in])]:opacity-50'
+    )
+    expect(firstCell![1]).not.toMatch(/(^| )opacity-50( |$)/)
+    expect(html).toMatch(
+      /data-degradation-in="first"[^>]*><button[^>]*data-openai-degradation="restricted"/
+    )
   })
 
   it('displays OpenAI session occupancy separately from live inflight request count across table, heatmap, and scheduling panel', () => {
@@ -3689,6 +4033,10 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       queue_depth: 1,
       session_active: 2,
       session_max: 6,
+      online_sessions: 1,
+      held_sessions: 1,
+      max_primary_sessions: 3,
+      max_subagents_per_session: 4,
       sessions: {
         active: 2,
         max: 6,
@@ -3757,6 +4105,9 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(schedHtml).toContain('2/6')
     expect(schedHtml).toContain('sess-cod…0001')
     expect(schedHtml).toContain('sess-cod…0002')
+    expect(schedHtml).toContain('在线 1 · 保留中 1')
+    expect(schedHtml).toContain('主会话上限')
+    expect(schedHtml).toContain('每个主会话的子代理上限')
 
     const rackHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
@@ -3980,6 +4331,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useReducer: (_reducer: unknown, initial: unknown) => [initial, () => {}],
       useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) =>
         getSnapshot(),
+      useContext: () => null,
       useLayoutEffect: () => {},
       useEffect: () => {},
     }))
@@ -4346,6 +4698,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
       useReducer: (_r: unknown, init: unknown) => [init, () => {}],
       useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
+      useContext: () => null,
       useLayoutEffect: (fn: () => void, deps?: readonly unknown[]) => {
         const idx = cursor.e++
         if (!sameDeps(effectDeps[idx], deps)) {
@@ -4664,4 +5017,50 @@ it('3e0f3d11f the slot summary reports saved access independently of the active 
     const titles = [...html.matchAll(/title="([^"]*)"/g)].map(match => match[1])
     expect(titles.some(text => text.includes(label))).toBe(true)
   }), { seed: 88910, numRuns: 14, examples: [[false, false, true], [true, false, false]] })
+})
+
+describe('按平台保存的列偏好与分页', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('旧偏好作为各平台初始值，改动互不影响，恢复默认后不再读回旧值', () => {
+    const store = new Map([[COL_ORDER_STORAGE_KEY, '["queue"]']])
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => void store.set(key, value),
+      removeItem: (key: string) => void store.delete(key),
+    })
+    const claude = scopedColStorage('claude')
+    const gpt = scopedColStorage('gpt')
+    expect(readColOrder(claude)[0]).toBe('queue')
+    writeColOrder(DEFAULT_COL_ORDER, claude)
+    expect(readColOrder(claude)).toEqual(DEFAULT_COL_ORDER)
+    expect(readColOrder(gpt)[0]).toBe('queue')
+    writeHiddenCols(['queue'], claude)
+    expect(readHiddenCols(claude)).toEqual(['queue'])
+    expect(readHiddenCols(gpt)).toEqual([])
+    claude.setItem('kin.vm.col-hidden', '{"broken":1}')
+    expect(readHiddenCols(claude)).toEqual([])
+  })
+
+  it('超过一页才出现翻页条，页码越界时停在最后一页', () => {
+    const vms = Array.from({ length: 70 }, (_, i) => ({ id: `vm-${i + 1}` }))
+    const render = (page: number, count: number) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmTable
+            vms={vms.slice(0, count)}
+            page={page}
+            onPageChange={() => {}}
+            selection={{
+              selectedIds: new Set(),
+              onToggle: () => {},
+              onToggleMany: () => {},
+            }}
+          />
+        </QueryClientProvider>
+      )
+    expect(render(1, 50)).not.toContain('槽位分页')
+    expect(render(9, 70)).toContain('共 70 个 · 2 / 2 页')
+    expect(render(1, 70)).toContain('aria-label="全选本页槽位"')
+  })
 })

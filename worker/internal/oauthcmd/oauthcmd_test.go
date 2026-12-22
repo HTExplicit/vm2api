@@ -103,6 +103,23 @@ func TestRefreshOpRotatesAndPersistsCredential(t *testing.T) {
 	}
 }
 
+func TestRefreshReportsGrantRejectionWithoutUpstreamText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"private detail"}`))
+	}))
+	defer server.Close()
+	configPath, credPath := testConfig(t, server.URL, server.URL+"/oauth/token", nil)
+	saveCredential(t, credPath, credential.Credential{AccessToken: "old", RefreshToken: "rt"})
+	var output bytes.Buffer
+	Run([]string{"refresh", "--config", configPath, "--force"}, nil, &output)
+	var envelope responseEnvelope
+	decodeOutput(t, &output, &envelope)
+	if envelope.OK || envelope.Body.(map[string]any)["grant_rejected"] != true || strings.Contains(output.String(), "private detail") {
+		t.Fatalf("unexpected refresh verdict: %s", output.String())
+	}
+}
+
 func TestRefreshOutputNeverContainsTokens(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
@@ -196,7 +213,7 @@ func TestResetStatusRequestsCedarEmber(t *testing.T) {
 	if gotPath != "/api/oauth/usage?cedar_ember=1&skip_spend=1" || gotBeta != "oauth-2025-04-20" || gotApp != "cli" {
 		t.Fatalf("path=%q beta=%q app=%q", gotPath, gotBeta, gotApp)
 	}
-	if gotUA != "claude-cli/2.1.348 (external, cli)" {
+	if gotUA != "claude-cli/2.1.354 (external, cli)" {
 		t.Fatalf("user-agent=%q", gotUA)
 	}
 }

@@ -511,16 +511,227 @@ fn unwrap_responses_envelope(root: Value) -> Result<UnwrappedResponsesEnvelope, 
     })
 }
 
+// Codex embeds the current role catalog in this one string. Keep every other
+// field (including strict, required, enums and other descriptions) significant.
+fn spawn_agent_contract(tool: &Value) -> Option<Value> {
+    let mut contract = tool.clone();
+    let description = contract.pointer_mut("/parameters/properties/agent_type/description")?;
+    if !description.is_string() {
+        return None;
+    }
+    *description = Value::Null;
+    Some(contract)
+}
+
+// Count all spellings the parser maps to the same name, including flat
+// declarations. Only the canonical namespace children can be refreshed.
+fn spawn_agent_count(tool: &Value) -> usize {
+    let matches = |namespace: Option<&str>, function: &Value| {
+        function["name"].as_str().is_some_and(|name| {
+            name.trim().ends_with("spawn_agent")
+                && qualify_namespaced_tool(namespace, name) == "collaboration__spawn_agent"
+        })
+    };
+    if tool["type"].as_str().map(str::trim) == Some("namespace") {
+        return tool["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|child| matches(tool["name"].as_str(), child))
+            .count();
+    }
+    let function = tool
+        .get("function")
+        .filter(|f| f.is_object())
+        .unwrap_or(tool);
+    usize::from(matches(tool["namespace"].as_str(), function))
+}
+
+fn additional_tools(item: &Value) -> &[Value] {
+    item["tools"]
+        .as_array()
+        .map(Vec::as_slice)
+        .or_else(|| item.get("tool").map(std::slice::from_ref))
+        .unwrap_or_default()
+}
+
+/// Codex replays old MCP catalogs and collaboration role descriptions on resume.
+/// Only roll forward function schemas across *distinct* additional_tools items.
+/// Do this before IR parsing and on the separate native Responses passthrough copy.
+/// Never touch top-level tools, function calls, results, or sealed compactions.
+pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return;
+    };
+    if items
+        .iter()
+        .filter(|v| v["type"] == "additional_tools")
+        .take(2)
+        .count()
+        < 2
+    {
+        return;
+    }
+
+    // A flat tool and a namespace child are separate identities. Never relax
+    // conflicts within a single batch or between different kinds of tools.
+    type Position = (usize, usize, Option<usize>);
+    let mut stale = HashSet::<Position>::new();
+    {
+        let mut catalogs: HashMap<(&str, &str), Vec<(Position, &Value)>> = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            if item["type"] != "additional_tools" {
+                continue;
+            }
+            for (j, t) in additional_tools(item).iter().enumerate() {
+                let Some(name) = t["name"].as_str().map(str::trim) else {
+                    continue;
+                };
+                let mcp = name.starts_with("mcp__") && name.len() > 5;
+                if !mcp && name != "collaboration" {
+                    continue;
+                }
+                if t["type"] == "namespace" {
+                    if let Some(children) = t["tools"].as_array() {
+                        for (k, child) in children.iter().enumerate() {
+                            let Some(n) = child["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            if (mcp || n == "spawn_agent")
+                                && child["type"] == "function"
+                                && child["parameters"].is_object()
+                            {
+                                catalogs
+                                    .entry((name, n))
+                                    .or_default()
+                                    .push(((i, j, Some(k)), child));
+                            }
+                        }
+                    }
+                } else if mcp
+                    && t["type"] == "function"
+                    && t["parameters"].is_object()
+                    && t.get("namespace").is_none()
+                    && t.get("function").is_none()
+                    && name[5..].contains("__")
+                {
+                    catalogs
+                        .entry(("", name))
+                        .or_default()
+                        .push(((i, j, None), t));
+                }
+            }
+        }
+        for ((namespace, _), entries) in catalogs {
+            let Some(((_, latest), prior)) = entries.split_last() else {
+                continue;
+            };
+            if prior
+                .iter()
+                .all(|(_, tool)| tool["parameters"] == latest["parameters"])
+            {
+                continue;
+            }
+            if entries
+                .windows(2)
+                .any(|pair| (pair[0].0).0 == (pair[1].0).0)
+            {
+                continue;
+            }
+            if namespace == "collaboration" {
+                let declarations = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        items
+                            .iter()
+                            .filter(|v| v["type"] == "additional_tools")
+                            .flat_map(additional_tools),
+                    )
+                    .map(spawn_agent_count)
+                    .sum::<usize>();
+                if declarations != entries.len() {
+                    continue;
+                }
+                let Some(contract) = spawn_agent_contract(latest) else {
+                    continue;
+                };
+                if !prior
+                    .iter()
+                    .all(|(_, tool)| spawn_agent_contract(tool).as_ref() == Some(&contract))
+                {
+                    continue;
+                }
+            }
+            stale.extend(prior.iter().map(|(pos, _)| *pos));
+        }
+    }
+    if stale.is_empty() {
+        return;
+    }
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+
+    fn keep(tool: &mut Value, i: usize, j: usize, stale: &HashSet<Position>) -> bool {
+        if stale.contains(&(i, j, None)) {
+            return false;
+        }
+        if tool["type"] == "namespace" {
+            if let Some(children) = tool.get_mut("tools").and_then(Value::as_array_mut) {
+                let was_empty = children.is_empty();
+                let mut k = 0;
+                children.retain(|_| {
+                    let retain = !stale.contains(&(i, j, Some(k)));
+                    k += 1;
+                    retain
+                });
+                return was_empty || !children.is_empty();
+            }
+        }
+        true
+    }
+
+    let mut n = 0;
+    items.retain_mut(|item| {
+        let i = n;
+        n += 1;
+        if item["type"] != "additional_tools" {
+            return true;
+        }
+        if let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) {
+            let was_empty = tools.is_empty();
+            let mut j = 0;
+            tools.retain_mut(|tool| {
+                let result = keep(tool, i, j, &stale);
+                j += 1;
+                result
+            });
+            was_empty || !tools.is_empty()
+        } else {
+            item.get_mut("tool")
+                .is_none_or(|tool| keep(tool, i, 0, &stale))
+        }
+    });
+}
+
 fn parse_responses_full(
     raw: &[u8],
     headers: &HeaderMap,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let root: Value = serde_json::from_slice(raw)?;
     let UnwrappedResponsesEnvelope {
-        payload: raw_obj,
+        payload: mut raw_obj,
         is_ws: is_ws_envelope,
         generate: generate_flag,
     } = unwrap_responses_envelope(root)?;
+    reconcile_mcp_snapshots(&mut raw_obj);
     let merged_obj = super::merge_extra_body(&raw_obj)?;
     let obj: &Map<String, Value> = merged_obj.as_ref();
 
@@ -2132,6 +2343,20 @@ pub fn is_responses_video_item(item: &Value) -> bool {
     )
 }
 
+/// Native Responses tool search calls and results, shared by the decoder and encoder.
+pub fn is_responses_tool_search_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("tool_search_call" | "tool_search_output")
+    )
+}
+
+/// Native Responses callback items that reserve an output index on `.added` and emit their
+/// final payload as `SealedBlob::Opaque(OpenAiResponses)` on `.done`.
+pub fn is_responses_callback_item(item: &Value) -> bool {
+    is_responses_video_item(item) || is_responses_tool_search_item(item)
+}
+
 #[derive(Debug)]
 enum ActiveResponsesItem {
     Reasoning {
@@ -2397,7 +2622,7 @@ pub struct OpenAiResponsesStreamEncoder {
     saw_error: bool,
     active_item: Option<ActiveResponsesItem>,
     tool_items: HashMap<u32, ActiveToolCallItem>,
-    video_output_indices: HashMap<u32, usize>,
+    callback_output_indices: HashMap<u32, usize>,
     ignored_indices: HashSet<u32>,
     next_output_index: usize,
     completed_output: Vec<(usize, Value)>,
@@ -2666,7 +2891,7 @@ impl OpenAiResponsesStreamEncoder {
         }
     }
 
-    fn add_video_item(&mut self, out: &mut BytesMut, item: Value) -> usize {
+    fn add_callback_item(&mut self, out: &mut BytesMut, item: Value) -> usize {
         self.ensure_preamble(out);
         self.close_active_item(out);
         let output_index = self.next_output_index;
@@ -3167,22 +3392,20 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         });
                         self.close_active_item(out);
                     }
-                    SealedBlob::ResponsesVideoItemAdded { item }
-                        if is_responses_video_item(&item) =>
+                    SealedBlob::ResponsesCallbackItemAdded { item }
+                        if is_responses_callback_item(&item) =>
                     {
-                        let output_index = self.add_video_item(out, item);
-                        self.video_output_indices.insert(index, output_index);
+                        let output_index = self.add_callback_item(out, item);
+                        self.callback_output_indices.insert(index, output_index);
                     }
                     SealedBlob::Opaque {
                         proto: VendorProto::OpenAiResponses,
                         payload,
                     } => {
-                        let output_index = if is_responses_video_item(&payload) {
-                            // Preserve .added order even if calls finish out of order. JSON
-                            // and terminal-only items have no preceding .added frame.
-                            self.video_output_indices
+                        let output_index = if is_responses_callback_item(&payload) {
+                            self.callback_output_indices
                                 .remove(&index)
-                                .unwrap_or_else(|| self.add_video_item(out, payload.clone()))
+                                .unwrap_or_else(|| self.add_callback_item(out, payload.clone()))
                         } else {
                             self.ensure_preamble(out);
                             self.close_active_item(out);
