@@ -1876,6 +1876,17 @@ fn codex_overload(node_type: NodeType, f: &FailureReport) -> bool {
 /// node/model-scoped and [`apply_failure`] cools that model on that node. The wording is
 /// Codex-specific, so it is only honoured for `NodeType::CodexVm`.
 pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool {
+    // Both switch and release use this gate before touching credential health,
+    // quality, sticky bindings or the poison tracker. Only the gateway knows
+    // whether the socket failed before the first response.create was sent.
+    if node_type == NodeType::CodexVm
+        && f.error_class == ErrorClass::Transport
+        && f.http_status == 502
+        && f.error_signature.as_deref() == Some("siwc_ws_handshake_not_sent")
+        && f.quota_exhausted_confirmed != Some(true)
+    {
+        return true;
+    }
     // Keep overload out of credential health, failure EWMA and sticky resets.
     if codex_overload(node_type, f) {
         return true;

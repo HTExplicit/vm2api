@@ -76,6 +76,10 @@ HTTP 和 WebSocket 使用最后一条非空 `configuration_update.reasoning.effo
 
 ### SIWC 续期与恢复
 
+SIWC 上游 WebSocket 握手因网络异常失败且确认尚未发送生成请求时，记录传输错误，不降低账号排序或触发账号冷却、熔断。按配置在原账号最多重连一次。若仍失败，普通请求可在原有尝试次数、换号次数和总时限内，切到同池、同权限、同速度档位和持续推理能力兼容的另一个 SIWC 账号一次。备用账号必须有可确认的不同出口。定向请求、工具结果、引用先前响应或绑定资源的请求不执行这次切换。没有可用备用出口时保留原始 502。已发送且结果未知时禁止自动重发。
+
+日志中的 `failure_diagnostics.firstTransportFailure` 保留首次握手失败的阶段、发送状态和网络错误类别，`egressFailover` 记录是否尝试跨出口及结果。`reconnectSucceeded` 只描述原账号重连。握手重试不增加生成次数。
+
 GPT 槽位（含 SIWC 和原生 Codex OAuth）收到明确的上游过载码 `server_is_overloaded`、`overloaded`、`overloaded_error`、`provider_overloaded` 或上游 HTTP 529 时，仅降低同一优先级内的排序。槽位仍可立即接单，成功后恢复排序，最后一次过载满 5 分钟也会恢复。过载不累计熔断次数，不创建账号或模型冷却。上游 `Retry-After` 仍可提示客户端。SIWC 已输出后不自动重发，同一请求重连时可换至合格的备用账号，新输入不继承上一轮的排除列表。真实限流、额度耗尽、认证失败和普通 503 仍按原策略处理。
 
 SIWC 在 HTTP、SSE 和 WebSocket 上将上游明确返回的额度耗尽和模型冷却归类为 429。已开始输出时以流内错误结束。优先使用有效的 `Retry-After`，其次读取 `resets_at`（Unix 秒）和 `resets_in_seconds`，均缺失时等待 60 秒。`model_cooldown` 只限制当前模型，账号额度耗尽限制整个槽位。日志的 `failure_diagnostics.cooldown` 记录范围、时间来源和换号结果，`staleFeedback` 标记未用于调度的过期反馈。

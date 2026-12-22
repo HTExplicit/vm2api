@@ -117,6 +117,7 @@ export type HealthRecovery =
   | {
       kind: 'auto' | 'probe' | 'user_action' | 'manual' | (string & {})
       until_ms?: number | null
+      next_probe_at_ms?: number | null
       next_probe_at?: number | null
       at_ms?: number | null
       action?: string | null
