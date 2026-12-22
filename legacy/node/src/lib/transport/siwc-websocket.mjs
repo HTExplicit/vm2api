@@ -68,16 +68,18 @@ export class SiwcResponsesSocket {
     if (socket && socket.readyState !== WebSocket.CLOSED) socket.terminate()
   }
 
+  reuseBlock(exit, credential, headers) {
+    const previous = this.binding
+    if (this.socket?.readyState !== WebSocket.OPEN || !previous) return 'no_live_socket'
+    if (previous.exit !== exit) return 'exit_changed'
+    if (previous.revision !== credential.revision || previous.token !== credential.access_token) return 'credential_changed'
+    if (previous.sessionId !== headers.session_id) return 'session_changed'
+    return null
+  }
+
   async connect(url, exit, credential, headers, signal) {
     signal.throwIfAborted()
-    const previous = this.binding
-    if (
-      this.socket?.readyState === WebSocket.OPEN &&
-      previous.exit === exit &&
-      previous.revision === credential.revision &&
-      previous.token === credential.access_token &&
-      previous.sessionId === headers.session_id
-    ) {
+    if (!this.reuseBlock(exit, credential, headers)) {
       return { socket: this.socket, reused: true }
     }
     this.close()
@@ -130,10 +132,9 @@ export class SiwcResponsesSocket {
     }
   }
 
-  frame(body, previousId, fullReplay) {
+  frame(body, previousId, fullReplay, liveParent = null) {
     const { stream, ...wire } = body
     wire.type = 'response.create'
-    const hash = createHash('sha256')
     const input = wire.input
     const previous = fullReplay ? null : this.previous
     const sameParent =
@@ -141,12 +142,17 @@ export class SiwcResponsesSocket {
       (!previousId || previousId === previous.id) &&
       previous.model === wire.model &&
       previous.streamId === wire.stream_id
-    let count = 0
+    // A delta has no complete transcript. It can only advance this exact
+    // authenticated socket's last verified response, never start a fresh turn.
+    if (liveParent && (!sameParent || previous !== liveParent || previousId !== previous.id)) return null
+    const hash = liveParent ? previous.hash.copy() : createHash('sha256')
+    let count = liveParent ? previous.count : 0
+    if (liveParent) wire.previous_response_id = previous.id
     if (Array.isArray(input)) {
       for (const item of input) {
         hash.update(stableStringify(item)).update('\n')
         count++
-        if (sameParent && count === previous.count && hash.copy().digest('hex') === previous.digest) {
+        if (!liveParent && sameParent && count === previous.count && hash.copy().digest('hex') === previous.digest) {
           wire.previous_response_id = previous.id
           wire.input = input.slice(count)
         }
@@ -166,7 +172,8 @@ export class SiwcResponsesSocket {
       model: frame.wire.model,
       streamId: frame.wire.stream_id,
       count: frame.count + output.length,
-      digest: frame.hash.digest('hex'),
+      digest: frame.hash.copy().digest('hex'),
+      hash: frame.hash,
     }
   }
 

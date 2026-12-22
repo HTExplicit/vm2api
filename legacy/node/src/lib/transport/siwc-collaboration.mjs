@@ -32,7 +32,7 @@ function renameChoice(choice, from, to, flatNames) {
 }
 
 // SIWC reserves collaboration.spawn_agent and checks its schema. Use the CPA namespace for the plaintext functions.
-export function prepareSiwcCollaboration(body) {
+export function prepareSiwcCollaboration(body, inherited) {
   const definitions = Array.isArray(body.tools) ? [...body.tools] : []
   for (const item of Array.isArray(body.input) ? body.input : []) {
     if (item?.type === 'additional_tools' && Array.isArray(item.tools)) {
@@ -41,12 +41,13 @@ export function prepareSiwcCollaboration(body) {
   }
   const isCollaboration = (tool) =>
     tool?.type === 'namespace' && tool.name === CLIENT_NAMESPACE && Array.isArray(tool.tools)
-  if (!definitions.some((tool) => isCollaboration(tool) && tool.tools.some(isMessageTool))) return null
+  if (!inherited && !definitions.some((tool) => isCollaboration(tool) && tool.tools.some(isMessageTool))) return null
   const names = new Set(definitions.map((tool) => tool?.name).filter((name) => typeof name === 'string'))
+  for (const name of inherited?.names || []) names.add(name)
   const taken = new Set(Array.from(names, (name) => name.split(/\.|__/, 1)[0]))
   let alias = 'collaboration-optimize'
   for (let suffix = 2; taken.has(alias); suffix++) alias = 'collaboration-optimize-' + suffix
-  const plaintext = new Set()
+  const plaintext = new Set(inherited?.plaintext)
   function renameTools(tools) {
     return tools.map((ns) =>
       isCollaboration(ns) ? { ...ns, name: alias, tools: ns.tools.map(plaintextMessageTool) } : ns,
@@ -71,7 +72,8 @@ export function prepareSiwcCollaboration(body) {
     })
   }
   if (body.tool_choice) body.tool_choice = renameChoice(body.tool_choice, CLIENT_NAMESPACE, alias, names)
-  return { alias, plaintext, explicitArgs: new Map(), replayItem: (item) => renameCall(item, CLIENT_NAMESPACE, alias, names) }
+  return { alias, plaintext, explicitArgs: new Map(), replayItem: (item) => renameCall(item, CLIENT_NAMESPACE, alias, names),
+    defaults: { alias, names: [...names], plaintext: [...plaintext] } }
 }
 
 export function restoreSiwcCollaboration(event, { alias, plaintext, explicitArgs }) {

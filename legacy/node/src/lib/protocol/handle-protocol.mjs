@@ -2560,6 +2560,12 @@ export function createHandleProtocol(deps) {
         : imageModel
           ? { ok: true, platform: 'openai' }
           : detectInboundPlatform(ctx.body?.model)
+    if (req._kinResponsesWs?.liveParent && (inferenceBackend === 'api' || platform.platform !== 'openai' || imageModel)) {
+      stats.errors++
+      logBag.error_code = 'previous_response_not_found'
+      return json(res, 400, { error: { type: 'invalid_request_error', code: logBag.error_code,
+        message: 'The current route needs full history without previous_response_id.' } })
+    }
     const apiOpenAI = inferenceBackend === 'api' && platform.platform === 'openai'
     const apiGemini = inferenceBackend === 'api' && platform.platform === 'gemini'
     const apiNonAnthropic = apiOpenAI || apiGemini

@@ -14,6 +14,7 @@ import { inferenceWebsocketEnabled } from './codex-route.mjs'
 import { createUtf8ChunkDecoder, createUtf8LineReader } from './sse-framing.mjs'
 import { codexTextInput, mergeCompletedResponseItems, recordCompletedResponseItem } from './codex-convert.mjs'
 import { SiwcResponsesSocket } from '../transport/siwc-websocket.mjs'
+import { codexReasoning } from './codex-persistent.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, inboundBodyLimit } from '../core/config.mjs'
 import { keyScopeFromRequest, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
 import { isDbOpen } from '../db/database.mjs'
@@ -40,6 +41,7 @@ import { SchedulerApiError, SchedulerUnavailableError } from '../scheduler/sched
 export const RESPONSES_WS_QUEUE_LIMIT = 32
 export const RESPONSES_WS_REPLAY_MAX_ITEMS = 32
 export const RESPONSES_WS_REPLAY_MAX_BYTES = 8 * 1024 * 1024
+const LIVE_DEFAULTS_MAX_BYTES = 1024 * 1024
 
 export function isResponsesWsPath(pathname) {
   return pathname === '/v1/responses' || pathname === '/responses'
@@ -342,6 +344,36 @@ function rememberResponse(replay, id, body, output, wsChainSessionId, prewarm, p
     sessionFields: frameBodySessionFields(body),
     requestDefaults: selectedFields(body, INHERITED_RESPONSE_CONFIG_KEYS),
   })
+}
+
+// Keep defaults separately from the transcript only when the last verified
+// SIWC turn did not fit. Never persist an incomplete transcript as a snapshot.
+function rememberLiveDefaults(parent, body, wsChainSessionId, persistentProfile) {
+  const requestDefaults = selectedFields(body, INHERITED_RESPONSE_CONFIG_KEYS) || {}
+  const { update } = codexReasoning(body)
+  if (update) {
+    const reasoning = { ...requestDefaults.reasoning, effort: update }
+    if (reasoning.experimental?.persistent) {
+      const { persistent, ...rest } = reasoning.experimental
+      reasoning.experimental = rest
+    }
+    requestDefaults.reasoning = reasoning
+  }
+  const json = JSON.stringify({
+    sessionFields: frameBodySessionFields(body), wsChainSessionId, requestDefaults, persistentProfile,
+  })
+  if (Buffer.byteLength(json) <= LIVE_DEFAULTS_MAX_BYTES) parent.defaults = json
+}
+
+let lastMissReport = 0
+let replayMisses = 0
+function reportReplayMiss() {
+  replayMisses++
+  const now = Date.now()
+  if (now - lastMissReport < 30_000) return
+  console.warn('[responses-ws] previous_response_not_found before dispatch, count=%d', replayMisses)
+  lastMissReport = now
+  replayMisses = 0
 }
 
 function prepareLocalPrewarm(replay, body, model, wsChainSessionId, profile) {
@@ -729,12 +761,27 @@ export function createResponsesWsHandler({
           let hopBody = decoded.body
           let wsChainSessionId = ''
           let persistentProfile
+          let liveParent = null
           const previousId = typeof hopBody.previous_response_id === 'string' ? hopBody.previous_response_id.trim() : ''
           if (previousId) {
             const resolved = replay.resolve(previousId)
             if (!resolved.ok) {
-              sendFrame(ws, resolved.error)
-              continue
+              const parent = siwcSocket.previous
+              if (!parent?.defaults || parent.id !== previousId || hopBody.generate === false ||
+                  hopBody.stream_id !== parent.streamId) {
+                reportReplayMiss()
+                sendFrame(ws, resolved.error)
+                continue
+              }
+              liveParent = parent
+              resolved.snapshot = JSON.parse(parent.defaults)
+              const sid = frameBodySessionId(hopBody)
+              const prior = frameBodySessionId(resolved.snapshot.sessionFields)
+              if (sid && sid !== prior) {
+                reportReplayMiss()
+                sendFrame(ws, resolved.error)
+                continue
+              }
             }
             wsChainSessionId = resolved.snapshot?.wsChainSessionId || ''
             persistentProfile = resolved.snapshot?.persistentProfile
@@ -751,7 +798,8 @@ export function createResponsesWsHandler({
           let localPrewarm = false
           req._kinResponsesWs = {
             siwcSocket,
-            replayExpanded: !!previousId,
+            replayExpanded: !!previousId && !liveParent,
+            liveParent,
             persistentProfile,
             prewarm: isProtocolWarmup(decoded.body)
               ? (model) => {
@@ -994,7 +1042,7 @@ export function createResponsesWsHandler({
           }
           // Only a local SIWC interruption can resume from the original input alone.
           if (interruptedId) {
-            rememberResponse(replay, interruptedId, hopBody, [], wsChainSessionId, undefined, req._kinResponsesWs.persistentProfile)
+            if (!liveParent) rememberResponse(replay, interruptedId, hopBody, [], wsChainSessionId, undefined, req._kinResponsesWs.persistentProfile)
             sendFrame(ws, {
               type: 'response.incomplete',
               response: { id: interruptedId, status: 'incomplete', incomplete_details: { reason: 'interrupted' }, output: [] },
@@ -1004,7 +1052,14 @@ export function createResponsesWsHandler({
           if (bridge.canReplay(req._kinResponsesWs.siwcTurn)) {
             // Local prewarm already registered its replay prefix.
             const snap = !localPrewarm && bridge.snapshot()
-            if (snap) rememberResponse(replay, snap.id, hopBody, snap.output, wsChainSessionId, undefined, req._kinResponsesWs.persistentProfile)
+            if (snap) {
+              const profile = req._kinResponsesWs.persistentProfile
+              const stored = !liveParent && rememberResponse(replay, snap.id, hopBody, snap.output, wsChainSessionId, undefined, profile)
+              const parent = siwcSocket.previous
+              if (!stored && req._kinResponsesWs.siwcTurn && parent?.owner && parent.contextDigest && parent.id === snap.id) {
+                rememberLiveDefaults(parent, hopBody, wsChainSessionId, profile)
+              }
+            }
             continue
           }
           if (bridge.terminal === 'error' || bridge.terminal === 'failed' || bridge.terminal === 'incomplete') continue
