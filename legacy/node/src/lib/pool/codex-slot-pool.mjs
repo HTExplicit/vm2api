@@ -6,6 +6,7 @@
  * session serialization are delegated solely to Rust `kin-scheduler`.
  */
 import { codexSpeedTier, isAstraUltrafast, modelSlug } from '../protocol/gpt-ids.mjs'
+import { codexUpstreamOverload } from '../protocol/codex-overload-attempt.mjs'
 import { isGptModelEnabled } from '../protocol/gpt-model-policy.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { siwcCatalogSupportsTier, siwcModelAvailable } from '../vm/codex-siwc-store.mjs'
@@ -456,6 +457,20 @@ export function classifyCodexFailure(
     })
   }
 
+  const overload = codexUpstreamOverload(result)
+  if (overload) {
+    return attachFailureDecision({
+      ...base,
+      scope: 'provider',
+      action: sentUnknown ? 'stop' : 'continue',
+      reason: overload,
+      cooldownUntil: null,
+      retrySameAccount: !sentUnknown && status >= 500,
+      retrySame: !sentUnknown && status >= 500,
+      failoverable: !sentUnknown,
+      errorClass: 'overloaded529',
+    })
+  }
   if (status === 429 || /usage_limit_reached/.test(code) || CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)) {
     const isUsageLimit = code === 'usage_limit_reached' || CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
     return attachFailureDecision({

@@ -19,6 +19,22 @@ pub(super) struct CodexOverload {
     code: &'static str,
 }
 
+/// Scheduling needs the structured code even when notifications are off.
+pub(super) fn http_code(body: &[u8]) -> Option<&'static str> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = value
+        .get("error")
+        .filter(|v| !v.is_null())
+        .or_else(|| value.pointer("/response/error"))?;
+    scheduler_core::health::codex_overload_code(
+        error
+            .get("code")
+            .filter(|v| !v.is_null())
+            .unwrap_or(&error["type"])
+            .as_str()?,
+    )
+}
+
 impl CodexReceipt {
     pub(super) fn new(
         routing: &Value,
@@ -55,32 +71,8 @@ impl CodexReceipt {
         })
     }
 
-    pub(super) fn http_error(self, body: &[u8]) -> Option<CodexOverload> {
-        // The HTTP classifier also infers overload from status or message. Only use the
-        // original structured code here, before truncating the body for diagnostics.
-        let value: Value = serde_json::from_slice(body).ok()?;
-        let error = value
-            .get("error")
-            .filter(|v| !v.is_null())
-            .or_else(|| value.pointer("/response/error"))?;
-        self.error(
-            error
-                .get("code")
-                .filter(|v| !v.is_null())
-                .unwrap_or(&error["type"])
-                .as_str()?,
-        )
-    }
-
     pub(super) fn error(self, code: &str) -> Option<CodexOverload> {
-        let code = [
-            "server_is_overloaded",
-            "overloaded",
-            "overloaded_error",
-            "provider_overloaded",
-        ]
-        .into_iter()
-        .find(|candidate| *candidate == code)?;
+        let code = scheduler_core::health::codex_overload_code(code)?;
         // Same JSON tuple as recordCodexOverloadAttempt. A runtime may already supply
         // the canonical usage key instead of the bare ChatGPT account ID.
         let usage_id = if self.account.starts_with("openai:") {
@@ -195,9 +187,10 @@ mod tests {
         assert!(receipt(&enabled, TargetChannel::GeminiCrag, Some("1"), 503, acct).is_none());
         assert!(receipt(&enabled, codex, Some("1"), 499, acct).is_none());
         let classify = |body: &[u8]| {
+            let code = super::http_code(body)?;
             receipt(&enabled, codex, Some("1"), 503, acct)
                 .unwrap()
-                .http_error(body)
+                .error(code)
         };
         assert!(classify(br#"{"error":{"message":"server_is_overloaded"}}"#).is_none());
         assert!(

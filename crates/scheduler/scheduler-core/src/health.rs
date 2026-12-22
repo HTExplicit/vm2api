@@ -530,6 +530,28 @@ pub fn apply_failure(
     // 1. Classify non-node faults that MUST NOT penalize or cool down the node.
     //    Infer first so callers that omit `error_class` (e.g. plain 400/404/413/422) are exempt too.
     let effective_class = infer_error_class(failure);
+    // Both switch and release reach here, including probes. Overload is a
+    // ranking hint only: bypass cooldown ladders, bans and poison detection.
+    if codex_overload(lease.node_type, failure) {
+        if let Some(node) = nodes.get(&lease.node_key) {
+            let mut st = node.inner.lock();
+            // A concurrent real rate limit owns its own recovery policy.
+            if !st.sink_is_rate_limit {
+                st.sink_seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                st.sink_expires_at_ms = now_ms.saturating_add(TRANSIENT_SINK_RECOVERY_WINDOW_MS);
+                st.sync_fast(&node.fast);
+                drop(st);
+                events.emit(
+                    SchedulerEventKind::NodeSunk,
+                    Some(lease.resolved_pool_id.clone()),
+                    Some(lease.node_key.clone()),
+                    Some(lease.request_id.clone()),
+                    Some("codex_upstream_overload".to_owned()),
+                );
+            }
+        }
+        return FailureVerdict::Recorded;
+    }
     // Keep this a request fault for quality, credential health and sticky bindings.
     // A successful text request on the same model cannot prove audio recovered.
     if lease.node_type == NodeType::CodexVm
@@ -1765,6 +1787,34 @@ fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
             .any(is_account_model_unsupported_text)
 }
 
+/// Explicit provider codes shared by the gateway and scheduler. A generic
+/// service error or free-form message cannot identify upstream overload.
+pub fn codex_overload_code(code: &str) -> Option<&'static str> {
+    [
+        "server_is_overloaded",
+        "overloaded",
+        "overloaded_error",
+        "provider_overloaded",
+    ]
+    .into_iter()
+    .find(|candidate| candidate.eq_ignore_ascii_case(code.trim()))
+}
+
+fn codex_overload(node_type: NodeType, f: &FailureReport) -> bool {
+    node_type == NodeType::CodexVm
+        && f.quota_exhausted_confirmed != Some(true)
+        && (matches!(
+            f.error_class,
+            ErrorClass::Overloaded529 | ErrorClass::Server5xx | ErrorClass::Unknown
+        ) || (f.error_class == ErrorClass::RateLimit429 && f.http_status == 429))
+        && (f.http_status == 529
+            || (matches!(f.http_status, 200 | 429 | 500 | 502 | 503)
+                && f.error_signature
+                    .as_deref()
+                    .and_then(codex_overload_code)
+                    .is_some()))
+}
+
 /// Failures attributed to the request instead of the node (see [`is_request_fault`] and
 /// [`is_first_byte_timeout`]).
 ///
@@ -1773,6 +1823,10 @@ fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
 /// node/model-scoped and [`apply_failure`] cools that model on that node. The wording is
 /// Codex-specific, so it is only honoured for `NodeType::CodexVm`.
 pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool {
+    // Keep overload out of credential health, failure EWMA and sticky resets.
+    if codex_overload(node_type, f) {
+        return true;
+    }
     if gemini_environment_conflict(node_type, f) {
         return false;
     }

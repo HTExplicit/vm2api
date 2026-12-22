@@ -2030,7 +2030,7 @@ fn decoded_stream_failure(
         // Preserve explicit upstream errors even if the socket subsequently resets.
         let class = match event_code {
             Some("stream_timeout") => Some((200, ErrorClass::Timeout)),
-            Some("server_is_overloaded" | "overloaded_error") => {
+            Some(code) if scheduler_core::health::codex_overload_code(code).is_some() => {
                 Some((503, ErrorClass::Overloaded529))
             }
             Some("upstream_stream_error" | "stream_reset" | "stream_disconnected") => {
@@ -2046,6 +2046,9 @@ fn decoded_stream_failure(
             return FailureReport {
                 http_status,
                 error_class,
+                error_signature: event_code
+                    .and_then(scheduler_core::health::codex_overload_code)
+                    .map(str::to_owned),
                 // Transient stream/overload faults sink within the tier without a node-wide 502 ban.
                 retry_after_sec: Some(0),
                 ..FailureReport::default()
@@ -2128,8 +2131,14 @@ mod decoded_failure_tests {
                 ErrorClass::Timeout
             );
         }
-        for code in ["server_is_overloaded", "overloaded_error"] {
+        for code in [
+            "server_is_overloaded",
+            "overloaded_error",
+            "overloaded",
+            "provider_overloaded",
+        ] {
             let report = decoded_stream_failure(true, None, Some(code));
+            assert_eq!(report.error_signature.as_deref(), Some(code));
             assert_eq!(report.error_class, ErrorClass::Overloaded529);
             assert_eq!(report.http_status, 503);
             assert_eq!(report.retry_after_sec, Some(0));

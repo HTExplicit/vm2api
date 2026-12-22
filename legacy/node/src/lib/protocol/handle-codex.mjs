@@ -3,7 +3,7 @@
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
 import crypto, { createHash } from 'node:crypto'
-import { recordCodexOverloadAttempt } from './codex-overload-attempt.mjs'
+import { codexOverloadCode, codexUpstreamOverload, recordCodexOverloadAttempt } from './codex-overload-attempt.mjs'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
@@ -359,6 +359,7 @@ function siwcPromptCacheKey(body, mode, callerSession, identity) {
 }
 
 function codexQuotaFailure(result) {
+  if (codexUpstreamOverload(result)) return null
   const code = String(result?.body?.error?.code || result?.body?.response?.error?.code || result?.error_code || '')
   if (code === 'usage_limit_reached' || classifyCodexFailure(result)?.reason === 'usage_limit_reached') return 'quota_exhausted'
   return Number(result?.status) === 429 ? 'rate_limited' : null
@@ -369,7 +370,15 @@ function siwcProviderStatus(result) {
 }
 
 function siwcModelOverloaded(result) {
-  return siwcProviderStatus(result) != null && result.body?.error?.code === 'server_is_overloaded'
+  return siwcProviderStatus(result) != null && !!codexUpstreamOverload(result)
+}
+
+// Only hash when saving or consulting a retry. Other turns on the same socket
+// must not inherit these exclusions, even during a long Retry-After.
+function overloadTurnDigest(input) {
+  const hash = createHash('sha256')
+  for (const item of Array.isArray(input) ? input : [input]) hash.update(JSON.stringify(item ?? null)).update('\n')
+  return hash.digest('hex')
 }
 
 function ingestCodexHop(projectRoot, vmId, result, policy, auth) {
@@ -464,6 +473,7 @@ export function isCodexGrantDead(result) {
  */
 export function codexFailureHold(result, now = Date.now()) {
   if (!result || result.ok === true || result.committed === true || result.admissionBlocked) return null
+  if (codexUpstreamOverload(result)) return null
   const status = Number(result.status) || 0
   const code = String(result.body?.error?.code || result.error_code || '')
   const message = String(result.body?.error?.message || result.error || '')
@@ -677,6 +687,8 @@ function persistCodexSlotFailure(
 function buildCodexFailureReport(result, classification = null) {
   const httpStatus = Number(result?.status) || 0
   if (result?.staleFeedback) return { http_status: httpStatus, error_class: 'request_protocol' }
+  const overload = codexUpstreamOverload(result)
+  if (overload) return { http_status: httpStatus, error_class: 'overloaded529', error_signature: overload }
   const code = String(result?.body?.error?.code || result?.error_code || result?.error || '').trim()
   const msg = String(result?.body?.error?.message || result?.error || '').trim()
   const signature = classification?.reason === CODEX_AUDIO_UNSUPPORTED
@@ -718,7 +730,8 @@ function failedLease(report, error_class = report.error_class) {
   return {
     outcome: report.error_class === 'timeout' ? 'timeout' : 'error',
     http_status: http_status || undefined,
-    error_class: cooldown_scope ? report.error_class : error_class, error_signature, error_message, retry_after_sec,
+    error_class: cooldown_scope || report.error_class === 'overloaded529' ? report.error_class : error_class,
+    error_signature, error_message, retry_after_sec,
     ...(cooldown_scope && { cooldown_scope }),
   }
 }
@@ -1266,6 +1279,7 @@ export async function handleCodexProtocol({
     siwcOverloadRetries.delete(retryKey)
     retryRoute = null
   }
+  if (retryRoute && retryRoute.turn !== overloadTurnDigest(converted.body.input)) retryRoute = null
   if (retryRoute) {
     baseAcquireParams.siwcOnly = true
     baseAcquireParams.noQueue = true
@@ -1391,13 +1405,14 @@ export async function handleCodexProtocol({
       { ...baseAcquireParams, siwcOnly: true, noQueue: true, excludeNodes },
       { signal: gone.signal },
     ).catch(() => null)
-    if (gone.signal.aborted || (!preview?.ok && advice == null)) return
+    if (gone.signal.aborted || !preview?.ok) return
     if (advice == null) error.headers = { ...error.headers, 'retry-after': '1' }
     // Keep exclusions through the advertised delay and the client's reconnect.
     const delay = retryAfterSeconds(advice) ?? 1
     siwcOverloadRetries.delete(retryKey)
     if (siwcOverloadRetries.size >= 4096) siwcOverloadRetries.delete(siwcOverloadRetries.keys().next().value)
     siwcOverloadRetries.set(retryKey, {
+      turn: overloadTurnDigest(converted.body.input),
       excludeNodes: [...excludedNodeKeys], owners: overloadedOwners, attempts, switches: switches + 1, groupId,
       siwcReconnect, siwcReselection, historyRetried,
       expiresAt: Date.now() + (delay + 60) * 1000,
@@ -2045,7 +2060,8 @@ export async function handleCodexProtocol({
             }
             // Send a committed overload after its lease is released, so a client
             // acting on retry advice can immediately acquire a different SIWC slot.
-            if (useSiwc && event?.type === 'response.failed' && event.response?.error?.code === 'server_is_overloaded') {
+            if (useSiwc && event?.type === 'response.failed' &&
+                codexOverloadCode(event.response?.error?.status_code ?? 503, event.response?.error?.code)) {
               overloadFrame = event
               return
             }
@@ -2547,8 +2563,10 @@ export async function handleCodexProtocol({
   logBag.error_message ||= last?.body?.error?.message || ''
   logBag.final_state = last?.terminalState || 'error'
   logBag.upstream_status = logBag.via === 'codex-siwc' ? siwcProviderStatus(last) : last?.status || 0
-  if (logBag.via === 'codex-siwc' && siwcProviderStatus(last) != null && last.headers?.['retry-after']) {
-    res.setHeader?.('retry-after', last.headers['retry-after'])
+  const retryHint = last?.headers?.['retry-after'] ?? last?.headers?.['Retry-After']
+  if (retryHint != null && ((logBag.via === 'codex-siwc' && siwcProviderStatus(last) != null) ||
+      (codexUpstreamOverload(last) && retryAfterSeconds(retryHint) != null))) {
+    res.setHeader?.('retry-after', String(retryHint))
   }
   if (last?.status === 503 && logBag.error_code === 'no_capacity' && !preCheck.pin) {
     return replyNoCapacity(res, json, retryAfterSeconds(last.headers?.['retry-after']))

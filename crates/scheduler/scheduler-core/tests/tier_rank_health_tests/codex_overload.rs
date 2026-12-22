@@ -1,0 +1,192 @@
+use super::fixtures::{member, node_cfg, release_err, release_ok, req};
+use compact_str::CompactString;
+use scheduler_core::node_state::TransientBanHold;
+use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+use scheduler_proto::*;
+use std::sync::Arc;
+
+const FIRST: &str = "codex_vm:a";
+
+#[test]
+fn codex_overload_requires_explicit_evidence_and_respects_quota_and_auth() {
+    use scheduler_core::health::is_request_scoped_failure;
+    let mut report = FailureReport {
+        http_status: 503,
+        error_class: ErrorClass::Server5xx,
+        error_message: Some("server_is_overloaded".to_owned()),
+        ..Default::default()
+    };
+    assert!(!is_request_scoped_failure(NodeType::CodexVm, &report));
+    report.error_signature = Some("server_is_overloaded".to_owned());
+    assert!(is_request_scoped_failure(NodeType::CodexVm, &report));
+    for node in [
+        NodeType::ClaudeVm,
+        NodeType::GeminiEnv,
+        NodeType::ApiEndpoint,
+    ] {
+        assert!(!is_request_scoped_failure(node, &report));
+    }
+    report.http_status = 429;
+    report.error_class = ErrorClass::RateLimit429;
+    assert!(is_request_scoped_failure(NodeType::CodexVm, &report));
+    report.quota_exhausted_confirmed = Some(true);
+    assert!(!is_request_scoped_failure(NodeType::CodexVm, &report));
+    report.quota_exhausted_confirmed = None;
+    report.error_class = ErrorClass::AuthError;
+    report.http_status = 401;
+    assert!(!is_request_scoped_failure(NodeType::CodexVm, &report));
+}
+
+fn setup(ids: &[&str], mode: CredentialHealthMode) -> (SchedulerEngine, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut pool = PoolConfig {
+        id: "gpt".into(),
+        ..Default::default()
+    };
+    let mut nodes = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let key = format!("codex_vm:{id}");
+        let mut m = member(&key, id, MemberRole::Active, i as i32);
+        m.node_type = NodeType::CodexVm;
+        pool.members.push(m);
+        let mut node = node_cfg(&key, id, 8, 10, 4, 100);
+        node.node_type = NodeType::CodexVm;
+        node.provider = Provider::Openai;
+        nodes.push(node);
+    }
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes,
+            credential_health: CredentialHealthPolicy {
+                codex: mode,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    (eng, clock)
+}
+
+fn request(id: &str) -> AcquireRequest {
+    let mut r = req(id, "gpt", "gpt-5.4", id);
+    r.protocol = "openai.responses".into();
+    r.model_family = ModelFamily::Openai;
+    r.no_queue = true;
+    r
+}
+
+fn overload(eng: &SchedulerEngine, id: CompactString, code: Option<&str>, status: u16) {
+    eng.release(ReleaseRequest {
+        lease_id: id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(status),
+        error_class: Some(if code.is_some() {
+            ErrorClass::Server5xx
+        } else {
+            ErrorClass::Overloaded529
+        }),
+        error_signature: code.map(str::to_owned),
+        retry_after_sec: Some(3600),
+        ..Default::default()
+    });
+}
+
+#[tokio::test]
+async fn codex_overload_twenty_attempts_never_block_the_only_account() {
+    for mode in [
+        CredentialHealthMode::Off,
+        CredentialHealthMode::Shadow,
+        CredentialHealthMode::Enforce,
+    ] {
+        let (eng, clock) = setup(&["a"], mode);
+        for i in 0..20 {
+            let lease = eng.acquire(request(&format!("turn-{i}"))).await.unwrap();
+            let code = [
+                Some("server_is_overloaded"),
+                Some("overloaded_error"),
+                Some("overloaded"),
+                Some("provider_overloaded"),
+                None,
+            ][i % 5];
+            overload(
+                &eng,
+                lease.lease_id,
+                code,
+                if code.is_some() { 503 } else { 529 },
+            );
+            let (until, rank, banned, consecutive) = eng.node_health_snapshot(FIRST);
+            assert_eq!((until, banned, consecutive), (0, false, 0));
+            assert!(rank > 0);
+            assert_eq!(eng.model_cooldown_until_ms(FIRST, "gpt-5.4"), 0);
+            assert_eq!(eng.transient_ban_snapshot(FIRST), (0, None, None));
+            assert_eq!(eng.anti_avalanche_soft_sinks(FIRST), 0);
+        }
+        clock.advance_ms(299_999);
+        assert!(eng.live_snapshot().nodes[0].sink_seq > 0);
+        clock.advance_ms(1);
+        assert_eq!(eng.live_snapshot().nodes[0].sink_seq, 0);
+        let next = eng.acquire(request("success")).await.unwrap();
+        release_ok(&eng, &next.lease_id);
+    }
+}
+
+#[tokio::test]
+async fn codex_overload_softer_rank_preserves_pin_and_clears_on_success() {
+    let (eng, _) = setup(&["a", "b"], CredentialHealthMode::Enforce);
+    let pin = |id| {
+        let mut r = request(id);
+        r.pin_node_key = Some(FIRST.into());
+        r.is_admin_diagnostic = true;
+        r
+    };
+    let lease = eng.acquire(pin("first")).await.unwrap();
+    overload(&eng, lease.lease_id, None, 529);
+    let next = eng.acquire(request("new")).await.unwrap();
+    assert_eq!(next.selected_node.node_key, "codex_vm:b");
+    assert!(next.explain.order.iter().any(|e| e.node == FIRST && e.sunk));
+    release_ok(&eng, &next.lease_id);
+    let again = eng.acquire(pin("fixed")).await.unwrap();
+    assert_eq!(again.selected_node.node_key, FIRST);
+    release_ok(&eng, &again.lease_id);
+    assert_eq!(eng.node_health_snapshot(FIRST), (0, 0, false, 0));
+    let rate = eng.acquire(pin("actual-limit")).await.unwrap();
+    release_err(
+        &eng,
+        &rate.lease_id,
+        ErrorClass::RateLimit429,
+        429,
+        Some(120),
+    );
+    assert_ne!(eng.model_cooldown_until_ms(FIRST, "gpt-5.4"), 0);
+}
+
+#[tokio::test]
+async fn codex_overload_does_not_reban_a_half_open_probe() {
+    let (eng, clock) = setup(&["a"], CredentialHealthMode::Enforce);
+    for i in 0..3 {
+        let mut r = request(&format!("timeout-{i}"));
+        r.model = format!("model-{i}").into();
+        r.is_admin_diagnostic = true;
+        r.pin_node_key = Some(FIRST.into());
+        let lease = eng.acquire(r).await.unwrap();
+        release_err(&eng, &lease.lease_id, ErrorClass::Timeout, 504, None);
+    }
+    clock.advance_ms(30_000);
+    eng.reap_expired();
+    let before = eng.transient_ban_snapshot(FIRST);
+    assert_eq!(before.2, Some(TransientBanHold::HalfOpen));
+    let lease = eng.acquire(request("probe")).await.unwrap();
+    overload(&eng, lease.lease_id, Some("server_is_overloaded"), 503);
+    assert_eq!(eng.transient_ban_snapshot(FIRST), before);
+    clock.advance_ms(1000);
+    let recovered = eng.acquire(request("probe-2")).await.unwrap();
+    release_ok(&eng, &recovered.lease_id);
+    assert_eq!(eng.transient_ban_snapshot(FIRST), (0, None, None));
+}
