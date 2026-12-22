@@ -21,27 +21,27 @@ function fingerprint(token) {
 export function saveNativePersistentCatalog(root, id, token, rows) {
   const binding = fingerprint(token)
   if (!binding || binding !== fingerprint(readCodexAccounts(root, id)[0]?.access_token)) return null
-  // A model can support per-turn changes without offering Persistent. Keep
-  // only the capability bits for those models in the credential-bound cache.
+  // Keep speed metadata for ordinary turns too. Older snapshots are refreshed on first use.
   const models = []
   for (const { id, catalog } of rows) {
     if (!catalog) continue
     const visible = catalog.visibility === 'list'
     if (catalog.supported_reasoning_levels?.includes('persistent')) {
       models.push({ id, visible, catalog })
-    } else if (typeof catalog.supports_reasoning_effort_updates === 'boolean' || catalog.supported_reasoning_levels?.length) {
-      const { supported_in_api, supports_reasoning_effort_updates, supported_reasoning_levels } = catalog
-      models.push({ id, visible, catalog: { supported_in_api, supports_reasoning_effort_updates, supported_reasoning_levels } })
+    } else {
+      const { supported_in_api, supports_reasoning_effort_updates, supported_reasoning_levels, service_tiers } = catalog
+      models.push({ id, visible, catalog: { supported_in_api, supports_reasoning_effort_updates, supported_reasoning_levels, service_tiers } })
     }
   }
-  const snapshot = { binding, models, fetched_at: Date.now() }
+  const snapshot = { binding, models, fetched_at: Date.now(), speed_checked: true }
   atomicWriteJson(file(root, id), snapshot, { mode: 0o600 })
   return models
 }
 
-export function nativePersistentModels(root, id, fresh = false) {
+export function nativePersistentModels(root, id, fresh = false, speed = false) {
   try {
     const cache = readJsonCached(file(root, id))
+    if (speed && !cache?.speed_checked) return null
     if (!cache?.binding || !Array.isArray(cache.models) || (fresh && !(cache.fetched_at + TTL > Date.now()))) return null
     return cache.binding === fingerprint(readCodexAccounts(root, id)[0]?.access_token) ? cache.models : null
   } catch {
@@ -49,8 +49,8 @@ export function nativePersistentModels(root, id, fresh = false) {
   }
 }
 
-async function loadNative(root, id, configuredCatalogVersion) {
-  const cached = nativePersistentModels(root, id, true)
+async function loadNative(root, id, configuredCatalogVersion, speed) {
+  const cached = nativePersistentModels(root, id, true, speed)
   if (cached) return cached
   const key = file(root, id)
   if (!pending.has(key)) {
@@ -68,19 +68,20 @@ async function loadNative(root, id, configuredCatalogVersion) {
     pending.set(key, refresh().finally(() => pending.delete(key)))
   }
   await pending.get(key).catch(() => {})
-  return nativePersistentModels(root, id)
+  return nativePersistentModels(root, id, speed, speed)
 }
 
 // Upgrade pre-Persistent SIWC snapshots once. The normal ten-minute refresh owns
 // subsequent changes. Keep these overlays scoped to the current catalog/request.
-export async function withPersistentCatalogs(slots, root, siwc, configuredVersion) {
+export async function withPersistentCatalogs(slots, root, siwc, configuredVersion, speed = false) {
   return Promise.all(slots.map(async (slot) => {
     const binding = slot.codex_siwc
     if (!binding?.enabled) {
-      const models = await loadNative(root, slot.id, configuredVersion)
+      const models = await loadNative(root, slot.id, configuredVersion, speed)
       return { ...slot, nativePersistentModels: models }
     }
-    const legacy = !binding.models || binding.models.some((row) =>
+    const legacy = !binding.models || (speed && binding.models_fetched_at == null &&
+      binding.models.some((row) => !row.catalog?.service_tiers)) || binding.models.some((row) =>
       row.catalog?.supported_reasoning_levels?.includes('persistent') &&
       !row.catalog.model_messages && !row.persistent_checked)
     if (!legacy) return slot

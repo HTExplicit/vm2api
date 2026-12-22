@@ -74,4 +74,5 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("064_proxies_retired_for.sql", include_str!("../../../../migrations/064_proxies_retired_for.sql")),
     ("065_image_key_all_resources.sql", include_str!("../../../../migrations/065_image_key_all_resources.sql")),
     ("066_claude_session_trust.sql", include_str!("../../../../migrations/066_claude_session_trust.sql")),
+    ("066p01_api_keys_openai_speed.sql", include_str!("../../../../migrations/066p01_api_keys_openai_speed.sql")),
 ];

@@ -13,6 +13,20 @@ import { abstractGeminiModelId } from '../gemini/model-catalog.mjs'
 export const KEY_ALLOWED_MODELS_MAX = 200
 const MODEL_NAME_MAX = 128
 
+export function normalizeOpenaiSpeedPolicy(value) {
+  if (value == null) return null
+  if (typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some((key) => key !== 'fast_only' && key !== 'ultrafast_capable') ||
+      !['inherit', 'fast'].includes(value.fast_only) ||
+      !['inherit', 'fast', 'ultrafast'].includes(value.ultrafast_capable)) {
+    throw Object.assign(new Error('请分别设置仅支持 Fast 和支持 Ultrafast 的模型速度'), {
+      code: 'invalid_openai_speed_policy',
+    })
+  }
+  if (value.fast_only === 'inherit' && value.ultrafast_capable === 'inherit') return null
+  return { fast_only: value.fast_only, ultrafast_capable: value.ultrafast_capable }
+}
+
 function invalid(message) {
   return Object.assign(new Error(message), { code: 'invalid_allowed_models' })
 }

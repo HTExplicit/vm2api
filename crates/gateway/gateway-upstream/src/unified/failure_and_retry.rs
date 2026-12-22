@@ -633,6 +633,7 @@ impl AttemptCooldownScope {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    pub(super) speed_trace: Option<Value>,
     pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
     pub(super) selection_reason: String,

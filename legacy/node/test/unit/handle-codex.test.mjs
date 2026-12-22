@@ -1226,6 +1226,7 @@ test('native Codex replays the expanded turn on the same slot over HTTP after We
     },
   )
   args.req._kinResponsesWs = { replayExpanded: true }
+  await seedCodexResponse(root, 'resp_on_expired_socket', 'gpt-6.2-sol')
   args.req._responsesWsReplay = { previous_response_id: 'resp_on_expired_socket' }
   args.afterHop = (result) => {
     assert.ok(result.ok, 'expiry reached the upstream request-risk handler')
@@ -1353,6 +1354,9 @@ for (const scenario of [
       },
     )
     args.req = Object.assign(new EventEmitter(), args.req)
+    if (scenario.extraBody?.previous_response_id) {
+      await seedCodexResponse(root, scenario.extraBody.previous_response_id, 'gpt-5.5')
+    }
     args.recordFinal400 = () => assert.fail('expiry reached the session 400 guard')
 
     const out = await handleCodexProtocol(args)
@@ -2157,6 +2161,15 @@ function emptyCodexRes() {
   return { headersSent: false, write() {}, end() {} }
 }
 
+// Continuations must refer to a verified response on the same key and account.
+async function seedCodexResponse(root, id, model) {
+  const { res } = await hopCodex({
+    root, body: { model, input: 'initial', stream: false },
+    onHop: async () => ({ ok: true, status: 200, terminalState: 'verified', body: { id, status: 'completed', output: [] } }),
+  })
+  assert.equal(res.statusCode, 200)
+}
+
 async function hopCodex({ root, stickyRouter, routing = {}, headers = {}, body, onHop, requestContext = {} }) {
   const envelopes = []
   const res = emptyCodexRes()
@@ -2246,6 +2259,7 @@ test('codex rebuild outbound session is not the inbound session', async (t) => {
   const sticky = new StickyRouter({ db: pg.db, config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   const inbound = '11111111-1111-4111-8111-111111111111'
+  await seedCodexResponse(root, 'resp_keep', 'gpt-5.4')
   const { envelopes } = await hopCodex({
     root,
     stickyRouter: sticky,

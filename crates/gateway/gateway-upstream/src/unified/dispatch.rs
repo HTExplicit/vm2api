@@ -73,6 +73,7 @@ impl FailoverRunner {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -190,6 +191,7 @@ impl FailoverRunner {
         turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
         turn_session: Option<&str>,
         expected_profile: Option<&crate::codex_uds::PersistentProfile>,
+        forced_tier: Option<super::key_speed::Tier>,
         pre_commit_deadline: Option<Instant>,
         mut inflight: Option<&mut super::UnifiedInflightGuard>,
     ) -> Result<
@@ -846,7 +848,43 @@ impl FailoverRunner {
                         .payload
                         .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
+                if forced_tier.is_some()
+                    && let Some(model) = outbound.payload.model.strip_suffix("-ultrafast")
+                {
+                    let model = model.to_owned();
+                    if let Some(raw) = outbound.payload.raw_passthrough.as_mut() {
+                        raw.insert("model".into(), Value::String(model.clone()));
+                    }
+                    outbound.payload.model = model;
+                }
                 let upstream_model = outbound.payload.model.clone();
+                if let Some(tier) = forced_tier {
+                    if tier.wire().is_some() {
+                        let model = upstream_model.rsplit('/').next().unwrap_or(&upstream_model);
+                        let live = self
+                            .codex_client()
+                            .account_model(&slot_ctx.slot_id, model, true)
+                            .await
+                            .and_then(Result::ok)
+                            .map(|r| super::key_speed::Support::from_row(&r, model))
+                            .unwrap_or_default();
+                        if live.best(tier) != tier {
+                            return Err(GatewayError::Proto(
+                                gateway_proto::ProtoError::InvalidRequest(
+                                    "Codex speed capability changed before dispatch".to_owned(),
+                                ),
+                            ));
+                        }
+                    }
+                    outbound.payload.service_tier = tier.wire().map(str::to_owned);
+                    if let Some(raw) = outbound.payload.raw_passthrough.as_mut() {
+                        if let Some(value) = tier.wire() {
+                            raw.insert("service_tier".into(), Value::String(value.to_owned()));
+                        } else {
+                            raw.remove("service_tier");
+                        }
+                    }
+                }
                 if !image_rewrites.is_empty() {
                     outbound.payload.map_image_tools(image_rewrites);
                 }

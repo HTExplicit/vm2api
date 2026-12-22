@@ -504,9 +504,16 @@ test('SIWC log details identify the request, observed echo and effective billing
   const db = freshDb()
   const common = { via: 'codex-siwc', protocol: 'openai.responses', service_tier: 'ultrafast',
     upstream_service_tier: 'default', pricing_model: 'gpt-6.2-astra' }
-  const [confirmed, historical] = seed(db, [{ ...common, completed_billing_tier: 'default' }, common])
+  const [confirmed, historical, downgraded] = seed(db, [{ ...common, completed_billing_tier: 'default' }, common,
+    { ...common, service_tier: 'priority', openai_speed_trace: JSON.stringify({
+      client: 'flex', target: 'ultrafast', sent: 'priority', fallback: 'capacity',
+    }) },
+  ])
   const logs = new UsageLogsView(db).listBatch({}).logs
   const settings = (record) => logs.find((row) => row.id === record.id).specialSettings
+  assert.deepEqual(settings(downgraded).filter((s) =>
+    ['client_tier', 'key_tier', 'sent_tier', 'speed_fallback'].includes(s.key)).map(s => s.value),
+  ['flex', 'ultrafast', 'priority', '目标档位暂时繁忙'])
   assert.equal(settings(confirmed).find((s) => s.key === 'service_tier').value, 'ultrafast')
   assert.equal(settings(confirmed).find((s) => s.key === 'upstream_service_tier').value, 'default')
   assert.deepEqual(settings(confirmed).find((s) => s.key === 'billing_tier'),

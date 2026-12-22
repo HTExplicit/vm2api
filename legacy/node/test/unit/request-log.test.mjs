@@ -2323,8 +2323,16 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
     'changing mutedErrorClasses must produce a distinct ops-window cache key',
   )
 
-  // PG2: periodic store.cleanup() also prunes expired request_attempts
+  // Check that the retained request still has its speed decision after cleanup.
+  // Both rollups must have advanced before expired attempt rows can be removed.
   store._pgPool = storeDatabases.get(dir).pgPool
+  const stamp = new Date().toISOString()
+  await store._pgPool.query('UPDATE usage_dashboard_aggregation_watermark SET last_aggregated_at=$1 WHERE id=1', [stamp])
+  await store._pgPool.query(`INSERT INTO settings (key, value) VALUES ('dashboard_rollup_v2_watermark', $1)
+    ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, [JSON.stringify(stamp)])
+  const trace = { client: 'flex', target: 'ultrafast', sent: 'priority', fallback: 'capacity' }
+  const timed = logOne(store, { model: 'gpt-6.2-sol', via: 'codex-siwc', openai_speed_trace: trace,
+    usage: { service_tier: 'priority', input_tokens: 10, output_tokens: 3 } })
   const attempts = new RequestAttemptsRepo(store.db)
   attempts.record({
     requestId: 'req-old-att',
@@ -2340,6 +2348,7 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
   assert.equal(cleanRes.request_attempts, 1)
   assert.equal(attempts.list('req-old-att').length, 0)
   assert.equal(attempts.list('req-fresh-att').length, 1)
+  assert.deepEqual(JSON.parse(store.repo.getByRequestId(timed.request_id).openai_speed_trace), trace)
 
   // Cross-instance / post-flush continuation merge fallback: when parent row is already
   // persisted in DB (not in local PgLogWriter queue), mergeToolContinuationInQueue returns

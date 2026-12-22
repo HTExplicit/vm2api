@@ -58,6 +58,10 @@ x-api-key: sk-vm-…
 
 ### Codex 持续推理
 
+通过 API 密钥接入的桌面端即使没有速度按钮，也可在[密钥设置](PANEL_API.md#openai-模型加速)选择「自动最快」，客户端继续选 `gpt-6.3-astra` 并点 ∞。在同一账号目录确认持续推理和 Fast 时，网关发送 `priority` 并保留持续模式。速度策略本身不启用持续推理。
+
+每次生成按密钥可用账号的模型目录识别速度，优先使用指定档位。Ultrafast 无可用兼容账号时尝试 Fast，再回到标准档。未确认支持加速的模型保留原请求。已绑定的会话、号池、授权范围和持续推理能力组仍有效。网关不会为提速重发已提交的生成。请求详情显示客户端档位、密钥目标、发送档位、可用的上游回显和降档原因。
+
 在 Node 兼容模式中，Responses SDK 可指定 `reasoning.experimental.persistent.deadline="24h"` 和 `tools: [{"type":"clock"}]`，同时省略 `reasoning.effort` 或设为 `null`。账号目录必须支持持续推理和时钟。配置冲突返回 400 `invalid_persistent_request`，`param` 指向对应字段。SIWC 转发托管时钟及顶层设置，无法等价传递的动态更新仍会被拒绝。
 
 Codex OAuth 将 SDK 设置转换为持续指令、截止时间和 UTC 时间提醒。普通同名函数保留。工具调用、追加指令和重试沿用本轮截止时间，最终答复后的新用户轮次重新计时。优先采用本轮最近的 UTC `reasoning_deadline`，否则按调用者、会话和当前轮次在进程内缓存，最多 4096 条，保存 24 小时。HTTP 需要重发完整历史、工具和设置，WebSocket 可在同一连接上通过已知 `previous_response_id` 续接。预热不会启动计时。

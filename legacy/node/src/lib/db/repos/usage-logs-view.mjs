@@ -616,6 +616,18 @@ function specialSettings(row, mismatch) {
   if (row.log_mode === 'debug') out.push({ key: 'debug', label: '调试采样' })
   if (mismatch === 1)
     out.push({ key: 'mismatch', label: '模型重定向', value: `${row.requested_model} → ${row.upstream_model}` })
+  if (row.openai_speed_trace) {
+    try {
+      const trace = JSON.parse(row.openai_speed_trace)
+      if (trace?.target) {
+        out.push({ key: 'client_tier', label: '客户端档位', value: trace.client || '未指定' })
+        out.push({ key: 'key_tier', label: '密钥目标档位', value: trace.target })
+        out.push({ key: 'sent_tier', label: '发送档位', value: trace.sent })
+        if (trace.fallback) out.push({ key: 'speed_fallback', label: '降档原因',
+          value: trace.fallback === 'capacity' ? '目标档位暂时繁忙' : '无可用的兼容账号' })
+      }
+    } catch { /* Older or incomplete telemetry must not break log views. */ }
+  }
   if (row.speed === 'fast') out.push({ key: 'fast', label: 'Fast 模式', value: row.speed })
   if (row.via === 'codex-siwc' || row.subscription_billing_tier != null) {
     out.push({ key: 'service_tier', label: '请求档位', value: row.service_tier || '未指定' })

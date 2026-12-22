@@ -200,12 +200,20 @@ for (const role of ['user', 'admin']) {
       }
     }
     assert.equal(store.getById(foreign.id).name, 'foreign')
-    const created = await makeHandler(root, who, { name: 'own', user_id: 'u-2' }, { apiKeyStore: store }).call(
+    const policy = { fast_only: 'fast', ultrafast_capable: 'ultrafast' }
+    const created = await makeHandler(root, who, { name: 'own', user_id: 'u-2', openai_speed_policy: policy }, { apiKeyStore: store }).call(
       'POST',
       '/api/panel/api-keys',
     )
     assert.equal(created.status, 201, JSON.stringify(created.body))
     assert.equal(store.getById(created.body.item.id).user_id, 'u-1')
+    assert.deepEqual(created.body.item.openai_speed_policy, policy)
+    const update = (id, value) => makeHandler(root, who, { openai_speed_policy: value }, { apiKeyStore: store })
+      .call('PATCH', '/api/panel/api-keys/' + id)
+    assert.equal((await update(foreign.id, policy)).status, 404)
+    assert.equal((await update(created.body.item.id, { fast_only: 'ultrafast' })).status, 400)
+    assert.equal((await update(created.body.item.id, null)).status, 200)
+    assert.equal(store.getById(created.body.item.id).openai_speed_policy, null)
     for (const [method, suffix] of actions) {
       const own = await makeHandler(root, who, { name: 'renamed', user_id: 'u-2' }, { apiKeyStore: store }).call(
         method,

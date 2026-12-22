@@ -340,6 +340,10 @@ fn public_key_view(rec: &Value, reveal: bool, data: &PanelData) -> Map<String, V
         json!(ks::parse_key_allowed_models(get(rec, "allowed_models"))),
     );
     o.insert(
+        "openai_speed_policy".into(),
+        rec["openai_speed_policy"].clone(),
+    );
+    o.insert(
         "device_id_trust".into(),
         json!(normalize_device_id_trust_view(get(rec, "device_id_trust"))),
     );
@@ -358,6 +362,40 @@ fn normalize_device_id_trust_view(v: Option<&Value>) -> &'static str {
         Some(s) if s.eq_ignore_ascii_case("untrusted") => "untrusted",
         _ => "trusted",
     }
+}
+
+fn parse_openai_speed_policy(value: Option<&Value>) -> Result<Value, KeyError> {
+    let Some(policy) = value.filter(|v| !v.is_null()) else {
+        return Ok(Value::Null);
+    };
+    let fast = policy["fast_only"].as_str();
+    let ultra = policy["ultrafast_capable"].as_str();
+    if !policy.as_object().is_some_and(|obj| obj.len() == 2)
+        || !matches!(fast, Some("inherit" | "fast"))
+        || !matches!(ultra, Some("inherit" | "fast" | "ultrafast"))
+    {
+        return Err(KeyError::new(
+            "invalid_openai_speed_policy",
+            "请分别设置仅支持 Fast 和支持 Ultrafast 的模型速度",
+        ));
+    }
+    if fast == Some("inherit") && ultra == Some("inherit") {
+        return Ok(Value::Null);
+    }
+    Ok(policy.clone())
+}
+
+#[test]
+fn speed_policy_validates_each_group() {
+    let valid = json!({"fast_only":"fast","ultrafast_capable":"ultrafast"});
+    assert_eq!(parse_openai_speed_policy(Some(&valid)).ok(), Some(valid));
+    assert!(
+        parse_openai_speed_policy(Some(
+            &json!({"fast_only":"ultrafast","ultrafast_capable":"inherit"})
+        ))
+        .is_err()
+    );
+    assert_eq!(parse_openai_speed_policy(None).ok(), Some(Value::Null));
 }
 
 fn parse_device_id_trust_input(v: Option<&Value>) -> Result<&'static str, KeyError> {
@@ -1348,6 +1386,7 @@ fn build_record(
         "api_endpoint_id": if category == "api" || category == "all" { or_default(input, "api_endpoint_id", Value::Null) } else { Value::Null },
         "allowed_models": json_text(&allowed_models),
         "device_id_trust": device_id_trust,
+        "openai_speed_policy": parse_openai_speed_policy(get(input, "openai_speed_policy"))?,
         "key_mode": "standard",
         "pool_binding_mode": "legacy_scope",
     });
@@ -1634,6 +1673,9 @@ async fn create_inner(
     if let Some(m) = get(body, "allowed_models") {
         create_in.insert("allowed_models".into(), m.clone());
     }
+    if let Some(t) = get(body, "openai_speed_policy") {
+        create_in.insert("openai_speed_policy".into(), t.clone());
+    }
     if let Some(t) = get(body, "device_id_trust") {
         create_in.insert("device_id_trust".into(), t.clone());
     }
@@ -1902,6 +1944,13 @@ async fn apply_update(
     if has_own(patch, "allowed_models") {
         let m = ks::normalize_key_allowed_models(p("allowed_models"))?;
         set(&mut rec, "allowed_models", json!(json_text(&m)));
+    }
+    if has_own(patch, "openai_speed_policy") {
+        set(
+            &mut rec,
+            "openai_speed_policy",
+            parse_openai_speed_policy(p("openai_speed_policy"))?,
+        );
     }
     if has_own(patch, "device_id_trust") {
         let trust = parse_device_id_trust_input(p("device_id_trust"))?;

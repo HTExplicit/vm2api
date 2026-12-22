@@ -120,6 +120,7 @@ pub const USAGE_LOG_COLUMNS: &[(&str, ColType)] = &[
     ("rate_multiplier", D),
     ("service_tier", T),
     ("upstream_service_tier", T),
+    ("openai_speed_trace", T),
     ("speed", T),
     ("long_context", I),
     ("session_id", T),

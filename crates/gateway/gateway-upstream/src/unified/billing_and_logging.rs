@@ -627,6 +627,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 price_version: cost.known.then_some(cost.price_version).flatten(),
                 rate_multiplier: Some(cost.effective_rate_multiplier),
                 service_tier: cost.service_tier.clone(),
+                openai_speed_trace: meta.diagnostics.speed_trace.as_ref().map(Value::to_string),
                 upstream_service_tier: meta
                     .upstream_service_tier
                     .as_deref()

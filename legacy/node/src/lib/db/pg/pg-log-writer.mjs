@@ -88,6 +88,7 @@ const USAGE_LOG_COLUMN_SPECS = Object.freeze([
   ['rate_multiplier', 'double precision'],
   ['service_tier', 'text'],
   ['upstream_service_tier', 'text'],
+  ['openai_speed_trace', 'text'],
   ['completed_billing_tier', 'text'],
   ['subscription_billing_tier', 'text'],
   ['subscription_allowance_multiplier', 'double precision'],

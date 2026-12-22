@@ -89,6 +89,7 @@ const RECENT_ENTRY_WHITELIST = [
   'has_tools',
   'service_tier',
   'upstream_service_tier',
+  'openai_speed_trace',
   'completed_billing_tier',
   'subscription_billing_tier',
   'subscription_allowance_multiplier',

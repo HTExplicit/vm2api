@@ -624,6 +624,15 @@ fn special_settings(row: &Value) -> Value {
     if s("speed") == Some("fast") {
         out.push(json!({ "key": "fast", "label": "Fast 模式", "value": row["speed"] }));
     }
+    let trace = s("openai_speed_trace").and_then(|v| serde_json::from_str::<Value>(v).ok());
+    if let Some(t) = trace.as_ref().filter(|v| v["target"].is_string()) {
+        out.push(json!({"key":"client_tier","label":"客户端档位","value": t["client"].as_str().unwrap_or("未指定")}));
+        out.push(json!({"key":"key_tier","label":"密钥目标档位","value":t["target"]}));
+        out.push(json!({"key":"sent_tier","label":"发送档位","value":t["sent"]}));
+        if let Some(reason) = t["fallback"].as_str() {
+            out.push(json!({"key":"speed_fallback","label":"降档原因","value": if reason == "capacity" { "目标档位暂时繁忙" } else { "无可用的兼容账号" }}));
+        }
+    }
     match s("service_tier") {
         Some("priority") => {
             out.push(json!({ "key": "priority", "label": "Priority", "value": "priority" }))
@@ -633,7 +642,7 @@ fn special_settings(row: &Value) -> Value {
         }
         _ => {}
     }
-    if matches!(s("service_tier"), Some("priority" | "fast" | "ultrafast"))
+    if (trace.is_some() || matches!(s("service_tier"), Some("priority" | "fast" | "ultrafast")))
         && row.get("upstream_service_tier").is_some_and(truthy)
     {
         out.push(json!({ "key": "upstream_service_tier", "label": "上游档位回显", "value": row["upstream_service_tier"] }));

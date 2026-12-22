@@ -4374,6 +4374,7 @@ export function createPanelHandler(ctx) {
             vm_pool_id: scope.vm_pool_id,
             has_pool_binding: hasPoolBinding,
             allowed_models: body?.allowed_models,
+            openai_speed_policy: input.openai_speed_policy,
             max_concurrency: body?.max_concurrency ?? defaultConc,
             default_concurrency: defaultConc,
             quota_requests: input.quota_requests,

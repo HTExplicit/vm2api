@@ -13,7 +13,8 @@ import {
   type ReactNode,
 } from 'react'
 import type { ApiEndpoint } from '@/types/panel-api-endpoints'
-import type { ApiKeyItem, ImagePolicy } from '@/types/panel-keys'
+import { canSetSpeed, speedLabel, speedPresets } from './key-speed'
+import type { ApiKeyItem, ImagePolicy, OpenaiSpeedPolicy } from '@/types/panel-keys'
 import type { SchedulerPool } from '@/types/panel-pools'
 import {
   isPromptLockedProvider,
@@ -161,6 +162,52 @@ const NumSelect = memo(function NumSelect({
 })
 
 const ImageKeyFields = lazy(() => import('./image-key-fields'))
+
+function SpeedSettings({ value, onChange }: {
+  value?: OpenaiSpeedPolicy | null
+  onChange: (value: OpenaiSpeedPolicy) => void
+}) {
+  const policy = value ?? speedPresets[0].policy
+  const label = speedLabel(policy)
+  return (
+    <fieldset className='min-w-0 space-y-3 rounded-lg border p-3 sm:col-span-2'>
+      <legend className='px-1 text-sm font-medium'>OpenAI 模型加速</legend>
+      <div className='grid grid-cols-2 gap-1.5 sm:grid-cols-4'>
+        {speedPresets.map((preset) => (
+          <Button
+            key={preset.label}
+            type='button'
+            size='sm'
+            variant={label === preset.label ? 'default' : 'outline'}
+            className='px-1 text-xs'
+            aria-pressed={label === preset.label}
+            onClick={() => onChange(preset.policy)}
+          >
+            {preset.label}
+          </Button>
+        ))}
+      </div>
+      <div className='grid gap-3 sm:grid-cols-2'>
+        <SelectField
+          label='仅支持 Fast 的模型'
+          value={policy.fast_only}
+          onValueChange={(v) => onChange({ ...policy, fast_only: v === 'fast' ? 'fast' : 'inherit' })}
+          options={[['inherit', '跟随客户端'], ['fast', 'Fast']]}
+        />
+        <SelectField
+          label='支持 Ultrafast 的模型'
+          value={policy.ultrafast_capable}
+          onValueChange={(v) => onChange({ ...policy, ultrafast_capable: v === 'fast' || v === 'ultrafast' ? v : 'inherit' })}
+          options={[['inherit', '跟随客户端'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast']]}
+        />
+      </div>
+      <p className='text-xs leading-relaxed text-muted-foreground'>
+        仅影响这把密钥的 Codex OAuth 和 SIWC 请求，支持持续推理。指定速度会覆盖客户端选择，可能增加额度消耗。
+        所选档位不可用时，按 Ultrafast → Fast → 标准逐级降档。
+      </p>
+    </fieldset>
+  )
+}
 
 type KeyLimitsDialogProps = {
   isAdmin?: boolean
@@ -562,6 +609,13 @@ function KeyLimitsEditor({
             />
             中转 Key 使用共享设备标识，按会话独立处理
           </label>
+        ) : null}
+        {canSetSpeed(draft) && (draft.group_type !== 'pool' ||
+          !['anthropic', 'gemini', 'google', 'api'].includes(pools?.find(p => p.id === draft.default_pool_id)?.provider_scope ?? '')) ? (
+          <SpeedSettings
+            value={draft.openai_speed_policy}
+            onChange={(v) => changeField('openai_speed_policy', v)}
+          />
         ) : null}
         <div className='sm:col-span-2'>
           <Field label='允许的模型' htmlFor={`${fieldId}-models`}>

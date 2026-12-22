@@ -85,7 +85,8 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing', k.xmin::text
+    to_jsonb(k) ->> 'image_billing', k.xmin::text,
+    to_jsonb(k) ->> 'openai_speed_policy'
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -137,7 +138,8 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing', k.xmin::text
+    to_jsonb(k) ->> 'image_billing', k.xmin::text,
+    to_jsonb(k) ->> 'openai_speed_policy'
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -417,6 +419,7 @@ pub(super) async fn load_api_key_pg_with_client(
         "allowed_endpoints": parse_string_list(Some(&allowed_endpoints_raw)),
         "allowed_gemini_envs": parse_string_list(Some(&allowed_gemini_envs_raw)),
         "device_id_trust": device_id_trust,
+        "openai_speed_policy": row.get::<_, Option<String>>(46).and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok()),
     });
 
     let resolved_role = owner_role.unwrap_or_else(|| "user".to_string());

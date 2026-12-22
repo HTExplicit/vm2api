@@ -1450,6 +1450,7 @@ export class RequestLogStore {
       rate_multiplier: Number.isFinite(Number(extra.rate_multiplier)) ? Number(extra.rate_multiplier) : 1,
       ...costColumnsForLog(billedUsage, extra.upstream_model || extra.model || extra.requested_model, extra),
       upstream_service_tier: extra.upstream_service_tier || null,
+      openai_speed_trace: extra.openai_speed_trace ? JSON.stringify(extra.openai_speed_trace) : null,
       completed_billing_tier: extra.completed_billing_tier ?? null,
       subscription_billing_tier: extra.subscription_billing_tier ?? null,
       subscription_allowance_multiplier: extra.subscription_allowance_multiplier ?? null,

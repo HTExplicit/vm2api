@@ -533,6 +533,7 @@ test('ApiKeysRepo.recordUsage and recordUsageAsync use single-statement atomic C
       allowed_endpoints TEXT NOT NULL DEFAULT '[]',
       allowed_gemini_envs TEXT NOT NULL DEFAULT '[]',
       device_id_trust TEXT NOT NULL DEFAULT 'trusted',
+      openai_speed_policy JSONB,
       user_id TEXT,
       group_id INTEGER,
       quota REAL NOT NULL DEFAULT 0,
@@ -1052,4 +1053,22 @@ test('legacy auth never upgrades an image-only key to unrestricted access', asyn
     pool_binding_mode = 'strict_pool', default_pool_id = 'pool', allowed_models = '["image"]' WHERE id = ?`).run(rec.id)
   assert.equal(store.authenticate(rec.key).ok, false)
   assert.equal((await store.authenticateAsync(rec.key)).ok, false)
+})
+
+test('speed policy belongs to one key, survives metadata edits and invalidates warm auth', async (t) => {
+  const store = await tmpStore(t)
+  const policy = { fast_only: 'fast', ultrafast_capable: 'ultrafast' }
+  const first = store.create({ name: 'speed', openai_speed_policy: policy })
+  const other = store.create({ name: 'ordinary' })
+  const current = async () => (await store.authenticateAsync(first.key)).record.openai_speed_policy
+  assert.deepEqual(await current(), policy)
+  assert.equal(store.authenticate(other.key).record.openai_speed_policy, null)
+  store.update(first.id, { name: 'renamed' })
+  assert.deepEqual(store.list().find(k => k.id === first.id).openai_speed_policy, policy)
+  for (const invalid of ['fast', {}, { ...policy, extra: 1 }, { ...policy, fast_only: 'ultrafast' }]) {
+    assert.throws(() => store.update(first.id, { openai_speed_policy: invalid }), { code: 'invalid_openai_speed_policy' })
+  }
+  assert.deepEqual(await current(), policy)
+  await store.updateAsync(first.id, { openai_speed_policy: { fast_only: 'inherit', ultrafast_capable: 'inherit' } })
+  assert.equal(await current(), null)
 })

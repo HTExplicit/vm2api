@@ -1,5 +1,10 @@
 import type { VmUsageStatsDay, VmUsageStatsRank } from '@/types/panel-vm'
 
+export type OpenaiSpeedPolicy = {
+  fast_only: 'inherit' | 'fast'
+  ultrafast_capable: 'inherit' | 'fast' | 'ultrafast'
+}
+
 export type ImageBilling =
   | { mode: 'actual' }
   | {
@@ -28,6 +33,7 @@ export type ApiKeyItem = {
   image_config_version?: string
   image_billing?: ImageBilling
   group_id?: number
+  openai_speed_policy?: OpenaiSpeedPolicy | null
   id: string
   name?: string
   /** 旧字段别名。列表请用 `key_prefix` / `maskApiKeyItem()`。 */

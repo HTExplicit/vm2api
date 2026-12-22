@@ -1137,7 +1137,7 @@ pub(crate) struct PersistentProfile {
     pub digest: String,
 }
 
-fn profile(row: &serde_json::Value, model: &str) -> Option<PersistentProfile> {
+pub(crate) fn profile(row: &serde_json::Value, model: &str) -> Option<PersistentProfile> {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     let catalog = &row["catalog"];
@@ -1226,6 +1226,17 @@ impl CodexUdsClient {
         vm_id: &str,
         model: &str,
     ) -> Option<Result<PersistentProfile, ()>> {
+        self.account_model(vm_id, model, false)
+            .await
+            .map(|row| row.and_then(|r| profile(&r, model).ok_or(())))
+    }
+
+    pub(crate) async fn account_model(
+        &self,
+        vm_id: &str,
+        model: &str,
+        fresh: bool,
+    ) -> Option<Result<serde_json::Value, ()>> {
         use serde_json::Value;
         use sha2::{Digest, Sha256};
         if vm_id.is_empty()
@@ -1265,11 +1276,22 @@ impl CodexUdsClient {
         if cache["binding"].as_str()? != hex::encode(Sha256::digest(token.as_bytes())) {
             return None;
         }
+        if fresh {
+            let age = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis()
+                .saturating_sub(cache["fetched_at"].as_u64()? as u128);
+            if age >= 600_000 {
+                return None;
+            }
+        }
         Some(
             cache["models"]
                 .as_array()?
                 .iter()
-                .find_map(|row| profile(row, model))
+                .find(|r| r["id"] == model)
+                .cloned()
                 .ok_or(()),
         )
     }

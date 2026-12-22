@@ -42,6 +42,7 @@ const COLUMNS = [
   'allowed_endpoints',
   'allowed_gemini_envs',
   'device_id_trust',
+  'openai_speed_policy',
   'key_secret',
   'user_id',
   'group_id',
