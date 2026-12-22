@@ -20,7 +20,7 @@ import {
   probeCodexKernel,
 } from '../transport/codex-kernel-supervisor.mjs'
 
-const CATALOG = 'https://raw.githubusercontent.com/dofastted/vm2api/main/legacy/node/src/lib/admin/codex-kernel-updates.json'
+const CATALOG = 'https://raw.githubusercontent.com/dofastted/vm2api/main/config/codex-kernel-updates.json'
 const shipped = JSON.parse(fs.readFileSync(new URL('./codex-kernel-updates.json', import.meta.url), 'utf8'))
 const RELEASE = 'https://github.com/dofastted/vm2api/releases/download/'
 const MAX_ASSET = 64 * 1024 * 1024

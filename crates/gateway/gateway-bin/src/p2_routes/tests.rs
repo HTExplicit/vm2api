@@ -443,6 +443,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
                 default_pool_id: default_pool_id.clone(),
@@ -457,6 +458,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             protocol: CompactString::from(protocol),
             machine_id: None,
             session_id: CompactString::const_new("sess_unbound_api"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -529,6 +531,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id: p_origin,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: pool_key.id.clone(),
                 pool_binding_mode: p_mode,
                 default_pool_id: p_def_id,
@@ -543,6 +546,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             protocol: CompactString::from(pproto),
             machine_id: None,
             session_id: CompactString::const_new("sess_pool_gem"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -1229,6 +1233,29 @@ fn codex_account_ref_prefers_vm_id_over_chatgpt_account_id() {
     assert_eq!(codex_account_ref(&both_empty), "");
 }
 
+#[test]
+fn codex_billing_account_id_prefers_chatgpt_account_over_vm_id() {
+    let with_both = VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-12"),
+        account_id: Some(CompactString::const_new(
+            "00000000-0000-4000-8000-000000000012",
+        )),
+        ..Default::default()
+    };
+    assert_eq!(codex_account_ref(&with_both), "vm-12");
+    assert_eq!(
+        codex_billing_account_id(&with_both),
+        "00000000-0000-4000-8000-000000000012"
+    );
+
+    let vm_only = VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-12"),
+        account_id: None,
+        ..Default::default()
+    };
+    assert_eq!(codex_billing_account_id(&vm_only), "vm-12");
+}
+
 #[tokio::test]
 async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and_resource_pins() {
     use crate::handover::{GatewayRole, HandoverCoordinator};
@@ -1257,6 +1284,28 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     }
     #[async_trait::async_trait]
     impl AuthStore for StubAuth {
+        async fn read_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
+            Ok((key == "model_policy").then(|| {
+                json!({"models": {
+                    "claude-opus-5-5": {
+                        "display_name": "Opus 5.5",
+                        "family": "opus",
+                        "capabilities": {
+                            "context_window": 1_000_000,
+                            "supports_1m": true,
+                            "thinking_mode": "adaptive_only",
+                            "supports_adaptive": true,
+                            "requires_adaptive": true,
+                            "supports_effort": true,
+                            "supports_context_management": true
+                        },
+                        "params": {"max_tokens_cap": 128_000}
+                    },
+                    "claude-opus-5.6": {"display_name": "Manual"},
+                    "claude-opus-5-6": {"params": {"max_tokens_cap": 7777}}
+                }})
+            }))
+        }
         async fn authenticate_api_key(
             &self,
             raw_key: &str,
@@ -1416,6 +1465,16 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
 
     let mut keys = std::collections::HashMap::new();
     keys.insert(
+        "k_claude".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_claude"),
+            status: CompactString::const_new("active"),
+            allowed_vms: vec![CompactString::const_new("vm-claude-1")],
+            tier_policy: Some(json!({ "category": "oauth", "group_type": "anthropic" })),
+            ..Default::default()
+        },
+    );
+    keys.insert(
         "k_oai".to_owned(),
         ApiKeyAuthRecord {
             id: CompactString::const_new("ak_oai"),
@@ -1522,6 +1581,63 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
             (status, val)
         }
     };
+
+    let (st, v) = call("k_claude", ModelsEndpointRoute::ListOpenAi { v1: true }).await;
+    assert_eq!(st, StatusCode::OK);
+    for id in ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"] {
+        let data = v["data"].as_array().unwrap();
+        assert_eq!(data.iter().filter(|row| row["id"] == id).count(), 1, "{id}");
+        let row = data.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["max_input_tokens"], 1_000_000);
+        assert_eq!(
+            row["capabilities"]["image_input"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(row["capabilities"]["pdf_input"]["supported"], true, "{id}");
+        assert_eq!(
+            row["capabilities"]["structured_outputs"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(
+            row["capabilities"]["context_management"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(row["capabilities"]["thinking"]["supported"], true, "{id}");
+        if id == "claude-opus-5-6" {
+            assert_eq!(row["display_name"], "Manual");
+            assert_eq!(row["max_tokens"], 7777);
+        } else {
+            assert_eq!(row["max_tokens"], 128_000);
+        }
+        assert_eq!(gateway_proto::min_cacheable_tokens(id), 512);
+    }
+
+    // Single-model lookup (`GET /v1/models/claude-opus-5-6`) must expose the same vision capability.
+    {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer k_claude"),
+        );
+        let uri: Uri = "/v1/models/claude-opus-5-6".parse().unwrap();
+        let resp = handle_models_route(
+            &state,
+            &dp,
+            ModelsEndpointRoute::Single { v1beta: false },
+            Some("claude-opus-5-6".to_owned()),
+            &hdrs,
+            &uri,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let single: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(single["id"], "claude-opus-5-6");
+        assert_eq!(single["capabilities"]["image_input"]["supported"], true);
+        assert_eq!(single["capabilities"]["pdf_input"]["supported"], true);
+    }
 
     // 1. OpenAI key calling /v1beta/models MUST NOT leak Gemini models
     let (st, v) = call("k_oai", ModelsEndpointRoute::ListGeminiV1Beta).await;

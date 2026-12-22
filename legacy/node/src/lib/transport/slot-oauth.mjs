@@ -238,7 +238,7 @@ export function resolvePanelOauthEgress(vm, { proxyUrl, existingConfig } = {}) {
   return { ok: false, code: 'proxy_required', message: 'slot SOCKS5 is required' }
 }
 
-const CURRENT_OAUTH_CLI_VERSION = '2.1.348'
+const CURRENT_OAUTH_CLI_VERSION = '2.1.354'
 const STALE_OAUTH_CLI_VERSION_RE = /\b2\.1\.(?:293|296|303|321|337)\b/g
 
 function normalizePanelCliVersion(raw) {
@@ -541,7 +541,9 @@ async function runPanelOauthProcess(
       if (vmId && slotDir) {
         const vmPath = path.join(path.dirname(slotDir), `${vmId}.json`)
         if (fs.existsSync(vmPath)) {
-          const mirrored = mirrorWorkerCredentialsToVm(vmPath, exec.homeDir)
+          const mirrored = mirrorWorkerCredentialsToVm(vmPath, exec.homeDir, {
+            acceptLiveGrant: !!response.body.refreshed,
+          })
           if (mirrored && exec.vm && typeof exec.vm === 'object') exec.vm.claude = mirrored.claude
         }
       }

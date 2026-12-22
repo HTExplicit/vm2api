@@ -308,6 +308,20 @@ pub fn account_view(account: Option<&Value>) -> Option<Value> {
         "quota_groups",
         Value::Array(quota_groups(a.get("quota_groups"))),
     );
+    let usage_groups = items(a.get("usage_groups"), 12, |g| {
+        let name = text(g.get("name"), 128)?;
+        let mut o = Map::new();
+        put(&mut o, "name", name);
+        if let Some(desc) = text(g.get("description"), 512) {
+            put(&mut o, "description", desc);
+        }
+        let buckets = items(g.get("buckets"), 8, |b| quota_window(b, true));
+        put(&mut o, "buckets", Value::Array(buckets));
+        Some(Value::Object(o))
+    });
+    if !usage_groups.is_empty() {
+        put(&mut m, "usage_groups", Value::Array(usage_groups));
+    }
     if let Some(s) = a
         .get("usage_source")
         .and_then(Value::as_str)
@@ -878,6 +892,10 @@ pub fn is_confirmed_permanent_ban_403(code: &str, upstream_reason: &str, message
     if reason == "ACCOUNT_SUSPENDED" {
         return true;
     }
+    // Terms the client cannot present ("Terms of service ..." in the text) are not a ban.
+    if reason == "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT" {
+        return false;
+    }
     let texts = TOS_DISABLED_TEXT.is_match(message)
         || ACCOUNT_SUSPENDED_TEXT.is_match(message)
         || ORG_DISABLED_TEXT.is_match(message);
@@ -1015,3 +1033,23 @@ pub fn run_view(result: &Value) -> Result<Value, PanelError> {
 }
 
 pub use crate::run_errors::RUN_ERRORS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_terms_rejection_is_not_a_ban() {
+        let msg = "Terms of service are not supported by this client";
+        assert!(!is_confirmed_permanent_ban_403(
+            "gemini_client_unsupported",
+            "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+            msg
+        ));
+        assert!(is_confirmed_permanent_ban_403(
+            "gemini_client_unsupported",
+            "TOS_VIOLATION",
+            msg
+        ));
+    }
+}

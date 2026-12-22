@@ -9,7 +9,11 @@
 mod action_common;
 mod codex_ops;
 mod image_bridge;
+mod image_only;
+pub(crate) use image_only::ImageRequest;
 mod image_params;
+mod image_routes;
+pub use image_routes::{ImageRouteError, validate_and_save_image_policy};
 mod images;
 mod models_catalog;
 mod self_service;
@@ -17,15 +21,16 @@ mod user_usage;
 
 pub(crate) use action_common::{
     ActionAcquireSpec, action_timeouts_for_codex, build_action_acquire_request, codex_account_ref,
-    read_decompressed_request_parts, resolve_codex_env_generation, schedule_error_to_response,
+    codex_billing_account_id, read_decompressed_request_parts, resolve_codex_env_generation,
+    schedule_error_to_response,
 };
 use action_common::{
-    ActionBillingLogSpec, MAX_ACTION_RESPONSE_BYTES, acquire_action_conc_and_recheck_quota,
-    action_failure_report, build_sanitized_codex_op_headers, classify_action_failed_node,
-    codex_vm_is_free_plan, desensitize_action_terminal_outcome, header_trimmed,
-    is_failoverable_action_status, is_failoverable_gemini_image_response, parse_json_object_or_400,
-    parse_retry_after_header, prepare_redacted_action_body, record_action_billing_and_log,
-    run_action_pre_dispatch_with_deadline,
+    ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES,
+    acquire_action_conc_and_recheck_quota, action_failure_report, build_sanitized_codex_op_headers,
+    classify_action_failed_node, codex_vm_is_free_plan, desensitize_action_terminal_outcome,
+    header_trimmed, is_failoverable_action_status, is_failoverable_gemini_image_response,
+    parse_json_object_or_400, parse_retry_after_header, prepare_redacted_action_body,
+    record_action_billing_and_log,
 };
 #[cfg(test)]
 use action_common::{
@@ -33,6 +38,8 @@ use action_common::{
 };
 
 pub use codex_ops::handle_alpha_search;
+#[cfg(test)]
+pub(crate) use codex_ops::observe_image_response;
 use codex_ops::{
     CodexAccountOpSpec, execute_codex_account_op_stream_with_failover,
     execute_codex_account_op_with_failover,
@@ -56,7 +63,7 @@ use image_params::{
 pub use image_params::{is_multipart_form_data, normalize_image_edit_body};
 
 pub(crate) use images::handle_image_model_bridge;
-pub use images::handle_images;
+pub use images::{handle_images, prepare_image_acquire};
 
 pub(crate) use models_catalog::image_models_response;
 use models_catalog::resolve_pool_for_models_or_usage;

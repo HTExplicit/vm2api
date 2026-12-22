@@ -7,7 +7,7 @@ import path from 'node:path'
 import { MessageChannel } from 'node:worker_threads'
 import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 import { openDatabase } from '../../src/lib/db/database.mjs'
-import { readAll, startPgReadPool, stopSqlitePool, usagePoolEnabled } from '../../src/lib/db/sqlite-pool.mjs'
+import { readAll, startPgReadPool, stopPgReadPool, usagePoolEnabled } from '../../src/lib/db/sqlite-pool.mjs'
 import {
   DashboardCache,
   EntityCache,
@@ -2410,7 +2410,7 @@ test('sqlite-pool evicts failed reader workers, respawns live replacements, and 
     const rows2 = await readAll('SELECT 1')
     assert.deepEqual(rows2, [{ tag: 'db2' }])
   } finally {
-    stopSqlitePool()
+    stopPgReadPool()
     for (const p of ports) {
       try {
         p.close()

@@ -18,12 +18,8 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
-import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
-import {
-  GeminiEnvironments,
-  type GeminiEnvironment,
-} from '@/features/import/gemini-environments'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
   enableGeminiEnvironment,
@@ -41,20 +37,20 @@ import {
   SchedulableSwitch,
   vmSchedulableProps,
 } from '@/features/vm/schedulable-switch'
-import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import {
   VmActionsContext,
   type VmActions,
 } from '@/features/vm/vm-actions-context'
-import { VmAssignOwnerDialog } from '@/features/vm/vm-assign-owner-dialog'
-import { VmDetailCard } from '@/features/vm/vm-detail-card'
 import { canReclaimVm, patchVmOwner } from '@/features/vm/vm-owner'
-import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
 import { vmPermsFor } from '@/features/vm/vm-perms'
-import { VmSeats } from '@/features/vm/vm-rack-blade'
-import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
-import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
-import { VmTestDialog } from '@/features/vm/vm-test-dialog'
+import { VmSeats } from '@/features/vm/vm-seats'
+import { useCloseGuard } from '@/features/vm/vm-write-guard'
+
+const GeminiEnvironments = lazy(() =>
+  import('@/features/import/gemini-environments').then((m) => ({
+    default: m.GeminiEnvironments,
+  }))
+)
 
 // 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载，不拖慢虚拟机列表和密钥页首屏。
 const VmStatsDialog = lazy(() =>
@@ -62,6 +58,61 @@ const VmStatsDialog = lazy(() =>
     default: m.VmStatsDialog,
   }))
 )
+
+// 其余弹窗同理：首次打开时才下载，之后保持挂载以播放关闭动画。
+const SupplierTagDialog = lazy(() =>
+  import('@/features/afo/supplier-tag-dialog').then((m) => ({
+    default: m.SupplierTagDialog,
+  }))
+)
+const SubscriptionExpiryDialog = lazy(() =>
+  import('@/features/vm/subscription-expiry-dialog').then((m) => ({
+    default: m.SubscriptionExpiryDialog,
+  }))
+)
+const VmAssignOwnerDialog = lazy(() =>
+  import('@/features/vm/vm-assign-owner-dialog').then((m) => ({
+    default: m.VmAssignOwnerDialog,
+  }))
+)
+const VmDetailCard = lazy(() =>
+  import('@/features/vm/vm-detail-card').then((m) => ({
+    default: m.VmDetailCard,
+  }))
+)
+const VmPackageDialog = lazy(() =>
+  import('@/features/vm/vm-package-dialog').then((m) => ({
+    default: m.VmPackageDialog,
+  }))
+)
+const VmReauthDialog = lazy(() =>
+  import('@/features/vm/vm-reauth-dialog').then((m) => ({
+    default: m.VmReauthDialog,
+  }))
+)
+const VmRecoveryDialog = lazy(() =>
+  import('@/features/vm/vm-recovery-dialog').then((m) => ({
+    default: m.VmRecoveryDialog,
+  }))
+)
+const VmTestDialog = lazy(() =>
+  import('@/features/vm/vm-test-dialog').then((m) => ({
+    default: m.VmTestDialog,
+  }))
+)
+
+/** 弹窗第一次打开时才下载，之后留在树上，关闭动画和焦点归还照常。 */
+export function OnceOpened({
+  open,
+  children,
+}: {
+  open: boolean
+  children: React.ReactNode
+}) {
+  const [opened, setOpened] = useState(open)
+  if (open && !opened) setOpened(true)
+  return opened ? <Suspense fallback={null}>{children}</Suspense> : null
+}
 
 /**
  * 持有详情卡与测试 / 统计 / 重新授权 / 恢复服务弹窗的开关，行与卡片只发「打开哪台」。
@@ -100,9 +151,6 @@ export function VmActionsProvider({
   } | null>(null)
   const [testId, setTestId] = useState<string | null>(null)
   const [statsId, setStatsId] = useState<string | null>(null)
-  // 首次打开后保持挂载，关闭动画照常播放。
-  const [statsOpened, setStatsOpened] = useState(false)
-  if (statsId != null && !statsOpened) setStatsOpened(true)
   const [reauthId, setReauthId] = useState<string | null>(null)
   const [recoveryId, setRecoveryId] = useState<string | null>(null)
   const [packageTarget, setPackageTarget] = useState<{
@@ -113,7 +161,10 @@ export function VmActionsProvider({
   const [supplierTagId, setSupplierTagId] = useState<string | null>(null)
   const [subExpiryId, setSubExpiryId] = useState<string | null>(null)
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
+  const [disableTarget, setDisableTarget] = useState<Vm | null>(null)
   const [recoverTarget, setRecoverTarget] = useState<Vm | null>(null)
+  const disableReturnRef = useRef<HTMLElement | null>(null)
+  const reauthReturnRef = useRef<HTMLElement | null>(null)
   const recoverReturnRef = useRef<HTMLElement | null>(null)
   const items = hasExternalSlots ? slots : list.data?.items
   const byId = (id: string | null) =>
@@ -212,16 +263,24 @@ export function VmActionsProvider({
     onError: (error: Error) =>
       toast.error(error.message || '下载原始 JSON 失败'),
   })
+  const disableKey = ['panel', 'disable-gemini', disableTarget?.id]
+  // React Query 通知组件更新 isPending 前，也要拦住连续确认和 Esc。
+  const isDisabling = () => qc.isMutating({ mutationKey: disableKey }) > 0
   const {
+    error: disableError,
+    reset: resetDisable,
     mutate: disableGemini,
     isPending: disablePending,
     variables: disableVars,
   } = useMutation({
+    mutationKey: disableKey,
+    meta: { vmWrite: true },
     mutationFn: (vm: Vm) =>
       api(`${geminiResource(vm.id)}/disable`, { method: 'POST' }),
     onSuccess: async (_data, vm) => {
       await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
       toast.success(`已停用 ${vm.name || vm.id}`)
+      setDisableTarget((current) => (current === vm ? null : current))
     },
     onError: onToastError,
   })
@@ -248,6 +307,7 @@ export function VmActionsProvider({
     isPending: recoverPending,
     variables: recoverVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (vm: Vm) => clearVmRestriction(vm),
     onSuccess: async (_data, vm) => {
       toast.success('已清除冷却 / 熔断并刷新状态')
@@ -277,6 +337,7 @@ export function VmActionsProvider({
     isPending: ownerPending,
     variables: ownerVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: ({ vm, user_id }: { vm: Vm; user_id: string | null }) =>
       patchVmOwner(vm.id, user_id, Boolean(vm.gemini)),
     onSuccess: async (_data, { vm, user_id }) => {
@@ -321,16 +382,21 @@ export function VmActionsProvider({
           }
         : {}),
       openStats: (vm) => setStatsId(vm.id),
-      openReauth: (vm) =>
-        vm.gemini
-          ? setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
-          : setReauthId(vm.id),
+      openReauth: (vm, trigger) => {
+        if (!vm.gemini) return setReauthId(vm.id)
+        reauthReturnRef.current = trigger ?? null
+        setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
+      },
       openRecovery: (vm) => setRecoveryId(vm.id),
       refreshToken,
       probeGeminiUsage,
       pullModels,
       ...(isAdmin ? { downloadGeminiJson } : {}),
-      disableGemini,
+      disableGemini: (vm, trigger) => {
+        resetDisable()
+        disableReturnRef.current = trigger ?? null
+        setDisableTarget(vm)
+      },
       enableGemini,
       recover: (vm, trigger) => {
         recoverReturnRef.current = trigger ?? null
@@ -366,7 +432,7 @@ export function VmActionsProvider({
       probeGeminiUsage,
       pullModels,
       downloadGeminiJson,
-      disableGemini,
+      resetDisable,
       enableGemini,
       refreshingId,
       probingUsageId,
@@ -386,6 +452,7 @@ export function VmActionsProvider({
     ]
   )
 
+  const closeGemini = useCloseGuard((open) => !open && setGeminiTarget(null))
   const liveGeminiTarget = geminiTarget
     ? (byId(geminiTarget.vm.id) ?? geminiTarget.vm)
     : null
@@ -394,8 +461,17 @@ export function VmActionsProvider({
     <VmActionsContext.Provider value={actions}>
       {children}
       {isAdmin && geminiTarget && liveGeminiTarget ? (
-        <Dialog open onOpenChange={(open) => !open && setGeminiTarget(null)}>
-          <DialogContent className='max-h-[85dvh] overflow-y-auto sm:max-w-2xl'>
+        <Dialog open onOpenChange={closeGemini}>
+          <DialogContent
+            className='max-h-[85dvh] overflow-y-auto sm:max-w-2xl'
+            onCloseAutoFocus={(event) => {
+              const trigger = reauthReturnRef.current
+              reauthReturnRef.current = null
+              if (!trigger?.isConnected) return
+              event.preventDefault()
+              trigger.focus({ preventScroll: true })
+            }}
+          >
             <DialogHeader className='space-y-2'>
               <div className='flex flex-wrap items-center gap-2 pr-8'>
                 <PlatformChip kind='gemini' />
@@ -437,41 +513,79 @@ export function VmActionsProvider({
                 {liveGeminiTarget.id}
               </DialogDescription>
             </DialogHeader>
-            <GeminiEnvironments
-              key={`${liveGeminiTarget.id}:${geminiTarget.tab}:${geminiTarget.reauthOpen ? 'reauth' : 'view'}`}
-              environmentId={liveGeminiTarget.id}
-              initialTab={geminiTarget.tab}
-              initialReauthOpen={Boolean(geminiTarget.reauthOpen)}
-            />
+            <Suspense fallback={<p role='status'>正在加载 Gemini 环境…</p>}>
+              <GeminiEnvironments
+                key={`${liveGeminiTarget.id}:${geminiTarget.tab}:${geminiTarget.reauthOpen ? 'reauth' : 'view'}`}
+                environmentId={liveGeminiTarget.id}
+                initialTab={geminiTarget.tab}
+                initialReauthOpen={Boolean(geminiTarget.reauthOpen)}
+                onDisable={(trigger) =>
+                  actions.disableGemini?.(liveGeminiTarget, trigger)
+                }
+              />
+            </Suspense>
           </DialogContent>
         </Dialog>
       ) : null}
-      <VmDetailCard
-        vm={byId(detailId)}
-        accounts={accounts}
-        onOpenChange={(open) => !open && setDetailId(null)}
-      />
-      <VmTestDialog
-        vm={byId(testId)}
-        onOpenChange={(open) => !open && setTestId(null)}
-      />
-      {statsOpened ? (
-        <Suspense fallback={null}>
-          <VmStatsDialog
-            vm={byId(statsId)}
-            accounts={accounts}
-            onOpenChange={(open) => !open && setStatsId(null)}
-          />
-        </Suspense>
-      ) : null}
-      <VmReauthDialog
-        vm={byId(reauthId)}
-        onOpenChange={(open) => !open && setReauthId(null)}
-      />
-      <VmRecoveryDialog
-        vm={byId(recoveryId)}
-        open={recoveryId != null}
-        onOpenChange={(open) => !open && setRecoveryId(null)}
+      <OnceOpened open={detailId != null}>
+        <VmDetailCard
+          vm={byId(detailId)}
+          accounts={accounts}
+          onOpenChange={(open) => !open && setDetailId(null)}
+        />
+      </OnceOpened>
+      <OnceOpened open={testId != null}>
+        <VmTestDialog
+          vm={byId(testId)}
+          onOpenChange={(open) => !open && setTestId(null)}
+        />
+      </OnceOpened>
+      <OnceOpened open={statsId != null}>
+        <VmStatsDialog
+          vm={byId(statsId)}
+          accounts={accounts}
+          onOpenChange={(open) => !open && setStatsId(null)}
+        />
+      </OnceOpened>
+      <OnceOpened open={reauthId != null}>
+        <VmReauthDialog
+          vm={byId(reauthId)}
+          onOpenChange={(open) => !open && setReauthId(null)}
+        />
+      </OnceOpened>
+      <OnceOpened open={recoveryId != null}>
+        <VmRecoveryDialog
+          vm={byId(recoveryId)}
+          open={recoveryId != null}
+          onOpenChange={(open) => !open && setRecoveryId(null)}
+        />
+      </OnceOpened>
+      <ConfirmDialog
+        open={disableTarget != null}
+        onOpenChange={(open) => {
+          if (!open && !isDisabling()) setDisableTarget(null)
+        }}
+        title={`停用 Gemini 环境 ${disableTarget?.name || disableTarget?.id || ''}`}
+        desc={
+          <>
+            环境 {disableTarget?.id} 将退出调度，重新启用后才能接收新请求。
+            {disableTarget?.gemini?.auth_method === 'oauth' &&
+              disableTarget.gemini.crag_license?.scope === 'host' &&
+              '停用时将尝试释放宿主授权名额。若已释放，恢复推理需有效订阅并重新绑定名额。'}
+            {disableError && (
+              <span role='alert' className='block text-destructive'>
+                {disableError.message}
+              </span>
+            )}
+          </>
+        }
+        confirmText='停用环境'
+        destructive
+        isLoading={disablePending}
+        returnFocusRef={disableReturnRef}
+        handleConfirm={() => {
+          if (disableTarget && !isDisabling()) disableGemini(disableTarget)
+        }}
       />
       <ConfirmDialog
         open={recoverTarget != null}
@@ -489,38 +603,46 @@ export function VmActionsProvider({
         handleConfirm={() => recoverTarget && recoverState(recoverTarget)}
       />
       {isAdmin && packageTarget ? (
-        <VmPackageDialog
-          key={`${packageTarget.kind}:${packageTarget.id}`}
-          kind={packageTarget.kind}
-          vmId={packageTarget.id}
-          open
-          onOpenChange={(open) => {
-            if (!open) setPackageTarget(null)
-          }}
-        />
+        <Suspense fallback={null}>
+          <VmPackageDialog
+            key={`${packageTarget.kind}:${packageTarget.id}`}
+            kind={packageTarget.kind}
+            vmId={packageTarget.id}
+            open
+            onOpenChange={(open) => {
+              if (!open) setPackageTarget(null)
+            }}
+          />
+        </Suspense>
       ) : null}
       {isAdmin ? (
         <>
-          <VmAssignOwnerDialog
-            vm={byId(assignId)}
-            open={assignId != null}
-            pending={ownerPending && ownerVars?.user_id != null}
-            onOpenChange={(open) => !open && setAssignId(null)}
-            onConfirm={(userId) => {
-              const vm = byId(assignId)
-              if (vm) setOwner({ vm, user_id: userId })
-            }}
-          />
-          <SupplierTagDialog
-            vm={byId(supplierTagId)}
-            open={supplierTagId != null}
-            onOpenChange={(open) => !open && setSupplierTagId(null)}
-          />
-          <SubscriptionExpiryDialog
-            vm={byId(subExpiryId)}
-            open={subExpiryId != null}
-            onOpenChange={(open) => !open && setSubExpiryId(null)}
-          />
+          <OnceOpened open={assignId != null}>
+            <VmAssignOwnerDialog
+              vm={byId(assignId)}
+              open={assignId != null}
+              pending={ownerPending && ownerVars?.user_id != null}
+              onOpenChange={(open) => !open && setAssignId(null)}
+              onConfirm={(userId) => {
+                const vm = byId(assignId)
+                if (vm) setOwner({ vm, user_id: userId })
+              }}
+            />
+          </OnceOpened>
+          <OnceOpened open={supplierTagId != null}>
+            <SupplierTagDialog
+              vm={byId(supplierTagId)}
+              open={supplierTagId != null}
+              onOpenChange={(open) => !open && setSupplierTagId(null)}
+            />
+          </OnceOpened>
+          <OnceOpened open={subExpiryId != null}>
+            <SubscriptionExpiryDialog
+              vm={byId(subExpiryId)}
+              open={subExpiryId != null}
+              onOpenChange={(open) => !open && setSubExpiryId(null)}
+            />
+          </OnceOpened>
           <ConfirmDialog
             open={reclaimTarget != null}
             onOpenChange={(open) => !open && setReclaimTarget(null)}

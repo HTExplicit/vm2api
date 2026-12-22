@@ -387,7 +387,8 @@ pub const UPSTREAM_400_CATEGORIES: &[Upstream400Category] = &[
     cat("encrypted_content_invalid", "加密推理内容校验失败", false),
     cat("advisor_result_invalid", "Advisor 工具结果不可回放", false),
     cat("beta_or_header_invalid", "Beta 请求头或采样参数非法", true),
-    cat("unknown", "其他上游 400 请求错误", true),
+    cat("capability_unsupported", "模型能力或参数不支持", false),
+    cat("unknown", "其他上游 400 请求错误", false),
 ];
 
 /// `Object.hasOwn(UPSTREAM_400_CATEGORIES, key)`.
@@ -563,7 +564,7 @@ static TOOL_PAIR_RE: Re = Re::new(
 );
 const THINKING_CODES: &[&str] = &["thinking_incompatible"];
 static THINKING_RE: Re = Re::new(
-    r#"invalid signature in thinking|thinking(?: or redacted_thinking)? blocks?[^.\n]{0,120}cannot be modified|expected [`'"]?thinking|must contain thinking|each thinking block|thinking\.budget_tokens|adaptive thinking|does not support adaptive|thought[_\s-]?signature|between_tools|reasoning[^.\n]{0,80}encrypted_content|encrypted_content[^.\n]{0,80}reasoning"#,
+    r#"invalid signature in thinking|thinking(?: or redacted_thinking)? blocks?[^.\n]{0,120}cannot be modified|expected [`'"]?thinking|must contain thinking|each thinking block|thinking\.budget_tokens|adaptive thinking|does not support adaptive|between_tools|reasoning[^.\n]{0,80}encrypted_content|encrypted_content[^.\n]{0,80}reasoning"#,
     "i",
 );
 static SEARCH_OR_CACHE_RE: Re = Re::new(
@@ -615,6 +616,18 @@ static BETA_OR_HEADER_RE: Re = Re::new(
     r"anthropic-beta|unexpected value\(s\)[^.\n]{0,80}beta|invalid beta|beta header|(?:does not support|unsupported)[^.\n]{0,60}\b(?:temperature|top_p|top_k)\b|`?(?:temperature|top_p|top_k)`?\s+(?:is|are|may only be)\s+(?:deprecated|not supported|set to)",
     "i",
 );
+
+/// The model or account lacks a feature the request asks for, or Gemini wants a `thought_signature`
+/// the client did not replay. Neither is abuse, so the caller only needs the upstream's own answer.
+static CAPABILITY_RE: Re = Re::new(
+    r"fast mode is not enabled|domains are not accessible|unsupported inline media mime type|audio input is not supported|tool batch requires (?:exactly )?one result|thought[_\s-]?signature",
+    "i",
+);
+
+/// Whether an upstream 400 only reports an unsupported capability or parameter.
+pub fn is_capability_400(message: &str) -> bool {
+    CAPABILITY_RE.test(&w(message))
+}
 
 fn any_code(codes: &[JsString], set: &[&str]) -> bool {
     codes.iter().any(|c| set.iter().any(|s| eq_str(c, s)))
@@ -700,6 +713,9 @@ pub fn classify_upstream_400(
     }
     if any_code(&codes, CONTEXT_TOO_LONG_CODES) || CONTEXT_TOO_LONG_RE.test(&text) {
         return verdict("context_too_long");
+    }
+    if CAPABILITY_RE.test(&text) {
+        return verdict("capability_unsupported");
     }
     if TOOL_PAIR_RE.test(&text) {
         return verdict("tool_pair_broken");
@@ -850,6 +866,20 @@ mod tests {
                     "Advisor tool result content could not be processed.",
                 ),
             ),
+            (
+                "state_reference_invalid",
+                mk_400(
+                    Some("state_reference_invalid"),
+                    "tool result has no matching call in this conversation",
+                ),
+            ),
+            (
+                "state_reference_invalid",
+                mk_400(
+                    Some("state_reference_invalid"),
+                    "a tool batch requires exactly one result for each tool_use id",
+                ),
+            ),
         ];
         for (expected_cat, payload) in cases {
             let v = classify_upstream_400(&payload, &[], None).expect("400 verdict");
@@ -882,5 +912,103 @@ mod tests {
         assert_eq!(v.category, "policy_refusal");
         assert!(v.block_session);
         assert_eq!(v.group, "session_block");
+    }
+
+    #[test]
+    fn craggemini_state_mismatch_skips_replay400_while_genuine_tool_pair_broken_blocks() {
+        let replay = crate::replay400::Upstream400Replay::new(16);
+        let state_mismatch_cases = [
+            mk_400(
+                Some("state_reference_invalid"),
+                "tool result has no matching call in this conversation",
+            ),
+            mk_400(
+                Some("state_reference_invalid"),
+                "no matching pending tool for tool result",
+            ),
+            mk_400(
+                Some("state_reference_invalid"),
+                "a tool batch requires exactly one result for each tool_use id",
+            ),
+        ];
+        for (i, payload) in state_mismatch_cases.iter().enumerate() {
+            let key = format!("rk-state-{i}");
+            let outcome = replay.remember(Some(&key), payload, None, &[], Some("req-1"), 1_000);
+            assert_eq!(
+                outcome,
+                crate::replay400::RememberOutcome::Skipped("state_reference_invalid".to_string()),
+                "state mismatch must skip Upstream400Replay: {payload:?}"
+            );
+            assert!(replay.find(Some(&key), 1_001).is_none());
+        }
+
+        let genuine_broken = mk_400(
+            Some("invalid_request_error"),
+            "tool_use ids were found without tool_result blocks immediately after",
+        );
+        let broken_verdict =
+            classify_upstream_400(&genuine_broken, &[], None).expect("tool pair broken verdict");
+        assert_eq!(broken_verdict.category, "tool_pair_broken");
+        assert!(broken_verdict.block_session);
+        assert!(matches!(
+            replay.remember(
+                Some("rk-broken"),
+                &genuine_broken,
+                None,
+                &[],
+                Some("req-2"),
+                1_000,
+            ),
+            crate::replay400::RememberOutcome::Remembered(_)
+        ));
+
+        let unoverridden_batch = mk_400(
+            Some("unmatched_tool_result"),
+            "a tool batch requires exactly one result for each tool_use id",
+        );
+        let batch_verdict =
+            classify_upstream_400(&unoverridden_batch, &[], None).expect("batch 400 verdict");
+        assert_eq!(batch_verdict.category, "capability_unsupported");
+        assert!(!batch_verdict.block_session);
+        assert!(matches!(
+            replay.remember(
+                Some("rk-batch"),
+                &unoverridden_batch,
+                None,
+                &[],
+                Some("req-3"),
+                1_000,
+            ),
+            crate::replay400::RememberOutcome::Skipped(_)
+        ));
+
+        let missing_signature = mk_400(
+            Some("INVALID_ARGUMENT"),
+            "Function call is missing a thought_signature in functionCall parts. This is required for tools to work correctly.",
+        );
+        let signature_verdict =
+            classify_upstream_400(&missing_signature, &[], None).expect("signature 400 verdict");
+        assert_eq!(signature_verdict.category, "capability_unsupported");
+        assert!(!signature_verdict.block_session);
+
+        let unoverridden_no_match = mk_400(
+            Some("unmatched_tool_result"),
+            "tool result has no matching call in this conversation",
+        );
+        let no_match_verdict = classify_upstream_400(&unoverridden_no_match, &[], None)
+            .expect("unoverridden no-match 400 verdict");
+        assert_eq!(no_match_verdict.category, "unknown");
+        assert!(!no_match_verdict.block_session);
+        assert!(matches!(
+            replay.remember(
+                Some("rk-nomatch"),
+                &unoverridden_no_match,
+                None,
+                &[],
+                Some("req-4"),
+                1_000,
+            ),
+            crate::replay400::RememberOutcome::Skipped(_)
+        ));
     }
 }

@@ -5,6 +5,7 @@ import { AlertTriangle, CheckCircle2, CircleSlash, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -19,7 +20,10 @@ import { Progress } from '@/components/ui/progress'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { SlotIdentity } from '@/components/platform-chip'
 import { clusterNodesQueryOptions } from '@/features/cluster/queries'
-import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import {
+  GEMINI_INVENTORY_KEY,
+  trackVmWrite,
+} from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { NodeGoneDeleteOption } from '@/features/vm/delete-active-hint'
@@ -40,23 +44,7 @@ import {
   type VmBatchProgress,
   type VmBatchResetMode,
 } from '@/features/vm/vm-batch-model'
-
-export const VM_RESET_CHOICES: {
-  value: 'keep' | 'traits'
-  title: string
-  detail: string
-}[] = [
-  {
-    value: 'keep',
-    title: '保留原数据重建',
-    detail: '留下凭证、指纹、主机名和统计，只换容器里的服务。',
-  },
-  {
-    value: 'traits',
-    title: '重建新特征',
-    detail: '清掉凭证和家目录，重新生成主机名、machine-id 和设备特征。',
-  },
-]
+import { VM_RESET_CHOICES } from './reset-start-copy'
 
 const ACTION_META: Record<
   VmBatchAction,
@@ -116,6 +104,7 @@ export function VmBatchDialog({
   const [resetMode, setResetMode] = useState<VmBatchResetMode>('keep')
   const [confirmInput, setConfirmInput] = useState('')
   const [forceNodeGone, setForceNodeGone] = useState(false)
+  const [geminiConfirmed, setGeminiConfirmed] = useState(false)
   const [stopRequested, setStopRequested] = useState(false)
   const [progress, setProgress] = useState<VmBatchProgress | null>(null)
   const stopRef = useRef(false)
@@ -133,6 +122,7 @@ export function VmBatchDialog({
     setResetMode('keep')
     setConfirmInput('')
     setForceNodeGone(false)
+    setGeminiConfirmed(false)
     setStopRequested(false)
     setProgress(null)
     stopRef.current = false
@@ -170,8 +160,11 @@ export function VmBatchDialog({
 
   const meta = ACTION_META[action]
   const phrase = batchConfirmPhrase(action, eligible.length)
+  const geminiCount =
+    action === 'disable' ? eligible.filter((vm) => vm.gemini).length : 0
   const blocked =
     eligible.length === 0 ||
+    (geminiCount > 0 && !geminiConfirmed) ||
     (action === 'delete' && activePlan.kind === 'blocked')
   const confirmReady =
     !blocked && matchesBatchConfirmPhrase(action, eligible.length, confirmInput)
@@ -219,16 +212,18 @@ export function VmBatchDialog({
     setStopRequested(false)
     setPhase('running')
 
-    const result = await runVmBatchOperation({
-      action,
-      targets,
-      resetMode,
-      activePlan,
-      forceNodeGone: forceNodeGone && goneIds.size > 0,
-      goneIds,
-      shouldStop: () => stopRef.current,
-      onProgress: (next) => setProgress(next),
-    })
+    const result = await trackVmWrite(qc, () =>
+      runVmBatchOperation({
+        action,
+        targets,
+        resetMode,
+        activePlan,
+        forceNodeGone: forceNodeGone && goneIds.size > 0,
+        goneIds,
+        shouldStop: () => stopRef.current,
+        onProgress: (next) => setProgress(next),
+      })
+    )
 
     const counts = summarizeBatchOutcomes(result.outcomes)
     const succeededIds = result.outcomes
@@ -306,6 +301,19 @@ export function VmBatchDialog({
                 onChange={setResetMode}
                 choices={VM_RESET_CHOICES}
               />
+            ) : null}
+
+            {geminiCount > 0 ? (
+              <label className='flex cursor-pointer items-start gap-2 rounded-md border border-[color:var(--status-warn)]/40 p-2.5 text-xs'>
+                <Checkbox
+                  checked={geminiConfirmed}
+                  onCheckedChange={(next) => setGeminiConfirmed(next === true)}
+                />
+                <span>
+                  其中 {geminiCount} 台是 Gemini
+                  环境，关闭后不再接收新请求，直到重新开启调度。我已确认要停用。
+                </span>
+              </label>
             ) : null}
 
             {action === 'delete' ? (

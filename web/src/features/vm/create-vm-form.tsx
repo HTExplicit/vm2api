@@ -5,7 +5,7 @@ import {
   useQueryClient,
   type UseMutationResult,
 } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
 import type { PreflightCheck } from '@/types/panel-cluster'
 import type {
   ComputerSource,
@@ -327,6 +327,7 @@ export function useCreateVmDraft({
   nodeId?: string
 } = {}): CreateVmDraft {
   const qc = useQueryClient()
+  const navigate = useNavigate()
   const [platformOverride, setPlatformOverride] = useState<Platform | null>(
     null
   )
@@ -473,6 +474,7 @@ export function useCreateVmDraft({
     runtimeType !== 'kvm'
 
   const create = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async () => {
       // 纯非 ASCII 名称（如「测试槽」）清洗后为空：不发 id，让后端自动编号。
       const id = typedName ? vmIdOf(typedName) || undefined : undefined
@@ -534,14 +536,30 @@ export function useCreateVmDraft({
       if (created.proxyError) {
         toast.warning(`出口未绑定：${created.proxyError}`)
       }
+      // 建完不跳转：连着建好几台时不被打断。要去这台槽里配出口、导账号的，从提示上直接
+      // 进详情；默认 4 秒太短，按钮还没看清就没了。
+      const openCreated = created.id
+        ? {
+            duration: 8000,
+            action: {
+              label: '打开槽位详情',
+              onClick: () =>
+                void navigate({ to: '/vm/$id', params: { id: created.id } }),
+            },
+          }
+        : undefined
       if (created.startError) {
         toast.warning(
           created.id
             ? `已创建 ${created.id}，开机失败：${created.startError}`
-            : `已创建，开机失败：${created.startError}`
+            : `已创建，开机失败：${created.startError}`,
+          openCreated
         )
       } else {
-        toast.success(created.id ? `已创建 ${created.id}` : '已创建')
+        toast.success(
+          created.id ? `已创建 ${created.id}` : '已创建',
+          openCreated
+        )
       }
       setName('')
       await Promise.all([

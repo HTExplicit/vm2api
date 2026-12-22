@@ -541,6 +541,54 @@ test('PostgreSQL end-to-end engine, repos, read pool, metrics, aggregation, and 
   })
 })
 
+test('proxy migration preserves historical timestamps and rejects ambiguous ledger repairs', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
+    try {
+      await applyPgMigrations(pool)
+      const original = (await pool.query("SELECT * FROM schema_migrations WHERE version='064'")).rows
+      assert.equal(original.length, 1)
+      for (const version of ['042', '043', '049', '056']) {
+        // Recreate each historical branch prefix without dropping existing fork tables.
+        const proxyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-proxy-ledger-'))
+        try {
+          const proxy = '064_proxies_retired_for.sql'
+          fs.copyFileSync(path.join(PG_MIGRATIONS_DIR, proxy), path.join(proxyDir, proxy))
+          const prior = (await pool.query('DELETE FROM schema_migrations WHERE version = $1 RETURNING *', [version])).rows[0]
+          await pool.query("UPDATE schema_migrations SET name=$1, version=$2 WHERE version='064'", [
+            `${version}_proxies_retired_for.sql`,
+            version,
+          ])
+          await applyPgMigrations(pool, { migrationsDir: proxyDir })
+          await pool.query('INSERT INTO schema_migrations(version,name,checksum,applied_at) VALUES($1,$2,$3,$4)',
+            [prior.version, prior.name, prior.checksum, prior.applied_at])
+        } finally {
+          fs.rmSync(proxyDir, { recursive: true })
+        }
+        assert.deepEqual((await pool.query("SELECT * FROM schema_migrations WHERE version='064'")).rows, original)
+        assert.deepEqual(await applyPgMigrations(pool), [])
+      }
+      await pool.query("DELETE FROM schema_migrations WHERE version='043'")
+      await pool.query(`INSERT INTO schema_migrations(version,name,checksum)
+        SELECT '043','043_proxies_retired_for.sql',checksum FROM schema_migrations WHERE version='064'`)
+      await assert.rejects(applyPgMigrations(pool), { code: '23505' })
+      await pool.query("DELETE FROM schema_migrations WHERE version='064'")
+      await pool.query('ALTER TABLE proxies DROP COLUMN retired_for')
+      await assert.rejects(applyPgMigrations(pool), /inconsistent proxies/)
+      await pool.query('ALTER TABLE proxies ADD COLUMN retired_for TEXT')
+      for (const checksum of ['', 'unknown', null]) {
+        await pool.query("UPDATE schema_migrations SET checksum=$1 WHERE version='043'", [checksum])
+        await assert.rejects(applyPgMigrations(pool), /inconsistent proxies/)
+      }
+      assert.equal((await pool.query("SELECT 1 FROM schema_migrations WHERE version='043'")).rowCount, 1)
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
 test('applyPgMigrations detects and rebuilds an INVALID concurrent index left by an interrupted _notx migration', {
   skip: !PG_URL,
 }, async () => {
@@ -883,6 +931,13 @@ test('a schema-scoped migration ignores the global lock, serializes its own sche
       await pool.end()
     }
   })
+})
+
+test('verify-oauth-egress rejects SQLite and returns no rows when PG is unconfigured', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-egress-db-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  await assert.rejects(readPoolRows({ root, env: { VM2API_DB_DRIVER: 'sqlite' } }), { code: 'sqlite_removed' })
+  assert.equal(await readPoolRows({ root, env: {} }), null)
 })
 
 test('verify-oauth-egress readPoolRows queries PostgreSQL proxies table instead of returning null', {
@@ -1612,6 +1667,12 @@ test('Phase 4 PG18 regressions: SQL health buckets, coverageMetaCache, aggregate
           new URL('http://x/api/panel/request-logs/stats?bucket=day'),
         )
         assert.equal(st2.status, 304)
+
+        const expired = makeMockRes()
+        const url = `/api/panel/usage-logs?cursor_id=~page:${'0'.repeat(64)}:old&cursor_created_at=2025-01-01`
+        await panelHandler({ method: 'GET', url, headers: {} }, expired, new URL(url, 'http://x'))
+        assert.equal(expired.status, 400)
+        assert.equal(expired.body.error.code, 'cursor_expired')
 
         // /usage-logs/active-sessions native async PG path + ETag -> 304
         const as1 = makeMockRes()

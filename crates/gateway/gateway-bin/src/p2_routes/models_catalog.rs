@@ -9,11 +9,13 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
+use gateway_proto::is_claude_56_model_id;
 use gateway_store::ApiKeyAuthRecord;
 use scheduler_proto::{NodeType, PoolBindingMode, PoolConfig};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+use vm2_sched_helpers::dataplane::catalog::build_parity_entry;
 
 // ============================================================================
 // Models Catalog (`GET /v1/models`, `/models`, `/v1beta/models`, single-model)
@@ -63,7 +65,7 @@ pub fn parse_models_route(path: &str) -> Option<(ModelsEndpointRoute, Option<Str
     }
 }
 
-fn default_claude_seed_models() -> Vec<Value> {
+pub(super) fn default_claude_seed_models() -> Vec<Value> {
     type ClaudeSeedEntry<'a> = (
         &'a str,
         &'a str,
@@ -186,6 +188,16 @@ fn default_claude_seed_models() -> Vec<Value> {
             &["low", "medium", "high", "xhigh"],
         ),
         (
+            "claude-sonnet-5-6",
+            "Sonnet 5.6",
+            "sonnet",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
             "claude-opus-5",
             "Opus 5",
             "opus",
@@ -198,6 +210,16 @@ fn default_claude_seed_models() -> Vec<Value> {
         (
             "claude-opus-5-5",
             "Opus 5.5",
+            "opus",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-opus-5-6",
+            "Opus 5.6",
             "opus",
             1000000,
             128000,
@@ -254,6 +276,8 @@ fn default_claude_seed_models() -> Vec<Value> {
                 let has_effort = *effort && !efforts.is_empty();
                 let has = |k: &str| has_effort && efforts.contains(&k);
                 let xhigh = has("xhigh") || has("max");
+                let supports_ctx_mgmt =
+                    !matches!(*id, "claude-haiku-4-5-20251001" | "claude-haiku-4-5");
                 json!({
                     "id": id,
                     "object": "model",
@@ -268,11 +292,15 @@ fn default_claude_seed_models() -> Vec<Value> {
                     "capabilities": {
                         "context_window": max_in,
                         "supports_1m": *max_in >= 1_000_000,
+                        "image_input": { "supported": true },
+                        "pdf_input": { "supported": true },
+                        "structured_outputs": { "supported": true },
+                        "context_management": { "supported": supports_ctx_mgmt },
                         "thinking": {
                             "supported": thinking,
                             "types": {
                                 "adaptive": { "supported": effort },
-                                "enabled": { "supported": thinking },
+                                "enabled": { "supported": *thinking && !is_claude_56_model_id(id) },
                             }
                         },
                         "effort": {
@@ -495,6 +523,11 @@ fn models_from_policy_setting(
             item.as_object_mut()
                 .unwrap()
                 .insert("capabilities".to_owned(), caps.clone());
+        }
+        if source_name == "model-policy" {
+            let mut meta = cfg_obj.clone();
+            meta.extend(item.as_object().unwrap().clone());
+            item = build_parity_entry(&meta);
         }
         rows.push((sort, item));
     }
@@ -940,9 +973,13 @@ pub(super) fn build_api_endpoints_catalog(
     out
 }
 
-/// PR1 exposes only canonical authorized identities. No fallback to the general catalogs.
-pub(crate) fn image_models_response(key: &ApiKeyAuthRecord, uri: &Uri) -> Response {
-    use gateway_ir::{IMAGE_MODELS, ImageProvider, resolve_image_model};
+pub(crate) async fn image_models_response(
+    dp: &GatewayDataPlane,
+    key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Response {
+    use gateway_ir::{ImageOperation, ImageProvider, resolve_image_model};
     let Some((route, single)) = parse_models_route(uri.path()) else {
         return crate::proxy::image_forbidden();
     };
@@ -950,16 +987,33 @@ pub(crate) fn image_models_response(key: &ApiKeyAuthRecord, uri: &Uri) -> Respon
         route,
         ModelsEndpointRoute::ListGeminiV1Beta | ModelsEndpointRoute::Single { v1beta: true }
     );
-    let mut models = IMAGE_MODELS.iter().filter(|spec| {
-        (!google_only || spec.provider == ImageProvider::Google)
-            && key
-                .allowed_models
-                .iter()
-                .any(|id| resolve_image_model(id) == Some(*spec))
-    });
+    let snapshot = match super::image_routes::ImageSnapshot::load(dp, key, headers).await {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            let mut response = err.into_response();
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("private, no-store"),
+            );
+            return response;
+        }
+    };
+    let now = vm2_jscompat::time::now_millis() as i64;
+    let mut models = super::image_routes::visible_image_models(key, &snapshot)
+        .into_iter()
+        .filter(|spec| dp.price_catalog.image_quote(key, spec, 1, now).is_some())
+        .filter(|spec| !google_only || spec.provider == ImageProvider::Google);
     let render = |spec: &gateway_ir::ImageModelSpec| {
         if google_only {
-            json!({"name": format!("models/{}", spec.id), "displayName": spec.display_name, "supportedGenerationMethods": []})
+            let operations: Vec<_> = spec
+                .operations
+                .iter()
+                .map(|op| match op {
+                    ImageOperation::Generations => "/v1/images/generations",
+                    ImageOperation::Edits => "/v1/images/edits",
+                })
+                .collect();
+            json!({"name": format!("models/{}", spec.id), "displayName": spec.display_name, "supportedGenerationMethods": [], "imageOperations":operations})
         } else {
             let provider = match spec.provider {
                 ImageProvider::Openai => "openai",
@@ -1019,6 +1073,9 @@ pub async fn handle_models_route(
             Err(resp) => return resp,
         };
 
+    if api_key.key_mode == gateway_store::KeyMode::ImageOnly {
+        return image_models_response(dp, &api_key, headers, uri).await;
+    }
     let snap = dp.engine.config_snapshot();
     let is_v1beta = matches!(
         route,
@@ -1107,8 +1164,15 @@ pub async fn handle_models_route(
     let claude_models = claude_setting
         .ok()
         .flatten()
-        .map(|v| models_from_policy_setting(&v, "anthropic", "claude", "model-policy"))
-        .filter(|v| !v.is_empty())
+        .filter(|v| {
+            v.get("models")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        })
+        .map(|mut v| {
+            vm2_catalog::claude::include_claude_56_models(&mut v);
+            models_from_policy_setting(&v, "anthropic", "claude", "model-policy")
+        })
         .unwrap_or_else(default_claude_seed_models);
     let gpt_doc = gpt_setting
         .ok()

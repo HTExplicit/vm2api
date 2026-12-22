@@ -18,6 +18,8 @@ import { equalFileContents, readFileDigest } from '../core/file-content.mjs'
 import { kernelBinPath } from '../transport/rust-kernel-supervisor.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
+import { cragIssuerPin } from '../admin/artifact-grant.mjs'
+import { guestCragArch, localCragArch } from './crag-target.mjs'
 import { nativeCliForVm, NATIVE_CLI_FILES } from './native-cli.mjs'
 import {
   CRAG_CLAUDE_DIR_RE,
@@ -44,6 +46,7 @@ export { cragV2Arch, cragV2MemberMatches, dockerPlatformArch, normalizeCragArch,
 export { memberDigestCacheFile, resetMemberDigestCacheForTest, flushMemberDigestCacheForTest } from './crag-package.mjs'
 import { isValidVmId, listVmRecordFiles } from './vm-file.mjs'
 import {
+  checkSharedStorePath,
   isCragDebian13Kernel,
   isCustomKvmMode,
   isCustomOsSlot,
@@ -136,12 +139,13 @@ export function cragSlotArch(projectRoot, vm, options = {}) {
   if (!vm) return cragTargetArch(projectRoot, options)
   if (vm.node_platform === 'darwin') return 'darwin'
   const explicit = normalizeCragArch(vm.runtime?.arch || vm.node_arch || vm.arch)
+  if (clusterDockerSlot(vm) || isKvmRuntime(vm)) return explicit || 'amd64'
+  if ((options.platform ?? process.platform) === 'linux') return guestCragArch(vm, options)
   if (explicit) return explicit
   const platformArch = dockerPlatformArch(options.dockerDefaultPlatform, options.platform)
   if (platformArch) return platformArch
   const hostArch = normalizeCragArch(options.arch ?? process.arch)
   if (hostArch !== 'amd64' && hasCragSelectionForArch(projectRoot, hostArch)) return hostArch
-  if (clusterDockerSlot(vm) || isKvmRuntime(vm)) return 'amd64'
   const staged = stagedSlotBinaryArch(projectRoot, vm.id)
   if (staged) return staged
   return cragTargetArch(projectRoot, options)
@@ -149,6 +153,7 @@ export function cragSlotArch(projectRoot, vm, options = {}) {
 
 /** Runtime architecture targeted by this installation's CRAG cache/pull operations. */
 export function cragTargetArch(projectRoot = '', options = {}) {
+  if ((options.platform ?? process.platform) === 'linux') return localCragArch(options)
   const platformArch = dockerPlatformArch(options.dockerDefaultPlatform, options.platform)
   if (platformArch) return platformArch
   const hostArch = normalizeCragArch(options.arch ?? process.arch)
@@ -234,9 +239,7 @@ export function matchesCragIssuer(projectRoot, issuerId, pem, arch = cragTargetA
   }
   try {
     const release = JSON.parse(fs.readFileSync(path.join(projectRoot, 'deploy/payload.json'), 'utf8'))
-    const relative = `share/crag/kernels/v2/${arch}/crag-license-public.pem`
-    const pins = release.files.filter((file) => file?.path === relative)
-    return pins.length === 1 && pins[0].sha256 === crypto.createHash('sha256').update(pem).digest('hex')
+    return cragIssuerPin(release, arch) === crypto.createHash('sha256').update(pem).digest('hex')
   } catch {
     return false
   }
@@ -718,7 +721,7 @@ function pruneSharedStoreClaudeVersions(claudeDir, protectedVersions, retainCoun
     }
     try {
       const binPath = path.join(row.dir, 'claude')
-      if (process.platform !== 'win32' && fs.existsSync(binPath)) {
+      if (process.platform !== 'win32' && fs.lstatSync(binPath, { throwIfNoEntry: false })?.isFile()) {
         fs.chmodSync(binPath, 0o600)
       }
       fs.rmSync(row.dir, { recursive: true, force: true })
@@ -791,7 +794,7 @@ function syncSharedStoreClaude(storeHost, srcDir, verified, { retainCount = DEFA
       fs.mkdirSync(targetDir, { recursive: true, mode: 0o755 })
       if (process.platform !== 'win32') fs.chmodSync(targetDir, 0o755)
       tmpBin = path.join(targetDir, `.claude.tmp-${crypto.randomBytes(6).toString('hex')}`)
-      fs.copyFileSync(srcClaude, tmpBin)
+      fs.copyFileSync(srcClaude, tmpBin, fs.constants.COPYFILE_EXCL)
       if (process.platform !== 'win32') fs.chmodSync(tmpBin, 0o555)
       fs.renameSync(tmpBin, targetBin)
       tmpBin = ''
@@ -974,14 +977,19 @@ export function syncSharedStoreCrag(
     retainCount = DEFAULT_STORE_CRAG_RETAIN,
   } = {},
 ) {
-  const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
+  const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir, storeArch: arch })
   if (!storeHost) {
     if (requireStore) {
       return { ok: false, code: 'shared_store_missing', error: 'shared store root directory is missing' }
     }
     return { ok: true, skipped: true, changed: false, dir: '', version: '' }
   }
-  const storeExists = fs.existsSync(storeHost)
+  const storeStat = fs.lstatSync(storeHost, { throwIfNoEntry: false })
+  if (storeStat?.isSymbolicLink()) {
+    const code = arch === 'arm64' ? 'shared_store_arch_mismatch' : 'shared_store_symlink_rejected'
+    return { ok: false, code, error: 'Invalid shared store root' }
+  }
+  const storeExists = !!storeStat
   if (!storeExists && !createIfMissing) {
     if (requireStore) {
       return { ok: false, code: 'shared_store_missing', error: 'shared store root directory is missing' }
@@ -1006,20 +1014,31 @@ export function syncSharedStoreCrag(
   const verified = verifyCragV2Tree(src, { ...verifyOpts, allowPreviousClaude })
   if (!verified.ok) return verified
 
-  if (!storeExists && createIfMissing) {
-    try {
+  const srcManifestPath = path.join(src, 'manifest.json')
+  const manifestSha = crypto.createHash('sha256').update(fs.readFileSync(srcManifestPath)).digest('hex')
+  const rawVer = String(verified.manifest?.software_version || verified.manifest?.version || 'v2').trim()
+  const baseVersion = SAFE_STORE_CRAG_VERSION_RE.test(rawVer) ? rawVer : 'v2'
+  const sha8 = manifestSha.slice(0, 8)
+  const candidates = [baseVersion, `${baseVersion}-${sha8}`]
+  try {
+    if (arch === 'arm64') checkSharedStorePath(path.dirname(storeHost), ['arm64'])
+    checkSharedStorePath(storeHost, ['claude', 'versions', verified.claudeVersion], 'claude')
+  } catch (error) {
+    return { ok: false, code: error.code || 'crag_v2_store_claude_sync_failed', error: String(error.message) }
+  }
+  try {
+    for (const candidate of candidates) checkSharedStorePath(storeHost, ['crag', 'versions', candidate])
+    if (!storeExists && createIfMissing) {
       fs.mkdirSync(storeHost, { recursive: true, mode: 0o755 })
       if (process.platform !== 'win32') fs.chmodSync(storeHost, 0o755)
-    } catch (error) {
-      return { ok: false, code: 'crag_v2_store_sync_failed', error: String(error?.message || error) }
     }
+  } catch (error) {
+    return { ok: false, code: error.code || 'crag_v2_store_sync_failed', error: String(error?.message || error) }
   }
 
   const claudeSync = syncSharedStoreClaude(storeHost, src, verified, { retainCount })
   if (!claudeSync.ok) return claudeSync
 
-  const srcManifestPath = path.join(src, 'manifest.json')
-  const manifestSha = crypto.createHash('sha256').update(fs.readFileSync(srcManifestPath)).digest('hex')
   const cragDir = path.join(storeHost, 'crag')
   const versionsDir = path.join(cragDir, 'versions')
   const currentLink = path.join(cragDir, 'current')
@@ -1050,9 +1069,6 @@ export function syncSharedStoreCrag(
     }
   }
 
-  const rawVer = String(verified.manifest?.software_version || verified.manifest?.version || 'v2').trim()
-  const baseVersion = SAFE_STORE_CRAG_VERSION_RE.test(rawVer) ? rawVer : 'v2'
-  const sha8 = manifestSha.slice(0, 8)
   const matchesVerifiedDir = (dir) => {
     try {
       const st = fs.lstatSync(dir)
@@ -1066,7 +1082,6 @@ export function syncSharedStoreCrag(
   let targetName = ''
   let reuseExisting = false
   try {
-    const candidates = [baseVersion, `${baseVersion}-${sha8}`]
     for (const candidate of candidates) {
       if (matchesVerifiedDir(path.join(versionsDir, candidate))) {
         targetName = candidate
@@ -1229,14 +1244,14 @@ function writeCragV2Wrapper(destDir) {
   }
 }
 
-function missingCragPackageResult(projectRoot, slotArch) {
+export function missingCragPackageResult(projectRoot, slotArch) {
   if (slotArch && slotArch !== 'amd64') {
     try {
       if (cragV2PackageRoot(projectRoot, 'amd64')) {
         return {
           ok: false,
           code: 'crag_v2_arch_mismatch',
-          error: `CRAG v2 arch amd64 does not match ${slotArch}`,
+          error: `CRAG v2 arch amd64 does not match ${slotArch}. Select crag-v2-licensed-${slotArch}.tar.gz in /wrap`,
         }
       }
     } catch {}
@@ -1244,7 +1259,7 @@ function missingCragPackageResult(projectRoot, slotArch) {
   return {
     ok: false,
     code: 'crag_v2_package_missing',
-    error: 'CRAG v2 package missing (share/crag/kernels/v2/<arch> or KIN_CRAG_V2_ROOT)',
+    error: `CRAG v2 package missing. Select crag-v2-licensed-${slotArch}.tar.gz in /wrap`,
   }
 }
 
@@ -1265,7 +1280,7 @@ export function materializeCragV2(projectRoot, vm, { uid = null, gid = null, sel
     return missingCragPackageResult(projectRoot, slotArch)
   }
   const customOs = isCustomOsSlot(vm, runtimeOptions)
-  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, runtimeOptions) : ''
+  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { ...runtimeOptions, storeArch: slotArch }) : ''
   const verifyOpts = {
     arch: slotArch,
     ...(customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),
@@ -1329,7 +1344,7 @@ export function materializeCragV2(projectRoot, vm, { uid = null, gid = null, sel
   let storeClaudeVersion = ''
   if (syncStore) {
     const storeSync = syncSharedStoreCrag(projectRoot, {
-      sharedStoreHostDir: storeRoot,
+      sharedStoreHostDir: runtimeOptions.sharedStoreHostDir,
       arch: slotArch,
       srcDir: src,
       allowUnbundledStore: true,
@@ -2048,7 +2063,7 @@ export function inspectKernelChanges(projectRoot, vms, { routing, nativeCliOptio
         continue
       }
       const customOs = isCustomOsSlot(vm, runtimeOptions)
-      const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, runtimeOptions) : ''
+      const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { ...runtimeOptions, storeArch: slotArch }) : ''
       const verifyOpts = {
         arch: slotArch,
         ...(customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),

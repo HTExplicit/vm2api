@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { ExternalLink } from 'lucide-react'
+import { ExternalLink, KeyRound } from 'lucide-react'
 import {
   expiresAtToMs,
   fmtResetClock,
@@ -17,6 +17,7 @@ import {
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiQuotaLabel,
+  isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
@@ -52,9 +53,11 @@ import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
+  hideEmptyFiveHourCost,
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
+import { useVmActions } from './vm-actions-context'
 import { useVmPerms } from './vm-perms'
 import type { VmPageTheme } from './vm-page-theme'
 import { vmWindows } from './vm-rack-model'
@@ -297,18 +300,21 @@ function WindowsCard({
   theme?: VmPageTheme
 }) {
   const hasToken = Boolean(vm.has_token)
+  const stale = vm.gemini?.quota_status?.snapshot_state === 'stale'
   const restriction =
     isRestrictedSchedule(vm) || vm.schedule_state === 'unschedulable'
       ? vm.restriction_text || vm.unschedulable_text || poolStatus(vm).text
       : null
   // The detail view labels a full historical sample explicitly while waiting for a refresh.
-  const windows = vmWindows(vm, now).map((w) => {
+  const windows = stale ? [] : vmWindows(vm, now).map((w) => {
     if (w.note !== '待刷新') return w
     const sample = vmWindows(vm).find((row) => row.key === w.key)
     return sample?.pct === 100 ? sample : w
   })
+  const geminiUnprobeable =
+    vm.gemini?.auth_method === 'oauth' && isGeminiQuotaUnprobeable(vm.gemini)
   const geminiGroups =
-    vm.gemini?.auth_method === 'oauth'
+    vm.gemini?.auth_method === 'oauth' && !geminiUnprobeable && !stale
       ? (vm.gemini.account?.quota_groups ?? [])
       : []
   return (
@@ -318,13 +324,21 @@ function WindowsCard({
         <span className={CARD_NOTE}>
           {vm.gemini?.auth_method === 'api_key'
             ? 'API Key 按量计费'
-            : '竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%'}
+            : geminiUnprobeable
+              ? '不支持前置额度探测 · 按实际请求判定'
+              : '竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%'}
         </span>
       </div>
       {vm.gemini?.auth_method === 'api_key' ? (
         <p className='text-xs text-muted-foreground'>
           Gemini API Key 不提供 Antigravity
           订阅额度窗口，费用与请求统计见右侧成本卡。
+        </p>
+      ) : geminiUnprobeable ? (
+        <p className='text-xs text-muted-foreground'>
+          当前计划（Business / Workspace Team
+          等）不支持前置额度探测，额度可用性按实际请求上游返回（如
+          429）判定，请求统计见右侧成本卡。
         </p>
       ) : (
         <div className='grid gap-3'>
@@ -513,6 +527,8 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
       total: true,
     },
   ]
+  if (!acc.window_5h_requests && hideEmptyFiveHourCost(vm, ledger[0]))
+    rows.splice(1, 1)
   const perReq = week.req > 0 && week.cost > 0 ? week.cost / week.req : null
   return (
     <section className={CARD} aria-label='成本拆分'>
@@ -732,6 +748,41 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
 }
 
 /** 列表行展开区：请求健康 / 用量窗口 / 成本。 */
+function GeminiReauthAction({ vm }: { vm: Vm }) {
+  const actions = useVmActions()
+  const perms = useVmPerms(actions.perms)
+  const env = vm.gemini
+  if (
+    !perms.credential ||
+    !env ||
+    env.auth_method === 'api_key' ||
+    env.auth_state === 'disabled'
+  )
+    return null
+  if (
+    !env.oauth_imported &&
+    env.auth_state !== 'reauth_required' &&
+    env.auth_state !== 'unverified'
+  )
+    return null
+  return (
+    <Button
+      type='button'
+      variant='link'
+      size='sm'
+      className='h-6 px-0 text-xs'
+      onClick={(event) => actions.openReauth(vm, event.currentTarget)}
+    >
+      <KeyRound aria-hidden='true' />
+      {env.oauth_imported
+        ? '完成官方 Google 授权'
+        : env.auth_state === 'reauth_required'
+          ? '重新授权'
+          : '去授权'}
+    </Button>
+  )
+}
+
 export function VmRowDetail({
   vm,
   accounts,
@@ -763,6 +814,7 @@ export function VmRowDetail({
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
+        {vm.gemini && <GeminiReauthAction vm={vm} />}
         <Button
           type='button'
           variant='link'

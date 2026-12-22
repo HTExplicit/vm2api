@@ -6,13 +6,16 @@ import {
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, test, vi } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
+import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
 import { patchGeminiConfig } from '@/features/settings/queries'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
+  GeminiBasicPrefs,
   GeminiEnvironments,
   GeminiLogin,
   GeminiOperationError,
@@ -69,6 +72,8 @@ const geminiHarness = vi.hoisted(() => ({
     disabled?: boolean
   }>,
   inputs: [] as Array<{
+    id?: string
+    disabled?: boolean
     ariaLabel?: string
     value?: unknown
     onChange?: (e: { target: { value: string } }) => void
@@ -122,6 +127,8 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
     ...actual,
     Input: (props: React.ComponentProps<typeof actual.Input>) => {
       geminiHarness.inputs.push({
+        id: props.id,
+        disabled: props.disabled,
         ariaLabel: props['aria-label'],
         value: props.value,
         onChange: props.onChange as unknown as (e: {
@@ -144,6 +151,7 @@ const routerSearch = vi.hoisted(() => ({
 }))
 
 vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => vi.fn(),
   Link: ({ children }: { children: string }) => <a>{children}</a>,
   useSearch: ({
     select,
@@ -385,7 +393,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
   expect(asUser).not.toContain('启动 Google 授权终端并开始导入')
 })
 
-test('VM details distinguish missing Antigravity files from OAuth host prerequisites', () => {
+test('VM details distinguish missing Antigravity files from OAuth host prerequisites', async () => {
   const html = showGemini(true, 'vm', 'oauth', {
     payload_state: 'not_configured',
     payload_issue: 'gemini_payload_incomplete',
@@ -420,6 +428,9 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     payload_state: 'installed',
     release_activated: true,
   }
+  // 账号卡按需加载：先渲染一次触发下载。
+  showGemini(true, 'vm', 'oauth', planStatus, 'admin')
+  await vi.dynamicImportSettled()
   expect(showGemini(true, 'vm', 'oauth', planStatus, 'admin')).toContain(
     '未绑定官方 OAuth'
   )
@@ -1214,6 +1225,54 @@ test('Gemini telemetry & fingerprint API helpers match frozen backend routes and
   } finally {
     fetchSpy.mockRestore()
     vi.unstubAllGlobals()
+  }
+})
+
+test('OAuth concurrency can be raised from 1 and restored through account preferences', () => {
+  const client = new QueryClient()
+  const environment = {
+    id: 'gemini-sim',
+    name: 'Gemini',
+    auth_method: 'oauth',
+    max_concurrency: 1,
+  } as GeminiEnvironment
+  const api = vi.spyOn(apiModule, 'api').mockResolvedValue(environment)
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  onTestFinished(() => {
+    geminiHarness.hooks = null
+    api.mockRestore()
+    client.clear()
+  })
+  const render = () => {
+    geminiHarness.hooks!.cursor = 0
+    geminiHarness.inputs.length = 0
+    geminiHarness.buttonClicks.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <GeminiBasicPrefs environment={environment} busy={false} />
+      </QueryClientProvider>
+    )
+    return geminiHarness.inputs.find(
+      (input) => input.id === 'gemini-pref-conc-gemini-sim'
+    )!
+  }
+  for (const limit of [4, 1]) {
+    geminiHarness.hooks.values = []
+    expect(geminiSlot(environment).seats_max).toBe(environment.max_concurrency)
+    const input = render()
+    expect(input.disabled).toBe(false)
+    expect(input.value).toBe(String(environment.max_concurrency))
+    input.onChange!({ target: { value: String(limit) } })
+    expect(render().value).toBe(String(limit))
+    geminiHarness.buttonClicks.find((b) => b.label === '保存配置')!.onClick!()
+    expect(api).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/environments/gemini-sim/prefs',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: expect.stringContaining(`"max_concurrency":${limit}`),
+      })
+    )
+    environment.max_concurrency = limit
   }
 })
 
@@ -2079,6 +2138,19 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
         q.queryKey[1] === 'dashboard'
     )
   try {
+    // 两个页签都按需加载：先各渲染一次触发下载，之后的渲染才是同步的。
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'dashboard'], { vms: [] })
+    for (const tab of ['gemini', undefined]) {
+      routerSearch.tab = tab
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ImportPage />
+        </QueryClientProvider>
+      )
+    }
+    await vi.dynamicImportSettled()
+
     // 1) Admin entering /import?tab=gemini: dashboard query is disabled and OnboardFlow is not mounted
     geminiHarness.queries = []
     routerSearch.tab = 'gemini'
@@ -2188,6 +2260,146 @@ test('importGeminiProxyText handles cached panel/proxies payload with undefined 
     ).toEqual([newProxy])
   } finally {
     apiSpy.mockRestore()
+    client.clear()
+  }
+})
+
+test('Gemini environment dialog exposes regular reauth and bridges from unconfigured Google AI Plan card', () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  client.setQueryData(['panel', 'gemini-environments'], {
+    available: true,
+    payload_state: 'installed',
+    release_activated: true,
+    environments: [
+      {
+        id: 'gemini-reauth-1',
+        name: 'tom@yibisuo.com',
+        proxy_id: 'px-one',
+        proxy_ready: true,
+        auth_state: 'reauth_required',
+        auth_method: 'oauth',
+        runtime_ready: false,
+        billing_ready: false,
+        kernel_version: '0.6.1',
+        models: [],
+        account: {
+          state: 'reauth_required',
+          checked_at: '2026-12-20T00:00:00Z',
+          email: 'tom@yibisuo.com',
+          project_id: 'proj-1',
+          region: null,
+          plan: 'Google Workspace',
+          plan_id: 'ws-gemini-teams-premium-tier',
+          expires_at: null,
+          quotas: [],
+          credits: [],
+        },
+      },
+    ],
+  })
+  client.setQueryData(GOOGLE_AI_PLAN_STATUS_KEY, {
+    ok: true,
+    runtime: 'rust',
+    config: {
+      enabled: false,
+      default_transport: 'craggemini',
+      base_url: 'https://generativelanguage.googleapis.com/v1beta',
+      oauth_client_id: '',
+      oauth_client_secret: '',
+      oauth_client_configured: false,
+      using_default_oauth_client: false,
+      has_custom_oauth_secret: false,
+      user_agent: 'pi/0.68.0',
+      custom_headers: {},
+      system_prompt_mode: 'passthrough',
+      system_prompt_text: '',
+      header_timeout_ms: 180_000,
+      stream_idle_timeout_ms: 180_000,
+      oauth_timeout_ms: 600_000,
+    },
+    ready_account_count: 0,
+    accounts: {
+      'gemini-reauth-1': {
+        credential: {
+          bound: false,
+          ready: false,
+          reauth_required: false,
+          has_dpop_key: false,
+        },
+        transport_mode: 'craggemini',
+        effective_transport: 'craggemini',
+        standalone: false,
+      },
+    },
+    standalone_environments: [],
+  })
+
+  // Direct reauth opens GeminiReauthPanel immediately on agy CLI OAuth mode.
+  const directHtml = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments environmentId='gemini-reauth-1' initialReauthOpen />
+    </QueryClientProvider>
+  )
+  expect(directHtml).toContain('data-gemini-reauth-panel=""')
+  expect(directHtml).toContain('data-gemini-cli-login=""')
+  expect(directHtml).toContain('RT / JSON 登录')
+  expect(directHtml).toContain('agy CLI 终端授权')
+  expect(directHtml).not.toContain('>Google 授权<')
+
+  // Normal entry exposes both the regular action and the Plan shortcut.
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  const renderDetail = () => {
+    geminiHarness.hooks!.cursor = 0
+    geminiHarness.buttonClicks.length = 0
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <GeminiEnvironments environmentId='gemini-reauth-1' />
+      </QueryClientProvider>
+    )
+  }
+  try {
+    const initialHtml = renderDetail()
+    expect(initialHtml).not.toContain('data-gemini-reauth-panel=""')
+    const reauthButtons = geminiHarness.buttonClicks.filter(
+      (b) => b.label === '重新授权'
+    )
+    expect(reauthButtons).toHaveLength(1)
+    expect(initialHtml).toContain('data-google-ai-plan-oauth-unconfigured=""')
+    expect(initialHtml).toContain(
+      'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / craggemini 授权）'
+    )
+    const goRegularBtn = geminiHarness.buttonClicks.find(
+      (b) => b.label === '前往常规重新授权'
+    )
+    expect(goRegularBtn).toBeDefined()
+    goRegularBtn?.onClick?.()
+
+    const afterRegularHtml = renderDetail()
+    expect(afterRegularHtml).toContain('data-gemini-reauth-panel=""')
+    expect(afterRegularHtml).toContain('RT / JSON 登录')
+    expect(afterRegularHtml).toContain('agy CLI 终端授权')
+  } finally {
+    geminiHarness.hooks = null
+  }
+
+  // 3) Clicking header 重新授权 directly from default view opens GeminiReauthPanel
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  try {
+    renderDetail()
+    const headerReauth = geminiHarness.buttonClicks.find(
+      (b) => b.label === '重新授权'
+    )
+    expect(headerReauth).toBeDefined()
+    headerReauth?.onClick?.()
+    const reopenedHtml = renderDetail()
+    expect(reopenedHtml).toContain('data-gemini-reauth-panel=""')
+    expect(reopenedHtml).toContain('RT / JSON 登录')
+    expect(reopenedHtml).toContain('agy CLI 终端授权')
+  } finally {
+    geminiHarness.hooks = null
     client.clear()
   }
 })

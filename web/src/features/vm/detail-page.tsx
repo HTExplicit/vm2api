@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import {
   useMutation,
   useMutationState,
@@ -82,12 +82,10 @@ import {
   vmDeletePath,
   type VmDeleteResult,
 } from '@/features/vm/delete-vm'
-import { VmAccountTab } from '@/features/vm/detail-account-tab'
 import { VmOpsTab } from '@/features/vm/detail-ops-tab'
 import { VmOverviewTab } from '@/features/vm/detail-overview-tab'
 import { VmProxyTab } from '@/features/vm/detail-proxy-tab'
 import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
-import { VmTestTab } from '@/features/vm/detail-test-tab'
 import { bootOutcome, vmTodayCounts } from '@/features/vm/detail-today'
 import { NodeChip } from '@/features/vm/node-chip'
 import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
@@ -103,7 +101,6 @@ import {
   SchedulableSwitch,
   vmSchedulableProps,
 } from '@/features/vm/schedulable-switch'
-import { SeedPolicyCard } from '@/features/vm/seed-policy-card'
 import { seedSaveState } from '@/features/vm/seed-settings'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
@@ -115,7 +112,8 @@ import {
   visibleTab,
   vmDetailTabs,
 } from '@/features/vm/vm-perms'
-import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
+import { readListPlatform } from '@/features/vm/vm-platform'
+import { VmWriteGuard } from '@/features/vm/vm-write-guard'
 import { resetNotice } from './reset-start-copy'
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
@@ -138,6 +136,19 @@ export function VmDetailPage() {
   return <VmDetailBody key={id} id={id} tab={tab} onTabChange={setTab} />
 }
 
+const SeedPolicyCard = lazy(() =>
+  import('./seed-policy-card').then((m) => ({ default: m.SeedPolicyCard }))
+)
+const VmTestTab = lazy(() =>
+  import('./detail-test-tab').then((m) => ({ default: m.VmTestTab }))
+)
+const VmTestSchedule = lazy(() =>
+  import('./vm-test-schedule').then((m) => ({ default: m.VmTestSchedule }))
+)
+const VmAccountTab = lazy(() =>
+  import('./detail-account-tab').then((m) => ({ default: m.VmAccountTab }))
+)
+
 const SEED_TAB_POLL_MS = 4_000
 
 export function VmDetailBody({
@@ -150,6 +161,8 @@ export function VmDetailBody({
   onTabChange: (tab: string) => void
 }) {
   const navigate = useNavigate()
+  // 第一次进入账号页签后保持挂载，切换到桌面登录时保留授权链接和输入。
+  const [accountOpened, setAccountOpened] = useState(wantedTab === 'account')
   const [seedDebug, setSeedDebug] = useState(false)
   const qc = useQueryClient()
   const perms = useVmPerms()
@@ -252,6 +265,7 @@ export function VmDetailBody({
   // 每个按钮按自己的 key 记进行中，可同时跑多个而互不覆盖。
   const jobKey = ['panel', 'vm-detail-job', id] as const
   const job = useMutation({
+    meta: { vmWrite: true },
     mutationKey: jobKey,
     mutationFn: (j: VmJob) => j.run(),
     onSuccess: async (data, j) => {
@@ -297,6 +311,7 @@ export function VmDetailBody({
       },
     })
   const saveTimezone = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (body: Record<string, unknown>) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -315,6 +330,7 @@ export function VmDetailBody({
     onError: (error: Error) => toast.error(error.message),
   })
   const saveName = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (name: string) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -328,6 +344,7 @@ export function VmDetailBody({
   })
 
   const saveSeed = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (body: Record<string, unknown>) =>
       api<VmSeedSettings>(
         `/api/panel/vms/${encodeURIComponent(id)}/seed-settings`,
@@ -364,6 +381,7 @@ export function VmDetailBody({
   const deletePlan: DeleteActiveVmPlan = planDeleteActiveVm(vm, slotList)
   const nodeGone = useNodeGone(confirmDel ? vm : null)
   const remove = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async (force: boolean) => {
       if (deletePlan.kind === 'switch') {
         await api(
@@ -386,11 +404,17 @@ export function VmDetailBody({
           ? `已切换活跃到 ${deletePlan.replacement.id} 并删除 ${id}`
           : '已删除'
       )
-      navigate({ to: '/vm' })
+      navigate({
+        to: '/vm',
+        search: { platform: readListPlatform() },
+        // 此时删除请求还没收尾，不能被自己的离开拦截挡住。
+        ignoreBlocker: true,
+      })
     },
     onError: (error: Error) => toast.error(error.message),
   })
   const resetVm = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (mode: 'keep' | 'traits') => postVm(id, '/reset', { mode }),
     onSuccess: async (data, mode) => {
       const notice = resetNotice(mode, id, data)
@@ -451,6 +475,7 @@ export function VmDetailBody({
 
   return (
     <PageHeader title={slotDisplayTitle(vm)} fluid>
+      <VmWriteGuard />
       <QueryGate
         loading={detail.isLoading && !listVm}
         error={detail.error}
@@ -458,7 +483,9 @@ export function VmDetailBody({
       >
         <div className='mb-4 flex min-w-0 flex-wrap items-center gap-2'>
           <Button variant='ghost' size='sm' asChild>
-            <Link to='/vm'>列表</Link>
+            <Link to='/vm' search={{ platform: readListPlatform() }}>
+              列表
+            </Link>
           </Button>
           {slotList.length > 1 ? (
             <Select
@@ -572,7 +599,14 @@ export function VmDetailBody({
           saving={saveName.isPending}
           onSave={(name) => saveName.mutate(name)}
         />
-        <Tabs value={tab} onValueChange={onTabChange} className='min-w-0'>
+        <Tabs
+          value={tab}
+          onValueChange={(next) => {
+            if (next === 'account') setAccountOpened(true)
+            onTabChange(next)
+          }}
+          className='min-w-0'
+        >
           <TabsList className='w-full justify-start sm:w-fit'>
             <TabsTrigger value='overview'>概览</TabsTrigger>
             <TabsTrigger value='account'>账号</TabsTrigger>
@@ -607,31 +641,39 @@ export function VmDetailBody({
             costByModel={data.billing?.by_model}
             billing={data.billing}
           />
-          <VmAccountTab
-            id={id}
-            vm={vm}
-            acc={acc}
-            active={tab === 'account'}
-            credType={credType}
-            officialCc={officialCc}
-            tierKey={tierKey}
-            todayReadCache={todayReadCache}
-            todayWriteCache={todayWriteCache}
-            todayHit={todayHit}
-            today={today}
-            lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
-            aggregate={data.credential_aggregate ?? vm.credential_aggregate}
-            history={data.credential_history ?? vm.credential_history}
-            canRefresh={canRefresh}
-            refreshBlocked={refreshBlocked}
-            busy={busy}
-            onNeedProxy={() => onTabChange('proxy')}
-            onAction={act}
-            onCredentialCommitted={async (_data, _target, what) => {
-              toast.success(what)
-              await refreshAll()
-            }}
-          />
+          {accountOpened && (
+            <Suspense
+              fallback={
+                tab === 'account' ? <p role='status'>正在加载账号…</p> : null
+              }
+            >
+              <VmAccountTab
+                id={id}
+                vm={vm}
+                acc={acc}
+                active={tab === 'account'}
+                credType={credType}
+                officialCc={officialCc}
+                tierKey={tierKey}
+                todayReadCache={todayReadCache}
+                todayWriteCache={todayWriteCache}
+                todayHit={todayHit}
+                today={today}
+                lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
+                aggregate={data.credential_aggregate ?? vm.credential_aggregate}
+                history={data.credential_history ?? vm.credential_history}
+                canRefresh={canRefresh}
+                refreshBlocked={refreshBlocked}
+                busy={busy}
+                onNeedProxy={() => onTabChange('proxy')}
+                onAction={act}
+                onCredentialCommitted={async (_data, _target, what) => {
+                  toast.success(what)
+                  await refreshAll()
+                }}
+              />
+            </Suspense>
+          )}
           <VmProxyTab
             visible={tabs.includes('proxy')}
             vm={vm}
@@ -698,16 +740,18 @@ export function VmDetailBody({
               })
             }
           />
-          {perms.test ? (
-            <VmTestTab
-              {...test}
-              vm={vm}
-              credType={credType}
-              isCodex={isCodexVm(vm)}
-              dataplane={vm.resolved_dataplane}
-              cragKernelVersion={vm.resolved_crag_kernel_version}
-              schedule={<VmTestSchedule key={vm.id} vm={vm} {...test} />}
-            />
+          {perms.test && tab === 'test' ? (
+            <Suspense fallback={<p role='status'>正在加载测试…</p>}>
+              <VmTestTab
+                {...test}
+                vm={vm}
+                credType={credType}
+                isCodex={isCodexVm(vm)}
+                dataplane={vm.resolved_dataplane}
+                cragKernelVersion={vm.resolved_crag_kernel_version}
+                schedule={<VmTestSchedule key={vm.id} vm={vm} {...test} />}
+              />
+            </Suspense>
           ) : null}
           {perms.admin ? (
             <>
@@ -742,24 +786,28 @@ export function VmDetailBody({
               ) : null}
               <TabsContent value='seed' className='pt-4'>
                 {seed.data ? (
-                  <SeedPolicyCard
-                    key={id}
-                    seed={seed.data}
-                    slot={seedSlot}
-                    telemetry={kernel?.telemetry}
-                    cragTelemetry={cragTelemetry}
-                    saving={saveSeed.isPending}
-                    readError={seed.isError ? seed.error.message : null}
-                    debug={seedDebug}
-                    onDebug={setSeedDebug}
-                    uploadLog={seedUploadLog.data}
-                    uploadLoading={seedUploadLog.isPending && seedDebug}
-                    uploadError={
-                      seedUploadLog.isError ? seedUploadLog.error.message : null
-                    }
-                    proxyTimezone={proxy.geo?.timezone || ''}
-                    onSave={(next) => saveSeed.mutateAsync(next)}
-                  />
+                  <Suspense fallback={<p role='status'>正在加载种子策略…</p>}>
+                    <SeedPolicyCard
+                      key={id}
+                      seed={seed.data}
+                      slot={seedSlot}
+                      telemetry={kernel?.telemetry}
+                      cragTelemetry={cragTelemetry}
+                      saving={saveSeed.isPending}
+                      readError={seed.isError ? seed.error.message : null}
+                      debug={seedDebug}
+                      onDebug={setSeedDebug}
+                      uploadLog={seedUploadLog.data}
+                      uploadLoading={seedUploadLog.isPending && seedDebug}
+                      uploadError={
+                        seedUploadLog.isError
+                          ? seedUploadLog.error.message
+                          : null
+                      }
+                      proxyTimezone={proxy.geo?.timezone || ''}
+                      onSave={(next) => saveSeed.mutateAsync(next)}
+                    />
+                  </Suspense>
                 ) : (
                   <p className='text-sm text-muted-foreground'>
                     {seed.isError ? '种子策略读取失败' : '读取种子策略…'}

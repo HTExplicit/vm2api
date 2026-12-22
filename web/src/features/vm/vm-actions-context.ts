@@ -7,7 +7,7 @@ export type VmActions = {
   openDetail: (vm: Vm) => void
   openTest: (vm: Vm) => void
   openStats: (vm: Vm) => void
-  openReauth: (vm: Vm) => void
+  openReauth: (vm: Vm, trigger?: HTMLElement | null) => void
   openRecovery: (vm: Vm) => void
   openProxy?: (vm: Vm) => void
   openPackage?: (vm: Vm) => void
@@ -15,7 +15,7 @@ export type VmActions = {
   probeGeminiUsage?: (vm: Vm) => void
   pullModels?: (vm: Vm) => void
   downloadGeminiJson?: (vm: Vm) => void
-  disableGemini?: (vm: Vm) => void
+  disableGemini?: (vm: Vm, trigger?: HTMLElement | null) => void
   enableGemini?: (vm: Vm) => void
   recover: (vm: Vm, trigger?: HTMLElement | null) => void
   /** 正在刷新令牌 / 恢复状态的槽位 id，用于禁用重复点击。 */

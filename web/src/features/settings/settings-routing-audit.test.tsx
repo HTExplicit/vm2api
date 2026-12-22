@@ -1183,6 +1183,14 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
         team: 0,
         enterprise: 0,
       },
+      hourly_tier_limits: {
+        default: 0,
+        pro: 0,
+        max_5x: 0,
+        max_20x: 0,
+        team: 0,
+        enterprise: 0,
+      },
     })
     expect(
       normalizeDailySessionGate({
@@ -1193,6 +1201,7 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
           max_5x: -10,
           max_20x: DAILY_SESSION_LIMIT_MAX + 500,
         },
+        hourly_tier_limits: { pro: 5, max_5x: -1 },
       })
     ).toEqual({
       enabled: true,
@@ -1202,6 +1211,14 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
         pro: 25,
         max_5x: 0,
         max_20x: DAILY_SESSION_LIMIT_MAX,
+        team: 0,
+        enterprise: 0,
+      },
+      hourly_tier_limits: {
+        default: 0,
+        pro: 5,
+        max_5x: 0,
+        max_20x: 0,
         team: 0,
         enterprise: 0,
       },
@@ -1322,6 +1339,7 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
           enabled: true,
           reset_timezone: 'asia/shanghai',
           tier_limits: { pro: 20, max_5x: 50 },
+          hourly_tier_limits: { pro: 4 },
         },
       },
     }
@@ -1335,6 +1353,14 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
         default: 0,
         pro: 20,
         max_5x: 50,
+        max_20x: 0,
+        team: 0,
+        enterprise: 0,
+      },
+      hourly_tier_limits: {
+        default: 0,
+        pro: 4,
+        max_5x: 0,
         max_20x: 0,
         team: 0,
         enterprise: 0,
@@ -1354,6 +1380,19 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
         tier_limits: { pro: 20, max_5x: 50, max_20x: 100 },
       })
     ).toBe('Pro 20 · Max 5x 50 · Max 20x 100 · Asia/Shanghai')
+    expect(
+      formatDailySessionGateSummary({
+        enabled: true,
+        reset_timezone: 'UTC',
+        tier_limits: { pro: 20 },
+        hourly_tier_limits: { pro: 3, max_5x: 5 },
+      })
+    ).toBe('Pro 20/日 3/时 · Max 5x 5/时 · UTC')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { hourly_tier_limits: { pro: 1.5 } },
+      })
+    ).toContain('每小时新会话上限')
 
     const htmlOff = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>

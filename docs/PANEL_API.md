@@ -584,7 +584,7 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 
 `GET /jev-usage` 保留 `total` / `today` 汇总、`rows` 和游标分页，新增 `keys[]`：`number`、`masked_key`（长 key 仅前四后四位）、`key_fingerprint`、`retired`、`requests`、`successful`、`estimated_cost_nano_usd`、`unknown_cost_requests`、`status`、`last_request_at`、`last_http_status`。只列当前配置的 key，不回完整 key 或地址；逐 key 按保留明细汇总（`detail_retention_days: 30`），不同于 `total` 的生命周期累计。`status` 为 `normal` / `insufficient_balance` / `auth_error` / `rate_limited` / `request_error` / `paused` / `unrequested`。费用是本系统调用估算，不是账号余额或官方账单。
 
-账号范围（`account_platform_plans[]`、`account_ids[]`，都可为空）把关卡收窄到部分槽位。每一项是 `平台:套餐`，例如 `claude:max`、`gpt:plus`、`gpt:business`；`none` 是没标注套餐。Claude 的 Max/Pro 与虚拟机列表相同（usage 里有 Fable 就是 Max，盖过落盘的 Pro）。指定账号收槽位 id、邮箱或名称，和勾选取并集，全空 = 所有账号都进关卡。所有公网推理入口已统一在选槽前基于候选账号做静态范围预判，不再等待具体槽位（`count_tokens` 亦在本地估算短路前完成前置风控拦截，不再选槽）；一旦配置了账号范围，候选槽位均不命中范围的请求直接跳过关卡。没有范围时 GPT 看 `openai_platform_enabled`（默认关），Google / Gemini 看 `google_platform_enabled`（默认关）。`GET` / `PUT` 都回 `account_scope.account_platform_plan_options`（带当前槽位数）和槽位清单（每条有 `scope_key`）。旧的 `account_types` 不再参与判断；只写过 `account_plan_types`、还没有 `account_platform_plans` 的配置会收成对应的 GPT 套餐（`none` 同时包含两边的未标注）。
+账号范围（`account_platform_plans[]`、`account_ids[]`，都可为空）把关卡收窄到部分槽位。每一项是 `平台:套餐`，例如 `claude:max`、`gpt:plus`、`gpt:business`；`none` 是没标注套餐。Claude 的 Max/Pro 与虚拟机列表相同（usage 里有 Fable 就是 Max，盖过落盘的 Pro）。指定账号收槽位 id、邮箱或名称，和勾选取并集，也可写 `google:ultra` 或 `claude:all` / `gpt:all` / `google:all`；指定账号另收账号 id，不区分大小写。全空 = 只有 Anthropic（Claude）账号进关卡，OpenAI 看 `openai_platform_enabled`（默认关），Google / Gemini 看 `google_platform_enabled`（默认关），第三方 API 渠道只能指定账号。范围按调度器实际选中的账号判定，对封禁、拒答缓存、硬规则和 JEV 全部生效，范围外不拦截也不写回。`GET` / `PUT` 都回 `account_scope.account_platform_plan_options`（带当前槽位数）和槽位清单（每条有 `scope_key`）。旧的 `account_types` 不再参与判断；只写过 `account_plan_types`、还没有 `account_platform_plans` 的配置会收成对应的 GPT 套餐（`none` 同时包含两边的未标注）。
 
 
 ## 密钥 / 日志
@@ -888,7 +888,7 @@ API 主日志计费身份仍为上游 key ID，`vm_id` 为空；主日志及 `re
 
 ## 账号生命周期与死亡槽自动关机
 
-支持按平台、槽位、状态、死因、时间范围与关键词检索活跃与历史凭证台账及事件流水；`user` 角色在 SQL 层按 `owner_user_id` 严格隔离，槽位删除后历史台账与事件仍可查询。
+支持按平台、槽位、状态、死因、时间范围与关键词检索活跃与历史凭证台账及事件流水。`user` 只能查询当前仍归自己所有的 VM 或 Gemini 环境中、记录属主也为本人的数据。槽位收回、转配或删除后，原租户的台账、详情、流水和汇总均排除该槽位。历史记录仍由 `admin` 和 `super` 查询。
 
 | 方法 | 路径 | 权限 | 说明 |
 |------|------|------|------|

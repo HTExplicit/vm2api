@@ -27,7 +27,7 @@ async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and_internal_f
 #[cfg(unix)]
 #[tokio::test]
 async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_redaction_e2e() {
-    e2e_gateway::dataplane_and_waves::wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_redaction_e2e().await;
+    Box::pin(e2e_gateway::dataplane_and_waves::wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_redaction_e2e()).await;
 }
 
 #[tokio::test]
@@ -44,6 +44,12 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
 #[tokio::test]
 async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_raw_sse_e2e() {
     e2e_gateway::closures_and_acl::mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_raw_sse_e2e().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn migrated_cluster_node_without_a_live_link_is_offline() {
+    e2e_gateway::closures_and_acl::migrated_cluster_node_without_a_live_link_is_offline().await;
 }
 
 #[cfg(unix)]

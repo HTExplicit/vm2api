@@ -3,10 +3,10 @@ use super::agent_sessions_billing::{
     build_agent_session_body_stream,
 };
 use super::{
-    GatewayHttpState, acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
-    body_read_error_response, current_time_ms, extract_client_ip, extract_device_id,
-    is_model_allowed_by_key, localized_error_response, rendered_to_axum_response,
-    resolve_origin_pool_id, resolve_request_id, stamp_dataplane_response,
+    GatewayHttpState, IngressIdentity, acquire_key_and_user_conc_or_429,
+    authenticate_and_check_quota, body_read_error_response, current_time_ms, extract_client_ip,
+    extract_device_id, is_model_allowed_by_key, localized_error_response,
+    rendered_to_axum_response, resolve_origin_pool_id,
 };
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
@@ -35,12 +35,12 @@ use tracing::warn;
 
 pub(super) async fn handle_agent_sessions_http(
     state: &GatewayHttpState,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
-    let req_id = resolve_request_id(req.headers());
-    let resp = handle_agent_sessions_http_inner(state, req_id.clone(), req, inflight).await;
-    stamp_dataplane_response(resp, Some(WireProtocol::Anthropic), req_id.as_str()).await
+    let ingress = IngressIdentity::new(req.headers_mut());
+    let resp = handle_agent_sessions_http_inner(state, ingress.id.clone(), req, inflight).await;
+    ingress.finish(resp, WireProtocol::Anthropic).await
 }
 
 async fn handle_agent_sessions_http_inner(
@@ -67,7 +67,7 @@ async fn handle_agent_sessions_http_inner(
     let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
         Err(e) => {
-            return body_read_error_response(proto, e);
+            return body_read_error_response(proto, e, body_limit);
         }
     };
     let plain_bytes =
@@ -380,6 +380,7 @@ async fn handle_agent_sessions_http_inner(
             origin_pool_id: origin_pool_id.clone(),
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
                 default_pool_id: default_pool_id.clone(),
@@ -394,6 +395,7 @@ async fn handle_agent_sessions_http_inner(
             protocol: CompactString::const_new("anthropic.agent_sessions"),
             machine_id: extract_device_id(&parts.headers, None),
             session_id: CompactString::from(kernel_session_id.as_str()),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("agent_sessions")),
             parent_session_id: parent_session_id.clone(),

@@ -3,9 +3,10 @@ import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { CodexCreditSummary } from './codex-credit-summary'
-import { ClaudeQuotaObservations, VmQuotaActions, VmUsageWindows } from './usage-windows'
+import { ClaudeQuotaObservations, VmCostLedger, VmUsageWindows } from './usage-windows'
 import { vmWindows } from './vm-rack-model'
 import { windowTiming } from './window-timing'
+import { GeminiQuotaActions } from './gemini-quota-actions'
 
 function render(
   five: number | null,
@@ -391,6 +392,28 @@ describe('window timing from measured quota and reset', () => {
       fullInMs: null,
     })
   })
+
+  it('omits the empty 5H row for weekly-only Codex accounts', () => {
+    const html = render(null, 28)
+    expect(html).toContain('7D')
+    expect(html).toContain('28%')
+    expect(html).not.toContain('5H')
+    const weekly = {
+      id: 'weekly',
+      platform: 'openai',
+      utilization_7d: 0.28,
+    } as Vm
+    expect(renderToStaticMarkup(<VmCostLedger vm={weekly} />)).not.toContain(
+      '5H'
+    )
+    expect(
+      renderToStaticMarkup(
+        <VmCostLedger vm={{ ...weekly, window_5h_cost: 2 }} />
+      )
+    ).toContain('5H')
+    expect(html).not.toContain('未探测')
+    expect(html).not.toContain('>—<')
+  })
 })
 
 describe('GeminiQuotaActions', () => {
@@ -402,7 +425,7 @@ describe('GeminiQuotaActions', () => {
     ) =>
       renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <VmQuotaActions
+          <GeminiQuotaActions
             vm={
               {
                 id: 'gem-1',
@@ -425,7 +448,6 @@ describe('GeminiQuotaActions', () => {
                 },
               } as Vm
             }
-            now={0}
           />
         </QueryClientProvider>
       )

@@ -1,7 +1,7 @@
 import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { codexQuotaDisplayVm, hasCustomCodexWindows } from '@/lib/codex-quota-display'
+import { codexQuotaDisplayVm } from '@/lib/codex-quota-display'
 import { expiresAtToMs } from '@/lib/fable-status'
 import { pct } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
@@ -25,7 +25,15 @@ import { fableRow } from '@/features/vm/usage-meter'
  * 受限（会话占位已满 / 429 / 额度触线 / 冷却 / 熔断 / 休息时段）保留在「可用」内自动沉底，不拆独立区。
  */
 export type VmZone = PoolAvailabilityState
-export type VmZoneFilter = VmZone | 'all'
+
+/** 看板按三态计数：「可用」再分出受限。 */
+export const VM_STATES = {
+  normal: { label: '正常', tone: 'ok' },
+  restricted: { label: '受限', tone: 'warn' },
+  unavailable: { label: '不可用', tone: 'bad' },
+} as const
+export type VmListState = keyof typeof VM_STATES
+export type VmZoneFilter = VmZone | VmListState | 'all'
 
 type ZoneDef = {
   key: VmZone
@@ -55,6 +63,15 @@ export const ZONES: readonly ZoneDef[] = [
 
 export function zoneOf(vm: Vm): VmZone {
   return availabilityStateOf(vm)
+}
+
+export function vmListState(vm: Vm): VmListState {
+  if (zoneOf(vm) === 'unavailable') return 'unavailable'
+  return isRestrictedSchedule(vm) ? 'restricted' : 'normal'
+}
+
+export function matchesZone(vm: Vm, filter: VmZoneFilter): boolean {
+  return filter === 'all' || zoneOf(vm) === filter || vmListState(vm) === filter
 }
 
 export function emptyZoneCounts(): Record<VmZone, number> {
@@ -93,11 +110,68 @@ function clampCodexPercent(value: unknown): number | null {
   return Math.max(0, Math.min(100, n))
 }
 
+function hasFiniteNumber(value: unknown): boolean {
+  if (value == null || value === '') return false
+  return Number.isFinite(Number(value))
+}
+
+function hasResetValue(value: unknown): boolean {
+  if (value == null) return false
+  if (typeof value === 'string') return value.trim().length > 0
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0
+  return Boolean(value)
+}
+
+function hasCodexStandardWindowData(vm: Vm, key: '5h' | '7d'): boolean {
+  const rows = vm.codex_usage?.windows
+  const row = Array.isArray(rows) ? rows.find((w) => w?.id === key) : undefined
+  const ratio =
+    vm.codex_usage?.quota?.[`utilization_${key}`] ?? vm[`utilization_${key}`]
+  const reset =
+    row?.reset_at ??
+    vm.codex_usage?.quota?.[`reset_${key}`] ??
+    vm[`reset_${key}`]
+  return (
+    clampCodexPercent(row?.used_percent) != null ||
+    hasFiniteNumber(ratio) ||
+    hasResetValue(reset) ||
+    hasFiniteNumber(row?.reset_after_seconds)
+  )
+}
+
+export type CodexWindowMode = 'custom' | 'weekly_only' | 'standard'
+
+/** 仅有 5H 或尚无读数时，列表保留两格，但分区摘要不能据此确认双窗口。 */
+export function codexWindowEvidence(vm: Vm): CodexWindowMode | 'unconfirmed' {
+  const rows = vm.codex_usage?.windows
+  if (
+    Array.isArray(rows) &&
+    rows.some((w) => w?.id && w.id !== '5h' && w.id !== '7d')
+  ) {
+    return 'custom'
+  }
+  if (!hasCodexStandardWindowData(vm, '7d')) return 'unconfirmed'
+  return hasCodexStandardWindowData(vm, '5h') ? 'standard' : 'weekly_only'
+}
+
+/**
+ * 判定 Codex 槽位的窗口展示形态（各列表、详情、额度面板共用）：
+ * - `'custom'`：含非 5h/7d 的自定义周期（如 24h），按实际窗口展示；
+ * - `'weekly_only'`：仅探测到 7d 有数据、5h 无数据（如 pro/prolite 单周号），只展示 7d；
+ * - `'standard'`：双窗口（5h + 7d）、仅 5h 有数据，或 5h/7d 均未探测的新账号，保持 5h + 7d 两格。
+ */
+export function codexWindowMode(vm: Vm): CodexWindowMode {
+  if (!isCodexVm(vm)) return 'standard'
+  const evidence = codexWindowEvidence(vm)
+  return evidence === 'unconfirmed' ? 'standard' : evidence
+}
+
 /** 5H → 7D → Fable；Codex 若含非 5h/7d 实际周期（如 24h）则按实际窗口展示；Gemini API Key 无订阅窗口。 */
 export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
   if (vm.gemini?.auth_method === 'api_key') return []
   const display = codexQuotaDisplayVm(vm)
   const codex = isCodexVm(vm) ? display.codex_usage : undefined
+  const mode = codexWindowMode(display)
   const read = (w: WindowReadout): WindowReadout => {
     const reset = expiresAtToMs(w.reset)
     if (w.pct != null && reset > 0 && reset <= now) {
@@ -105,8 +179,10 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
     }
     return w
   }
-  if (hasCustomCodexWindows(codex?.windows)) {
-    return (codex?.windows || []).map((w) => {
+  if (mode === 'custom') {
+    const rows = codex?.windows ?? []
+    const distinct = new Map(rows.map((row) => [row.id || row.label, row]))
+    return Array.from(distinct.values(), (w) => {
       const id = String(w.id || w.label || 'window')
       return read({
         key: id,
@@ -120,7 +196,9 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
       })
     })
   }
-  const windows = (['5h', '7d'] as const).map((key) => {
+  const standardKeys: readonly ('5h' | '7d')[] =
+    mode === 'weekly_only' ? ['7d'] : ['5h', '7d']
+  const windows = standardKeys.map((key) => {
     const row = codex?.windows?.find((w) => w.id === key)
     const ratio =
       codex?.quota?.[`utilization_${key}`] ?? display[`utilization_${key}`]
@@ -197,7 +275,7 @@ export type Rack = {
 export function buildRacks(vms: Vm[], filter: VmZoneFilter = 'all'): Rack[] {
   const byNode = new Map<string | null, Vm[]>()
   for (const vm of vms) {
-    if (filter !== 'all' && zoneOf(vm) !== filter) continue
+    if (!matchesZone(vm, filter)) continue
     const id = vm.node_id || null
     const list = byNode.get(id)
     if (list) list.push(vm)

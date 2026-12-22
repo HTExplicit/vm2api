@@ -42,6 +42,7 @@ export function cragV2Arch({
   platform = process.platform,
   dockerDefaultPlatform = process.env.DOCKER_DEFAULT_PLATFORM,
 } = {}) {
+  if (platform === 'linux') return normalizeCragArch(arch)
   const slotArch = dockerPlatformArch(dockerDefaultPlatform, platform)
   if (slotArch) return slotArch
   return normalizeCragArch(arch)
@@ -252,6 +253,11 @@ export function verifyCragV2Tree(
   if (!['amd64', 'arm64'].includes(manifest.arch) || manifest.arch !== targetArch) {
     return packageError('crag_v2_arch_mismatch', `arch ${manifest.arch} does not match ${targetArch}`)
   }
+  const v6 = manifest.kernel_generation === 6 || /^6\./.test(manifest.software_version)
+  if (targetArch === 'arm64' && v6 &&
+      (manifest.target !== 'aarch64-unknown-linux-gnu' || manifest.elf?.machine !== 183 || manifest.officialClaude?.elf?.machine !== 183)) {
+    return packageError('crag_v2_arch_mismatch', 'CRAG 6 requires Linux ARM64 binaries')
+  }
   if (manifest.encrypted !== true || manifest.runtime !== 'native' || manifest.entrypoint !== CRAG_V2_ENTRY) {
     return invalidManifest('requires runtime=native and entrypoint=crag-v2')
   }
@@ -266,6 +272,7 @@ export function verifyCragV2Tree(
     return invalidManifest('manifest officialClaude path is missing or invalid')
   }
   const official = manifest.officialClaude
+  if ((v6 || targetArch === 'arm64') && !official) return invalidManifest('Missing signed officialClaude')
   const unbundledOfficial = official?.bundled === false
   if (unbundledOfficial && !allowUnbundledStore) {
     return invalidManifest('encrypted package authorization is invalid')
@@ -384,11 +391,11 @@ export function verifyCragV2Tree(
       }
       const digest = unbundledOfficial ? official.sha256 : manifest.sha256[claude.path]
       const signed = official.signature !== undefined
-      const needsDigest = unbundledOfficial || official.sha256 !== undefined || (official.bundled === true && signed)
+      const needsDigest = v6 || targetArch === 'arm64' || official.bundled === true || unbundledOfficial || official.sha256 !== undefined || signed
       if (needsDigest && (!isSha256Hex(official.sha256) || official.sha256 !== digest)) {
         throw new Error('official_claude_sha256')
       }
-      if (unbundledOfficial || signed) {
+      if (needsDigest) {
         const signedOfficial = {
           product: 'crag-v2',
           arch: manifest.arch,

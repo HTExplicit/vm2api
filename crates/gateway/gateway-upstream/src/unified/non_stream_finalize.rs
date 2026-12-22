@@ -168,7 +168,8 @@ pub(super) struct NativeAnthropicFinalizeArgs<'a> {
     pub(super) upstream_model: &'a str,
     pub(super) target_channel: TargetChannel,
     pub(super) is_official_aux: bool,
-    pub(super) is_auto_mode_classifier: bool,
+    /// Platform of the serving account when a refusal may be written back, else `None`.
+    pub(super) risk_platform: Option<&'static str>,
     pub(super) attempt_outbound_epoch: &'a str,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
     pub(super) effective_client_session_id: &'a Option<String>,
@@ -198,6 +199,7 @@ pub(super) struct NativeAnthropicFinalizeArgs<'a> {
 }
 
 pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
+    pub(super) response_metadata: super::session_stores::ResponseMetadata,
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) parsed_inbound: &'a ParsedInbound,
     pub(super) inbound_body_json: &'a Value,
@@ -211,7 +213,8 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) is_official_aux: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) is_gemini_compact: bool,
-    pub(super) is_auto_mode_classifier: bool,
+    /// Platform of the serving account when a refusal may be written back, else `None`.
+    pub(super) risk_platform: Option<&'static str>,
     pub(super) session_id: &'a CompactString,
     pub(super) attempt_outbound_epoch: &'a str,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
@@ -232,7 +235,9 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) session_acp: &'a Option<GeminiSessionAcp>,
     pub(super) attempt_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
     pub(super) attempt_continuation_call_ids: &'a [String],
+    pub(super) trailing_tool_result_count: usize,
     pub(super) has_trailing_tool_results: bool,
+    pub(super) attempt_base_gemini_conv_id: Option<&'a str>,
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
     pub(super) jev_state: &'a Option<String>,
@@ -242,6 +247,7 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) inflight_token: &'a Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) attempt_outbound_capture: Option<DebugOutboundCapture>,
+    pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
 }
 
 impl FailoverRunner {
@@ -261,7 +267,7 @@ impl FailoverRunner {
             upstream_model,
             target_channel,
             is_official_aux,
-            is_auto_mode_classifier,
+            risk_platform,
             attempt_outbound_epoch,
             effective_pre_session_id,
             effective_client_session_id,
@@ -302,7 +308,9 @@ impl FailoverRunner {
                 );
             }
         }
-        if native.stop_reason == FlatStopReason::Refusal && !is_auto_mode_classifier {
+        if let Some(risk_platform) =
+            risk_platform.filter(|_| native.stop_reason == FlatStopReason::Refusal)
+        {
             let risk_principal = RiskPrincipal::for_api_key(
                 &ctx.api_key,
                 resolve_risk_session_id(
@@ -330,7 +338,6 @@ impl FailoverRunner {
                     None,
                     String::new(),
                     Some(refusal_marker),
-                    is_auto_mode_classifier,
                     deadline,
                     inflight_token.clone(),
                 )
@@ -347,7 +354,7 @@ impl FailoverRunner {
                     String::new(),
                     Some(refusal_marker),
                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
-                    is_auto_mode_classifier,
+                    risk_platform,
                     deadline,
                     inflight_token.clone(),
                 )
@@ -424,6 +431,7 @@ impl FailoverRunner {
         });
         cancel_state.mark_finalized();
         self.record_unified_usage_and_billing(
+            cancel_state.billing_store(self.auth_store()),
             ctx,
             parsed_inbound.raw_json(),
             &facts.requested_model,
@@ -466,6 +474,7 @@ impl FailoverRunner {
                 outbound_capture: attempt_outbound_capture,
                 response_capture,
                 intercept: intercept.clone(),
+                codex_degradation: None,
             },
         )
         .await;
@@ -482,6 +491,7 @@ impl FailoverRunner {
         args: CollectedNonStreamFinalizeArgs<'_>,
     ) -> Result<RenderedClientResponse, GatewayError> {
         let CollectedNonStreamFinalizeArgs {
+            response_metadata,
             ctx,
             parsed_inbound,
             inbound_body_json,
@@ -495,7 +505,7 @@ impl FailoverRunner {
             is_official_aux,
             is_ephemeral_probe,
             is_gemini_compact,
-            is_auto_mode_classifier,
+            risk_platform,
             session_id,
             attempt_outbound_epoch,
             effective_pre_session_id,
@@ -516,7 +526,9 @@ impl FailoverRunner {
             session_acp,
             attempt_continuation_binding,
             attempt_continuation_call_ids,
+            trailing_tool_result_count,
             has_trailing_tool_results,
+            attempt_base_gemini_conv_id,
             effective_cache_ttl,
             effective_fast_mode,
             jev_state,
@@ -526,6 +538,7 @@ impl FailoverRunner {
             inflight_token,
             log_cfg,
             attempt_outbound_capture,
+            codex_degraded_cell,
         } = args;
         if !is_official_aux
             && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
@@ -555,7 +568,7 @@ impl FailoverRunner {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&namespaced_tools, &collected);
-            self.previous_responses().record_turn(
+            self.previous_responses().record_turn_with_metadata(
                 gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
                 response_history_directives(shared_flat),
                 full_items,
@@ -563,11 +576,14 @@ impl FailoverRunner {
                 full_custom_ids,
                 custom_tool_names.clone(),
                 full_namespaced_tools,
-                effective_pre_session_id.clone(),
+                response_metadata,
+                shared_flat.passthrough.previous_response_id.is_none(),
             );
         }
 
-        if collected.stop_reason == FlatStopReason::Refusal && !is_auto_mode_classifier {
+        if let Some(risk_platform) =
+            risk_platform.filter(|_| collected.stop_reason == FlatStopReason::Refusal)
+        {
             let risk_principal = RiskPrincipal::for_api_key(
                 &ctx.api_key,
                 resolve_risk_session_id(
@@ -599,7 +615,6 @@ impl FailoverRunner {
                     None,
                     String::new(),
                     Some(refusal_marker),
-                    is_auto_mode_classifier,
                     deadline,
                     inflight_token.clone(),
                 )
@@ -616,7 +631,7 @@ impl FailoverRunner {
                     String::new(),
                     Some(refusal_marker),
                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
-                    is_auto_mode_classifier,
+                    risk_platform,
                     deadline,
                     inflight_token.clone(),
                 )
@@ -699,6 +714,19 @@ impl FailoverRunner {
                     slot_ctx.persona_preset.as_deref(),
                     session_acp.clone(),
                 );
+                if let Some(base_cid) = attempt_base_gemini_conv_id {
+                    self.gemini_conversation_lineage().record_settled_turn(
+                        slot_ctx.account_id.as_str(),
+                        base_cid,
+                        cid,
+                        &shared_flat.items,
+                        &collected.blocks,
+                        decoder.gemini_observed_tool_calls(),
+                        decoder
+                            .gemini_provider_result_meta()
+                            .is_some_and(|m| m.awaiting_tool_results),
+                    );
+                }
             }
         }
         let gemini_log_action = finalize_gemini_tool_continuation(
@@ -711,6 +739,7 @@ impl FailoverRunner {
             effective_outbound_session_id.as_deref(),
             attempt_continuation_binding.as_ref(),
             attempt_continuation_call_ids,
+            trailing_tool_result_count,
             has_trailing_tool_results,
             decoder.gemini_provider_result_meta(),
             decoder.gemini_observed_tool_calls(),
@@ -718,6 +747,9 @@ impl FailoverRunner {
         );
         match gemini_log_action {
             GeminiTurnLogAction::Normal => {
+                let codex_degradation = codex_degraded_cell
+                    .as_ref()
+                    .and_then(|cell| cell.finalize_once());
                 let response_capture = log_cfg.is_debug().then(|| {
                     DebugResponseCapture::from_bytes(
                         rendered.status.as_u16(),
@@ -728,6 +760,7 @@ impl FailoverRunner {
                 });
                 cancel_state.mark_finalized();
                 self.record_unified_usage_and_billing(
+                    cancel_state.billing_store(self.auth_store()),
                     ctx,
                     parsed_inbound.raw_json(),
                     &facts.requested_model,
@@ -776,6 +809,7 @@ impl FailoverRunner {
                         outbound_capture: attempt_outbound_capture,
                         response_capture,
                         intercept: intercept.clone(),
+                        codex_degradation,
                     },
                 )
                 .await;

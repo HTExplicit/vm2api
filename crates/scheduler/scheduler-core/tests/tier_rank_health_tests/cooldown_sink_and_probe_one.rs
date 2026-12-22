@@ -514,6 +514,7 @@ pub(super) async fn all_cooled_probe_one_allows_single_soonest_probe_and_recover
         active_sticky_bindings: vec![],
         active_penalties: vec![
             NodePenaltyDto {
+                codex_grant: Default::default(),
                 node_key: CompactString::const_new("claude_vm:slow"),
                 node_type: NodeType::ClaudeVm,
                 node_id: CompactString::const_new("slow"),
@@ -525,6 +526,7 @@ pub(super) async fn all_cooled_probe_one_allows_single_soonest_probe_and_recover
                 updated_at_ms: now,
             },
             NodePenaltyDto {
+                codex_grant: Default::default(),
                 node_key: CompactString::const_new("claude_vm:soon"),
                 node_type: NodeType::ClaudeVm,
                 node_id: CompactString::const_new("soon"),
@@ -669,6 +671,7 @@ pub(super) async fn probe_one_failure_does_not_amplify_backoff_ladder() {
         },
         active_sticky_bindings: vec![],
         active_penalties: vec![NodePenaltyDto {
+            codex_grant: Default::default(),
             node_key: CompactString::const_new("claude_vm:n1"),
             node_type: NodeType::ClaudeVm,
             node_id: CompactString::const_new("n1"),
@@ -1529,6 +1532,7 @@ pub(super) async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committe
         protocol: CompactString::const_new("google"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
@@ -1849,6 +1853,7 @@ pub(super) async fn probe_one_throttles_serial_retries_within_1s_and_allows_afte
         active_sticky_bindings: vec![],
         active_penalties: vec![
             NodePenaltyDto {
+                codex_grant: Default::default(),
                 node_key: CompactString::const_new("claude_vm:soon"),
                 node_type: NodeType::ClaudeVm,
                 node_id: CompactString::const_new("soon"),
@@ -1860,6 +1865,7 @@ pub(super) async fn probe_one_throttles_serial_retries_within_1s_and_allows_afte
                 updated_at_ms: now,
             },
             NodePenaltyDto {
+                codex_grant: Default::default(),
                 node_key: CompactString::const_new("claude_vm:slow"),
                 node_type: NodeType::ClaudeVm,
                 node_id: CompactString::const_new("slow"),
@@ -2016,6 +2022,7 @@ pub(super) async fn probe_one_switch_within_all_cooled_pool_is_throttled_within_
         active_sticky_bindings: vec![],
         active_penalties: vec![
             NodePenaltyDto {
+                codex_grant: Default::default(),
                 node_key: CompactString::const_new("claude_vm:n1"),
                 node_type: NodeType::ClaudeVm,
                 node_id: CompactString::const_new("n1"),
@@ -2027,6 +2034,7 @@ pub(super) async fn probe_one_switch_within_all_cooled_pool_is_throttled_within_
                 updated_at_ms: now,
             },
             NodePenaltyDto {
+                codex_grant: Default::default(),
                 node_key: CompactString::const_new("claude_vm:n2"),
                 node_type: NodeType::ClaudeVm,
                 node_id: CompactString::const_new("n2"),

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
+  ForeignSessionMode,
   IntraTierStrategy,
   SchedulerPool,
   SessionOverflowPolicy,
@@ -73,6 +74,7 @@ import {
 import { TtlDurationInput } from './ttl-input'
 
 type StickySnapshot = {
+  foreignSession: ForeignSessionMode | null
   machineEnabled: boolean
   machineTtl: number
   sessionEnabled: boolean
@@ -99,6 +101,7 @@ function stickySnapshotFromPool(pool: SchedulerPool): StickySnapshot {
   return {
     machineEnabled: pool.machine_sticky_enabled,
     machineTtl: pool.machine_ttl_seconds,
+    foreignSession: pool.reject_foreign_session ?? null,
     sessionEnabled: pool.session_sticky_enabled,
     sessionTtl: pool.session_ttl_seconds,
     overflowPolicy: pool.session_overflow_policy,
@@ -155,6 +158,9 @@ export function PoolStickyTab({
     () => baseline.machineEnabled
   )
   const [machineTtl, setMachineTtl] = useState(() => baseline.machineTtl)
+  const [foreignSession, setForeignSession] = useState(
+    () => baseline.foreignSession
+  )
   const [sessionEnabled, setSessionEnabled] = useState(
     () => baseline.sessionEnabled
   )
@@ -205,6 +211,7 @@ export function PoolStickyTab({
   const dirty =
     machineEnabled !== baseline.machineEnabled ||
     machineTtl !== baseline.machineTtl ||
+    foreignSession !== baseline.foreignSession ||
     sessionEnabled !== baseline.sessionEnabled ||
     sessionTtl !== baseline.sessionTtl ||
     overflowPolicy !== baseline.overflowPolicy ||
@@ -237,6 +244,7 @@ export function PoolStickyTab({
     setMachineEnabled(next.machineEnabled)
     setMachineTtl(next.machineTtl)
     setSessionEnabled(next.sessionEnabled)
+    setForeignSession(next.foreignSession)
     setSessionTtl(next.sessionTtl)
     setOverflowPolicy(next.overflowPolicy)
     setBusyWaitMs(next.busyWaitMs)
@@ -286,6 +294,7 @@ export function PoolStickyTab({
       updateSchedulerPool(pool.id, {
         machine_sticky_enabled: submitted.machineEnabled,
         machine_ttl_seconds: submitted.machineTtl,
+        reject_foreign_session: submitted.foreignSession,
         session_sticky_enabled: submitted.sessionEnabled,
         session_ttl_seconds: submitted.sessionTtl,
         session_overflow_policy: submitted.overflowPolicy,
@@ -457,6 +466,35 @@ export function PoolStickyTab({
           </div>
         </div>
       </section>
+
+      {pool.provider_scope === 'anthropic' ||
+      pool.provider_scope === 'mixed' ? (
+        <section className='space-y-2 rounded-xl border bg-card p-4'>
+          <Label htmlFor='pool-foreign-session'>拒绝外来会话</Label>
+          <p className='text-xs text-muted-foreground'>
+            仅对 Claude 订阅账号生效。全局模式和记录保留期限可在「设置 → 账号池
+            → 辅助设置」调整。
+          </p>
+          <Select
+            value={foreignSession ?? 'inherit'}
+            onValueChange={(value) =>
+              setForeignSession(
+                value === 'inherit' ? null : (value as ForeignSessionMode)
+              )
+            }
+          >
+            <SelectTrigger id='pool-foreign-session'>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='inherit'>继承全局设置</SelectItem>
+              <SelectItem value='off'>关闭</SelectItem>
+              <SelectItem value='observe'>观察模式</SelectItem>
+              <SelectItem value='enforce'>强制执行</SelectItem>
+            </SelectContent>
+          </Select>
+        </section>
+      ) : null}
 
       {/* 场景 C 单机满载溢出策略（D2） */}
       <section className='space-y-3 rounded-xl border bg-card p-4'>
@@ -721,39 +759,35 @@ export function PoolStickyTab({
             />
           </div>
         </div>
-        {strategy === 'cache_first' || strategy === 'inherit' ? (
-          <div className='space-y-1.5 rounded-lg border bg-muted/20 p-3'>
-            <Label htmlFor='pool-idle-first-window' className='text-xs'>
-              无绑定会话空闲优先窗口 unbound_idle_first_window_seconds（0–86400
-              秒，留空跟随全局；仅在生效策略为 cache_first 时生效，未设全局时
-              Claude / Google / 混合池默认 300、其他池为 0；0 关闭）
-            </Label>
-            <div className='flex flex-wrap items-center gap-2'>
-              <Input
-                id='pool-idle-first-window'
-                type='number'
-                min={0}
-                max={86400}
-                step={60}
-                placeholder='留空跟随全局（Claude / Google / 混合池默认 300）'
-                value={idleFirstWindowInput}
-                onChange={(e) => setIdleFirstWindowInput(e.target.value)}
-                className='h-8 max-w-60 font-mono text-xs tabular-nums'
-              />
-              {idleFirstWindowInput !== '' ? (
-                <Button
-                  type='button'
-                  variant='ghost'
-                  size='sm'
-                  className='h-8 text-xs'
-                  onClick={() => setIdleFirstWindowInput('')}
-                >
-                  恢复跟随全局
-                </Button>
-              ) : null}
-            </div>
+        <div className='space-y-1.5 rounded-lg border bg-muted/20 p-3'>
+          <Label htmlFor='pool-idle-first-window' className='text-xs'>
+            会话空闲保留窗口（秒，0–86400，所有策略生效，0 关闭）
+          </Label>
+          <div className='flex flex-wrap items-center gap-2'>
+            <Input
+              id='pool-idle-first-window'
+              type='number'
+              min={0}
+              max={86400}
+              step={1}
+              placeholder='留空跟随全局（默认 300 秒）'
+              value={idleFirstWindowInput}
+              onChange={(e) => setIdleFirstWindowInput(e.target.value)}
+              className='h-8 max-w-60 font-mono text-xs tabular-nums'
+            />
+            {idleFirstWindowInput !== '' ? (
+              <Button
+                type='button'
+                variant='ghost'
+                size='sm'
+                className='h-8 text-xs'
+                onClick={() => setIdleFirstWindowInput('')}
+              >
+                恢复跟随全局
+              </Button>
+            ) : null}
           </div>
-        ) : null}
+        </div>
 
         <div className='space-y-2 border-t pt-3'>
           <div className='grid gap-3 sm:grid-cols-2'>
@@ -823,6 +857,7 @@ export function PoolStickyTab({
                 machineEnabled,
                 machineTtl,
                 sessionEnabled,
+                foreignSession,
                 sessionTtl,
                 overflowPolicy,
                 busyWaitMs:
