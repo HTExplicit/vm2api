@@ -71,6 +71,7 @@ import {
 } from './key-format'
 import { KeyLimitsDialog } from './key-limits-dialog'
 import type { KeyLimitsDraft } from './key-payload'
+import { canSetSpeed, speedLabel } from './key-speed'
 import { KeyRevealDialog, type RevealedKey } from './key-reveal-dialog'
 
 // 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载。
@@ -688,6 +689,11 @@ function KeyRow({
     <TableRow className={cn(keyIsDead(item) && 'bg-destructive/10')}>
       <TableCell>
         <div className='font-medium'>{item.name || 'default'}</div>
+        {canSetSpeed(item) && item.openai_speed_policy ? (
+          <span className='inline-flex rounded bg-secondary px-1.5 py-0.5 text-xs text-secondary-foreground'>
+            {speedLabel(item.openai_speed_policy)}
+          </span>
+        ) : null}
         <div className='text-xs text-muted-foreground'>
           {scopeText(item)}
           {' · '}

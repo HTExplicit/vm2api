@@ -230,6 +230,7 @@ pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("rate_multiplier", "double precision"),
     ("service_tier", "text"),
     ("upstream_service_tier", "text"),
+    ("openai_speed_trace", "text"),
     ("speed", "text"),
     ("long_context", "integer"),
     ("session_id", "text"),
@@ -2968,6 +2969,7 @@ pub(crate) async fn exec_usage_unnest_pg(
     let mut rate_multiplier = Vec::with_capacity(n);
     let mut service_tier = Vec::with_capacity(n);
     let mut upstream_service_tier = Vec::with_capacity(n);
+    let mut openai_speed_trace = Vec::with_capacity(n);
     let mut speed = Vec::with_capacity(n);
     let mut long_context = Vec::with_capacity(n);
     let mut session_id = Vec::with_capacity(n);
@@ -3065,6 +3067,7 @@ pub(crate) async fn exec_usage_unnest_pg(
         rate_multiplier.push(r.rate_multiplier);
         service_tier.push(strip_nul_opt(&r.service_tier));
         upstream_service_tier.push(strip_nul_opt(&r.upstream_service_tier));
+        openai_speed_trace.push(strip_nul_opt(&r.openai_speed_trace));
         speed.push(strip_nul_opt(&r.speed));
         long_context.push(r.long_context);
         session_id.push(strip_nul_opt(&r.session_id));
@@ -3150,6 +3153,7 @@ pub(crate) async fn exec_usage_unnest_pg(
         &rate_multiplier,
         &service_tier,
         &upstream_service_tier,
+        &openai_speed_trace,
         &speed,
         &long_context,
         &session_id,

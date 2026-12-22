@@ -1,6 +1,8 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
+import { speedLabel, speedPresets, canSetSpeed } from './key-speed'
 import {
+  keyDraft,
   keyLimitsPayload,
   parseModelList,
   type KeyLimitsDraft,
@@ -595,5 +597,29 @@ describe('API key limit payload', () => {
         ],
       })
     ).toThrow('新增账号需已配置 API key')
+  })
+})
+
+describe('OpenAI per-key speed selection', () => {
+  it('round-trips each preset and permits non-admin owners to edit their own keys', () => {
+    for (const { policy, label } of speedPresets) {
+      expect(speedLabel(policy)).toBe(label)
+      const row = { ...draft, category: 'oauth' as const, group_type: 'all' as const, openai_speed_policy: policy }
+      expect(keyLimitsPayload(row, 'create', { isAdmin: false }).openai_speed_policy).toEqual(policy)
+      const restored = keyDraft({ id: 'key-1', category: 'oauth', group_type: 'all', openai_speed_policy: policy }, false)
+      expect(restored.openai_speed_policy).toEqual(policy)
+    }
+  })
+  it('keeps API-only, image and unrelated keys out, and handles two independent values', () => {
+    for (const group_type of ['openai_apikey', 'gemini', 'anthropic']) {
+      expect(canSetSpeed({ group_type })).toBe(false)
+    }
+    expect(canSetSpeed({ category: 'api' })).toBe(false)
+    expect(canSetSpeed({ key_mode: 'image_only' })).toBe(false)
+    expect(canSetSpeed({ category: 'all', group_type: 'pool' })).toBe(true)
+    const custom = { fast_only: 'inherit', ultrafast_capable: 'fast' } as const
+    expect(speedPresets.some(p => p.label === speedLabel(custom))).toBe(false)
+    expect(keyLimitsPayload({ ...draft, category: 'oauth', group_type: 'all', openai_speed_policy: custom }, 'edit')
+      .openai_speed_policy).toEqual(custom)
   })
 })

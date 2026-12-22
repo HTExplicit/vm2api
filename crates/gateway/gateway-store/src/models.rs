@@ -1183,6 +1183,7 @@ pub struct UsageLogRow {
     pub rate_multiplier: Option<f64>,
     pub service_tier: Option<String>,
     pub upstream_service_tier: Option<String>,
+    pub openai_speed_trace: Option<String>,
     pub speed: Option<String>,
     pub long_context: Option<i32>,
     pub session_id: Option<String>,

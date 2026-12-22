@@ -373,11 +373,18 @@ impl FailoverRunner {
                 extra_billing.advisor_usage = adv;
             }
         }
-        let req_service_tier = parsed_inbound.raw_json_arc().and_then(|v| {
-            v.get("service_tier")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
+        let req_service_tier = diagnostics
+            .speed_trace
+            .as_ref()
+            .and_then(|trace| trace["sent"].as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                parsed_inbound.raw_json_arc().and_then(|v| {
+                    v.get("service_tier")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            });
         let eff_service_tier = native
             .service_tier
             .as_deref()
@@ -639,11 +646,18 @@ impl FailoverRunner {
             }
         }
 
-        let req_service_tier = parsed_inbound.raw_json_arc().and_then(|v| {
-            v.get("service_tier")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
+        let req_service_tier = diagnostics
+            .speed_trace
+            .as_ref()
+            .and_then(|trace| trace["sent"].as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                parsed_inbound.raw_json_arc().and_then(|v| {
+                    v.get("service_tier")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            });
         let eff_service_tier = up_service_tier
             .as_deref()
             .map(str::to_owned)

@@ -43,6 +43,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) codex_mapped_model: Option<String>,
     pub(super) image_rewrites: Vec<(String, String)>,
     pub(super) codex_responses: bool,
+    pub(super) codex_oauth: bool,
     pub(super) model_family: ModelFamily,
     pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
     pub(super) gap_client: Option<Arc<crate::google_ai_plan::GoogleAiPlanClient>>,
@@ -1407,6 +1408,9 @@ impl FailoverRunner {
                 panel_diagnostics,
                 codex_mapped_model,
                 image_rewrites,
+                codex_oauth: model_family == ModelFamily::Openai
+                    && !prefer_virtual_api_pool
+                    && key_cat != "api",
                 codex_responses: inbound_proto == WireProtocol::OpenAiResponses
                     && model_family == ModelFamily::Openai
                     && !prefer_virtual_api_pool

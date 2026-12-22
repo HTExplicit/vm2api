@@ -88,6 +88,7 @@ import {
   refreshCodexAccessToken,
 } from './codex-models.mjs'
 import { effortDenied, persistentCapability, persistentError } from './codex-persistent.mjs'
+import { keySpeedPlan, nativeTierSupport, speedChoices } from './codex-key-speed.mjs'
 import { sdkCodexBody } from './codex-sdk-persistent.mjs'
 import { nativePersistentModels, persistentGroup, slotPersistentCatalog, withPersistentCatalogs } from './codex-persistent-catalog.mjs'
 import { codexScopedSlots } from './codex-client-catalog.mjs'
@@ -1195,9 +1196,6 @@ export async function handleCodexProtocol({
   const reasoning = converted.reasoning
   const persistent = reasoning?.persistent === true
   if (reasoning?.requested) logBag.reasoning_effort = reasoning.requested
-  const speedTier = codexSpeedTier(converted.body.service_tier)
-  const serviceTier = speedTier || normalizeServiceTier(converted.body.service_tier)
-  const siwcOnly = ctx.siwcOnly || alias.siwcOnly || isAstraUltrafast(converted.body.model, speedTier)
   const requestedAlias = ctx.requestedSpeedAlias || (alias.kind === 'tier' ? ctx.body.model : null)
   const keyModels = effectivePoolAccess?.allowedModels?.length
     ? effectivePoolAccess.allowedModels
@@ -1252,6 +1250,22 @@ export async function handleCodexProtocol({
   ) {
     return rejectContinuation()
   }
+  const scopedSpeedSlots = () => codexScopedSlots(rt.inventoryVms ?? listVms(projectRoot), {
+    keyScope: preCheck.scope, ownerScope: preCheck.owner, poolAccess: effectivePoolAccess,
+    snapshot: rt.lastSnapshot, pin: preCheck.pin || responseOwner?.vmId,
+  })
+  const plan = await keySpeedPlan({
+    key: req.apiKeyRecord, model: converted.body.model, slots: scopedSpeedSlots, projectRoot, siwc,
+    version: codex.catalog_client_version,
+  })
+  const clientTier = normalizeServiceTier(converted.body.service_tier)
+  const originalTier = normalizeServiceTier(inbound?.service_tier) ?? clientTier
+  const speedTraceClient = ['priority', 'fast', 'ultrafast', 'auto', 'standard', 'default', 'flex'].includes(originalTier)
+    ? originalTier : null
+  let speedTier = plan?.target ?? codexSpeedTier(clientTier)
+  const serviceTier = speedTier || clientTier
+  const restrictedToSiwc = Boolean(ctx.siwcOnly || alias.siwcOnly)
+  const siwcOnly = restrictedToSiwc || isAstraUltrafast(converted.body.model, speedTier)
   const isToolContinuation = hasPreviousResponseId || hasTrailingToolResult(protocol, inbound || ctx.body)
   const input = Array.isArray(converted.body?.input) ? converted.body.input : []
   const isAudio = (part) => part?.type === 'input_audio' || part?.type === 'audio_url'
@@ -1361,22 +1375,20 @@ export async function handleCodexProtocol({
     ? createHash('sha256').update(JSON.stringify([
         projectRoot, req.apiKeyRecord?.id || req.apiKeyKind, preCheck.owner?.userId, resolvedOriginPoolId,
         baseAcquireParams.jevDowngradePoolId, preCheck.pin, callerSession || siwcCacheKey || resolvedAcquireSessionId,
-        converted.body.model, speedTier,
+        converted.body.model, plan ? 'key-policy' : speedTier,
       ])).digest('hex') : null
   const cachedGroup = groupKey && persistentSessions.get(groupKey)
   const inherited = req._kinResponsesWs?.persistentProfile
-  const sameModel = inherited && inherited.model === converted.body.model && inherited.tier === speedTier
+  const sameModel = inherited && inherited.model === converted.body.model && (plan || inherited.tier === speedTier)
   let groupId = retryRoute?.groupId || (sameModel && inherited.id) || (cachedGroup?.until > Date.now() ? cachedGroup.id : undefined)
   const persistentAdmission = async () => {
     const model = converted.body.model
-    const scoped = codexScopedSlots(rt.inventoryVms ?? listVms(projectRoot), {
-      keyScope: preCheck.scope, ownerScope: preCheck.owner, poolAccess: effectivePoolAccess,
-      snapshot: rt.lastSnapshot, pin: preCheck.pin,
-    }).filter((vm) => (!baseAcquireParams.siwcOnly || vm.codex_siwc?.enabled) &&
+    const scoped = scopedSpeedSlots().filter((vm) => (!baseAcquireParams.siwcOnly || vm.codex_siwc?.enabled) &&
       modelMatchesAllowlist(model, vm.allowed_models ?? vm.policy?.allowed_models))
     const ready = scoped.filter((vm) => isCodexSlotReady(vm) && !vm.unschedulable)
     const rows = await withPersistentCatalogs(ready, projectRoot, siwc, codex.catalog_client_version)
-    const matched = rows.filter((vm) => codexSlotAllowsModel(vm, model, speedTier))
+    const matched = rows.filter((vm) => codexSlotAllowsModel(vm, model, speedTier) &&
+      (!speedTier || vm.codex_siwc?.enabled || nativeTierSupport(vm.nativePersistentModels, model, speedTier) !== false))
     const candidates = reasoning.sdk ? matched.filter((slot) =>
       slotPersistentCatalog(slot, model)?.experimental_supported_tools?.includes('clock')) : matched
     const group = persistentGroup(candidates, model, null, groupId)
@@ -1396,11 +1408,49 @@ export async function handleCodexProtocol({
     return null
   }
   const speedAdmission = (onlySiwc, exclusions) => {
-    const slots = codexScopedSlots(rt.inventoryVms ?? listVms(projectRoot), {
-      keyScope: preCheck.scope, ownerScope: preCheck.owner, poolAccess: effectivePoolAccess,
-      snapshot: rt.lastSnapshot, pin: preCheck.pin,
-    }).filter((vm) => !exclusions.includes(formatNodeKey('codex_vm', vm.id)))
+    const slots = scopedSpeedSlots().filter((vm) => !exclusions.includes(formatNodeKey('codex_vm', vm.id)))
     return checkSiwcSpeed(slots, converted.body.model, speedTier, onlySiwc, siwc)
+  }
+  // Retry admission only on a definitive capacity rejection. A lost scheduler
+  // reply or a committed generation must never start another attempt here.
+  const acquireWithPolicy = async (excludeNodes, switchRequest = null) => {
+    const choices = speedChoices(plan, {
+      excludeNodes, siwcOnly: restrictedToSiwc || Boolean(retryRoute || siwcFailover),
+      reasoning, clock: reasoning?.sdk || converted.body.tools?.some?.((t) => t?.type === 'clock'), groupId,
+    })
+    if (!choices.length) return null
+    let busy = false
+    for (const [index, choice] of choices.entries()) {
+      const next = {
+        ...baseAcquireParams, serviceTier: choice.tier, siwcOnly: Boolean(choice.only),
+        allowedNodeKeys: choice.slots.map((vm) => formatNodeKey('codex_vm', vm.id)),
+        noQueue: Boolean(baseAcquireParams.noQueue || siwcFailover || index + 1 < choices.length),
+        attemptNo: attempts + 1, excludeNodes, modelGatedNodeKeys: [...modelGatedNodeKeys],
+      }
+      try {
+        const acquired = switchRequest && index === 0
+          ? await rt.switchNode({ ...switchRequest, next_attempt: next }, { signal: gone.signal })
+          : await rt.acquireNode(next, { signal: gone.signal })
+        speedTier = choice.tier
+        baseAcquireParams.serviceTier = speedTier
+        baseAcquireParams.siwcOnly = next.siwcOnly
+        baseAcquireParams.allowedNodeKeys = next.allowedNodeKeys
+        if (persistent) {
+          groupId = choice.groupId
+          if (req._kinResponsesWs) req._kinResponsesWs.persistentProfile = { model: plan.model, tier: speedTier, id: groupId }
+        }
+        logBag.openai_speed_trace = {
+          client: speedTraceClient, target: plan.target, sent: speedTier || 'default',
+          fallback: speedTier === plan.target ? null : busy ? 'capacity' : 'no_eligible_slot',
+        }
+        return acquired
+      } catch (error) {
+        if (!(error instanceof SchedulerApiError) || index + 1 === choices.length ||
+            !['pool_exhausted', 'pool_overloaded', 'node_busy', 'session_node_busy'].includes(error.code)) throw error
+        if (switchRequest) activeLeaseId = null
+        busy = true
+      }
+    }
   }
   const codexTimingAttempts = []
   const failoverBudget = codexFailoverBudget(routing)
@@ -1455,12 +1505,23 @@ export async function handleCodexProtocol({
     const excludeNodes = retryExclusions()
     const error = frame.response.error
     const advice = error.headers?.['retry-after'] ?? error.headers?.['Retry-After']
-    if (speedTier) await speedAdmission(true, excludeNodes)
-    const preview = await rt.explainDispatch(
-      { ...baseAcquireParams, siwcOnly: true, noQueue: true, excludeNodes },
-      { signal: gone.signal },
-    ).catch(() => null)
-    if (gone.signal.aborted || !preview?.ok) return
+    if (!plan && speedTier) await speedAdmission(true, excludeNodes)
+    const options = plan ? speedChoices(plan, {
+      excludeNodes, siwcOnly: true, groupId, reasoning,
+      clock: reasoning?.sdk || converted.body.tools?.some?.((t) => t?.type === 'clock'),
+    }).map(({ tier, slots }) => ({
+      serviceTier: tier, allowedNodeKeys: slots.map((vm) => formatNodeKey('codex_vm', vm.id)),
+    })) : [{}]
+    let available = false
+    for (const option of options) {
+      const preview = await rt.explainDispatch(
+        { ...baseAcquireParams, ...option, siwcOnly: true, noQueue: true, excludeNodes },
+        { signal: gone.signal },
+      ).catch(() => null)
+      if (preview?.ok) { available = true; break }
+      if (gone.signal.aborted) return
+    }
+    if (gone.signal.aborted || !available) return
     if (advice == null) error.headers = { ...error.headers, 'retry-after': '1' }
     // Keep exclusions through the advertised delay and the client's reconnect.
     const delay = retryAfterSeconds(advice) ?? 1
@@ -1486,18 +1547,26 @@ export async function handleCodexProtocol({
     let acquired
     try {
       const excludeNodes = retryExclusions()
-      if (speedTier) {
+      if (plan) {
+        acquired = await acquireWithPolicy(excludeNodes)
+        if (!acquired) {
+          if (retryRoute) return rejectUnavailableRetry()
+          const error = persistent ? persistentError(Boolean(groupId) || plan.rows.some((vm) =>
+            vm.persistentUnknown || (!vm.codex_siwc?.enabled && !vm.nativePersistentModels))) : siwcSpeedError(plan.model, plan.target)
+          return rejectCodexAdmission({ res, json, stats, logBag, picked: error })
+        }
+      } else if (speedTier) {
         const denied = await speedAdmission(baseAcquireParams.siwcOnly, excludeNodes)
         if (denied) {
           if (retryRoute && denied.code !== 'siwc_catalog_unavailable') return rejectUnavailableRetry()
           return rejectCodexAdmission({ res, json, stats, logBag, picked: denied })
         }
       }
-      if (persistent) {
+      if (!plan && persistent) {
         const denied = await persistentAdmission()
         if (denied) return rejectCodexAdmission({ res, json, stats, logBag, picked: denied })
       }
-      acquired = await rt.acquireNode(
+      acquired ??= await rt.acquireNode(
         { ...baseAcquireParams, attemptNo: 1, excludeNodes },
         { signal: gone.signal },
       )
@@ -1581,21 +1650,27 @@ export async function handleCodexProtocol({
       const prevLeaseId = activeLeaseId
       try {
         const excludeNodes = retryExclusions()
-        if (speedTier) await speedAdmission(!!siwcFailover || baseAcquireParams.siwcOnly, excludeNodes)
-        const switched = await rt.switchNode(
-          {
-            release_lease_id: prevLeaseId,
-            failure: failureReport,
-            next_attempt: {
-              ...baseAcquireParams,
-              ...(siwcFailover && { siwcOnly: true, noQueue: true }),
-              attemptNo: attempts + 1,
-              excludeNodes,
-              modelGatedNodeKeys: [...modelGatedNodeKeys],
-            },
-          },
-          { signal: gone.signal },
-        )
+        if (!plan && speedTier) await speedAdmission(!!siwcFailover || baseAcquireParams.siwcOnly, excludeNodes)
+        const switched = plan
+          ? await acquireWithPolicy(excludeNodes, { release_lease_id: prevLeaseId, failure: failureReport })
+          : await rt.switchNode(
+              {
+                release_lease_id: prevLeaseId,
+                failure: failureReport,
+                next_attempt: {
+                  ...baseAcquireParams,
+                  ...(siwcFailover && { siwcOnly: true, noQueue: true }),
+                  attemptNo: attempts + 1,
+                  excludeNodes,
+                  modelGatedNodeKeys: [...modelGatedNodeKeys],
+                },
+              },
+              { signal: gone.signal },
+            )
+        if (!switched) {
+          await releaseActiveLeaseNow(release)
+          return { ok: false, exhausted: true }
+        }
         activeLeaseId = switched.lease_id
         activeVmId = String(switched.selected_node?.node_id || '')
         activeStoodIn = switched.stood_in === true
@@ -1641,7 +1716,7 @@ export async function handleCodexProtocol({
       if (wsSession && !useSiwcWs) wsSession.close()
       const modeChanged = vm && (baseAcquireParams.siwcOnly || siwcFailover) && !useSiwc
       const tierDenied = vm && speedTier &&
-        !siwcAllowsServiceTier(summarizeVm(vm, projectRoot, routing), converted.body.model, serviceTier)
+        !siwcAllowsServiceTier(summarizeVm(vm, projectRoot, routing), converted.body.model, speedTier)
       if (!vm || !isCodexVm(vm) || modeChanged || tierDenied) {
         if (tierDenied) {
           last = blockedCodexResult(siwcSpeedError(converted.body.model, speedTier))
@@ -1882,7 +1957,8 @@ export async function handleCodexProtocol({
       } else if (logBag.reasoning_effort === 'none') {
         logBag.actual_reasoning_effort = 'none'
       }
-      if (useSiwc && speedTier) outboundBody.service_tier = speedTier
+      if (plan && !speedTier) delete outboundBody.service_tier
+      else if ((plan || useSiwc) && speedTier) outboundBody.service_tier = speedTier
       const outboundHeaders = useSiwc ? {} : codexKernelHeaders(req.headers, outboundBody, session)
       if (captureOutbound) logBag.outbound_body = useSiwc ? null : outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
@@ -1894,6 +1970,10 @@ export async function handleCodexProtocol({
         hopAuth = null
         if ((readCodexSiwc(projectRoot, vm.id)?.enabled === true) !== useSiwc) {
           return blockedCodexResult({ error: 'siwc_mode_changed' })
+        }
+        if (speedTier && !useSiwc && (plan || persistent)) {
+          const support = nativeTierSupport(nativePersistentModels(projectRoot, vm.id, true), outboundBody.model, speedTier)
+          if (support === false || (plan && support !== true)) return blockedCodexResult(siwcSpeedError(outboundBody.model, speedTier))
         }
         if (reasoning?.effort && !persistent && !useSiwc) {
           const denied = effortDenied(nativePersistentModels(projectRoot, vm.id), outboundBody.model, reasoning)

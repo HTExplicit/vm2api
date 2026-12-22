@@ -19,7 +19,7 @@ import {
   normalizeKeyScope,
   normalizeMultiTierKeyConfig,
 } from './key-scope.mjs'
-import { normalizeKeyAllowedModels, parseKeyAllowedModels } from './key-models.mjs'
+import { normalizeKeyAllowedModels, normalizeOpenaiSpeedPolicy, parseKeyAllowedModels } from './key-models.mjs'
 import { labelVmPools, labelVmPoolsAsync } from '../db/repos/vm-pools-repo.mjs'
 import { DEFAULT_DEVICE_ID_TRUST, deviceIdTrustOf, normalizeDeviceIdTrust } from '../core/device-id-trust.mjs'
 import crypto from 'node:crypto'
@@ -230,6 +230,7 @@ export function publicKeyView(rec, { reveal = false } = {}) {
     device_id_trust: deviceIdTrustOf(rec),
     ...keyScopeFromRecord(rec),
     allowed_models: parseKeyAllowedModels(rec.allowed_models),
+    openai_speed_policy: rec.openai_speed_policy ?? null,
     inflight: undefined, // filled by store.snapshot
   }
 }
@@ -789,6 +790,7 @@ export class ApiKeyStore {
       ),
       api_endpoint_id: category === 'api' || category === 'all' ? (input.api_endpoint_id ?? null) : null,
       allowed_models: JSON.stringify(normalizeKeyAllowedModels(input.allowed_models)),
+      openai_speed_policy: normalizeOpenaiSpeedPolicy(input.openai_speed_policy),
     }
     if (rec.group_type === 'openai_apikey') rec.category = 'api'
     if (rec.expires_at && Number.isNaN(Date.parse(rec.expires_at))) {
@@ -886,6 +888,9 @@ export class ApiKeyStore {
     )
     if (scope) Object.assign(rec, storedKeyScope(scope))
     if (rec.group_type === 'openai_apikey') rec.category = 'api'
+    if (Object.hasOwn(patch, 'openai_speed_policy')) {
+      rec.openai_speed_policy = normalizeOpenaiSpeedPolicy(patch.openai_speed_policy)
+    }
     if (Object.hasOwn(patch, 'allowed_models')) {
       rec.allowed_models = JSON.stringify(normalizeKeyAllowedModels(patch.allowed_models))
     }

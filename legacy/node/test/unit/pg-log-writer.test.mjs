@@ -89,7 +89,7 @@ function parsePgTableColumnTypes(tableName) {
     '001_init.sql', '006_log_error_details_and_hop_correlation.sql', '007_usage_logs_advisor_billing.sql',
     '013_fork_api_log_metadata.sql', '016_siwc_completed_billing_tier.sql', '017_siwc_allowance_pricing.sql',
     '027_subscription_request_pricing.sql', '028_usage_logs_scheduler_session.sql',
-    '039_usage_logs_actual_reasoning_effort.sql',
+    '039_usage_logs_actual_reasoning_effort.sql', '066p01_api_keys_openai_speed.sql',
   ]
   for (const f of files) {
     const sql = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, f), 'utf8')
@@ -233,7 +233,8 @@ test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 10
       .all()
       .map((r) => r.name)
       .sort()
-    assert.deepEqual([...USAGE_LOG_COLUMNS].sort(), usageCols)
+    // The Rust writer owns image-only billing. Node cannot issue or use these keys.
+    assert.deepEqual([...USAGE_LOG_COLUMNS, 'image_billing_snapshot'].sort(), usageCols)
 
     const attemptCols = db
       .prepare('PRAGMA table_info(request_attempts)')
@@ -254,8 +255,8 @@ test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 10
   }
 
   // Exact column-by-column PG DDL type verification (prevents PG 18 UNNEST cast mismatches)
-  assert.equal(USAGE_LOG_COLUMNS.length, 89)
-  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 89)
+  assert.equal(USAGE_LOG_COLUMNS.length, 90)
+  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 90)
   const usageDdlTypes = parsePgTableColumnTypes('usage_logs')
   for (let i = 0; i < USAGE_LOG_COLUMNS.length; i += 1) {
     const col = USAGE_LOG_COLUMNS[i]
@@ -347,7 +348,7 @@ test('PgLogWriter batches usage_logs via fixed-parameter UNNEST INSERT with scal
   assert.equal(pool.calls.length, 1)
   assert.match(
     pool.calls[0].sql,
-    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$89::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
+    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$90::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
   )
   assert.deepEqual(pool.calls[0].params[USAGE_LOG_COLUMNS.indexOf('subscription_allowance_multiplier')], [2.5, null])
   assert.equal(pool.calls[0].params.length, USAGE_LOG_COLUMNS.length)

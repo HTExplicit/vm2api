@@ -101,6 +101,7 @@ api_key_record! {
     default_pool_id: Option<String>,
     pool_binding_mode: Option<String>,
     device_id_trust: Option<String>,
+    openai_speed_policy: Option<serde_json::Value>,
 }
 
 pub enum ImageWrite {
@@ -228,6 +229,7 @@ const WRITE_COLUMNS: &[&str] = &[
     "ip_blacklist",
     "deleted_at",
     "device_id_trust",
+    "openai_speed_policy",
     "key_mode",
     "image_billing",
 ];
@@ -268,6 +270,7 @@ const METADATA_UPDATE_COLUMNS: &[&str] = &[
     "ip_blacklist",
     "deleted_at",
     "device_id_trust",
+    "openai_speed_policy",
     "key_mode",
     "image_billing",
 ];
@@ -346,6 +349,7 @@ fn column_param(r: &ApiKeyRecord, col: &str) -> Param {
         "ip_whitelist" => s(&r.ip_whitelist),
         "ip_blacklist" => s(&r.ip_blacklist),
         "deleted_at" => s(&r.deleted_at),
+        "openai_speed_policy" => Box::new(r.openai_speed_policy.clone()),
         "device_id_trust" => s_or(&r.device_id_trust, "trusted"),
         "key_mode" => Box::new(r.key_mode.clone()),
         "image_billing" => Box::new(r.image_billing.clone()),

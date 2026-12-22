@@ -1,4 +1,5 @@
 import { CODEX_EFFORTS, supportsPersistentClient } from './codex-persistent.mjs'
+import { nativeTierSupport } from './codex-key-speed.mjs'
 import { persistentGroup } from './codex-persistent-catalog.mjs'
 import { keyAllowsVm } from '../admin/key-scope.mjs'
 import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
@@ -153,7 +154,9 @@ export function codexClientCatalog(catalog, { clientVersion = '', slots = [], ap
     if (!routes.length || apiRoute) routes.push(row.catalog || {})
     // Never spread one account's instructions into another route or an older client.
     const { model_messages: _messages, ...meta } = routes[0]
-    const group = supportsPersistent ? persistentGroup(candidates, id, indexes) : null
+    const persistentCandidates = aliasTier ? candidates.filter((slot) =>
+      slot.codex_siwc?.enabled || nativeTierSupport(slot.nativePersistentModels, id, aliasTier) !== false) : candidates
+    const group = supportsPersistent ? persistentGroup(persistentCandidates, id, indexes) : null
     const persistent = group?.meta
     const efforts = (meta.supported_reasoning_levels || persistent?.supported_reasoning_levels || []).filter(
       (level) =>

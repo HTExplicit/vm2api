@@ -1,5 +1,5 @@
-import type { ApiKeyItem } from '@/types/panel-keys'
-import type { ImagePolicy } from '@/types/panel-keys'
+import { canSetSpeed } from './key-speed'
+import type { ApiKeyItem, ImagePolicy } from '@/types/panel-keys'
 import type { PoolBindingMode } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import { isOpenaiApiKeyCandidate } from '@/features/vm/openai-api-state'
@@ -36,6 +36,7 @@ export type KeyLimitsDraft = {
   vm_pool_id?: string
   /** 逗号、空格或换行分隔；留空不限。 */
   allowed_models: string
+  openai_speed_policy?: ApiKeyItem['openai_speed_policy']
 }
 
 function nonNegative(value: number, label: string): number {
@@ -110,6 +111,7 @@ export function keyDraft(
         }
       : {}),
     allowed_models: (initial?.allowed_models || []).join(', '),
+    ...(initial?.openai_speed_policy ? { openai_speed_policy: initial.openai_speed_policy } : {}),
   }
 }
 
@@ -285,6 +287,9 @@ export function keyLimitsPayload(
     throw new Error(`允许的模型最多 ${KEY_ALLOWED_MODELS_MAX} 个`)
   }
   body.allowed_models = allowed_models
+  if (draft.openai_speed_policy !== undefined) {
+    body.openai_speed_policy = canSetSpeed(draft) ? draft.openai_speed_policy : null
+  }
   if (mode === 'create') {
     body.name = draft.name.trim()
     const days = nonNegative(draft.expires_in_days, '有效期')

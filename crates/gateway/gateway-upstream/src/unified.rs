@@ -28,6 +28,7 @@ mod dispatch;
 mod failure_and_retry;
 mod foreign_session;
 mod gemini_compact;
+mod key_speed;
 mod lifecycle;
 mod non_stream_finalize;
 mod pre_dispatch;
@@ -452,6 +453,7 @@ impl FailoverRunner {
             codex_mapped_model,
             image_rewrites,
             codex_responses,
+            codex_oauth,
             model_family,
             gemini_transport_override,
             gap_client,
@@ -789,6 +791,19 @@ impl FailoverRunner {
         let persistent = codex_responses
             && crate::log_fields::responses_effort(inbound_body_json)
                 .is_some_and(|s| s.eq_ignore_ascii_case("disabled"));
+        let mut speed = key_speed::SpeedPlan::default();
+        let speed_policy =
+            ctx.api_key
+                .tier_policy
+                .as_ref()
+                .and_then(|policy| policy.get("openai_speed_policy"))
+                .filter(|value| {
+                    value.is_object()
+                        && codex_oauth
+                        && sched_model.rsplit('/').next().is_some_and(|id| {
+                            id.starts_with("gpt-") && !id.starts_with("gpt-image")
+                        })
+                });
         let profile_key = (persistent && has_stable_scheduler_session).then(|| {
             use sha2::{Digest, Sha256};
             let scope = serde_json::json!([
@@ -799,14 +814,24 @@ impl FailoverRunner {
                 pinned_node_key,
                 session_id,
                 sched_model,
-                inbound_body_json["service_tier"]
+                if speed_policy.is_some() {
+                    json!("key-policy")
+                } else {
+                    inbound_body_json["service_tier"].clone()
+                }
             ]);
             <[u8; 32]>::from(Sha256::digest(scope.to_string().as_bytes()))
         });
         let mut persistent_keys = Vec::new();
         let mut expected_profile = None;
-        if persistent {
-            let (base, _) = gateway_platform::codex_oauth::resolve_codex_fast_alias(sched_model);
+        if persistent || speed_policy.is_some() {
+            let (mut base, _) =
+                gateway_platform::codex_oauth::resolve_codex_fast_alias(sched_model);
+            if speed_policy.is_some()
+                && let Some(id) = base.strip_suffix("-ultrafast")
+            {
+                base = id.to_owned();
+            }
             let inherited = profile_key
                 .as_ref()
                 .and_then(|key| self.codex_client().session_profile(key));
@@ -873,10 +898,24 @@ impl FailoverRunner {
                 {
                     continue;
                 }
-                match self
+                let model = base.rsplit('/').next().unwrap_or(&base);
+                let metadata = self
                     .codex_client()
-                    .persistent_support(&vm.vm_id, &base)
-                    .await
+                    .account_model(&vm.vm_id, model, speed_policy.is_some())
+                    .await;
+                if speed_policy.is_some() {
+                    let support = metadata
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map(|r| key_speed::Support::from_row(r, model))
+                        .unwrap_or_default();
+                    speed.accounts.insert(vm.node_key.clone(), support);
+                }
+                if !persistent {
+                    continue;
+                }
+                match metadata
+                    .map(|r| r.and_then(|row| crate::codex_uds::profile(&row, model).ok_or(())))
                 {
                     Some(Ok(profile)) => {
                         if inherited
@@ -902,24 +941,29 @@ impl FailoverRunner {
                     Some(Err(())) => {}
                 }
             }
+            if let Some(policy) = speed_policy {
+                speed.resolve(policy);
+            }
             let needs_clock = inbound_body_json["tools"]
                 .as_array()
                 .is_some_and(|tools| tools.iter().any(|t| t["type"] == "clock"));
-            if let Some((profile, (_, keys))) =
-                groups
-                    .into_iter()
-                    .max_by(|(a, (left, _)), (b, (right, _))| {
-                        left.len()
-                            .cmp(&right.len())
-                            .then_with(|| a.clock.cmp(&b.clock))
-                            .then_with(|| b.digest.cmp(&a.digest))
-                    })
+            if let Some((profile, (_, keys))) = groups
+                .into_iter()
+                .filter(|(profile, _)| !needs_clock || profile.clock)
+                .max_by(|(a, (left, lk)), (b, (right, rk))| {
+                    let best = |keys: &[NodeKey]| keys.iter().map(|k| speed.best(k)).max();
+                    best(lk)
+                        .cmp(&best(rk))
+                        .then_with(|| left.len().cmp(&right.len()))
+                        .then_with(|| a.clock.cmp(&b.clock))
+                        .then_with(|| b.digest.cmp(&a.digest))
+                })
                 && (!needs_clock || profile.clock)
             {
                 expected_profile = Some(profile);
                 persistent_keys = keys;
             }
-            if persistent_keys.is_empty() {
+            if persistent && persistent_keys.is_empty() {
                 let err = CanonicalStreamError {
                     code: CompactString::const_new(if unknown {
                         "persistent_catalog_unavailable"
@@ -1054,10 +1098,11 @@ impl FailoverRunner {
                     queue_recovered,
                 );
                 let allowed_keys = next_acq.api_key_scope.allowed_node_keys.clone();
-                match prev_guard
-                    .switch_to_before(
-                        fail_report,
+                match speed
+                    .acquire(
+                        self.engine(),
                         next_acq,
+                        Some((prev_guard, fail_report)),
                         tokio::time::Instant::from_std(deadline),
                     )
                     .await
@@ -1128,12 +1173,16 @@ impl FailoverRunner {
                     && !codex_skip_session_gate;
                 allow_queue = !acq_req.no_queue;
                 tracing::debug!(target: "gateway_dispatch::scheduler_start", request_id = %ctx.request_id);
-                match self
-                    .engine()
-                    .acquire_with_deadline(acq_req, Some(tokio::time::Instant::from_std(deadline)))
+                match speed
+                    .acquire(
+                        self.engine(),
+                        acq_req,
+                        None,
+                        tokio::time::Instant::from_std(deadline),
+                    )
                     .await
                 {
-                    Ok(acq) => {
+                    Ok((acq, guard)) => {
                         tracing::debug!(target: "gateway_dispatch::scheduler_end",
                             node = %acq.selected_node.node_key, lease = %acq.lease_id,
                             request_id = %ctx.request_id, decide_us = acq.explain.decide_us,
@@ -1141,11 +1190,6 @@ impl FailoverRunner {
                         if keep_home_eligible && acquired_with_session_pin(&acq) {
                             home_node_key = Some(acq.selected_node.node_key.clone());
                         }
-                        let guard = LeaseGuard::with_node(
-                            Arc::clone(self.engine()),
-                            acq.lease_id.clone(),
-                            acq.selected_node.node_key.clone(),
-                        );
                         active_lease = Some((guard, acq.clone()));
                         (acq, allowed_keys)
                     }
@@ -1438,7 +1482,21 @@ impl FailoverRunner {
                 queue_recovered = true;
             }
 
+            let forced_tier = (node.node_type == NodeType::CodexVm
+                && speed.target != key_speed::Tier::Standard)
+                .then(|| speed.best(&node.node_key));
             let selection = AttemptDiagnostics {
+                speed_trace: forced_tier.map(|actual| json!({
+                    "client": inbound_body_json["service_tier"].as_str()
+                        .filter(|s| matches!(*s, "priority" | "ultrafast" | "fast" | "auto" | "default" | "flex" | "standard"))
+                        .or_else(|| if sched_model.ends_with("-fast") { Some("priority") }
+                            else if sched_model.ends_with("-ultrafast") { Some("ultrafast") } else { None }),
+                    "target": speed.target.wire(), "sent": actual.wire().unwrap_or("default"),
+                    "fallback": (actual != speed.target).then_some(if speed.accounts.keys().any(|k|
+                        speed.best(k) == speed.target && (!persistent || persistent_keys.contains(k))) {
+                        "capacity"
+                    } else { "no_eligible_slot" })
+                })),
                 cooldown_scope: Some(AttemptCooldownScope {
                     node_key: node.node_key.clone(),
                     model: CompactString::from(sched_model),
@@ -2023,6 +2081,7 @@ impl FailoverRunner {
                         turn_binding,
                         turn_session.as_deref(),
                         expected_profile.as_ref(),
+                        forced_tier,
                         Some(deadline),
                         Some(&mut inflight_guard),
                     ),
@@ -4911,11 +4970,15 @@ impl FailoverRunner {
                         let attempt_started_ms_val = hop_started_ms;
                         let queue_wait_ms_val = attempt_queue_wait_ms;
                         let scheduling_ms_val = attempt_scheduling_ms;
-                        let req_service_tier_clone = get_raw_body_json().and_then(|v| {
-                            v.get("service_tier")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        });
+                        let req_service_tier_clone = forced_tier
+                            .map(|t| t.wire().unwrap_or("default").to_owned())
+                            .or_else(|| {
+                                get_raw_body_json().and_then(|v| {
+                                    v.get("service_tier")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                            });
                         let selected_node_key = node.node_key.clone();
                         let resp_headers_for_debug = resp_headers.clone();
                         let raw_outbound_capture = attempt_outbound_capture;
@@ -5442,11 +5505,15 @@ impl FailoverRunner {
                     let scheduling_ms_val = attempt_scheduling_ms;
                     let initial_upstream_service_tier =
                         decoder.upstream_service_tier().map(|s| s.to_string());
-                    let req_service_tier_conv = get_raw_body_json().and_then(|v| {
-                        v.get("service_tier")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    });
+                    let req_service_tier_conv = forced_tier
+                        .map(|t| t.wire().unwrap_or("default").to_owned())
+                        .or_else(|| {
+                            get_raw_body_json().and_then(|v| {
+                                v.get("service_tier")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                        });
                     let selected_node_key = node.node_key.clone();
                     let resp_headers_for_debug = resp_headers.clone();
                     let stream_outbound_capture = attempt_outbound_capture;

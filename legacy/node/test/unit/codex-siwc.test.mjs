@@ -5507,3 +5507,209 @@ test('Rust scheduler inventory switches credential readiness immediately on SIWC
     await rt.shutdown({ drain: false, stopProcess: true })
   }
 })
+
+const fastestPolicy = { fast_only: 'fast', ultrafast_capable: 'ultrafast' }
+
+function speedCatalog(tiers, persistent = true) {
+  return { ...(persistent ? persistentModel() : listedModel(model)), service_tiers: tiers.map((id) => ({ id, name: id })) }
+}
+
+test('key speed overrides the input tier, skips unrelated keys and keeps the persistent envelope', async (t) => {
+  const f = fixture(t)
+  f.setCatalog(() => jsonResponse({ models: [speedCatalog(['priority'])] }))
+  await f.bind()
+  const key = { id: 'key-speed', openai_speed_policy: fastestPolicy }
+  const body = { input: 'task', stream: false, reasoning: { effort: 'disabled' } }
+  for (const service_tier of ['default', 'flex', 'ultrafast', null]) {
+    const out = await infer(f, 'openai.responses', { ...body, service_tier }, { key })
+    assert.equal(out.status, 200, JSON.stringify(out.payload))
+    const sent = JSON.parse(f.hits.filter(h => h.url.endsWith('/responses')).at(-1).init.body)
+    assert.equal(sent.service_tier, 'priority')
+    assert.equal(sent.reasoning.effort, 'disabled')
+    assert.equal(out.logBag.openai_speed_trace.client, service_tier)
+    assert.equal(out.logBag.subscription_billing_tier, 'fast')
+  }
+  for (const other of [{ id: 'plain' }, { ...key, category: 'api' }]) {
+    const out = await infer(f, 'openai.responses', body, { key: other })
+    assert.equal(out.status, 200, JSON.stringify(out.payload))
+    assert.equal(out.logBag.openai_speed_trace, undefined)
+    assert.equal(JSON.parse(f.hits.at(-1).init.body).service_tier, undefined)
+  }
+})
+
+test('key speed prioritizes eligible accounts and never combines speed and persistent from different accounts', async (t) => {
+  const f = fixture(t)
+  f.setCatalog(id => jsonResponse({ models: [id === 'z-ultra'
+    ? speedCatalog(['priority', 'ultrafast'], false) : speedCatalog(['priority'])] }))
+  await f.bind()
+  slot(f.root, 'z-ultra')
+  await f.bind('z-ultra')
+  const key = { id: 'key-speed', openai_speed_policy: fastestPolicy }
+  const run = partial => infer(f, 'openai.responses', { input: 'test', stream: false, ...partial }, { key, pin: null })
+  const ordinary = await run({ model: model + '-fast' })
+  assert.equal(ordinary.status, 200, JSON.stringify(ordinary.payload))
+  assert.equal(ordinary.logBag.vm_id, 'z-ultra')
+  assert.equal(JSON.parse(f.hits.at(-1).init.body).service_tier, 'ultrafast')
+  const sdk = { reasoning: { experimental: { persistent: { deadline: '24h' } } }, tools: [{ type: 'clock' }] }
+  const result = await run(sdk)
+  assert.equal(result.status, 200, JSON.stringify(result.payload))
+  assert.equal(result.logBag.vm_id, f.vm.id)
+  assert.equal(result.logBag.openai_speed_trace.fallback, 'no_eligible_slot')
+  const sent = JSON.parse(f.hits.at(-1).init.body)
+  assert.equal(sent.service_tier, 'priority')
+  assert.deepEqual(sent.reasoning, sdk.reasoning)
+  assert.deepEqual(sent.tools, sdk.tools)
+  const limited = await infer(f, 'openai.responses', { input: 'task', stream: false },
+    { pin: null, key: { ...key, group_type: 'openai', allowed_vms: [f.vm.id] } })
+  assert.equal(limited.logBag.openai_speed_trace.target, 'priority')
+  assert.equal(limited.logBag.vm_id, f.vm.id)
+})
+
+test('key speed descends only after capacity failures and clears the explicit tier on standard fallback', async (t) => {
+  const f = fixture(t)
+  f.setCatalog(() => jsonResponse({ models: [speedCatalog(['priority', 'ultrafast'])] }))
+  await f.bind()
+  const key = { id: 'capacity', openai_speed_policy: fastestPolicy }
+  const rt = createMockSchedulerRuntime({ projectRoot: f.root })
+  const acquire = rt.acquireNode.bind(rt)
+  const tiers = []
+  rt.acquireNode = (params, ...rest) => {
+    tiers.push(params.serviceTier)
+    if (params.serviceTier) throw new SchedulerApiError({ status: 503, code: 'pool_exhausted' })
+    return acquire(params, ...rest)
+  }
+  const result = await infer(f, 'openai.responses', { input: 'test', stream: false, service_tier: 'priority' },
+    { key, schedulerRuntime: rt })
+  assert.equal(result.status, 200, JSON.stringify(result.payload))
+  assert.deepEqual(tiers, ['ultrafast', 'priority', null])
+  assert.equal(result.logBag.openai_speed_trace.fallback, 'capacity')
+  assert.equal(JSON.parse(f.hits.at(-1).init.body).service_tier, undefined)
+  assert.equal(f.hits.filter(h => h.url.endsWith('/responses')).length, 1)
+})
+
+test('key speed uses credential-bound OAuth tiers for regular and persistent requests', async (t) => {
+  const f = fixture(t)
+  const account = readCodexAccounts(f.root, f.vm.id)[0]
+  const seen = []
+  for (const persistent of [false, true]) {
+    saveNativePersistentCatalog(f.root, f.vm.id, account.access_token, [
+      { id: model, catalog: sanitizeCodexCatalogMetadata(speedCatalog(['priority'], persistent)) },
+    ])
+    const out = await infer(f, 'openai.responses', {
+      input: 'test', stream: false, ...(persistent && { reasoning: { effort: 'disabled' } }),
+    }, {
+      key: { id: 'native', openai_speed_policy: fastestPolicy },
+      native: async ({ envelope }) => {
+        seen.push(envelope.body)
+        return { ok: true, status: 200, body: completion().response }
+      },
+    })
+    assert.equal(out.status, 200, JSON.stringify(out.payload))
+    assert.equal(seen.at(-1).service_tier, 'priority')
+  }
+  assert.equal(seen.at(-1).reasoning.effort, 'disabled')
+})
+
+test('key speed applies on WebSocket prewarm, generation, and the next turn after policy changes', { timeout: 10000 }, async (t) => {
+  const f = fixture(t)
+  f.setCatalog(() => jsonResponse({ models: [speedCatalog(['priority', 'ultrafast'])] }))
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_, i) => [completion('resp_speed_key_' + i)])
+  const key = { id: 'ws-speed', openai_speed_policy: fastestPolicy }
+  const host = await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', managedKey: key,
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} } })
+  const client = await wireClient(host)
+  try {
+    const reasoning = { effort: 'disabled' }
+    const warm = (await wsTurn(client, { model, input: 'warm', generate: false, reasoning })).at(-1)
+    assert.equal(warm.type, 'response.completed', JSON.stringify(warm))
+    const turn = (await wsTurn(client, { model, previous_response_id: warm.response.id, input: 'task' })).at(-1)
+    assert.equal(turn.type, 'response.completed', JSON.stringify(turn))
+    key.openai_speed_policy = { fast_only: 'inherit', ultrafast_capable: 'fast' }
+    const next = (await wsTurn(client, { model, previous_response_id: turn.response.id, input: 'continue' })).at(-1)
+    assert.equal(next.type, 'response.completed', JSON.stringify(next))
+    assert.deepEqual(upstream.requests.map(({ wire }) => [wire.service_tier, wire.reasoning?.effort]),
+      [['ultrafast', 'disabled'], ['priority', 'disabled']])
+  } finally { client.terminate() }
+})
+
+test('key speed failover changes tier before sending on a compatible persistent account', async (t) => {
+  const f = fixture(t)
+  f.setCatalog(id => jsonResponse({ models: [speedCatalog(id === f.vm.id ? ['priority', 'ultrafast'] : ['priority'])] }))
+  await f.bind()
+  for (const id of ['b-fast', 'c-forbidden']) {
+    slot(f.root, id)
+    await f.bind(id)
+  }
+  const seen = []
+  f.setInference((wire, id) => {
+    seen.push([id, wire.service_tier, wire.reasoning.effort])
+    return id === f.vm.id ? jsonResponse({ error: { code: 'server_is_overloaded', message: 'busy' } }, 503)
+      : sse([completion('recovered')])
+  })
+  const key = { id: 'key-switch', group_type: 'openai', allowed_vms: [f.vm.id, 'b-fast'], openai_speed_policy: fastestPolicy }
+  const result = await infer(f, 'openai.responses', {
+    model, reasoning: { effort: 'disabled' }, input: 'test', stream: false,
+  }, { pin: null, key })
+  assert.equal(result.payload?.id, 'recovered', JSON.stringify(result.payload))
+  assert.deepEqual(seen, [[f.vm.id, 'ultrafast', 'disabled'], ['b-fast', 'priority', 'disabled']])
+  assert.equal(result.logBag.subscription_billing_tier, 'fast')
+  assert.equal(result.logBag.openai_speed_trace.sent, 'priority')
+})
+
+test('key speed resolves separate groups and never accelerates an unsupported model', async (t) => {
+  const f = fixture(t)
+  let tiers = []
+  f.setCatalog(() => jsonResponse({ models: [speedCatalog(tiers)] }))
+  await f.bind()
+  const check = async (policy, expected) => {
+    const key = { id: 'select', openai_speed_policy: policy }
+    const out = await infer(f, 'openai.chat', {
+      messages: [{ role: 'user', content: 'hello' }], stream: false,
+    }, { key })
+    assert.equal(out.status, 200, JSON.stringify(out.payload))
+    assert.equal(JSON.parse(f.hits.at(-1).init.body).service_tier, expected)
+  }
+  const ultraOnly = { fast_only: 'inherit', ultrafast_capable: 'ultrafast' }
+  await check(fastestPolicy, undefined)
+  tiers = ['priority']
+  await f.siwc.refreshModels(f.vm.id)
+  await check(ultraOnly, undefined)
+  await check(fastestPolicy, 'priority')
+  tiers = ['priority', 'ultrafast']
+  await f.siwc.refreshModels(f.vm.id)
+  await check(ultraOnly, 'ultrafast')
+  await check({ fast_only: 'inherit', ultrafast_capable: 'fast' }, 'priority')
+  await check({ fast_only: 'fast', ultrafast_capable: 'inherit' }, undefined)
+})
+
+test('Rust scheduler confines forced speed to key-scoped slots and rechecks the persistent profile', {
+  skip: !process.env.KIN_SCHEDULER_BIN, timeout: 15000,
+}, async (t) => {
+  const f = fixture(t)
+  f.setCatalog(id => jsonResponse({ models: [speedCatalog(id === f.vm.id ? ['priority'] : ['priority', 'ultrafast'])] }))
+  await f.bind()
+  for (const id of ['b-ultra', 'c-forbidden']) {
+    slot(f.root, id)
+    await f.bind(id)
+  }
+  const rt = rustScheduler(f)
+  try {
+    await rt.start({ waitMs: 5000, startLoops: false })
+    const key = { id: 'key-speed-rust', group_type: 'openai', allowed_vms: [f.vm.id, 'b-ultra'],
+      allowed_models: [model], openai_speed_policy: fastestPolicy }
+    const input = { model, input: 'local', stream: false, reasoning: { effort: 'disabled' } }
+    const out = await infer(f, 'openai.responses', input, { key, pin: null, schedulerRuntime: rt })
+    assert.equal(out.status, 200, JSON.stringify(out.payload))
+    assert.equal(out.logBag.vm_id, 'b-ultra')
+    assert.equal(JSON.parse(f.hits.at(-1).init.body).service_tier, 'ultrafast')
+    const pinned = await infer(f, 'openai.responses', input, {
+      key: { ...key, allowed_vms: [f.vm.id] }, pin: 'c-forbidden', schedulerRuntime: rt,
+    })
+    assert.equal(pinned.status, 200, JSON.stringify(pinned.payload))
+    assert.equal(pinned.logBag.vm_id, f.vm.id)
+    assert.equal(JSON.parse(f.hits.at(-1).init.body).service_tier, 'priority')
+  } finally {
+    await rt.shutdown({ drain: false, stopProcess: true })
+  }
+})

@@ -312,6 +312,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 rate_multiplier DOUBLE PRECISION,
                 service_tier TEXT,
                 upstream_service_tier TEXT,
+                openai_speed_trace TEXT,
                 speed TEXT,
                 long_context INTEGER,
                 session_id TEXT,
@@ -1311,8 +1312,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         serde_json::from_str(&truncated).expect("truncated debug payload must be valid JSON");
     assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
 
-    // Verify PG UNNEST SQL column counts match 81 / 29 / 3 exactly.
-    assert_eq!(USAGE_LOG_COLUMNS.len(), 81);
+    // Verify PG UNNEST SQL column counts match 82 / 29 / 3 exactly.
+    assert_eq!(USAGE_LOG_COLUMNS.len(), 82);
     assert_eq!(REQUEST_ATTEMPT_COLUMNS.len(), 29);
     assert_eq!(REQUEST_DEBUG_COLUMNS.len(), 3);
     let usage_sql = build_unnest_insert_sql(
@@ -1320,8 +1321,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         USAGE_LOG_COLUMNS,
         "ON CONFLICT (request_id) DO NOTHING",
     );
-    assert!(usage_sql.contains("$80::text[]"));
-    assert!(usage_sql.contains("$81::jsonb[]"));
+    assert!(usage_sql.contains("$81::text[]"));
+    assert!(usage_sql.contains("$82::jsonb[]"));
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 
