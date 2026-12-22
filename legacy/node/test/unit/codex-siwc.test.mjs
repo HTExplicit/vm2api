@@ -1373,6 +1373,30 @@ test('SIWC search respects the scheduler, slot model allowlist, and key and owne
   assert.equal((await searchOnSlot(f, { pin: f.vm.id })).payload.error.code, 'vm_stopped')
 })
 
+test('Codex overload ranking needs provider evidence and cannot override an unrelated failure', async () => {
+  const { codexUpstreamOverload } = await import('../../src/lib/protocol/codex-overload-attempt.mjs')
+  const { codexFailureHold } = await import('../../src/lib/protocol/handle-codex.mjs')
+  const failure = (status, error) => ({ status, ok: false, body: { error }, headers: { 'retry-after': '90' } })
+  const overload = failure(503, { code: 'server_is_overloaded' })
+  for (const result of [
+    failure(503, { message: 'server_is_overloaded' }),
+    failure(503, { code: 'runtime_queue_full', type: 'overloaded_error' }),
+    failure(429, { code: 'usage_limit_reached', type: 'overloaded_error' }),
+    failure(429, { code: 'model_cooldown' }),
+    failure(401, { code: 'overloaded' }),
+    { ...overload, admissionBlocked: true },
+    { ...overload, transportError: true },
+    { ...overload, terminalState: 'cancelled' },
+  ]) assert.equal(codexUpstreamOverload(result), null)
+  assert.equal(codexFailureHold(overload), null)
+  assert.equal(codexFailureHold(failure(529, {})), null)
+  assert.equal(codexFailureHold(failure(503, { code: 'server_error' }), 1000).until, 31000)
+  assert.equal(codexFailureHold(failure(429, { code: 'rate_limit_exceeded' }), 1000).until, 91000)
+  const wrapped = { ...failure(502, { code: 'upstream_status' }), upstreamError: { upstream_code: 'provider_overloaded' } }
+  assert.equal(codexUpstreamOverload(wrapped), 'provider_overloaded')
+  assert.equal(codexFailureHold(wrapped), null)
+})
+
 test('SIWC quota errors normalize HTTP and stream shapes while preserving the original status', async (t) => {
   const f = fixture(t)
   await f.bind()
