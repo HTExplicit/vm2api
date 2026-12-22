@@ -4548,12 +4548,15 @@ test('Persistent overload retry skips the account without this mode and honors k
 
 const recoveryBudget = { max_same_account_retries: 3, max_account_switches: 1, same_account_retry_delay_ms: 0 }
 
-async function handshakeFixture(t, { failover = recoveryBudget, backup = true, onSwitch, failBackup = false, pin = false } = {}) {
+async function handshakeFixture(t, {
+  failover = recoveryBudget, backup = true, onSwitch, onBackupOpen, failBackup = false, pin = false, backupTiers,
+} = {}) {
   let client
   t.after(() => client?.terminate())
   const f = fixture(t)
   await f.bind()
   const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [completion('handshake_' + i)])
+  if (backupTiers) f.setCatalog((id) => jsonResponse({ models: [listedModel(model, id === 'd-backup' ? backupTiers : undefined)] }))
   const shared = getVm(f.root, f.vm.id).proxy
   for (const [id, proxy] of [
     ['b-shared', shared],
@@ -4590,7 +4593,9 @@ async function handshakeFixture(t, { failover = recoveryBudget, backup = true, o
                 code: dials.length === 1 ? 'ECONNRESET' : 'ETIMEDOUT',
               })
             }
-            return connect(...params)
+            const opened = await connect(...params)
+            if (!primary) onBackupOpen?.(f, shared)
+            return opened
           }
         }
         return streamSiwcResponses(args)
@@ -4649,9 +4654,21 @@ test('SIWC unsent handshake keeps the original 502 when no safe alternate exists
   }
 })
 
-test('SIWC refuses an alternate rebound to the failed tunnel during switch', { timeout: 8000 }, async (t) => {
+test('SIWC does not downgrade Fast to recover a handshake on an incompatible exit', { timeout: 8000 }, async (t) => {
+  const { client, switches, dials, runtime, upstream } = await handshakeFixture(t, { backupTiers: [] })
+  const [frame] = await wsTurn(client, { model, input: 'fast', service_tier: 'priority' })
+  assert.equal(frame.status, 502)
+  assert.deepEqual(dials, ['primary', 'primary'])
+  assert.equal(switches.length, 0)
+  assert.equal(runtime.inflightCount(), 0)
+  assert.equal(upstream.requests.length, 0)
+})
+
+for (const stage of ['onSwitch', 'onBackupOpen']) test(`SIWC refuses an alternate rebound to the failed tunnel at ${stage}`, {
+  timeout: 8000,
+}, async (t) => {
   const { client, dials, runtime, upstream, logs, releases } = await handshakeFixture(t, {
-    onSwitch(f, proxy) {
+    [stage](f, proxy) {
       const file = path.join(f.root, 'vms', 'd-backup.json')
       fs.writeFileSync(file, JSON.stringify({ ...getVm(f.root, 'd-backup'), proxy }))
     },
@@ -4659,7 +4676,7 @@ test('SIWC refuses an alternate rebound to the failed tunnel during switch', { t
   const [frame] = await wsTurn(client, { model, input: 'hello' })
   assert.equal(frame.status, 502)
   assert.equal(logs[0].failure_diagnostics.egressFailover.outcome, 'exit_changed')
-  assert.deepEqual(dials, ['primary', 'primary'])
+  assert.deepEqual(dials, stage === 'onSwitch' ? ['primary', 'primary'] : ['primary', 'primary', 'backup'])
   assert.equal(releases.at(-1).outcome, 'aborted')
   assert.equal(runtime.inflightCount(), 0)
   assert.equal(upstream.requests.length, 0)

@@ -2087,8 +2087,16 @@ export async function handleCodexProtocol({
             reasoningConfig: reasoning,
             excludedSiwcOwners: overloadedOwners,
             acceptHandshakeExit(exit) {
-              handshakeRoute = siwcRoute(vm, exit.proxyUrl)
-              return !egressFailover || independentExit(handshakeRoute, failedExits)
+              // Recheck the live binding if it changes during the upgrade.
+              // The alternate has no further dial budget on a different route.
+              const live = egressFailover ? getVm(projectRoot, vm.id) : vm
+              const next = live && siwcRoute(live, exit.proxyUrl)
+              if (egressFailover && (!independentExit(next, failedExits) ||
+                  (handshakeRoute && (next.id !== handshakeRoute.id || next.endpoint !== handshakeRoute.endpoint)))) {
+                return false
+              }
+              handshakeRoute = next
+              return true
             },
             onDispatch(owner) {
               siwcAttemptOwner = owner
@@ -2754,7 +2762,8 @@ export async function handleCodexProtocol({
         ? classifyCodexFailure(result, { inputAudio }) : null
       lastAudioRejection = audioFailure?.reason === CODEX_AUDIO_UNSUPPORTED
       const failureReport = buildCodexFailureReport(result, audioFailure)
-      if (useSiwc && egressFailover && result.admissionBlocked && !logBag.attempt_count) {
+      if (useSiwc && egressFailover && !logBag.attempt_count &&
+          (result.admissionBlocked || result.siwcReconnect === 'exit_changed' || result.siwcReconnect === 'credential_rotated')) {
         await releaseActiveLeaseNow({ outcome: 'aborted' })
         break
       }

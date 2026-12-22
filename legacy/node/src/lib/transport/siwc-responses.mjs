@@ -580,7 +580,9 @@ export async function streamSiwcResponses({
         for (;;) {
           phase = 'before_send'
           checkBinding()
-          if (siwc.inferenceExit(vmId) !== exit) {
+          const currentExit = siwc.inferenceExit(vmId)
+          if (currentExit !== exit) {
+            if (acceptHandshakeExit?.(currentExit) === false) return exitChanged()
             throw Object.assign(new Error('SIWC exit changed before send'), { beforeSend: true, exitChanged: true })
           }
           const frame = wsSession.frame(outgoing, previousId, recovery === 'previous_response_not_found')
