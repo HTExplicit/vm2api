@@ -51,19 +51,48 @@ function Field({
   )
 }
 
+const recoveryLabels = new Map([
+  ['no_live_socket', '首次连接或原连接已关闭'],
+  ['credential_changed', '凭据已更换'],
+  ['exit_changed', '出口已更换'],
+  ['session_changed', '会话已切换'],
+  ['context_changed', '模型、工具或上下文已变化'],
+  ['parent_or_prefix_changed', '父响应或历史前缀不匹配'],
+  ['full_input', '完整输入'],
+  ['live_parent_unavailable', '原连接的父响应已失效'],
+  ['previous_response_not_found', '上游未找到父响应'],
+  ['handshake_426', '握手返回 426，已使用 HTTP'],
+])
+
 export function FailureDiagnosticsPanel({ row }: { row: UsageLogRow }) {
   const diagnostic = row.failureDiagnostics
   if (row.via === 'codex-siwc' || diagnostic?.component === 'codex-siwc') {
     const siwc = diagnostic?.component === 'codex-siwc' ? diagnostic : null
     const status = siwc?.upstreamHttpStatus ?? row.upstreamStatus
     const upstreamRequestId = diagnostic?.upstreamRequestId ?? null
-    const localRejection = row.errorCode === 'siwc_unsupported_capability' && row.attemptCount === 0
-    if (status == null && !upstreamRequestId && !localRejection) return null
+    const transport = siwc?.transport
+    const reason = transport?.recovery || transport?.fullReason
+    const localRejection = row.attemptCount === 0 &&
+      (row.errorCode === 'siwc_unsupported_capability' || row.errorCode === 'previous_response_not_found')
+    if (status == null && !upstreamRequestId && !localRejection && !transport) return null
     return (
       <section className='space-y-3' aria-label='请求诊断'>
         <h4 className='text-sm font-semibold'>请求诊断</h4>
         <dl className='space-y-2 text-xs'>
           <Field label='观测环节' value={localRejection ? 'vm2api 请求校验' : 'SIWC 上游请求'} />
+          {transport?.connectionReused != null && (
+            <Field label='上游连接' value={`${transport.upstream === 'websocket' ? 'WebSocket' : 'HTTP'} · ${transport.connectionReused ? '复用' : '新建'}`} />
+          )}
+          {transport?.inputMode && (
+            <Field label='输入方式' value={transport.inputMode === 'incremental' ? '增量续接' : '全量发送'} />
+          )}
+          {transport?.inputBytes != null && (
+            <Field label='上游输入大小' value={`${transport.inputBytes.toLocaleString('zh-CN')} 字节`} />
+          )}
+          {transport?.snapshotExceeded && (
+            <Field label='历史快照' value='超过 8 MiB，仅保留当前连接的续接状态' />
+          )}
+          {reason && <Field label='传输原因' value={recoveryLabels.get(reason) ?? '其他'} />}
           <Field
             label='上游状态'
             value={status == null ? null : String(status)}

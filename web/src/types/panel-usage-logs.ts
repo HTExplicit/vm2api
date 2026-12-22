@@ -26,6 +26,15 @@ export type FailureDiagnostics =
     }
   | {
       component: 'codex-siwc'
+      transport?: {
+        upstream?: 'http' | 'websocket'
+        connectionReused?: boolean
+        inputMode?: 'incremental' | 'full' | null
+        inputBytes?: number
+        snapshotExceeded?: boolean
+        recovery?: string
+        fullReason?: string
+      }
       upstreamRequestId: string | null
       upstreamHttpStatus: number | null
       responseErrorStatus?: number
