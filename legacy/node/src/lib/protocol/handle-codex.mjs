@@ -1305,7 +1305,8 @@ export async function handleCodexProtocol({
     ? formatNodeKey('codex_vm', preCheck.pin)
     : resolvedAllowedNodeKeys?.length === 1 && resolvedAllowedNodeKeys[0]
   if (
-    (liveParent && (previousId !== liveParent.id || !liveParent.owner || req._kinResponsesWs.siwcSocket.previous !== liveParent)) ||
+    (liveParent && (previousId !== liveParent.id || !liveParent.owner || req._kinResponsesWs.siwcSocket.previous !== liveParent ||
+      String(converted.body.model).split('/').at(-1) !== liveParent.model)) ||
     (previousId && !responseOwner && !(rawPreviousId && singleSlot)) ||
     (responseOwner &&
       (responseOwner.keyScopeId !== keyScopeId || (preCheck.pin && preCheck.pin !== responseOwner.vmId))) ||

@@ -5878,6 +5878,29 @@ test('oversized SIWC history keeps the live parent for 100 Fast tool turns witho
   } finally { client.terminate(); other.terminate() }
 })
 
+test('the rolling SIWC prefix survives a live-only turn and never drops a revised transcript', { timeout: 30000 }, async (t) => {
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_, i) => [completion('large_prefix_' + i)])
+  const client = await wireClient(await listenGateway(t, f, { upstreamTransport: 'prefer_websocket', maxBodyBytes: 16 * 1024 * 1024 }))
+  const user = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+  try {
+    const big = user('z'.repeat(9 * 1024 * 1024))
+    const first = (await wsTurn(client, { model, input: [big] })).at(-1).response
+    const delta = user('continue')
+    const second = (await wsTurn(client, { model, previous_response_id: first.id, input: [delta] })).at(-1).response
+    const full = [big, ...first.output, delta, ...second.output, user('next')]
+    const third = (await wsTurn(client, { model, input: full })).at(-1).response
+    assert.equal(upstream.requests[2].wire.previous_response_id, second.id)
+    assert.deepEqual(upstream.requests[2].wire.input, [user('next')])
+    const revised = [user('revision'), ...full.slice(1), ...third.output, user('last')]
+    await wsTurn(client, { model, input: revised })
+    assert.equal(upstream.requests[3].wire.previous_response_id, undefined)
+    assert.deepEqual(upstream.requests[3].wire.input, revised)
+    assert.equal(upstream.upgrades.length, 1)
+  } finally { client.terminate() }
+})
+
 test('oversized SIWC continuation never resends a delta as full history after upstream state loss', { timeout: 30000 }, async (t) => {
   const f = fixture(t)
   await f.bind()
