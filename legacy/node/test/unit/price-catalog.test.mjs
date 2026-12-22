@@ -1,5 +1,5 @@
 import test from 'node:test'
-import { calculateCost, costColumnsFromUsage } from '../../src/lib/admin/pricing.mjs'
+import { calculateCost, costColumnsFromUsage, subscriptionAllowanceMultiplier } from '../../src/lib/admin/pricing.mjs'
 import { buildPricing } from '../../src/lib/admin/pricing-view.mjs'
 import assert from 'node:assert/strict'
 import {
@@ -119,6 +119,28 @@ test('Ultrafast price overrides are resolved independently of the builtin promot
   assert.equal(setPriceOverride(`openai/${model}`, { ...FULL, modes: { ultrafast: FULL } }).ok, true)
   assert.equal(resolvePrice(model, during + 1).mode_sources.ultrafast, 'override')
   assert.equal(resolvePrice(model, during + 1).price.modes.ultrafast.output, FULL.output)
+})
+
+test('GPT-6.3 Astra subscriptions use 2x Fast without adding an Ultrafast or direct API rate', async () => {
+  const model = 'gpt-6.3-astra'
+  assert.equal(subscriptionAllowanceMultiplier(model, 'default'), 1)
+  assert.equal(subscriptionAllowanceMultiplier(model, 'priority'), 2)
+  assert.equal(subscriptionAllowanceMultiplier('openai/GPT-6.3-ASTRA', 'fast'), 2)
+  assert.equal(subscriptionAllowanceMultiplier(model, 'ultrafast'), null)
+  const rows = () => buildPricing().siwc_allowance_rates.filter((row) => row.model === model)
+  assert.deepEqual(rows().map(({ tier, multiplier }) => [tier, multiplier]), [['standard', 1], ['fast', 2]])
+  assert.equal(rows()[1].rates, null)
+
+  await syncModelsDev({ fetchImpl: async () => jsonResponse({ openai: { models: {
+    [model]: { cost: { input: 8, output: 40, cache_read: 0.4, cache_write: 10 } },
+  } } }) })
+  const usage = { service_tier: 'priority', input_tokens: 1000, output_tokens: 100 }
+  const snapshot = { subscription_billing_tier: 'fast', subscription_allowance_multiplier: 2, completed_billing_tier: 'default' }
+  assert.equal(rows()[1].rates.output, 80)
+  assert.equal(costColumnsFromUsage(usage, model, null, undefined, snapshot).total_cost, 0.024)
+  assert.equal(costColumnsFromUsage(usage, model, null, undefined,
+    { ...snapshot, subscription_allowance_multiplier: 2.5 }).total_cost, 0.03)
+  assert.equal(costColumnsFromUsage(usage, model).total_cost, null)
 })
 
 test('the SIWC panel shows the verified model-specific Ultrafast allowance rates', () => {

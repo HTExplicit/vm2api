@@ -34,11 +34,12 @@ export function buildPricing({ requestLog = null } = {}) {
     models: listPriceCatalog().map((entry) => ({ ...entry, in_policy: inPolicy.has(entry.id) })),
     siwc_allowance_rates: [...SUBSCRIPTION_ALLOWANCE_RATES].flatMap(([model, rates]) => {
       const resolved = resolvePrice(model)
-      const thresholds = resolved.price.tiers?.map((tier) => tier.above) || []
+      // The subscription multiplier can be known before the first catalog sync.
+      const thresholds = resolved?.price.tiers?.map((tier) => tier.above) || []
       return [null, ...thresholds].flatMap((above, i) =>
         Object.entries(rates).map(([tier, multiplier]) => {
-          const band = subscriptionAllowanceBand(resolved, above == null ? 0 : above + 1, multiplier)
-          return { model, tier, multiplier, above, through: thresholds[i] ?? null, rates: band.rates ?? null }
+          const band = resolved && subscriptionAllowanceBand(resolved, above == null ? 0 : above + 1, multiplier)
+          return { model, tier, multiplier, above, through: thresholds[i] ?? null, rates: band?.rates ?? null }
         }),
       )
     }),

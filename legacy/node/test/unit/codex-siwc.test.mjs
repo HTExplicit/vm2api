@@ -5785,6 +5785,41 @@ test('key speed uses credential-bound OAuth tiers for regular and persistent req
   assert.equal(seen.at(-1).reasoning.effort, 'disabled')
 })
 
+test('GPT-6.3 Astra Persistent sends priority on both SIWC WebSocket turns and records the separate echo', { timeout: 10000 }, async (t) => {
+  const astra = 'gpt-6.3-astra'
+  const f = fixture(t, {}, { catalogModel: astra })
+  f.setCatalog(() => jsonResponse({ models: [{ ...persistentModel(astra), service_tiers: [{ id: 'priority', name: 'Fast' }] }] }))
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_, i) => {
+    const end = completion('resp_astra_fast_' + i)
+    Object.assign(end.response, { model: astra, service_tier: 'default' })
+    return [end]
+  })
+  const logs = []
+  const client = await wireClient(await listenGateway(t, f, {
+    logs, upstreamTransport: 'prefer_websocket',
+    managedKey: { id: 'ws-astra', openai_speed_policy: fastestPolicy },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+  }))
+  try {
+    const first = (await wsTurn(client, { model: astra, input: 'start', reasoning: { effort: 'disabled' } })).at(-1)
+    assert.equal(first.type, 'response.completed', JSON.stringify(first))
+    const next = (await wsTurn(client, { model: astra, previous_response_id: first.response.id, input: 'continue' })).at(-1)
+    assert.equal(next.type, 'response.completed', JSON.stringify(next))
+    assert.deepEqual(upstream.requests.map(({ wire }) => [wire.model, wire.service_tier, wire.reasoning?.effort]),
+      [[astra, 'priority', 'disabled'], [astra, 'priority', 'disabled']])
+    assert.equal(upstream.requests[1].wire.previous_response_id, first.response.id)
+    assert.equal(logs.length, 2)
+    for (const log of logs) {
+      assert.equal(log.reasoning_effort, 'persistent')
+      assert.equal(log.openai_speed_trace.sent, 'priority')
+      assert.equal(log.completed_billing_tier, 'default')
+      assert.equal(log.subscription_billing_tier, 'fast')
+      assert.equal(log.subscription_allowance_multiplier, 2)
+    }
+  } finally { client.terminate() }
+})
+
 test('key speed applies on WebSocket prewarm, generation, and the next turn after policy changes', { timeout: 10000 }, async (t) => {
   const f = fixture(t)
   f.setCatalog(() => jsonResponse({ models: [speedCatalog(['priority', 'ultrafast'])] }))

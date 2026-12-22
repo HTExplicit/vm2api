@@ -94,7 +94,7 @@ SIWC 在 HTTP、SSE 和 WebSocket 上将上游明确返回的额度耗尽和模�
 
 SIWC 在绑定、重新启用和运行中每十分钟刷新账号目录，查询失败时使用同一绑定上次成功的结果。
 
-SIWC 和原生 Codex OAuth 按请求档位折算订阅费用。速度别名等价于在基础模型上指定 `service_tier`。GPT-6.2 Sol 和 Astra 的 Fast 为 2×、Ultrafast 为 6×。GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra、GPT-6 Sol 和 GPT-6 Luna 的 Fast 为 2.5×，其中 GPT-6.1 Sol 和 GPT-6 Astra 的 Ultrafast 为 8×。其他可用的 Fast 档采用 Pro 通用倍率 2.5×。标准档为 1×。[逐模型套餐倍率](https://learn.chatgpt.com/docs/pricing) · [Pro 套餐说明](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers)
+SIWC 和原生 Codex OAuth 按请求档位折算订阅费用。速度别名等价于在基础模型上指定 `service_tier`。GPT-6.3 Astra 的 Fast 为 2×，不支持 Ultrafast。GPT-6.2 Sol 和 Astra 的 Fast 为 2×、Ultrafast 为 6×。GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra、GPT-6 Sol 和 GPT-6 Luna 的 Fast 为 2.5×，其中 GPT-6.1 Sol 和 GPT-6 Astra 的 Ultrafast 为 8×。其他可用的 Fast 档采用 Pro 通用倍率 2.5×。标准档为 1×。[逐模型套餐倍率](https://learn.chatgpt.com/docs/pricing) · [Pro 套餐说明](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers)
 
 vm2api 先选模型的上下文价格档，再将订阅倍率应用于输入、输出、缓存读取和缓存写入的单价，分组倍率另计。日志保留上游回显和当时的计价依据。价格面板中的美元为网关折算金额。
 
