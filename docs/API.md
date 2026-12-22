@@ -190,7 +190,9 @@ vm2api 先选模型的上下文价格档，再将订阅倍率应用于输入、�
 
 `stream` 可省略，显式指定时必须为 `true`。每轮走既有鉴权、密钥范围、限流、调度、用量与日志链路；响应为独立 JSON `response.*` 事件，不带 `event:` / `data:` 或 `[DONE]`。同连接串行执行，接收队列最多 32 条，累计排队字节还受现有请求体上限约束；超过帧/字节上限关闭 1009，队列条数超限关闭 1008，二进制帧关闭 1003。客户端断开会取消当前 hop。普通 GET 未带 Upgrade 返回 426。
 
-每条客户端连接保存最多 32 条、共 8 MiB 的回放快照，包含本轮输入、推理和工具输出。引用未知、已淘汰或另一连接的 ID 时，网关返回 `400 previous_response_not_found`，客户端需要携带完整上下文重发。
+每条客户端连接保存最多 32 条、共 8 MiB 的完整回放快照，包含本轮输入、推理和工具输出。SIWC 上一次成功响应超过快照预算时，网关可在原连接上使用该响应 ID 继续发送增量。单独保留的请求默认参数最多 1 MiB，工具名称映射最多 64 KiB。不会保存残缺历史，也不会把增量请求单独作为完整输入重试。
+
+增量续接须匹配原密钥、账号、认证、出口、会话、模型和流。没有完整快照且无法继续时，网关返回 `400 previous_response_not_found`，客户端需移除 `previous_response_id` 并提供完整上下文。其他连接不能使用原连接的回放状态。
 
 `websocket.enabled` 和 `codex.websocket.enabled` 同时开启时接受客户端 WS，关闭任一开关会使新握手和后续 create 返回 `403 websocket_disabled`。当 `codex.upstream_transport` 为 `http` 时，网关把客户端 WS 请求转为上游 HTTP/SSE。SIWC 可以在客户端 WS 本地完成 `generate:false` 预热，首次生成时携带完整输入。原生 Codex 在强制 HTTP 时对预热返回 `400 unsupported_prewarm`。[OpenAI 传输配置](PANEL_API.md#openai-传输与隐私)
 
