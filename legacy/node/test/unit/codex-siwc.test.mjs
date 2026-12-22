@@ -5713,3 +5713,30 @@ test('Rust scheduler confines forced speed to key-scoped slots and rechecks the 
     await rt.shutdown({ drain: false, stopProcess: true })
   }
 })
+
+test('native Persistent cannot use Fast from a different account even without a key override', async (t) => {
+  const f = fixture(t)
+  const other = slot(f.root, 'b-fast')
+  for (const [vm, row] of [[f.vm, speedCatalog([])], [other, speedCatalog(['priority'], false)]]) {
+    const [account] = readCodexAccounts(f.root, vm.id)
+    saveNativePersistentCatalog(f.root, vm.id, account.access_token, [
+      { id: model, catalog: sanitizeCodexCatalogMetadata(row) },
+    ])
+  }
+  const input = { input: 'test', stream: false, reasoning: { effort: 'disabled' }, service_tier: 'priority' }
+  const native = async () => assert.fail('an incompatible account must not receive the request')
+  const result = await infer(f, 'openai.responses', input, { pin: null, native })
+  assert.equal(result.status, 400, JSON.stringify(result.payload))
+  assert.equal(result.payload.error.code, 'model_persistent_unavailable')
+  const sent = []
+  const fallback = await infer(f, 'openai.responses', input, {
+    pin: null, key: { id: 'key-mixed', openai_speed_policy: fastestPolicy },
+    native: async ({ envelope }) => {
+      sent.push(envelope.body)
+      return { ok: true, status: 200, body: completion().response }
+    },
+  })
+  assert.equal(fallback.status, 200, JSON.stringify(fallback.payload))
+  assert.equal(fallback.logBag.vm_id, f.vm.id)
+  assert.deepEqual(sent.map((body) => [body.service_tier, body.reasoning.effort]), [[undefined, 'disabled']])
+})
