@@ -99,6 +99,76 @@ fn overload(eng: &SchedulerEngine, id: CompactString, code: Option<&str>, status
 }
 
 #[tokio::test]
+async fn siwc_handshake_never_penalizes_the_account() {
+    use scheduler_core::health::is_request_scoped_failure;
+
+    let report = FailureReport {
+        http_status: 502,
+        error_class: ErrorClass::Transport,
+        error_signature: Some("siwc_ws_handshake_not_sent".into()),
+        ..Default::default()
+    };
+    assert!(is_request_scoped_failure(NodeType::CodexVm, &report));
+    assert!(!is_request_scoped_failure(NodeType::ClaudeVm, &report));
+    for (status, class) in [
+        (401, ErrorClass::AuthError),
+        (429, ErrorClass::RateLimit429),
+        (502, ErrorClass::Server5xx),
+        (504, ErrorClass::Transport),
+    ] {
+        let other = FailureReport {
+            http_status: status,
+            error_class: class,
+            ..report.clone()
+        };
+        assert!(!is_request_scoped_failure(NodeType::CodexVm, &other));
+    }
+    for mode in [
+        CredentialHealthMode::Off,
+        CredentialHealthMode::Shadow,
+        CredentialHealthMode::Enforce,
+    ] {
+        let (eng, _) = setup(&["a"], mode);
+        for i in 0..20 {
+            let lease = eng.acquire(request(&format!("dial-{i}"))).await.unwrap();
+            eng.release(ReleaseRequest {
+                lease_id: lease.lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(report.http_status),
+                error_class: Some(report.error_class),
+                error_signature: report.error_signature.clone(),
+                ..Default::default()
+            });
+            assert_eq!(eng.node_health_snapshot(FIRST), (0, 0, false, 0));
+            assert!(eng.node_quality(FIRST).is_none());
+            assert_eq!(eng.transient_ban_snapshot(FIRST), (0, None, None));
+            assert_eq!(eng.model_cooldown_until_ms(FIRST, "gpt-5.4"), 0);
+        }
+        let next = eng.acquire(request("ordinary-transport")).await.unwrap();
+        release_err(&eng, &next.lease_id, ErrorClass::Transport, 502, None);
+        assert!(eng.node_health_snapshot(FIRST).0 > 0);
+    }
+
+    let (eng, _) = setup(&["a", "b"], CredentialHealthMode::Enforce);
+    let lease = eng.acquire(request("retry")).await.unwrap();
+    let old = lease.selected_node.node_key;
+    let mut next = request("retry");
+    next.attempt_no = 3;
+    let switched = eng
+        .switch(SwitchRequest {
+            release_lease_id: lease.lease_id,
+            failure: report,
+            next_attempt: next,
+        })
+        .await
+        .unwrap();
+    assert_ne!(switched.selected_node.node_key, old);
+    assert_eq!(eng.node_health_snapshot(&old), (0, 0, false, 0));
+    assert!(eng.node_quality(&old).is_none());
+    release_ok(&eng, &switched.lease_id);
+}
+
+#[tokio::test]
 async fn codex_overload_twenty_attempts_never_block_the_only_account() {
     for mode in [
         CredentialHealthMode::Off,

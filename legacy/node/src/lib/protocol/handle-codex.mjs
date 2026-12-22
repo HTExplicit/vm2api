@@ -59,6 +59,7 @@ import {
 } from '../transport/codex-kernel-supervisor.mjs'
 import { deriveCodexIdentityFromComputerProfile, readComputerProfile } from '../identity/unified-identity.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
+import { resolveSlotOAuthProxy } from '../vm/proxy-resolve.mjs'
 import { vmNodeId } from '../cluster/placement.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
 import { openaiUsageAccountId, readCodexAccounts, upsertCodexAccount, persistCodexCredentialState, markCodexGrantDead } from '../vm/codex-slot.mjs'
@@ -125,6 +126,7 @@ import {
   VIRTUAL_POOL_IDS,
   classifyErrorClass,
   formatNodeKey,
+  resolveExitId,
   formatSchedulerError,
 } from '../scheduler/scheduler-runtime.mjs'
 
@@ -389,6 +391,56 @@ function codexQuotaFailure(result) {
 
 function siwcProviderStatus(result) {
   return result?.upstreamHttpStatus ?? result?.responseErrorStatus ?? null
+}
+
+// Reserved for local transport evidence. Provider error codes are untrusted.
+const SIWC_HANDSHAKE_NOT_SENT = 'siwc_ws_handshake_not_sent'
+
+function unsentSiwcHandshake(result) {
+  return result?.siwcPhase === 'handshake' && result.siwcDelivery === 'not_sent' &&
+    result.siwcReconnect === 'handshake_failed' && result.transportError === true &&
+    result.status === 502 && result.body?.error?.code === 'siwc_upstream_transport' &&
+    !result.committed && !result.cooldown && !result.grantDead &&
+    upstreamSentOf(result) === '0' && siwcProviderStatus(result) == null
+}
+
+// Compare the binding AND the actual tunnel endpoint. Two proxy records
+// may point at the same address. Keep these identities out of diagnostics.
+function siwcRoute(vm, url) {
+  const id = resolveExitId({ vm })
+  const endpoint = url === '' && isLocalEgressProxy(vm.proxy)
+    ? 'direct' : resolveExitId({ proxyUrl: url })
+  return id && endpoint ? { id, endpoint } : null
+}
+
+function independentExit(route, failed) {
+  return !!route && failed.length > 0 &&
+    failed.every((other) => other && other.id !== route.id && other.endpoint !== route.endpoint)
+}
+
+// A switch must intersect, never replace, the original authorization and
+// speed constraints. Empty allowedNodeKeys means unrestricted in Rust.
+function handshakeAlternates({ slots, projectRoot, siwc, failedExits, owner, allowedNodeKeys,
+  excludeNodes, body, speedTier, reasoning, groupId }) {
+  if (!owner || !failedExits.length || failedExits.includes(null)) return []
+  const rows = slots.filter((slot) => {
+    if (!slot.codex_siwc?.enabled || !isCodexSlotReady(slot) || slot.unschedulable ||
+        (allowedNodeKeys && !allowedNodeKeys.includes(formatNodeKey('codex_vm', slot.id)))) return false
+    try {
+      const live = getVm(projectRoot, slot.id)
+      const binding = readCodexSiwc(projectRoot, slot.id)
+      if (!live || !binding?.enabled || sameSiwcOwner(owner, binding.owner)) return false
+      return independentExit(siwcRoute(live, resolveSlotOAuthProxy(live, siwc.proxyPool)), failedExits)
+    } catch {
+      // Missing or unresolvable bindings cannot establish a different route.
+      return false
+    }
+  })
+  const [choice] = speedChoices({ rows, model: body.model, tiers: [speedTier] }, {
+    excludeNodes, siwcOnly: true, reasoning, groupId,
+    clock: reasoning?.sdk || body.tools?.some?.((t) => t?.type === 'clock'),
+  })
+  return choice?.slots.map((slot) => formatNodeKey('codex_vm', slot.id)) || []
 }
 
 function siwcModelOverloaded(result) {
@@ -709,13 +761,17 @@ function persistCodexSlotFailure(
 function buildCodexFailureReport(result, classification = null) {
   const httpStatus = Number(result?.status) || 0
   if (result?.staleFeedback) return { http_status: httpStatus, error_class: 'request_protocol' }
+  if (unsentSiwcHandshake(result)) {
+    return { http_status: 502, error_class: 'transport', error_signature: SIWC_HANDSHAKE_NOT_SENT }
+  }
   const overload = codexUpstreamOverload(result)
   if (overload) return { http_status: httpStatus, error_class: 'overloaded529', error_signature: overload }
   const code = String(result?.body?.error?.code || result?.error_code || result?.error || '').trim()
   const msg = String(result?.body?.error?.message || result?.error || '').trim()
   const signature = classification?.reason === CODEX_AUDIO_UNSUPPORTED
     ? CODEX_AUDIO_UNSUPPORTED
-    : code === CODEX_AUDIO_UNSUPPORTED ? 'invalid_request' : code
+    : code === CODEX_AUDIO_UNSUPPORTED ? 'invalid_request'
+      : code === SIWC_HANDSHAKE_NOT_SENT ? 'siwc_upstream_error' : code
   let errorClass
   if (result?.cooldown) {
     errorClass = 'rate_limit429'
@@ -1476,6 +1532,9 @@ export async function handleCodexProtocol({
   let hops = 0
   let attempts = retryRoute?.attempts || 0
   let siwcReconnect = retryRoute?.siwcReconnect || null
+  const failedExits = []
+  let firstTransportFailure
+  let egressFailover
   let siwcReselection = retryRoute?.siwcReselection || null
   let historyRetried = retryRoute?.historyRetried === true
   let siwcDeadline
@@ -1624,7 +1683,8 @@ export async function handleCodexProtocol({
       return rejectContinuation()
     }
     let scheduler = codexSchedulerDiagnostics(acquired, isToolContinuation || boundAudio)
-    if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
+    let activePoolId = acquired.resolved_pool_id
+    if (activePoolId) logBag.resolved_pool_id = activePoolId
 
     const finishSwitch = ({ aborted, fatalErr }) => {
       if (aborted) {
@@ -1633,7 +1693,7 @@ export async function handleCodexProtocol({
       }
       return respondCodexSchedulerError({ res, json, stats, logBag, err: fatalErr })
     }
-    const switchCodexNode = async (failureReport) => {
+    const switchCodexNode = async (failureReport, alternateKeys = null) => {
       if (gone.signal.aborted) {
         await releaseActiveLeaseNow({ outcome: 'aborted' })
         return { ok: false, aborted: true }
@@ -1643,6 +1703,12 @@ export async function handleCodexProtocol({
       if (failureReport.error_signature === CODEX_AUDIO_UNSUPPORTED) modelGatedNodeKeys.add(failedNodeKey)
       switches += 1
       const release = { outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error', ...failureReport }
+      if (egressFailover && !alternateKeys) {
+        // The alternate may have stopped or failed admission after selection.
+        // There is no provider failure to charge until a request was sent.
+        await releaseActiveLeaseNow(logBag.attempt_count ? release : { outcome: 'aborted' })
+        return { ok: false, exhausted: true }
+      }
       if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin || boundAudio || previousId) {
         await releaseActiveLeaseNow(release)
         return { ok: false, exhausted: true }
@@ -1650,8 +1716,10 @@ export async function handleCodexProtocol({
       const prevLeaseId = activeLeaseId
       try {
         const excludeNodes = retryExclusions()
-        if (!plan && speedTier) await speedAdmission(!!siwcFailover || baseAcquireParams.siwcOnly, excludeNodes)
-        const switched = plan
+        if (!alternateKeys && !plan && speedTier) await speedAdmission(!!siwcFailover || baseAcquireParams.siwcOnly, excludeNodes)
+        // A transport retry keeps the admitted tier and capability group.
+        // Do not run speed fallback again or queue behind the failed exit.
+        const switched = plan && !alternateKeys
           ? await acquireWithPolicy(excludeNodes, { release_lease_id: prevLeaseId, failure: failureReport })
           : await rt.switchNode(
               {
@@ -1660,6 +1728,7 @@ export async function handleCodexProtocol({
                 next_attempt: {
                   ...baseAcquireParams,
                   ...(siwcFailover && { siwcOnly: true, noQueue: true }),
+                  ...(alternateKeys && { allowedNodeKeys: alternateKeys }),
                   attemptNo: attempts + 1,
                   excludeNodes,
                   modelGatedNodeKeys: [...modelGatedNodeKeys],
@@ -1672,6 +1741,11 @@ export async function handleCodexProtocol({
           return { ok: false, exhausted: true }
         }
         activeLeaseId = switched.lease_id
+        if (alternateKeys && (switched.resolved_pool_id !== activePoolId ||
+            !alternateKeys.includes(formatNodeKey('codex_vm', switched.selected_node?.node_id)))) {
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+          return { ok: false, exhausted: true }
+        }
         activeVmId = String(switched.selected_node?.node_id || '')
         activeStoodIn = switched.stood_in === true
         activeResetGeneration = Number(switched.reset_generation) || activeResetGeneration
@@ -1679,7 +1753,8 @@ export async function handleCodexProtocol({
         scheduler = codexSchedulerDiagnostics(switched, isToolContinuation, failureReport)
         activeCommitted = false
         commitPromise = null
-        if (switched.resolved_pool_id) logBag.resolved_pool_id = switched.resolved_pool_id
+        activePoolId = switched.resolved_pool_id
+        if (activePoolId) logBag.resolved_pool_id = activePoolId
         return { ok: true }
       } catch (switchErr) {
         if (isAbortErr(switchErr, gone.signal)) {
@@ -1908,6 +1983,7 @@ export async function handleCodexProtocol({
       let responseId = null
       let expiredConnectionFrame = null
       let siwcAttemptOwner
+      let handshakeRoute
       const attemptStartedAt = Date.now()
       const kernelRunId = useSiwc ? null : codexKernelRunId(vm.id)
       let outboundSessionId = siwcCacheKey
@@ -2010,6 +2086,10 @@ export async function handleCodexProtocol({
             persistentGroupId: groupId,
             reasoningConfig: reasoning,
             excludedSiwcOwners: overloadedOwners,
+            acceptHandshakeExit(exit) {
+              handshakeRoute = siwcRoute(vm, exit.proxyUrl)
+              return !egressFailover || independentExit(handshakeRoute, failedExits)
+            },
             onDispatch(owner) {
               siwcAttemptOwner = owner
               feedback = beginSiwcFeedback(vm.id, outboundBody.model)
@@ -2264,7 +2344,15 @@ export async function handleCodexProtocol({
         return afterHop?.(result, { blockSessionOn400: false })
       }
       const runAttempt = async (recoverExpiredConnection = false) => {
+        handshakeRoute = null
         let result = await runHop(recoverExpiredConnection)
+        if (useSiwcWs && unsentSiwcHandshake(result)) {
+          failedExits.push(handshakeRoute)
+          firstTransportFailure ??= {
+            phase: result.siwcPhase, delivery: result.siwcDelivery,
+            networkError: result.siwcTransport?.networkError || 'handshake_failed',
+          }
+        }
         if (!useSiwc && !isSharedMode && !triedNativeRefresh && !result?.committed && !hopEmitted && !res.headersSent &&
             !gone.signal.aborted && attempts < failoverBudget.maxAttempts && classifyCodexFailure(result)?.tokenExpired) {
           triedNativeRefresh = true
@@ -2345,6 +2433,7 @@ export async function handleCodexProtocol({
       let sameAccountRetries = result?.transport_retried || result?.reasoning_history_retried ? 1 : 0
       while (
         !policyRefusal &&
+        !egressFailover &&
         !(useSiwc && siwcModelOverloaded(result)) &&
         attempts < failoverBudget.maxAttempts &&
         (!useSiwc || Date.now() < siwcDeadline)
@@ -2439,14 +2528,21 @@ export async function handleCodexProtocol({
       if (useSiwc) {
         logBag.upstream_status = siwcProviderStatus(result)
         const upstreamRequestId = sanitizeErrorToken(result?.headers?.['x-request-id'])
+        if (egressFailover) {
+          egressFailover.outcome = result.terminalState === 'verified' ? 'verified'
+            : result.exitMismatch ? 'exit_changed' : result.terminalState || 'failed'
+          if (result.siwcTransport?.networkError) egressFailover.networkError = result.siwcTransport.networkError
+        }
         logBag.failure_diagnostics = {
           component: 'codex-siwc',
           scheduler,
+          ...(firstTransportFailure && { firstTransportFailure }),
+          ...(egressFailover && { egressFailover }),
           ...(staleFeedback && { staleFeedback }),
           ...(lastSiwcLimit && { cooldown: { ...lastSiwcLimit, switched: lastSiwcLimit.attempt < logBag.attempt_count } }),
           ...(result?.siwcPhase && { phase: result.siwcPhase, delivery: result.siwcDelivery }),
           ...(siwcReselection && { ...siwcReselection }),
-          ...(siwcReconnect && { ...siwcReconnect, reconnectSucceeded: result?.terminalState === 'verified' }),
+          ...(siwcReconnect && { ...siwcReconnect, reconnectSucceeded: !egressFailover && result?.terminalState === 'verified' }),
           ...(historyRetried && { historyRetried }),
           ...(result?.lastHeartbeatAt && { lastHeartbeatAt: result.lastHeartbeatAt }),
           ...(result?.lastBusinessEventAt && { lastBusinessEventAt: result.lastBusinessEventAt }),
@@ -2658,6 +2754,10 @@ export async function handleCodexProtocol({
         ? classifyCodexFailure(result, { inputAudio }) : null
       lastAudioRejection = audioFailure?.reason === CODEX_AUDIO_UNSUPPORTED
       const failureReport = buildCodexFailureReport(result, audioFailure)
+      if (useSiwc && egressFailover && result.admissionBlocked && !logBag.attempt_count) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        break
+      }
       if (useSiwc && result.status === 400 && siwcProviderStatus(result) == null && !result.admissionBlocked) {
         await releaseActiveLeaseNow({ outcome: 'aborted' })
         break
@@ -2704,6 +2804,34 @@ export async function handleCodexProtocol({
       const canSwitch = lastAudioRejection
         ? audioFailure.failoverable && !activeCommitted && !result.committed
         : localAdmissionChanged || overloadBeforeDelivery || isCodexFailoverError(result)
+      if (useSiwcWs && unsentSiwcHandshake(result) && !egressFailover && !policyRefusal && !staleFeedback &&
+          !activeCommitted && !hopEmitted && !res.headersSent && clientFirstWriteMs == null && !conversionError &&
+          !logBag.attempt_count && !preCheck.pin && !isToolContinuation && !boundAudio && !retryRoute &&
+          !effectiveIdentity?.parentSessionId && !converted.body.conversation &&
+          !input.some((item) => boundFile(item) || item?.type === 'item_reference' ||
+            (Array.isArray(item?.content) && item.content.some(boundFile))) &&
+          switches < failoverBudget.maxSwitches && attempts < failoverBudget.maxAttempts &&
+          !gone.signal.aborted && Date.now() < siwcDeadline && activePoolId) {
+        excludedNodeKeys.add(formatNodeKey('codex_vm', vm.id))
+        const alternates = handshakeAlternates({
+          slots: scopedSpeedSlots(), projectRoot, siwc, failedExits, owner: siwcAttemptOwner,
+          allowedNodeKeys: baseAcquireParams.allowedNodeKeys, excludeNodes: retryExclusions(),
+          body: converted.body, speedTier, reasoning, groupId,
+        })
+        egressFailover = { attempted: alternates.length > 0, outcome: 'no_alternate' }
+        logBag.failure_diagnostics.egressFailover = egressFailover
+        if (alternates.length) {
+          siwcFailover = {
+            result, vmId: vm.id, attemptCount: 0, diagnostics: logBag.failure_diagnostics,
+            usageAccountId: logBag.usage_account_id,
+          }
+          if (siwcAttemptOwner) overloadedOwners.push(siwcAttemptOwner)
+          const sw = await switchCodexNode(failureReport, alternates)
+          if (sw.ok) continue
+          if (sw.aborted || sw.fatalErr) return finishSwitch(sw)
+          break
+        }
+      }
       if (!policyRefusal && !result?.siwcReconnect && upstreamSentOf(result) !== 'unknown' && canSwitch) {
         const sw = await switchCodexNode(failureReport)
         if (sw.ok) continue
@@ -2728,6 +2856,7 @@ export async function handleCodexProtocol({
   if (siwcFailover && siwcFailover.attemptCount === logBag.attempt_count) {
     last = siwcFailover.result
     logBag.vm_id = siwcFailover.vmId
+    if (Object.hasOwn(siwcFailover, 'usageAccountId')) logBag.usage_account_id = siwcFailover.usageAccountId
     logBag.failure_diagnostics = siwcFailover.diagnostics
   }
   if (last && !last.ok && !gone.signal.aborted && !lastAudioRejection && (logBag.via !== 'codex-siwc' || siwcProviderStatus(last) != null)) {

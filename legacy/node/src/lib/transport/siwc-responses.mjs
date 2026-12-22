@@ -171,6 +171,20 @@ export function formatSiwcBody(body, outboundSessionId) {
   return prepareSiwcBody(body, outboundSessionId).outgoing
 }
 
+// A dial error can include the proxy URL and credentials. Only return a
+// bounded category, never an exception, URL or untrusted error code.
+function networkErrorCategory(error, timedOut) {
+  const code = error?.code || error?.cause?.code
+  if (timedOut || code === 'ETIMEDOUT' || /timed? ?out/i.test(error?.message)) return 'timeout'
+  if (['proxy_connect_failed', 'proxy_unavailable', 'proxy_required'].includes(code) ||
+      error?.name === 'SocksClientError' || /socks|proxy connect/i.test(error?.message)) return 'proxy_connect'
+  if (['ECONNRESET', 'EPIPE'].includes(code)) return 'connection_reset'
+  if (code === 'ECONNREFUSED') return 'connection_refused'
+  if (['ENOTFOUND', 'EAI_AGAIN'].includes(code)) return 'dns'
+  if (/^(ERR_TLS_|ERR_SSL_|CERT_)/.test(code)) return 'tls'
+  return 'handshake_failed'
+}
+
 function failure(status, code, message, extras = {}) {
   return {
     ok: false,
@@ -389,6 +403,7 @@ export async function streamSiwcResponses({
   onEvent,
   onUpstreamRequest,
   onDispatch,
+  acceptHandshakeExit,
   excludedSiwcOwners,
   reserveHistoryRetry,
   persistentGroupId,
@@ -539,11 +554,18 @@ export async function streamSiwcResponses({
       return redaction ? createSseRestorer(redaction) : null
     }
 
+    const exitChanged = () => {
+      wsSession.close()
+      return result(failure(502, 'siwc_exit_changed', 'SIWC 备用出口已变化。', {
+        upstreamSent, admissionBlocked: true, exitMismatch: true,
+      }))
+    }
     if (wsSession) {
       armIdle()
       transport = { upstream: 'websocket', connectionReused: false, inputMode: null, inputBytes: 0 }
       phase = 'handshake'
       const exit = siwc.inferenceExit(vmId)
+      if (acceptHandshakeExit?.(exit) === false) return exitChanged()
       const connection = await wsSession.connect(
         siwc.responsesUrl,
         exit,
@@ -636,8 +658,10 @@ export async function streamSiwcResponses({
       checkBinding()
       const { stream_id, ...wire } = outgoing
       phase = 'http'
+      const httpExit = siwc.inferenceExit(vmId)
+      if (wsSession && acceptHandshakeExit?.(httpExit) === false) return exitChanged()
       const exit = observeHttpExit(
-        siwc.inferenceExit(vmId),
+        httpExit,
         combined,
         (reused) => {
           transport.connectionReused = reused
@@ -668,6 +692,7 @@ export async function streamSiwcResponses({
       response.body.setEncoding('utf8')
       await readApiSseLines(response.body.iterator({ destroyOnReturn: false }), turn.line, restorer)
     }
+    if (wsSession && !turn.terminal && upstreamSent === 'unknown') transport.networkError = 'stream_interrupted'
     return result(
       turn.terminal ||
         failure(502, 'siwc_upstream_stream_incomplete', 'SIWC 响应在终止事件前断开。', {
@@ -696,12 +721,16 @@ export async function streamSiwcResponses({
       }))
     }
     if (wsSession && upstreamSent === 'unknown' && phase !== 'http' && !turn?.terminal) {
+      transport.networkError = combined.aborted ? 'timeout' : 'stream_interrupted'
       return result(failure(502, 'siwc_upstream_stream_incomplete', 'SIWC 响应在终止事件前断开。', {
         committed, upstreamSent, terminalState: 'incomplete', responseId: turn?.responseId,
         nextSequence: turn?.nextSequence, lastEventType: turn?.lastEventType,
         lastEventAgoMs: turn?.lastEventAt == null ? null : Math.max(0, Date.now() - turn.lastEventAt),
         failureReason: combined.aborted ? 'stream_timeout' : 'websocket_interrupted',
       }))
+    }
+    if (phase === 'handshake' && !error.status && upstreamHttpStatus == null) {
+      transport.networkError = networkErrorCategory(error, combined.aborted)
     }
     return result(
       failure(

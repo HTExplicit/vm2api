@@ -4548,6 +4548,164 @@ test('Persistent overload retry skips the account without this mode and honors k
 
 const recoveryBudget = { max_same_account_retries: 3, max_account_switches: 1, same_account_retry_delay_ms: 0 }
 
+async function handshakeFixture(t, { failover = recoveryBudget, backup = true, onSwitch, failBackup = false, pin = false } = {}) {
+  let client
+  t.after(() => client?.terminate())
+  const f = fixture(t)
+  await f.bind()
+  const upstream = await listenSiwcWireProvider(t, f, (_wire, i) => [completion('handshake_' + i)])
+  const shared = getVm(f.root, f.vm.id).proxy
+  for (const [id, proxy] of [
+    ['b-shared', shared],
+    ['c-alias', { ...shared, id: 'alias' }],
+    ...(backup ? [['d-backup', { ...shared, id: 'other' }]] : []),
+  ]) {
+    slot(f.root, id, { proxy })
+    await f.bind(id)
+  }
+  if (backup) await upstream.bindProxy('d-backup')
+  const logs = [], switches = [], releases = [], dials = []
+  const runtime = createMockSchedulerRuntime({
+    projectRoot: f.root,
+    sessionGate: true,
+    onSwitch({ body }) {
+      switches.push(body)
+      onSwitch?.(f, shared)
+    },
+    onRelease({ payload }) { releases.push(payload) },
+  })
+  const state = { fail: true }
+  const host = await listenGateway(t, f, {
+    upstreamTransport: 'prefer_websocket', logs, schedulerRuntime: runtime, failover,
+    codexOps: {
+      streamSiwcResponses(args) {
+        const session = args.wsSession
+        if (!Object.hasOwn(session, 'connect')) {
+          const connect = session.connect.bind(session)
+          session.connect = async (...params) => {
+            const primary = params[1].proxyUrl === shared.url
+            dials.push(primary ? 'primary' : 'backup')
+            if (state.fail && (primary || failBackup)) {
+              throw Object.assign(new Error('private-detail http://secret@127.0.0.1'), {
+                code: dials.length === 1 ? 'ECONNRESET' : 'ETIMEDOUT',
+              })
+            }
+            return connect(...params)
+          }
+        }
+        return streamSiwcResponses(args)
+      },
+    },
+  })
+  client = new WebSocket('ws://' + host + '/v1/responses', {
+    headers: { 'x-session-id': 'same-client-session', ...(pin && { 'x-kin-vm': f.vm.id }) },
+  })
+  await once(client, 'open')
+  return { client, state, logs, dials, switches, releases, runtime, upstream }
+}
+
+test('SIWC retries a failed handshake on one independent exit without a duplicate create', { timeout: 8000 }, async (t) => {
+  const { client, logs, dials, switches, releases, runtime, upstream } = await handshakeFixture(t)
+  const reply = await wsTurn(client, { model, input: 'once' })
+  assert.equal(reply.at(-1).type, 'response.completed', JSON.stringify(reply))
+  assert.deepEqual(dials, ['primary', 'primary', 'backup'])
+  assert.equal(switches.length, 1)
+  assert.equal(switches[0].failure.error_signature, 'siwc_ws_handshake_not_sent')
+  assert.deepEqual(switches[0].next_attempt.allowedNodeKeys, ['codex_vm:d-backup'])
+  assert.equal(switches[0].next_attempt.siwcOnly, true)
+  assert.equal(switches[0].next_attempt.noQueue, true)
+  assert.equal(upstream.requests.length, 1)
+  assert.equal(logs[0].attempt_count, 1)
+  assert.equal(logs[0].vm_id, 'd-backup')
+  const diag = logs[0].failure_diagnostics
+  assert.equal(diag.firstTransportFailure.networkError, 'connection_reset')
+  assert.equal(diag.reconnectSucceeded, false)
+  assert.deepEqual(diag.egressFailover, { attempted: true, outcome: 'verified' })
+  assert.doesNotMatch(JSON.stringify(diag), /private-detail|secret|127\.0\.0\.1|px-bound/)
+  assert.deepEqual(releases.map((r) => r.outcome), ['ok'])
+  assert.equal(runtime.inflightCount(), 0)
+})
+
+test('SIWC unsent handshake keeps the original 502 when no safe alternate exists or budgets run out', { timeout: 12000 }, async (t) => {
+  for (const [options, expected] of [
+    [{ backup: false }, 2],
+    [{ pin: true }, 2],
+    [{ failover: { ...recoveryBudget, max_total_attempts: 2 } }, 2],
+    [{ failover: { ...recoveryBudget, max_account_switches: 0 } }, 2],
+    [{ failBackup: true, failover: { ...recoveryBudget, max_account_switches: 3 } }, 3],
+  ]) {
+    const { client, dials, releases, runtime, upstream, logs } = await handshakeFixture(t, options)
+    const [frame] = await wsTurn(client, { model, input: 'hello' })
+    assert.equal(frame.status, 502)
+    assert.equal(frame.error.code, 'siwc_upstream_transport')
+    assert.equal(dials.length, expected)
+    assert.equal(logs[0].attempt_count, 0)
+    assert.equal(logs[0].failure_diagnostics.delivery, 'not_sent')
+    assert.equal(logs[0].failure_diagnostics.transport.networkError, 'timeout')
+    assert.equal(releases.at(-1).error_signature, 'siwc_ws_handshake_not_sent')
+    assert.equal(upstream.requests.length, 0)
+    assert.equal(runtime.inflightCount(), 0)
+    client.terminate()
+  }
+})
+
+test('SIWC refuses an alternate rebound to the failed tunnel during switch', { timeout: 8000 }, async (t) => {
+  const { client, dials, runtime, upstream, logs, releases } = await handshakeFixture(t, {
+    onSwitch(f, proxy) {
+      const file = path.join(f.root, 'vms', 'd-backup.json')
+      fs.writeFileSync(file, JSON.stringify({ ...getVm(f.root, 'd-backup'), proxy }))
+    },
+  })
+  const [frame] = await wsTurn(client, { model, input: 'hello' })
+  assert.equal(frame.status, 502)
+  assert.equal(logs[0].failure_diagnostics.egressFailover.outcome, 'exit_changed')
+  assert.deepEqual(dials, ['primary', 'primary'])
+  assert.equal(releases.at(-1).outcome, 'aborted')
+  assert.equal(runtime.inflightCount(), 0)
+  assert.equal(upstream.requests.length, 0)
+})
+
+test('SIWC keeps the selected pool and releases a fallback-pool lease before dialing', { timeout: 8000 }, async (t) => {
+  const { client, runtime, releases, dials, upstream } = await handshakeFixture(t)
+  const switchNode = runtime.switchNode.bind(runtime)
+  runtime.switchNode = async (...args) => ({ ...await switchNode(...args), resolved_pool_id: 'other' })
+  const [frame] = await wsTurn(client, { model, input: 'keep pool' })
+  assert.equal(frame.status, 502)
+  assert.deepEqual(dials, ['primary', 'primary'])
+  assert.equal(releases.at(-1).outcome, 'aborted')
+  assert.equal(runtime.inflightCount(), 0)
+  assert.equal(upstream.requests.length, 0)
+})
+
+test('SIWC confirmed handshake rejection cannot supply the private transport signature', { timeout: 8000 }, async (t) => {
+  const { client, state, upstream, logs, releases, switches } = await handshakeFixture(t, {
+    failover: { max_same_account_retries: 0, max_account_switches: 0 },
+  })
+  state.fail = false
+  upstream.upgradeStatus = 502
+  upstream.upgradeError = 'siwc_ws_handshake_not_sent'
+  const [frame] = await wsTurn(client, { model, input: 'rejected' })
+  assert.equal(frame.status, 502)
+  assert.equal(logs[0].failure_diagnostics.upstreamHttpStatus, 502)
+  assert.equal(logs[0].failure_diagnostics.firstTransportFailure, undefined)
+  assert.notEqual(releases.at(-1).error_signature, upstream.upgradeError)
+  assert.equal(switches.length, 0)
+})
+
+test('SIWC does not move expanded history or tool results after handshake failure', { timeout: 8000 }, async (t) => {
+  const { client, state, switches, upstream, runtime } = await handshakeFixture(t)
+  state.fail = false
+  const first = await wsTurn(client, { model, input: 'first' })
+  state.fail = true
+  const [frame] = await wsTurn(client, { model, previous_response_id: first.at(-1).response.id, input: 'continue' })
+  assert.equal(frame.status, 502)
+  const [tool] = await wsTurn(client, { model, input: [{ type: 'function_call_output', call_id: 'c', output: 'ok' }] })
+  assert.equal(tool.status, 502)
+  assert.equal(switches.length, 0)
+  assert.equal(upstream.requests.length, 1)
+  assert.equal(runtime.inflightCount(), 0)
+})
+
 for (const code of [1006, 1012, 1011]) {
   test('SIWC socket ' + code + ' preserves only verified parents before and after delivery', { timeout: 10000 }, async (t) => {
     const f = fixture(t)

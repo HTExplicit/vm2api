@@ -133,7 +133,10 @@ export function formatRecoveryHint(
     }
     case 'probe': {
       const target =
-        recovery.next_probe_at ?? recovery.at_ms ?? recovery.until_ms
+        recovery.next_probe_at_ms ??
+        recovery.next_probe_at ??
+        recovery.at_ms ??
+        recovery.until_ms
       const rem = formatRemainingShort(target, nowMs)
       return rem ? `探针探测 (${rem})` : '等待探针验证'
     }
