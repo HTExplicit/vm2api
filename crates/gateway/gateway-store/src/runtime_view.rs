@@ -110,7 +110,6 @@ struct RuntimeViewInner {
     vm_db_states: DashMap<CompactString, VmDbRuntimeOverlay>,
     vm_sigs: DashMap<PathBuf, FileStatSig>,
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
-    platform_slots: ArcSwap<HashMap<String, String>>,
     /// Risk scope views by node key, replaced whole by every topology sync.
     scope_accounts: ArcSwap<HashMap<String, Arc<serde_json::Value>>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
@@ -132,7 +131,6 @@ struct RuntimeViewInner {
 ///
 /// Guarantees ZERO per-request synchronous disk I/O on hot paths.
 pub struct RuntimeViewStore {
-    pub platform_secret: std::sync::OnceLock<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
     pub overlay: std::sync::OnceLock<Arc<dyn crate::KeyScopeOverlay>>,
     inner: Arc<RuntimeViewInner>,
     db: Option<StoreDatabase>,
@@ -194,7 +192,6 @@ impl RuntimeViewStore {
             vm_db_states: DashMap::new(),
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
-            platform_slots: ArcSwap::default(),
             scope_accounts: ArcSwap::default(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
@@ -208,7 +205,6 @@ impl RuntimeViewStore {
 
         let store = Arc::new(Self {
             overlay: std::sync::OnceLock::new(),
-            platform_secret: std::sync::OnceLock::new(),
             inner: Arc::clone(&inner),
             db,
         });
@@ -411,25 +407,6 @@ impl RuntimeViewStore {
         let records = match db {
             StoreDatabase::Postgres(pool) => load_api_endpoints_pg(pool).await?,
         };
-        let client = db
-            .pool()
-            .get()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        let mut slots = HashMap::new();
-        if pg_table_columns(&client, "api_endpoint_keys")
-            .await
-            .contains("source_vm_id")
-        {
-            let bindings=client.query("SELECT k.endpoint_id,k.source_vm_id FROM api_endpoint_keys k
-                JOIN openai_api_accounts a ON a.vm_id=k.source_vm_id AND a.account_id=k.source_account_id AND a.key_id=k.id
-                WHERE k.source_vm_id<>'' AND a.enabled=1 AND k.disabled=0 AND a.call_error_json IS NULL
-                AND NOT EXISTS (SELECT 1 FROM api_endpoint_keys other WHERE other.endpoint_id=k.endpoint_id AND other.id<>k.id)",&[]).await.map_err(|e|StoreError::Database(e.to_string()))?;
-            for row in bindings {
-                slots.insert(row.get(0), row.get(1));
-            }
-        }
-        self.inner.platform_slots.store(Arc::new(slots));
         let count = records.len();
         let live_ids: HashSet<CompactString> = records.iter().map(|r| r.id.clone()).collect();
         for rec in records {
@@ -626,63 +603,6 @@ impl FleetSnapshotStore for RuntimeViewStore {
             .api_endpoints
             .get(id)
             .map(|e| Arc::clone(e.value()))
-    }
-
-    fn platform_slot(&self, endpoint: &str) -> Option<String> {
-        self.inner.platform_slots.load().get(endpoint).cloned()
-    }
-    fn platform_key<'a>(
-        &'a self,
-        endpoint: &'a str,
-        slot: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<ApiEndpointRecord>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            if self.platform_slot(endpoint).as_deref() != Some(slot) {
-                return None;
-            }
-            let vm = self.get_vm(slot)?;
-            if !vm.proxy_ready {
-                return None;
-            }
-            let exit = crate::bound_codex_egress(vm.proxy_id.as_deref(), vm.proxy_url.as_deref())?;
-            let proxy = (!exit.is_empty()).then_some(exit);
-            let account = vm.account_id.as_deref().filter(|s| !s.is_empty())?;
-            let mut ep = (*self.get_api_endpoint(endpoint)?).clone();
-            if !ep.enabled
-                || !ep.api_key_entries.is_empty()
-                || ep.protocol != "openai"
-                || !matches!(
-                    ep.base_url.trim_end_matches('/'),
-                    "https://api.openai.com" | "https://api.openai.com/v1"
-                )
-            {
-                return None;
-            }
-            let client = self.db.as_ref()?.pool().get().await.ok()?;
-            let row=client.query_opt("SELECT k.id,k.api_key,k.cooldown_until FROM api_endpoint_keys k
-                JOIN openai_api_accounts a ON a.key_id=k.id AND a.vm_id=k.source_vm_id AND a.account_id=k.source_account_id
-                JOIN api_endpoints e ON e.id=k.endpoint_id
-                WHERE k.endpoint_id=$1 AND k.source_vm_id=$2 AND k.source_account_id=$3 AND a.enabled=1
-                  AND a.call_error_json IS NULL AND e.disabled=0 AND k.disabled=0",
-                &[&endpoint,&slot,&account]).await.ok()??;
-            let until = row.get::<_, Option<&str>>(2).and_then(parse_timestamp_str);
-            if until.is_some_and(|t| t > current_time_ms()) {
-                return None;
-            }
-            let api_key = (self.platform_secret.get()?)(row.get(1))?;
-            ep.api_key_entries = vec![ApiEndpointKeyRecord {
-                id: CompactString::from(row.get::<_, &str>(0)),
-                api_key: api_key.clone(),
-                proxy_url: proxy.clone(),
-                disabled: false,
-                cooldown_until_ms: until,
-            }];
-            ep.api_key = api_key;
-            ep.proxy_url = proxy;
-            ep.headers.clear();
-            Some(ep)
-        })
     }
 
     fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
@@ -2110,9 +2030,8 @@ async fn load_api_endpoints_pg(
     };
     let key_sql = format!(
         "SELECT id, endpoint_id, api_key, proxy_url, {cd_sel}
-         FROM api_endpoint_keys k
+         FROM api_endpoint_keys
          WHERE COALESCE(disabled, 0) = 0
-           AND COALESCE(to_jsonb(k)->>'source_vm_id','') = '' AND COALESCE(to_jsonb(k)->>'source_account_id','') = ''
          ORDER BY created_at, id"
     );
     let key_rows = if key_cols.is_empty() {

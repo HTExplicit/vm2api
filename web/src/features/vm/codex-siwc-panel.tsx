@@ -7,7 +7,7 @@ import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { SlotBrowserDialog } from './openai-platform-browser-dialog'
+import { SlotBrowserDialog } from './slot-browser-dialog'
 
 type Attempt = { session_id: string; auth_url: string; expires_at: number }
 

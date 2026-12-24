@@ -55,7 +55,6 @@
    "scripts/release-assets.mjs",
    "scripts/smoke-import-browser-flow.mjs",
    "scripts/smoke-log-failures-ui.mjs",
-   "scripts/smoke-openai-apikey-ui.mjs",
    "scripts/ui-smoke-fixture.mjs",
    "scripts/fetch-payload.mjs",
    "scripts/lib/",
@@ -257,8 +256,6 @@
    ],
    "tables": [
     "account_allocations",
-    "openai_api_accounts",
-    "openai_api_orgs",
     "account_runtime",
     "accounts",
     "api_endpoint_keys",
@@ -273,7 +270,6 @@
    "web_features": [
     "proxies",
     "api-endpoints",
-    "openai-apikey",
     "anthropic"
    ]
   },

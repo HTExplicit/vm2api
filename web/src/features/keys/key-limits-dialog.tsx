@@ -44,7 +44,6 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { openaiApiKeysQueryOptions } from '@/features/openai-apikey/queries'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { usersQueryOptions } from '@/features/users/queries'
 import { keyExpiryText } from './key-format'
@@ -161,10 +160,7 @@ export function KeyLimitsDialog({
     if (!pending) submitting.current = false
   }, [pending, saveError])
 
-  const accounts = useQuery(
-    openaiApiKeysQueryOptions(isAdmin && open && !!draft.accountSlots)
-  )
-  const scope = draft.accountSlots ? null : draft.scope
+  const scope = draft.scope
   const [settled, setSettled] = useState(scope)
   useEffect(() => {
     const timer = setTimeout(() => setSettled(scope), PREVIEW_DELAY_MS)
@@ -275,9 +271,6 @@ export function KeyLimitsDialog({
       fail('name', '请填写名称，方便以后辨认。')
       return
     }
-    if (draft.accountSlots && !draft.accountSlots.length) {
-      return fail('scope', '请选择至少一个已绑定 API 的账号')
-    }
     if (!image && scope && !locked && scopeIsEmpty(scope)) {
       fail(
         'scope',
@@ -339,34 +332,29 @@ export function KeyLimitsDialog({
     </div>
   )
 
-  const sentence = draft.accountSlots
+  const sentence = locked
     ? {
         tone: 'ok' as const,
-        text: `仅使用选中的 ${draft.accountSlots.length} 个 OpenAI API 账号。`,
+        text: '范围由管理员设置，保存其他设置不会改变它。',
       }
-    : locked
-      ? {
-          tone: 'ok' as const,
-          text: '范围由管理员设置，保存其他设置不会改变它。',
-        }
-      : image
-        ? typeof policy === 'string'
-          ? { tone: 'warn' as const, text: policy }
-          : {
-              tone: 'ok' as const,
-              text: `只能用 ${policy.allowed_models.length} 个生图模型，资源来自${policy.pool_binding_mode === 'all_resources' ? '全部可用账号' : `${policy.allowed_pool_ids.length} 个分组池`}。不能聊天。`,
-            }
-        : scope
-          ? scopeSentence(scope, {
-              isAdmin,
-              poolName,
-              ownerName: scope.owner_id ? userName(scope.owner_id) : undefined,
-              preview: fresh,
-            })
-          : {
-              tone: 'ok' as const,
-              text: '范围保持不变，只保存其他设置。',
-            }
+    : image
+      ? typeof policy === 'string'
+        ? { tone: 'warn' as const, text: policy }
+        : {
+            tone: 'ok' as const,
+            text: `只能用 ${policy.allowed_models.length} 个生图模型，资源来自${policy.pool_binding_mode === 'all_resources' ? '全部可用账号' : `${policy.allowed_pool_ids.length} 个分组池`}。不能聊天。`,
+          }
+      : scope
+        ? scopeSentence(scope, {
+            isAdmin,
+            poolName,
+            ownerName: scope.owner_id ? userName(scope.owner_id) : undefined,
+            preview: fresh,
+          })
+        : {
+            tone: 'ok' as const,
+            text: '范围保持不变，只保存其他设置。',
+          }
   const changeText =
     initial && editable && scopeChanged && !scopeIsEmpty(scope) && fresh
       ? fresh.change
@@ -451,20 +439,7 @@ export function KeyLimitsDialog({
               {errorText('name')}
             </div>
 
-            {isAdmin && !image && !initial && (
-              <label className='flex items-center gap-2 text-sm'>
-                <input
-                  type='checkbox'
-                  checked={!!draft.accountSlots}
-                  onChange={(e) =>
-                    patch({ accountSlots: e.target.checked ? [] : undefined })
-                  }
-                />
-                仅使用指定账号的 OpenAI API
-              </label>
-            )}
             {!image &&
-              !draft.accountSlots &&
               (draft.scope
                 ? draft.scope.access_mode === 'all' ||
                   draft.scope.platforms.includes('openai') ||
@@ -475,50 +450,7 @@ export function KeyLimitsDialog({
                   onChange={(v) => patch({ openai_speed_policy: v })}
                 />
               )}
-            {draft.accountSlots ? (
-              <section className='space-y-2'>
-                <h3 className='text-sm font-semibold'>OpenAI API 账号</h3>
-                {isAdmin && accounts.isLoading && (
-                  <Skeleton className='h-12 w-full' />
-                )}
-                {isAdmin && accounts.isError && (
-                  <p>账号加载失败，已保留原选择。</p>
-                )}
-                {accounts.data?.items
-                  .filter((a) => a.has_key)
-                  .map((a) => (
-                    <label
-                      key={a.vm_id}
-                      className='flex items-center gap-2 text-sm'
-                    >
-                      <input
-                        type='checkbox'
-                        checked={draft.accountSlots?.includes(a.vm_id)}
-                        onChange={(e) =>
-                          patch({
-                            accountSlots: e.target.checked
-                              ? [...(draft.accountSlots ?? []), a.vm_id]
-                              : draft.accountSlots?.filter(
-                                  (v) => v !== a.vm_id
-                                ),
-                          })
-                        }
-                      />
-                      {a.slot_name}
-                      {a.enabled ? '' : '（已停用）'}
-                    </label>
-                  ))}
-                {isAdmin &&
-                  accounts.data &&
-                  !accounts.data.items.some((a) => a.has_key) && (
-                    <p>当前没有已绑定 API 的账号。</p>
-                  )}
-                <p className='text-sm'>
-                  已选择 {draft.accountSlots.length} 个账号
-                </p>
-                {errorText('scope')}
-              </section>
-            ) : image ? (
+            {image ? (
               <div
                 onChange={() => setImageTouched(true)}
                 onClick={(e) => {

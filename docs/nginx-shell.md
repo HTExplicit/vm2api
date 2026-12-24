@@ -1,6 +1,6 @@
 # 终端 WebSocket 排查
 
-集群页终端、VM 详情「运维」终端、Gemini 终端和 OpenAI OAuth／Platform 槽位浏览器都使用 WebSocket。nginx 没把 `Upgrade` 原样交给 Node 时，面板显示「已断开」或「连接失败」，页面资源本身可以是 200。
+集群页终端、VM 详情「运维」终端、Gemini 终端和 OpenAI OAuth／SIWC 槽位浏览器都使用 WebSocket。nginx 没把 `Upgrade` 原样交给控制面时，面板显示「已断开」或「连接失败」，页面资源本身可以是 200。
 
 面板交互路径：
 
@@ -8,11 +8,10 @@
 |---|---|
 | 集群节点 | `/api/panel/cluster/nodes/<id>/shell` |
 | 槽运维 | `/api/panel/vms/<id>/shell` |
-| OpenAI OAuth／Platform 槽位浏览器 | `/api/panel/vms/<id>/browser` |
-| Platform 旧连接路径（兼容） | `/api/panel/vms/<id>/openai-api/browser` |
+| OpenAI OAuth／SIWC 槽位浏览器 | `/api/panel/vms/<id>/browser/ws` |
 | Gemini | `/api/panel/gemini/environments/<id>/terminal/ws` |
 
-WebSocket 握手鉴权不走 `Authorization`。面板先 `POST` 对应的 `shell-ticket`（终端）、`terminal-ticket`（Gemini）或 `browser-ticket`（槽位浏览器，兼容 `openai-api/browser-ticket`），再把 30 秒、一次性的 `ticket` 放在 WebSocket 查询串上。ticket 用过或过期再握一次手，401 是正常的。
+WebSocket 握手鉴权不走 `Authorization`。面板先 `POST` 对应的 `shell-ticket`（终端）、`terminal-ticket`（Gemini）或 `browser-ticket`（槽位浏览器），再把 30 秒、一次性的 `ticket` 放在 WebSocket 查询串上。ticket 用过或过期再握一次手，401 是正常的。
 
 ## 正确反代
 
@@ -21,7 +20,7 @@ WebSocket 握手鉴权不走 `Authorization`。面板先 `POST` 对应的 `shell
 只有 Node、没有前门时，`proxy_pass` 指 Node（Compose 默认 `:8787`）：
 
 ```nginx
-location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/(openai-api/)?browser|gemini/environments/[^/]+/terminal/ws)$ {
+location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/browser/ws|gemini/environments/[^/]+/terminal/ws)$ {
     proxy_pass http://127.0.0.1:8787;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
@@ -36,7 +35,7 @@ location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/(openai-api/)?
 网关前门（如 `kin-gateway`）在 `:8787`、托管 Node 在 `:8788` 时，前门不转发控制面内部升级链路，shell 必须直连 Node `:8788`，不要指 `:8787`：
 
 ```nginx
-location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/(openai-api/)?browser|gemini/environments/[^/]+/terminal/ws)$ {
+location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/browser/ws|gemini/environments/[^/]+/terminal/ws)$ {
     proxy_pass http://127.0.0.1:8788;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
@@ -50,7 +49,7 @@ location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/(openai-api/)?
 }
 ```
 
-只写 `cluster/nodes` 时，集群终端正常，槽运维终端失败；缺少 `browser` 或旧 `openai-api/browser` 时，对应浏览器连接失败。表中路径都要覆盖。
+只写 `cluster/nodes` 时，集群终端正常，槽运维终端失败；缺少 `browser` 时，对应浏览器连接失败。表中路径都要覆盖。
 
 改完 `nginx -t`，然后 `systemctl reload nginx`。不要为此重启 `kin-gateway`。
 

@@ -19,7 +19,6 @@ export type ViewId =
   | 'system'
   | 'keys'
   | 'api'
-  | 'openai-apikey'
   | 'anthropic'
   | 'logs'
   | 'statistics'
@@ -47,7 +46,6 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   system: 'system提示词',
   keys: '密钥',
   api: 'API',
-  'openai-apikey': 'OpenAi_api',
   anthropic: 'Anthropic',
   logs: '日志',
   statistics: '统计',
@@ -104,7 +102,6 @@ export const ROUTE_VIEWS = {
   '/risk': 'risk',
   '/system': 'system',
   '/api': 'api',
-  '/openai-apikey': 'openai-apikey',
   '/anthropic': 'anthropic',
   '/keys': 'keys',
   '/settings': 'settings',

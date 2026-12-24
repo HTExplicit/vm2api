@@ -154,7 +154,7 @@ impl ApiEndpointsRepo {
                 "SELECT id, name, disabled, prefix, base_url, headers_json, disable_cooling, \
                  priority, kind, protocol, risk_review_enabled, body_policy, owner_user_id, \
                  created_at, updated_at \
-                 FROM api_endpoints e WHERE NOT EXISTS (SELECT 1 FROM api_endpoint_keys k WHERE k.endpoint_id=e.id AND COALESCE(to_jsonb(k)->>'source_vm_id','')<>'' ) OR EXISTS (SELECT 1 FROM api_endpoint_keys k WHERE k.endpoint_id=e.id AND COALESCE(to_jsonb(k)->>'source_vm_id','')='') ORDER BY priority DESC, created_at, id",
+                 FROM api_endpoints ORDER BY priority DESC, created_at, id",
                 &[],
             )
             .await?;
@@ -164,7 +164,7 @@ impl ApiEndpointsRepo {
         let key_rows = c
             .query(
                 "SELECT id, endpoint_id, api_key, proxy_url, proxy_id, disabled, cooldown_until, created_at \
-                 FROM api_endpoint_keys k WHERE COALESCE(to_jsonb(k)->>'source_vm_id','') = '' AND COALESCE(to_jsonb(k)->>'source_account_id','') = '' ORDER BY created_at, id",
+                 FROM api_endpoint_keys ORDER BY created_at, id",
                 &[],
             )
             .await?;
@@ -218,7 +218,7 @@ impl ApiEndpointsRepo {
         let key_rows = c
             .query(
                 "SELECT id, endpoint_id, api_key, proxy_url, proxy_id, disabled, cooldown_until, created_at \
-                 FROM api_endpoint_keys k WHERE endpoint_id = $1 AND COALESCE(to_jsonb(k)->>'source_vm_id','') = '' AND COALESCE(to_jsonb(k)->>'source_account_id','') = '' ORDER BY created_at, id",
+                 FROM api_endpoint_keys WHERE endpoint_id = $1 ORDER BY created_at, id",
                 &[&ep.id],
             )
             .await?;
@@ -332,10 +332,6 @@ impl ApiEndpointsRepo {
     pub async fn remove_endpoint(&self, id: &str) -> Result<Committed<bool>> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        if tx.query_opt("SELECT 1 FROM api_endpoint_keys k WHERE endpoint_id=$1 AND
-            (COALESCE(to_jsonb(k)->>'source_vm_id','') <> '' OR COALESCE(to_jsonb(k)->>'source_account_id','') <> '') LIMIT 1", &[&id]).await?.is_some() {
-            return Ok(committed_if(false, false, &["api_endpoints"]));
-        }
         tx.execute(
             "DELETE FROM api_endpoint_keys WHERE endpoint_id = $1",
             &[&id],
@@ -388,7 +384,7 @@ impl ApiEndpointsRepo {
     pub async fn remove_key(&self, id: &str) -> Result<Committed<bool>> {
         let c = self.store.db().write().await?;
         let n = c
-            .execute("DELETE FROM api_endpoint_keys k WHERE id = $1 AND COALESCE(to_jsonb(k)->>'source_vm_id','') = '' AND COALESCE(to_jsonb(k)->>'source_account_id','') = ''", &[&id])
+            .execute("DELETE FROM api_endpoint_keys WHERE id = $1", &[&id])
             .await?;
         Ok(committed_if(n > 0, n > 0, &["api_endpoint_keys"]))
     }
@@ -402,7 +398,7 @@ impl ApiEndpointsRepo {
         let Some(found) = c
             .query_opt(
                 "SELECT id, endpoint_id, api_key, proxy_url, proxy_id, disabled, cooldown_until, created_at \
-                 FROM api_endpoint_keys k WHERE id = $1 AND COALESCE(to_jsonb(k)->>'source_vm_id','') = '' AND COALESCE(to_jsonb(k)->>'source_account_id','') = ''",
+                 FROM api_endpoint_keys WHERE id = $1",
                 &[&id],
             )
             .await?

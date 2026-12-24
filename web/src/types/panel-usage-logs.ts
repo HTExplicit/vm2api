@@ -383,8 +383,6 @@ export type UsageLogFilters = {
   vmId?: string
   /** (`account_id`) */
   accountId?: string
-  /** (`source_account_id`) 账号 API 的稳定来源身份，包含其参与的重试链。 */
-  sourceAccountId?: string
   /** (`session_id`) 精确匹配出站或客户端会话 id 任一。 */
   sessionId?: string
   /** (`model`) 匹配 model 或 requested_model。 */
@@ -463,7 +461,6 @@ export type UsageLogFilterOptions = {
     provider?: string | null
   }[]
   accounts: { id: string; name: string }[]
-  sourceAccounts?: { id: string; name: string }[]
   models: string[]
   protocols: string[]
   endpoints: string[]

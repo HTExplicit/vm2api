@@ -117,30 +117,17 @@ export async function browserNeedsOpening(
   return !(await readState()).active
 }
 
-export function browserStatusMessage(
-  status: string,
-  purpose: 'oauth' | 'platform'
-): string {
+export function browserStatusMessage(status: string): string {
   const labels: Record<string, string> = {
     queued: '正在排队，等待当前浏览器任务结束…',
     starting: '正在启动槽位浏览器…',
     opening: '正在打开官方网页…',
     oauth_complete: 'OpenAI 授权成功，凭据已保存。可以开机并开启调度。',
-    needs_login: '请在此窗口完成官方登录或验证码，再点“登录完成，继续配置”。',
-    configuring: '正在配置账号 API，请保留此窗口…',
-    awaiting_key_input:
-      '请手动选择期限并创建密钥，创建后会自动保存。可点“检查创建结果”查看进度。',
-    key_save_failed:
-      '密钥尚未保存，请保留当前窗口并点“重试保存”，无需重新创建密钥。',
-    api_ready: '账号 API 配置完成，凭据已保存。',
     closed: '浏览器已关闭，可以重新连接。',
     closing: '正在关闭浏览器并清理临时文件…',
     close_failed: '浏览器清理未完成，请重试关闭。',
   }
   return (
-    labels[status] ||
-    (purpose === 'oauth'
-      ? '请在此窗口完成 OpenAI 登录和授权，完成后会自动保存凭据。'
-      : '请在此窗口完成官方登录或验证码，再点“登录完成，继续配置”。')
+    labels[status] || '请在此窗口完成 OpenAI 登录和授权，完成后会自动保存凭据。'
   )
 }

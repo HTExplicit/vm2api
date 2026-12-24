@@ -274,44 +274,6 @@ test('management pages save the local draft against the latest record', { timeou
     },
   )
 
-  await t.test(
-    'editing an account selection preserves a live dormant binding and drops a disappeared one',
-    async (t) => {
-      const vm = (id, eligible) => ({
-        id,
-        name: id,
-        platform: 'openai',
-        family: 'codex',
-        openai_api: { has_key: eligible, enabled: true },
-      })
-      const { page, state } = await open(t, '/keys', {
-        key: {
-          id: 'example',
-          name: 'Fixture',
-          status: 'active',
-          category: 'api',
-          group_type: 'openai_apikey',
-          allowed_vms: ['held', 'gone', 'active'],
-          pool_binding_mode: 'legacy_scope',
-        },
-        vms: [vm('active', true), vm('held', false), vm('gone', true), vm('new', true)],
-      })
-      await page.getByRole('button', { name: '编辑', exact: true }).click()
-      const dialog = page.getByRole('dialog')
-      const held = dialog.getByRole('checkbox', { name: /^held/ })
-      await held.waitFor()
-      assert.equal(await held.isChecked(), true)
-      await dialog.getByRole('checkbox', { name: /^new/ }).check()
-      state.vms = state.vms.filter((row) => row.id !== 'gone')
-      await refresh(page)
-      assert.match(await dialog.getByRole('status').textContent(), /gone/)
-      await dialog.getByRole('button', { name: '保存', exact: true }).click()
-      await dialog.waitFor({ state: 'hidden' })
-      assert.equal(state.writes.length, 1)
-      assert.deepEqual(state.writes[0].body.allowed_vms, ['held', 'active', 'new'])
-    },
-  )
-
   await t.test('an API key budget edit preserves all current pool memberships in the PATCH', async (t) => {
     const { page, state } = await open(t, '/keys')
     await page.getByRole('button', { name: '编辑', exact: true }).click()

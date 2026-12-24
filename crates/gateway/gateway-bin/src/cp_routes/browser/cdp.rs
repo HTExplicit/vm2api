@@ -320,18 +320,7 @@ pub(super) async fn run(
                         if let Ok(v)=serde_json::from_str::<Value>(&text){
                             activity=tokio::time::Instant::now();
                             if v["type"]=="quality"{quality=if v["mode"]=="native"{"native"}else{"smooth"};}
-                            if v["type"]=="continue" && ctx.purpose=="platform" {
-                                ctx.check()?;
-                                let linked=super::super::platform::has_binding(&ctx.cp,&ctx.id,ctx.account.as_deref()).await;
-                                if linked {
-                                    let update=json!({"type":"status","status":"api_ready","purpose":"platform"});
-                                    status.send_replace(update.clone());
-                                    notify(&mut client,update).await;
-                                } else {
-                                    send(&mut cdp,serial,"Page.navigate",json!({"url":"https://platform.openai.com/api-keys"})).await?;
-                                    notify(&mut client,json!({"type":"status","status":"ready","message":"请在 Platform 创建或选择密钥，然后在账号详情中绑定。"})).await;
-                                }
-                            } else {input(&mut cdp,serial,&v,&ctx.url).await?;}
+                            input(&mut cdp,serial,&v,&ctx.url).await?;
                             if v["seq"].is_number(){notify(&mut client,json!({"type":"input_ack","seq":v["seq"]})).await;}
                         }
                     }
@@ -352,7 +341,7 @@ pub(super) async fn run(
                 }
                 if v["method"]=="Network.requestWillBeSent" && v["params"]["type"]=="Document" && !submitted {
                     let raw=v["params"]["request"]["url"].as_str().unwrap_or_default();
-                    if ctx.purpose!="platform" && (raw.starts_with("http://127.0.0.1:1455/auth/callback?") || raw.starts_with("http://localhost:1455/auth/callback?")){
+                    if raw.starts_with("http://127.0.0.1:1455/auth/callback?") || raw.starts_with("http://localhost:1455/auth/callback?"){
                         submitted=true;
                         let update=match ctx.callback(raw).await{
                             Ok(v)=>v,
@@ -361,7 +350,7 @@ pub(super) async fn run(
                         status.send_replace(update.clone());notify(&mut client,update).await;
                     }else if let Ok(mut url)=url::Url::parse(raw) && url.scheme()=="https"{
                         url.set_query(None);url.set_fragment(None);
-                        notify(&mut client,json!({"type":"navigation","url":url.as_str(),"canReturnToAuthorization":ctx.purpose!="platform","loading":false})).await;
+                        notify(&mut client,json!({"type":"navigation","url":url.as_str(),"canReturnToAuthorization":true,"loading":false})).await;
                     }
                 }
             }

@@ -1427,31 +1427,7 @@ impl FailoverRunner {
             // `ApiDirect` channels inherit their paired platform switch (`anthropic` / `codex` / `gemini`).
             let vm_rec = self.fleet_store().get_vm(node.node_id.as_str());
             let ep_rec = if node.node_type == NodeType::ApiEndpoint {
-                let fleet = self.fleet_store();
-                let endpoint = node.node_id.as_str();
-                let managed = ctx.api_key.policy_str("group_type") == Some("openai_apikey");
-                match (managed, fleet.platform_slot(endpoint)) {
-                    (false, None) => fleet.get_api_endpoint(endpoint),
-                    (true, Some(slot))
-                        if ctx.api_key.allowed_vms.iter().any(|id| id.as_str() == slot) =>
-                    {
-                        let Some(record) = fleet.platform_key(endpoint, &slot).await else {
-                            return Err(GatewayError::Blocked {
-                                http_status: 503,
-                                code: "account_api_unavailable".into(),
-                                message: "账号 API 当前不可用".to_owned(),
-                            });
-                        };
-                        Some(Arc::new(record))
-                    }
-                    _ => {
-                        return Err(GatewayError::Blocked {
-                            http_status: 403,
-                            code: "account_api_scope".into(),
-                            message: "密钥无权使用此账号 API".to_owned(),
-                        });
-                    }
-                }
+                self.fleet_store().get_api_endpoint(node.node_id.as_str())
             } else {
                 None
             };

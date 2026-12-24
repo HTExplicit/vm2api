@@ -30,7 +30,7 @@ import {
 } from '@/features/vm/codex-browser-finish'
 import type { CommitResult } from '@/features/vm/credential-panel'
 
-type BrowserPurpose = 'oauth' | 'platform'
+type BrowserPurpose = 'oauth'
 
 type BrowserStatus = {
   type: 'status'
@@ -70,8 +70,7 @@ function closeBrowser(
   requests: Map<string, Promise<BrowserState>>,
   vmId: string,
   base: string,
-  starting?: Promise<unknown>,
-  accountId?: string
+  starting?: Promise<unknown>
 ) {
   const existing = requests.get(vmId)
   if (existing) return existing
@@ -80,9 +79,6 @@ function closeBrowser(
     .then(() =>
       api<BrowserState>(`${base}/close`, {
         method: 'POST',
-        ...(accountId
-          ? { body: JSON.stringify({ account_id: accountId }) }
-          : {}),
       })
     )
   requests.set(vmId, request)
@@ -105,7 +101,6 @@ type SlotBrowserDialogProps = {
   vmId: string
   email?: string | null
   purpose: BrowserPurpose
-  accountId?: string
   siwcSession?: string
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -126,19 +121,10 @@ function emptyOauthFinish(): OauthFinish {
   return { saved: false, phase: 'idle', retry: 'start', warning: '', error: '' }
 }
 
-export function OpenaiPlatformBrowserDialog(
-  props: Omit<SlotBrowserDialogProps, 'purpose' | 'accountId'> & {
-    accountId: string
-  }
-) {
-  return <SlotBrowserDialog {...props} purpose='platform' />
-}
-
 export function SlotBrowserDialog({
   vmId,
   email,
   purpose,
-  accountId,
   siwcSession,
   open,
   onOpenChange,
@@ -155,7 +141,6 @@ export function SlotBrowserDialog({
   } | null>(null)
   const lastMoveAt = useRef(0)
   const inputSeq = useRef(0)
-  const retrying = useRef(false)
   const callbacks = useRef({ onOpenChange, onCredentialsSaved, onComplete })
   callbacks.current = { onOpenChange, onCredentialsSaved, onComplete }
   const lifecycle = useRef({ vmId: '', epoch: 0 })
@@ -164,7 +149,6 @@ export function SlotBrowserDialog({
     null
   )
   const completed = useRef(new Set<string>())
-  const resultReported = useRef(false)
   const qualityRef = useRef<BrowserQuality>('smooth')
   const finishing = useRef(false)
   const finishReported = useRef(false)
@@ -190,7 +174,6 @@ export function SlotBrowserDialog({
   const [attempt, setAttempt] = useState(0)
   const [originalSize, setOriginalSize] = useState(false)
   const [quality, setQuality] = useState<BrowserQuality>('smooth')
-  const [switching, setSwitching] = useState(false)
   const [closing, setClosing] = useState(false)
   const [warning, setWarning] = useState('')
   const [address, setAddress] = useState('')
@@ -246,22 +229,6 @@ export function SlotBrowserDialog({
                 : '重试开机并完成'
             : '开机并完成'
   const base = `/api/panel/vms/${encodeURIComponent(vmId)}/browser`
-  const platformBusy =
-    switching ||
-    ['queued', 'starting', 'opening', 'configuring'].includes(status)
-  const platformActionLabel =
-    status === 'api_ready'
-      ? 'API 配置已完成'
-      : platformBusy
-        ? '正在配置…'
-        : status === 'error'
-          ? '重试配置'
-          : status === 'awaiting_key_input'
-            ? '检查创建结果'
-            : status === 'key_save_failed'
-              ? '重试保存'
-              : '登录完成，继续配置'
-
   useEffect(() => {
     const element = viewport.current
     if (element)
@@ -296,7 +263,6 @@ export function SlotBrowserDialog({
     const requests = closeRequests.current
     const epoch = lifecycle.current.epoch + 1
     lifecycle.current = { vmId: open ? vmId : '', epoch }
-    retrying.current = false
     finishing.current = false
     finishReported.current = false
     completeOnClose.current = false
@@ -316,7 +282,6 @@ export function SlotBrowserDialog({
     })
     setNavigationReceived(false)
     updateFinish(emptyOauthFinish())
-    setSwitching(false)
     if (!open) {
       opened.current = ''
       opening.current = null
@@ -354,7 +319,7 @@ export function SlotBrowserDialog({
             lifecycle.current.vmId !== vmId ||
             lifecycle.current.epoch === epoch
           )
-            return closeBrowser(requests, vmId, base, undefined, accountId)
+            return closeBrowser(requests, vmId, base)
               .then((result) => {
                 if (result.warning) toast.warning(result.warning)
               })
@@ -363,7 +328,7 @@ export function SlotBrowserDialog({
               })
         })
     }
-  }, [open, vmId, base, accountId])
+  }, [open, vmId, base])
 
   useEffect(() => {
     if (!open) return
@@ -394,9 +359,7 @@ export function SlotBrowserDialog({
       if (current.status === 'close_failed') {
         closingRequested.current = true
         setStatus('close_failed')
-        setMessage(
-          current.message || browserStatusMessage('close_failed', purpose)
-        )
+        setMessage(current.message || browserStatusMessage('close_failed'))
         setFailure({
           message: current.message || '浏览器清理未完成，请重试关闭。',
         })
@@ -415,7 +378,6 @@ export function SlotBrowserDialog({
           opening.current = null
         }
         completed.current.clear()
-        resultReported.current = false
         if (opening.current?.vmId !== vmId) {
           const request = {
             vmId,
@@ -424,7 +386,7 @@ export function SlotBrowserDialog({
               body: JSON.stringify(
                 siwcSession
                   ? { purpose: 'siwc', session_id: siwcSession }
-                  : { purpose, account_id: accountId }
+                  : { purpose }
               ),
             }),
           }
@@ -442,9 +404,6 @@ export function SlotBrowserDialog({
         `/api/panel/vms/${encodeURIComponent(vmId)}/browser-ticket`,
         {
           method: 'POST',
-          ...(accountId
-            ? { body: JSON.stringify({ account_id: accountId }) }
-            : {}),
         }
       )
       if (cancelled) return
@@ -490,10 +449,7 @@ export function SlotBrowserDialog({
         } else if (payload.type === 'status') {
           setStatus(payload.status)
           setWarning(payload.warning || '')
-          setMessage(
-            payload.message ||
-              browserStatusMessage(payload.status, payload.purpose || purpose)
-          )
+          setMessage(payload.message || browserStatusMessage(payload.status))
           if (payload.status === 'closed') {
             opened.current = ''
             opening.current = null
@@ -551,15 +507,6 @@ export function SlotBrowserDialog({
             if (!previous.saved) {
               callbacks.current.onCredentialsSaved?.(payload.result)
             }
-          } else if (purpose === 'platform' && payload.status === 'api_ready') {
-            if (!completed.current.has(payload.status)) {
-              completed.current.add(payload.status)
-              callbacks.current.onComplete?.(payload.result)
-              if (payload.result) resultReported.current = true
-            } else if (payload.result && !resultReported.current) {
-              resultReported.current = true
-              callbacks.current.onComplete?.(payload.result)
-            }
           }
         }
       }
@@ -598,7 +545,7 @@ export function SlotBrowserDialog({
       stop()
       if (stopTransport.current === stop) stopTransport.current = null
     }
-  }, [open, vmId, purpose, attempt, base, accountId, siwcSession])
+  }, [open, vmId, purpose, attempt, base, siwcSession])
 
   const send = (payload: object) => {
     if (
@@ -699,8 +646,7 @@ export function SlotBrowserDialog({
         closeRequests.current,
         vmId,
         base,
-        opening.current?.vmId === vmId ? opening.current.promise : undefined,
-        accountId
+        opening.current?.vmId === vmId ? opening.current.promise : undefined
       )
       if (!isCurrent()) return
       if (result.warning) toast.warning(result.warning)
@@ -744,38 +690,6 @@ export function SlotBrowserDialog({
   const changeOpen = (nextOpen: boolean) => {
     if (!nextOpen) void dismiss()
     else callbacks.current.onOpenChange(true)
-  }
-
-  const retryPlatformSetup = async () => {
-    if (retrying.current || closingRequested.current) return
-    retrying.current = true
-    const epoch = lifecycle.current.epoch
-    setSwitching(true)
-    setFailure(null)
-    setStatus('opening')
-    setMessage('正在重新启动 API 配置…')
-    const request = {
-      vmId,
-      promise: api(`${base}/open`, {
-        method: 'POST',
-        body: JSON.stringify({ purpose: 'platform', account_id: accountId }),
-      }),
-    }
-    opening.current = request
-    try {
-      await request.promise
-    } catch (reason) {
-      if (opening.current === request) opening.current = null
-      if (lifecycle.current.epoch !== epoch) return
-      setStatus('error')
-      setMessage('API 配置未能启动，可在当前窗口重试。')
-      setFailure({ message: (reason as Error).message })
-    } finally {
-      if (lifecycle.current.epoch === epoch) {
-        retrying.current = false
-        setSwitching(false)
-      }
-    }
   }
 
   const releasePointer = (
@@ -826,11 +740,7 @@ export function SlotBrowserDialog({
         <DialogHeader className='pe-6'>
           <DialogTitle className='flex items-center gap-2 text-base'>
             <ExternalLink className='size-4' aria-hidden />
-            {siwcSession
-              ? '绑定 Sign in with ChatGPT'
-              : purpose === 'oauth'
-                ? 'OpenAI 浏览器登录'
-                : '连接 OpenAI Platform'}
+            {siwcSession ? '绑定 Sign in with ChatGPT' : 'OpenAI 浏览器登录'}
           </DialogTitle>
           <DialogDescription>
             {email || '首次登录'} · 槽位固定指纹 · 使用当前绑定代理
@@ -1108,31 +1018,11 @@ export function SlotBrowserDialog({
             ) : null}
           </div>
           <div className='flex flex-wrap items-center gap-2'>
-            {siwcSession ? null : purpose === 'oauth' ? (
-              !finish.saved ? (
-                <p className='m-0 text-xs text-muted-foreground'>
-                  授权成功后自动保存凭据，再开机完成配置
-                </p>
-              ) : null
-            ) : (
-              <Button
-                size='sm'
-                aria-label={platformActionLabel}
-                disabled={
-                  !connected ||
-                  platformBusy ||
-                  status === 'api_ready' ||
-                  inputBlocked
-                }
-                loading={platformBusy}
-                onClick={() => {
-                  if (status === 'error') void retryPlatformSetup()
-                  else send({ type: 'continue' })
-                }}
-              >
-                {platformActionLabel}
-              </Button>
-            )}
+            {siwcSession ? null : !finish.saved ? (
+              <p className='m-0 text-xs text-muted-foreground'>
+                授权成功后自动保存凭据，再开机完成配置
+              </p>
+            ) : null}
             {purpose === 'oauth' && finish.saved ? (
               finish.phase === 'ready' ? (
                 <Button

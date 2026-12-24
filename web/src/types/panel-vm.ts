@@ -39,60 +39,6 @@ export type OpenaiSubscription = {
   last_error: string | null
 }
 
-export type OpenaiApiCreditBenefit = {
-  currency: 'USD'
-  cadence: 'monthly' | 'annual'
-  period_credit_amount_usd: string | number
-  claimable_credit_amount_usd?: string | number
-  expires_at: string
-}
-
-export type OpenaiApiCreditGrant = {
-  id: string
-  name: string
-  granted: string
-  remaining: string
-  effective_at: string
-  expires_at: string | null
-}
-
-export type OpenaiApiView = {
-  account_id?: string | null
-  pro_eligible: boolean
-  claim_status: 'unknown' | 'eligible' | 'ineligible' | 'pending' | 'claimed'
-  ineligibility_reason?: string | null
-  offer?: OpenaiApiCreditBenefit | null
-  benefit?: OpenaiApiCreditBenefit | null
-  destinations?: Array<{
-    destination_account_id: string
-    display_name: string
-  }>
-  organization_id?: string | null
-  organization_name?: string | null
-  enabled: boolean
-  has_key: boolean
-  key_prefix?: string | null
-  key_suffix?: string | null
-  setup_status: 'idle' | 'needs_login' | 'configuring' | 'ready' | 'error'
-  balance: string | null
-  paid_balance?: string | null
-  grants?: OpenaiApiCreditGrant[]
-  next_expiring_amount?: string | null
-  next_expiring_at?: string | null
-  offer_checked_at?: string | null
-  link_checked_at?: string | null
-  offer_stale?: boolean
-  balance_checked_at?: string | null
-  balance_refresh_interval_minutes?: number
-  balance_refresh_status?:
-    'idle' | 'queued' | 'refreshing' | 'needs_login' | 'error'
-  balance_refresh_message?: string | null
-  balance_error?: string | null
-  quota_blocked?: boolean
-  last_error?: string | null
-  browser_active?: boolean
-}
-
 export type CredentialHealthMode = 'off' | 'shadow' | 'enforce'
 
 export type HealthScope =
@@ -962,8 +908,6 @@ export type Vm = {
   /** Plan label fallback from OAuth `id_token` when `plan_type` from usage is absent. */
   chatgpt_plan_type?: string | null
   subscription?: OpenaiSubscription | null
-  /** Account API channel; independent from OAuth kernel lifecycle and quota. */
-  openai_api?: OpenaiApiView | null
   codex_credits_checked_at?: string | null
   reset_credits?: {
     available_count?: number

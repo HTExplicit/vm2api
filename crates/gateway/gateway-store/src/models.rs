@@ -216,11 +216,7 @@ impl ApiKeyAuthRecord {
             Some(g) if g.eq_ignore_ascii_case("anthropic") || g.eq_ignore_ascii_case("claude") => {
                 "anthropic"
             }
-            Some(g)
-                if g.eq_ignore_ascii_case("openai")
-                    || g.eq_ignore_ascii_case("codex")
-                    || g == "openai_apikey" =>
-            {
+            Some(g) if g.eq_ignore_ascii_case("openai") || g.eq_ignore_ascii_case("codex") => {
                 "openai"
             }
             Some(g) if g.eq_ignore_ascii_case("gemini") || g.eq_ignore_ascii_case("google") => {

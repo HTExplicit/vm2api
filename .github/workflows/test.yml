@@ -460,7 +460,7 @@ jobs:
             test -x image-bin/kin-gateway && test -x image-bin/kin-egress
             test -f image-bin/node-free && test ! -e legacy/node/src
             test ! -e data/browser-runtime && test ! -e vms/active.json
-            test -f migrations/070_execution_board_epochs.sql
+            test -f migrations/071_retire_account_api.sql
             Xvfb -help >/dev/null 2>&1
             /opt/vm2api/image-bin/kin-scheduler --socket /tmp/scheduler.sock --token "$(printf "%064d" 1)" &
             pid=$!
@@ -482,7 +482,7 @@ jobs:
             -e VM2API_API_KEY="$(openssl rand -hex 32)" -e KIN_MAX_BODY=167772160 "$IMAGE"
           for i in {1..60}; do
             if docker exec app python3 -c 'from urllib.request import urlopen; assert urlopen("http://127.0.0.1:8787/health",timeout=2).status==200; assert urlopen("http://127.0.0.1:8787/cc",timeout=2).status==200' 2>/dev/null; then
-              test "$(docker exec db psql -U postgres -d vm2api -Atc 'SELECT max(version) FROM schema_migrations')" = 070
+              test "$(docker exec db psql -U postgres -d vm2api -Atc 'SELECT max(version) FROM schema_migrations')" = 071
               echo "Validated $IMAGE" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi

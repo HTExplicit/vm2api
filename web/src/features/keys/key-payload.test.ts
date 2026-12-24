@@ -560,18 +560,3 @@ it('changing speed on a legacy key does not reset resource scope', () => {
     openai_speed_policy: draft.openai_speed_policy,
   })
 })
-
-it('keeps account-only API keys separate from platform and pool scopes', () => {
-  const draft = keyDraftOf(null, true)
-  draft.name = 'Account'
-  draft.accountSlots = ['vm-test']
-  const result = keyPayload(draft, { isAdmin: true })
-  expect(result).toMatchObject({
-    category: 'api',
-    group_type: 'openai_apikey',
-    allowed_vms: ['vm-test'],
-  })
-  expect(result).not.toHaveProperty('platforms')
-  expect(result).not.toHaveProperty('access_mode')
-  expect(() => keyPayload(draft, { isAdmin: false })).toThrow()
-})

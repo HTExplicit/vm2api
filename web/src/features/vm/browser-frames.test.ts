@@ -152,26 +152,9 @@ describe('latest browser frame transport', () => {
     expect(queries).toBe(1)
   })
 
-  it('distinguishes ready browser status from completed OAuth and API setup', () => {
-    expect(browserStatusMessage('queued', 'oauth')).toContain('排队')
-    expect(browserStatusMessage('ready', 'oauth')).toContain('自动保存')
-    expect(browserStatusMessage('oauth_complete', 'oauth')).toContain(
-      '开机并开启调度'
-    )
-    expect(browserStatusMessage('api_ready', 'platform')).toContain(
-      'API 配置完成'
-    )
-  })
-
-  it('explains manual key creation and local-save recovery as separate steps', () => {
-    expect(browserStatusMessage('awaiting_key_input', 'platform')).toContain(
-      '请手动选择期限并创建密钥，创建后会自动保存'
-    )
-    expect(browserStatusMessage('key_save_failed', 'platform')).toContain(
-      '保留当前窗口并点“重试保存”'
-    )
-    expect(browserStatusMessage('key_save_failed', 'platform')).toContain(
-      '无需重新创建密钥'
-    )
+  it('distinguishes ready browser status from completed OAuth', () => {
+    expect(browserStatusMessage('queued')).toContain('排队')
+    expect(browserStatusMessage('ready')).toContain('自动保存')
+    expect(browserStatusMessage('oauth_complete')).toContain('开机并开启调度')
   })
 })

@@ -4,7 +4,6 @@ import fc from 'fast-check'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { proxyHostLabel } from '@/lib/vm-status'
-import { proxyAddress } from '@/features/openai-apikey/key-display'
 import { VmProxyTab } from './detail-proxy-tab'
 import { vmDetailTabs, vmPermsFor } from './vm-perms'
 
@@ -23,7 +22,7 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 
 describe('account proxy presentation', () => {
-  it('keeps raw and bracketed IPv6 hosts unambiguous in account and slot details', () => {
+  it('keeps raw and bracketed IPv6 hosts unambiguous in slot details', () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 1, max: 65535 }),
@@ -39,30 +38,11 @@ describe('account proxy presentation', () => {
             host,
             port,
           }
-          expect(proxyAddress(proxy)).toBe('[' + address + ']:' + port)
-          expect(proxyAddress(proxy)).toBe(proxyHostLabel(proxy))
+          expect(proxyHostLabel(proxy)).toBe('[' + address + ']:' + port)
         }
       ),
       { seed: 1262104, numRuns: 60 }
     )
-    expect(
-      proxyAddress({
-        id: null,
-        name: '',
-        available: false,
-        host: 'gateway.test',
-        port: null,
-      })
-    ).toBe('')
-    expect(
-      proxyAddress({
-        id: null,
-        name: '',
-        available: true,
-        host: 'gateway.test',
-        port: '1080',
-      })
-    ).toBe('gateway.test:1080')
   })
 
   it('mounts the slot proxy content only for roles that have the tab', () => {

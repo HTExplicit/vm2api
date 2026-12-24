@@ -974,15 +974,6 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         .unwrap_or_else(|| json!(defaults.new_session_ratio));
     data["gemini"]["default_google_search"] =
         json!(gateway_platform::gemini_native::resolve_gemini_default_google_search(routing));
-    if !data["openai_api"].is_object() {
-        data["openai_api"] = json!({});
-    }
-    data["openai_api"]["balance_refresh_interval_minutes"] = json!(
-        routing["openai_api"]["balance_refresh_interval_minutes"]
-            .as_i64()
-            .filter(|n| (0..=1440).contains(n))
-            .unwrap_or(10)
-    );
     data["failover"]["max_request_mib"] =
         num(vm2_core::config::inbound_body_limit(Some(routing), ceiling) / (1024. * 1024.));
     let kernel = from_serde(routing);

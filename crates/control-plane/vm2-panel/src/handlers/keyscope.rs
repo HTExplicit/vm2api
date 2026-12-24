@@ -151,7 +151,6 @@ pub fn normalize_group_type(v: Option<&Value>, fallback: Option<&str>) -> Option
         "all" => Some("all".into()),
         "anthropic" | "claude" => Some("anthropic".into()),
         "openai" | "gpt" | "codex" => Some("openai".into()),
-        "openai_apikey" => Some("openai_apikey".into()),
         "gemini" => Some("gemini".into()),
         _ => None,
     }
@@ -341,19 +340,6 @@ pub fn normalize_key_scope(
     } else {
         base_pool
     };
-    if group_type == "openai_apikey" {
-        if !api_mode || allowed_vms.is_empty() || vm_pool_id.is_some() {
-            return Err(KeyError::new(
-                "key_vms_required",
-                "账号 API 需要选择已绑定的 GPT 账号",
-            ));
-        }
-        return Ok(Some(Scope {
-            group_type,
-            allowed_vms,
-            vm_pool_id: None,
-        }));
-    }
     if api_mode {
         return Ok(Some(Scope {
             group_type,
@@ -459,10 +445,7 @@ pub fn assert_vm_scope(vms: &[Value], scope: &Scope) -> KResult<()> {
         else {
             return Err(KeyError::new("key_vm_unknown", "所选 VM 不存在"));
         };
-        if scope.group_type != "all"
-            && vm_group_type(vm) != scope.group_type
-            && !(scope.group_type == "openai_apikey" && vm_group_type(vm) == "openai")
-        {
+        if scope.group_type != "all" && vm_group_type(vm) != scope.group_type {
             return Err(KeyError::new("key_vm_mismatch", "所选 VM 不属于该分组"));
         }
     }

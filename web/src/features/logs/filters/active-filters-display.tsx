@@ -47,12 +47,6 @@ export function ActiveFiltersDisplay({
       value: matchedVm?.code || matchedVm?.name || filters.vmId,
     })
   }
-  if (isAdmin && filters.sourceAccountId)
-    chips.push({
-      key: 'sourceAccountId',
-      label: '账号 API 来源',
-      value: nameOf(options?.sourceAccounts, filters.sourceAccountId),
-    })
   if (filters.sessionId)
     chips.push({
       key: 'sessionId',

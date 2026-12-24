@@ -373,8 +373,7 @@ impl SchedulerPersistenceStore {
         let keys = query_json_rows(
             &client,
             "SELECT id, endpoint_id, proxy_url, proxy_id, disabled, cooldown_until, created_at
-             FROM api_endpoint_keys k
-             ORDER BY created_at, id",
+             FROM api_endpoint_keys ORDER BY created_at, id",
         )
         .await?;
         let models = query_json_rows(

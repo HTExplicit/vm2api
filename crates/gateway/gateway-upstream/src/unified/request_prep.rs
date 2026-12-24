@@ -580,26 +580,12 @@ pub(super) fn push_matching_endpoint_node_keys(
     requested_model: Option<&str>,
     fleet_store: &dyn FleetSnapshotStore,
 ) {
-    if api_key.policy_str("group_type") == Some("openai_apikey") {
-        for ep in fleet_store.list_api_endpoints() {
-            if let Some(slot) = fleet_store.platform_slot(&ep.id)
-                && api_key.allowed_vms.iter().any(|id| id.as_str() == slot)
-                && api_endpoint_matches_request(&ep, model_family, inbound_proto, requested_model)
-            {
-                push_unique_node_key(keys, ep.node_key.clone());
-            }
-        }
-        return;
-    }
     match api_key.constrained_endpoint_pins() {
         Some(ep_ids) => {
             for ep_id in ep_ids {
                 let lookup_id = ep_id
                     .strip_prefix("api_endpoint:")
                     .unwrap_or(ep_id.as_str());
-                if fleet_store.platform_slot(lookup_id).is_some() {
-                    continue;
-                }
                 if let Some(ep) = fleet_store.get_api_endpoint(lookup_id) {
                     if !api_endpoint_matches_request(
                         &ep,
@@ -615,9 +601,6 @@ pub(super) fn push_matching_endpoint_node_keys(
         }
         None => {
             for ep in fleet_store.list_api_endpoints() {
-                if fleet_store.platform_slot(&ep.id).is_some() {
-                    continue;
-                }
                 if !api_endpoint_matches_request(&ep, model_family, inbound_proto, requested_model)
                 {
                     continue;

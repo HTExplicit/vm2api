@@ -245,6 +245,10 @@ pub(super) async fn load_api_key_pg_with_client(
     let max_concurrency_raw: i32 = row.get(18);
     let category: String = row.get(19);
     let group_type: String = row.get(20);
+    // Never reinterpret a pre-retirement account key as an unrestricted API key.
+    if group_type.trim().eq_ignore_ascii_case("openai_apikey") {
+        return Ok(None);
+    }
     let group_id: i64 = row.get(21);
     let expires_at: Option<String> = row.get(22);
     let quota_requests: i64 = row.get(23);

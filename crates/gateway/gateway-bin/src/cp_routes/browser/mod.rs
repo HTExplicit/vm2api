@@ -94,11 +94,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             "/api/panel/vms/:id/browser-ticket",
             post(handle),
         ),
-        (
-            Method::Post,
-            "/api/panel/vms/:id/openai-api/browser-ticket",
-            post(handle),
-        ),
     ]
 }
 struct Context {
@@ -151,8 +146,7 @@ impl Context {
             .await
             .map_err(|_| "browser_profile_unavailable")?;
         let now = CpRoutesState::now_iso();
-        // Keep the installed profile and any previously saved Billing session
-        // intact. A browser opened for a different account may not reuse it.
+        // Preserve the installed profile and prevent cross-account reuse.
         let n=c.execute("INSERT INTO slot_browser_profiles(vm_id,account_id,created_at,updated_at)
             VALUES($1,$2,$3,$3) ON CONFLICT(vm_id) DO UPDATE SET
             updated_at=EXCLUDED.updated_at,account_id=coalesce(NULLIF(slot_browser_profiles.account_id,''),EXCLUDED.account_id)
@@ -186,7 +180,6 @@ impl Context {
                 self.session = data["session_id"].as_str().ok_or(FAILED)?.to_owned();
                 data
             }
-            "platform" => json!({"auth_url":"https://platform.openai.com/"}),
             _ => return Err("invalid_browser_purpose"),
         };
         self.url = data["auth_url"]

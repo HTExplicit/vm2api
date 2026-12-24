@@ -151,8 +151,8 @@ export type ApiKeyItem = {
   last_used_at?: string
   requests?: number
   inflight?: number
-  /** 平台分组；账号 API 和 Gemini 各自隔离。 */
-  group_type?: 'all' | 'anthropic' | 'openai' | 'openai_apikey' | 'gemini'
+  /** all = 全局可调度。anthropic / openai 必须带 allowed_vms。 */
+  group_type?: 'all' | 'anthropic' | 'openai' | 'gemini'
   allowed_vms?: string[]
   /** 新版统一分组池绑定字段（兼容旧 vm_pool_id / vm_pool_name）。 */
   pool_binding_mode?: 'strict_pool' | 'legacy_scope' | ImagePoolBindingMode

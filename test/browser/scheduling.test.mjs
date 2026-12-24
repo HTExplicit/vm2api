@@ -104,11 +104,6 @@ test('official VM list preserves sorting, live counts, responsive access and det
       windows: [{ id: '7d', used_percent: 18, window_minutes: 10080, reset_at: resetIn(67) }],
     },
     codex_credits: { status: 'available', balance: 12.5 },
-    openai_api: {
-      has_key: true,
-      balance: '25.50',
-      balance_refresh_interval_minutes: 0,
-    },
     health_24h: Array.from({ length: 48 }, (_, i) => {
       if (i === 35) return [9, 1]
       return i >= 30 && i % 2 === 0 ? [10, 0] : [0, 0]

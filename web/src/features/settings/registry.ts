@@ -988,18 +988,6 @@ const ACCESS_OPENAI: SettingPage = {
   label: '接入',
   icon: Link2,
   basic: [
-    G('账号 API 余额', [
-      N(
-        '刷新间隔',
-        'openai_api.balance_refresh_interval_minutes',
-        '分钟',
-        0,
-        1440,
-        {
-          hint: '设为 0 时仅手动刷新。',
-        }
-      ),
-    ]),
     G('谁能用', [
       S('开放 OpenAI 模型', 'codex.enabled'),
       S('Codex 客户端', 'codex.clients.official_codex', allow),

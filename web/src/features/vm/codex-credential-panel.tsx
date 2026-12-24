@@ -13,7 +13,7 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import { CodexSiwcPanel } from '@/features/vm/codex-siwc-panel'
 import type { CommitResult } from '@/features/vm/credential-panel'
 import type { OpenaiQuotaPayload } from '@/features/vm/openai-credits'
-import { SlotBrowserDialog } from '@/features/vm/openai-platform-browser-dialog'
+import { SlotBrowserDialog } from '@/features/vm/slot-browser-dialog'
 import {
   testModelsQueryOptions,
   vmQueryOptions,

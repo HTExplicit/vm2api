@@ -918,7 +918,6 @@ impl ControlPlaneRuntime {
             slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
         crate::cp_routes::siwc::maintain(Arc::downgrade(&cp_routes_state));
-        crate::cp_routes::platform::billing::maintain(Arc::downgrade(&cp_routes_state));
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
         // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
         {

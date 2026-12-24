@@ -3757,16 +3757,6 @@ impl WiredGatewayRuntime {
         rust_control_plane: bool,
     ) -> Result<Self, StoreError> {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
-        let platform_secret = vm2_store::secure::SecretBox::from_env();
-        let _ = store
-            .runtime_view
-            .platform_secret
-            .set(Arc::new(move |ciphertext| {
-                platform_secret
-                    .maybe_decrypt(Some(ciphertext))
-                    .ok()
-                    .flatten()
-            }));
         match std::env::var("KIN_EXECUTION_BOARD").as_deref() {
             Ok("redis") => engine
                 .install_execution_board(

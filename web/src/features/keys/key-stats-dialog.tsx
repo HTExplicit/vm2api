@@ -138,11 +138,9 @@ function StatsBody({
           ? 'Anthropic'
           : item.group_type === 'openai'
             ? 'OpenAI'
-            : item.group_type === 'openai_apikey'
-              ? 'OpenAI(apikey)'
-              : item.group_type === 'gemini'
-                ? 'Gemini'
-                : '全局'}
+            : item.group_type === 'gemini'
+              ? 'Gemini'
+              : '全局'}
         {' · '}近 {usage?.days ?? 30} 天 · 官方价
       </div>
       {q.isLoading ? (

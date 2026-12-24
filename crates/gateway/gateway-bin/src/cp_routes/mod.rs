@@ -15,7 +15,6 @@ pub mod inference_extra;
 pub mod integration_v1;
 pub mod jev_ops;
 pub mod other_routes;
-pub mod platform;
 pub mod siwc;
 pub mod vm_codex;
 
@@ -147,7 +146,6 @@ pub fn all_extra_routes() -> Vec<(Method, &'static str, MethodRouter<PanelState>
     out.extend(vm_codex::handlers());
     out.extend(siwc::handlers());
     out.extend(browser::handlers());
-    out.extend(platform::handlers());
     out.extend(artifacts::handlers());
     out.extend(api_endpoints::handlers());
     out.extend(codex_catalog::handlers());

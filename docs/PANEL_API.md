@@ -683,7 +683,6 @@ attempts：每次选中的 VM/账号、错误域、cooldown、提交边界、终
 
 管理第三方 Anthropic/OpenAI 兼容 API 地址与密钥（供 `/v1/messages` 等推理在 category=`api` 的 managed 密钥上调度），以及 admin 专用双协议联调页（`#/api`，旧 `#/anthropic` 跳转）。浏览器不直连上游；出站经控制面 `forwardApi`（可挂池内 SOCKS5）。
 
-普通页不展示账号托管 key，普通端点修改和诊断不能影响或调用这类 key；账号 key 继续通过独立 OpenAi_api 管理页处理。
 
 `protocol` 决定上游协议。`risk_review_enabled` 仅控制普通 Anthropic 推理预审，默认 `false`（旧端点迁移后同样关闭）；启用后按当前风险规则对转换前请求审查一次，不依赖 OAuth 账号范围。诊断始终直连，不受该开关控制。
 
@@ -826,51 +825,15 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 
 ## OpenAI 槽位浏览器（仅 admin）
 
-基址 `/vms/:id`。POST `/browser/open` 接收 `{ purpose: "oauth" | "platform" | "siwc", account_id?, session_id? }`，立即返回公开状态并在后台排队、启动；GET `/browser` 读取当前 `active/status/purpose/message` 及可选 `warning`。POST `/browser-ticket` 返回 `{ ticket, url }`，30 秒单次票据可在排队时连接 WebSocket `/browser?ticket=…`。POST `/browser/close` 取消该槽登录及配置任务，保存会话并释放浏览器。管理页的 Platform 开窗、取票和关闭都携带当前 `account_id`。Sign in with ChatGPT 开窗携带 `/siwc/bind` 返回的 `session_id`。`/openai-api/browser-ticket` 与 WebSocket `/openai-api/browser` 保留兼容。
+基址 `/vms/:id`。管理员使用 POST `/browser/open` 启动授权窗口，`purpose` 支持 `oauth` 和 `siwc`。后者需要传入 `/siwc/bind` 返回的 `session_id`。GET `/browser` 查询当前状态。POST `/browser-ticket` 返回一次性票据和 WebSocket 路径 `/browser/ws`，连接时带上 `ticket` 查询参数。POST `/browser/close` 关闭授权窗口。
 
-关闭时停止画面、输入和 ticket，仅保存 Cookie，然后由 Rust 控制面关闭浏览器，确认进程退出并关闭代理 relay、虚拟显示后推进队列。Puppeteer 自带的异常关闭终止行为保留；异常进程退出也会触发资源回收。真实退出失败返回 `browser_close_failed`，状态为 `close_failed/active:true`；管理员再次 POST `/browser/close` 重试未完成的步骤。主动关闭失败保留弹窗并显示“重试关闭”。Cookie 保存失败但资源释放成功时返回 `closed` 和 `warning`。删槽遇到关闭失败会停止删除。
+关闭时停止画面和输入，撤销票据并释放浏览器。窗口尚未退出时会返回 `browser_close_failed`，可重试关闭。
 
 管理员通过 GET `/account-browser` 读取本地状态，POST `/account-browser/check` 查询官方最新清单，POST `/account-browser/install` 安装、更新或人工重试；原授权 key 接口已删除。设置显示已安装／运行／最新版本、build、后端统一更新判断及错误。安装会暂停新开窗，仅核对文件、实际版本与组件，不执行页面自检，不保留额外旧内核副本或自动回滚。公开镜像不含浏览器内核；运行期缓存在 data 卷，应用升级保留。截图仅在内存和 WebSocket 传输。
 
-一个槽位固定一套首次从上游 Linux 模板生成的 ShardBrowser 身份，采用 原生持久 profile、英文界面及绑定代理时区，Cookie 与 Billing 会话加密保存。所有网页及换票请求使用当前绑定代理；连接或绑定变更先关闭受影响窗口，连接信息改变清除旧地理缓存。同账号 OAuth 回调自动换票、保存并推送 `oauth_complete`，仅表示凭据已保存。登录窗口保留，点击“开机并完成”依次调用 `POST /vms/:id/start`、`{ ensure_kernel: true }`，`GET /vms/:id/health` 核验目标 GPT 内核，再调用 `POST /vms/:id/schedulable`、`{ schedulable: true }` 开启调度；全部成功后点击“完成”结束向导。OpenAI 账号 Key 在 OpenAi_api 管理。失败保留凭据并允许重试，直接关闭不报告向导完成。API 配置完成为 `api_ready`，`ready` 仅表示浏览器已就绪。未关联赠额的账号打开 Platform 只导航，不自动领取。
+每个槽位保留自己的 ShardBrowser 原生资料，使用该槽绑定的出口。收到 `oauth_complete` 表示授权已保存。使用标准 OAuth 登录时，可在窗口内选择“开机并完成”。SIWC 回调按会话 ID 校验。
 
-账号邮箱确认后，组织可由官方请求或 General 页唯一只读 `Organization ID` 字段核对；字段必须属于已观测的当前账号组织列表。身份先返回时，组织选择最多等待 10 秒供页面及网络信息就绪，取消或关窗立即退出，不从用户菜单名称推断组织。
-
-项目 key 创建请求的组织/项目可来自官方 `/dashboard/organizations/<org>/projects/<project>/api_keys` 路径；路径、正文和请求头出现的全部显式作用域必须相同，完整 secret 可从官方 `key.sensitive_id` 返回值获取。无有效作用域或有冲突时不保存，不用页面当前名称兜底。
-
-Platform 自动配置推送 `configuring`，此时禁用重复操作；创建 key 入口最多等待 30 秒，排除隐藏的同名控件。期限字段按标签关联识别原生选择框、组合框或按钮，支持中英日文，自动选择并确认 `Never`。期限操作无法确认时推送 `awaiting_key_input`，保留同一任务并恢复窗口输入；用户手动选择期限、在官方页面创建后，自动捕获并保存完整密钥。“检查创建结果”发送 `continue`，只检查结果，不再次提交。捕获仅认可当前任务期间发出的、名称/组织/默认项目均匹配的创建请求；已有成功请求才可从可见弹窗补取完整值。保存失败推送 `key_save_failed`，保留内存密钥，“重试保存”沿用 `continue`，仅重试事务保存；账号 `setup_status` 在等待期间仍为 `configuring`。取消、关窗、账号或代理改变会结束任务，沿用 15 分钟空闲退出，迟到结果不落库。
-
-其他终态失败后主操作为“重试配置”，再次 POST `/browser/open`、`{ purpose: "platform" }`，复用当前浏览器与 WebSocket；登录等待仍发送 `continue`。本地已有对应有效 key 时复用；本地尚未绑定完整密钥时直接创建新 key，不受远端有效、已撤销或同名记录阻挡，保留全部远端旧记录。每个配置任务只生成一次 `vm2api-<账号哈希前12位>-<随机8位十六进制>` 名称；同一任务内只检查创建结果或重试保存，不再次提交。重试不会重新随机指纹或修改窗口尺寸。
-
-画面先发送 JSON `frame` 元数据 `{ seq, mime, width, height, imageWidth, imageHeight, quality }`，紧接二进制 JPEG；`width/height` 是网页逻辑视口，图片尺寸为 `imageWidth/imageHeight`。客户端发送 `mouse_down/mouse_up/move/scroll/key/text/continue/close`，兼容旧 `click`；鼠标消息带逻辑坐标 `x/y`，按下与松开可带 `button: left | middle | right`（默认 left），保留实际按压过程，连接断开释放按住按钮。输入可带 `seq`，服务端返回 `input_ack`；`{ type: "quality", mode: "smooth" | "native" }` 切换流畅或原图。默认流畅最长边 1280 像素，网页视口和指纹不变；输入后请求新帧，活动最高 5 FPS、静置 1 FPS，慢连接跳过旧帧。反代须保留通用和旧路径的 WebSocket Upgrade，见[部署反代](DEPLOY.md#反代)。
-
-## OpenAI 账号 API（仅 admin）
-
-面板 OpenAi_api（`/openai-apikey`）统一管理赠额、Platform 连接、余额和账号 Key，支持 `?vm_id=…` 定位槽位详情。通用 API 上游管理隐藏托管来源，混合端点只展示普通 Key，运行时上游集合沿用现有规则。
-
-`GET /api/panel/openai-apikey?timezone=Asia%2FSingapore` 返回 `{ items }`。同一列表包含当前具备资格的 GPT 账号、发放中或已领取账号和已有账号 Key。未绑定时 `key_id/endpoint_id/call_status` 为空。列表包含安全代理摘要、账号状态、余额及今日调用统计。今日按页面时区统计，费用为 vm2api 用量估算，未定价保持未知。代理摘要省略认证信息，Key 仅返回遮罩所需字段。
-
-`GET/PUT/DELETE /api/panel/vms/:id/openai-api/key` 按需读取、人工绑定／替换及本地解绑。GET 查询参数带 `account_id`，响应 `Cache-Control: no-store`；PUT 接收 `{ account_id, api_key }`，DELETE 接收 `{ account_id }`。人工 key 直接保存，不联网验证归属、不查询模型；首次默认开启，替换保留使用开关并清旧调用阻断，同值保存不清。删除保留领取、组织及历史，不撤销官方 key。`POST /api/panel/openai-apikey/batch` 接收 `{ action: "enable" | "disable" | "refresh_balance" | "delete" | "resume", items: [{ vm_id, account_id }] }`，逐项返回 `done/queued/error` 与原因，同组织刷新去重。新页修改携带账号身份核对，旧单账号开关／刷新接口兼容原请求。
-
-基址 `/vms/:id/openai-api`。GET 返回公开状态。POST `/preview` 查询 Pro 三档赠额资格与接收组织。POST `/claim` 接收 `{ destination_account_id? }`，只有一个接收组织时可省略该字段。管理页会在查询和领取请求中携带当前 `account_id`。首次领取前会重新查询超过 5 分钟的资格样本。关联后的 `pending/claimed` 状态锁定领取，复查沿用原操作编号。外部已领取账号也可继续配置。资格查询、领取及发放确认只更新赠额状态，由管理员单独启动 Platform 配置。
-
-POST `/setup` 显式启动 Platform 配置，发放中和已领取的账号可在当前组织的 Default project 内创建 Key。已有 Key 时复用原 Key，只连接 Billing。POST `/refresh` 在已绑定时通过保存的 Billing 会话刷新余额，未绑定且发放中时查询赠额进度。PATCH `/enabled` 接收 `{ enabled: boolean }`，独立于 OAuth 启停、调度及登录会话。POST `/resume` 仅解除当前账号 key 的上游额度／配额阻断，不打开 API 开关、不重新启用无效 key、不发送模型请求；`quota_blocked` 返回该阻断状态。账号行 `openai_api` 返回领取、配置、`key_prefix`、组织余额及更新时间，不返回 secret、指纹或登录会话。前缀取前 12 位，界面追加省略号；长度不超过 12 时返回空值并使用固定遮罩，旧 `key_suffix` 保留兼容。
-
-组织余额来自官方 Billing `credit_grants` JSON 的 `total_available`，购买余额来自 `total_paid_available`；不由逐笔额度推导总余额。`paid_balance/grants/next_expiring_amount/next_expiring_at` 补充购买余额及最近到期额度，金额以十进制字符串保存并去尾零，未知保持空值，负余额照实返回。面板中的点数余额及 API 金额最多显示两位小数，直接截断、不进位并去尾零，截断后的负零显示为 0；接口和后台原值精度不变。`offer_checked_at/link_checked_at/balance_checked_at` 分别记录资格、关联和余额观测时间；`offer_stale` 提示资格待重查，余额刷新不更新领取资格。
-
-已启用且配置 key 的账号按全局间隔经当前绑定代理刷新组织余额，同组织共用一次成功样本。`GET/PUT /api/panel/routing` 的 `openai_api.balance_refresh_interval_minutes` 默认为 10，支持整数 1–1440，0 表示仅手动；保存后下一次后台扫描热生效。失败重试使用当前间隔，手动刷新不受间隔限制；设置为 0 后未发送的后台任务停止，已发送的请求可完成。账号 view 返回有效 `balance_refresh_interval_minutes` 和只读 `balance_refresh_status: idle|queued|refreshing|needs_login|error`、`balance_refresh_message`。无任务但样本过期显示“等待刷新”；失败保留最后成功金额、时间及原因，0 的“仅手动刷新”独立显示。
-
-Billing 认证头按槽加密保存，Cookie 沿用同一份加密网页会话；正常查询使用独立 HTTP，不启动浏览器，更新 Cookie 时保留网页存储。会话缺失或官方明确认证失效时保留最近成功的余额和时间，标记“需要登录”，由管理员点击“连接 Platform”恢复会话。普通网络、代理、429、5xx 错误只影响余额查询。Billing 导航与本次精确组织成功响应共用 30 秒期限，仅对同窗口官方接续导航的 `NS_BINDING_ABORTED` 继续观测；仍核验实际邮箱，不接受旧请求／响应、错误组织或取消结果，不刷新重开。同槽人工窗口活动时后台等待，避免 Cookie 覆盖。查询失败不改变推理 key、API 独立开关或 OAuth 调度。
-
-生成密钥使用 `group_type: "openai_apikey"`、`category: "api"`、`allowed_vms: [...]`。新增候选只要求已配置正确归属的 OpenAI 账号 key，不要求 Pro 或正余额；零、负数、未知或待刷新余额均可选择。编辑时已有绑定保留回显、可移除，仅校验新加入的账号。勾选不会开启 API 独立开关。余额数字不决定推理停调或恢复；上游明确额度／配额不足阻断当前 key，仅管理员 `/resume` 解除，正余额刷新不解锁。无效 key 保持禁用，临时限流保持冷却，托管密钥预算维持原规则。模型列表和推理均限所选账号，普通 API 全局池不隐式使用账号 key；保留官方错误码，API 请求不计入 OAuth 5H/7D 窗口估算。
-
-该分组的 `/v1/responses` 保留 OpenAI 原生工具协议，包括 Codex 桌面版 Responses-Lite 在 `input` 内的 `additional_tools` 声明及其位置；只移除桌面内部追踪元数据。保留 namespace、function/custom、工具选择及调用/结果历史，不做 Claude 名称映射。流式保留官方 SSE，非流式保留原生响应对象；工具由调用方执行并回传结果。请求仍执行现有拦截，发送前读取账号当前代理，并按 API key 归属计费。
-
-账号 API 的模型列表和分配共用“模型 → OpenAI”的已启用普通模型、普通别名及自定义映射，修改热生效；不生成 Fast 别名、不隐式添加 Priority、不查询逐账号官方模型。客户端仍按 `allowed_vms` 授权槽位，换号后授权随槽位；模型权限错误原样返回，不禁用 key。
-
-账号 API 仅对输出前官方 HTTP 明确无效 key、额度／配额不足或限流拒绝切换其他已选账号，每账号最多一次；次数与时限读取现有 `failover.max_total_attempts/max_account_switches/total_retry_deadline_ms`。网络结果不明、取消、HTTP 200 后流内失败及已输出不重发，全部失败保留最后官方错误。关闭开关阻止新分配，在途请求完成。`call_status` 区分 `ready/disabled/upstream_disabled/rate_limited/quota_blocked/invalid_key/proxy_missing/binding_error`；Billing 错误不清调用错误，替换前旧 secret 的迟到失败不改变新 key。
-
-API 主日志计费身份仍为上游 key ID，`vm_id` 为空；主日志及 `request_attempts` 增加 `source_account_id/source_vm_id/source_email` 发送快照，尝试补官方错误。`/api/panel/usage-logs` 的 `source_account_id` 可筛选最终来源或切号链任一来源。今日次数按官方尝试，费用按主日志最终来源，旧无尝试记录不重复计数；统计按账号延续，不进入 OAuth 窗口。历史仅回填仍能证明的 key 关联。
+画面先发送 JSON `frame` 元数据 `{ seq, mime, width, height, imageWidth, imageHeight, quality }`，紧接二进制 JPEG；`width/height` 是网页逻辑视口，图片尺寸为 `imageWidth/imageHeight`。客户端发送 `mouse_down/mouse_up/move/scroll/key/text/close`，兼容旧 `click`；鼠标消息带逻辑坐标 `x/y`，按下与松开可带 `button: left | middle | right`（默认 left），保留实际按压过程，连接断开释放按住按钮。输入可带 `seq`，服务端返回 `input_ack`；`{ type: "quality", mode: "smooth" | "native" }` 切换流畅或原图。默认流畅最长边 1280 像素，网页视口和指纹不变；输入后请求新帧，活动最高 5 FPS、静置 1 FPS，慢连接跳过旧帧。反代须保留浏览器路径的 WebSocket Upgrade，见[部署反代](DEPLOY.md#反代)。
 
 ## 集群（SSH 节点，仅 admin；super 只读 `GET /cluster/nodes`）
 

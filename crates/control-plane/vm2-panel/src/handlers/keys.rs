@@ -1339,6 +1339,16 @@ fn prepare_key_write(
     body: &mut Value,
     deleting: bool,
 ) -> Result<PanelData, KeyError> {
+    // Reject stale clients before resource-policy conversion can discard the old scope.
+    if !deleting
+        && [Some(&*body), existing].into_iter().flatten().any(|rec| {
+            rec["group_type"]
+                .as_str()
+                .is_some_and(|group| group.trim().eq_ignore_ascii_case("openai_apikey"))
+        })
+    {
+        return Err(KeyError::new("invalid_group_type", "该密钥分组已停用"));
+    }
     let mut prepared = data.clone();
     if let Some(ext) = &state.extension
         && let Some(hook) = ext.prepare_key(

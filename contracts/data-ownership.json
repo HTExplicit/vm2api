@@ -152,16 +152,6 @@
     "rust"
    ]
   },
-  "openai_api_accounts": {
-   "writers": [
-    "rust"
-   ]
-  },
-  "openai_api_orgs": {
-   "writers": [
-    "rust"
-   ]
-  },
   "panel_sessions": {
    "writers": [
     "rust"

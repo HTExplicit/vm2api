@@ -279,17 +279,6 @@ pub trait FleetSnapshotStore: Send + Sync {
             .collect()
     }
     fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>>;
-    fn platform_slot(&self, _endpoint: &str) -> Option<String> {
-        None
-    }
-    fn platform_key<'a>(
-        &'a self,
-        _endpoint: &'a str,
-        _slot: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<ApiEndpointRecord>> + Send + 'a>>
-    {
-        Box::pin(async { None })
-    }
     fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
         Vec::new()
     }

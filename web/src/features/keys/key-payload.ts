@@ -7,7 +7,6 @@ export type KeyDraft = {
   name: string
   /** null = 旧配置，不动范围。 */
   scope: KeyScope | null
-  accountSlots?: string[]
   openai_speed_policy?: ApiKeyItem['openai_speed_policy']
   image?: ImagePolicy
   imageVersion?: string
@@ -56,10 +55,6 @@ export function keyDraftOf(
 ): KeyDraft {
   return {
     name: initial?.name ?? '',
-    accountSlots:
-      initial?.group_type === 'openai_apikey'
-        ? (initial.allowed_vms ?? [])
-        : undefined,
     scope: initial
       ? keyScopeOf(initial, isAdmin)
       : {
@@ -167,25 +162,8 @@ export function keyPayload(
     return { ...body, ...image, category: 'oauth', group_type: 'all' }
   }
 
-  if (draft.accountSlots) {
-    if (!draft.accountSlots.length)
-      throw new Error('请选择至少一个已绑定 API 的账号')
-    if (
-      !initial ||
-      JSON.stringify(draft.accountSlots) !==
-        JSON.stringify(before?.accountSlots)
-    ) {
-      if (!isAdmin || (initial && initial.group_type !== 'openai_apikey')) {
-        throw new Error('只有管理员可以指定账号 API')
-      }
-      body.category = 'api'
-      body.group_type = 'openai_apikey'
-      body.allowed_vms = [...new Set(draft.accountSlots)]
-    }
-    delete body.openai_speed_policy
-  } else if (!initial && !draft.scope) throw new Error('请选择密钥能用什么')
+  if (!initial && !draft.scope) throw new Error('请选择密钥能用什么')
   if (
-    !draft.accountSlots &&
     draft.scope &&
     (!before || scopeKey(draft.scope) !== scopeKey(before.scope))
   ) {

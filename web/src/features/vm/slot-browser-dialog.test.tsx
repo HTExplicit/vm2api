@@ -3,13 +3,9 @@ import type {
   InputHTMLAttributes,
   PropsWithChildren,
 } from 'react'
-import fc from 'fast-check'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import {
-  OpenaiPlatformBrowserDialog,
-  SlotBrowserDialog,
-} from './openai-platform-browser-dialog'
+import { SlotBrowserDialog } from './slot-browser-dialog'
 
 const controls = vi.hoisted(() => ({
   cursor: 0,
@@ -23,7 +19,7 @@ const controls = vi.hoisted(() => ({
   complete: vi.fn(),
   saved: vi.fn(),
   changeOpen: vi.fn(),
-  purpose: 'platform' as 'oauth' | 'platform',
+  purpose: 'oauth' as const,
   siwcSession: undefined as string | undefined,
   vmId: 'slot-a',
   open: true,
@@ -189,25 +185,15 @@ function render() {
   controls.buttons = []
   controls.inputs = []
   return renderToStaticMarkup(
-    controls.purpose === 'platform' ? (
-      <OpenaiPlatformBrowserDialog
-        vmId={controls.vmId}
-        accountId='account-fixture'
-        open={controls.open}
-        onOpenChange={controls.changeOpen}
-        onComplete={controls.complete}
-      />
-    ) : (
-      <SlotBrowserDialog
-        vmId={controls.vmId}
-        purpose='oauth'
-        siwcSession={controls.siwcSession}
-        open={controls.open}
-        onOpenChange={controls.changeOpen}
-        onCredentialsSaved={controls.saved}
-        onComplete={controls.complete}
-      />
-    )
+    <SlotBrowserDialog
+      vmId={controls.vmId}
+      purpose='oauth'
+      siwcSession={controls.siwcSession}
+      open={controls.open}
+      onOpenChange={controls.changeOpen}
+      onCredentialsSaved={controls.saved}
+      onComplete={controls.complete}
+    />
   )
 }
 
@@ -249,7 +235,7 @@ beforeEach(() => {
   controls.changeOpen.mockReset()
   controls.toastError.mockReset()
   controls.toastWarning.mockReset()
-  controls.purpose = 'platform'
+  controls.purpose = 'oauth'
   controls.siwcSession = undefined
   controls.vmId = 'slot-a'
   controls.open = true
@@ -261,171 +247,6 @@ afterEach(() => {
   for (const cleanup of controls.cleanup) cleanup()
   for (const cleanup of controls.effectCleanup) cleanup?.()
   vi.unstubAllGlobals()
-})
-
-describe('Platform key setup handoff', () => {
-  it('fork 39e25d4b3: only the current installation failure offers the settings link', async () => {
-    const socket = await mount()
-    const event = fc.constantFrom(
-      'browser_not_installed',
-      'browser_install_unverified',
-      'browser_data_migration_failed',
-      'active',
-      'connection'
-    )
-    fc.assert(
-      fc.property(fc.array(event, { minLength: 1, maxLength: 8 }), (events) => {
-        socket.status('active', 'ready')
-        for (const kind of events) {
-          if (kind === 'connection') socket.onerror?.()
-          else if (kind === 'active') socket.status(kind, 'fixture')
-          else
-            socket.onmessage?.({
-              data: JSON.stringify({
-                type: 'status',
-                status: 'error',
-                error: kind,
-                message: 'fixture',
-              }),
-            })
-          expect(render().includes('href="#/settings/openai"')).toBe(
-            kind === 'browser_not_installed' ||
-              kind === 'browser_install_unverified'
-          )
-        }
-      }),
-      {
-        seed: 18306,
-        numRuns: 32,
-        examples: [
-          [['browser_not_installed', 'connection']],
-          [['browser_install_unverified', 'browser_data_migration_failed']],
-        ],
-      }
-    )
-  })
-
-  it('a terminal cleanup failure replaces an earlier installation hint', async () => {
-    const socket = await mount()
-    socket.onmessage?.({
-      data: JSON.stringify({
-        type: 'status',
-        status: 'error',
-        error: 'browser_install_unverified',
-      }),
-    })
-    expect(render()).toContain('href="#/settings/openai"')
-    socket.status('close_failed', 'cleanup fixture')
-    expect(render()).not.toContain('href="#/settings/openai"')
-  })
-
-  it('links missing browser configuration to settings without redirecting account errors', async () => {
-    const socket = await mount()
-    socket.onmessage?.({
-      data: JSON.stringify({
-        type: 'status',
-        status: 'error',
-        error: 'browser_not_installed',
-        message: '请先安装账号浏览器',
-      }),
-    })
-    expect(render()).toContain('href="#/settings/openai"')
-    socket.status('error', '账号授权未完成')
-    expect(render()).not.toContain('href="#/settings/openai"')
-  })
-
-  it('links an unverified installation to its manual retry while keeping migration errors separate', async () => {
-    const socket = await mount()
-    socket.onmessage?.({
-      data: JSON.stringify({
-        type: 'status',
-        status: 'error',
-        error: 'browser_install_unverified',
-        message: '浏览器安装未完成，请在设置中重试安装',
-      }),
-    })
-    const html = render()
-    expect(html).toContain('href="#/settings/openai"')
-    expect(html).toContain('安装或重试安装')
-    socket.onmessage?.({
-      data: JSON.stringify({
-        type: 'status',
-        status: 'error',
-        error: 'browser_data_migration_failed',
-        message: '浏览器旧数据清理失败',
-      }),
-    })
-    expect(render()).toContain('浏览器旧数据清理失败')
-    expect(render()).not.toContain('href="#/settings/openai"')
-  })
-
-  it.each([
-    ['awaiting_key_input', '检查创建结果'],
-    ['key_save_failed', '重试保存'],
-  ])(
-    'keeps %s in the current browser and sends continue',
-    async (status, label) => {
-      const socket = await mount()
-      socket.status('error', '此前的期限选择错误')
-      expect(render()).toContain('此前的期限选择错误')
-      socket.status(status)
-      const html = render()
-      expect(html).not.toContain('此前的期限选择错误')
-      expect(html).not.toContain('role="alert"')
-      const action = button(label)
-      expect(action?.disabled).toBe(false)
-      const requestsBefore = controls.api.mock.calls.length
-      socket.send.mockClear()
-      action!.onClick!({} as never)
-      action!.onClick!({} as never)
-      expect(
-        socket.send.mock.calls.map(([payload]) => JSON.parse(payload))
-      ).toEqual([
-        { type: 'continue', seq: 1 },
-        { type: 'continue', seq: 2 },
-      ])
-      expect(controls.api).toHaveBeenCalledTimes(requestsBefore)
-      expect(controls.complete).not.toHaveBeenCalled()
-    }
-  )
-
-  it('shows a save failure as recoverable guidance and resumes normal progress', async () => {
-    const socket = await mount()
-    socket.status('key_save_failed', '本地保存失败，请保留窗口并重试保存')
-    const failed = render()
-    expect(failed).toContain('本地保存失败，请保留窗口并重试保存')
-    expect(button('重试保存')?.disabled).toBe(false)
-    socket.status('configuring')
-    render()
-    expect(button('正在配置…')?.disabled).toBe(true)
-    socket.status('api_ready')
-    const completed = render()
-    expect(completed).not.toContain('本地保存失败')
-    expect(button('API 配置已完成')?.disabled).toBe(true)
-    expect(controls.complete).toHaveBeenCalledTimes(1)
-    socket.status('api_ready')
-    expect(controls.complete).toHaveBeenCalledTimes(1)
-  })
-
-  it('still restarts configuration for a terminal error', async () => {
-    const socket = await mount()
-    socket.status('error', '账号验证失败')
-    render()
-    const requestsBefore = controls.api.mock.calls.length
-    button('重试配置')!.onClick!({} as never)
-    await Promise.resolve()
-    expect(controls.api).toHaveBeenCalledTimes(requestsBefore + 1)
-    expect(controls.api).toHaveBeenLastCalledWith(
-      '/api/panel/vms/slot-a/browser/open',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          purpose: 'platform',
-          account_id: 'account-fixture',
-        }),
-      }
-    )
-  })
 })
 
 function health() {
@@ -538,7 +359,6 @@ describe('OAuth browser login completion', () => {
     expect(controls.saved).toHaveBeenCalledTimes(1)
     expect(controls.complete).not.toHaveBeenCalled()
     expect(html).toContain('登录凭据已保存')
-    expect(html).not.toContain('继续进入 Platform')
     expect(
       controls.api.mock.calls.some(([path]) => path.endsWith('/start'))
     ).toBe(false)
@@ -551,7 +371,6 @@ describe('OAuth browser login completion', () => {
     await settle()
     html = render()
     expect(html).toContain('内核已就绪，调度已开启')
-    expect(html).not.toContain('继续进入 Platform')
     expect(button('完成')?.disabled).not.toBe(true)
     expect(controls.complete).not.toHaveBeenCalled()
     button('完成')!.onClick!({} as never)
@@ -712,7 +531,7 @@ describe('OAuth browser login completion', () => {
     const socket = await mount()
     socket.status(
       'oauth_complete',
-      'OpenAI 凭据已保存；网页会话保存失败，需要时可重新登录 Platform。'
+      'OpenAI 凭据已保存；网页会话保存失败，需要时可重新登录。'
     )
     const html = render()
     expect(html).toContain('网页会话保存失败')
@@ -735,10 +554,7 @@ describe('shared browser address navigation', () => {
         ['navigate', 'return_to_authorization'].includes(message.type)
       )
 
-  it.each([
-    ['GPT', 'oauth'],
-    ['Platform', 'platform'],
-  ] as const)(
+  it.each([['GPT', 'oauth']] as const)(
     'navigates %s in the existing browser and preserves query and fragment',
     async (_label, purpose) => {
       controls.purpose = purpose

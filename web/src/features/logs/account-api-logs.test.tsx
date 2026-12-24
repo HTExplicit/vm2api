@@ -1,18 +1,8 @@
 import type { ProviderChainItem, UsageLogRow } from '@/types/panel-usage-logs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { ActiveFiltersDisplay } from './filters/active-filters-display'
 import { LogicTraceTab } from './log-detail/logic-trace-tab'
 import { chainItemName, finalProviderName } from './log-display'
-import {
-  activeFilterCount,
-  filtersToApi,
-  filtersToSearch,
-  searchToFilters,
-  usageLogFiltersQuery,
-  validateLogsSearch,
-} from './search'
-
 function attempt(
   overrides: Partial<ProviderChainItem> = {}
 ): ProviderChainItem {
@@ -39,63 +29,6 @@ function attempt(
     ...overrides,
   }
 }
-
-describe('account API source log links', () => {
-  it('preserves source identity through URL, draft, API and export query conversion', () => {
-    const search = validateLogsSearch({
-      source_account_id: ' account-A ',
-      vmId: 'slot-A',
-      keyId: 'client-key',
-    })
-    const draft = searchToFilters(search)
-    expect(draft.sourceAccountId).toBe('account-A')
-    expect(filtersToSearch(draft)).toEqual({
-      source_account_id: 'account-A',
-      vmId: 'slot-A',
-      keyId: 'client-key',
-    })
-    const api = filtersToApi(draft, [])
-    const query = usageLogFiltersQuery({ ...api, accountId: 'ek_old' })
-    expect(query.get('source_account_id')).toBe('account-A')
-    expect(query.get('account_id')).toBe('ek_old')
-    expect(query.get('vm_id')).toBe('slot-A')
-    expect(activeFilterCount(draft)).toBe(3)
-  })
-
-  it('omits an empty source filter', () => {
-    const search = validateLogsSearch({ source_account_id: ' ' })
-    const draft = searchToFilters(search)
-    expect(filtersToSearch(draft)).toEqual({})
-    expect(
-      usageLogFiltersQuery(filtersToApi(draft, [])).has('source_account_id')
-    ).toBe(false)
-  })
-
-  it('shows the selected account name in a removable source chip', () => {
-    const html = renderToStaticMarkup(
-      <ActiveFiltersDisplay
-        isAdmin
-        filters={{ sourceAccountId: 'account-A' }}
-        options={{
-          users: [],
-          keys: [],
-          vms: [],
-          accounts: [],
-          models: [],
-          protocols: [],
-          endpoints: [],
-          statusCodes: [],
-          sourceAccounts: [{ id: 'account-A', name: 'saved@example.test' }],
-        }}
-        onRemove={() => {}}
-        onClearAll={() => {}}
-      />
-    )
-    expect(html).toContain('账号 API 来源')
-    expect(html).toContain('saved@example.test')
-    expect(html).toContain('aria-label="移除账号 API 来源筛选"')
-  })
-})
 
 describe('account API source history display', () => {
   it('uses the captured source email after the original key has been removed', () => {

@@ -106,17 +106,17 @@ vm2api 先选模型的上下文价格档，再将订阅倍率应用于输入、�
 
 映射适用于生成、编辑、下述图片桥接及 Codex Responses 的显式图片工具，不改外层文本模型。图片按发送目标与用量计价。Images 日志分别展示请求、发送和返回型号。上游可能回显 `gpt-image-2-codex` 或不提供型号，此时无法确认底层版本。网关保留成功结果，不因回显差异重试或转付费 API。
 
-`/v1/models` 列出的图像模型也可直接用在 `/v1/chat/completions` 与 `/v1/responses`：网关取最后一条 user 消息的文本作 prompt，经内置 Images 通道调用（该消息带 `image_url` / `input_image` 时走 `/images/edits`，否则 `/images/generations`）；顶层 `size`、`quality`、`background`、`output_format`、`output_compression`、`moderation`、`n`、`input_fidelity` 原样带上。Chat 返回 Markdown 图片（`![image 1](data:image/png;base64,…)`），Responses 返回 `image_generation_call` 输出项；`stream: true` 时等待期间发 SSE 注释保活。日志按 Images 行（`openai.images`）计费。此入口不拼接 system/developer、历史对话或 Responses instructions。`OpenAI(apikey)` 的聊天目录不包含图像模型，返回 `404 model_not_found`，不改走 OAuth Images。
+`/v1/models` 列出的图像模型也可直接用在 `/v1/chat/completions` 与 `/v1/responses`：网关取最后一条 user 消息的文本作 prompt，经内置 Images 通道调用（该消息带 `image_url` / `input_image` 时走 `/images/edits`，否则 `/images/generations`）；顶层 `size`、`quality`、`background`、`output_format`、`output_compression`、`moderation`、`n`、`input_fidelity` 原样带上。Chat 返回 Markdown 图片（`![image 1](data:image/png;base64,…)`），Responses 返回 `image_generation_call` 输出项；`stream: true` 时等待期间发 SSE 注释保活。日志按 Images 行（`openai.images`）计费。此入口不拼接 system/developer、历史对话或 Responses instructions。
 
 别名路径（无 `/v1` 前缀）与上表相同处理函数。
 
 通过 SIWC 使用 Codex V2 本地子代理时，`collaboration` 下的 `spawn_agent`、`send_message` 和 `followup_task` 以明文参数传递任务正文。客户端继续使用原工具名。续接父会话或子会话时，网关按原顺序回放 `agent_message.content`，将标记为 `encrypted_content` 的字符串原样放入 `input_text`。若发送方保存的是真实密文，接收方看到的是密文字符串，需要原文时可从发送方补充。
 
-普通 API 密钥（`category: api`）的 `all / anthropic / openai` 只按端点协议范围调度，不要求绑定 VM；官方 API 端点自动公开相应协议目录。`openai_apikey` 仍使用所选账号共享聊天目录，未知／停用模型不会借普通端点动态匹配放行。
+普通 API 密钥（`category: api`）的 `all / anthropic / openai` 只按端点协议范围调度，不要求绑定 VM；官方 API 端点自动公开相应协议目录。
 
 ## OpenAI API 无状态请求
 
-普通 OpenAI API 端点与 `OpenAI(apikey)` 账号 API 均强制出站 `store: false`。Chat/Responses 在取用托管 key 和转发前校验，拒绝账户资源引用与 MCP、file_search、code_interpreter 等工具，返回 HTTP 400、`invalid_request_error`、`api_shared_resource_forbidden`。Responses 只接受公开字段，不接受 `previous_response_id`、`conversation`、存储 `prompt`、`background` 或未知顶层字段；调用方应发送完整历史。
+普通 OpenAI API 端点强制出站 `store: false`。Chat/Responses 在转发前校验，拒绝账户资源引用与 MCP、file_search、code_interpreter 等工具，返回 HTTP 400、`invalid_request_error`、`api_shared_resource_forbidden`。Responses 只接受公开字段，不接受 `previous_response_id`、`conversation`、存储 `prompt`、`background` 或未知顶层字段；调用方应发送完整历史。
 
 完整工具调用/结果、调用 ID、namespace 内的 function/custom、加密 reasoning 与 Responses Lite 继续支持。namespace 及 Lite `additional_tools` 中的实际工具同样校验；function/custom 的业务参数 schema 不作资源扫描。文件 ID、向量库、容器与远程 MCP 服务器等账户资源不能通过历史或 hosted tool 引用。本节不改变 OAuth Codex 的协议契约。
 
@@ -267,7 +267,7 @@ curl -sS http://127.0.0.1:8787/v1/messages \
 
 流式：`"stream": true`，响应 `text/event-stream`，事件与 Anthropic 相同（`message_start` … `message_stop`）。
 
-Claude 推理路径按配置选定的 persona system 清洗入站；**回包不带改写后的 system**。`persona_preset=official` 保留 billing、identity、调用方 agent prompt（若有）和调用方 system；`persona_preset=official_full` 才固定追加完整 Claude Code agent prompt。只有 `official_cc_passthrough=true` 才让官方 Claude Code 家族保留入站 system 和内容形状，关闭时同样按 persona 清洗。清洗后的 `usage` 按「没有 persona system、没有注入 tools」估算。OpenAI(apikey) 账号继续独立分流，不应用 Claude 专属 persona 或工具能力限制。
+Claude 推理路径按配置选定的 persona system 清洗入站；**回包不带改写后的 system**。`persona_preset=official` 保留 billing、identity、调用方 agent prompt（若有）和调用方 system；`persona_preset=official_full` 才固定追加完整 Claude Code agent prompt。只有 `official_cc_passthrough=true` 才让官方 Claude Code 家族保留入站 system 和内容形状，关闭时同样按 persona 清洗。清洗后的 `usage` 按「没有 persona system、没有注入 tools」估算。
 
 上面这套改写对每个 Anthropic API 地址可单独关掉：地址的 `body_policy` 为 `persona`（缺省）时照上述执行；设为 `caller` 则原样转发调用方自带的 `system`、计费标记与工具身份，不注入人设、persona 隐藏用量记 0。只有运维能在面板「API 渠道」里改它，请求头和请求体都无法开启。它**只影响人设注入** —— 风控审查、Key 配额、模型映射、预算下限、代理与认证照旧，上游的拒绝也照旧透出。适用于上游自己读取这些块的地址（例如上游按调用方计费标记判断额度）。
 
@@ -289,7 +289,7 @@ Claude VM（`cli-node`）与当前 CRAG 内核默认无法保证 Anthropic Messa
 
 `claude-sonnet-5-5` 不支持原生强制工具调用，请求**直接拒绝，不做自动改写**：`tool_choice` 为 `any` 或 `tool` 时返回 `400 tool_choice_incompatible`。同一规则适用于其他只支持 adaptive thinking 的模型——`claude-opus-5-5`、`claude-fable-5`、`claude-fable-5-1`、`claude-fable-5-2`、`claude-mythos-5-2`，以及路由别名 `auto`。校验在模型与 persona 重写之前执行，且与 `thinking` 无关：**没有传 `thinking` 同样会被拒，移除它不能绕过**。
 
-格式、工具列表或名称不合法时返回 `400 invalid_tool_choice`。OpenAI(apikey) 账号沿用所选 API 模型的工具与推理参数。
+格式、工具列表或名称不合法时返回 `400 invalid_tool_choice`。
 
 允许模型自行选择时显式传 `tool_choice={type:auto}` 或 `{type:none}`；必须强制指定工具时改用支持该能力的模型，例如 `claude-sonnet-5`、`claude-opus-5`、`claude-opus-4-8`、`claude-haiku-5-5`。客户端工具的 `strict` 按调用方所传原样透传，不再自动注入。
 

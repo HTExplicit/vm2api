@@ -13,33 +13,11 @@ describe('sidebar permissions', () => {
     expect(urls).toEqual(['/overview', '/logs'])
   })
 
-  it('shows account API management only with its own view capability', () => {
-    expect(
-      navGroupsFor(['vm', 'keys']).flatMap((group) =>
-        group.items.map((item) => item.url)
-      )
-    ).not.toContain('/openai-apikey')
-    const items = navGroupsFor(['openai-apikey']).flatMap(
-      (group) => group.items
+  it('ignores a retired view without hiding ordinary API endpoints', () => {
+    const urls = navGroupsFor(['api', 'openai-apikey']).flatMap((group) =>
+      group.items.map((item) => item.url)
     )
-    expect(items).toEqual([
-      expect.objectContaining({ title: 'OpenAi_api', url: '/openai-apikey' }),
-    ])
-  })
-
-  it('keeps API endpoint setup separate from account API management', () => {
-    const items = navGroupsFor(['api', 'openai-apikey']).flatMap(
-      (group) => group.items
-    )
-    expect(items).toEqual([
-      expect.objectContaining({ title: 'API', url: '/api' }),
-      expect.objectContaining({ title: 'OpenAi_api', url: '/openai-apikey' }),
-    ])
-    expect(
-      navGroupsFor(['api']).flatMap((group) =>
-        group.items.map((item) => item.url)
-      )
-    ).not.toContain('/openai-apikey')
+    expect(urls).toEqual(['/api'])
   })
 
   it('keeps the monitoring pages together in hub order', () => {

@@ -68,7 +68,7 @@ vi.mock('sonner', () => ({
 vi.mock('@/features/vm/vm-perms', () => ({
   useVmPerms: () => ({ admin: true }),
 }))
-vi.mock('@/features/vm/openai-platform-browser-dialog', () => ({
+vi.mock('@/features/vm/slot-browser-dialog', () => ({
   SlotBrowserDialog: (props: BrowserProps) => {
     controls.browser = props
     return <div aria-label='GPT 登录向导' />
