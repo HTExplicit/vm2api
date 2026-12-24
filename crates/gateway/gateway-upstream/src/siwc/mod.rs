@@ -180,6 +180,24 @@ impl Slot {
         save(&self.path(), &current)?;
         Ok(current)
     }
+    /// Only affect the live scheduler projection. A rejected SIWC grant must
+    /// not borrow the separate Codex OAuth identity or change a manual hold.
+    pub fn project_admission(&self, vm: &mut Value) {
+        let blocked = match self.record() {
+            Ok(Some(r)) if r["enabled"] == true => {
+                self.ensure_owner(&r).is_err()
+                    || !nonempty(&r["client_id"])
+                    || r["state"] == "unbound"
+                    || !(valid(&r) || can_renew(&r) && refresh_at(&r) <= now())
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        if blocked {
+            block_unavailable(vm);
+        }
+    }
+
     pub fn view(&self) -> Result<Value> {
         let Some(r) = self.record()? else {
             return Ok(Value::Null);
@@ -356,6 +374,15 @@ pub fn client(proxy: Option<&str>) -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(12))
         .retry(reqwest::retry::never());
     builder.build().map_err(|_| network())
+}
+pub fn block_unavailable(vm: &mut Value) {
+    if vm["schedulable"] != false {
+        vm["schedulable"] = json!(false);
+        vm["schedule_disabled_reason"] = json!("siwc_reauth_required");
+    }
+    if vm["unschedulable"].is_null() || vm["unschedulable"] == false {
+        vm["unschedulable"] = json!({"reason":"siwc_reauth_required"});
+    }
 }
 fn nonempty(v: &Value) -> bool {
     v.as_str().is_some_and(|s| !s.trim().is_empty())

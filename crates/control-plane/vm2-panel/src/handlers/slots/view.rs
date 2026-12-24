@@ -1529,6 +1529,13 @@ pub fn enrich_vm_with(
     }
     let vid = string(v.get("id"));
     let is_codex = super::summary::is_codex_vm_val(&v);
+    // The SIWC authorization is independent from ordinary OAuth (used for
+    // account maintenance). Do not advertise a rejected slot as dispatchable.
+    let siwc = is_codex && v["codex_siwc"]["enabled"] == true;
+    if siwc && v["codex_siwc"]["dispatch_ready"] != true && v["schedulable"] != false {
+        v["schedulable"] = json!(false);
+        v["schedule_disabled_reason"] = json!("siwc_reauth_required");
+    }
     let mut open_ai_global =
         super::summary::normalize_openai_quota_policy(path(Some(routing), &["codex", "quota"]));
     open_ai_global["max_concurrency"] = vm2_core::routing::capacity::row(
@@ -1665,7 +1672,9 @@ pub fn enrich_vm_with(
     };
     let (proxy, proxy_configured, can_import) = merge_vm_proxy(&v, i, role);
     let expires_at = normalize_panel_expires_at(v.get("expires_at"), at(worker_cred, "expires_at"));
-    let has_token = if is_codex {
+    let has_token = if siwc {
+        v["codex_siwc"]["has_token"] == true
+    } else if is_codex {
         truthy(v.get("has_token")) || truthy(v.get("has_refresh"))
     } else {
         truthy(v.get("has_token")) || truthy(at(worker_cred, "has_access"))
@@ -1714,7 +1723,11 @@ pub fn enrich_vm_with(
     );
     let quota_gate = quota_gate_of(Some(&policy));
     let hard_block = hard_block_of(rt, now);
-    let has_refresh = truthy(v.get("has_refresh")) || truthy(at(worker_cred, "has_refresh"));
+    let has_refresh = if siwc {
+        v["codex_siwc"]["has_refresh"] == true
+    } else {
+        truthy(v.get("has_refresh")) || truthy(at(worker_cred, "has_refresh"))
+    };
     let worker_last_error = or(&[
         at(worker_cred, "last_error"),
         path(rt, &["worker_status", "last_error"]),
@@ -2540,6 +2553,10 @@ pub fn enrich_vm_with(
             },
         );
     }
+    if role == "admin" && is_codex {
+        o.set("codex_siwc", v["codex_siwc"].clone())
+            .set("codex_oauth", v["codex_oauth"].clone());
+    }
     o.set("codex_usage", or_null(&[v.get("codex_usage")]))
         .set(
             "reset_credits",
@@ -3208,6 +3225,20 @@ mod codex_computer_profile_tests {
             0.0,
         );
         assert_eq!(out["seats_max"], 2);
+    }
+
+    #[test]
+    fn siwc_list_keeps_reauth_separate_from_oauth() {
+        let raw = json!({"id":"example","family":"codex","platform":"openai","schedulable":true,
+            "has_token":true,"has_refresh":true,"codex_oauth":{"has_access":true},
+            "codex_siwc":{"enabled":true,"dispatch_ready":false,"has_token":false,"has_refresh":false}});
+        let slot = super::super::summary::summarize_vm_with_routing(&raw, 0.0, None);
+        let v = enrich_vm(&slot, &ListInputs::default(), "admin", 0.0);
+        assert_eq!(v["codex_siwc"]["enabled"], true);
+        assert_eq!(v["codex_oauth"]["has_access"], true);
+        assert_eq!(v["has_token"], false);
+        assert_eq!(v["schedulable"], false);
+        assert_eq!(v["schedule_off"], false);
     }
 
     #[test]

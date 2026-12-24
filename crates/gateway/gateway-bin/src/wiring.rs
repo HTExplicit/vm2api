@@ -2038,7 +2038,19 @@ impl RustTopologyController {
             });
         }
 
-        let vms = vm2_schedcfg::list_vms(&disk.raw_vms, &routing, now_f64);
+        let mut vms = vm2_schedcfg::list_vms(&disk.raw_vms, &routing, now_f64);
+        for vm in &mut vms {
+            if !vm2_schedcfg::codex::is_codex_vm(vm) {
+                continue;
+            }
+            let Some(id) = vm["id"].as_str() else {
+                continue;
+            };
+            match gateway_upstream::siwc::Slot::new(&self.inner.project_root, id) {
+                Ok(slot) => slot.project_admission(vm),
+                Err(_) => gateway_upstream::siwc::block_unavailable(vm),
+            }
+        }
         let daily_gate = Some(gate_cfg);
 
         let input = TopologyInput {
