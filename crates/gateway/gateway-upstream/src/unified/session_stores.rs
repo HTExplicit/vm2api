@@ -71,6 +71,7 @@ pub struct ResponseMetadata {
     pub subagent_parent: Option<CompactString>,
     pub codex_owner: Option<CodexResponseOwner>,
     pub input_audio: bool,
+    pub siwc: bool,
 }
 
 impl ResponseMetadata {

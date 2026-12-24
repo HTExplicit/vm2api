@@ -1477,6 +1477,21 @@ pub fn rewrite_native_interactions_request(
     raw_body: &[u8],
     config: &GoogleAiPlanConfig,
 ) -> Result<(Vec<u8>, &'static GoogleAiPlanModelSpec, bool), String> {
+    let request = prepare_native_interactions_request(raw_body, config)?;
+    Ok((request.body, request.spec, request.stream))
+}
+
+pub struct NativeInteractionsRequest {
+    pub body: Vec<u8>,
+    pub spec: &'static GoogleAiPlanModelSpec,
+    pub stream: bool,
+    pub caller_system: Option<String>,
+}
+
+pub fn prepare_native_interactions_request(
+    raw_body: &[u8],
+    config: &GoogleAiPlanConfig,
+) -> Result<NativeInteractionsRequest, String> {
     if raw_body.len() > MAX_INTERACTIONS_BODY_BYTES {
         return Err("request body exceeds Google AI Plan 100 MiB limit".to_owned());
     }
@@ -1561,7 +1576,12 @@ pub fn rewrite_native_interactions_request(
     if encoded.len() > MAX_INTERACTIONS_BODY_BYTES {
         return Err("rewritten request body exceeds Google AI Plan 100 MiB limit".to_owned());
     }
-    Ok((encoded, spec, client_stream))
+    Ok(NativeInteractionsRequest {
+        body: encoded,
+        spec,
+        stream: client_stream,
+        caller_system: incoming_sys,
+    })
 }
 
 fn count_interactions_images(input: Option<&Value>) -> usize {
@@ -2041,10 +2061,26 @@ impl GoogleInteractionsUpstreamEventDecoder {
                     .and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("google_stream_error");
+                let err_code_lower = err_code.to_ascii_lowercase();
+                let err_msg_lower = err_msg.to_ascii_lowercase();
                 let status = if err_code == "invalid_request" {
                     400
                 } else if err_code == "too_many_requests" {
                     429
+                } else if matches!(
+                    err_code_lower.as_str(),
+                    "unavailable"
+                        | "service_unavailable"
+                        | "overloaded"
+                        | "overloaded_error"
+                        | "model_capacity_exhausted"
+                ) || err_msg_lower.contains("high demand")
+                    || err_msg_lower.contains("currently unavailable")
+                    || err_msg_lower.contains("temporarily unavailable")
+                    || err_msg_lower.contains("service unavailable")
+                    || err_msg_lower.contains("overloaded")
+                {
+                    503
                 } else {
                     502
                 };
@@ -2752,9 +2788,54 @@ mod tests {
         trunc.finish(&mut trunc_events).unwrap();
         assert!(
             trunc_events.iter().any(
-                |e| matches!(e, FlatStreamEvent::Error(err) if err.code == "truncated_stream")
+                |e| matches!(e, FlatStreamEvent::Error(err) if err.code == "truncated_stream" && err.status == 502)
             )
         );
+    }
+
+    #[test]
+    fn google_interactions_sse_error_maps_unavailable_and_overload_to_503() {
+        for (payload, expected_status, expected_retryable) in [
+            (
+                r#"{"event_type":"error","error":{"code":"unavailable","message":"Upstream busy"}}"#,
+                503,
+                true,
+            ),
+            (
+                r#"{"event_type":"error","error":{"code":"internal_error","message":"This model is currently experiencing high demand."}}"#,
+                503,
+                true,
+            ),
+            (
+                r#"{"event_type":"error","error":{"code":"invalid_request","message":"Bad input"}}"#,
+                400,
+                false,
+            ),
+            (
+                r#"{"event_type":"error","error":{"code":"too_many_requests","message":"Rate limited"}}"#,
+                429,
+                true,
+            ),
+            (
+                r#"{"event_type":"error","error":{"code":"internal_error","message":"Unexpected backend failure"}}"#,
+                502,
+                true,
+            ),
+        ] {
+            let mut dec = GoogleInteractionsUpstreamEventDecoder::new("gemini-4-hydrogen");
+            let mut events = Vec::new();
+            dec.decode_chunk(Some("error"), payload, &mut events)
+                .unwrap();
+            let err = events
+                .into_iter()
+                .find_map(|e| match e {
+                    FlatStreamEvent::Error(err) => Some(err),
+                    _ => None,
+                })
+                .expect("expected decoded SSE error event");
+            assert_eq!(err.status, expected_status, "payload={payload}");
+            assert_eq!(err.retryable, expected_retryable, "payload={payload}");
+        }
     }
 
     #[test]

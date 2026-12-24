@@ -17,7 +17,7 @@ pub const MAX_WORKER_THREADS: usize = 256;
 pub const DEFAULT_MAX_BODY_CEILING_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_REQUEST_MIB_MIN: u64 = 8;
-pub const MAX_REQUEST_MIB_MAX: u64 = 128;
+pub const MAX_REQUEST_MIB_MAX: u64 = 160;
 /// `KIN_SCHEDULER_LEASE_TTL_MS` default (same as `scheduler-daemon`).
 pub const DEFAULT_SCHEDULER_LEASE_TTL_MS: u64 = 120_000;
 /// `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS` default (`EngineOptions::default()`).
@@ -257,8 +257,6 @@ pub struct GatewayConfig {
     pub listen_port: u16,
     pub node_host: String,
     pub node_port: u16,
-    pub node_bin: String,
-    pub node_script: PathBuf,
     pub manage_node: bool,
     pub scheduler_socket: PathBuf,
     pub scheduler_cap_file: PathBuf,
@@ -303,7 +301,6 @@ impl Default for GatewayConfig {
         let data_dir = project_root.join("data");
         let run_dir = data_dir.join("run");
         Self {
-            node_script: project_root.join("src").join("server.mjs"),
             routing_file: resolve_project_config_file(&project_root, "routing.json"),
             project_root,
             data_dir,
@@ -311,7 +308,6 @@ impl Default for GatewayConfig {
             listen_port: 8787,
             node_host: "127.0.0.1".to_owned(),
             node_port: 8788,
-            node_bin: "node".to_owned(),
             manage_node: true,
             scheduler_socket: run_dir.join("scheduler.sock"),
             scheduler_cap_file: run_dir.join("scheduler.cap.json"),
@@ -347,6 +343,16 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
+    // The two host-network colors have distinct listen ports, even on installations
+    // predating KIN_BG_COLOR. A kernel child dies with its own container.
+    pub(crate) fn codex_run_dir(&self) -> Option<PathBuf> {
+        self.bluegreen_enabled.then(|| {
+            self.project_root
+                .join("vms/run")
+                .join(format!("bg-{}", self.listen_port))
+        })
+    }
+
     /// Zero-Node invariant: with no hosted Node child (`!needs_node`) nothing else can own the
     /// scheduler topology, so it is locked to `rust`. Returns `true` when a `node` owner was
     /// overridden (the caller logs it).
@@ -388,28 +394,6 @@ impl GatewayConfig {
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(8788);
-        let node_bin = std::env::var("KIN_NODE_BIN")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "node".to_owned());
-        // The Node fallback entry is a runtime interface, not a source-tree assumption:
-        // `KIN_NODE_SCRIPT` wins; otherwise `<root>/legacy/node/src/server.mjs` is the default,
-        // falling back to `<root>/src/server.mjs` when only the pre-cleanup path exists.
-        let node_script = resolve_path_override_from_raw(
-            std::env::var("KIN_NODE_SCRIPT").ok().as_deref(),
-            || {
-                let primary = project_root
-                    .join("legacy")
-                    .join("node")
-                    .join("src")
-                    .join("server.mjs");
-                if primary.exists() {
-                    return primary;
-                }
-                let fallback = project_root.join("src").join("server.mjs");
-                if fallback.exists() { fallback } else { primary }
-            },
-        );
         let manage_node = std::env::var("KIN_GATEWAY_MANAGE_NODE")
             .ok()
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -517,8 +501,6 @@ impl GatewayConfig {
             listen_port,
             node_host: "127.0.0.1".to_owned(),
             node_port,
-            node_bin,
-            node_script,
             manage_node,
             scheduler_socket,
             scheduler_cap_file,
@@ -613,29 +595,14 @@ pub fn parse_max_body_env(raw: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_MAX_BODY_CEILING_BYTES)
 }
 
-/// Resolve inbound request body limit from `routing.failover.max_request_mib` (`8..=128` MiB,
+/// Resolve inbound request body limit from `routing.failover.max_request_mib` (`8..=160` MiB,
 /// default `32` MiB), capped by the process ceiling (`KIN_MAX_BODY`, default `128` MiB),
 /// matching `src/lib/core/config.mjs:69-91` (`maxRequestBytes` / `inboundBodyLimit`).
 pub fn resolve_inbound_body_limit_bytes(
     routing: &serde_json::Value,
     ceiling_bytes: usize,
 ) -> usize {
-    let cap = if ceiling_bytes > 0 {
-        ceiling_bytes
-    } else {
-        DEFAULT_MAX_REQUEST_BYTES
-    };
-    let panel_bytes = routing
-        .get("failover")
-        .and_then(|f| f.get("max_request_mib"))
-        .and_then(|v| v.as_f64())
-        .filter(|&mib| mib.is_finite() && mib > 0.0)
-        .map(|mib| {
-            let clamped = (mib.round() as u64).clamp(MAX_REQUEST_MIB_MIN, MAX_REQUEST_MIB_MAX);
-            (clamped as usize).saturating_mul(1024 * 1024)
-        })
-        .unwrap_or(DEFAULT_MAX_REQUEST_BYTES);
-    cap.min(panel_bytes)
+    vm2_core::config::inbound_body_limit(Some(routing), ceiling_bytes as f64) as usize
 }
 
 fn generate_ephemeral_token() -> String {

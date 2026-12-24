@@ -6,7 +6,6 @@
 //! (usage-logs-view.mjs:1724-1895) on top of the F5 raw page (`vm2_store::usage_logs_view`).
 
 use super::RequestMeta;
-use crate::acl::normalize_panel_role;
 use crate::auth::{AuthContext, AuthKind, SubjectRecord, resolve_active_subject};
 use crate::logview;
 use crate::response::{json, ok};
@@ -132,7 +131,7 @@ async fn session_still_valid(state: &PanelState, auth: &AuthContext) -> bool {
         return false;
     };
     let expected_role = auth.identity().role;
-    let current_role = normalize_panel_role(Some(&subject.role));
+    let current_role = state.resolve_role(&subject.role);
     current_role == expected_role && subject.user_id == auth.user_id
 }
 
@@ -2051,6 +2050,38 @@ mod stream_tests {
             },
             vm2_store::secure::SecretBox::new(None),
         );
+
+        // `jsonb` rejects `\u0000` and lone surrogates that serde_json accepts; such a record
+        // must still surface its tool continuations.
+        let c = pool.get().await.expect("pg client");
+        for (id, noise) in [("plain", "x"), ("nul", r"x\u0000y")] {
+            let record = format!(
+                r#"{{"body":"{noise}","hop_meta":{{"tool_continuations":[{{"request_id":"{id}-next","tools":["bash"]}}]}}}}"#
+            );
+            c.execute(
+                "INSERT INTO request_log_debug (request_id, ts, record_json) VALUES ($1, 'now', $2)",
+                &[&id, &record],
+            )
+            .await
+            .expect("seed debug record");
+        }
+        let continuations = crate::logview::load_tool_continuations(
+            &store,
+            &[
+                json!({"request_id": "plain", "via": "craggemini"}),
+                json!({"request_id": "nul", "via": "craggemini"}),
+            ],
+        )
+        .await;
+        for id in ["plain", "nul"] {
+            assert_eq!(
+                continuations
+                    .get(id)
+                    .map(|list| list[0]["requestId"].clone()),
+                Some(json!(format!("{id}-next"))),
+                "tool continuations lost for {id}"
+            );
+        }
 
         // Seed entity names so `lookup_names` exercises user/key/vm/account hydration.
         let c = pool.get().await.expect("pg client");
@@ -4464,6 +4495,23 @@ mod stream_tests {
         let list_b_rows = list_b["logs"].as_array().unwrap();
         assert_eq!(list_b_rows.len(), 1);
         assert_eq!(list_b_rows[0]["requestId"], "req-null");
+
+        for (scope, count) in [("keys:k-null", 1), ("keys:", 0)] {
+            let scoped = json!({"owner_user_id": scope});
+            let page = super::list_batch(&usage, scoped.as_object().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(page["logs"].as_array().unwrap().len(), count);
+            if count > 0 {
+                assert_eq!(page["logs"][0]["requestId"], "req-null");
+            }
+            crate::handlers::usage_logs::active_sessions_base(&usage, 60, 10, Some(scope), now)
+                .await
+                .unwrap();
+            crate::handlers::usage_logs::session_suggestions_data(&usage, "", None, Some(scope))
+                .await
+                .unwrap();
+        }
 
         // Replay as B from `<epoch>:0` MUST return ONLY req-null (ZERO leaks from k-empty/k-space/k-ts)
         // and match list_batch field-for-field!

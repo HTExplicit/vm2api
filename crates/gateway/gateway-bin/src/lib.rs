@@ -10,11 +10,12 @@ pub mod cp_wire;
 pub mod decompress;
 pub mod events;
 mod execution;
+pub mod extensions;
 pub mod foreign_load;
 pub mod google_ai_plan_routes;
 pub mod handover;
 pub mod image_transport;
-pub mod node_supervisor;
+mod native_redaction;
 pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
@@ -30,7 +31,6 @@ pub use control_plane::*;
 pub use decompress::*;
 pub use google_ai_plan_routes::*;
 pub use handover::*;
-pub use node_supervisor::*;
 pub use p2_routes::*;
 pub use proxy::*;
 pub use route_manifest::{OwnerConfig, RouteClass, RouteManifest, RouteOwnership};
@@ -999,13 +999,6 @@ mod tests {
         )
         .with_sync_global(false);
 
-        // Verify `resolve_effective_crag_spec_path` propagates file-backed path.
-        let cfg = GatewayConfig::default();
-        assert_eq!(
-            resolve_effective_crag_spec_path(&cfg, Some(&registry)),
-            Some(override_path.clone())
-        );
-
         let token = "gw_reload_secret_999".to_owned();
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
         let http_state = GatewayHttpState::new(
@@ -1247,7 +1240,16 @@ mod tests {
             ),
             32 * MIB
         );
-        // Valid Web panel values override the old hardcoded 64 MiB and clamp to 8..=128 MiB.
+        let large = json!({"failover": {"max_request_mib": 192}});
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(&large, 160 * MIB),
+            160 * MIB
+        );
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(&large, 192 * MIB),
+            160 * MIB
+        );
+        // The default process ceiling remains 128 MiB.
         assert_eq!(
             resolve_inbound_body_limit_bytes(
                 &json!({ "failover": { "max_request_mib": 96 } }),

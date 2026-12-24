@@ -53,7 +53,7 @@ pub(super) fn is_crag_local_validation(headers: &HeaderMap, body: &Value) -> boo
 /// Returns `Some((error_class, hard_exclude_node))`:
 /// - `gemini_environment_conflict`: the scheduler briefly excludes this stale environment
 ///   and unbinds the failed session without revoking the credential.
-/// - `gemini_operation_busy` / `gemini_turn_state_unavailable` / `gemini_admission_unavailable`:
+/// - `gemini_operation_busy` / `gemini_turn_state_unavailable`:
 ///   `ErrorClass::KernelBusy` (zero node health penalty; excludes this node for the remainder of
 ///   the request and switches to another eligible account).
 /// - `gemini_submission_uncertain` / `gemini_turn_binding_unavailable` /
@@ -67,6 +67,7 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     target_channel: TargetChannel,
     http_status: u16,
     code: &str,
+    pinned: bool,
 ) -> Option<(ErrorClass, bool)> {
     if target_channel == TargetChannel::GeminiCrag
         && http_status == 504
@@ -81,11 +82,13 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
         return None;
     }
     match code {
-        "gemini_maintenance_draining" => Some((ErrorClass::KernelBusy, false)),
+        // Pinned diagnostics keep the existing terminal rendering and health accounting.
+        "gemini_maintenance_draining" if pinned => Some((ErrorClass::KernelBusy, false)),
+        "gemini_admission_unavailable" if pinned => Some((ErrorClass::KernelBusy, true)),
         "gemini_environment_conflict"
+        | crate::craggemini_client::GEMINI_ENV_COLD
         | "gemini_operation_busy"
-        | "gemini_turn_state_unavailable"
-        | "gemini_admission_unavailable" => Some((ErrorClass::KernelBusy, true)),
+        | "gemini_turn_state_unavailable" => Some((ErrorClass::KernelBusy, true)),
         "gemini_submission_uncertain"
         | "gemini_turn_binding_unavailable"
         | "gemini_environment_required" => Some((ErrorClass::Server5xx, true)),
@@ -305,8 +308,28 @@ impl PendingAttemptFailure {
         }
     }
 
+    pub(super) fn from_craggemini_image_error(
+        channel: TargetChannel,
+        error: &CanonicalStreamError,
+        raw: Option<&str>,
+        quota_headers: Option<QuotaHeaders>,
+    ) -> Option<Self> {
+        if channel != TargetChannel::GeminiCrag {
+            return None;
+        }
+        let class = crate::quota_headers::craggemini_image_error(error.status, raw)?;
+        let mut canonical = error.clone();
+        canonical.code = class.reason.clone();
+        canonical.is_context_length_exceeded = false;
+        Some(Self::from_gemini_classification(
+            canonical,
+            quota_headers,
+            class,
+        ))
+    }
+
     pub(super) fn from_gemini_canonical(
-        mut canonical: CanonicalStreamError,
+        canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
         error_json: Option<&str>,
     ) -> Self {
@@ -326,6 +349,14 @@ impl PendingAttemptFailure {
                 error_json,
             ),
         };
+        Self::from_gemini_classification(canonical, quota_headers, class)
+    }
+
+    fn from_gemini_classification(
+        mut canonical: CanonicalStreamError,
+        quota_headers: Option<QuotaHeaders>,
+        class: crate::quota_headers::UpstreamHttpClassification,
+    ) -> Self {
         if class.error_class == ErrorClass::ContextTooLong {
             canonical.is_context_length_exceeded = true;
         }
@@ -518,7 +549,7 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
     node_key: &NodeKey,
     pending: &PendingAttemptFailure,
 ) {
-    if !pending.auth_dead {
+    if !pending.auth_dead || engine.uses_gemini_model_test(node_key) {
         return;
     }
     let reason = pending
@@ -540,7 +571,7 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
 }
 
 pub(super) fn release_active_lease_with_failure(
-    active_lease: &mut Option<(LeaseGuard, scheduler_proto::AcquireResponse)>,
+    active_lease: &mut Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)>,
     pending: &PendingAttemptFailure,
     exit_id: Option<String>,
 ) {
@@ -1260,7 +1291,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     deadline: Instant,
     eff_cfg: &FailoverConfig,
     home_same_account_retries: &mut usize,
-    active_lease: &mut Option<(LeaseGuard, scheduler_proto::AcquireResponse)>,
+    active_lease: &mut Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)>,
     exit_id: Option<String>,
     inbound_proto: WireProtocol,
     attempt_log: Option<&UnifiedAttemptLogCtx<'_>>,
@@ -1511,6 +1542,16 @@ pub(super) fn render_pending_terminal_response(
     panel_diagnostics: bool,
     is_pinned_diagnostic: bool,
 ) -> RenderedClientResponse {
+    // Only the kernel classifier sets this signature. The model may be
+    // discussing context limits or policy in its reply.
+    if pending.scheduler_signature.as_deref()
+        == Some(crate::quota_headers::IMAGE_GENERATION_BLOCKED)
+    {
+        return with_no_retry_header(gateway_proto::wire::error_localize::write_error_verbatim(
+            inbound_proto,
+            &pending.canonical,
+        ));
+    }
     // Pinned admin diagnostics see the upstream error verbatim (dev `client_canonical_for`).
     if is_pinned_diagnostic {
         let mut rendered = write_error_as(inbound_proto, &pending.canonical);
@@ -1674,7 +1715,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     deadline: Instant,
     eff_cfg: &FailoverConfig,
     home_same_account_retries: &mut usize,
-    active_lease: &mut Option<(LeaseGuard, scheduler_proto::AcquireResponse)>,
+    active_lease: &mut Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)>,
     exit_id: Option<String>,
     inbound_proto: WireProtocol,
 ) -> UnifiedAttemptFailureAction {
@@ -1735,6 +1776,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         }
         let can_same_account = pending.retry_same_account
             && *home_same_account_retries < eff_cfg.max_same_account_retries
+            && eff_cfg.same_account_retry_max_hop_ms > 0
             && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
             && total_hops < max_attempts
             && now < deadline;
@@ -1799,6 +1841,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         && pending.retry_same_account
         && !is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str()))
         && *home_same_account_retries < eff_cfg.max_same_account_retries.min(2)
+        && eff_cfg.same_account_retry_max_hop_ms > 0
         && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
         && total_hops < max_attempts
         && now < deadline;

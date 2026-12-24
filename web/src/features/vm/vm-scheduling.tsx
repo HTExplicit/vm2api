@@ -182,6 +182,7 @@ export function VmSchedulingBlock({
   const qc = useQueryClient()
 
   const warmupMutation = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (kind: 'start' | 'graduate') =>
       kind === 'start' ? startVmWarmup(vm.id) : graduateVmWarmup(vm.id),
     onSuccess: async (_data, kind) => {
@@ -235,7 +236,7 @@ export function VmSchedulingBlock({
               custom ? 'text-primary' : 'text-muted-foreground'
             )}
           >
-            {custom ? `当前实例覆盖 ${custom} 项` : '全部跟随全局'}
+            {custom ? `已自定义 ${custom} 项` : '全部跟随默认'}
           </div>
           {!codex && canEdit && !vm.warmup ? (
             <button
@@ -285,10 +286,8 @@ export function VmSchedulingBlock({
           own={vm.concurrency_override}
           title={
             vm.concurrency_override
-              ? `当前实例单独指定；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_concurrency ?? '—'}`
-              : codex
-                ? '跟随 OpenAI 全局默认'
-                : '跟随分档'
+              ? `已自定义，套餐默认值 ${inherited?.max_concurrency ?? '—'}`
+              : '跟随套餐默认值'
           }
         />
         <Tile
@@ -516,7 +515,7 @@ function KnobRow({
           value={own ? 'own' : 'inherit'}
           options={[
             ['inherit', `跟随 · ${inheritedText}`],
-            ['own', '当前实例'],
+            ['own', own ? '已自定义' : '自定义'],
           ]}
           onChange={(v) => onOwnChange(v === 'own')}
           disabled={disabled}
@@ -620,8 +619,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
           <DialogHeader>
             <DialogTitle>调度配置 · {vm.name || vm.id}</DialogTitle>
             <DialogDescription>
-              只作用于当前实例，热更新不重启。选「跟随」的项随 设置 → 账号池 /
-              配额 变化；选「当前实例」后全局保存不会改它。
+              自定义值优先于套餐默认值。选择「跟随」可恢复跟随默认。
             </DialogDescription>
           </DialogHeader>
 
@@ -633,7 +631,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? null : (
                 <KnobRow
                   label='会话占位上限'
-                  desc='控制每台 VM 的会话占位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲会话占位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；主会话与子代理共享一个会话占位。'
+                  desc='控制每台 VM 的会话占位数。只有正在执行的会话占位，结束后立即释放；老会话回到原实例时可以超过上限，超出个数按套餐默认值。主会话与子代理共享一个会话占位。'
                   inheritedText={String(inherited?.session_slots ?? '—')}
                   own={draft.seats.own}
                   onOwnChange={(own) =>
@@ -750,7 +748,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? (
                 <KnobRow
                   label='活跃对话窗口上限'
-                  desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。'
+                  desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。窗口满了只拦新会话，老会话回来可以超出，个数和执行位相同。'
                   inheritedText={
                     inherited ? String(inherited.max_sessions || '不限') : '—'
                   }

@@ -8,7 +8,6 @@ export function fixtureAuthority(root) {
   if (!authorities.has(root)) authorities.set(root, { ...crypto.generateKeyPairSync('ed25519'), payloadKey: crypto.randomBytes(32) })
   return authorities.get(root)
 }
-
 export function seedEncryptedPackage(
   root,
   {

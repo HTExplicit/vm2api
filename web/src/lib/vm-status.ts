@@ -3,6 +3,7 @@ import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import { fmtExpiresAt, formatHostPort, pct } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
+import { isPlanHidden } from '@/lib/gemini-plan'
 import {
   verdictPrimaryView,
   type VerdictPrimaryView,
@@ -355,9 +356,8 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
   }
   if (isCodexVm(vm)) {
     const used =
-      vm.online_sessions != null && vm.held_sessions != null
-        ? vm.online_sessions + vm.held_sessions
-        : Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
+      vm.online_sessions ??
+      (Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0)
     const rawMax =
       Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? 0) || 0
     const max = rawMax > 0 ? rawMax : null
@@ -371,7 +371,7 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
               Number(seat.inflight) > 0 ||
               Number(seat.subagents_running) > 0 ||
               Number(seat.subagents_queued) > 0 ||
-              (seat.state === 'held' && Number(vm.held_sessions) > 0),
+              (seat.state === 'held' && Number(vm.held_sessions) > 0)
           )
     return {
       kind: 'codex',
@@ -505,8 +505,12 @@ export function vmCooldownTitle(vm: Vm): string {
 }
 
 function enforcedVerdictView(vm: Vm | undefined): VerdictPrimaryView | null {
-  if (vm?.health_mode !== 'enforce' || !vm.health_verdict) return null
-  return verdictPrimaryView(vm.health_verdict)
+  if (vm?.gemini || vm?.health_mode !== 'enforce' || !vm.health_verdict)
+    return null
+  const view = verdictPrimaryView(vm.health_verdict)
+  if (view.availability === 'unavailable' || view.restricted) return view
+  const tone = restrictionTone(vm)
+  return tone ? { ...view, restricted: true, tone, badgeText: tone.text } : view
 }
 
 function enforcedBlockedTone(vm: Vm, v: VerdictPrimaryView): StatusTone | null {
@@ -1169,8 +1173,9 @@ export function openaiPlanLabel(planType: unknown): string {
     case 'promax':
     case 'chatgptpromax':
       return 'Pro 500'
-    case 'team':
     case 'self_serve_business_prolite':
+      return 'Business Premium'
+    case 'team':
     case 'self_serve_business_usage_based':
       return 'Business'
     case 'business':
@@ -1202,6 +1207,10 @@ export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
 }
 
 export function claudeTier(vm: Vm | undefined): StatusTone {
+  if (isPlanHidden(vm)) {
+    const text = isCodexVm(vm) ? 'GPT' : vm?.gemini ? 'Gemini' : 'Claude'
+    return { key: 'hidden', label: text, cls: 'none', text }
+  }
   if (isCodexVm(vm)) {
     if (!vm?.has_token)
       return { key: 'none', label: '—', cls: 'none', text: '—' }
@@ -1345,17 +1354,7 @@ export function mainPoolCounts(
  * 这台槽的凭证是不是已经废了（吊销 / 过期 / 后端判定不可调度）。
  */
 export function vmCredDead(vm: Vm): boolean {
-  if (vm.gemini) {
-    if (vm.gemini.auth_state === 'reauth_required') return true
-    if (
-      vm.unavailable_reasons?.some(
-        (r) => r === 'permanent_ban' || r === 'auth_dead'
-      )
-    ) {
-      return true
-    }
-    return false
-  }
+  if (vm.gemini) return vm.gemini.account_health?.status === 'reauth_required'
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return true
   if (unschedulableTone(vm) != null) return true
   if (
@@ -1377,9 +1376,7 @@ export function vmCredDead(vm: Vm): boolean {
 export function vmManuallyOff(vm: Vm): boolean {
   if (availabilityStateOf(vm) !== 'unavailable' || vmCredDead(vm)) return false
   if (vm.gemini) {
-    return (
-      vm.gemini.auth_state === 'disabled' || vm.gemini.schedulable === false
-    )
+    return vm.gemini.operator_disabled === true
   }
   return (
     vm.schedule_state === 'off' ||
@@ -1493,6 +1490,18 @@ export function localProxyText(
   const name =
     String(opts.nodeName || '').trim() || String(opts.nodeId || '').trim()
   return name ? `${name}local代理` : '当前VPS local代理'
+}
+
+/**
+ * 槽位所在节点的显示名。`revealNode` 为假（页面能力不允许看节点）时一律返回通用的
+ * `local`，不读后端可能残留的 `node_name` / `node_id`。
+ */
+export function slotNodeLabel(
+  vm: Pick<Vm, 'node_name' | 'node_id'> | null | undefined,
+  revealNode: boolean
+): string {
+  if (!revealNode) return 'local'
+  return vm?.node_name || vm?.node_id || 'local'
 }
 
 /** Prefer the API's `node_name` field (present only for admin). */

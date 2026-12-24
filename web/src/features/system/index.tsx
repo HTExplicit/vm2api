@@ -14,37 +14,20 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import { SettingsSkeleton } from '@/features/settings/settings-skeleton'
-import {
-  anthropicBrandCatalogFromRouting,
-  anthropicBrandConfigFromRouting,
-  anthropicBrandConfigProblem,
-  anthropicBrandRawConfigFromRouting,
-  normalizeAnthropicBrandConfig,
-  type AnthropicBrandSanitizerConfig,
-} from '@/features/system/anthropic-brand'
-import { AnthropicBrandSanitizerPanel } from '@/features/system/anthropic-brand-panel'
 import { CragGeminiPanel } from '@/features/system/craggemini-panel'
-import {
-  cragGeminiPromptProblem,
-  geminiWafCatalogFromRouting,
-  geminiWafConfigFromRouting,
-  geminiWafConfigProblem,
-  geminiWafRawConfigFromRouting,
-  normalizeGeminiWafConfig,
-  type GeminiWafSanitizerConfig,
-} from '@/features/system/google-prompt'
+import { cragGeminiPromptProblem } from '@/features/system/google-prompt'
 import { SystemPromptWorkspace } from '@/features/system/prompt-workspace'
-import {
-  DEFAULT_OPENAI_SYSTEM_PROMPT,
-  OpenAiPromptPanel,
-  type OpenAiSystemPrompt,
-} from './openai-prompt-panel'
 import {
   compatibilityPatch,
   isOpenAiPromptOnlyPatch,
   systemPromptSaveToast,
   type SystemPromptBrand,
 } from './compat-patch'
+import {
+  DEFAULT_OPENAI_SYSTEM_PROMPT,
+  OpenAiPromptPanel,
+  type OpenAiSystemPrompt,
+} from './openai-prompt-panel'
 import { SlidingTabs } from './sliding-tabs'
 
 type RoutingSaveResult = {
@@ -124,100 +107,16 @@ export function SystemPromptPage() {
     serverJson !== null &&
     Object.keys(draft).length > 0 &&
     JSON.stringify(draft) !== serverJson
-  const anthropicBrandCatalog = anthropicBrandCatalogFromRouting(routing.data)
-  const anthropicBrandConfig = anthropicBrandConfigFromRouting(draft)
-  const wafCatalog = geminiWafCatalogFromRouting(routing.data)
-  const wafConfig = geminiWafConfigFromRouting(draft)
   const googleProblem = cragGeminiPromptProblem(
     draft.compatibility as Record<string, unknown> | undefined
   )
-  const anthropicBrandProblem = anthropicBrandConfigProblem(
-    anthropicBrandRawConfigFromRouting(draft),
-    anthropicBrandCatalog
-  )
-  const wafProblem = geminiWafConfigProblem(
-    geminiWafRawConfigFromRouting(draft),
-    wafCatalog
-  )
   const problems = [
     ...personaProblems,
-    ...(anthropicBrandProblem ? [anthropicBrandProblem] : []),
     ...(googleProblem ? [googleProblem] : []),
-    ...(wafProblem ? [wafProblem] : []),
   ]
   const blocked = problems.length > 0
   const saveDraft = () =>
     save.mutate(compatibilityPatch(compatibility, serverCompatibility))
-
-  const updateAnthropicBrandConfig = (
-    nextBrand: AnthropicBrandSanitizerConfig
-  ) => {
-    setDraft((prev) => {
-      const serverAnthropic =
-        routing.data?.anthropic &&
-        typeof routing.data.anthropic === 'object' &&
-        !Array.isArray(routing.data.anthropic)
-          ? (routing.data.anthropic as Record<string, unknown>)
-          : undefined
-      const prevAnthropic =
-        prev.anthropic &&
-        typeof prev.anthropic === 'object' &&
-        !Array.isArray(prev.anthropic)
-          ? (prev.anthropic as Record<string, unknown>)
-          : {}
-      const normalizedNext = normalizeAnthropicBrandConfig(nextBrand)
-      const normalizedServer = anthropicBrandConfigFromRouting(routing.data)
-      if (JSON.stringify(normalizedNext) === JSON.stringify(normalizedServer)) {
-        if (serverAnthropic) {
-          return { ...prev, anthropic: serverAnthropic }
-        }
-        const rest = { ...prev }
-        delete rest.anthropic
-        return rest
-      }
-      return {
-        ...prev,
-        anthropic: {
-          ...prevAnthropic,
-          brand_sanitizer: nextBrand,
-        },
-      }
-    })
-  }
-
-  const updateWafConfig = (nextWaf: GeminiWafSanitizerConfig) => {
-    setDraft((prev) => {
-      const serverGemini =
-        routing.data?.gemini &&
-        typeof routing.data.gemini === 'object' &&
-        !Array.isArray(routing.data.gemini)
-          ? (routing.data.gemini as Record<string, unknown>)
-          : undefined
-      const prevGemini =
-        prev.gemini &&
-        typeof prev.gemini === 'object' &&
-        !Array.isArray(prev.gemini)
-          ? (prev.gemini as Record<string, unknown>)
-          : {}
-      const normalizedNext = normalizeGeminiWafConfig(nextWaf)
-      const normalizedServer = geminiWafConfigFromRouting(routing.data)
-      if (JSON.stringify(normalizedNext) === JSON.stringify(normalizedServer)) {
-        if (serverGemini) {
-          return { ...prev, gemini: serverGemini }
-        }
-        const rest = { ...prev }
-        delete rest.gemini
-        return rest
-      }
-      return {
-        ...prev,
-        gemini: {
-          ...prevGemini,
-          waf_sanitizer: nextWaf,
-        },
-      }
-    })
-  }
 
   const discard = () => {
     setDraft(routing.data ?? {})
@@ -307,11 +206,6 @@ export function SystemPromptPage() {
               onChange={(next) => setDraft({ ...draft, compatibility: next })}
               onProblemsChange={setPersonaProblems}
             />
-            <AnthropicBrandSanitizerPanel
-              config={anthropicBrandConfig}
-              catalog={anthropicBrandCatalog}
-              onChange={updateAnthropicBrandConfig}
-            />
           </div>
           <div
             id='system-brand-panel-google'
@@ -326,9 +220,7 @@ export function SystemPromptPage() {
                 {}
               }
               onChange={(next) => setDraft({ ...draft, compatibility: next })}
-              wafConfig={wafConfig}
-              wafCatalog={wafCatalog}
-              onWafConfigChange={updateWafConfig}
+              server={serverCompatibility}
             />
           </div>
           <div

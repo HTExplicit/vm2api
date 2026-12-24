@@ -982,9 +982,8 @@ fn round1(x: f64) -> f64 {
 /// uptimes. `heap_*` are the process RSS (no JS heap); `memory_pressure` is null.
 pub fn host_stats(started: std::time::Instant) -> Value {
     let n = vm2_notify::js::num;
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from) as f64;
     let [l1, l5, l15] = loadavg();
-    let cpu_pct = round1((l1 / cpus * 100.0).clamp(0.0, 100.0));
+    let (cpus, cpu_pct) = super::p10live::host_cpu_stats(l1);
     let (total, avail) = meminfo().unwrap_or((0.0, 0.0));
     let used = (total - avail).max(0.0);
     let pct = if total > 0.0 {
@@ -1150,18 +1149,32 @@ impl ProcessPorts {
         vm2_notify::snapshot::reduce_period_stats(since, label, &usage, ra.as_ref())
     }
 
-    /// `geminiScheduler.listEnvironments()` + `environmentRestriction(id)` (the restriction is the
-    /// env's own `restriction` field here).
+    /// Join the host inventory to one scheduler snapshot for the whole report.
     fn gemini_envs(&self) -> Vec<vm2_notify::snapshot::GeminiEnv> {
         let Some(d) = self.p10.as_ref() else {
             return Vec::new();
         };
-        d.pool_live
-            .gemini_envs()
-            .into_iter()
+        let envs = d.pool_live.gemini_envs();
+        if envs.is_empty() {
+            return Vec::new();
+        }
+        let mut snapshot = d.pool_live.live_snapshot().unwrap_or(Value::Null);
+        let mut nodes = std::collections::HashMap::new();
+        for node in snapshot["nodes"].as_array_mut().into_iter().flatten() {
+            if let Some(id) = node["node_key"]
+                .as_str()
+                .and_then(|k| k.strip_prefix("gemini_env:"))
+            {
+                nodes.insert(id.to_owned(), node.take());
+            }
+        }
+        envs.into_iter()
             .map(|env| vm2_notify::snapshot::GeminiEnv {
+                live_node: env["id"]
+                    .as_str()
+                    .and_then(|id| nodes.remove(id))
+                    .unwrap_or(Value::Null),
                 env,
-                restriction: None,
             })
             .collect()
     }

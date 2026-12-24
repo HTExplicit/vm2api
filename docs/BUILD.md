@@ -123,18 +123,19 @@ pnpm -C web build
 ## 验证
 
 ```bash
-npm run test:ci           # 后端 13 套核心单测
-npm test                  # 后端全量单测 + npm run test:go（worker）
-pnpm -C web test:ci       # 前端 9 套核心单测
+npm run test:repo         # test/unit：脚本、契约、镜像与 Python 宿主
+npm run test:contracts    # 契约与归属门禁
+npm run test:rust         # Rust 工作区单测
+npm run test:go           # worker/
+pnpm -C web test:ci       # 前端核心单测
 npm run test:web          # 前端全量单测（要先 pnpm -C web install）
-node --check src/server.mjs
 ```
 
 CI（`.github/workflows/test.yml`）在 main push / PR 上运行，也可手动触发；保留 fork 明确列出的后端与 Go 回归、前端检查，以及 amd64 镜像中的离线 Shard 浏览器验证。`test:ci` 脚本与 runner 的指定文件参数是手动验证工具；不启用官方 paths-filter、`full` 或 `arm64` 输入。命令与门禁范围见 [开发验证与 CI](../README.md#开发验证与-ci)。PR 使用该次检出的合并状态；需要验证更新后的主线时刷新 PR 再运行。当前 fork 的 `.github/workflows/pr-rerun.yml` 自动重跑任务关闭。
 
 ## 升级一台已部署的机
 
-生产环境推荐使用 `deploy/install.sh upgrade`（同时覆盖控制面、Gemini 宿主、CRAG 默认更新 `update-crag.mjs` 与 `wrap-cli` 同步）或面板一键更新（`scripts/panel-upgrade.sh` 重建控制面后调用无参 `scripts/fleet-services.mjs` 同步 `wrap-cli` 与 telemetry 并运行 `scripts/vm-maintain.mjs`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`）。详细步骤与注意事项见 [DEPLOY.md](DEPLOY.md)。
+生产环境推荐使用 `deploy/install.sh upgrade`（同时覆盖控制面、Gemini 宿主、CRAG 默认更新 `kin-gateway update-crag` 与 `wrap-cli` 同步）或面板一键更新（`scripts/panel-upgrade.sh` 重建控制面后调用无参 `kin-gateway fleet-services` 同步 `wrap-cli` 与 telemetry 并运行 `kin-gateway vm-maintain`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`）。详细步骤与注意事项见 [DEPLOY.md](DEPLOY.md)。
 
 **Compose（通用）**
 

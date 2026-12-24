@@ -696,7 +696,14 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     } else {
         has_refresh_presence(c)
     };
-    let global_openai = normalize_openai_quota_policy(path(routing, &["codex", "quota"]));
+    let limits = vm2_core::routing::capacity::Capacity::resolve(
+        routing.unwrap_or(&Value::Null),
+        vm,
+        None,
+        is_codex,
+    );
+    let mut global_openai = normalize_openai_quota_policy(path(routing, &["codex", "quota"]));
+    global_openai["max_concurrency"] = limits.defaults["max_concurrency"].clone();
     let openai_eff = if is_codex {
         Some(effective_openai_policy(vm, Some(&global_openai)))
     } else {
@@ -1265,6 +1272,8 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         },
     )
     .set("codex_usage", codex_usage.clone())
+    .set("codex_siwc", vm["codex_siwc"].clone())
+    .set("codex_oauth", vm["codex_oauth"].clone())
     .set("quota_policy", codex_quota_policy)
     .set(
         "reset_credits",
@@ -1330,7 +1339,9 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
             }
         },
     );
-    o.build()
+    let mut out = o.build();
+    limits.project(&mut out, is_codex);
+    out
 }
 
 /// `runtimeKind(vm)`.

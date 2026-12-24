@@ -120,7 +120,7 @@ export function siwcBindingLabel(state: Vm['codex_siwc']): string {
  * 但调用形式并没有因此不同。
  */
 export function credEndpointOf(vm: Vm | undefined): CredEndpoint {
-  if (credTypeOf(vm) === 'none') return 'none'
+  if (!vm?.has_token) return 'none'
   if (isCodexVm(vm)) return 'oauth'
   return authSchemeOf(vm) === 'x_api_key' ? 'api' : 'console'
 }

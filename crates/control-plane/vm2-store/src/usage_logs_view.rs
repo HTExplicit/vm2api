@@ -798,6 +798,11 @@ impl Built {
         let Some(ref owner) = self.spec.owner_user_id else {
             return true;
         };
+        if let Some(ids) = owner_key_scope(owner) {
+            return row["api_key_id"]
+                .as_str()
+                .is_some_and(|id| ids.iter().any(|k| k == id));
+        }
         let field_matches = |k: &str| {
             row.get(k)
                 .filter(|v| !v.is_null())
@@ -819,6 +824,14 @@ impl Built {
     ) -> bool {
         if self.spec.owner_user_id.is_none() || self.is_directly_owned(row, in_flight) {
             return true;
+        }
+        if self
+            .spec
+            .owner_user_id
+            .as_deref()
+            .is_some_and(|o| o.starts_with(KEY_SCOPE_PREFIX))
+        {
+            return false;
         }
         row.get("api_key_id")
             .filter(|v| truthy(v))
@@ -1056,6 +1069,25 @@ impl Built {
     }
 }
 
+/// Key-scoped owner prefix (`keys:<id>,<id>`): scoped callers that see
+/// exactly the rows of a fixed key set. Callers that only know user ids compare it as a plain id
+/// and match nothing, so an unpatched path fails closed.
+pub const KEY_SCOPE_PREFIX: &str = "keys:";
+
+/// Parse a `keys:<id>,<id>` scoped owner string into its non-empty trimmed key ids, or `None`
+/// for an ordinary user owner id.
+pub fn owner_key_scope(owner_user_id: &str) -> Option<Vec<String>> {
+    let id = js_trim(owner_user_id);
+    let rest = id.strip_prefix(KEY_SCOPE_PREFIX)?;
+    Some(
+        rest.split(',')
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 /// `buildFilter(filters, defaultMuted, { splitOr, pg: true })` (summary / export use `splitOr: false`).
 pub fn build_filter_with(fl: &Filters, default_muted: &[String], split_or: bool) -> Built {
     build_filter(
@@ -1088,10 +1120,19 @@ pub fn build_filter(
         .unwrap_or_default();
     if !owner.is_empty() {
         b.spec.owner_user_id = Some(owner.clone());
-        let p = b.bind(owner);
-        b.where_.push(format!(
-            "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
-        ));
+        if let Some(scoped) = owner_key_scope(&owner) {
+            if scoped.is_empty() {
+                b.where_.push("1 = 0".to_owned());
+            } else {
+                let p = b.bind(scoped);
+                b.where_.push(format!("api_key_id = ANY({p}::text[])"));
+            }
+        } else {
+            let p = b.bind(owner);
+            b.where_.push(format!(
+                "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
+            ));
+        }
     }
     if f(fl, "risk_events").is_some() {
         b.spec.risk_events = true;
@@ -1316,10 +1357,17 @@ impl UsageLogsView {
             .map(|v| js_trim(&to_js_string(v)).to_string())
             .unwrap_or_default();
         let limit = max_entries.saturating_add(1).min(i64::MAX as usize) as i64;
+        let scoped = owner_key_scope(&owner);
         let (owner_pred, limit_param, params): (String, &str, Vec<&(dyn ToSql + Sync)>) = if owner
             .is_empty()
         {
             (String::new(), "$3", vec![&direct_ids, &ws, &limit])
+        } else if let Some(ids) = &scoped {
+            (
+                "api_key_id = ANY($3::text[]) AND ".into(),
+                "$4",
+                vec![&direct_ids, &ws, ids, &limit],
+            )
         } else {
             (
                     "(user_id = $3 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $3 AND deleted_at IS NULL) OR vm_owner_user_id = $3) AND "
@@ -1431,11 +1479,13 @@ impl UsageLogsView {
                     "(request_id IS NULL OR request_id <> ALL({p}::text[]))"
                 ));
             }
-            let want: i64 = if b.filters_in_rust() {
-                SCAN_CHUNK
-            } else {
-                (limit + 1 - matches.len()) as i64
-            };
+            let want: i64 = list_scan_chunk_size(
+                limit,
+                matches.len(),
+                scanned,
+                b.filters_in_rust(),
+                b.sql_only_summary(),
+            );
             if let Some((ts, id)) = &cursor {
                 let pt = b.bind(ts.clone());
                 if scanned == 0 && id.starts_with(INFLIGHT_CURSOR) {
@@ -1616,6 +1666,14 @@ impl UsageLogsView {
             .unwrap_or_default();
         if owner.is_empty() {
             return Ok(true);
+        }
+        if let Some(scoped) = owner_key_scope(&owner) {
+            let kid = s
+                .get("api_key_id")
+                .filter(|v| truthy(v))
+                .map(to_js_string)
+                .unwrap_or_default();
+            return Ok(!kid.is_empty() && scoped.iter().any(|k| k == &kid));
         }
         let is = |k: &str| {
             s.get(k)
@@ -1872,6 +1930,28 @@ impl UsageLogsView {
         }
         true
     }
+}
+
+/// Adaptive scan chunk size for `list_batch_excluding`.
+///
+/// When default `auth`-only muting is pushed down to SQL (`sql_only_summary == true`), the vast
+/// majority of rows survive Rust's exact `enrich_log_row` classification check. Fetch `limit + 1`
+/// plus a small 16-row cushion on the first pass instead of over-fetching `SCAN_CHUNK` (500) full
+/// rows; fall back to `SCAN_CHUNK` if a second pass is ever needed.
+pub(crate) fn list_scan_chunk_size(
+    limit: usize,
+    matched: usize,
+    scanned: usize,
+    filters_in_rust: bool,
+    sql_only_summary: bool,
+) -> i64 {
+    if !filters_in_rust {
+        return (limit + 1).saturating_sub(matched).max(1) as i64;
+    }
+    if sql_only_summary && scanned == 0 {
+        return ((limit + 1) as i64 + 16).min(SCAN_CHUNK);
+    }
+    SCAN_CHUNK
 }
 
 #[cfg(test)]
@@ -2146,5 +2226,21 @@ mod tests {
                 c as u32
             );
         }
+    }
+
+    #[test]
+    fn list_scan_chunk_size_adapts_first_pass_for_sql_only_default_auth_mute() {
+        // Pure SQL (no Rust filtering): exact remaining count.
+        assert_eq!(list_scan_chunk_size(50, 0, 0, false, true), 51);
+        assert_eq!(list_scan_chunk_size(50, 20, 20, false, true), 31);
+        assert_eq!(list_scan_chunk_size(50, 51, 51, false, true), 1);
+
+        // Default auth-only mute: first pass uses small cushion, subsequent pass widens to SCAN_CHUNK.
+        assert_eq!(list_scan_chunk_size(50, 0, 0, true, true), 67);
+        assert_eq!(list_scan_chunk_size(100, 0, 0, true, true), 117);
+        assert_eq!(list_scan_chunk_size(50, 40, 67, true, true), SCAN_CHUNK);
+
+        // Non-SQL-exact filters (e.g. error_class or model_mismatch): full SCAN_CHUNK from pass 1.
+        assert_eq!(list_scan_chunk_size(50, 0, 0, true, false), SCAN_CHUNK);
     }
 }

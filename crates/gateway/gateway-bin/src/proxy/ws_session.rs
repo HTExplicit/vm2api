@@ -662,6 +662,31 @@ async fn run_responses_ws_session(
             .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
         let turn_session_fields = ws_frame_body_session_fields(&body_map);
         let turn_request_defaults = ws_extract_request_defaults(&body_map);
+        let vendor = gateway_upstream::request_vendor(
+            &InboundEndpointKind::OpenAiResponsesWs,
+            body_map
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            &live_key,
+            dp.fleet_store.as_ref(),
+        );
+        let routing_snap = dp.fleet_store.routing_for_vendor(routing_snap, vendor);
+        if routing_snap.raw.pointer("/websocket/enabled") == Some(&serde_json::Value::Bool(false)) {
+            let frame = ws_error_frame(
+                403,
+                "permission_error",
+                "websocket_disabled",
+                "Responses WebSocket is disabled for this provider",
+                None,
+                None,
+                None,
+            );
+            if socket.send(WsMessage::Text(frame.into())).await.is_err() {
+                break;
+            }
+            continue;
+        }
         let normalized_bytes = match serde_json::to_vec(&serde_json::Value::Object(body_map)) {
             Ok(b) => b,
             Err(e) => {
@@ -893,7 +918,7 @@ async fn run_responses_ws_session(
                 let cancel_drain_ms = dp
                     .failover
                     .config()
-                    .resolve_with_routing(&dp.fleet_store.routing().raw)
+                    .resolve_with_routing(&routing_snap.raw)
                     .cancel_drain_timeout_ms;
                 loop {
                     tokio::select! {
@@ -991,19 +1016,28 @@ async fn run_responses_ws_session(
                 if stream_closed {
                     break;
                 }
+                let siwc = stream_resp.response_metadata.siwc;
+                let local_siwc = siwc && stream_cancelled && observer.terminal.is_none();
                 if stream_cancelled {
-                    if let Some(end) = observer.interrupt() {
+                    let end = if siwc {
+                        observer.local_siwc_interrupt()
+                    } else {
+                        observer.interrupt()
+                    };
+                    if let Some(end) = end {
                         if socket.send(WsMessage::Text(end.into())).await.is_err() {
                             break;
                         }
                     }
                 }
-                if observer.should_remember() {
+                if observer.should_remember()
+                    && (!siwc || local_siwc || observer.terminal == Some("completed"))
+                {
                     if let Some(resp_id) = observer.response_id.clone() {
                         remember_ws_turn_replay(
                             &mut replay,
                             used_prev_store_fallback,
-                            resp_id,
+                            resp_id.clone(),
                             turn_input_snapshot,
                             observer.resolved_output(),
                             turn_session_fields,
@@ -1012,6 +1046,9 @@ async fn run_responses_ws_session(
                             false,
                             stream_resp.response_metadata,
                         );
+                        if local_siwc {
+                            replay.mark_local_interrupt(&resp_id);
+                        }
                     }
                 }
             }

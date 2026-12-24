@@ -9,7 +9,7 @@ import type {
   UsageLogRow,
 } from '@/types/panel-usage-logs'
 import { toast } from 'sonner'
-import { geminiAuditEffort, modelMismatch } from '../../../../legacy/node/src/lib/protocol/model-audit.mjs'
+import { geminiAuditEffort, modelMismatch } from './model-audit.mjs'
 import { formatTokenAmount } from '@/lib/usage-format'
 import { parseSlotCode } from '@/lib/vm-name'
 

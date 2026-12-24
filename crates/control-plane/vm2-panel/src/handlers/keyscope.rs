@@ -74,6 +74,16 @@ pub fn normalize_owner_id(v: Option<&Value>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Keep legacy JS coercion for arrays and numbers, then match the key auth reader.
+pub fn normalize_key_owner_id(v: Option<&Value>) -> Option<String> {
+    if !truthy(v) {
+        return None;
+    }
+    let raw = js_string(v);
+    let owner = gateway_store::canonical_key_owner(&raw);
+    (!owner.is_empty()).then(|| owner.to_owned())
+}
+
 fn empty_or_null(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Null)) || v == Some(&Value::String(String::new()))
 }
@@ -141,6 +151,7 @@ pub fn normalize_group_type(v: Option<&Value>, fallback: Option<&str>) -> Option
         "all" => Some("all".into()),
         "anthropic" | "claude" => Some("anthropic".into()),
         "openai" | "gpt" | "codex" => Some("openai".into()),
+        "openai_apikey" => Some("openai_apikey".into()),
         "gemini" => Some("gemini".into()),
         _ => None,
     }
@@ -203,7 +214,7 @@ pub fn key_scope_from_record(rec: Option<&Value>) -> Map<String, Value> {
     let group_type =
         normalize_group_type(get(rec, "group_type"), Some("all")).unwrap_or_else(|| "all".into());
     let vm_pool_id = pool_id_of(get(rec, "vm_pool_id"));
-    let owner_id = normalize_owner_id(get(rec, "owner_id"));
+    let owner_id = normalize_key_owner_id(get(rec, "owner_id"));
     let explicit = normalize_permission_tier(get(rec, "permission_tier"), None);
     let mut tier = explicit.unwrap_or_else(|| {
         if owner_id.is_some() {
@@ -330,6 +341,19 @@ pub fn normalize_key_scope(
     } else {
         base_pool
     };
+    if group_type == "openai_apikey" {
+        if !api_mode || allowed_vms.is_empty() || vm_pool_id.is_some() {
+            return Err(KeyError::new(
+                "key_vms_required",
+                "账号 API 需要选择已绑定的 GPT 账号",
+            ));
+        }
+        return Ok(Some(Scope {
+            group_type,
+            allowed_vms,
+            vm_pool_id: None,
+        }));
+    }
     if api_mode {
         return Ok(Some(Scope {
             group_type,
@@ -356,7 +380,8 @@ pub fn normalize_key_scope(
     } else {
         get(input, "owner_id")
     };
-    let allow_tenant_empty = effective_tier == "tenant" && normalize_owner_id(owner_src).is_some();
+    let allow_tenant_empty =
+        effective_tier == "tenant" && normalize_key_owner_id(owner_src).is_some();
     if group_type != "all" && allowed_vms.is_empty() && !allow_tenant_empty && !mixed_mode {
         return Err(KeyError::new(
             "key_vms_required",
@@ -434,7 +459,10 @@ pub fn assert_vm_scope(vms: &[Value], scope: &Scope) -> KResult<()> {
         else {
             return Err(KeyError::new("key_vm_unknown", "所选 VM 不存在"));
         };
-        if scope.group_type != "all" && vm_group_type(vm) != scope.group_type {
+        if scope.group_type != "all"
+            && vm_group_type(vm) != scope.group_type
+            && !(scope.group_type == "openai_apikey" && vm_group_type(vm) == "openai")
+        {
             return Err(KeyError::new("key_vm_mismatch", "所选 VM 不属于该分组"));
         }
     }
@@ -469,7 +497,7 @@ pub fn key_tier_policy_from_record(rec: Option<&Value>) -> TierPolicy {
             allowed_gemini_envs: Vec::new(),
         };
     };
-    let owner_id = normalize_owner_id(get(rec, "owner_id"));
+    let owner_id = normalize_key_owner_id(get(rec, "owner_id"));
     let category = normalize_key_category(get(rec, "category"), Some("oauth"))
         .unwrap_or_else(|| "oauth".into());
     let group_type =
@@ -567,7 +595,7 @@ pub fn normalize_multi_tier_key_config(
         ));
     };
     let owner_id = if has_owner {
-        normalize_owner_id(get(input, "owner_id"))
+        normalize_key_owner_id(get(input, "owner_id"))
     } else {
         cur.owner_id.clone()
     };
@@ -654,7 +682,10 @@ pub fn owner_scope_from_api_key(
     permission_tier: &str,
     owner_role: &str,
 ) -> OwnerScope {
-    if let Some(o) = owner_id.map(js_trim).filter(|s| !s.is_empty()) {
+    if let Some(o) = owner_id
+        .map(gateway_store::canonical_key_owner)
+        .filter(|s| !s.is_empty())
+    {
         return OwnerScope::User(o.to_owned());
     }
     let tier = js_trim(permission_tier).to_lowercase();

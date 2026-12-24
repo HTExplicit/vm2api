@@ -48,8 +48,18 @@ impl SchedulerEngine {
         event_kind: SchedulerEventKind,
     ) -> AcquireResponse {
         let now = self.now_ms();
+        // A return to a previously used pool is still an account switch. Its local
+        // binding can predate the last turn and would reuse an old outbound epoch.
+        let cross_pool_account = !req.api_key_scope.resource_routes.is_empty()
+            && slot.node_type != NodeType::ApiEndpoint
+            && !explain.is_downgraded;
         let prior_info = self
-            .resolve_prior_session_stick(&slot.session_key, &req.origin_pool_id, now)
+            .resolve_prior_session_stick(
+                &slot.session_key,
+                &req.origin_pool_id,
+                now,
+                cross_pool_account,
+            )
             .or_else(|| {
                 let lid = req
                     .legacy_session_id
@@ -65,7 +75,12 @@ impl SchedulerEngine {
                 if legacy_key == slot.session_key {
                     return None;
                 }
-                self.resolve_prior_session_stick(&legacy_key, &req.origin_pool_id, now)
+                self.resolve_prior_session_stick(
+                    &legacy_key,
+                    &req.origin_pool_id,
+                    now,
+                    cross_pool_account,
+                )
             });
         let prior_node_key = prior_info.as_ref().map(|(nk, _)| nk.clone());
         let prior_generation = prior_info.as_ref().map(|(_, g)| *g).unwrap_or(0);
@@ -136,6 +151,7 @@ impl SchedulerEngine {
                 .map(CompactString::from),
             quota_group: req.quota_group.clone(),
             model_family: req.model_family,
+            settings_family: crate::snapshot::IndexedSnapshot::settings_family(req),
             provider: slot.provider,
             node_key: slot.node_key.clone(),
             node_type: slot.node_type,
@@ -181,11 +197,12 @@ impl SchedulerEngine {
             // Only the winning reservation consumes a former independent idle seat.
             if lease.parent_session_key.is_some()
                 && !lease.is_ephemeral_probe
-                && let Some(stick) = self
+                && let Some(mut stick) = self
                     .session_sticks
-                    .get(&lease.session_key)
+                    .get_mut(&lease.session_key)
                     .filter(|s| s.is_primary)
             {
+                stick.idle = false;
                 let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
                 self.remove_node_held_seat(serving, &lease.session_key);
             }
@@ -205,6 +222,12 @@ impl SchedulerEngine {
             lease_id: lease_id.clone(),
             lease_ttl_ms: self.opts.lease_ttl_ms,
             selected_node: SelectedNodeInfo {
+                gemini_binding: snap
+                    .raw
+                    .gemini_turn_bindings
+                    .get(&slot.node_key)
+                    .cloned()
+                    .map(Box::new),
                 codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
                 node_key: slot.node_key.clone(),
                 node_type: slot.node_type,
@@ -374,7 +397,10 @@ impl SchedulerEngine {
         }
 
         if !lease_snapshot.is_ephemeral_probe
-            && let Some(pool) = snap.get_pool(&lease_snapshot.resolved_pool_id)
+            && let Some(pool) = snap.get_vendor_pool(
+                &lease_snapshot.resolved_pool_id,
+                lease_snapshot.settings_family,
+            )
             && snap.is_enabled_member(&pool.id, &lease_snapshot.node_key)
         {
             let sess_ttl_ms = pool.session_ttl_seconds.saturating_mul(1000);
@@ -429,7 +455,9 @@ impl SchedulerEngine {
                         generation: lease_snapshot.target_generation,
                         stand_in_node: None,
                         model_gate_hint: None,
+                        idle: false,
                     });
+                entry.idle = false;
                 entry.publisher = std::sync::Arc::downgrade(&lease_snapshot.lifecycle);
                 entry.is_primary = lease_snapshot.parent_session_key.is_none();
                 entry.raw_session_id = lease_snapshot.raw_session_id.clone();
@@ -810,6 +838,7 @@ impl SchedulerEngine {
                     .mode_for_node_type(lease.node_type);
                 let _guard = self.health_tracker.lock_codex(&lease.node_key);
                 if mode != CredentialHealthMode::Off
+                    && !self.uses_gemini_model_test(&lease.node_key)
                     && self
                         .health_tracker
                         .accepts(&lease.node_key, &lease.codex_grant)
@@ -941,10 +970,13 @@ impl SchedulerEngine {
     ) {
         if let Some(root) = &lease.parent_session_key {
             let config = self.config.load();
-            let Some(pool) = config.get_pool(&lease.resolved_pool_id).filter(|pool| {
-                published != SessionPublication::None
-                    && config.is_enabled_member(&pool.id, &lease.node_key)
-            }) else {
+            let Some(pool) = config
+                .get_vendor_pool(&lease.resolved_pool_id, lease.settings_family)
+                .filter(|pool| {
+                    published != SessionPublication::None
+                        && config.is_enabled_member(&pool.id, &lease.node_key)
+                })
+            else {
                 return;
             };
             // A heartbeat can keep the stream alive past its commit-time TTL.
@@ -1007,7 +1039,7 @@ impl SchedulerEngine {
         // Sync publishes its snapshot before trimming under this lock. Either it
         // observes our seat or we observe its new window, including zero.
         let snap = self.config.load();
-        let pool = snap.get_pool(&lease.resolved_pool_id);
+        let pool = snap.get_vendor_pool(&lease.resolved_pool_id, lease.settings_family);
         let Some(pool) = pool
             .filter(|p| p.idle_window_ms() > 0 && snap.is_enabled_member(&p.id, &lease.node_key))
         else {
@@ -1027,9 +1059,14 @@ impl SchedulerEngine {
             return;
         }
         let Some(mut stick) = stick else { return };
-        st.upsert_held_seat(key.clone(), true, now, window);
-        let seat = &st.held_seats[key];
-        let start = seat.last_seen_ms;
+        // Only the Codex conversation window still counts idle sessions.
+        let start = if lease.node_type == NodeType::CodexVm {
+            st.upsert_held_seat(key.clone(), true, now, window);
+            st.held_seats[key].last_seen_ms
+        } else {
+            now
+        };
+        stick.idle = true;
         stick.advance_activity(start);
         stick.expires_at_ms = start.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
         st.record_recent_session(
@@ -1063,9 +1100,14 @@ impl SchedulerEngine {
         session_key: &ScopedSessionKey,
         node_type: NodeType,
     ) {
+        // The sticky shard comes before the node lock, as in `publish_completed_turn`.
+        let stick = self.session_sticks.get_mut(session_key);
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
             if st.active_sessions.get(session_key).copied().unwrap_or(0) <= 1 {
+                if let Some(mut stick) = stick {
+                    stick.idle = false;
+                }
                 let removed = st.remove_held_seat(session_key);
                 if node_type == NodeType::CodexVm {
                     st.codex_recent_sessions.remove(session_key);

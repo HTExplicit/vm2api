@@ -1,5 +1,6 @@
 import {
   lazy,
+  memo,
   Suspense,
   useCallback,
   useContext,
@@ -9,6 +10,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
@@ -38,16 +40,19 @@ import type { LogsTableColumn } from './column-visibility'
 import type { LiveMergeMeta } from './live-merge'
 import type { LiveLogsStatus } from './live-stream'
 import {
+  ENDPOINT_COLUMN_HINT,
+  EndpointHeadLabel,
   LOG_FOCUS_RING as FOCUS_RING,
+  HrEndpointCell,
   RequestResponseModelDisplay,
-  LogStatusBadge,
+  StatusBadge,
   ThinkingEffortBadge,
   ThinkingEffortDisplay,
+  TooltipButton,
 } from './log-cells'
 import {
   cacheReadTokenStyle,
   cacheWriteSplit,
-  siwcCacheWriteDetail,
   clientSessionLabel,
   copyText,
   dedupeUsageLogs,
@@ -58,6 +63,7 @@ import {
   logRowKey,
   resolveLiveMeta,
   resolveModelAuditDisplay,
+  statusTooltip,
 } from './log-display'
 import {
   DEFAULT_LOGS_APPEARANCE,
@@ -154,8 +160,41 @@ export type DetailTab = 'summary' | 'logic-trace' | 'performance' | 'raw'
 
 export type OpenDetail = (
   row: UsageLogRow,
-  opts?: { tab?: DetailTab; chainIndex?: number; scrollToRedirect?: boolean }
+  opts?: {
+    tab?: DetailTab
+    chainIndex?: number
+    scrollToRedirect?: boolean
+    event?: ReactMouseEvent<HTMLElement>
+    triggerEl?: HTMLElement | null
+    secondaryReturnFocusEl?: HTMLElement | null
+  }
 ) => void
+
+const CELL_BTN = `relative z-10 min-h-6 cursor-pointer rounded-xs ${FOCUS_RING}`
+const MONO_CELL_BTN = `logs-text-mono w-full truncate text-left font-mono hover:underline ${CELL_BTN}`
+const CELL_BTN_COL = `${CELL_BTN} flex w-full flex-col items-end leading-tight tabular-nums`
+const DETAIL_BTN_CLASS = `inline-flex min-h-6 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-xs text-left after:absolute after:inset-0 after:z-0 ${FOCUS_RING}`
+
+const TOOL_CONTINUATIONS_BTN_CLASS = `${CELL_BTN} inline-flex shrink-0 items-center rounded-md border border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] leading-tight font-medium text-cyan-800 hover:bg-cyan-100 dark:border-cyan-800 dark:bg-cyan-950/30 dark:text-cyan-300 dark:hover:bg-cyan-950/50 pointer-coarse:after:absolute pointer-coarse:after:-inset-2`
+
+function ToolContinuationsButton({
+  count,
+  onClick,
+}: {
+  count: number
+  onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void
+}) {
+  return (
+    <button
+      type='button'
+      data-slot='tool-continuations-badge'
+      onClick={onClick}
+      className={TOOL_CONTINUATIONS_BTN_CLASS}
+    >
+      工具续接 ×{count}
+    </button>
+  )
+}
 
 const FAST_BADGE =
   'text-[10px] leading-tight px-1 bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/30 dark:text-orange-300 dark:border-orange-800'
@@ -193,9 +232,9 @@ function HeadCell({
 }) {
   return (
     <div
-      role='columnheader'
       data-col={col}
       style={style}
+      role='columnheader'
       className={cn('relative flex h-full items-center px-1.5', className)}
     >
       <span
@@ -225,8 +264,12 @@ function HeadCell({
 }
 
 function CostBadges({ row }: { row: UsageLogRow }) {
-  const tier = row.subscriptionBillingTier ?? row.completedBillingTier ?? row.serviceTier
-  const speed = tier === 'ultrafast' ? 'Ultrafast' : hasFastMode(row) ? 'fast' : null
+  const speed =
+    row.serviceTier === 'ultrafast'
+      ? 'Ultrafast'
+      : hasFastMode(row)
+        ? 'fast'
+        : null
   const context1m = Boolean(row.context1mApplied)
   if (speed && context1m) {
     return (
@@ -246,7 +289,7 @@ function CostBadges({ row }: { row: UsageLogRow }) {
       <Badge
         variant='outline'
         className={FAST_BADGE}
-        title={`计价档位 ${speed}`}
+        title={`发送档位 ${speed}`}
       >
         {speed}
       </Badge>
@@ -262,7 +305,53 @@ function CostBadges({ row }: { row: UsageLogRow }) {
   return null
 }
 
-function LogRow({
+function rowInlineError(row: UsageLogRow, inFlight: boolean): string | null {
+  if (inFlight) return null
+  const isErr =
+    (row.statusCode != null && row.statusCode >= 400) ||
+    isCommittedFailure(row.statusCode, row.finalState)
+  return isErr ? row.errorLabel || row.errorCode || null : null
+}
+
+function RowDetailButton({
+  row,
+  inFlight,
+  live,
+  inlineError,
+  onClick,
+}: {
+  row: UsageLogRow
+  inFlight: boolean
+  live: ReturnType<typeof resolveLiveMeta> | null
+  inlineError: string | null | undefined
+  onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void
+}) {
+  return (
+    <TooltipButton
+      content={statusTooltip(row, inFlight, live)}
+      onClick={onClick}
+      buttonClassName={DETAIL_BTN_CLASS}
+    >
+      <span className='sr-only'>详情：</span>
+      <StatusBadge
+        statusCode={row.statusCode}
+        finalState={row.finalState}
+        inFlight={inFlight}
+        livePhase={live?.phase}
+      />
+      {inlineError ? (
+        <span
+          className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'
+          title={inlineError}
+        >
+          {inlineError}
+        </span>
+      ) : null}
+    </TooltipButton>
+  )
+}
+
+const LogRow = memo(function LogRow({
   row,
   hidden,
   timeMode,
@@ -289,7 +378,6 @@ function LogRow({
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const showRate = rate != null
   const effectiveTtftMs = live?.ttftMs ?? row.ttftMs
-  const showTtft = effectiveTtftMs != null && effectiveTtftMs > 0
   const effectiveInputTokens = displayInputTokens(row)
   const billedInputTotal =
     row.inputTokens +
@@ -303,11 +391,7 @@ function LogRow({
     inFlight && !effectiveInputTokens && !row.outputTokens
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
-  const committedFail = isCommittedFailure(row.statusCode, row.finalState, row.via)
-  const isErrorRow =
-    !inFlight &&
-    ((row.statusCode != null && row.statusCode >= 400) || committedFail)
-  const inlineError = isErrorRow ? row.errorLabel || row.errorCode : null
+  const inlineError = rowInlineError(row, inFlight)
   const toolContinuations = row.toolContinuations ?? []
   const mergedToolNames = Array.from(
     new Set(toolContinuations.flatMap((c) => c.tools).filter(Boolean))
@@ -317,22 +401,24 @@ function LogRow({
       sum + (c.durationMs != null && c.durationMs > 0 ? c.durationMs : 0),
     0
   )
+  const openRow = (event: ReactMouseEvent<HTMLButtonElement>) =>
+    onOpenDetail(row, { event, triggerEl: event.currentTarget })
 
   return (
     <>
       <div
-        role='cell'
         data-col='time'
         style={columnStyles.time}
+        role='cell'
         className='logs-text-mono truncate pr-1.5 pl-3 font-mono'
       >
         <RelativeTime date={row.createdAt} mode={timeMode} fallback='-' />
       </div>
       {hidden('user') ? null : (
         <div
-          role='cell'
           data-col='user'
           style={columnStyles.user}
+          role='cell'
           className='logs-text-body truncate px-1.5'
           title={row.userName ?? undefined}
         >
@@ -341,9 +427,9 @@ function LogRow({
       )}
       {hidden('key') ? null : (
         <div
-          role='cell'
           data-col='key'
           style={columnStyles.key}
+          role='cell'
           className='logs-text-mono truncate px-1.5 font-mono'
           title={row.keyName ?? undefined}
         >
@@ -352,33 +438,33 @@ function LogRow({
       )}
       {hidden('sessionId') ? null : (
         <div
-          role='cell'
           data-col='sessionId'
           style={columnStyles.sessionId}
+          role='cell'
           className='px-1.5'
         >
           {row.sessionId ? (
-            <Tooltip delayDuration={300}>
-              <TooltipTrigger asChild>
-                <button
-                  type='button'
-                  className='logs-text-mono w-full cursor-pointer truncate text-left font-mono hover:underline'
-                  onClick={() => row.sessionId && void copyText(row.sessionId)}
-                >
-                  {row.sessionId}
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side='bottom' className='max-w-[500px] space-y-1'>
-                <span className='block font-mono text-xs break-all'>
-                  出站 {row.sessionId}
-                </span>
-                {clientSession && clientSession !== row.sessionId ? (
-                  <span className='block font-mono text-xs break-all opacity-70'>
-                    客户端 {clientSession}
+            <TooltipButton
+              delayDuration={300}
+              side='bottom'
+              buttonClassName={MONO_CELL_BTN}
+              contentClassName='max-w-[500px] space-y-1'
+              onClick={() => void copyText(row.sessionId!)}
+              content={
+                <>
+                  <span className='block font-mono text-xs break-all'>
+                    出站 {row.sessionId}
                   </span>
-                ) : null}
-              </TooltipContent>
-            </Tooltip>
+                  {clientSession && clientSession !== row.sessionId ? (
+                    <span className='block font-mono text-xs break-all opacity-70'>
+                      客户端 {clientSession}
+                    </span>
+                  ) : null}
+                </>
+              }
+            >
+              {row.sessionId}
+            </TooltipButton>
           ) : (
             <span className='logs-text-mono font-mono text-muted-foreground'>
               -
@@ -388,17 +474,17 @@ function LogRow({
       )}
       {hidden('ip') ? null : (
         <div
-          role='cell'
           data-col='ip'
           style={columnStyles.ip}
+          role='cell'
           className='overflow-hidden px-1.5'
         >
           {row.clientIp ? (
             <button
               type='button'
               title='点击复制'
-              className='logs-text-mono block w-full max-w-full min-w-0 cursor-pointer truncate text-left font-mono hover:underline'
-              onClick={() => row.clientIp && void copyText(row.clientIp)}
+              className={MONO_CELL_BTN}
+              onClick={() => void copyText(row.clientIp!)}
             >
               {row.clientIp}
             </button>
@@ -411,44 +497,39 @@ function LogRow({
       )}
       {hidden('provider') ? null : (
         <div
-          role='cell'
           data-col='provider'
           style={columnStyles.provider}
+          role='cell'
           className='logs-text-body px-1.5'
         >
           <ProviderCell
             row={row}
-            onChainItemClick={(chainIndex) =>
-              onOpenDetail(row, { tab: 'logic-trace', chainIndex })
+            onChainItemClick={(chainIndex, event, popoverTriggerEl) =>
+              onOpenDetail(row, {
+                tab: 'logic-trace',
+                chainIndex,
+                event,
+                triggerEl: event?.currentTarget ?? null,
+                secondaryReturnFocusEl: popoverTriggerEl ?? null,
+              })
             }
           />
         </div>
       )}
       <div
-        role='cell'
         data-col='model'
         style={columnStyles.model}
+        role='cell'
         className='logs-text-mono px-1.5 font-mono'
       >
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div className='flex min-w-0 cursor-help items-center gap-1 truncate'>
-              <RequestResponseModelDisplay row={row} />
-            </div>
-          </TooltipTrigger>
-          <TooltipContent>
-            <div className='space-y-1 text-xs'>
-              <p>请求模型：{row.originalModel ?? row.model ?? '未知'}</p>
-              <p>上游返回模型：{row.actualResponseModel ?? '未知'}</p>
-            </div>
-          </TooltipContent>
-        </Tooltip>
+        <RequestResponseModelDisplay row={row} />
       </div>
+      <HrEndpointCell row={row} style={columnStyles.endpoint} />
       {hidden('reasoningEffort') ? null : (
         <div
-          role='cell'
           data-col='reasoningEffort'
           style={columnStyles.reasoningEffort}
+          role='cell'
           className='logs-text-mono relative z-20 overflow-visible px-1.5 font-mono'
         >
           <ThinkingEffortDisplay
@@ -460,278 +541,283 @@ function LogRow({
       )}
       {hidden('tokens') ? null : (
         <div
-          role='cell'
           data-col='tokens'
           style={columnStyles.tokens}
+          role='cell'
           className='logs-text-mono px-1.5 text-right font-mono'
         >
           {hidePendingTokens ? (
             <span className='text-muted-foreground'>-</span>
           ) : (
-            <Tooltip delayDuration={250}>
-              <TooltipTrigger asChild>
-                <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
-                  <span>
-                    <span className='logs-text-meta mr-0.5 text-muted-foreground/75'>
-                      ↑
-                    </span>
-                    {formatTokenAmount(effectiveInputTokens)}
-                  </span>
-                  <span className='text-muted-foreground'>
-                    <span className='logs-text-meta mr-0.5 opacity-75'>↓</span>
-                    {formatTokenAmount(row.outputTokens)}
-                  </span>
-                </div>
-              </TooltipTrigger>
-              <TooltipContent align='end' className='space-y-1 text-xs'>
-                <div>实际输入: {formatTokenAmount(effectiveInputTokens)}</div>
-                {effectiveInputTokens !== row.inputTokens ? (
-                  <>
-                    <div className='pl-2 text-muted-foreground'>
-                      未缓存输入: {formatTokenAmount(row.inputTokens)}
-                    </div>
-                    {(row.cacheCreationInputTokens ?? 0) > 0 ? (
+            <TooltipButton
+              align='end'
+              onClick={openRow}
+              buttonClassName={CELL_BTN_COL}
+              contentClassName='space-y-1 text-xs'
+              content={
+                <>
+                  <div>实际输入: {formatTokenAmount(effectiveInputTokens)}</div>
+                  {effectiveInputTokens !== row.inputTokens ? (
+                    <>
                       <div className='pl-2 text-muted-foreground'>
-                        缓存写入:{' '}
-                        {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
+                        未缓存输入: {formatTokenAmount(row.inputTokens)}
                       </div>
-                    ) : null}
-                    {row.cacheReadInputTokens > 0 ? (
-                      <div className='pl-2 text-muted-foreground'>
-                        缓存读取: {formatTokenAmount(row.cacheReadInputTokens)}
-                      </div>
-                    ) : null}
-                    {hiddenPromptTokens > 0 ? (
-                      <div className='pl-2 text-muted-foreground'>
-                        注入提示词(不计费):{' '}
-                        {formatTokenAmount(hiddenPromptTokens)}
-                      </div>
-                    ) : null}
-                  </>
-                ) : null}
-                <div>输出: {formatTokenAmount(row.outputTokens)}</div>
-              </TooltipContent>
-            </Tooltip>
+                      {(row.cacheCreationInputTokens ?? 0) > 0 ? (
+                        <div className='pl-2 text-muted-foreground'>
+                          缓存写入:{' '}
+                          {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
+                        </div>
+                      ) : null}
+                      {row.cacheReadInputTokens > 0 ? (
+                        <div className='pl-2 text-muted-foreground'>
+                          缓存读取:{' '}
+                          {formatTokenAmount(row.cacheReadInputTokens)}
+                        </div>
+                      ) : null}
+                      {hiddenPromptTokens > 0 ? (
+                        <div className='pl-2 text-muted-foreground'>
+                          注入提示词(不计费):{' '}
+                          {formatTokenAmount(hiddenPromptTokens)}
+                        </div>
+                      ) : null}
+                    </>
+                  ) : null}
+                  <div>输出: {formatTokenAmount(row.outputTokens)}</div>
+                </>
+              }
+            >
+              <span>
+                <span className='logs-text-meta mr-0.5 text-muted-foreground/75'>
+                  ↑
+                </span>
+                {formatTokenAmount(effectiveInputTokens)}
+              </span>
+              <span className='text-muted-foreground'>
+                <span className='logs-text-meta mr-0.5 opacity-75'>↓</span>
+                {formatTokenAmount(row.outputTokens)}
+              </span>
+            </TooltipButton>
           )}
         </div>
       )}
       {hidden('cache') ? null : (
         <div
-          role='cell'
           data-col='cache'
           style={columnStyles.cache}
+          role='cell'
           className='logs-text-mono px-1.5 text-right font-mono'
         >
           {hidePendingCache ? (
             <span className='text-muted-foreground'>-</span>
           ) : (
-            <Tooltip delayDuration={250}>
-              <TooltipTrigger asChild>
-                <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
-                  <div className='flex w-full items-center gap-1'>
-                    {row.cacheTtlApplied ? (
-                      <Badge variant='outline' className={TTL_BADGE}>
-                        {row.cacheTtlApplied}
-                      </Badge>
-                    ) : null}
-                    <span className='ml-auto'>
-                      <span className='logs-text-meta mr-0.5 font-sans text-muted-foreground/75'>
-                        写
-                      </span>
-                      {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
-                    </span>
+            <TooltipButton
+              align='end'
+              onClick={openRow}
+              buttonClassName={CELL_BTN_COL}
+              contentClassName='space-y-1 text-xs'
+              content={
+                <>
+                  <div className='font-medium'>缓存写入</div>
+                  <div className='pl-2'>
+                    5m: {formatTokenAmount(cache.fiveM)}
                   </div>
-                  <span
-                    data-cache-read-tier={cacheReadStyle.tier}
-                    className={cacheReadStyle.className}
-                  >
-                    <span className='logs-text-meta mr-0.5 font-sans opacity-75'>
-                      读
-                    </span>
+                  <div className='pl-2'>
+                    1h: {formatTokenAmount(cache.oneH)}
+                  </div>
+                  <div className='mt-1 font-medium'>缓存读取</div>
+                  <div className='pl-2'>
                     {formatTokenAmount(row.cacheReadInputTokens)}
+                    {cacheReadStyle.tier !== 'none' ? (
+                      <span className='ml-1 text-muted-foreground'>
+                        ({cacheReadStyle.label})
+                      </span>
+                    ) : null}
+                  </div>
+                </>
+              }
+            >
+              <div className='flex w-full items-center gap-1'>
+                {row.cacheTtlApplied ? (
+                  <Badge variant='outline' className={TTL_BADGE}>
+                    {row.cacheTtlApplied}
+                  </Badge>
+                ) : null}
+                <span className='ml-auto'>
+                  <span className='logs-text-meta mr-0.5 font-sans text-muted-foreground/75'>
+                    写
                   </span>
-                </div>
-              </TooltipTrigger>
-              <TooltipContent align='end' className='space-y-1 text-xs'>
-                <div className='font-medium'>缓存写入</div>
-                {row.subscriptionBillingTier != null || row.subscriptionAllowanceMultiplier != null ? (
-                  <div className='pl-2'>{siwcCacheWriteDetail(row)}</div>
-                ) : (
-                  <>
-                    <div className='pl-2'>5m: {formatTokenAmount(cache.fiveM)}</div>
-                    <div className='pl-2'>1h: {formatTokenAmount(cache.oneH)}</div>
-                  </>
-                )}
-                <div className='mt-1 font-medium'>缓存读取</div>
-                <div className='pl-2'>
-                  {formatTokenAmount(row.cacheReadInputTokens)}
-                  {cacheReadStyle.tier !== 'none' ? (
-                    <span className='ml-1 text-muted-foreground'>
-                      ({cacheReadStyle.label})
-                    </span>
-                  ) : null}
-                </div>
-              </TooltipContent>
-            </Tooltip>
+                  {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
+                </span>
+              </div>
+              <span
+                data-cache-read-tier={cacheReadStyle.tier}
+                className={cacheReadStyle.className}
+              >
+                <span className='logs-text-meta mr-0.5 font-sans opacity-75'>
+                  读
+                </span>
+                {formatTokenAmount(row.cacheReadInputTokens)}
+              </span>
+            </TooltipButton>
           )}
         </div>
       )}
       {hidden('cost') ? null : (
         <div
-          role='cell'
           data-col='cost'
           style={columnStyles.cost}
+          role='cell'
           className='logs-text-mono px-1.5 text-right font-mono'
         >
           {!row.costBreakdown?.imageBilling &&
           (nonBilling || row.costUsd == null) ? (
             '-'
           ) : (
-            <Tooltip delayDuration={250}>
-              <TooltipTrigger asChild>
-                <span className='flex cursor-help flex-wrap items-center justify-end gap-x-1 gap-y-0.5 leading-tight tabular-nums'>
-                  <span className='max-w-full truncate'>
-                    {formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
-                  </span>
-                  <CostBadges row={row} />
-                </span>
-              </TooltipTrigger>
-              <TooltipContent align='end' className='max-w-[320px] p-3'>
-                <Suspense fallback='加载中…'>
+            <TooltipButton
+              align='end'
+              onClick={openRow}
+              buttonClassName={`inline-flex items-center gap-1 ${CELL_BTN}`}
+              contentClassName='max-w-[320px] p-3'
+              content={
+                <Suspense fallback='计费详情加载中…'>
                   <CostTooltipContent row={row} />
                 </Suspense>
-              </TooltipContent>
-            </Tooltip>
+              }
+            >
+              {row.costBreakdown?.imageBilling
+                ? imageAmount(row)
+                : formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
+              <CostBadges row={row} />
+            </TooltipButton>
           )}
         </div>
       )}
       {hidden('performance') ? null : (
         <div
-          role='cell'
           data-col='performance'
           style={columnStyles.performance}
-          className='logs-text-mono px-1.5 text-right font-mono'
+          role='cell'
+          className='logs-text-mono min-w-0 overflow-hidden px-1.5 text-right font-mono'
         >
-          <Tooltip delayDuration={250}>
-            <TooltipTrigger asChild>
-              <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
-                {inFlight && live?.startedAtMs != null ? (
-                  <LiveElapsedDuration
-                    startedAtMs={live.startedAtMs}
-                    fallbackDurationMs={row.durationMs}
-                  />
-                ) : (
-                  <span>{formatDuration(row.durationMs)}</span>
-                )}
-                {showTtft || showRate ? (
-                  <span className='logs-text-meta truncate text-muted-foreground'>
-                    {[
-                      showTtft
-                        ? `TTFT ${formatDuration(effectiveTtftMs)}`
-                        : null,
-                      showRate ? `${rate.toFixed(0)} t/s` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </span>
+          <TooltipButton
+            align='end'
+            onClick={openRow}
+            buttonClassName={CELL_BTN_COL}
+            contentClassName='space-y-1 text-xs'
+            content={
+              <>
+                <div>
+                  {inFlight ? '已耗时' : '总耗时'}:{' '}
+                  {inFlight && live?.startedAtMs != null ? (
+                    <LiveElapsedDuration
+                      startedAtMs={live.startedAtMs}
+                      fallbackDurationMs={row.durationMs}
+                    />
+                  ) : (
+                    formatDuration(row.durationMs)
+                  )}
+                </div>
+                {row.firstByteMs != null ? (
+                  <div>
+                    首字节时间（TTFB）: {formatDuration(row.firstByteMs)}
+                  </div>
                 ) : null}
-              </div>
-            </TooltipTrigger>
-            <TooltipContent align='end' className='space-y-1 text-xs'>
-              <div>
-                {inFlight ? '已耗时' : '总耗时'}:{' '}
-                {inFlight && live?.startedAtMs != null ? (
-                  <LiveElapsedDuration
-                    startedAtMs={live.startedAtMs}
-                    fallbackDurationMs={row.durationMs}
-                  />
-                ) : (
-                  formatDuration(row.durationMs)
-                )}
-              </div>
-              {row.firstByteMs != null ? (
-                <div>首字节时间（TTFB）: {formatDuration(row.firstByteMs)}</div>
-              ) : null}
-              {effectiveTtftMs != null ? (
-                <div>
-                  首 Token 时间（TTFT）: {formatDuration(effectiveTtftMs)}
-                </div>
-              ) : null}
-              {row.generationMs != null && row.generationMs > 0 ? (
-                <div>
-                  上游输出时间（含推理）: {formatDuration(row.generationMs)}
-                </div>
-              ) : null}
-              {showRate ? <div>输出速率: {rate.toFixed(1)} tok/s</div> : null}
-            </TooltipContent>
-          </Tooltip>
+                {effectiveTtftMs != null ? (
+                  <div>
+                    首 Token 时间（TTFT）: {formatDuration(effectiveTtftMs)}
+                  </div>
+                ) : null}
+                {row.generationMs != null && row.generationMs > 0 ? (
+                  <div>
+                    上游输出时间（含推理）: {formatDuration(row.generationMs)}
+                  </div>
+                ) : null}
+                {showRate ? <div>输出速率: {rate.toFixed(1)} tok/s</div> : null}
+              </>
+            }
+          >
+            {inFlight && live?.startedAtMs != null ? (
+              <LiveElapsedDuration
+                startedAtMs={live.startedAtMs}
+                fallbackDurationMs={row.durationMs}
+              />
+            ) : (
+              <span>{formatDuration(row.durationMs)}</span>
+            )}
+            {(effectiveTtftMs != null && effectiveTtftMs > 0) || showRate ? (
+              <span
+                className='logs-text-meta truncate text-muted-foreground'
+                style={{ maxWidth: '100%' }}
+              >
+                {[
+                  effectiveTtftMs != null && effectiveTtftMs > 0
+                    ? `TTFT ${formatDuration(effectiveTtftMs)}`
+                    : null,
+                  showRate ? `${rate.toFixed(0)} t/s` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            ) : null}
+          </TooltipButton>
         </div>
       )}
       <div
-        role='cell'
         data-col='status'
         style={columnStyles.status}
+        role='cell'
         className='logs-text-body truncate pr-3 pl-1.5'
       >
-        <Button
-          type='button'
-          variant='ghost'
-          className='h-auto max-w-full p-0 font-normal hover:bg-transparent'
-          onClick={() => onOpenDetail(row)}
-        >
-          <span className='flex max-w-full items-center gap-1.5'>
-          <LogStatusBadge row={row} live={live} />
-            {inlineError ? (
-              <span
-                className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'
-                title={inlineError}
+        <div className='flex max-w-full items-center gap-1.5'>
+          <RowDetailButton
+            row={row}
+            inFlight={inFlight}
+            live={live}
+            inlineError={inlineError}
+            onClick={openRow}
+          />
+          {!inlineError && toolContinuations.length > 0 ? (
+            <Tooltip delayDuration={250}>
+              <TooltipTrigger asChild>
+                <ToolContinuationsButton
+                  count={toolContinuations.length}
+                  onClick={(event) =>
+                    onOpenDetail(row, {
+                      tab: 'logic-trace',
+                      event,
+                      triggerEl: event.currentTarget,
+                    })
+                  }
+                />
+              </TooltipTrigger>
+              <TooltipContent
+                side='bottom'
+                className='max-w-xs space-y-1 text-xs'
               >
-                {inlineError}
-              </span>
-            ) : toolContinuations.length > 0 ? (
-              <Tooltip delayDuration={250}>
-                <TooltipTrigger asChild>
-                  <Badge
-                    variant='outline'
-                    data-slot='tool-continuations-badge'
-                    className='shrink-0 cursor-pointer border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] leading-tight text-cyan-800 hover:bg-cyan-100 dark:border-cyan-800 dark:bg-cyan-950/30 dark:text-cyan-300 dark:hover:bg-cyan-950/50'
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      onOpenDetail(row, { tab: 'logic-trace' })
-                    }}
-                  >
-                    工具续接 ×{toolContinuations.length}
-                  </Badge>
-                </TooltipTrigger>
-                <TooltipContent
-                  side='bottom'
-                  className='max-w-xs space-y-1 text-xs'
-                >
-                  <div className='font-medium'>
-                    已合并 {toolContinuations.length} 次零 Token 工具调用
+                <div className='font-medium'>
+                  已合并 {toolContinuations.length} 次零 Token 工具调用
+                </div>
+                {mergedToolNames.length > 0 ? (
+                  <div className='font-mono text-[11px] text-muted-foreground'>
+                    工具: {mergedToolNames.join(', ')}
                   </div>
-                  {mergedToolNames.length > 0 ? (
-                    <div className='font-mono text-[11px] text-muted-foreground'>
-                      工具: {mergedToolNames.join(', ')}
-                    </div>
-                  ) : null}
-                  {mergedToolDurationMs > 0 ? (
-                    <div className='text-muted-foreground'>
-                      续接耗时: {formatDuration(mergedToolDurationMs)}
-                    </div>
-                  ) : null}
-                </TooltipContent>
-              </Tooltip>
-            ) : null}
-          </span>
-        </Button>
+                ) : null}
+                {mergedToolDurationMs > 0 ? (
+                  <div className='text-muted-foreground'>
+                    续接耗时: {formatDuration(mergedToolDurationMs)}
+                  </div>
+                ) : null}
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
+        </div>
       </div>
     </>
   )
-}
+})
 
 /** 手机端（<md）紧凑 3 行日志卡片行，复用同一虚拟列表数据源与点击详情回调。 */
-function MobileLogRow({
+const MobileLogRow = memo(function MobileLogRow({
   row,
   hidden,
   timeMode,
@@ -746,7 +832,7 @@ function MobileLogRow({
   const live = inFlight ? resolveLiveMeta(row) : null
   const nonBilling = isNonBillingEndpoint(row.endpoint)
   const audit = resolveModelAuditDisplay(row)
-  const model = row.originalModel ?? row.model
+  const model = row.model ?? row.originalModel
   const endpointLabel =
     row.method && row.endpoint ? `${row.method} ${row.endpoint}` : row.endpoint
   const effectiveTtftMs = live?.ttftMs ?? row.ttftMs
@@ -756,11 +842,7 @@ function MobileLogRow({
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
   const cacheReadStyle = cacheReadTokenStyle(row.cacheReadInputTokens)
-  const committedFail = isCommittedFailure(row.statusCode, row.finalState, row.via)
-  const isErrorRow =
-    !inFlight &&
-    ((row.statusCode != null && row.statusCode >= 400) || committedFail)
-  const inlineError = isErrorRow ? row.errorLabel || row.errorCode : null
+  const inlineError = rowInlineError(row, inFlight)
   const toolContinuations = row.toolContinuations ?? []
 
   return (
@@ -770,27 +852,27 @@ function MobileLogRow({
     >
       <div className='flex min-w-0 items-center justify-between gap-2'>
         <div className='flex min-w-0 flex-1 items-center gap-1.5'>
-          <LogStatusBadge row={row} live={live} />
-          {inlineError ? (
-            <span
-              className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'
-              title={inlineError}
-            >
-              {inlineError}
-            </span>
-          ) : toolContinuations.length > 0 ? (
-            <Badge
-              variant='outline'
-              data-slot='tool-continuations-badge'
-              className='shrink-0 cursor-pointer border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] leading-tight text-cyan-800 dark:border-cyan-800 dark:bg-cyan-950/30 dark:text-cyan-300'
-              onClick={(event) => {
-                event.stopPropagation()
-                onOpenDetail(row, { tab: 'logic-trace' })
-              }}
-            >
-              工具续接 ×{toolContinuations.length}
-            </Badge>
-          ) : row.userName ? (
+          <RowDetailButton
+            row={row}
+            inFlight={inFlight}
+            live={live}
+            inlineError={inlineError}
+            onClick={(event) =>
+              onOpenDetail(row, { event, triggerEl: event.currentTarget })
+            }
+          />
+          {!inlineError && toolContinuations.length > 0 ? (
+            <ToolContinuationsButton
+              count={toolContinuations.length}
+              onClick={(event) =>
+                onOpenDetail(row, {
+                  tab: 'logic-trace',
+                  event,
+                  triggerEl: event.currentTarget,
+                })
+              }
+            />
+          ) : !inlineError && row.userName ? (
             <span className='logs-text-body min-w-0 truncate text-muted-foreground'>
               {row.userName}
             </span>
@@ -823,11 +905,17 @@ function MobileLogRow({
           ) : null}
         </div>
         {hidden('provider') ? null : (
-          <div className='max-w-[42%] shrink-0 overflow-hidden'>
+          <div className='relative z-10 max-w-[42%] shrink-0 overflow-hidden'>
             <ProviderCell
               row={row}
-              onChainItemClick={(chainIndex) =>
-                onOpenDetail(row, { tab: 'logic-trace', chainIndex })
+              onChainItemClick={(chainIndex, event, popoverTriggerEl) =>
+                onOpenDetail(row, {
+                  tab: 'logic-trace',
+                  chainIndex,
+                  event,
+                  triggerEl: event?.currentTarget ?? null,
+                  secondaryReturnFocusEl: popoverTriggerEl ?? null,
+                })
               }
             />
           </div>
@@ -883,7 +971,7 @@ function MobileLogRow({
       </div>
     </div>
   )
-}
+})
 
 export type LiveAnimationBus = {
   subscribe: (listener: (meta: LiveMergeMeta) => void) => () => void
@@ -964,12 +1052,25 @@ export function VirtualizedLogsTable({
   const pollingFallbackRef = useRef(pollingFallback)
   pollingFallbackRef.current = pollingFallback
   const [resizingCol, setResizingCol] = useState<LogsColumnId | null>(null)
+  const [draftColumnWidths, setDraftColumnWidths] =
+    useState<LogsColumnWidths | null>(null)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
+  const liveShiftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearLiveShifting = useCallback(() => {
+    if (liveShiftTimerRef.current !== null) {
+      clearTimeout(liveShiftTimerRef.current)
+      liveShiftTimerRef.current = null
+    }
+    if (tableRootRef.current) {
+      delete tableRootRef.current.dataset.liveShifting
+    }
+  }, [])
   useEffect(() => {
     return () => {
       resizeCleanupRef.current?.()
+      clearLiveShifting()
     }
-  }, [])
+  }, [clearLiveShifting])
   const [timeMode, setTimeMode] = useState<'relative' | 'absolute'>(
     readTimeMode
   )
@@ -1120,9 +1221,14 @@ export function VirtualizedLogsTable({
     },
     [parentRef, onScrollElementChange]
   )
+  const handleTableScroll = useCallback(() => {
+    clearLiveShifting()
+    handleScroll()
+  }, [clearLiveShifting, handleScroll])
   const virtualizerRef = useRef(rowVirtualizer)
   virtualizerRef.current = rowVirtualizer
   useEffect(() => {
+    clearLiveShifting()
     const rootEl = tableRootRef.current
     if (rootEl) rootEl.dataset.remeasuring = 'true'
     virtualizerRef.current.measure?.()
@@ -1137,7 +1243,7 @@ export function VirtualizedLogsTable({
       cancelAnimationFrame(frame)
       if (rootEl) delete rootEl.dataset.remeasuring
     }
-  }, [isMobile, rowHeight])
+  }, [isMobile, rowHeight, clearLiveShifting])
 
   // 实时新行/终态转换动效通过 DOM 属性直接写入，不走 React state，避免整表重渲。
   useEffect(() => {
@@ -1145,6 +1251,20 @@ export function VirtualizedLogsTable({
     const activeCleanups = new Map<HTMLElement, () => void>()
     const pendingFrames = new Set<number>()
     const unsubscribe = liveAnimationBus.subscribe((meta) => {
+      if (meta.enteredKeys.length > 0) {
+        if (tableRootRef.current) {
+          tableRootRef.current.dataset.liveShifting = 'true'
+        }
+        if (liveShiftTimerRef.current !== null) {
+          clearTimeout(liveShiftTimerRef.current)
+        }
+        liveShiftTimerRef.current = setTimeout(() => {
+          liveShiftTimerRef.current = null
+          if (tableRootRef.current) {
+            delete tableRootRef.current.dataset.liveShifting
+          }
+        }, 220)
+      }
       const container = parentRef.current
       if (!container || typeof requestAnimationFrame === 'undefined') return
       const kindByKey = new Map<string, string>()
@@ -1196,8 +1316,9 @@ export function VirtualizedLogsTable({
       pendingFrames.clear()
       for (const cleanup of [...activeCleanups.values()]) cleanup()
       activeCleanups.clear()
+      clearLiveShifting()
     }
-  }, [liveAnimationBus, parentRef])
+  }, [liveAnimationBus, parentRef, clearLiveShifting])
 
   // 屏幕阅读器播报「N 条新日志」计数，节流到 >=5s 一次。
   const [liveAnnouncement, setLiveAnnouncement] = useState('')
@@ -1328,24 +1449,27 @@ export function VirtualizedLogsTable({
         (col) =>
           col === 'time' ||
           col === 'model' ||
+          col === 'endpoint' ||
           col === 'status' ||
           !isHidden(col)
       ),
     [isHidden]
   )
 
+  const effectiveColumnWidths = draftColumnWidths ?? columnWidths
+
   const tableMinWidth = useMemo(
-    () => computeTableMinWidth(visibleCols, columnWidths),
-    [visibleCols, columnWidths]
+    () => computeTableMinWidth(visibleCols, effectiveColumnWidths),
+    [visibleCols, effectiveColumnWidths]
   )
 
   const columnStyles = useMemo(() => {
     const styles = {} as Record<LogsColumnId, CSSProperties>
     for (const col of LOGS_COLUMN_ORDER) {
-      styles[col] = getColumnLayoutStyle(col, columnWidths)
+      styles[col] = getColumnLayoutStyle(col, effectiveColumnWidths)
     }
     return styles
-  }, [columnWidths])
+  }, [effectiveColumnWidths])
 
   const handleResizePointerDown = useCallback(
     (col: LogsColumnId, event: ReactPointerEvent<HTMLDivElement>) => {
@@ -1361,6 +1485,9 @@ export function VirtualizedLogsTable({
         LOGS_COLUMN_SPECS[col].defaultWidth
       const startX = event.clientX
       const pointerId = event.pointerId
+      const baseWidths: LogsColumnWidths = { ...(columnWidths ?? {}) }
+      let latestWidth: number | null = null
+      let rafId: number | null = null
 
       try {
         target.setPointerCapture?.(pointerId)
@@ -1369,18 +1496,34 @@ export function VirtualizedLogsTable({
       }
       setResizingCol(col)
 
+      const flushDraftWidth = () => {
+        rafId = null
+        if (latestWidth === null) return
+        setDraftColumnWidths({ ...baseWidths, [col]: latestWidth })
+      }
+
       const onPointerMove = (moveEvent: PointerEvent) => {
-        const nextWidth = clampColumnWidth(
+        latestWidth = clampColumnWidth(
           col,
           startWidth + (moveEvent.clientX - startX)
         )
-        onColumnWidthChange?.(col, nextWidth)
+        if (typeof requestAnimationFrame === 'undefined') {
+          flushDraftWidth()
+          return
+        }
+        if (rafId === null) {
+          rafId = requestAnimationFrame(flushDraftWidth)
+        }
       }
 
       const cleanup = () => {
         window.removeEventListener('pointermove', onPointerMove)
         window.removeEventListener('pointerup', cleanup)
         window.removeEventListener('pointercancel', cleanup)
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
         try {
           if (target.hasPointerCapture?.(pointerId)) {
             target.releasePointerCapture?.(pointerId)
@@ -1388,8 +1531,12 @@ export function VirtualizedLogsTable({
         } catch {
           // ignore
         }
+        setDraftColumnWidths(null)
         setResizingCol(null)
         resizeCleanupRef.current = null
+        if (latestWidth !== null) {
+          onColumnWidthChange?.(col, latestWidth)
+        }
       }
 
       resizeCleanupRef.current = cleanup
@@ -1541,9 +1688,14 @@ export function VirtualizedLogsTable({
     return (
       <div
         role='status'
-        className='flex items-center justify-center py-12 text-muted-foreground'
+        data-placeholder={isPlaceholderData ? 'true' : undefined}
+        className={cn(
+          'flex items-center justify-center py-12 text-muted-foreground',
+          isPlaceholderData &&
+            'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+        )}
       >
-        <Loader2 className='h-6 w-6 animate-spin' />
+        <Loader2 className='h-6 w-6 animate-spin motion-reduce:animate-none' />
         <span className='ml-2'>正在查找符合条件的日志…</span>
       </div>
     )
@@ -1562,13 +1714,12 @@ export function VirtualizedLogsTable({
     <div
       ref={tableRootRef}
       data-logs-table=''
-      data-placeholder={isPlaceholderData ? 'true' : undefined}
       data-logs-font-size={appearance.fontSize}
       data-resizing={resizingCol ? 'true' : undefined}
+      data-placeholder={isPlaceholderData ? 'true' : undefined}
       data-layout={isMobile ? 'mobile-cards' : 'table'}
       className={cn(
         'space-y-2 md:space-y-4',
-        isPlaceholderData && 'opacity-60 transition-opacity motion-reduce:transition-none',
         getLogsThemeClass(appearance.colorTheme)
       )}
     >
@@ -1586,9 +1737,11 @@ export function VirtualizedLogsTable({
               </button>
             ) : null}
           </div>
-          {isPlaceholderData ? <span role='status'>更新中...</span> : isFetchingNextPage ? (
+          {isPlaceholderData ? (
+            <span>更新中...</span>
+          ) : isFetchingNextPage ? (
             <span className='flex items-center gap-1.5'>
-              <Loader2 className='h-3 w-3 animate-spin' />
+              <Loader2 className='h-3 w-3 animate-spin motion-reduce:animate-none' />
               加载更多中...
             </span>
           ) : hasNextPage ? (
@@ -1642,339 +1795,366 @@ export function VirtualizedLogsTable({
         </div>
       ) : null}
       <div
-        tabIndex={isMobile ? undefined : 0}
-        role={isMobile ? undefined : 'region'}
-        aria-label={isMobile ? undefined : '请求日志表格'}
+        data-slot='logs-table-frame'
         className={cn(
-          !isMobile && `overflow-x-auto focus-visible:ring-inset ${FOCUS_RING}`,
-          isPlaceholderData &&
-            'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+          'flex flex-col',
+          isMobile
+            ? 'h-[min(65dvh,600px)] sm:h-[600px]'
+            : 'h-[calc(min(65dvh,600px)+2rem)] sm:h-[632px]',
+          bodyClassName
         )}
       >
-        <div
-          style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}
-          role={isMobile ? undefined : 'table'}
-          aria-rowcount={isMobile ? undefined : allLogs.length + 1}
-          aria-colcount={isMobile ? undefined : visibleCols.length}
-        >
-          {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
-          {isMobile ? null : (
-            <div
-              data-logs-header='' role='row'
-              className='sticky top-0 z-10 [scrollbar-gutter:stable] overflow-y-hidden border-b'
+        {showStickyPendingBanner ? (
+          <div
+            data-slot='live-pending-banner'
+            className='flex shrink-0 justify-center border-b border-border/50 py-1.5'
+          >
+            <Button
+              type='button'
+              variant='default'
+              size='sm'
+              className='shadow-md active:scale-[0.98] motion-reduce:active:scale-100'
+              onClick={onLiveFlush}
             >
-              <div className='logs-text-meta flex h-8 items-center font-medium tracking-wide'>
-                <HeadCell
-                  col='time'
-                  style={columnStyles.time}
-                  className='pr-1.5 pl-3'
-                  title={
-                    timeMode === 'relative'
-                      ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
-                      : '当前精确时刻，点击切换为相对时间'
-                  }
-                  isResizing={resizingCol === 'time'}
-                  onResizePointerDown={handleResizePointerDown}
-                  onResizeDoubleClick={handleResizeDoubleClick}
-                  onResizeKeyDown={handleResizeKeyDown}
+              <ArrowUp className='mr-1 h-4 w-4' aria-hidden='true' />
+              {pendingLogsLabel}
+            </Button>
+          </div>
+        ) : null}
+        <div
+          data-logs-focus-anchor=''
+          tabIndex={isMobile ? -1 : 0}
+          role={isMobile ? undefined : 'region'}
+          aria-label={isMobile ? undefined : '请求日志表格'}
+          className={cn(
+            'min-h-0 flex-1',
+            isMobile
+              ? 'flex flex-col'
+              : `overflow-x-auto overflow-y-hidden focus-visible:ring-inset ${FOCUS_RING}`,
+            isPlaceholderData &&
+              'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+          )}
+        >
+          <div
+            style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}
+            role={isMobile ? undefined : 'table'}
+            aria-rowcount={isMobile ? undefined : allLogs.length + 1}
+            aria-colcount={isMobile ? undefined : visibleCols.length}
+            className='flex h-full flex-col'
+          >
+            {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
+            {isMobile ? null : (
+              <div
+                data-logs-header=''
+                role='rowgroup'
+                className='sticky top-0 z-10 shrink-0 [scrollbar-gutter:stable] overflow-y-hidden border-b'
+              >
+                <div
+                  role='row'
+                  aria-rowindex={1}
+                  className='logs-text-meta flex h-8 items-center font-medium tracking-wide'
                 >
-                  <button
-                    type='button'
-                    onClick={toggleTimeMode}
+                  <HeadCell
+                    col='time'
+                    style={columnStyles.time}
+                    className='pr-1.5 pl-3'
                     title={
                       timeMode === 'relative'
                         ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
                         : '当前精确时刻，点击切换为相对时间'
                     }
-                    className='cursor-pointer hover:text-foreground'
-                  >
-                    {timeMode === 'absolute' ? '时刻' : '时间'}
-                  </button>
-                </HeadCell>
-                {isHidden('user') ? null : (
-                  <HeadCell
-                    col='user'
-                    style={columnStyles.user}
-                    isResizing={resizingCol === 'user'}
+                    isResizing={resizingCol === 'time'}
                     onResizePointerDown={handleResizePointerDown}
                     onResizeDoubleClick={handleResizeDoubleClick}
                     onResizeKeyDown={handleResizeKeyDown}
                   >
-                    用户
+                    <button
+                      type='button'
+                      onClick={toggleTimeMode}
+                      title={
+                        timeMode === 'relative'
+                          ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
+                          : '当前精确时刻，点击切换为相对时间'
+                      }
+                      className='cursor-pointer hover:text-foreground'
+                    >
+                      {timeMode === 'absolute' ? '时刻' : '时间'}
+                    </button>
                   </HeadCell>
-                )}
-                {isHidden('key') ? null : (
+                  {isHidden('user') ? null : (
+                    <HeadCell
+                      col='user'
+                      style={columnStyles.user}
+                      isResizing={resizingCol === 'user'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      用户
+                    </HeadCell>
+                  )}
+                  {isHidden('key') ? null : (
+                    <HeadCell
+                      col='key'
+                      style={columnStyles.key}
+                      isResizing={resizingCol === 'key'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      密钥
+                    </HeadCell>
+                  )}
+                  {isHidden('sessionId') ? null : (
+                    <HeadCell
+                      col='sessionId'
+                      style={columnStyles.sessionId}
+                      title='实际发往上游的会话 id'
+                      isResizing={resizingCol === 'sessionId'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      出站 Session
+                    </HeadCell>
+                  )}
+                  {isHidden('ip') ? null : (
+                    <HeadCell
+                      col='ip'
+                      style={columnStyles.ip}
+                      isResizing={resizingCol === 'ip'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      IP
+                    </HeadCell>
+                  )}
+                  {isHidden('provider') ? null : (
+                    <HeadCell
+                      col='provider'
+                      style={columnStyles.provider}
+                      isResizing={resizingCol === 'provider'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      虚拟机
+                    </HeadCell>
+                  )}
                   <HeadCell
-                    col='key'
-                    style={columnStyles.key}
-                    isResizing={resizingCol === 'key'}
+                    col='model'
+                    style={columnStyles.model}
+                    isResizing={resizingCol === 'model'}
                     onResizePointerDown={handleResizePointerDown}
                     onResizeDoubleClick={handleResizeDoubleClick}
                     onResizeKeyDown={handleResizeKeyDown}
                   >
-                    密钥
+                    计费模型
                   </HeadCell>
-                )}
-                {isHidden('sessionId') ? null : (
                   <HeadCell
-                    col='sessionId'
-                    style={columnStyles.sessionId}
-                    title='实际发往上游的会话 id'
-                    isResizing={resizingCol === 'sessionId'}
+                    col='endpoint'
+                    style={columnStyles.endpoint}
+                    title={ENDPOINT_COLUMN_HINT}
+                    isResizing={resizingCol === 'endpoint'}
                     onResizePointerDown={handleResizePointerDown}
                     onResizeDoubleClick={handleResizeDoubleClick}
                     onResizeKeyDown={handleResizeKeyDown}
                   >
-                    出站 Session
+                    <EndpointHeadLabel />
                   </HeadCell>
-                )}
-                {isHidden('ip') ? null : (
+                  {isHidden('reasoningEffort') ? null : (
+                    <HeadCell
+                      col='reasoningEffort'
+                      style={columnStyles.reasoningEffort}
+                      title='思考强度（传入与实际不一致时显示 传入/实际，含模型缺省）'
+                      isResizing={resizingCol === 'reasoningEffort'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      思考强度
+                    </HeadCell>
+                  )}
+                  {isHidden('tokens') ? null : (
+                    <HeadCell
+                      col='tokens'
+                      style={columnStyles.tokens}
+                      className='text-right'
+                      isResizing={resizingCol === 'tokens'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      Tokens
+                    </HeadCell>
+                  )}
+                  {isHidden('cache') ? null : (
+                    <HeadCell
+                      col='cache'
+                      style={columnStyles.cache}
+                      className='text-right'
+                      isResizing={resizingCol === 'cache'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      缓存
+                    </HeadCell>
+                  )}
+                  {isHidden('cost') ? null : (
+                    <HeadCell
+                      col='cost'
+                      style={columnStyles.cost}
+                      className='text-right'
+                      isResizing={resizingCol === 'cost'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      成本
+                    </HeadCell>
+                  )}
+                  {isHidden('performance') ? null : (
+                    <HeadCell
+                      col='performance'
+                      style={columnStyles.performance}
+                      className='text-right'
+                      isResizing={resizingCol === 'performance'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      性能
+                    </HeadCell>
+                  )}
                   <HeadCell
-                    col='ip'
-                    style={columnStyles.ip}
-                    isResizing={resizingCol === 'ip'}
+                    col='status'
+                    style={columnStyles.status}
+                    className='pr-3 pl-1.5'
+                    isResizing={resizingCol === 'status'}
                     onResizePointerDown={handleResizePointerDown}
                     onResizeDoubleClick={handleResizeDoubleClick}
                     onResizeKeyDown={handleResizeKeyDown}
                   >
-                    IP
+                    状态
                   </HeadCell>
-                )}
-                {isHidden('provider') ? null : (
-                  <HeadCell
-                    col='provider'
-                    style={columnStyles.provider}
-                    isResizing={resizingCol === 'provider'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    虚拟机
-                  </HeadCell>
-                )}
-                <HeadCell
-                  col='model'
-                  style={columnStyles.model}
-                  isResizing={resizingCol === 'model'}
-                  onResizePointerDown={handleResizePointerDown}
-                  onResizeDoubleClick={handleResizeDoubleClick}
-                  onResizeKeyDown={handleResizeKeyDown}
-                >
-                  计费模型
-                </HeadCell>
-                {isHidden('reasoningEffort') ? null : (
-                  <HeadCell
-                    col='reasoningEffort'
-                    style={columnStyles.reasoningEffort}
-                    title='思考强度（传入与实际不一致时显示 传入/实际，含模型缺省）'
-                    isResizing={resizingCol === 'reasoningEffort'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    思考强度
-                  </HeadCell>
-                )}
-                {isHidden('tokens') ? null : (
-                  <HeadCell
-                    col='tokens'
-                    style={columnStyles.tokens}
-                    className='text-right'
-                    isResizing={resizingCol === 'tokens'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    Tokens
-                  </HeadCell>
-                )}
-                {isHidden('cache') ? null : (
-                  <HeadCell
-                    col='cache'
-                    style={columnStyles.cache}
-                    className='text-right'
-                    isResizing={resizingCol === 'cache'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    缓存
-                  </HeadCell>
-                )}
-                {isHidden('cost') ? null : (
-                  <HeadCell
-                    col='cost'
-                    style={columnStyles.cost}
-                    className='text-right'
-                    isResizing={resizingCol === 'cost'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    成本
-                  </HeadCell>
-                )}
-                {isHidden('performance') ? null : (
-                  <HeadCell
-                    col='performance'
-                    style={columnStyles.performance}
-                    className='text-right'
-                    isResizing={resizingCol === 'performance'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    性能
-                  </HeadCell>
-                )}
-                <HeadCell
-                  col='status'
-                  style={columnStyles.status}
-                  className='pr-3 pl-1.5'
-                  isResizing={resizingCol === 'status'}
-                  onResizePointerDown={handleResizePointerDown}
-                  onResizeDoubleClick={handleResizeDoubleClick}
-                  onResizeKeyDown={handleResizeKeyDown}
-                >
-                  状态
-                </HeadCell>
+                </div>
               </div>
-            </div>
-          )}
-          <div
-            ref={scrollContainerCallbackRef}
-            className={cn(
-              isMobile
-                ? 'h-[min(65dvh,600px)] overflow-x-hidden overflow-y-auto overscroll-y-auto sm:h-[600px]'
-                : 'h-[min(65dvh,600px)] [scrollbar-gutter:stable] overflow-auto overscroll-y-auto sm:h-[600px]',
-              bodyClassName
             )}
-            onScroll={handleScroll}
-          >
-            {showStickyPendingBanner ? (
-              <div className='pointer-events-none sticky top-0 z-20 flex justify-center py-1.5'>
-                <Button
-                  type='button'
-                  variant='default'
-                  size='sm'
-                  className='pointer-events-auto shadow-md active:scale-[0.98] motion-reduce:active:scale-100'
-                  onClick={onLiveFlush}
-                >
-                  <ArrowUp className='mr-1 h-4 w-4' aria-hidden='true' />
-                  {pendingLogsLabel}
-                </Button>
-              </div>
-            ) : null}
             <div
-              style={{
-                height: `${rowVirtualizer.getTotalSize()}px`,
-                width: '100%',
-                position: 'relative',
-              }}
+              ref={scrollContainerCallbackRef}
+              className={cn(
+                'min-h-0 flex-1 scroll-pb-14 overscroll-y-auto',
+                isMobile
+                  ? 'overflow-x-hidden overflow-y-auto'
+                  : '[scrollbar-gutter:stable] overflow-auto'
+              )}
+              onScroll={handleTableScroll}
             >
-              {virtualItems.map((virtualRow) => {
-                const row = allLogs[virtualRow.index]
-                const style = {
-                  position: 'absolute',
-                  top: 0,
-                  left: 0,
+              <div
+                role={isMobile ? 'list' : 'rowgroup'}
+                aria-label={isMobile ? '请求日志列表' : undefined}
+                style={{
+                  height: `${rowVirtualizer.getTotalSize()}px`,
                   width: '100%',
-                  height: `${virtualRow.size}px`,
-                  transform: `translateY(${virtualRow.start}px)`,
-                } as const
-                if (!row) {
+                  position: 'relative',
+                }}
+              >
+                {virtualItems.map((virtualRow) => {
+                  const row = allLogs[virtualRow.index]
+                  const style = {
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    height: `${virtualRow.size}px`,
+                    transform: `translateY(${virtualRow.start}px)`,
+                  } as const
+                  if (!row) {
+                    return (
+                      <div
+                        key='loader'
+                        style={style}
+                        role={isMobile ? 'listitem' : 'row'}
+                        className='flex items-center justify-center'
+                      >
+                        <div role={isMobile ? undefined : 'cell'}>
+                          <Loader2 className='h-4 w-4 animate-spin text-muted-foreground motion-reduce:animate-none' />
+                        </div>
+                      </div>
+                    )
+                  }
+                  const rowKey = logRowKey(row) || `row-${virtualRow.index}`
+                  const inFlight = isInFlightLog(row)
+                  const committedFail = isCommittedFailure(
+                    row.statusCode,
+                    row.finalState
+                  )
+                  const isFatalError =
+                    !inFlight && row.statusCode != null && row.statusCode >= 500
+                  const isWarnError =
+                    !inFlight &&
+                    !isFatalError &&
+                    ((row.statusCode != null && row.statusCode >= 400) ||
+                      committedFail)
+                  const isNonBilling = isNonBillingEndpoint(row.endpoint)
                   return (
                     <div
-                      key='loader'
+                      key={rowKey}
                       style={style}
-                      className='flex items-center justify-center'
+                      role={isMobile ? 'listitem' : 'row'}
+                      aria-rowindex={
+                        isMobile ? undefined : virtualRow.index + 2
+                      }
+                      data-logs-row=''
+                      data-row-key={rowKey}
+                      data-row-even={
+                        virtualRow.index % 2 === 1 && !isNonBilling
+                          ? 'true'
+                          : undefined
+                      }
+                      data-in-flight={inFlight ? 'true' : undefined}
+                      data-error-row={
+                        isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
+                      }
+                      className={cn(
+                        'logs-text-body flex cursor-pointer items-center border-b outline-none focus-within:bg-accent/50',
+                        inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
+                        isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
+                        isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
+                        !inFlight &&
+                          !isFatalError &&
+                          !isWarnError &&
+                          isNonBilling &&
+                          'bg-muted/30 text-muted-foreground dark:bg-muted/15'
+                      )}
                     >
-                      <Loader2 className='h-4 w-4 animate-spin text-muted-foreground' />
+                      <div
+                        data-logs-row-inner=''
+                        className='flex h-full w-full items-center'
+                      >
+                        {isMobile ? (
+                          <MobileLogRow
+                            row={row}
+                            hidden={isHidden}
+                            timeMode={timeMode}
+                            onOpenDetail={onOpenDetail}
+                          />
+                        ) : (
+                          <LogRow
+                            row={row}
+                            hidden={isHidden}
+                            timeMode={timeMode}
+                            columnStyles={columnStyles}
+                            onOpenDetail={onOpenDetail}
+                          />
+                        )}
+                      </div>
                     </div>
                   )
-                }
-                const rowKey = logRowKey(row) || `row-${virtualRow.index}`
-                const inFlight = isInFlightLog(row)
-                const committedFail = isCommittedFailure(
-                  row.statusCode,
-                  row.finalState,
-                  row.via
-                )
-                const isFatalError =
-                  !inFlight && row.statusCode != null && row.statusCode >= 500
-                const isWarnError =
-                  !inFlight &&
-                  !isFatalError &&
-                  ((row.statusCode != null && row.statusCode >= 400) ||
-                    committedFail)
-                const isNonBilling = isNonBillingEndpoint(row.endpoint)
-                return (
-                  <div
-                    key={rowKey}
-                    style={style}
-                    role={isMobile ? 'listitem' : 'row'}
-                    tabIndex={0}
-                    data-logs-row=''
-                    data-row-key={rowKey}
-                    data-row-even={
-                      virtualRow.index % 2 === 1 && !isNonBilling
-                        ? 'true'
-                        : undefined
-                    }
-                    data-in-flight={inFlight ? 'true' : undefined}
-                    data-error-row={
-                      isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
-                    }
-                    className={cn(
-                      'logs-text-body flex cursor-pointer items-center border-b transition-colors outline-none',
-                      inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
-                      isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
-                      isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
-                      !inFlight &&
-                        !isFatalError &&
-                        !isWarnError &&
-                        isNonBilling &&
-                        'bg-muted/30 text-muted-foreground dark:bg-muted/15'
-                    )}
-                    onClick={(event) => {
-                      // Cells with their own action (copy, chain popover, redirect) keep it;
-                      // clicks bubbling from portaled popovers are outside the row DOM.
-                      const target = event.target as HTMLElement
-                      if (!event.currentTarget.contains(target)) return
-                      if (target.closest('button, a')) return
-                      onOpenDetail(row)
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.target !== event.currentTarget) return
-                      if (event.key !== 'Enter' && event.key !== ' ') return
-                      event.preventDefault()
-                      onOpenDetail(row)
-                    }}
-                  >
-                    <div
-                      data-logs-row-inner=''
-                      className='flex h-full w-full items-center'
-                    >
-                      {isMobile ? (
-                        <MobileLogRow
-                          row={row}
-                          hidden={isHidden}
-                          timeMode={timeMode}
-                          onOpenDetail={onOpenDetail}
-                        />
-                      ) : (
-                        <LogRow
-                          row={row}
-                          hidden={isHidden}
-                          timeMode={timeMode}
-                          columnStyles={columnStyles}
-                          onOpenDetail={onOpenDetail}
-                        />
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
+                })}
+              </div>
             </div>
           </div>
         </div>

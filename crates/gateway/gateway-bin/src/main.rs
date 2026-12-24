@@ -3,8 +3,8 @@ use gateway_bin::start_embedded_scheduler_uds_with_all_services;
 use gateway_bin::{
     ControlPlaneRuntime, DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter,
     GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, MUST_FINISH_WAIT,
-    NodeSupervisor, RouteOwnership, SpecReloadCoordinator, WiredGatewayRuntime,
-    build_gateway_router, cluster_ready, events,
+    RouteOwnership, SpecReloadCoordinator, WiredGatewayRuntime, build_gateway_router,
+    cluster_ready, events,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::SchedulerEngine;
@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -30,6 +32,13 @@ fn active_vm_id(project_root: &Path) -> Option<String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(code) = gateway_bin::cli_ops::maybe_run_from_args() {
         std::process::exit(code);
+    }
+
+    // There is no Node to fall back to: refuse before any port is bound, rather than serve
+    // something other than what the operator asked for.
+    if let Some(message) = gateway_bin::cli_ops::node_preflight::startup_refusal(std::env::vars()) {
+        eprintln!("{message}");
+        std::process::exit(gateway_bin::cli_ops::node_preflight::BLOCKED);
     }
 
     tracing_subscriber::fmt()
@@ -126,12 +135,7 @@ async fn run_gateway(
         }
     }
 
-    // 0. PostgreSQL schema migrations when no Node control plane runs them first (Node's
-    //    `database.mjs` applies them on boot). Before any store hydration, background job or
-    //    Node child, so an empty database is fully migrated before anything reads it.
-    if !route_ownership.needs_node() || route_ownership.any_control_plane_rust() {
-        run_schema_migrations(&cfg).await?;
-    }
+    run_schema_migrations(&cfg).await?;
 
     // 1. Wire concrete `gateway-{store,risk,proto,upstream}` runtime and background supervisors.
     let mut wired = match WiredGatewayRuntime::open_with_handover(
@@ -163,13 +167,12 @@ async fn run_gateway(
         .as_ref()
         .map(|w| w.background_task_names())
         .unwrap_or_default();
-    let (spec_registry, spec_reload) = match wired.as_ref() {
-        Some(w) => (Arc::clone(&w.spec_registry), w.spec_reload.clone()),
+    let spec_reload = match wired.as_ref() {
+        Some(w) => w.spec_reload.clone(),
         None => {
             let reg = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
             global_spec_registry().store_loaded((*reg.current()).clone());
-            let coord = SpecReloadCoordinator::new(Arc::clone(&reg), None, None);
-            (reg, coord)
+            SpecReloadCoordinator::new(reg, None, None)
         }
     };
 
@@ -184,7 +187,12 @@ async fn run_gateway(
 
     let restoring_flag = Arc::new(AtomicBool::new(false));
 
-    // 2. Start in-process `scheduler-daemon` UDS server before spawning hosted Node child.
+    // Activation can arrive as soon as standby reports readiness. Buffer only SIGUSR2:
+    // a delayed SIGUSR1 could demote the leader after rollback, and shutdown must stay immediate.
+    #[cfg(unix)]
+    let mut sigusr2 = signal(SignalKind::user_defined2())?;
+
+    // 2. Start in-process `scheduler-daemon` UDS server before the HTTP listener binds.
     #[cfg(unix)]
     let scheduler_host = start_embedded_scheduler_uds_with_all_services(
         Arc::clone(&engine),
@@ -200,40 +208,6 @@ async fn run_gateway(
     )
     .await
     .map_err(std::io::Error::other)?;
-
-    // A deployer can signal us as soon as it sees either readiness event,
-    // including standby-warm from a fast hosted child. Subscribe before spawning it.
-    #[cfg(unix)]
-    let (mut sigusr1, mut sigusr2, mut sighup, mut sigterm, mut sigint) = {
-        use tokio::signal::unix::{SignalKind, signal};
-        (
-            signal(SignalKind::user_defined1())?,
-            signal(SignalKind::user_defined2())?,
-            signal(SignalKind::hangup())?,
-            signal(SignalKind::terminate())?,
-            signal(SignalKind::interrupt())?,
-        )
-    };
-
-    // 3. Spawn hosted Node control-plane child on 127.0.0.1.
-    let spawn_node = cfg.manage_node && route_ownership.needs_node();
-    let node_supervisor = if spawn_node {
-        let (sup, mut events) =
-            NodeSupervisor::spawn_with_events(cfg.clone(), Some(Arc::clone(&spec_registry)));
-        if cfg.standby_start {
-            tokio::spawn(async move {
-                while let Ok(ev) = events.recv().await {
-                    if ev.name == "standby-warm" {
-                        println!("{}", ev.raw);
-                        break;
-                    }
-                }
-            });
-        }
-        Some(sup)
-    } else {
-        None
-    };
 
     // 3b. Mount in-process Rust control plane ONLY when at least one control-plane or `other`
     //     route group is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
@@ -340,7 +314,7 @@ async fn run_gateway(
         rewrite: false,
         standby: cfg.standby_start,
     }));
-    if cfg.standby_start && !spawn_node {
+    if cfg.standby_start {
         let cp_warm = control_plane.clone();
         tokio::spawn(async move {
             let t0 = Instant::now();
@@ -371,6 +345,11 @@ async fn run_gateway(
     // 5. PID 1 Blue-Green signal loop (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGTERM`, `SIGINT`).
     #[cfg(unix)]
     {
+        let mut sigusr1 = signal(SignalKind::user_defined1())?;
+        let mut sighup = signal(SignalKind::hangup())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+
         loop {
             tokio::select! {
                 _ = sigusr1.recv() => {
@@ -386,7 +365,6 @@ async fn run_gateway(
                     let cp_demote = control_plane.clone();
                     handover
                         .handle_sigusr1_bluegreen(
-                            node_supervisor.as_ref(),
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
@@ -408,8 +386,11 @@ async fn run_gateway(
                 }
                 _ = sigusr2.recv() => {
                     if handover.role() == GatewayRole::Standby {
-                        if let Some(w) = wired.as_ref() {
-                            w.sync_topology_now("sigusr2_pre_hydrate").await;
+                        if let Some(w) = wired.as_ref()
+                            && let Err(reason) = w.sync_topology_now("sigusr2_pre_hydrate").await
+                        {
+                            events::emit_stderr(&events::standby_activate_failed(reason));
+                            continue;
                         }
                     }
                     let handover_gone = Arc::clone(&handover);
@@ -449,14 +430,15 @@ async fn run_gateway(
                     };
                     let promoted = handover
                         .handle_sigusr2_bluegreen(
-                            node_supervisor.as_ref(),
                             Some(&engine),
                             scheduler_store.as_ref(),
                             &tasks,
                             on_peer_gone,
                             async move {
                                 if let Some(cp) = cp_promote {
-                                    cp.promote_to_leader().await;
+                                    cp.promote_to_leader().await
+                                } else {
+                                    Ok(())
                                 }
                             },
                         )
@@ -476,7 +458,6 @@ async fn run_gateway(
                     let cp_excl = control_plane.clone();
                     handover
                         .handle_sighup_bluegreen(
-                            node_supervisor.as_ref(),
                             deferred,
                             async move {
                                 match cp_recycle {
@@ -493,47 +474,89 @@ async fn run_gateway(
                         )
                         .await;
                 }
-                _ = sigterm.recv() => break,
-                _ = sigint.recv() => break,
+                _ = sigterm.recv() => {
+                    let _ = http_shutdown_tx.send(());
+                    handover.set_shutting_down(true);
+                    let drained = handover
+                        .wait_inflight_drain(handover.shutdown_drain_timeout())
+                        .await;
+                    info!(
+                        drained,
+                        remaining = handover.in_flight_count(),
+                        "gateway in-flight drain complete"
+                    );
+                    if let Some(cp) = control_plane.as_ref() {
+                        cp.shutdown().await;
+                    }
+                    if let Some(w) = wired.as_mut() {
+                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
+                    }
+                    handover
+                        .finalize_sigterm_with_persistence(
+                            log_sink.as_ref(),
+                            billing_auth.as_ref(),
+                            Some(&engine),
+                            scheduler_store.as_ref(),
+                            observability.as_ref(),
+                        )
+                        .await;
+                    break;
+                }
+                _ = sigint.recv() => {
+                    let _ = http_shutdown_tx.send(());
+                    handover.set_shutting_down(true);
+                    let drained = handover
+                        .wait_inflight_drain(handover.shutdown_drain_timeout())
+                        .await;
+                    info!(
+                        drained,
+                        remaining = handover.in_flight_count(),
+                        "gateway in-flight drain complete"
+                    );
+                    if let Some(cp) = control_plane.as_ref() {
+                        cp.shutdown().await;
+                    }
+                    if let Some(w) = wired.as_mut() {
+                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
+                    }
+                    handover
+                        .finalize_sigterm_with_persistence(
+                            log_sink.as_ref(),
+                            billing_auth.as_ref(),
+                            Some(&engine),
+                            scheduler_store.as_ref(),
+                            observability.as_ref(),
+                        )
+                        .await;
+                    break;
+                }
             }
         }
+        scheduler_host.shutdown().await;
     }
 
     #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
-
-    let _ = http_shutdown_tx.send(());
-    handover.set_shutting_down(true);
-    let drained = handover
-        .wait_inflight_drain(handover.shutdown_drain_timeout())
-        .await;
-    #[cfg(not(unix))]
-    let _ = drained;
-    #[cfg(unix)]
-    info!(
-        drained,
-        remaining = handover.in_flight_count(),
-        "gateway in-flight drain complete"
-    );
-    if let Some(cp) = control_plane.as_ref() {
-        cp.shutdown().await;
-    }
-    if let Some(w) = wired.as_mut() {
-        w.stop_background_jobs_graceful(Duration::from_secs(3))
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = http_shutdown_tx.send(());
+        handover.set_shutting_down(true);
+        let _ = handover
+            .wait_inflight_drain(handover.shutdown_drain_timeout())
+            .await;
+        if let Some(w) = wired.as_mut() {
+            w.stop_background_jobs_graceful(Duration::from_secs(3))
+                .await;
+        }
+        handover
+            .finalize_sigterm_with_persistence(
+                log_sink.as_ref(),
+                billing_auth.as_ref(),
+                Some(&engine),
+                scheduler_store.as_ref(),
+                observability.as_ref(),
+            )
             .await;
     }
-    handover
-        .finalize_sigterm_with_persistence(
-            node_supervisor,
-            log_sink.as_ref(),
-            billing_auth.as_ref(),
-            Some(&engine),
-            scheduler_store.as_ref(),
-            observability.as_ref(),
-        )
-        .await;
-    #[cfg(unix)]
-    scheduler_host.shutdown().await;
 
     let _ = server_handle.await;
     Ok(())

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Exercise real bootstrap commits in a private root filesystem, without systemd/network."""
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,17 +16,15 @@ UNIT = Path("/etc/systemd/system/vm2api-gemini-maintenance.service")
 FILES = (
     "scripts/gemini-maintenance.py",
     "scripts/gemini_host_apparmor.py",
+    "scripts/gemini_agy_patch.py",
     "deploy/gemini-maintenance.service.example",
     "scripts/gemini-host.py",
+    "config/capacity-defaults.json",
     "scripts/gemini_host_account.py",
     "scripts/gemini_host_inference.py",
     "scripts/gemini_host_native.py",
     "scripts/gemini-host-egress.sh",
     "scripts/fetch-default-gemini.py",
-    "scripts/fetch-artifact-grant.mjs",
-    "legacy/node/src/lib/gemini/artifact-grant.mjs",
-    "legacy/scripts/install-gemini-payload.mjs",
-    "legacy/node/src/lib/gemini/payload.mjs",
     "deploy/payload.json",
     "deploy/gemini-host.service.example",
 )
@@ -46,12 +43,6 @@ def main():
         directory.chmod(0o755)
         app = directory / "app"
         app.mkdir(mode=0o755)
-        (app / "bin").mkdir()
-        egress = b"offline fork-built egress"
-        (app / "bin/kin-egress").write_bytes(egress)
-        provenance = {"assets": [{"name": "kin-egress", "size": len(egress),
-                                  "digest": "sha256:" + hashlib.sha256(egress).hexdigest()}]}
-        (app / "build-provenance.json").write_text(json.dumps(provenance))
         for relative in FILES:
             target = app / relative
             target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -76,7 +67,6 @@ def main():
             + f"INSTALL_DIR={app}\n"
             + r"""
 getent() { return 0; }
-curl() { cp "$INSTALL_DIR/build-provenance.json" "${!#}"; }
 systemctl() {
   printf '%s\n' "$*" >> /opt/bootstrap-systemctl.log
   if [ "$1" = restart ] && [ -f /opt/bootstrap-restart-fail ]; then
@@ -127,9 +117,6 @@ prepare_gemini_maintenance v1.4.201 source
         assert configured["install_dir"] == str(app)
         bundle = Path(configured["bundle_dir"])
         assert bundle.is_relative_to(ROOT / "bundles")
-        pins = json.loads((bundle / "deploy/payload.json").read_bytes())["files"]
-        egress_pin, = (p for p in pins if p["asset"] == "kin-egress")
-        assert egress_pin["sha256"] == hashlib.sha256(egress).hexdigest()
         assert (
             DAEMON.read_bytes() == (REPO / "scripts/gemini-maintenance.py").read_bytes()
         )

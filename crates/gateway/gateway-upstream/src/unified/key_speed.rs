@@ -35,8 +35,10 @@ impl Support {
             for item in catalog["service_tiers"].as_array().into_iter().flatten() {
                 match item["id"].as_str() {
                     Some("priority" | "fast") => support.fast = true,
-                    // 6.2 Astra Ultrafast is SIWC-only. SIWC dispatch lives in Node.
-                    Some("ultrafast") if model != "gpt-6.2-astra" => support.ultra = true,
+                    // Only the SIWC catalog can establish Astra Ultrafast support.
+                    Some("ultrafast") if model != "gpt-6.2-astra" || row["siwc"] == true => {
+                        support.ultra = true
+                    }
                     _ => {}
                 }
             }

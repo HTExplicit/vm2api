@@ -13,11 +13,34 @@ function sourceLabel(source?: string | null): string | null {
       return '被动流量检测'
     case 'audio_probe':
       return '音频探针'
+    case 'audio_question':
+      return '音频与答题'
     case 'manual_recover':
       return '手动恢复'
     default:
       return source || null
   }
+}
+
+/** 「模型降级」列的一行原因：对调度的影响、怎么测出来的、上游回了什么。没有异常返回 null。 */
+export function degradationReason(
+  deg: OpenAiDegradationState | null | undefined
+): string | null {
+  const key = degradationKey(deg ?? null)
+  if (!deg || key === 'normal') return null
+  if (key === 'unknown') {
+    return deg.last_error ? `检测未完成：${deg.last_error}` : null
+  }
+  if (key === 'restricted' && deg.consecutive_degraded === 0) {
+    return RESTRICTED_CLEARED_TEXT
+  }
+  return [
+    key === 'restricted' ? '常规密钥暂停调度' : '仍在接单',
+    sourceLabel(deg.detection_source),
+    deg.last_probe_detail,
+  ]
+    .filter(Boolean)
+    .join(' · ')
 }
 
 /** /vm 徽章 tooltip：状态、降智信号 x/阈值、受限与生图可用、下次定时检测。 */
@@ -30,11 +53,7 @@ export function degradationTooltip(
   const threshold = deg.degraded_threshold
   const key = degradationKey(deg)
   if (key === 'normal') {
-    lines.push(
-      deg.detection_source === 'passive'
-        ? '正常（normal）：被动流量指纹正常'
-        : '正常（normal）：音频探针通过'
-    )
+    lines.push('正常（normal）')
   } else if (key === 'unknown') {
     lines.push(`${DEGRADATION_LABEL.unknown}（unknown）：尚未完成有效降级探测`)
   } else if (key === 'degraded') {
@@ -52,7 +71,7 @@ export function degradationTooltip(
   }
   if (deg.restricted) {
     if (deg.consecutive_degraded === 0) lines.push(RESTRICTED_CLEARED_TEXT)
-    lines.push('常规密钥不调度；定时检测测到正常后自动解除，也可手动恢复')
+    lines.push('常规密钥暂停调度，同轮通过音频和答题后自动解除，也可手动恢复')
     lines.push(
       deg.image_key_available === true ? '生图专属密钥仍可用' : '生图可用性未知'
     )

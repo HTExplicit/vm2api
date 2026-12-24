@@ -89,7 +89,7 @@ pub fn max_request_bytes(routing: Js<'_>, fallback_bytes: f64) -> f64 {
     if !mib.is_finite() || mib <= 0.0 {
         return fallback_bytes;
     }
-    128f64.min(8f64.max(math_round(mib))) * 1024.0 * 1024.0
+    160f64.min(8f64.max(math_round(mib))) * 1024.0 * 1024.0
 }
 
 /// core/config.mjs:87 `inboundBodyLimit(routing, ceilingBytes)`.

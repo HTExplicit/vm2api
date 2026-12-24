@@ -406,7 +406,9 @@ const VIRTUAL_POOL_IDS: [&str; 5] = [
 ];
 
 fn pool_config(routing: &Value) -> (Value, Value, f64) {
-    let pool = vm2_core::routing::normalize::normalize_pool_routing(routing.get("pool"));
+    let pool = vm2_core::routing::normalize::normalize_pool_routing(
+        vm2_core::routing::vendors::scheduler(routing, "anthropic"),
+    );
     let strategy = pool.get("strategy").cloned().unwrap_or(json!("balanced"));
     let fable =
         to_number(nn(routing.pointer("/concurrency/fable_max_per_account")).unwrap_or(&json!(4)));
@@ -511,11 +513,8 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     let sessions = live_seat_sessions(node);
     let in_flight = num0(node.get("in_flight"));
     let used = match nn(node.get("active_sessions")) {
-        _ if default_main_pool == "openai"
-            && nn(node.get("online_sessions")).is_some()
-            && nn(node.get("held_sessions")).is_some() =>
-        {
-            num0(node.get("online_sessions")) + num0(node.get("held_sessions"))
+        _ if default_main_pool == "openai" && nn(node.get("online_sessions")).is_some() => {
+            num0(node.get("online_sessions"))
         }
         Some(v) => num0(Some(v)),
         None => sessions.len() as f64,
@@ -566,7 +565,13 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
     }
-    for field in ["online_sessions", "held_sessions"] {
+    for field in [
+        "online_sessions",
+        "held_sessions",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
         if let Some(value) = node.get(field) {
             s.insert(field.into(), value.clone());
         }
@@ -644,7 +649,13 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
     }
-    for field in ["online_sessions", "held_sessions"] {
+    for field in [
+        "online_sessions",
+        "held_sessions",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
         if let Some(value) = node.get(field) {
             s.insert(field.into(), value.clone());
         }
@@ -997,6 +1008,9 @@ impl vm2_panel::p10::SchedulerView for ProcessSchedulerView {
 
 // ------------------------------------------------------------------------------ pool live
 
+/// How long the pools build waits for the Gemini host's environment list.
+const GEMINI_LIST_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 /// The pool views' live context (`assembleLiveContext`).
 pub struct ProcessPoolLive {
     pub engine: Arc<SchedulerEngine>,
@@ -1049,12 +1063,16 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
             }
         }
         let host = self.gemini_host.clone();
+        // Node reads the in-memory scheduler list here; the host round-trip is bounded so a busy
+        // Gemini host cannot hold the pools build (and its blocking thread) past the wait. On a
+        // timeout the previous list is kept, however old.
         let fetched = match tokio::runtime::Handle::try_current() {
             Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| {
                     h.block_on(async move {
-                        host.call("list", json!({}))
+                        tokio::time::timeout(GEMINI_LIST_WAIT, host.call("list", json!({})))
                             .await
+                            .ok()?
                             .ok()
                             .and_then(|v| v.get("environments").and_then(Value::as_array).cloned())
                     })
@@ -1127,7 +1145,7 @@ pub async fn live_credentials(
         Box::pin(async move {
             let id = vm.get("id").map(to_js_string).unwrap_or_default();
             let home = root.join("vms").join(&id).join("cli-home");
-            let file = tokio::task::spawn_blocking(move || {
+            let file = vm2_panel::swr::spawn_blocking_load(move || {
                 vm2_oauth::credfile::read_slot_credential_identity(&home)
             })
             .await
@@ -1293,15 +1311,19 @@ impl LiveListInputs {
             if !want_runtime {
                 return (None, timed(t));
             }
-            let m = self.store.account_runtime().list().await.ok().map(|rows| {
-                let mut m = HashMap::new();
-                for r in rows {
-                    if let (Some(id), Ok(v)) = (r.account_id.clone(), serde_json::to_value(&r)) {
-                        m.insert(id, v);
-                    }
+            let m = match self.store.account_runtime().list().await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| {
+                        let id = row.account_id.clone()?;
+                        Some((id, serde_json::to_value(row).ok()?))
+                    })
+                    .collect::<Option<HashMap<_, _>>>(),
+                Err(_) => {
+                    tracing::warn!("[panel] account_runtime list failed, snapshot is incomplete");
+                    None
                 }
-                m
-            });
+            };
             (m, timed(t))
         };
         let want_identities = i.slot_identities.is_none();
@@ -1414,7 +1436,8 @@ impl LiveListInputs {
             ));
         }
         i.phase_ms.push(("sched", sched_ms));
-        if runtime.is_some() {
+        if want_runtime {
+            i.runtime_unavailable = runtime.is_none();
             i.runtime_by_id = runtime;
         }
         i.phase_ms.push(("runtime", runtime_ms));
@@ -1445,44 +1468,61 @@ impl LiveListInputs {
 }
 
 impl ProcessDashboardFacts {
-    async fn pool_snapshot_async(&self) -> Option<Value> {
-        let vms = self.slots.list_views().await;
+    /// The pool rows + config for the views: one bounded read of `ProxyService.ctl` (the prober
+    /// and exit writes hold it across their PostgreSQL save), the previous copy when it stays busy.
+    /// The 1000+ public views are built from the copy off the lock, on a blocking thread: building
+    /// them under the lock made every `/vms` build, probe and Gemini inventory queue behind each
+    /// other (`pool=` 1.1-17.8 s in the 2.0.233 cutover).
+    async fn pool_rows(&self) -> Arc<vm2_panel::handlers::proxies::PoolRowsCopy> {
+        self.proxies
+            .pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT)
+            .await
+    }
+
+    pub(crate) async fn pool_snapshot_async(&self) -> Option<Value> {
+        let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        let ctl = self.proxies.ctl.lock().await;
-        let anthropic = |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
-        let input = vm2_panel::handlers::proxy_view::SnapshotInput {
-            rows: ctl.pool.rows(),
-            config: &ctl.pool.config,
-            facts: vm2_panel::handlers::proxy_view::SlotFacts {
-                vms: &vms,
-                nodes: &nodes,
-            },
-            probing: false,
-            anthropic: &anthropic,
-        };
-        Some(Value::Object(
-            vm2_panel::handlers::proxy_view::pool_snapshot(&input),
-        ))
+        vm2_panel::swr::spawn_blocking_load(move || {
+            let anthropic =
+                |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
+            let input = vm2_panel::handlers::proxy_view::SnapshotInput {
+                rows: &pool.rows,
+                config: &pool.config,
+                facts: vm2_panel::handlers::proxy_view::SlotFacts {
+                    vms: &vms,
+                    nodes: &nodes,
+                },
+                probing: false,
+                anthropic: &anthropic,
+            };
+            Value::Object(vm2_panel::handlers::proxy_view::pool_snapshot(&input))
+        })
+        .await
+        .ok()
     }
 
     async fn proxy_snapshot_async(&self) -> Option<Value> {
-        let vms = self.slots.list_views().await;
+        let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        let ctl = self.proxies.ctl.lock().await;
-        let anthropic = |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
-        let input = vm2_panel::handlers::proxy_view::SnapshotInput {
-            rows: ctl.pool.rows(),
-            config: &ctl.pool.config,
-            facts: vm2_panel::handlers::proxy_view::SlotFacts {
-                vms: &vms,
-                nodes: &nodes,
-            },
-            probing: false,
-            anthropic: &anthropic,
-        };
-        Some(Value::Object(
-            vm2_panel::handlers::proxy_view::panel_snapshot(&input, "admin", None),
-        ))
+        vm2_panel::swr::spawn_blocking_load(move || {
+            let anthropic =
+                |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
+            let input = vm2_panel::handlers::proxy_view::SnapshotInput {
+                rows: &pool.rows,
+                config: &pool.config,
+                facts: vm2_panel::handlers::proxy_view::SlotFacts {
+                    vms: &vms,
+                    nodes: &nodes,
+                },
+                probing: false,
+                anthropic: &anthropic,
+            };
+            Value::Object(vm2_panel::handlers::proxy_view::panel_snapshot(
+                &input, "admin", None,
+            ))
+        })
+        .await
+        .ok()
     }
 }
 
@@ -1538,10 +1578,35 @@ fn round1(x: f64) -> f64 {
     vm2_store::jscompat_local::math_round(x * 10.0) / 10.0
 }
 
+pub(super) fn host_cpu_stats(load1: f64) -> (f64, f64) {
+    // /proc/loadavg covers the host, while available_parallelism respects the gateway's CPU quota.
+    #[cfg(unix)]
+    // SAFETY: sysconf takes a valid selector and no pointers.
+    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    #[cfg(not(unix))]
+    let online = -1;
+    cpu_stats_for_load(load1, online, || {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    })
+}
+
+fn cpu_stats_for_load(
+    load1: f64,
+    online: libc::c_long,
+    fallback: impl FnOnce() -> usize,
+) -> (f64, f64) {
+    let cpus = if online > 0 {
+        online as f64
+    } else {
+        fallback() as f64
+    };
+    let cpu_pct = round1((load1 / cpus * 100.0).clamp(0.0, 100.0));
+    (cpus, cpu_pct)
+}
+
 pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPressure>) -> Value {
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from) as f64;
     let [l1, l5, l15] = loadavg();
-    let cpu_pct = round1((l1 / cpus * 100.0).clamp(0.0, 100.0));
+    let (cpus, cpu_pct) = host_cpu_stats(l1);
     let (total, avail) = meminfo().unwrap_or((0.0, 0.0));
     let used = (total - avail).max(0.0);
     let pct = if total > 0.0 {
@@ -1598,14 +1663,29 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
         _active: Option<&str>,
         bypass: bool,
     ) -> Vec<Value> {
-        let records = self.slot_data.records().await;
+        self.vm_snapshot(listed, _active, bypass).await.0
+    }
+
+    async fn vm_snapshot(
+        &self,
+        listed: Vec<Value>,
+        _active: Option<&str>,
+        bypass: bool,
+    ) -> (Vec<Value>, bool) {
+        let (records, complete) = self.slot_data.records_snapshot().await;
         let inputs = self.slot_data.inputs(&records, bypass).await;
         let now = now_ms();
         let by_id: HashMap<String, &Value> = records
             .iter()
             .filter_map(|r| r.get("id").map(|id| (to_js_string(id), r)))
             .collect();
-        listed
+        let complete = complete
+            && !inputs.runtime_unavailable
+            && by_id.len() == listed.len()
+            && listed
+                .iter()
+                .all(|s| s["id"].as_str().is_some_and(|id| by_id.contains_key(id)));
+        let views = listed
             .into_iter()
             .map(|s| {
                 let id = s.get("id").map(to_js_string).unwrap_or_default();
@@ -1619,7 +1699,8 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
                 };
                 vm2_panel::handlers::slots::view::enrich_vm(&summary, &inputs, "admin", now)
             })
-            .collect()
+            .collect();
+        (views, complete)
     }
 
     fn host_stats(&self) -> Value {
@@ -1709,6 +1790,13 @@ impl vm2_panel::p10::OauthWorker for ProcessOauthWorker {
         };
         vm2_panel::handlers::slots::credw::refresh::refresh_slot_for_admin(&cx, vm_id, &vm).await
     }
+}
+
+#[test]
+fn host_cpu_load_prefers_online_cpus_over_process_parallelism() {
+    let parallelism = || 2;
+    assert_eq!(cpu_stats_for_load(1.64, 8, parallelism), (8.0, 20.5));
+    assert_eq!(cpu_stats_for_load(1.64, -1, parallelism), (2.0, 82.0));
 }
 
 #[cfg(test)]

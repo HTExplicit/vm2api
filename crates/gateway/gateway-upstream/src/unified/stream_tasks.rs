@@ -13,13 +13,13 @@ use super::{
     GeminiLineageInflightGuard, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiToolContinuationEntry, GeminiToolContinuationStore, GeminiTurnLogAction,
     GenericStreamMaskState, HeaderMap, Instant, KeepaliveTarget, LeaseGuard, LogSink,
-    ParsedInbound, PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore,
-    PriceCatalog, ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome,
-    ResolvedRequestLog, RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode,
-    SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective,
-    TargetChannel, ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream,
-    UnifiedRequestContext, UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder,
-    Value, VmRuntimeRecord, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog,
+    ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome, ResolvedRequestLog,
+    RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode, SseRedactionRestorer,
+    SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective, TargetChannel,
+    ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream, UnifiedRequestContext,
+    UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
+    advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, clear_gemini_continuation_ids,
     collect_response_custom_call_ids, collect_response_namespaced_tools,
     committed_stream_log_outcome, encode_stream_events, enqueue_client_cancelled_usage_log,
@@ -30,6 +30,7 @@ use super::{
 };
 
 pub(super) struct RawSseStreamTaskArgs {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) inflight_guard: UnifiedInflightGuard,
     pub(super) log_engine: Arc<SchedulerEngine>,
@@ -78,7 +79,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) risk_platform: Option<&'static str>,
     pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
     pub(super) risk_principal: RiskPrincipal,
-    pub(super) inbound_clone: Arc<ParsedInbound>,
+    pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) resume_session_key_clone: Option<String>,
     pub(super) slot_id_str: String,
     pub(super) outbound_epoch_str: String,
@@ -96,6 +97,7 @@ pub(super) struct RawSseStreamTaskArgs {
 
 pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     let RawSseStreamTaskArgs {
+        history,
         stream_inflight,
         inflight_guard,
         log_engine,
@@ -143,7 +145,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         risk_platform,
         pre_dispatch,
         risk_principal,
-        inbound_clone,
+        inbound_json,
         resume_session_key_clone,
         slot_id_str,
         outbound_epoch_str,
@@ -231,7 +233,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                             Some(CancelledUsageBilling {
                                 auth_store: &auth_store,
                                 price_catalog: &price_catalog,
-                                inbound_json: inbound_clone.raw_json(),
+                                inbound_json: inbound_json.as_deref(),
                                 target_channel,
                                 observed_usage: Some(&telemetry.observed_usage),
                                 extra_billing: Some(&telemetry.observed_extra_billing),
@@ -280,7 +282,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                     Some(CancelledUsageBilling {
                         auth_store: &auth_store,
                         price_catalog: &price_catalog,
-                        inbound_json: inbound_clone.raw_json(),
+                        inbound_json: inbound_json.as_deref(),
                         target_channel,
                         observed_usage: Some(&telemetry.observed_usage),
                         extra_billing: Some(&telemetry.observed_extra_billing),
@@ -347,7 +349,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                         Some(CancelledUsageBilling {
                             auth_store: &auth_store,
                             price_catalog: &price_catalog,
-                            inbound_json: inbound_clone.raw_json(),
+                            inbound_json: inbound_json.as_deref(),
                             target_channel,
                             observed_usage: Some(&telemetry.observed_usage),
                             extra_billing: Some(&telemetry.observed_extra_billing),
@@ -420,6 +422,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     {
         read.finish(usage);
     }
+    let raw_history_usage = usage;
     if let Some(ref hide_cfg) = raw_persona_hide {
         apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
     }
@@ -448,7 +451,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         {
             let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
-            let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);
+            let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
             let _ = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
@@ -497,6 +500,11 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         }
         // Report per-hop TTFT to scheduler quality stats so queue wait and earlier retries do not
         // penalize the node that served the stream.
+        if outcome.as_ref().is_some_and(|o| o.terminal_verified)
+            && let Some(ticket) = history
+        {
+            ticket.commit(raw_history_usage);
+        }
         let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
 
@@ -577,7 +585,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         &price_catalog,
         observability.as_ref(),
         &ctx_clone,
-        inbound_clone.raw_json(),
+        inbound_json.as_deref(),
         &req_model_str,
         &up_model_str,
         &slot_id_str,
@@ -624,6 +632,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
 }
 
 pub(super) struct DecodedStreamTaskArgs {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) up_stream: UnifiedRawStream,
     pub(super) inflight_guard: UnifiedInflightGuard,
@@ -694,7 +703,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) risk_platform: Option<&'static str>,
     pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
     pub(super) risk_principal: RiskPrincipal,
-    pub(super) inbound_clone: Arc<ParsedInbound>,
+    pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) resume_session_key_clone: Option<String>,
     pub(super) slot_id_str: String,
@@ -1003,6 +1012,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
 
 pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let DecodedStreamTaskArgs {
+        history,
         stream_inflight,
         up_stream,
         inflight_guard,
@@ -1072,7 +1082,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         risk_platform,
         pre_dispatch,
         risk_principal,
-        inbound_clone,
+        inbound_json,
         quota_hdrs,
         resume_session_key_clone,
         slot_id_str,
@@ -1142,7 +1152,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             Some(CancelledUsageBilling {
                 auth_store: &auth_store,
                 price_catalog: &price_catalog,
-                inbound_json: inbound_clone.raw_json(),
+                inbound_json: inbound_json.as_deref(),
                 target_channel,
                 observed_usage: Some(observed_usage),
                 extra_billing: Some(observed_extra),
@@ -1224,6 +1234,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             tap.push_bytes(&frozen);
         }
         if tx.send(frozen).await.is_err() {
+            // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             if !stream_already_eof && !limiter_triggered {
                 drain_codex_on_cancel(
                     CodexCancelDrainCtx {
@@ -1265,7 +1277,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     &stream_continuation_call_ids,
                 );
             }
-            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let cancel_up_tier = decoder
                 .responses_tier()
                 .or_else(|| decoder.upstream_service_tier())
@@ -1329,6 +1340,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 DecodedReadSignal::ClientCancelled | DecodedReadSignal::DownstreamClosed => {
                     let forward_to_downstream =
                         matches!(signal, DecodedReadSignal::ClientCancelled);
+                    // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                     drain_codex_on_cancel(
                         CodexCancelDrainCtx {
                             up_stream: &mut up_stream,
@@ -1368,7 +1381,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             &stream_continuation_call_ids,
                         );
                     }
-                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                     let cancel_up_tier = decoder
                         .responses_tier()
                         .or_else(|| decoder.upstream_service_tier())
@@ -1410,6 +1422,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             {
                                 truncated = true;
                                 break;
+                            }
+                            // A search may publish its second billable step after thinking has
+                            // started. Keep pending cross-frame matches and replace the estimate.
+                            if ev_name.as_deref() == Some("kin_prompt_mask")
+                                && let Some((hide, mask)) =
+                                    super::response_stream::kernel_prompt_audit(&decoder)
+                            {
+                                mask_state.hide_cfg = hide.cloned();
+                                mask_state.mask_cfg = mask.cloned();
                             }
                         }
                     } else if decoder.is_gemini() {
@@ -1485,6 +1506,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             tap.push_bytes(&frozen);
                         }
                         if tx.send(frozen).await.is_err() {
+                            // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             if !truncated && !limiter_triggered {
                                 drain_codex_on_cancel(
                                     CodexCancelDrainCtx {
@@ -1527,7 +1550,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                     &stream_continuation_call_ids,
                                 );
                             }
-                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             let mut cancel_usage = mask_state.raw_usage;
                             if limiter_triggered && usage.output_tokens.is_some() {
                                 cancel_usage.output_tokens = usage.output_tokens;
@@ -1717,6 +1739,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     {
         read.finish(mask_state.raw_usage);
     }
+    let raw_history_usage = mask_state.raw_usage;
     let mut billed_usage = mask_state.into_billed_usage();
     if limiter_triggered && usage.output_tokens.is_some() {
         billed_usage.output_tokens = usage.output_tokens;
@@ -1809,7 +1832,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         {
             let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
-            let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);
+            let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
             let _ = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
@@ -1832,17 +1855,14 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        // A late 401/403 still carries account or proxy evidence, even though
-        // downstream output has committed and the turn cannot be replayed.
-        let failure = if let Some(error) = stream_error.filter(|error| {
-            target_channel == TargetChannel::GeminiCrag && matches!(error.status, 401 | 403)
-        }) {
-            super::PendingAttemptFailure::from_gemini_canonical(
-                error,
-                quota_hdrs,
+        let failure = if is_committed_gemini_stream_channel(target_channel) {
+            classify_committed_gemini_stream_failure(
+                stream_error,
                 decoder.gemini_last_error_json(),
+                transport_error,
+                quota_hdrs,
+                exit_id,
             )
-            .to_failure_report(exit_id)
         } else {
             let mut report = decoded_stream_failure(
                 is_codex_responses_stream(
@@ -1857,7 +1877,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             report.exit_id = exit_id;
             report
         };
-        let _ = lease_guard.release_failure(ReleaseOutcome::Error, failure, None);
+        let outcome = if failure.error_class == ErrorClass::Timeout {
+            ReleaseOutcome::Timeout
+        } else {
+            ReleaseOutcome::Error
+        };
+        let _ = lease_guard.release_failure(outcome, failure, None);
     } else {
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),
@@ -1870,6 +1895,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 &outbound_epoch_str,
                 mid,
             );
+        }
+        if !limiter_triggered && let Some(ticket) = history {
+            ticket.commit(raw_history_usage);
         }
         let _ = lease_guard.release_ok(
             release_ttft_from_first_token(hop_first_token_ms),
@@ -1952,7 +1980,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 &price_catalog,
                 observability.as_ref(),
                 &ctx_clone,
-                inbound_clone.raw_json(),
+                inbound_json.as_deref(),
                 &req_model_str,
                 &up_model_str,
                 &slot_id_str,
@@ -2041,6 +2069,40 @@ fn is_codex_responses_stream(
             .get(http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(gateway_proto::should_use_codex_responses_keepalive)
+}
+
+fn is_committed_gemini_stream_channel(channel: TargetChannel) -> bool {
+    matches!(
+        channel,
+        TargetChannel::GeminiCrag
+            | TargetChannel::GoogleAiPlan
+            | TargetChannel::ApiDirect(super::WireProtocol::Gemini)
+    )
+}
+
+fn classify_committed_gemini_stream_failure(
+    stream_error: Option<gateway_ir::CanonicalStreamError>,
+    last_error_json: Option<&str>,
+    transport: Option<crate::error::UpstreamTransportKind>,
+    quota_headers: Option<QuotaHeaders>,
+    exit_id: Option<String>,
+) -> FailureReport {
+    match stream_error {
+        Some(error) if error.code.as_str() != "truncated_stream" => {
+            super::PendingAttemptFailure::from_gemini_canonical(
+                error,
+                quota_headers,
+                last_error_json,
+            )
+            .to_failure_report(exit_id)
+        }
+        _ => {
+            let mut report = decoded_stream_failure(true, transport, None);
+            report.quota_headers = quota_headers;
+            report.exit_id = exit_id;
+            report
+        }
+    }
 }
 
 // A committed Codex stream can end without a terminal frame. A lost stream
@@ -2181,6 +2243,146 @@ mod decoded_failure_tests {
             assert_eq!(report.retry_after_sec, None);
         }
         assert_eq!(decoded_stream_failure(false, None, None).http_status, 502);
+    }
+
+    #[test]
+    fn committed_gemini_stream_errors_and_truncations_avoid_spurious_502_bans() {
+        let late_503 = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("UNAVAILABLE"),
+                message: "The service is currently unavailable.".to_owned(),
+                status: 503,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }),
+            Some(
+                r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"The service is currently unavailable."}}"#,
+            ),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_503.error_class, ErrorClass::Overloaded529);
+        assert_eq!(late_503.http_status, 503);
+
+        let late_403 = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("PERMISSION_DENIED"),
+                message: "Verify your account to continue.".to_owned(),
+                status: 403,
+                retryable: false,
+                is_context_length_exceeded: false,
+            }),
+            Some(
+                r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account to continue.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validationUrl":"https://accounts.google.com/signin/continue?sarp=1"}}]}}"#,
+            ),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_403.error_class, ErrorClass::AuthError);
+        assert_eq!(
+            late_403.error_signature.as_deref(),
+            Some("gemini_account_verification_required")
+        );
+        assert_eq!(
+            late_403.action_url.as_deref(),
+            Some("https://accounts.google.com/signin/continue?sarp=1")
+        );
+
+        let late_401 = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("UNAUTHENTICATED"),
+                message: "Request had invalid authentication credentials.".to_owned(),
+                status: 401,
+                retryable: false,
+                is_context_length_exceeded: false,
+            }),
+            Some(
+                r#"{"error":{"code":401,"status":"UNAUTHENTICATED","message":"Request had invalid authentication credentials."}}"#,
+            ),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_401.error_class, ErrorClass::AuthError);
+        assert_eq!(
+            late_401.error_signature.as_deref(),
+            Some("gemini_auth_failed")
+        );
+
+        let idle_timeout =
+            classify_committed_gemini_stream_failure(None, None, Some(IdleTimeout), None, None);
+        assert_eq!(idle_timeout.error_class, ErrorClass::Timeout);
+
+        let reset =
+            classify_committed_gemini_stream_failure(None, None, Some(StreamReset), None, None);
+        assert_eq!(reset.error_class, ErrorClass::Transport);
+        assert_eq!(reset.retry_after_sec, Some(0));
+
+        let clean_eof = classify_committed_gemini_stream_failure(None, None, None, None, None);
+        assert_eq!(clean_eof.error_class, ErrorClass::RequestProtocol);
+
+        for channel in [
+            TargetChannel::GeminiCrag,
+            TargetChannel::ApiDirect(super::super::WireProtocol::Gemini),
+            TargetChannel::GoogleAiPlan,
+        ] {
+            assert!(is_committed_gemini_stream_channel(channel));
+        }
+        assert!(!is_committed_gemini_stream_channel(
+            TargetChannel::CcNativeCrag
+        ));
+
+        let truncated_stream_err = gateway_ir::CanonicalStreamError {
+            code: CompactString::const_new("truncated_stream"),
+            message: "Google stream ended before interaction.completed".to_owned(),
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        };
+        let trunc_clean = classify_committed_gemini_stream_failure(
+            Some(truncated_stream_err.clone()),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(trunc_clean.error_class, ErrorClass::RequestProtocol);
+
+        let trunc_idle = classify_committed_gemini_stream_failure(
+            Some(truncated_stream_err.clone()),
+            None,
+            Some(IdleTimeout),
+            None,
+            None,
+        );
+        assert_eq!(trunc_idle.error_class, ErrorClass::Timeout);
+
+        let trunc_reset = classify_committed_gemini_stream_failure(
+            Some(truncated_stream_err),
+            None,
+            Some(StreamReset),
+            None,
+            None,
+        );
+        assert_eq!(trunc_reset.error_class, ErrorClass::Transport);
+        assert_eq!(trunc_reset.retry_after_sec, Some(0));
+
+        let late_502_generic = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("internal_error"),
+                message: "Unexpected backend failure".to_owned(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_502_generic.error_class, ErrorClass::Server5xx);
     }
 }
 

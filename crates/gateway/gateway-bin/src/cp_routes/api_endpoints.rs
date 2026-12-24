@@ -156,16 +156,12 @@ fn normalize_kind(kind: Option<&str>, base_url: &str) -> &'static str {
     "custom"
 }
 
-fn normalize_protocol(protocol: Option<&str>, kind: &str) -> &'static str {
-    match kind {
-        "claude" => "anthropic",
-        "openai" => "openai",
-        "gemini" => "gemini",
-        _ => match protocol.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-            "openai" => "openai",
-            "gemini" | "google" => "gemini",
-            _ => "anthropic",
-        },
+fn custom_protocol(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "anthropic" | "claude" => Some("anthropic"),
+        "openai" => Some("openai"),
+        "gemini" | "google" => Some("gemini"),
+        _ => None,
     }
 }
 
@@ -184,12 +180,16 @@ fn resolve_preset(
 ) -> ResolvedPreset {
     let base_raw = base_url.unwrap_or("");
     let k = normalize_kind(kind, base_raw);
-    let proto = normalize_protocol(protocol, k);
-    let (resolved_url, default_label) = match k {
-        "claude" => (CLAUDE_OFFICIAL_URL.to_owned(), "Claude 官方"),
-        "openai" => (OPENAI_OFFICIAL_URL.to_owned(), "OpenAI 官方"),
-        "gemini" => (GEMINI_OFFICIAL_URL.to_owned(), "Gemini 官方"),
-        _ => (trim_base_url(base_raw), "api"),
+    let (resolved_url, default_label, proto) = match k {
+        "claude" => (CLAUDE_OFFICIAL_URL.to_owned(), "Claude 官方", "anthropic"),
+        "openai" => (OPENAI_OFFICIAL_URL.to_owned(), "OpenAI 官方", "openai"),
+        "gemini" => (GEMINI_OFFICIAL_URL.to_owned(), "Gemini 官方", "gemini"),
+        // Migrated or restored rows may contain arbitrary protocol strings.
+        _ => (
+            trim_base_url(base_raw),
+            "api",
+            protocol.and_then(custom_protocol).unwrap_or("anthropic"),
+        ),
     };
     let clean_name = name
         .map(str::trim)
@@ -206,6 +206,40 @@ fn resolve_preset(
             truncated
         },
     }
+}
+
+fn resolve_request_preset(
+    body: &Value,
+    saved_kind: Option<&str>,
+    saved_protocol: Option<&str>,
+    saved_url: Option<&str>,
+) -> Result<ResolvedPreset, Response> {
+    let mut preset = resolve_preset(
+        body.get("kind").and_then(Value::as_str).or(saved_kind),
+        saved_protocol,
+        body.get("base_url").and_then(Value::as_str).or(saved_url),
+        body.get("name").and_then(Value::as_str),
+    );
+    if preset.kind != "custom" || body["protocol"].is_null() {
+        return Ok(preset);
+    }
+    let raw = &body["protocol"];
+    let Some(protocol) = raw.as_str().and_then(custom_protocol) else {
+        let received = match raw {
+            Value::Array(_) => "array".to_owned(),
+            Value::Object(_) => "object".to_owned(),
+            _ => raw.to_string(),
+        };
+        let message = format!(
+            "不支持的 API 协议 {received}，可用协议为 anthropic（claude）、openai、gemini（google）"
+        );
+        return Err(panel_json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": { "message": message, "code": "invalid_protocol" } }),
+        ));
+    };
+    preset.protocol = protocol.to_owned();
+    Ok(preset)
 }
 
 fn normalize_auth_scheme(raw: Option<&str>) -> Option<&'static str> {
@@ -608,18 +642,14 @@ struct FetchModelsError {
     message: String,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_upstream_models(
     cp: &CpRoutesState,
-    kind: Option<&str>,
-    protocol: Option<&str>,
-    base_url: Option<&str>,
+    preset: ResolvedPreset,
     api_key: &str,
     proxy_url: Option<&str>,
     headers: &Map<String, Value>,
     auth_scheme: Option<&str>,
 ) -> Result<Value, FetchModelsError> {
-    let preset = resolve_preset(kind, protocol, base_url, None);
     let key = api_key.trim();
     if key.len() < 4 {
         return Err(FetchModelsError {
@@ -898,6 +928,50 @@ async fn find_saved_endpoint_key(cp: &CpRoutesState, key_id: &str) -> Option<Sav
 // ---------------------------------------------------------------------------
 // 9 API-endpoint route handlers
 
+pub(super) fn endpoint_supplier(
+    body: &Value,
+    owner: Option<&str>,
+) -> Result<Option<Option<Value>>, Response> {
+    vm2_hostports::stores::parse_supplier_tag_input(body, owner, "manual", CpRoutesState::now_ms())
+        .map(|(present, clear, tag)| present.then_some(if clear { None } else { tag }))
+        .map_err(|e| {
+            panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok":false,"error":{"code":e.code,"message":e.message}}),
+            )
+        })
+}
+
+pub(super) fn save_endpoint_supplier(
+    tags: &vm2_hostports::stores::SupplierTagStore,
+    id: &str,
+    change: Option<Option<Value>>,
+    body: &Value,
+) -> Option<Value> {
+    match change {
+        Some(Some(tag)) => tags.set_from_body("endpoint", id, &tag, body),
+        Some(None) => tags.remove("endpoint", id),
+        None => tags.get("endpoint", id),
+    }
+}
+
+fn attach_endpoint_supplier(mut view: Value, tag: Option<Value>) -> Value {
+    if let Some(m) = view.as_object_mut() {
+        let supplier_id = tag
+            .as_ref()
+            .and_then(|t| t.get("supplier_id").cloned())
+            .unwrap_or(Value::Null);
+        let supplier_name = tag
+            .as_ref()
+            .and_then(|t| t.get("supplier_name").cloned())
+            .unwrap_or(Value::Null);
+        m.insert("supplier".into(), tag.unwrap_or(Value::Null));
+        m.insert("supplier_id".into(), supplier_id);
+        m.insert("supplier_name".into(), supplier_name);
+    }
+    view
+}
+
 /// `GET /api/panel/api-endpoints` (live PG rows + `API_ENDPOINT_PRESETS`)
 async fn list_endpoints(
     Extension(cp): Extension<Arc<CpRoutesState>>,
@@ -907,6 +981,11 @@ async fn list_endpoints(
         .find(|(k, _)| k == "owner_user_id")
         .map(|(_, v)| v.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let filter_supplier =
+        url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
+            .find(|(k, _)| k == "supplier_id")
+            .map(|(_, v)| v.trim().to_owned())
+            .filter(|s| !s.is_empty());
     let all = match cp.vm2_store.api_endpoints().list_hydrated().await {
         Ok(v) => v,
         Err(e) => {
@@ -924,7 +1003,22 @@ async fn list_endpoints(
                 .as_deref()
                 .is_none_or(|want| ep.owner_user_id.as_deref() == Some(want))
         })
-        .map(|ep| public_endpoint_view(ep, false))
+        .filter_map(|ep| {
+            let tag = cp.supplier_tags.get("endpoint", &ep.id);
+            if let Some(want_sup) = filter_supplier.as_deref()
+                && tag
+                    .as_ref()
+                    .and_then(|t| t.get("supplier_id"))
+                    .and_then(Value::as_str)
+                    != Some(want_sup)
+            {
+                return None;
+            }
+            Some(attach_endpoint_supplier(
+                public_endpoint_view(ep, false),
+                tag,
+            ))
+        })
         .collect();
     panel_json(
         StatusCode::OK,
@@ -942,6 +1036,15 @@ async fn fetch_models_adhoc(Extension(cp): Extension<Arc<CpRoutesState>>, body: 
     let saved = match body.get("key_id").and_then(Value::as_str) {
         Some(kid) => find_saved_endpoint_key(&cp, kid).await,
         None => None,
+    };
+    let preset = match resolve_request_preset(
+        &body,
+        None,
+        saved.as_ref().map(|s| s.protocol.as_str()),
+        saved.as_ref().map(|s| s.base_url.as_str()),
+    ) {
+        Ok(preset) => preset,
+        Err(response) => return response,
     };
     let has_proxy_id = body.as_object().is_some_and(|o| o.contains_key("proxy_id"));
     let proxy_url = if has_proxy_id {
@@ -986,13 +1089,7 @@ async fn fetch_models_adhoc(Extension(cp): Extension<Arc<CpRoutesState>>, body: 
 
     match fetch_upstream_models(
         &cp,
-        body.get("kind").and_then(Value::as_str),
-        body.get("protocol")
-            .and_then(Value::as_str)
-            .or_else(|| saved.as_ref().map(|s| s.protocol.as_str())),
-        body.get("base_url")
-            .and_then(Value::as_str)
-            .or_else(|| saved.as_ref().map(|s| s.base_url.as_str())),
+        preset,
         api_key,
         (!proxy_url.is_empty()).then_some(proxy_url.as_str()),
         &headers,
@@ -1064,12 +1161,10 @@ async fn create_endpoint(
         }
     };
 
-    let preset = resolve_preset(
-        body.get("kind").and_then(Value::as_str),
-        body.get("protocol").and_then(Value::as_str),
-        body.get("base_url").and_then(Value::as_str),
-        body.get("name").and_then(Value::as_str),
-    );
+    let preset = match resolve_request_preset(&body, None, None, None) {
+        Ok(preset) => preset,
+        Err(response) => return response,
+    };
     if !is_http_url(&preset.base_url) {
         return panel_json(
             StatusCode::BAD_REQUEST,
@@ -1128,6 +1223,10 @@ async fn create_endpoint(
     };
 
     let repo = cp.vm2_store.api_endpoints();
+    let supplier = match endpoint_supplier(&body, rec.owner_user_id.as_deref()) {
+        Ok(change) => change,
+        Err(response) => return response,
+    };
     match repo.insert_endpoint(&rec).await {
         Ok(c) => {
             c.publish(cp.vm2_store.cache().as_ref());
@@ -1204,6 +1303,7 @@ async fn create_endpoint(
         .ok()
         .flatten()
         .unwrap_or(rec);
+    let saved_tag = save_endpoint_supplier(&cp.supplier_tags, &ep_id, supplier, &body);
     cp.notify_topology_resync(
         "api_endpoints_create",
         &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],
@@ -1211,7 +1311,7 @@ async fn create_endpoint(
     let reveal = delegated.is_none();
     panel_json(
         StatusCode::CREATED,
-        &json!({ "ok": true, "item": public_endpoint_view(&hydrated, reveal) }),
+        &json!({ "ok": true, "item": attach_endpoint_supplier(public_endpoint_view(&hydrated, reveal), saved_tag) }),
     )
 }
 
@@ -1285,19 +1385,15 @@ async fn update_endpoint(
         || body.get("protocol").is_some()
         || body.get("base_url").is_some()
     {
-        let next_kind = body
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or(&rec.kind);
-        let next_proto = body
-            .get("protocol")
-            .and_then(Value::as_str)
-            .unwrap_or(&rec.protocol);
-        let next_url = body
-            .get("base_url")
-            .and_then(Value::as_str)
-            .unwrap_or(&rec.base_url);
-        let preset = resolve_preset(Some(next_kind), Some(next_proto), Some(next_url), None);
+        let preset = match resolve_request_preset(
+            &body,
+            Some(&rec.kind),
+            Some(&rec.protocol),
+            Some(&rec.base_url),
+        ) {
+            Ok(preset) => preset,
+            Err(response) => return response,
+        };
         if !is_http_url(&preset.base_url) {
             return panel_json(
                 StatusCode::BAD_REQUEST,
@@ -1337,6 +1433,10 @@ async fn update_endpoint(
     }
     rec.updated_at = CpRoutesState::now_iso();
 
+    let supplier = match endpoint_supplier(&body, rec.owner_user_id.as_deref()) {
+        Ok(change) => change,
+        Err(response) => return response,
+    };
     if let Err(e) = repo.update_endpoint(&rec).await {
         return panel_json(
             StatusCode::BAD_REQUEST,
@@ -1395,13 +1495,14 @@ async fn update_endpoint(
     }
 
     let saved = repo.get_hydrated(&id).await.ok().flatten().unwrap_or(rec);
+    let saved_tag = save_endpoint_supplier(&cp.supplier_tags, &id, supplier, &body);
     cp.notify_topology_resync(
         "api_endpoints_update",
         &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],
     );
     panel_json(
         StatusCode::OK,
-        &json!({ "ok": true, "item": public_endpoint_view(&saved, false) }),
+        &json!({ "ok": true, "item": attach_endpoint_supplier(public_endpoint_view(&saved, false), saved_tag) }),
     )
 }
 
@@ -1415,6 +1516,7 @@ async fn delete_endpoint(
     match repo.remove_endpoint(&id).await {
         Ok(c) if *c.value() => {
             c.publish(cp.vm2_store.cache().as_ref());
+            let _ = cp.supplier_tags.remove("endpoint", &id);
             cp.notify_topology_resync(
                 "api_endpoints_delete",
                 &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],
@@ -1462,9 +1564,7 @@ async fn fetch_models_for_endpoint(
 
     let fetched_res = match fetch_upstream_models(
         &cp,
-        Some(&ep.kind),
-        Some(&ep.protocol),
-        Some(&ep.base_url),
+        resolve_preset(Some(&ep.kind), Some(&ep.protocol), Some(&ep.base_url), None),
         &key.api_key,
         (!key.proxy_url.is_empty()).then_some(key.proxy_url.as_str()),
         &ep.headers,

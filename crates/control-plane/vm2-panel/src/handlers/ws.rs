@@ -43,6 +43,7 @@ impl WsAttach for NoWsBackend {
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
+        (Method::Get, "/api/panel/vms/:id/browser/ws", get(upgrade)),
         (Method::Get, "/api/panel/vms/:id/shell", get(upgrade)),
         (Method::Get, "/api/panel/vms/:id/desktop/ws", get(upgrade)),
         (
@@ -124,7 +125,7 @@ async fn upgrade(
                 node::attach(console, state, resource_id, cols, rows, socket)
             })
         }
-        WsKind::GeminiTerminal => {
+        WsKind::GeminiTerminal | WsKind::AccountBrowser => {
             let ticket = ticket_from_query(Some(&query));
             let Some(entry) = state
                 .tickets

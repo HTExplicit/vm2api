@@ -8,8 +8,8 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { createFileReadBuffer, equalFileContents, readFileDigest } from '../legacy/node/src/lib/core/file-content.mjs'
-import { createRequire } from 'node:module'
+import { createFileReadBuffer, equalFileContents, readFileDigest } from './lib/file-content.mjs'
+import { verifyCragV2Tree } from './lib/crag-package.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 export function imageAssets(manifest) {
@@ -51,7 +51,6 @@ export function stagedAssets(manifest, dir) {
 
 export function verifyCragArchive(manifest, dir) {
   // Load runtime dependencies only for archive verification, after validating CLI options.
-  const { verifyCragV2Tree } = createRequire(import.meta.url)('../legacy/node/src/lib/vm/crag-package.mjs')
   const archive = manifest.files.find((file) => file.asset === 'crag-v2-licensed-amd64.tar.gz')
   const members = manifest.files.filter((file) => file.path.startsWith('share/crag/kernels/v2/amd64/'))
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-release-crag-'))

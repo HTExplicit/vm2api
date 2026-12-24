@@ -2,6 +2,15 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub(super) fn is_responses_websocket_enabled(routing_raw: &serde_json::Value) -> bool {
+    // The upgrade precedes response.create. The selected vendor is checked per turn.
+    if let Some(vendors) = routing_raw
+        .get("vendors")
+        .and_then(serde_json::Value::as_object)
+    {
+        return vendors
+            .values()
+            .any(|v| v["scheduler"]["websocket_enabled"] == true);
+    }
     let root = routing_raw
         .get("routing")
         .filter(|v| v.is_object())
@@ -458,6 +467,7 @@ pub(crate) struct WsReplaySnapshot {
     pub(crate) request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
     pub(crate) ws_chain_session_id: Option<String>,
     pub(crate) is_warmup: bool,
+    local_interrupt: bool,
     bytes: usize,
 }
 
@@ -511,9 +521,58 @@ pub(crate) fn expand_ws_previous_response(
         }
     }
     let mut expanded = normalize_ws_responses_input(Some(&snapshot.input));
-    expanded.extend(snapshot.output.iter().cloned());
-    expanded.extend(normalize_ws_responses_input(body.get("input")));
+    let delta = normalize_ws_responses_input(body.get("input"));
+    if snapshot.local_interrupt {
+        append_interrupted_calls(&mut expanded, &snapshot.output, &delta);
+    } else {
+        expanded.extend(snapshot.output.iter().cloned());
+    }
+    expanded.extend(delta);
     body.insert("input".to_owned(), serde_json::Value::Array(expanded));
+}
+
+// Only restore completed calls paired with a tool result. Neither partial
+// assistant text nor a call already present in the transcript is replayed.
+fn append_interrupted_calls(
+    history: &mut Vec<serde_json::Value>,
+    completed: &[serde_json::Value],
+    delta: &[serde_json::Value],
+) {
+    fn key(item: &serde_json::Value, output: bool) -> Option<(bool, &str)> {
+        let custom = match (item["type"].as_str()?, output) {
+            ("function_call_output", true) | ("function_call", false) => false,
+            ("custom_tool_call_output", true) | ("custom_tool_call", false) => true,
+            _ => return None,
+        };
+        let id = item["call_id"].as_str()?.trim();
+        (!id.is_empty()).then_some((custom, id))
+    }
+    let mut wanted: std::collections::HashSet<_> =
+        delta.iter().filter_map(|v| key(v, true)).collect();
+    for k in history.iter().chain(delta).filter_map(|v| key(v, false)) {
+        wanted.remove(&k);
+    }
+    let missing: Vec<_> = completed
+        .iter()
+        .filter(|v| key(v, false).is_some_and(|k| wanted.remove(&k)))
+        .cloned()
+        .collect();
+    history.extend(missing);
+}
+
+#[test]
+fn siwc_interrupt_pairs_by_type_and_id_once() {
+    let calls = json!([{"type":"function_call","call_id":"f"},{"type":"custom_tool_call","call_id":"c"},{"type":"message"},{"type":"function_call","call_id":"f"}]);
+    let delta = json!([{"type":"function_call_output","call_id":"f"},{"type":"function_call_output","call_id":"c"}]);
+    let mut history = vec![];
+    for _ in 0..2 {
+        append_interrupted_calls(
+            &mut history,
+            calls.as_array().unwrap(),
+            delta.as_array().unwrap(),
+        );
+    }
+    assert_eq!(history, vec![calls[0].clone()]);
 }
 
 fn estimate_ws_json_bytes(val: &serde_json::Value) -> usize {
@@ -592,6 +651,12 @@ impl WsConnectionReplay {
         }
     }
 
+    pub(super) fn mark_local_interrupt(&mut self, id: &str) {
+        if let Some(snapshot) = self.items.get_mut(id) {
+            snapshot.local_interrupt = true;
+        }
+    }
+
     fn forget(&mut self, id: &str) {
         if let Some(prev) = self.items.remove(id) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
@@ -648,6 +713,13 @@ impl WsConnectionReplay {
             .saturating_add(estimate_ws_map_bytes(request_defaults.as_ref()))
             .saturating_add(ws_chain_session_id.as_ref().map_or(0, String::len))
             .saturating_add(64);
+        // Never keep a second unbounded copy of a large SIWC transcript.
+        // The global store retains the authenticated metadata even if the body
+        // was too large. Only the live upstream socket may advance that chain.
+        if metadata.siwc && !is_warmup && entry_bytes > self.max_bytes {
+            self.remember_global(id, metadata);
+            return;
+        }
         let snap = WsReplaySnapshot {
             metadata,
             input,
@@ -656,6 +728,7 @@ impl WsConnectionReplay {
             request_defaults,
             ws_chain_session_id,
             is_warmup,
+            local_interrupt: false,
             bytes: entry_bytes,
         };
         self.items.insert(id.clone(), snap);
@@ -893,6 +966,20 @@ impl WsTurnObserver {
             }
         }
         Vec::new()
+    }
+
+    pub(super) fn local_siwc_interrupt(&mut self) -> Option<String> {
+        let id = self.response_id.as_deref()?;
+        if id.is_empty() || self.terminal.is_some() {
+            return None;
+        }
+        self.terminal = Some("incomplete");
+        self.incomplete_reason = Some("interrupted".to_owned());
+        Some(
+            json!({"type":"response.incomplete","response":{"id":id,"object":"response",
+            "status":"incomplete","incomplete_details":{"reason":"interrupted"},"output":[]}})
+            .to_string(),
+        )
     }
 
     pub(super) fn interrupt(&mut self) -> Option<String> {

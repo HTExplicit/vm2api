@@ -62,10 +62,10 @@ CRAG V2 的资产、工作区和设备授权目录分别使用 Linux 私有 run 
 sudo bash /opt/vm2api/deploy/install.sh crag-update --crag-version payload-2026.12.01-crag-5.0.0
 # 仅用于历史授权恢复；正常面板版本列表不提供这个版本
 sudo bash /opt/vm2api/deploy/install.sh crag-update --crag-version payload-2026.11.16-crag-3.1.2-legacy
-# 省略 --crag-version：按当前默认策略调用 update-crag.mjs（deploy/install.sh 本身不接受 --latest）
+# 省略 --crag-version：按当前默认策略调用 kin-gateway update-crag（deploy/install.sh 本身不接受 --latest）
 sudo bash /opt/vm2api/deploy/install.sh crag-update
-# 若需直接追 GitHub 最新 CRAG，须直接调用 update-crag.mjs
-node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api --latest
+# 若需直接追 GitHub 最新 CRAG，须在控制面容器里直接调用（蓝绿部署把 vm2api 换成 bluegreen/container 里的名字）
+docker exec vm2api /opt/vm2api/image-bin/kin-gateway update-crag /opt/vm2api --latest
 ```
 
 需要包含 `scripts/seed-crag.mjs`、`scripts/update-crag.mjs` 的消费端源码/镜像；只下载一个新版 shell 到旧镜像不足以补齐 Node 更新器。支持已有 Docker 控制面和主机 Node 部署；读取进程环境或 `.env` 的 `VM2API_API_KEY` / `KIN_API_KEY`。无 `.env` 的主机 systemd 部署可由 root 从既有 `vm2api.service` 进程环境读取 key/port，不复制或打印完整环境；也可用进程环境 `PORT` 指定本地控制面端口。本 fork 的安装器与面板升级共用 `fleet-services.mjs` 收尾：全本地 Codex 直接跳过；其余槽按当前模板或已选缓存同步，再更新适用的服务与遥测策略，不主动下载新包或切换槽位内核选择。安装器的 `--no-start` / `--no-sync-wrap` 跳过收尾，显式 `crag-update --no-start` 报错。主机 Node 部署首次使用须带有发行配置固定的公钥摘要或可信出厂包。

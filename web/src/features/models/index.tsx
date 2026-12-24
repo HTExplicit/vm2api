@@ -105,7 +105,7 @@ export function ModelsPage({
   const qc = useQueryClient()
   const [pageTab, setPageTab] = useState<'models' | 'pricing'>('models')
   const [catalogPlatform, setCatalogPlatform] = useState<ModelPlatform>(initialPlatform)
-  const q = useQuery(modelPolicyQueryOptions(catalogPlatform))
+  const q = useQuery(modelPolicyQueryOptions(catalogPlatform, true))
   const pricingQ = useQuery(pricingQueryOptions())
   const [draft, setDraft] = useState<ModelPolicy>(() => hydratePolicy(null))
   const [savedSnap, setSavedSnap] = useState('')
@@ -296,8 +296,7 @@ export function ModelsPage({
     patchModel(id, (rec) => {
       rec.params = rec.params || {}
       if (key === 'on_enabled') {
-        rec.params.on_enabled =
-          value === 'convert_to_adaptive' ? 'passthrough' : String(value)
+        rec.params.on_enabled = String(value)
         return
       }
       if (key === 'on_adaptive') {
@@ -792,6 +791,7 @@ export function ModelsPage({
                     <ModelRow
                       key={m.id}
                       model={m}
+                      preset={q.data?.presets?.[m.id]}
                       live={effectiveIds.has(m.id)}
                       pol={draft}
                       pricing={pricingQ.data?.policy?.[m.id]}

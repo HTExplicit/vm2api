@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ApiKeyItem } from '@/types/panel-keys'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it, vi } from 'vitest'
@@ -12,20 +13,23 @@ vi.mock('@/components/ui/dialog', () => {
     DialogContent: part,
     DialogHeader: part,
     DialogTitle: part,
+    DialogDescription: part,
     DialogFooter: part,
   }
 })
 
 function render(initial?: ApiKeyItem) {
   return renderToStaticMarkup(
-    <KeyLimitsDialog
-      mode={initial ? 'edit' : 'create'}
-      initial={initial}
-      open
-      pending={false}
-      onSubmit={() => {}}
-      onOpenChange={() => {}}
-    />
+    <QueryClientProvider client={new QueryClient()}>
+      <KeyLimitsDialog
+        isAdmin={false}
+        initial={initial}
+        open
+        pending={false}
+        onSubmit={() => {}}
+        onOpenChange={() => {}}
+      />
+    </QueryClientProvider>
   )
 }
 

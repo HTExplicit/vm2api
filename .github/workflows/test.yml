@@ -9,6 +9,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      image_only:
+        description: Build a validation image and check startup on isolated PostgreSQL
+        type: boolean
+        default: false
       full:
         description: Run all unit/web tests and formatting checks
         type: boolean
@@ -28,17 +32,18 @@ permissions:
 
 jobs:
   changes:
+    if: github.event_name != 'workflow_dispatch' || !inputs.image_only
     runs-on: ubuntu-latest
     outputs:
       backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
+      local_video: ${{ inputs.full || steps.filter.outputs.local_video == 'true' }}
       rust_scheduler: ${{ inputs.full || steps.filter.outputs.rust_scheduler == 'true' }}
+      # PR caches are scoped to one merge ref. Only seed them for workflow changes
+      # so a rerun can measure warm caches without writing three copies per PR.
+      rust_cache_write: ${{ github.ref == 'refs/heads/main' || contains(fromJSON(steps.filter.outputs.rust_scheduler_files || '[]'), '.github/workflows/test.yml') }}
       go_worker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go_worker == 'true' }}
-      go_legacy: ${{ steps.filter.outputs.go_legacy == 'true' }}
       web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
       packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
-      oauth: ${{ inputs.full || steps.filter.outputs.oauth == 'true' }}
-      pg_redis: ${{ inputs.full || steps.filter.outputs.pg_redis == 'true' }}
-      unit_tests: ${{ steps.unit_tests.outputs.files || '[]' }}
       web_tests: ${{ steps.filter.outputs.web_tests_files || '[]' }}
       web_src: ${{ steps.filter.outputs.web_src_files || '[]' }}
     steps:
@@ -51,16 +56,22 @@ jobs:
         with:
           list-files: json
           filters: |
+            local_video:
+              - 'scripts/codex-video-mcp.py'
+              - 'test/test_codex_video_mcp.py'
             backend:
-              - 'legacy/node/src/**'
               - 'config/**'
               - 'migrations/**'
               - 'deploy/payload.json'
-              - 'legacy/node/test/unit/**'
+              # bg-deploy.sh is tested against the handover events this file emits.
+              - 'crates/gateway/gateway-bin/src/events.rs'
+              - 'test/unit/**'
               - 'test/fixtures/**'
-              - 'legacy/node/test/harness.mjs'
+              - 'scripts/**'
+              - 'deploy/**'
+              - 'docker/**'
+              - 'Dockerfile'
               - 'scripts/**/*.mjs'
-              - 'legacy/scripts/**/*.mjs'
               - 'contracts/**'
               - 'scripts/ci/**'
               - 'package.json'
@@ -76,15 +87,14 @@ jobs:
               - 'crates/**'
               - 'config/**'
               - 'migrations/**'
+              # vm2-crag tests the CRAG pin in this file against its catalogue.
+              - 'deploy/payload.json'
               - 'contracts/**'
               - 'scripts/ci/**'
               - '.github/workflows/test.yml'
             go_worker:
               - 'worker/**'
               - '.github/workflows/test.yml'
-            go_legacy:
-              - 'legacy/go/api-kernel/**'
-              - 'legacy/go/redact/**'
             web:
               - 'web/**'
               - '.github/workflows/test.yml'
@@ -94,95 +104,21 @@ jobs:
               - 'share/**'
               - 'scripts/docker-entrypoint.sh'
               - 'scripts/fetch-payload.mjs'
-              - 'legacy/scripts/seed-crag.mjs'
+              - 'scripts/lib/crag-package.mjs'
               - 'test/deploy/**'
               - '.github/workflows/test.yml'
-            oauth:
-              - 'deploy/payload.json'
-              - 'legacy/node/src/lib/oauth/**'
-              - 'legacy/node/src/lib/identity/vm-identity.mjs'
-              - 'legacy/node/test/unit/oauth-binary.test.mjs'
-              - 'scripts/fetch-payload.mjs'
-              - '.github/workflows/test.yml'
-            pg_redis:
-              - 'legacy/node/src/lib/db/**'
-              - 'migrations/**'
-              - 'legacy/node/src/lib/cache/**'
-              - 'deploy/bluegreen/**'
-              - 'legacy/scripts/migrate-sqlite-to-pg.mjs'
-              - 'legacy/scripts/seed-mock-sqlite.mjs'
-              - 'legacy/scripts/verify-pg-migration-e2e.mjs'
-              - 'scripts/verify-oauth-egress.mjs'
-              - 'legacy/node/test/lib/pg-test-db.mjs'
-              - 'legacy/node/test/unit/pg-integration.test.mjs'
-              - 'legacy/node/test/unit/pg-redis-cache-e2e.test.mjs'
-              - 'legacy/node/test/unit/sqlite-to-pg-migration.test.mjs'
-              - 'legacy/node/test/unit/bg-migration-guard.test.mjs'
-              - '.github/workflows/test.yml'
-            unit_tests:
-              - added|modified: 'legacy/node/test/unit/*.test.mjs'
             web_tests:
               - added|modified: 'web/src/**/*.test.ts'
               - added|modified: 'web/src/**/*.test.tsx'
             web_src:
               - added|modified: 'web/src/**/*.ts'
               - added|modified: 'web/src/**/*.tsx'
-      - name: Resolve added or substantively modified unit tests (rename-aware)
-        id: unit_tests
-        if: github.event_name != 'workflow_dispatch'
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE_SHA: ${{ github.event.before }}
-          FALLBACK_FILES: ${{ steps.filter.outputs.unit_tests_files || '[]' }}
-        run: |
-          # dorny/paths-filter@v3 does not detect Git renames (e.g. git mv across directories),
-          # classifying pure moves as added. Filter with rename detection (-M95%) so pure moves
-          # do not trigger unrelated historical suites while keeping added, edited, and
-          # substantively rewritten (<95% similarity) unit tests in scope.
-          range=""
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
-            git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$BASE_REF"
-            range="origin/${BASE_REF}...HEAD"
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-            range="${BEFORE_SHA}..HEAD"
-          fi
-          if [ -n "$range" ]; then
-            files=$(git -c diff.renameLimit=5000 diff --name-only --diff-filter=AM -M95% "$range" \
-              | jq -R -s -c 'split("\n") | map(select(test("^legacy/node/test/unit/[^/]+\\.test\\.mjs$")))')
-          else
-            files="$FALLBACK_FILES"
-          fi
-          printf 'files=%s\n' "$files" >> "$GITHUB_OUTPUT"
 
   backend:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.packaging == 'true' || needs.changes.outputs.oauth == 'true' || inputs.full) }}
+    if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.local_video == 'true' || needs.changes.outputs.packaging == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: vm2api
-          POSTGRES_PASSWORD: testpass
-          POSTGRES_DB: vm2api
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U vm2api -d vm2api"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-      redis:
-        image: redis:8-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -200,45 +136,24 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
-        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.oauth == 'true' || needs.changes.outputs.packaging == 'true'
-      - uses: actions/setup-go@v7
-        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/egress.test.mjs')
-        with:
-          go-version: '1.26.x'
-          cache-dependency-path: worker/go.sum
-      - uses: dtolnay/rust-toolchain@1.98.0
-        if: needs.changes.outputs.backend == 'true'
-      - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.backend == 'true'
-        env:
-          RUSTUP_TOOLCHAIN: '1.98.0'
-        with:
-          workspaces: .
-      - name: verify release asset paths and provenance
-        if: needs.changes.outputs.backend == 'true'
-        run: node --test legacy/node/test/unit/release-assets.test.mjs
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.packaging == 'true'
       - name: pinned payload
         if: needs.changes.outputs.packaging == 'true'
         run: |
-          node scripts/fetch-payload.mjs --skip-os
-          node scripts/fetch-payload.mjs --check --skip-os
-      - name: verify signed CRAG archive against the pinned factory
-        if: needs.changes.outputs.packaging == 'true' && needs.changes.outputs.backend == 'true'
-        run: |
-          node scripts/fetch-payload.mjs --skip-os --stage "$RUNNER_TEMP/release-assets"
-          node --input-type=module <<'JS'
-          import { verifyCragArchive } from './scripts/release-assets.mjs'
-          import manifest from './deploy/payload.json' with { type: 'json' }
-          verifyCragArchive(manifest, process.env.RUNNER_TEMP + '/release-assets')
-          JS
+          node scripts/fetch-payload.mjs
+          node scripts/fetch-payload.mjs --check
       - name: native CLI & PG installer unit tests
         if: needs.changes.outputs.packaging == 'true'
         run: |
           python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
           python3 -m unittest discover -s test/deploy -p test_install_pg.py -v
+          python3 -m unittest discover -s test/deploy -p test_install_schedule.py -v
+      - name: Codex local video MCP
+        if: needs.changes.outputs.local_video == 'true'
+        run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test -p test_codex_video_mcp.py -v
       - name: backend syntax
         if: needs.changes.outputs.backend == 'true'
-        run: find legacy/node/src scripts legacy/scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
+        run: find scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
       - name: contract gates (vendored copies, data ownership, surface registry & freeze)
         if: needs.changes.outputs.backend == 'true'
         env:
@@ -252,67 +167,26 @@ jobs:
           else
             node scripts/ci/check-surfaces.mjs
           fi
-      - name: OAuth binary contract
-        if: needs.changes.outputs.oauth == 'true' && !inputs.full
-        run: |
-          manifest="$RUNNER_TEMP/oauth-test-payload.json"
-          jq -e '.files |= map(select(.path == "bin/kin-oauth-auth")) | select(.files | length == 1)' deploy/payload.json > "$manifest"
-          node scripts/fetch-payload.mjs --manifest "$manifest"
-          node scripts/fetch-payload.mjs --manifest "$manifest" --check
-          node --test legacy/node/test/unit/oauth-binary.test.mjs
       - name: backend tests
         if: needs.changes.outputs.backend == 'true'
-        env:
-          FULL: ${{ inputs.full }}
-          CHANGED_TESTS: ${{ needs.changes.outputs.unit_tests }}
-          VM2API_TEST_CONCURRENCY: '4'
-          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
-          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        run: |
-          python3 legacy/node/test/unit/gemini-host-license-align.py
-          python3 legacy/node/test/unit/gemini-host-onboarding.py
-          # egress.test.mjs spawns the real helper from bin/kin-egress.
-          if [ "$FULL" = true ] || jq -e 'index("legacy/node/test/unit/egress.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
-            (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
-          fi
-          # Fork session-home regression always spawns the real scheduler.
-          (RUSTUP_TOOLCHAIN=1.98.0 cargo build --locked --bin kin-scheduler && mkdir -p bin && cp target/debug/kin-scheduler bin/kin-scheduler)
-          if [ "$FULL" = true ] || jq -e 'any(.[]; . == "legacy/node/test/unit/scheduler-client.test.mjs" or . == "legacy/node/test/unit/rust-kernel-health.test.mjs")' <<< "$CHANGED_TESTS" >/dev/null; then
-            (RUSTUP_TOOLCHAIN=1.98.0 cargo build --locked --bin kin-gateway && cp target/debug/kin-gateway bin/kin-gateway)
-          fi
-          if [ "$FULL" = true ]; then
-            # Four workers for the four vCPUs a standard runner has. The suite is
-            # 412 files and over a quarter of an hour one at a time.
-            npm run test:unit
-          else
-            tests=$(jq -r '.[] | split("/")[-1] | select(. != "oauth-binary.test.mjs")' <<< "$CHANGED_TESTS")
-            changed=()
-            if [ -n "$tests" ]; then
-              mapfile -t changed <<< "$tests"
-            fi
-            VM2API_TEST_CONCURRENCY=4 npm run test:ci -- "${changed[@]}"
-          fi
-      - name: Fork release regressions
-        if: needs.changes.outputs.backend == 'true'
-        env:
-          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
-          KIN_SCHEDULER_BIN: ${{ github.workspace }}/bin/kin-scheduler
-        run: |
-          node --test legacy/node/test/unit/kernel-catalog.test.mjs legacy/node/test/unit/codex-siwc.test.mjs legacy/node/test/unit/codex-client-catalog.test.mjs legacy/node/test/unit/scheduler-m3-parity-session-home.test.mjs legacy/node/test/unit/sqlite-to-pg-migration.test.mjs
+        # Scripts, contracts, images and the Python hosts.
+        run: VM2API_TEST_CONCURRENCY=4 npm run test:repo
       - name: Node formatting check
         if: inputs.full
         run: npx biome format
 
-  rust:
+  rust-lint:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) }}
+    if: &rust-required ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - &rust-checkout
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: merge current base
+      - &rust-merge
+        name: merge current base
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
@@ -322,23 +196,70 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        env:
+      # rust-cache includes the job ID in its key by default.
+      - &rust-cache
+        uses: Swatinem/rust-cache@v2
+        env: &rust-env
           RUSTUP_TOOLCHAIN: '1.98.0'
         with:
           workspaces: .
-      - name: Rust workspace checks & build
+          save-if: ${{ needs.changes.outputs.rust_cache_write }}
+      - run: cargo fmt --check
+        env: *rust-env
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        env: *rust-env
+
+  rust-test:
+    needs: changes
+    if: *rust-required
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *rust-checkout
+      - *rust-merge
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - *rust-cache
+      - run: cargo test --workspace --locked
+        env: *rust-env
+      - name: Gateway integration tests with PostgreSQL 18
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
-          FULL: ${{ inputs.full }}
+          TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
         run: |
-          cargo fmt --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --locked
-          cargo build --locked --bin kin-gateway
-          if [ "$FULL" = true ]; then
-            cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
-          fi
+          psql "${TEST_PG_URL:?}" -X -c 'SELECT version()'
+          # Reuse the workspace feature set, limiting concurrent schema creation and teardown.
+          cargo test --workspace --locked --no-fail-fast \
+            --test e2e_gateway_integration --test ws_quota_and_completions --test migration_guard_pg -- --test-threads=2
+          psql "$TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
+            FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
+
+  rust-gateway:
+    needs: changes
+    if: *rust-required
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *rust-checkout
+      - *rust-merge
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - *rust-cache
+      - run: cargo build --locked --bin kin-gateway
+        env: *rust-env
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -354,9 +275,25 @@ jobs:
           node scripts/ci/check-surfaces.mjs
           bash scripts/ci/route-ownership/ci.sh
 
+  # Thin LTO and the debug test suite have independent build graphs. A cold
+  # full run can exceed the job budget when the two run sequentially.
+  rust-release:
+    if: inputs.full
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: '1.98.0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - run: cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
+
   go:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.go_worker == 'true' || needs.changes.outputs.go_legacy == 'true' || inputs.full) }}
+    if: ${{ !cancelled() && (needs.changes.outputs.go_worker == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -373,18 +310,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26.x'
-          cache-dependency-path: |
-            worker/go.sum
-            legacy/go/api-kernel/go.sum
-            legacy/go/redact/go.sum
+          cache-dependency-path: worker/go.sum
       - name: Go worker tests
         if: needs.changes.outputs.go_worker == 'true' || inputs.full
         run: (cd worker && go test -race ./...)
-      - name: Go legacy tests
-        if: needs.changes.outputs.go_legacy == 'true'
-        run: |
-          (cd legacy/go/api-kernel && go test ./...)
-          (cd legacy/go/redact && go test ./...)
       - name: Go formatting check
         if: inputs.full
         run: test -z "$(gofmt -l worker)" || { gofmt -l worker; exit 1; }
@@ -449,62 +378,9 @@ jobs:
             pnpm format:check
           fi
 
-  pg-redis-integration:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pg_redis == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: vm2api
-          POSTGRES_PASSWORD: testpass
-          POSTGRES_DB: vm2api
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U vm2api -d vm2api"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-      redis:
-        image: redis:8-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: merge current base
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags origin "$BASE_REF"
-          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - run: npm ci
-      - name: PostgreSQL 18 + Redis 8 integration tests
-        env:
-          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
-          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        # pg-integration holds the database-wide dashboard advisory lock that
-        # sqlite-to-pg-migration needs for its full rollup, even across schemas.
-        run: VM2API_TEST_CONCURRENCY=1 npm run test:db
-
   ci:
-    needs: [changes, backend, rust, go, web, pg-redis-integration]
-    if: ${{ !cancelled() }}
+    needs: [changes, backend, rust-lint, rust-test, rust-gateway, rust-release, go, web]
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || !inputs.image_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -512,13 +388,24 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
-          RUST_RESULT: ${{ needs.rust.result }}
+          RUST_REQUIRED: ${{ needs.changes.outputs.rust_scheduler }}
+          RUST_LINT_RESULT: ${{ needs.rust-lint.result }}
+          RUST_TEST_RESULT: ${{ needs.rust-test.result }}
+          RUST_GATEWAY_RESULT: ${{ needs.rust-gateway.result }}
+          RUST_RELEASE_RESULT: ${{ needs.rust-release.result }}
           GO_RESULT: ${{ needs.go.result }}
           WEB_RESULT: ${{ needs.web.result }}
-          PG_REDIS_RESULT: ${{ needs.pg-redis-integration.result }}
         run: |
           test "$CHANGES_RESULT" = success
-          for r in "$BACKEND_RESULT" "$RUST_RESULT" "$GO_RESULT" "$WEB_RESULT" "$PG_REDIS_RESULT"; do
+          case "$RUST_REQUIRED" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) echo "Invalid rust_scheduler output: $RUST_REQUIRED"; exit 1 ;;
+          esac
+          for r in "$RUST_LINT_RESULT" "$RUST_TEST_RESULT" "$RUST_GATEWAY_RESULT"; do
+            test "$r" = "$expected"
+          done
+          for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$GO_RESULT" "$WEB_RESULT"; do
             test "$r" = success -o "$r" = skipped
           done
 
@@ -539,9 +426,9 @@ jobs:
             vm2api-native-cli-ci /smoke.py
 
   browser-image:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'workflow_dispatch' && inputs.image_only
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     permissions:
       contents: read
       packages: write
@@ -553,50 +440,46 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: build public control plane without browser binaries or license keys
+      - name: Build the release candidate with no browser cache
         uses: docker/build-push-action@v7
+        id: image
         with:
           context: .
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/htexplicit/vm2api:validation-${{ github.event.pull_request.head.sha || github.sha }}
           provenance: false
+          tags: ghcr.io/htexplicit/vm2api:validation-${{ github.sha }}
           cache-from: type=gha,scope=vm2api-amd64
-          cache-to: type=gha,scope=vm2api-amd64,mode=max
-      - name: Verify public image excludes runtime browser assets
+          cache-to: type=gha,scope=vm2api-amd64,mode=max,ignore-error=true
+      - name: Check the release image and the isolated control plane
+        env:
+          IMAGE: ghcr.io/htexplicit/vm2api@${{ steps.image.outputs.digest }}
         run: |
-          docker run --rm --network none --entrypoint node \
-            ghcr.io/htexplicit/vm2api:validation-${{ github.event.pull_request.head.sha || github.sha }} \
-            scripts/check-browser-image.mjs
-      - name: Install Shard into a disposable runtime cache
-        run: |
-          mkdir -p "$RUNNER_TEMP/browser-fixture-cache" "$RUNNER_TEMP/browser-fixture-profiles"
-          docker run --rm --entrypoint node \
-            --mount "type=bind,src=$RUNNER_TEMP/browser-fixture-cache,dst=/browser-test-data" \
-            ghcr.io/htexplicit/vm2api:validation-${{ github.event.pull_request.head.sha || github.sha }} \
-            scripts/install-browser-runtime.mjs /browser-test-data
-      - name: Verify offline Shard pages and application browser behavior
-        run: |
-          docker run --rm --init --network none --cpus 3 --memory 4g --memory-swap 4g --entrypoint sh \
-            -e SHARD_BROWSER_CACHE_DIR=/browser-test-data/browser-runtime/shardbrowser \
-            -e BROWSER_FIXTURE_PROFILE_ROOT=/browser-test-profiles \
-            --mount "type=bind,src=$RUNNER_TEMP/browser-fixture-cache,dst=/browser-test-data,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/browser-fixture-profiles,dst=/browser-test-profiles" \
-            ghcr.io/htexplicit/vm2api:validation-${{ github.event.pull_request.head.sha || github.sha }} \
-            -c 'set -eu; node scripts/smoke-platform-browser.mjs; node scripts/smoke-platform-setup.mjs; node scripts/smoke-platform-balance.mjs; node scripts/smoke-browser-oauth.mjs; node scripts/smoke-browser-cleanup.mjs'
-      - name: Reopen native profiles in a fresh container
-        run: |
-          docker run --rm --init --network none --cpus 3 --memory 4g --memory-swap 4g --entrypoint node \
-            -e SHARD_BROWSER_CACHE_DIR=/browser-test-data/browser-runtime/shardbrowser \
-            -e BROWSER_FIXTURE_PROFILE_ROOT=/browser-test-profiles \
-            --mount "type=bind,src=$RUNNER_TEMP/browser-fixture-cache,dst=/browser-test-data,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/browser-fixture-profiles,dst=/browser-test-profiles" \
-            ghcr.io/htexplicit/vm2api:validation-${{ github.event.pull_request.head.sha || github.sha }} \
-            scripts/smoke-platform-browser.mjs --reopen
-      - name: Manual Claude OAuth helper against offline TLS and SOCKS fixtures
-        run: |
-          docker run --rm --network none --entrypoint sh \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/legacy/node/test,dst=/opt/vm2api/legacy/node/test,readonly" \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/test,dst=/opt/vm2api/test,readonly" \
-            ghcr.io/htexplicit/vm2api:validation-${{ github.event.pull_request.head.sha || github.sha }} \
-            -c 'set -eu; command -v openssl; ln -s /opt/vm2api/image-bin/kin-oauth-auth /opt/vm2api/bin/kin-oauth-auth; node --test legacy/node/test/unit/oauth-binary.test.mjs'
+          set -eu
+          docker run --rm --network none --entrypoint sh "$IMAGE" -ec '
+            test -x image-bin/kin-gateway && test -x image-bin/kin-egress
+            test -f image-bin/node-free && test ! -e legacy/node/src
+            test ! -e data/browser-runtime && test ! -e vms/active.json
+            test -f migrations/070_execution_board_epochs.sql
+            Xvfb -help >/dev/null 2>&1
+          '
+          pg_password=$(openssl rand -hex 24)
+          echo "::add-mask::$pg_password"
+          docker network create --internal candidate-net
+          docker run -d --name db --network candidate-net -e POSTGRES_PASSWORD="$pg_password" -e POSTGRES_DB=vm2api postgres:18-alpine
+          for i in {1..30}; do docker exec db pg_isready -U postgres -h 127.0.0.1 -d vm2api >/dev/null && break; sleep 1; done
+          docker run -d --name app --network candidate-net -e VM2API_REDIS_DISABLED=1 -e VM2API_REDIS_STATE_DISABLED=1 \
+            -e VM2API_DATABASE_URL="postgresql://postgres:$pg_password@db:5432/vm2api" \
+            -e VM2API_ADMIN_PASSWORD="$(openssl rand -hex 24)" -e VM2API_DB_SECRET="$(openssl rand -hex 32)" \
+            -e VM2API_API_KEY="$(openssl rand -hex 32)" -e KIN_MAX_BODY=167772160 "$IMAGE"
+          for i in {1..60}; do
+            if docker exec app python3 -c 'from urllib.request import urlopen; assert urlopen("http://127.0.0.1:8787/health",timeout=2).status==200; assert urlopen("http://127.0.0.1:8787/cc",timeout=2).status==200' 2>/dev/null; then
+              test "$(docker exec db psql -U postgres -d vm2api -Atc 'SELECT max(version) FROM schema_migrations')" = 070
+              echo "Validated $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            test "$(docker inspect -f '{{.State.Running}}' app)" = true || break
+            sleep 2
+          done
+          docker inspect -f 'app exited with {{.State.ExitCode}}' app
+          exit 1

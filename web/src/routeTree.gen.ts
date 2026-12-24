@@ -26,6 +26,7 @@ import { Route as AuthenticatedImportRouteImport } from './routes/_authenticated
 import { Route as AuthenticatedKeysRouteImport } from './routes/_authenticated/keys'
 import { Route as AuthenticatedLifecyclesRouteImport } from './routes/_authenticated/lifecycles'
 import { Route as AuthenticatedLogsRouteImport } from './routes/_authenticated/logs'
+import { Route as AuthenticatedMachinesRouteImport } from './routes/_authenticated/machines'
 import { Route as AuthenticatedModelsRouteImport } from './routes/_authenticated/models'
 import { Route as AuthenticatedOpenaiApikeyRouteImport } from './routes/_authenticated/openai-apikey'
 import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticated/overview'
@@ -128,6 +129,11 @@ const AuthenticatedLifecyclesRoute = AuthenticatedLifecyclesRouteImport.update({
 const AuthenticatedLogsRoute = AuthenticatedLogsRouteImport.update({
   id: '/logs',
   path: '/logs',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedMachinesRoute = AuthenticatedMachinesRouteImport.update({
+  id: '/machines',
+  path: '/machines',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedModelsRoute = AuthenticatedModelsRouteImport.update({
@@ -242,6 +248,7 @@ export interface FileRoutesByFullPath {
   '/keys': typeof AuthenticatedKeysRoute
   '/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/logs': typeof AuthenticatedLogsRoute
+  '/machines': typeof AuthenticatedMachinesRoute
   '/models': typeof AuthenticatedModelsRoute
   '/openai-apikey': typeof AuthenticatedOpenaiApikeyRoute
   '/overview': typeof AuthenticatedOverviewRoute
@@ -277,6 +284,7 @@ export interface FileRoutesByTo {
   '/keys': typeof AuthenticatedKeysRoute
   '/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/logs': typeof AuthenticatedLogsRoute
+  '/machines': typeof AuthenticatedMachinesRoute
   '/models': typeof AuthenticatedModelsRoute
   '/openai-apikey': typeof AuthenticatedOpenaiApikeyRoute
   '/overview': typeof AuthenticatedOverviewRoute
@@ -315,6 +323,7 @@ export interface FileRoutesById {
   '/_authenticated/keys': typeof AuthenticatedKeysRoute
   '/_authenticated/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/_authenticated/logs': typeof AuthenticatedLogsRoute
+  '/_authenticated/machines': typeof AuthenticatedMachinesRoute
   '/_authenticated/models': typeof AuthenticatedModelsRoute
   '/_authenticated/openai-apikey': typeof AuthenticatedOpenaiApikeyRoute
   '/_authenticated/overview': typeof AuthenticatedOverviewRoute
@@ -354,6 +363,7 @@ export interface FileRouteTypes {
     | '/keys'
     | '/lifecycles'
     | '/logs'
+    | '/machines'
     | '/models'
     | '/openai-apikey'
     | '/overview'
@@ -389,6 +399,7 @@ export interface FileRouteTypes {
     | '/keys'
     | '/lifecycles'
     | '/logs'
+    | '/machines'
     | '/models'
     | '/openai-apikey'
     | '/overview'
@@ -426,6 +437,7 @@ export interface FileRouteTypes {
     | '/_authenticated/keys'
     | '/_authenticated/lifecycles'
     | '/_authenticated/logs'
+    | '/_authenticated/machines'
     | '/_authenticated/models'
     | '/_authenticated/openai-apikey'
     | '/_authenticated/overview'
@@ -576,6 +588,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedLogsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/machines': {
+      id: '/_authenticated/machines'
+      path: '/machines'
+      fullPath: '/machines'
+      preLoaderRoute: typeof AuthenticatedMachinesRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/models': {
       id: '/_authenticated/models'
       path: '/models'
@@ -717,6 +736,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedKeysRoute: typeof AuthenticatedKeysRoute
   AuthenticatedLifecyclesRoute: typeof AuthenticatedLifecyclesRoute
   AuthenticatedLogsRoute: typeof AuthenticatedLogsRoute
+  AuthenticatedMachinesRoute: typeof AuthenticatedMachinesRoute
   AuthenticatedModelsRoute: typeof AuthenticatedModelsRoute
   AuthenticatedOpenaiApikeyRoute: typeof AuthenticatedOpenaiApikeyRoute
   AuthenticatedOverviewRoute: typeof AuthenticatedOverviewRoute
@@ -750,6 +770,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedKeysRoute: AuthenticatedKeysRoute,
   AuthenticatedLifecyclesRoute: AuthenticatedLifecyclesRoute,
   AuthenticatedLogsRoute: AuthenticatedLogsRoute,
+  AuthenticatedMachinesRoute: AuthenticatedMachinesRoute,
   AuthenticatedModelsRoute: AuthenticatedModelsRoute,
   AuthenticatedOpenaiApikeyRoute: AuthenticatedOpenaiApikeyRoute,
   AuthenticatedOverviewRoute: AuthenticatedOverviewRoute,

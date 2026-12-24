@@ -451,7 +451,7 @@ impl LoadedCodexSlot {
 }
 
 #[derive(Debug)]
-struct QuotaFail {
+pub(super) struct QuotaFail {
     status: u16,
     code: String,
     message: String,
@@ -466,7 +466,7 @@ impl QuotaFail {
         }
     }
 
-    fn into_response(self) -> Response {
+    pub(super) fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::BAD_GATEWAY);
         let err_type = if self.status == 404 {
             "not_found_error"
@@ -496,7 +496,10 @@ fn map_upstream_status(status: u16) -> u16 {
     }
 }
 
-fn load_codex_slot(cp: &CpRoutesState, vm_id: &str) -> Result<LoadedCodexSlot, QuotaFail> {
+pub(super) fn load_codex_slot(
+    cp: &CpRoutesState,
+    vm_id: &str,
+) -> Result<LoadedCodexSlot, QuotaFail> {
     load_codex_slot_from(&cp.project_root, &cp.vm_store, vm_id)
 }
 
@@ -3148,7 +3151,7 @@ struct MaintState {
     supported: bool,
 }
 
-fn codex_maint_exclusive(cp: &CpRoutesState) -> bool {
+pub(super) fn codex_maint_exclusive(cp: &CpRoutesState) -> bool {
     cp.handover.role() == GatewayRole::Leader && !cp.handover.is_shutting_down()
 }
 

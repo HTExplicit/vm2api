@@ -27,12 +27,15 @@ pub const MAX_TICKETS: usize = 64;
 /// The four ticketed WebSockets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WsKind {
+    AccountBrowser,
     GeminiTerminal,
     ClusterShell,
     SlotDesktop,
     SlotShell,
 }
 
+static ACCOUNT_BROWSER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/api/panel/vms/([^/]+)/browser/ws$").unwrap());
 static GEMINI_TERMINAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/api/panel/gemini/environments/([^/]+)/terminal/ws$").unwrap());
 static CLUSTER_SHELL: LazyLock<Regex> =
@@ -45,6 +48,7 @@ static SLOT_SHELL: LazyLock<Regex> =
 /// Which WebSocket (if any) an upgrade path belongs to, and its raw resource id.
 pub fn classify_upgrade(path: &str) -> Option<(WsKind, String)> {
     for (kind, re) in [
+        (WsKind::AccountBrowser, &*ACCOUNT_BROWSER),
         (WsKind::GeminiTerminal, &*GEMINI_TERMINAL),
         (WsKind::ClusterShell, &*CLUSTER_SHELL),
         (WsKind::SlotDesktop, &*SLOT_DESKTOP),

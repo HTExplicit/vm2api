@@ -7,6 +7,7 @@
 
 pub mod api_endpoints;
 pub mod artifacts;
+pub mod browser;
 pub mod codex_catalog;
 pub mod codex_cred_runtime;
 pub mod codex_video;
@@ -14,6 +15,8 @@ pub mod inference_extra;
 pub mod integration_v1;
 pub mod jev_ops;
 pub mod other_routes;
+pub mod platform;
+pub mod siwc;
 pub mod vm_codex;
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
@@ -63,6 +66,7 @@ pub struct CpRoutesState {
     pub desktop: Option<Arc<vm2_hostports::desktop::SlotDesktop>>,
     pub handover: Arc<HandoverCoordinator>,
     pub cooldown_revalidator: Arc<CodexCooldownRevalidator>,
+    pub supplier_tags: Arc<vm2_hostports::stores::SupplierTagStore>,
     pub slots_list_cache: Option<Arc<OnceLock<Arc<vm2_panel::handlers::slots::cache::ListCache>>>>,
 }
 
@@ -141,6 +145,9 @@ impl CpRoutesState {
 pub fn all_extra_routes() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     let mut out = Vec::new();
     out.extend(vm_codex::handlers());
+    out.extend(siwc::handlers());
+    out.extend(browser::handlers());
+    out.extend(platform::handlers());
     out.extend(artifacts::handlers());
     out.extend(api_endpoints::handlers());
     out.extend(codex_catalog::handlers());

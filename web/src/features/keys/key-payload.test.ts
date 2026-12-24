@@ -1,625 +1,577 @@
-import type { Vm } from '@/types/panel-vm'
-import { describe, expect, it } from 'vitest'
-import { speedLabel, speedPresets, canSetSpeed } from './key-speed'
 import {
-  keyDraft,
-  keyLimitsPayload,
+  createElement,
+  type ElementType,
+  type FormEvent,
+  type InputHTMLAttributes,
+} from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ApiKeyItem, KeyScopeSummary } from '@/types/panel-keys'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import { AMOUNT_ERROR, KeyLimitsDialog, parseAmount } from './key-limits-dialog'
+import {
+  keyDraftOf,
+  keyPayload,
   parseModelList,
-  type KeyLimitsDraft,
+  type KeyDraft,
 } from './key-payload'
+import {
+  convertedScope,
+  keyScopeOf,
+  keyScopeView,
+  resourceCountText,
+  scopeChangeText,
+  scopeSentence,
+} from './key-scope'
 
-const draft: KeyLimitsDraft = {
-  name: ' ops ',
-  category: 'api',
-  max_concurrency: 4,
-  quota_requests: 12,
-  quota_usd: 3.5,
-  rpm: 60,
-  expires_in_days: 30,
-  group_type: 'anthropic',
-  allowed_vms: ['vm-01', 'vm-01', ' '],
-  allowed_models: '',
+const formMock = vi.hoisted(() => ({
+  enabled: false,
+  values: [] as unknown[],
+  cursor: 0,
+  inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
+  forms: [] as Array<{ onSubmit?: (e: FormEvent<HTMLFormElement>) => void }>,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!formMock.enabled) return actual.useState(initial)
+      const index = formMock.cursor++
+      if (index >= formMock.values.length) {
+        formMock.values[index] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        formMock.values[index],
+        (next: unknown) => {
+          formMock.values[index] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(formMock.values[index])
+              : next
+        },
+      ]
+    },
+  }
+})
+
+vi.mock('@/components/ui/dialog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
+  const Pass = ({ children }: { children?: React.ReactNode }) =>
+    createElement('div', null, children)
+  return {
+    ...actual,
+    Dialog: Pass,
+    DialogContent: Pass,
+    DialogHeader: Pass,
+    DialogTitle: Pass,
+    DialogDescription: Pass,
+    DialogFooter: Pass,
+  }
+})
+
+vi.mock('@/components/ui/collapsible', () => {
+  const Pass = ({ children }: { children?: React.ReactNode }) =>
+    createElement('div', null, children)
+  return {
+    Collapsible: Pass,
+    CollapsibleTrigger: Pass,
+    CollapsibleContent: Pass,
+  }
+})
+
+function captureFormNodes<Rest extends unknown[], Result>(
+  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
+) {
+  return (type: ElementType, props: unknown, ...rest: Rest) => {
+    if (formMock.enabled) {
+      if (type === 'input') {
+        formMock.inputs.push(props as InputHTMLAttributes<HTMLInputElement>)
+      } else if (type === 'form') {
+        formMock.forms.push(
+          props as { onSubmit?: (e: FormEvent<HTMLFormElement>) => void }
+        )
+      }
+    }
+    return jsx(type, props, ...rest)
+  }
 }
 
-describe('API key limit payload', () => {
-  it('isolates image drafts from legacy scope and requires a version for edits', () => {
-    const image: KeyLimitsDraft = {
-      ...draft,
-      vm_pool_id: 'legacy',
-      api_endpoint_id: 'api',
-      allowed_gemini_envs: ['old'],
-      allowed_models: 'text',
-      image: {
-        key_mode: 'image_only',
-        group_id: 1,
-        permission_tier: 'platform',
-        owner_id: null,
-        allowed_models: ['gpt-image-2.6-flare', 'gemini-3.1-flash-image'],
-        pool_binding_mode: 'strict_pool',
-        allowed_pool_ids: ['a', 'b'],
-        default_pool_id: 'a',
-        image_billing: { mode: 'per_image', unit_price_usd: 0.1 },
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-runtime')>()
+  return {
+    ...actual,
+    jsx: captureFormNodes(actual.jsx),
+    jsxs: captureFormNodes(actual.jsxs),
+  }
+})
+
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-dev-runtime')>()
+  return {
+    ...actual,
+    jsxDEV: captureFormNodes(actual.jsxDEV),
+  }
+})
+
+const admin = { isAdmin: true }
+const SCOPE_FIELDS = [
+  'access_mode',
+  'platforms',
+  'allowed_pool_ids',
+  'default_pool_id',
+  'owner_id',
+  'category',
+  'group_type',
+  'permission_tier',
+  'pool_binding_mode',
+  'vm_pool_id',
+  'allowed_vms',
+]
+
+function summary(over: Partial<KeyScopeSummary> = {}): KeyScopeSummary {
+  return {
+    kind: 'new',
+    access_mode: 'scoped',
+    platforms: ['anthropic'],
+    owner_id: null,
+    pool_ids: ['p1'],
+    pools: [{ id: 'p1', name: '高优池', is_default: false }],
+    account_count: 3,
+    channel_count: 1,
+    conversion: null,
+    ...over,
+  }
+}
+
+function legacy(equivalent: boolean): ApiKeyItem {
+  return {
+    id: 'k-old',
+    name: 'old',
+    max_concurrency: 20,
+    group_id: 1,
+    scope_summary: summary({
+      kind: 'legacy',
+      access_mode: null,
+      platforms: null,
+      conversion: {
+        access_mode: 'scoped',
+        platforms: [],
+        allowed_pool_ids: ['p1'],
+        default_pool_id: 'p1',
+        requires_selection: false,
+        equivalent,
+        reason: equivalent ? null : 'multiple_pools',
+        accounts_added: 0,
+        accounts_removed: 0,
+        channels_added: 0,
+        channels_removed: 0,
+      },
+    }),
+  }
+}
+
+describe('API key payload', () => {
+  it('creates an all-accounts key and leaves concurrency to the system default', () => {
+    const draft = { ...keyDraftOf(), name: ' ops ' }
+    expect(keyPayload(draft, admin)).toEqual({
+      name: 'ops',
+      expires_in_days: 30,
+      access_mode: 'all',
+      platforms: [],
+      allowed_pool_ids: [],
+      default_pool_id: null,
+      owner_id: null,
+    })
+    expect(keyPayload({ ...draft, max_concurrency: 0 }, admin)).toHaveProperty(
+      'max_concurrency',
+      0
+    )
+  })
+
+  it('adds pools to platforms or to all accounts, and refuses an empty scope', () => {
+    const draft: KeyDraft = {
+      ...keyDraftOf(),
+      name: 'ops',
+      scope: {
+        access_mode: 'scoped',
+        platforms: ['anthropic', 'google'],
+        allowed_pool_ids: ['p1', 'p2'],
+        default_pool_id: 'p2',
+        owner_id: 'u1',
       },
     }
-    const body = keyLimitsPayload(image, 'create')
-    expect(body).toMatchObject({
-      ...image.image,
-      category: 'oauth',
-      group_type: 'all',
-      pool_binding_mode: 'strict_pool',
+    expect(keyPayload(draft, admin)).toMatchObject(draft.scope!)
+    expect(
+      keyPayload(
+        { ...draft, scope: { ...draft.scope!, access_mode: 'all' } },
+        admin
+      )
+    ).toMatchObject({
+      access_mode: 'all',
+      platforms: [],
+      allowed_pool_ids: ['p1', 'p2'],
     })
+    const empty = {
+      ...draft,
+      scope: { ...draft.scope!, platforms: [], allowed_pool_ids: [] },
+    }
+    expect(() => keyPayload(empty, admin)).toThrow('平台或分组池')
+  })
+
+  it('never sends admin-only fields for a normal user', () => {
+    const body = keyPayload(
+      {
+        ...keyDraftOf(),
+        name: 'mine',
+        group_id: 2,
+        device_id_trust: 'untrusted',
+      },
+      { isAdmin: false }
+    )
     for (const field of [
-      'vm_pool_id',
-      'allowed_vms',
-      'api_endpoint_id',
-      'allowed_gemini_envs',
-      'allowed_endpoints',
+      'allowed_pool_ids',
+      'default_pool_id',
+      'owner_id',
+      'group_id',
+      'device_id_trust',
     ])
       expect(body).not.toHaveProperty(field)
-    expect(() => keyLimitsPayload(image, 'edit')).toThrow('版本')
-    expect(() => keyLimitsPayload(image, 'create', { isAdmin: false })).toThrow(
-      '管理员'
-    )
-    const actual = keyLimitsPayload(
-      {
-        ...image,
-        imageVersion: 'v',
-        image: { ...image.image!, image_billing: { mode: 'actual' } },
-      },
-      'edit'
-    )
-    expect(actual.image_billing).toEqual({ mode: 'actual' })
-    expect(actual).not.toHaveProperty('imageVersion')
-    expect(
-      keyLimitsPayload({ ...draft, category: 'oauth' }, 'create')
-    ).not.toHaveProperty('image_billing')
   })
-  it('binds all available resources without pools and rejects mixed bindings', () => {
-    const image: KeyLimitsDraft = {
-      ...draft,
-      image: {
-        key_mode: 'image_only',
-        group_id: 1,
-        permission_tier: 'platform',
-        owner_id: null,
-        pool_binding_mode: 'all_resources',
-        allowed_pool_ids: [],
-        default_pool_id: null,
-        allowed_models: ['gpt-image-2.6-flare'],
-        image_billing: { mode: 'per_image' },
-      },
-    }
-    expect(keyLimitsPayload(image, 'create')).toMatchObject({
-      pool_binding_mode: 'all_resources',
-      default_pool_id: null,
-      allowed_pool_ids: [],
-    })
-    for (const pools of [
-      { allowed_pool_ids: ['a'], default_pool_id: null },
-      { allowed_pool_ids: [], default_pool_id: 'a' },
-    ])
-      expect(() =>
-        keyLimitsPayload(
-          { ...image, image: { ...image.image!, ...pools } },
-          'create'
-        )
-      ).toThrow('默认池')
-    expect(() =>
-      keyLimitsPayload(
+
+  it('edits only what changed, so a legacy key keeps its scope', () => {
+    for (const equivalent of [true, false]) {
+      const initial = legacy(equivalent)
+      const draft = keyDraftOf(initial)
+      expect(keyPayload(draft, { isAdmin: true, initial })).toEqual({})
+      const body = keyPayload(
         {
-          ...image,
-          image: { ...image.image!, pool_binding_mode: 'strict_pool' },
+          ...draft,
+          name: 'renamed',
+          quota_usd: 5,
+          rate_limit_5h: 1.5,
+          expires_in_days: 0,
+          group_id: 2,
         },
-        'create'
+        { isAdmin: true, initial }
       )
-    ).toThrow('默认池')
-  })
-  it('saves Gemini as admin-only OAuth without a VM scope', () => {
-    const gemini = {
-      ...draft,
-      category: 'oauth',
-      group_type: 'gemini',
-      vm_pool_id: '',
-    } as const
-    for (const mode of ['create', 'edit'] as const) {
-      expect(keyLimitsPayload(gemini, mode)).toMatchObject({
-        group_type: 'gemini',
-        category: 'oauth',
-        allowed_vms: [],
-        pool_binding_mode: 'legacy_scope',
-        default_pool_id: null,
-        allowed_pool_ids: [],
-        vm_pool_id: null,
+      expect(body).toEqual({
+        name: 'renamed',
+        quota_usd: 5,
+        rate_limit_5h: 1.5,
+        expires_at: null,
+        group_id: 2,
       })
+      for (const field of SCOPE_FIELDS) expect(body).not.toHaveProperty(field)
     }
-    expect(() =>
-      keyLimitsPayload(gemini, 'create', { isAdmin: false })
-    ).toThrow('只允许管理员')
-    expect(() =>
-      keyLimitsPayload({ ...gemini, category: 'api' }, 'create')
-    ).toThrow('宿主机 OAuth')
+    // Converting is an explicit choice, and then the whole scope is sent.
+    const initial = legacy(false)
+    expect(
+      keyPayload(
+        { ...keyDraftOf(initial), scope: convertedScope(initial) },
+        { isAdmin: true, initial }
+      )
+    ).toMatchObject({ access_mode: 'scoped', allowed_pool_ids: ['p1'] })
   })
 
-  it('keeps request and USD quotas separate', () => {
-    expect(keyLimitsPayload(draft, 'create')).toEqual({
-      name: 'ops',
-      category: 'api',
-      max_concurrency: 4,
-      quota_requests: 12,
-      quota_usd: 3.5,
-      rpm: 60,
-      expires_in_days: 30,
-      group_type: 'anthropic',
-      allowed_vms: [],
-      vm_pool_id: null,
-      allowed_models: [],
+  it('opens a user key covering both platforms as all resources and keeps its scope', () => {
+    const own = (over: Partial<KeyScopeSummary> = {}): ApiKeyItem => ({
+      id: 'k',
+      name: 'mine',
+      scope_summary: summary({
+        platforms: ['openai', 'anthropic'],
+        pool_ids: [],
+        pools: [],
+        ...over,
+      }),
     })
+    const initial = own()
+    const draft = keyDraftOf(initial, false)
+    expect(draft.scope).toMatchObject({ access_mode: 'all', platforms: [] })
+    expect(
+      keyPayload({ ...draft, name: 'renamed' }, { isAdmin: false, initial })
+    ).toEqual({ name: 'renamed' })
+    // For an admin, all resources also means Google.
+    expect(keyDraftOf(initial).scope?.access_mode).toBe('scoped')
+    for (const other of [
+      own({ platforms: ['openai'] }),
+      own({ platforms: ['anthropic', 'openai', 'google'] }),
+      own({ pool_ids: ['p1'] }),
+    ])
+      expect(keyScopeOf(other, false)?.access_mode).toBe('scoped')
   })
 
-  it('splits allowed models on commas, spaces and new lines, deduping by case', () => {
+  it('checks numbers and the model list', () => {
+    const draft = { ...keyDraftOf(), name: 'ops' }
+    expect(() => keyPayload({ ...draft, quota_requests: 1.5 }, admin)).toThrow(
+      '总请求次数'
+    )
+    expect(() => keyPayload({ ...draft, quota_usd: -1 }, admin)).toThrow(
+      '总金额上限'
+    )
+    expect(() => keyPayload({ ...draft, name: ' ' }, admin)).toThrow('名称')
+    const tooMany = Array.from({ length: 201 }, (_, i) => `m-${i}`).join(',')
+    expect(() =>
+      keyPayload({ ...draft, allowed_models: tooMany }, admin)
+    ).toThrow('最多 200 个')
     expect(
       parseModelList(
         ' claude-sonnet-5, gpt-6-sol，CLAUDE-SONNET-5\nclaude-haiku-4-5  '
       )
     ).toEqual(['claude-sonnet-5', 'gpt-6-sol', 'claude-haiku-4-5'])
-    expect(parseModelList(' ,  ')).toEqual([])
+    // Emptying the list on edit clears the limit.
+    const initial: ApiKeyItem = { ...legacy(true), allowed_models: ['m'] }
+    expect(
+      keyPayload(
+        { ...keyDraftOf(initial), allowed_models: '' },
+        { isAdmin: true, initial }
+      )
+    ).toEqual({ allowed_models: [] })
   })
 
-  it('sends allowed models on create and edit; empty clears the limit', () => {
-    const limited = { ...draft, allowed_models: 'claude-sonnet-5, gpt-6-sol' }
-    for (const mode of ['create', 'edit'] as const) {
-      expect(keyLimitsPayload(limited, mode).allowed_models).toEqual([
-        'claude-sonnet-5',
-        'gpt-6-sol',
-      ])
-      expect(
-        keyLimitsPayload(limited, mode, { isAdmin: false }).allowed_models
-      ).toEqual(['claude-sonnet-5', 'gpt-6-sol'])
-    }
-    expect(keyLimitsPayload(draft, 'edit').allowed_models).toEqual([])
-    const tooMany = Array.from({ length: 201 }, (_, i) => `m-${i}`).join(',')
-    expect(() =>
-      keyLimitsPayload({ ...draft, allowed_models: tooMany }, 'create')
-    ).toThrow('最多 200 个')
-  })
-
-  it('sends category and permission fields only for admins', () => {
-    const adminPayload = keyLimitsPayload(
-      {
-        ...draft,
-        permission_tier: 'tenant',
-        owner_id: 'u_alice',
-        allowed_endpoints: ['ep_1', 'ep_1', ' ep_2 '],
-        allowed_gemini_envs: ['gem_1', ' '],
-      },
-      'create',
-      { isAdmin: true }
-    )
-    expect(adminPayload).toMatchObject({
-      category: 'api',
-      permission_tier: 'tenant',
-      owner_id: 'u_alice',
-      allowed_endpoints: ['ep_1', 'ep_2'],
-      allowed_gemini_envs: ['gem_1'],
-    })
-
-    const nonAdmin = keyLimitsPayload(
-      {
-        ...draft,
-        permission_tier: 'tenant',
-        owner_id: 'u_alice',
-        allowed_endpoints: ['ep_1'],
-        allowed_gemini_envs: ['gem_1'],
-      },
-      'create',
-      { isAdmin: false }
-    )
-    expect(nonAdmin).not.toHaveProperty('category')
-    expect(nonAdmin).not.toHaveProperty('permission_tier')
-    expect(nonAdmin).not.toHaveProperty('owner_id')
-    expect(nonAdmin).not.toHaveProperty('allowed_endpoints')
-    expect(nonAdmin).not.toHaveProperty('allowed_gemini_envs')
-  })
-
-  it('sends device_id_trust (relay key) only for admins', () => {
-    expect(
-      keyLimitsPayload({ ...draft, device_id_trust: 'untrusted' }, 'edit', {
-        isAdmin: true,
-      })
-    ).toMatchObject({ device_id_trust: 'untrusted' })
-    expect(
-      keyLimitsPayload({ ...draft, device_id_trust: 'trusted' }, 'create', {
-        isAdmin: true,
-      })
-    ).toMatchObject({ device_id_trust: 'trusted' })
-    expect(
-      keyLimitsPayload(draft, 'edit', { isAdmin: true })
-    ).not.toHaveProperty('device_id_trust')
-    expect(
-      keyLimitsPayload({ ...draft, device_id_trust: 'untrusted' }, 'edit', {
-        isAdmin: false,
-      })
-    ).not.toHaveProperty('device_id_trust')
-  })
-
-  it('omits create-only fields from edits and rejects invalid quotas', () => {
-    expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty('name')
-    expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty(
-      'expires_in_days'
-    )
-    expect(() =>
-      keyLimitsPayload({ ...draft, quota_requests: 1.5 }, 'create')
-    ).toThrow('请求额度')
-    expect(() =>
-      keyLimitsPayload({ ...draft, quota_usd: -1 }, 'create')
-    ).toThrow('USD 额度')
-    expect(
-      keyLimitsPayload(
-        { ...draft, group_type: 'all', allowed_vms: ['vm-01'] },
-        'create'
-      )
-    ).toMatchObject({
-      group_type: 'all',
-      allowed_vms: [],
-    })
-    expect(() =>
-      keyLimitsPayload(
-        { ...draft, category: 'oauth', allowed_vms: [] },
-        'create'
-      )
-    ).toThrow('至少选择一台 VM')
-    expect(
-      keyLimitsPayload(
-        { ...draft, category: 'api', group_type: 'openai', allowed_vms: [] },
-        'create'
-      )
-    ).toMatchObject({
-      category: 'api',
-      group_type: 'openai',
-      allowed_vms: [],
-    })
-    expect(
-      keyLimitsPayload(
-        {
-          ...draft,
-          category: 'all',
-          api_endpoint_id: 'ep_tenant',
-          group_type: 'anthropic',
-          allowed_vms: [],
-        },
-        'edit'
-      )
-    ).toMatchObject({
-      category: 'all',
-      api_endpoint_id: 'ep_tenant',
-      group_type: 'anthropic',
-      allowed_vms: [],
-    })
-    expect(
-      keyLimitsPayload(
-        {
-          ...draft,
-          category: 'oauth',
-          permission_tier: 'tenant',
-          owner_id: 'u_alice',
-          group_type: 'anthropic',
-          allowed_vms: [],
-        },
-        'edit'
-      )
-    ).toMatchObject({
-      category: 'oauth',
-      permission_tier: 'tenant',
-      owner_id: 'u_alice',
-      group_type: 'anthropic',
-      allowed_vms: [],
-    })
-  })
-
-  it('handles strict_pool & legacy_scope bindings for admin and strips pool fields for non-admin', () => {
-    const strictDraft: KeyLimitsDraft = {
-      ...draft,
-      category: 'oauth',
-      group_type: 'all',
+  it('keeps image keys apart from the resource scope', () => {
+    const image: NonNullable<KeyDraft['image']> = {
+      key_mode: 'image_only',
+      group_id: 1,
+      permission_tier: 'platform',
+      owner_id: null,
+      allowed_models: ['gpt-image-2.6-flare'],
       pool_binding_mode: 'strict_pool',
-      default_pool_id: 'pool_12345678',
-      allowed_pool_ids: ['pool_87654321'],
+      allowed_pool_ids: ['a', 'b'],
+      default_pool_id: 'a',
+      image_billing: { mode: 'per_image', unit_price_usd: 0.1 },
     }
-
-    const adminCreate = keyLimitsPayload(strictDraft, 'create', {
-      isAdmin: true,
-    })
-    expect(adminCreate).toMatchObject({
-      pool_binding_mode: 'strict_pool',
-      default_pool_id: 'pool_12345678',
-      allowed_pool_ids: ['pool_12345678', 'pool_87654321'],
-      vm_pool_id: 'pool_12345678',
-      group_type: 'all',
-      allowed_vms: [],
-    })
-
-    // Empty strict_pool fails closed
-    expect(() =>
-      keyLimitsPayload(
-        {
-          ...strictDraft,
-          default_pool_id: '',
-          allowed_pool_ids: [],
-        },
-        'create',
-        { isAdmin: true }
-      )
-    ).toThrow('至少选择一个分组池')
-
-    // Legacy mode with cleared pool resets pool fields to null / []
-    const adminLegacy = keyLimitsPayload(
-      {
-        ...draft,
-        group_type: 'all',
-        pool_binding_mode: 'legacy_scope',
-        default_pool_id: '',
-        allowed_pool_ids: [],
-      },
-      'edit',
-      { isAdmin: true }
-    )
-    expect(adminLegacy).toMatchObject({
-      pool_binding_mode: 'legacy_scope',
-      default_pool_id: null,
-      allowed_pool_ids: [],
-      vm_pool_id: null,
-    })
-
-    // Non-admin payload never carries pool fields
-    for (const mode of ['create', 'edit'] as const) {
-      const tenant = keyLimitsPayload(strictDraft, mode, { isAdmin: false })
-      expect(tenant).not.toHaveProperty('pool_binding_mode')
-      expect(tenant).not.toHaveProperty('default_pool_id')
-      expect(tenant).not.toHaveProperty('allowed_pool_ids')
-      expect(tenant).not.toHaveProperty('vm_pool_id')
-      expect(tenant.group_type).toBe('all')
-    }
-
-    // Legacy scope combined with an explicitly selected pool must not fail VM guard
-    const legacyWithPool = keyLimitsPayload(
-      {
-        ...draft,
-        category: 'oauth',
-        group_type: 'anthropic',
-        allowed_vms: [],
-        pool_binding_mode: 'legacy_scope',
-        default_pool_id: 'my-custom-pool',
-        allowed_pool_ids: ['my-custom-pool'],
-      },
-      'create',
-      { isAdmin: true }
-    )
-    expect(legacyWithPool).toMatchObject({
-      pool_binding_mode: 'legacy_scope',
-      default_pool_id: 'my-custom-pool',
-      allowed_pool_ids: ['my-custom-pool'],
-      group_type: 'anthropic',
-    })
-  })
-
-  it('keeps the account API group explicit and clears a previous named pool', () => {
-    const body = keyLimitsPayload(
-      {
-        ...draft,
-        category: 'oauth',
-        group_type: 'openai_apikey',
-        allowed_vms: ['gpt-a', 'gpt-a', 'gpt-b'],
-        vm_pool_id: 'pool_12345678',
-      },
-      'edit'
-    )
+    const draft: KeyDraft = { ...keyDraftOf(), name: 'poster', image }
+    const body = keyPayload(draft, admin)
     expect(body).toMatchObject({
-      category: 'api',
-      group_type: 'openai_apikey',
-      allowed_vms: ['gpt-a', 'gpt-b'],
-      vm_pool_id: null,
+      ...image,
+      category: 'oauth',
+      group_type: 'all',
     })
-  })
-
-  it('requires configured funded account keys and does not open the group to tenants', () => {
-    const apiDraft: KeyLimitsDraft = {
-      ...draft,
-      group_type: 'openai_apikey',
-      allowed_vms: ['gpt-a'],
-    }
-    const configured = {
-      id: 'gpt-a',
-      family: 'codex',
-      openai_api: { has_key: true, enabled: false, balance: '37.000' },
-    } as Vm
-    expect(
-      keyLimitsPayload(apiDraft, 'create', { vms: [configured] })
-    ).toMatchObject({ allowed_vms: ['gpt-a'], category: 'api' })
-    expect(() => keyLimitsPayload(apiDraft, 'create', { vms: [] })).toThrow(
-      '新增账号需已配置 API key'
-    )
-    expect(() =>
-      keyLimitsPayload({ ...apiDraft, allowed_vms: [] }, 'create')
-    ).toThrow('至少选择一个 API 账号')
-    expect(() =>
-      keyLimitsPayload(apiDraft, 'create', { isAdmin: false })
-    ).toThrow('仅管理员')
-  })
-
-  it.each(['anthropic', 'openai', 'openai_apikey'] as const)(
-    'removes deleted selections when editing a %s key',
-    (group_type) => {
-      const family = group_type === 'anthropic' ? 'claude' : 'codex'
-      const old = {
-        id: 'old',
-        family,
-        openai_api: { has_key: true, balance: '0.000' },
-      } as Vm
-      const fresh = {
-        id: 'fresh',
-        family,
-        openai_api: { has_key: true, balance: '37.000' },
-      } as Vm
-      const options = {
-        vms: [old, fresh],
-        currentAllowedVms: ['deleted', 'old'],
-      }
-
-      expect(
-        keyLimitsPayload(
-          {
-            ...draft,
-            category: 'oauth',
-            group_type,
-            allowed_vms: ['deleted', 'fresh'],
-          },
-          'edit',
-          options
-        )
-      ).toMatchObject({ group_type, allowed_vms: ['fresh'] })
-      expect(
-        keyLimitsPayload(
-          {
-            ...draft,
-            category: 'oauth',
-            group_type,
-            allowed_vms: ['deleted', 'old', 'fresh'],
-          },
-          'edit',
-          options
-        )
-      ).toMatchObject({ group_type, allowed_vms: ['old', 'fresh'] })
-    }
-  )
-
-  it.each(['anthropic', 'openai', 'openai_apikey'] as const)(
-    'requires a selection when all bound %s slots have been deleted',
-    (group_type) => {
+    // The image endpoint rejects unknown fields.
+    for (const field of ['access_mode', 'platforms', 'device_id_trust'])
+      expect(body).not.toHaveProperty(field)
+    expect(() => keyPayload(draft, { isAdmin: false })).toThrow('管理员')
+    const initial: ApiKeyItem = { id: 'k', key_mode: 'image_only' }
+    expect(() => keyPayload(draft, { isAdmin: true, initial })).toThrow('版本')
+    for (const wrong of [
+      { default_pool_id: null },
+      { pool_binding_mode: 'all_resources' as const },
+    ])
       expect(() =>
-        keyLimitsPayload(
-          { ...draft, category: 'oauth', group_type, allowed_vms: ['deleted'] },
-          'edit',
-          { vms: [], currentAllowedVms: ['deleted'] }
-        )
-      ).toThrow(
-        group_type === 'openai_apikey'
-          ? '至少选择一个 API 账号'
-          : '至少选择一台 VM'
+        keyPayload({ ...draft, image: { ...image, ...wrong } }, admin)
+      ).toThrow('默认池')
+    expect(
+      keyPayload(
+        {
+          ...draft,
+          image: {
+            ...image,
+            pool_binding_mode: 'all_resources',
+            allowed_pool_ids: [],
+            default_pool_id: null,
+          },
+        },
+        admin
       )
-    }
-  )
-
-  it('preserves create scopes and edits without a supplied VM list', () => {
-    const scopedDraft = {
-      ...draft,
-      category: 'oauth' as const,
-      allowed_vms: ['deleted', 'vm-01'],
-    }
-    expect(
-      keyLimitsPayload(scopedDraft, 'create', { vms: [{ id: 'vm-01' } as Vm] })
-    ).toMatchObject({ allowed_vms: ['deleted', 'vm-01'] })
-    expect(keyLimitsPayload(scopedDraft, 'edit')).toMatchObject({
-      allowed_vms: ['deleted', 'vm-01'],
-    })
-  })
-
-  it('accepts configured zero, negative and unknown balances while validating key presence', () => {
-    const apiDraft: KeyLimitsDraft = {
-      ...draft,
-      group_type: 'openai_apikey',
-      allowed_vms: ['old'],
-    }
-    const old = {
-      id: 'old',
-      family: 'codex',
-      openai_api: { has_key: true, balance: '0.000' },
-    } as Vm
-    const fresh = {
-      id: 'fresh',
-      family: 'codex',
-      plan_type: 'free',
-      openai_api: {
-        has_key: true,
-        balance: '0.0000000000000000001',
-        enabled: false,
-      },
-    } as Vm
-    expect(
-      keyLimitsPayload(apiDraft, 'edit', {
-        vms: [old, fresh],
-        currentAllowedVms: ['old'],
-      })
-    ).toMatchObject({ allowed_vms: ['old'] })
-    expect(
-      keyLimitsPayload({ ...apiDraft, allowed_vms: ['old', 'fresh'] }, 'edit', {
-        vms: [old, fresh],
-        currentAllowedVms: ['old'],
-      })
-    ).toMatchObject({ allowed_vms: ['old', 'fresh'] })
-    expect(
-      keyLimitsPayload(apiDraft, 'create', {
-        vms: [old],
-        currentAllowedVms: ['old'],
-      })
-    ).toMatchObject({ allowed_vms: ['old'] })
-    expect(
-      keyLimitsPayload({ ...apiDraft, allowed_vms: ['old', 'other'] }, 'edit', {
-        vms: [
-          old,
-          {
-            ...old,
-            id: 'other',
-            openai_api: { ...old.openai_api!, balance: '-2' },
-          },
-        ],
-        currentAllowedVms: ['old'],
-      })
-    ).toMatchObject({ allowed_vms: ['old', 'other'] })
-    expect(
-      keyLimitsPayload({ ...apiDraft, allowed_vms: ['unknown'] }, 'create', {
-        vms: [
-          {
-            ...old,
-            id: 'unknown',
-            openai_api: { ...old.openai_api!, balance: null },
-          },
-        ],
-      })
-    ).toMatchObject({ allowed_vms: ['unknown'] })
-    expect(() =>
-      keyLimitsPayload({ ...apiDraft, allowed_vms: ['missing'] }, 'create', {
-        vms: [
-          {
-            ...old,
-            id: 'missing',
-            openai_api: { ...old.openai_api!, has_key: false },
-          },
-        ],
-      })
-    ).toThrow('新增账号需已配置 API key')
+    ).toMatchObject({ pool_binding_mode: 'all_resources' })
   })
 })
 
-describe('OpenAI per-key speed selection', () => {
-  it('round-trips each preset and permits non-admin owners to edit their own keys', () => {
-    for (const { policy, label } of speedPresets) {
-      expect(speedLabel(policy)).toBe(label)
-      const row = { ...draft, category: 'oauth' as const, group_type: 'all' as const, openai_speed_policy: policy }
-      expect(keyLimitsPayload(row, 'create', { isAdmin: false }).openai_speed_policy).toEqual(policy)
-      const restored = keyDraft({ id: 'key-1', category: 'oauth', group_type: 'all', openai_speed_policy: policy }, false)
-      expect(restored.openai_speed_policy).toEqual(policy)
+describe('key scope wording', () => {
+  it('shows proven-identical legacy keys in the new style and marks the rest', () => {
+    expect(keyScopeView(legacy(true))).toMatchObject({
+      kind: 'scope',
+      all: false,
+      pools: [{ id: 'p1', name: '高优池' }],
+      hasChannels: true,
+    })
+    expect(keyScopeOf(legacy(true))).toMatchObject({ allowed_pool_ids: ['p1'] })
+    expect(keyScopeView(legacy(false))).toMatchObject({
+      kind: 'legacy',
+      text: '多个分组池，平时只用默认池',
+    })
+    expect(keyScopeOf(legacy(false))).toBeNull()
+    // No snapshot: still legacy, with no invented numbers.
+    expect(
+      keyScopeView({
+        id: 'k',
+        scope_summary: summary({ kind: 'legacy', conversion: null }),
+      })
+    ).toMatchObject({ kind: 'legacy', text: '沿用旧规则' })
+    // A missing summary is unknown, never "all".
+    expect(keyScopeView({ id: 'k' })).toEqual({ kind: 'unknown' })
+  })
+
+  it('keeps accounts and channels apart and never turns unknown into zero', () => {
+    expect(resourceCountText(3, 1)).toBe('3 个账号、1 个 API 渠道')
+    expect(resourceCountText(3, 0)).toBe('3 个账号，没有 API 渠道')
+    expect(resourceCountText(null, null)).toBe('数量暂时不可用')
+    expect(
+      scopeChangeText({
+        accounts_added: 2,
+        accounts_removed: 0,
+        channels_added: 0,
+        channels_removed: 1,
+      })
+    ).toBe('多 2 个账号，少 1 个 API 渠道')
+    const scope = {
+      access_mode: 'all' as const,
+      platforms: [],
+      allowed_pool_ids: ['p1'],
+      default_pool_id: null,
+      owner_id: null,
+    }
+    const say = (account_count: number | null, channel_count: number | null) =>
+      scopeSentence(scope, {
+        isAdmin: true,
+        poolName: () => '高优池',
+        preview: {
+          account_count,
+          channel_count,
+          platforms: {},
+          pools: [],
+          change: null,
+        },
+      })
+    expect(say(3, 1).text).toBe(
+      '能用全部账号，再加上分组池「高优池」里的资源。以后新增的账号也自动可用。现在共 3 个账号、1 个 API 渠道。'
+    )
+    expect(say(null, null)).toMatchObject({ tone: 'ok' })
+    expect(say(null, null).text).toContain('数量暂时不可用')
+    expect(say(0, 0)).toMatchObject({ tone: 'warn' })
+  })
+})
+
+describe('key editor', () => {
+  it('rejects bad amounts on submit instead of saving them as unlimited', () => {
+    expect(parseAmount('')).toBe(0)
+    expect(parseAmount('12.5')).toBe(12.5)
+    expect(parseAmount('-5')).toBeNull()
+    expect(parseAmount('abc')).toBeNull()
+
+    const pooled = legacy(false)
+    const own: ApiKeyItem = {
+      ...pooled,
+      scope_summary: {
+        ...pooled.scope_summary!,
+        pool_ids: [],
+        pools: [],
+        conversion: {
+          ...pooled.scope_summary!.conversion!,
+          platforms: ['anthropic', 'openai'],
+          allowed_pool_ids: [],
+          default_pool_id: null,
+          reason: 'google_included',
+        },
+      },
+    }
+    // A pool-bound key's scope belongs to the admin: read-only for its user.
+    const readOnly = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: new QueryClient() },
+        createElement(KeyLimitsDialog, {
+          open: true,
+          onOpenChange: () => {},
+          initial: pooled,
+          isAdmin: false,
+          pending: false,
+          onSubmit: () => {},
+        })
+      )
+    )
+    expect(readOnly).toContain('范围由管理员设置')
+    expect(readOnly).not.toContain('改用新规则')
+
+    for (const initial of [null, own]) {
+      formMock.enabled = true
+      formMock.values = []
+      const submitted: KeyDraft[] = []
+      const client = new QueryClient()
+      try {
+        const render = () => {
+          formMock.cursor = 0
+          formMock.inputs = []
+          formMock.forms = []
+          return renderToStaticMarkup(
+            createElement(
+              QueryClientProvider,
+              { client },
+              createElement(KeyLimitsDialog, {
+                open: true,
+                onOpenChange: () => {},
+                initial,
+                isAdmin: false,
+                pending: false,
+                onSubmit: (d) => submitted.push(d),
+              })
+            )
+          )
+        }
+        const input = (suffix: string) =>
+          formMock.inputs.find((i) => i.id?.endsWith(`-${suffix}`))
+        const type = (suffix: string, value: string) => {
+          input(suffix)?.onChange?.({ target: { value } } as never)
+          return render()
+        }
+        const submit = () => {
+          formMock.forms[0]?.onSubmit?.({ preventDefault: () => {} } as never)
+          return render()
+        }
+
+        const html = render()
+        expect(html).toContain(initial ? '改用新规则' : '全部可用')
+        expect(html).not.toContain('分组池')
+        expect(html).not.toContain('计费分组')
+        type('name', '')
+        expect(submit()).toContain('请填写名称')
+        type('name', 'ops')
+        type('quota_usd', '-5')
+        expect(submit()).toContain(AMOUNT_ERROR)
+        expect(input('quota_usd')?.['aria-invalid']).toBe(true)
+        expect(submitted).toHaveLength(0)
+
+        type('quota_usd', '12.5')
+        submit()
+        expect(submitted).toHaveLength(1)
+        expect(submitted[0]).toMatchObject({ name: 'ops', quota_usd: 12.5 })
+        expect(submitted[0].scope?.access_mode).toBe(
+          initial ? undefined : 'all'
+        )
+      } finally {
+        formMock.enabled = false
+        formMock.values = []
+        client.clear()
+      }
     }
   })
-  it('keeps API-only, image and unrelated keys out, and handles two independent values', () => {
-    for (const group_type of ['openai_apikey', 'gemini', 'anthropic']) {
-      expect(canSetSpeed({ group_type })).toBe(false)
-    }
-    expect(canSetSpeed({ category: 'api' })).toBe(false)
-    expect(canSetSpeed({ key_mode: 'image_only' })).toBe(false)
-    expect(canSetSpeed({ category: 'all', group_type: 'pool' })).toBe(true)
-    const custom = { fast_only: 'inherit', ultrafast_capable: 'fast' } as const
-    expect(speedPresets.some(p => p.label === speedLabel(custom))).toBe(false)
-    expect(keyLimitsPayload({ ...draft, category: 'oauth', group_type: 'all', openai_speed_policy: custom }, 'edit')
-      .openai_speed_policy).toEqual(custom)
+})
+
+it('changing speed on a legacy key does not reset resource scope', () => {
+  const initial = { id: 'key', name: 'Codex', category: 'oauth' } as const
+  const draft = keyDraftOf(initial, false)
+  draft.openai_speed_policy = {
+    fast_only: 'fast',
+    ultrafast_capable: 'ultrafast',
+  }
+  expect(keyPayload(draft, { isAdmin: false, initial })).toEqual({
+    openai_speed_policy: draft.openai_speed_policy,
   })
+})
+
+it('keeps account-only API keys separate from platform and pool scopes', () => {
+  const draft = keyDraftOf(null, true)
+  draft.name = 'Account'
+  draft.accountSlots = ['vm-test']
+  const result = keyPayload(draft, { isAdmin: true })
+  expect(result).toMatchObject({
+    category: 'api',
+    group_type: 'openai_apikey',
+    allowed_vms: ['vm-test'],
+  })
+  expect(result).not.toHaveProperty('platforms')
+  expect(result).not.toHaveProperty('access_mode')
+  expect(() => keyPayload(draft, { isAdmin: false })).toThrow()
 })

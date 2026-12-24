@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import type { ProviderChainItem, UsageLogRow } from '@/types/panel-usage-logs'
 import { CheckCircle, InfoIcon, Link2, RefreshCw, XCircle } from 'lucide-react'
 import { formatDuration } from '@/lib/usage-format'
@@ -191,8 +192,13 @@ export function ProviderChainPopover({
   onChainItemClick,
 }: {
   row: UsageLogRow
-  onChainItemClick: (index: number) => void
+  onChainItemClick: (
+    index: number,
+    event?: React.MouseEvent<HTMLButtonElement>,
+    popoverTriggerEl?: HTMLButtonElement | null
+  ) => void
 }) {
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const chain = row.providerChain ?? []
   const name = finalProviderName(row)
   const dot = providerDotClass(name)
@@ -204,6 +210,7 @@ export function ProviderChainPopover({
     <Popover>
       <PopoverTrigger asChild>
         <Button
+          ref={triggerRef}
           type='button'
           variant='ghost'
           className='relative z-10 h-auto min-h-6 w-full min-w-0 p-0 font-normal hover:bg-transparent'
@@ -254,7 +261,9 @@ export function ProviderChainPopover({
                 key={`${item.attemptNumber}-${index}`}
                 type='button'
                 className={`relative -m-1 flex w-[calc(100%+0.5rem)] cursor-pointer gap-2 rounded-md p-1 text-left transition-colors hover:bg-muted/50 ${LOG_FOCUS_RING}`}
-                onClick={() => onChainItemClick(index)}
+                onClick={(event) =>
+                  onChainItemClick(index, event, triggerRef.current)
+                }
               >
                 <div className='flex flex-col items-center'>
                   <div
@@ -342,7 +351,11 @@ export function ProviderCell({
   onChainItemClick,
 }: {
   row: UsageLogRow
-  onChainItemClick: (index: number) => void
+  onChainItemClick: (
+    index: number,
+    event?: React.MouseEvent<HTMLButtonElement>,
+    popoverTriggerEl?: HTMLButtonElement | null
+  ) => void
 }) {
   if (row.blockedBy) {
     return (

@@ -102,13 +102,15 @@ struct RuntimeViewInner {
     project_root: PathBuf,
     routing_file: PathBuf,
     vms_dir: PathBuf,
-    routing: ArcSwap<RoutingSnapshot>,
+    routing: ArcSwap<RoutingViews>,
+    scheduler_routing: arc_swap::ArcSwapOption<RoutingSnapshot>,
     routing_sig: Mutex<Option<FileStatSig>>,
     routing_version: AtomicU64,
     vms: DashMap<CompactString, Arc<VmRuntimeRecord>>,
     vm_db_states: DashMap<CompactString, VmDbRuntimeOverlay>,
     vm_sigs: DashMap<PathBuf, FileStatSig>,
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
+    platform_slots: ArcSwap<HashMap<String, String>>,
     /// Risk scope views by node key, replaced whole by every topology sync.
     scope_accounts: ArcSwap<HashMap<String, Arc<serde_json::Value>>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
@@ -130,11 +132,46 @@ struct RuntimeViewInner {
 ///
 /// Guarantees ZERO per-request synchronous disk I/O on hot paths.
 pub struct RuntimeViewStore {
+    pub platform_secret: std::sync::OnceLock<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    pub overlay: std::sync::OnceLock<Arc<dyn crate::KeyScopeOverlay>>,
     inner: Arc<RuntimeViewInner>,
     db: Option<StoreDatabase>,
 }
 
+struct RoutingViews {
+    source: Arc<RoutingSnapshot>,
+    vendors: [Arc<RoutingSnapshot>; 3],
+}
+
+impl RoutingSnapshot {
+    pub fn for_vendor(self: &Arc<Self>, vendor: &str) -> Arc<Self> {
+        if self.raw.get("vendors").is_none() {
+            return self.clone();
+        }
+        Arc::new(Self {
+            version: self.version,
+            loaded_at_ms: self.loaded_at_ms,
+            raw: vm2_core::routing::vendors::project(&self.raw, vendor),
+        })
+    }
+}
+
+impl RoutingViews {
+    fn new(snapshot: RoutingSnapshot) -> Self {
+        let source = Arc::new(snapshot);
+        let vendors = vm2_core::routing::vendors::NAMES.map(|name| source.for_vendor(name));
+        Self { source, vendors }
+    }
+}
+
 impl RuntimeViewStore {
+    pub fn scheduler_routing(&self) -> Option<Arc<RoutingSnapshot>> {
+        self.inner.scheduler_routing.load_full()
+    }
+
+    pub fn record_scheduler_routing(&self, snapshot: Arc<RoutingSnapshot>) {
+        self.inner.scheduler_routing.store(Some(snapshot));
+    }
     pub fn new(
         config: RuntimeViewConfig,
         db: Option<StoreDatabase>,
@@ -145,17 +182,19 @@ impl RuntimeViewStore {
             project_root: config.project_root,
             routing_file: config.routing_file,
             vms_dir,
-            routing: ArcSwap::from_pointee(RoutingSnapshot {
+            routing: ArcSwap::from_pointee(RoutingViews::new(RoutingSnapshot {
                 version: 0,
                 loaded_at_ms: current_time_ms(),
                 raw: serde_json::Value::Object(serde_json::Map::new()),
-            }),
+            })),
             routing_sig: Mutex::new(None),
+            scheduler_routing: arc_swap::ArcSwapOption::empty(),
             routing_version: AtomicU64::new(0),
             vms: DashMap::new(),
             vm_db_states: DashMap::new(),
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
+            platform_slots: ArcSwap::default(),
             scope_accounts: ArcSwap::default(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
@@ -168,6 +207,8 @@ impl RuntimeViewStore {
         });
 
         let store = Arc::new(Self {
+            overlay: std::sync::OnceLock::new(),
+            platform_secret: std::sync::OnceLock::new(),
             inner: Arc::clone(&inner),
             db,
         });
@@ -370,6 +411,25 @@ impl RuntimeViewStore {
         let records = match db {
             StoreDatabase::Postgres(pool) => load_api_endpoints_pg(pool).await?,
         };
+        let client = db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let mut slots = HashMap::new();
+        if pg_table_columns(&client, "api_endpoint_keys")
+            .await
+            .contains("source_vm_id")
+        {
+            let bindings=client.query("SELECT k.endpoint_id,k.source_vm_id FROM api_endpoint_keys k
+                JOIN openai_api_accounts a ON a.vm_id=k.source_vm_id AND a.account_id=k.source_account_id AND a.key_id=k.id
+                WHERE k.source_vm_id<>'' AND a.enabled=1 AND k.disabled=0 AND a.call_error_json IS NULL
+                AND NOT EXISTS (SELECT 1 FROM api_endpoint_keys other WHERE other.endpoint_id=k.endpoint_id AND other.id<>k.id)",&[]).await.map_err(|e|StoreError::Database(e.to_string()))?;
+            for row in bindings {
+                slots.insert(row.get(0), row.get(1));
+            }
+        }
+        self.inner.platform_slots.store(Arc::new(slots));
         let count = records.len();
         let live_ids: HashSet<CompactString> = records.iter().map(|r| r.id.clone()).collect();
         for rec in records {
@@ -455,7 +515,7 @@ impl RuntimeViewStore {
                     &self.inner.project_root,
                     vm_id.as_str(),
                     overlay,
-                    &routing.raw,
+                    &routing.source.raw,
                 );
                 self.inner.vms.insert(vm_id.clone(), Arc::new(rec));
             }
@@ -517,8 +577,28 @@ impl RuntimeViewStore {
 }
 
 impl FleetSnapshotStore for RuntimeViewStore {
+    fn scope_overlay(&self) -> Option<&dyn crate::KeyScopeOverlay> {
+        self.overlay.get().map(Arc::as_ref)
+    }
     fn routing(&self) -> Arc<RoutingSnapshot> {
-        self.inner.routing.load_full()
+        self.inner.routing.load().source.clone()
+    }
+
+    fn routing_for_vendor(
+        &self,
+        snapshot: Arc<RoutingSnapshot>,
+        vendor: &str,
+    ) -> Arc<RoutingSnapshot> {
+        let views = self.inner.routing.load();
+        if Arc::ptr_eq(&views.source, &snapshot)
+            && let Some(i) = vm2_core::routing::vendors::NAMES
+                .iter()
+                .position(|v| *v == vendor)
+        {
+            return views.vendors[i].clone();
+        }
+        // A save raced with classification. Keep the original request version.
+        snapshot.for_vendor(vendor)
     }
 
     fn routing_file_path(&self) -> Option<PathBuf> {
@@ -546,6 +626,62 @@ impl FleetSnapshotStore for RuntimeViewStore {
             .api_endpoints
             .get(id)
             .map(|e| Arc::clone(e.value()))
+    }
+
+    fn platform_slot(&self, endpoint: &str) -> Option<String> {
+        self.inner.platform_slots.load().get(endpoint).cloned()
+    }
+    fn platform_key<'a>(
+        &'a self,
+        endpoint: &'a str,
+        slot: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<ApiEndpointRecord>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if self.platform_slot(endpoint).as_deref() != Some(slot) {
+                return None;
+            }
+            let vm = self.get_vm(slot)?;
+            if !vm.proxy_ready {
+                return None;
+            }
+            let proxy = vm.proxy_url.as_deref().filter(|s| !s.is_empty())?;
+            let account = vm.account_id.as_deref().filter(|s| !s.is_empty())?;
+            let mut ep = (*self.get_api_endpoint(endpoint)?).clone();
+            if !ep.enabled
+                || !ep.api_key_entries.is_empty()
+                || ep.protocol != "openai"
+                || !matches!(
+                    ep.base_url.trim_end_matches('/'),
+                    "https://api.openai.com" | "https://api.openai.com/v1"
+                )
+            {
+                return None;
+            }
+            let client = self.db.as_ref()?.pool().get().await.ok()?;
+            let row=client.query_opt("SELECT k.id,k.api_key,k.cooldown_until FROM api_endpoint_keys k
+                JOIN openai_api_accounts a ON a.key_id=k.id AND a.vm_id=k.source_vm_id AND a.account_id=k.source_account_id
+                JOIN api_endpoints e ON e.id=k.endpoint_id
+                WHERE k.endpoint_id=$1 AND k.source_vm_id=$2 AND k.source_account_id=$3 AND a.enabled=1
+                  AND a.call_error_json IS NULL AND e.disabled=0 AND k.disabled=0",
+                &[&endpoint,&slot,&account]).await.ok()??;
+            let until = row.get::<_, Option<&str>>(2).and_then(parse_timestamp_str);
+            if until.is_some_and(|t| t > current_time_ms()) {
+                return None;
+            }
+            let api_key = (self.platform_secret.get()?)(row.get(1))?;
+            ep.api_key_entries = vec![ApiEndpointKeyRecord {
+                id: CompactString::from(row.get::<_, &str>(0)),
+                api_key: api_key.clone(),
+                proxy_url: Some(proxy.to_owned()),
+                disabled: false,
+                cooldown_until_ms: until,
+            }];
+            ep.api_key = api_key;
+            ep.proxy_url = Some(proxy.to_owned());
+            ep.headers.clear();
+            Some(ep)
+        })
     }
 
     fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
@@ -652,13 +788,15 @@ impl RuntimeViewInner {
         };
         let version = self.routing_version.fetch_add(1, Ordering::AcqRel) + 1;
         *previous = Some(sig);
-        let inherited_dataplane_changed = inherited_kernel_dataplane(&self.routing.load().raw)
-            != inherited_kernel_dataplane(&parsed);
-        self.routing.store(Arc::new(RoutingSnapshot {
-            version,
-            loaded_at_ms: current_time_ms(),
-            raw: parsed,
-        }));
+        let inherited_dataplane_changed =
+            inherited_kernel_dataplane(&self.routing.load().source.raw)
+                != inherited_kernel_dataplane(&parsed);
+        self.routing
+            .store(Arc::new(RoutingViews::new(RoutingSnapshot {
+                version,
+                loaded_at_ms: current_time_ms(),
+                raw: parsed,
+            })));
         drop(previous);
         if inherited_dataplane_changed {
             // VM records that omit `dataplane` inherit `routing.inference.dataplane`: re-parse them.
@@ -710,7 +848,7 @@ impl RuntimeViewInner {
         let text = fs::read_to_string(path).ok()?;
         let val: serde_json::Value = serde_json::from_str(&text).ok()?;
         let routing = self.routing.load();
-        let mut rec = parse_vm_runtime_record(&self.project_root, &val, &routing.raw)?;
+        let mut rec = parse_vm_runtime_record(&self.project_root, &val, &routing.source.raw)?;
         let id = rec.vm_id.clone();
         if let Some(overlay) = self.vm_db_states.get(&id) {
             apply_vm_db_overlay(&mut rec, overlay.value());
@@ -1971,8 +2109,9 @@ async fn load_api_endpoints_pg(
     };
     let key_sql = format!(
         "SELECT id, endpoint_id, api_key, proxy_url, {cd_sel}
-         FROM api_endpoint_keys
+         FROM api_endpoint_keys k
          WHERE COALESCE(disabled, 0) = 0
+           AND COALESCE(to_jsonb(k)->>'source_vm_id','') = '' AND COALESCE(to_jsonb(k)->>'source_account_id','') = ''
          ORDER BY created_at, id"
     );
     let key_rows = if key_cols.is_empty() {

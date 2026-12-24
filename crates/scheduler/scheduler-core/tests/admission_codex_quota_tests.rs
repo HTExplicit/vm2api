@@ -251,6 +251,7 @@ fn codex_soft_quota_uses_snapshot_fraction_not_hardcoded_95() {
         excluded2[0].reason,
         scheduler_proto::ExcludeReason::QuotaExhausted
     );
+    assert_eq!(excluded2[0].detail, "quota_5h=81.0%>=80.0%(block=true)");
 
     seed_node(
         &nodes,
@@ -768,6 +769,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         CompactString::const_new("claude-opus-5"),
     ];
     max_node.quota_override = Some(NodeQuotaOverride {
+        fable_plan_eligible: None,
         limit_5h: Some(0.90),
         limit_7d: Some(0.95),
         block_on_5h: None,
@@ -2110,6 +2112,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         sub_weight: 10,
         supported_models: vec![],
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency: 3,
             max_sessions: 10,
             max_primary_sessions: None,
@@ -2290,6 +2293,7 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
     };
     let mut node = codex_node("c_ov", None, None);
     node.quota_override = Some(scheduler_proto::NodeQuotaOverride {
+        fable_plan_eligible: None,
         limit_5h: Some(0.60),
         limit_7d: Some(0.95),
         block_on_5h: Some(true),
@@ -2360,6 +2364,7 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
     rt.apply_telemetry_synced(&NodeTelemetryUpdate {
         node_key: NodeKey::from("codex_vm:c_ov"),
         quota_override: Some(Some(scheduler_proto::NodeQuotaOverride {
+            fable_plan_eligible: None,
             limit_5h: Some(0.60),
             limit_7d: Some(0.95),
             block_on_5h: Some(false),
@@ -2401,6 +2406,7 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         sub_weight: 10,
         supported_models: vec![],
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency: 4,
             max_sessions: 4,
             max_primary_sessions: None,
@@ -2556,6 +2562,7 @@ async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
         sub_weight: 10,
         supported_models: vec![],
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency: 4,
             max_sessions: 4,
             max_primary_sessions: None,

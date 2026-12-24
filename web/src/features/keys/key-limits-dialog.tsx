@@ -1,35 +1,32 @@
-import { Skeleton } from '@/components/ui/skeleton'
 import {
   lazy,
   Suspense,
-  memo,
-  useCallback,
+  useEffect,
   useId,
-  useLayoutEffect,
-  useMemo,
   useRef,
   useState,
-  type ComponentProps,
   type ReactNode,
 } from 'react'
-import type { ApiEndpoint } from '@/types/panel-api-endpoints'
-import { canSetSpeed, speedLabel, speedPresets } from './key-speed'
-import type { ApiKeyItem, ImagePolicy, OpenaiSpeedPolicy } from '@/types/panel-keys'
-import type { SchedulerPool } from '@/types/panel-pools'
-import {
-  isPromptLockedProvider,
-  poolModelsSummaryLabel,
-  PROVIDER_SCOPE_LABELS,
-  SYSTEM_PROMPT_MODE_LABELS,
-} from '@/features/pools/pool-rules'
-import type { Vm } from '@/types/panel-vm'
-import { formatBalanceAmount } from '@/lib/decimal-display'
-import { reconcileDraft } from '@/lib/reconcile-draft'
-import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import type { OpenaiSpeedPolicy } from '@/types/panel-keys'
+import type {
+  ApiKeyItem,
+  ImagePolicy,
+  KeyPlatform,
+  KeyScope,
+} from '@/types/panel-keys'
+import { fmtNum, fmtUsd } from '@/lib/format'
+import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -38,132 +35,1090 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { OptionSelect } from '@/components/ui/select'
 import {
-  openaiApiBalanceStatusText,
-  isOpenaiApiKeyCandidate,
-} from '@/features/vm/openai-api-state'
-import { groupTypeOf, keyDraft, type KeyLimitsDraft } from './key-payload'
-import { visibleVmSelection, vmSelectionMode, vmsInGroup } from './key-vm-selection'
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
+import { ChoiceTiles } from '@/components/choice-tiles'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { openaiApiKeysQueryOptions } from '@/features/openai-apikey/queries'
+import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
+import { usersQueryOptions } from '@/features/users/queries'
+import { keyExpiryText } from './key-format'
+import { ICON, KeyPlatformIcon, RowIcon } from './key-icons'
+import {
+  keyDraftOf,
+  parseModelList,
+  scopeKey,
+  type KeyDraft,
+} from './key-payload'
+import { KeyPoolPicker } from './key-pool-picker'
+import {
+  convertedScope,
+  KEY_PLATFORM_LABELS,
+  KEY_PLATFORMS,
+  keyScopeView,
+  scopeChangeText,
+  scopeIsEmpty,
+  scopeSentence,
+} from './key-scope'
+import { canSetSpeed, speedLabel, speedPresets } from './key-speed'
+import { keyGroupsQueryOptions, keyScopePreviewQueryOptions } from './queries'
 
-const PRESETS = {
-  max_concurrency: { label: '并发', values: [0, 1, 2, 4, 8, 16, 20, 32, 64] },
-  quota_requests: { label: '请求额度', values: [0, 1000, 5000, 10000, 50000], editValue: 100000 },
-  rpm: { label: 'RPM', values: [0, 30, 60, 120, 600], editValue: 300 },
-  expires_in_days: { label: '有效期', values: [0, 7, 30, 90, 365] },
+const ImageKeyFields = lazy(() => import('./image-key-fields'))
+
+const CONCURRENCY = [0, 1, 2, 4, 8, 16, 20, 32, 64]
+const REQUESTS = [0, 1000, 5000, 10000, 50000, 100000]
+const RPM = [0, 30, 60, 120, 300, 600]
+const DAYS = [30, 7, 90, 365, 0]
+/** 连续点选合并成一次预览请求。 */
+const PREVIEW_DELAY_MS = 200
+
+const AMOUNT_FIELDS = [
+  'quota_usd',
+  'rate_limit_5h',
+  'rate_limit_1d',
+  'rate_limit_7d',
+] as const
+type AmountField = (typeof AMOUNT_FIELDS)[number]
+const WINDOWS: [AmountField, string][] = [
+  ['rate_limit_5h', '每 5 小时'],
+  ['rate_limit_1d', '每 1 天'],
+  ['rate_limit_7d', '每 7 天'],
+]
+export const AMOUNT_ERROR = '金额要填 0 或更大的数字，留空表示不限'
+
+/** 留空 = 不限（0）；写错时返回 null，不能悄悄变成不限。 */
+export function parseAmount(raw: string): number | null {
+  const text = raw.trim()
+  if (!text) return 0
+  const value = Number(text)
+  return Number.isFinite(value) && value >= 0 ? value : null
 }
-type PresetField = keyof typeof PRESETS
 
-const EMPTY_IDS: string[] = []
-const EMPTY_VMS: Vm[] = []
-
-export type { KeyLimitsDraft } from './key-payload'
-
-function withCurrent(opts: number[], current: number): number[] {
-  if (opts.includes(current)) return opts
-  return [...opts, current].sort((a, b) => a - b)
+function withCurrent(options: number[], current: number): number[] {
+  return options.includes(current)
+    ? options
+    : [...options, current].sort((a, b) => a - b)
 }
 
-function optLabel(field: PresetField, n: number): string {
-  if (n === 0) return field === 'expires_in_days' ? '永久' : '不限'
-  if (field === 'expires_in_days') return n === 365 ? '一年' : `${n} 天`
-  return field === 'quota_requests' && n >= 1000 ? `${n / 1000}k` : String(n)
+export type KeyLimitsDialogProps = {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  /** 有值 = 编辑。每次打开由调用方换 key 重新挂载，所以只读一次。 */
+  initial?: ApiKeyItem | null
+  startImage?: boolean
+  startName?: string
+  isAdmin: boolean
+  defaultConcurrency?: number
+  pending: boolean
+  saveError?: Error | null
+  onSubmit: (draft: KeyDraft) => void
+  /** 更换用途并新建，沿用当前名称。 */
+  onReissue?: (name: string) => void
 }
 
-function poolOptionMeta(pool: SchedulerPool): string {
-  const provider =
-    PROVIDER_SCOPE_LABELS[pool.provider_scope] || pool.provider_scope
-  const prompt = isPromptLockedProvider(pool.provider_scope)
-    ? '透传'
-    : SYSTEM_PROMPT_MODE_LABELS[pool.system_prompt_mode] ||
-      pool.system_prompt_mode
-  const models = poolModelsSummaryLabel(pool.allowed_models, { compact: true })
-  const modelPart =
-    pool.allowed_models && pool.allowed_models.length > 0 ? ` · ${models}` : ''
-  return `${provider} · ${prompt}${modelPart}${pool.enabled ? '' : ' · 已停用'}`
+export function KeyLimitsDialog({
+  open,
+  onOpenChange,
+  initial = null,
+  startImage = false,
+  startName = '',
+  isAdmin,
+  defaultConcurrency,
+  pending,
+  saveError,
+  onSubmit,
+  onReissue,
+}: KeyLimitsDialogProps) {
+  const uid = useId()
+  const image = initial ? initial.key_mode === 'image_only' : startImage
+  const [start] = useState(() => {
+    const draft = keyDraftOf(initial, isAdmin)
+    if (!initial) draft.name = startName
+    const amounts = Object.fromEntries(
+      AMOUNT_FIELDS.map((f) => [f, draft[f] ? String(draft[f]) : ''])
+    ) as Record<AmountField, string>
+    return { draft, amounts }
+  })
+  const [draft, setDraft] = useState(start.draft)
+  const [amounts, setAmounts] = useState(start.amounts)
+  /** 字符串 = 还不能保存的原因。 */
+  const [policy, setPolicy] = useState<ImagePolicy | string>(
+    '正在加载生图模型…'
+  )
+  const [imageTouched, setImageTouched] = useState(false)
+  const [more, setMore] = useState(false)
+  const [error, setError] = useState<{ field: string; text: string } | null>(
+    null
+  )
+  const [leaving, setLeaving] = useState<null | 'close' | 'reissue'>(null)
+  const submitting = useRef(false)
+  useEffect(() => {
+    if (!pending) submitting.current = false
+  }, [pending, saveError])
+
+  const accounts = useQuery(
+    openaiApiKeysQueryOptions(isAdmin && open && !!draft.accountSlots)
+  )
+  const scope = draft.accountSlots ? null : draft.scope
+  const [settled, setSettled] = useState(scope)
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(scope), PREVIEW_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [scope])
+
+  const view = initial ? keyScopeView(initial, isAdmin) : null
+  // 后端不允许普通用户改动带分组池或 Google 的范围。
+  const locked =
+    !isAdmin &&
+    !!initial &&
+    (!!initial.scope_summary?.pool_ids.length ||
+      !!initial.scope_summary?.platforms?.includes('google'))
+  const editable = !image && !locked && scope !== null
+
+  const pools = useQuery({
+    ...schedulerPoolsQueryOptions(),
+    enabled: open && isAdmin,
+  })
+  const users = useQuery({ ...usersQueryOptions(), enabled: open && isAdmin })
+  const groups = useQuery({
+    ...keyGroupsQueryOptions(),
+    enabled: open && isAdmin && !image && more,
+  })
+  const preview = useQuery({
+    ...keyScopePreviewQueryOptions(
+      settled ?? convertedScope(initial ?? { id: '' }),
+      initial?.id
+    ),
+    enabled: open && editable && settled !== null,
+    placeholderData: keepPreviousData,
+  })
+  // 只有和当前选择对得上的结果才用来说明范围，旧结果不算。
+  const fresh =
+    settled === scope && !preview.isPlaceholderData && !preview.isError
+      ? preview.data
+      : undefined
+
+  const scopeChanged = scopeKey(scope) !== scopeKey(start.draft.scope)
+  const converting = view?.kind === 'legacy' && scope !== null
+  // 改动已有密钥的范围时，先让人看到增减再允许保存。
+  const awaitingChange =
+    !!initial && editable && scopeChanged && !scopeIsEmpty(scope) && !fresh
+  const dirty =
+    JSON.stringify([draft, amounts]) !==
+      JSON.stringify([start.draft, start.amounts]) || imageTouched
+  const conflict =
+    !!saveError &&
+    'code' in saveError &&
+    saveError.code === 'image_config_conflict'
+
+  const patch = (next: Partial<KeyDraft>) => {
+    setError(null)
+    setDraft((d) => ({ ...d, ...next }))
+  }
+  const patchScope = (next: Partial<KeyScope>) => {
+    setError(null)
+    setDraft((d) => (d.scope ? { ...d, scope: { ...d.scope, ...next } } : d))
+  }
+  const poolName = (id: string) =>
+    pools.data?.find((p) => p.id === id)?.name ||
+    initial?.scope_summary?.pools?.find((p) => p.id === id)?.name ||
+    id
+  const userName = (id: string) =>
+    users.data?.items?.find((u) => u.id === id)?.username || id
+
+  function fail(field: string, text: string) {
+    setError({ field, text })
+    if (field === 'quota_usd' || field.startsWith('rate_limit')) setMore(true)
+    if (typeof requestAnimationFrame === 'function')
+      requestAnimationFrame(() =>
+        document.getElementById(`${uid}-${field}`)?.focus()
+      )
+  }
+  const errorProps = (field: string) =>
+    error?.field === field
+      ? { 'aria-invalid': true, 'aria-describedby': `${uid}-error` }
+      : undefined
+  const errorText = (...fields: string[]) =>
+    error && fields.includes(error.field) ? (
+      <p
+        id={`${uid}-error`}
+        role='alert'
+        className='mt-1.5 text-xs text-destructive'
+      >
+        {error.text}
+      </p>
+    ) : null
+
+  function leave(how: 'close' | 'reissue') {
+    if (pending) return
+    if (dirty) setLeaving(how)
+    else finish(how)
+  }
+  function finish(how: 'close' | 'reissue') {
+    setLeaving(null)
+    if (how === 'reissue') onReissue?.(draft.name)
+    else onOpenChange(false)
+  }
+
+  function submit() {
+    if (pending || submitting.current || conflict || awaitingChange) return
+    if (initial && !dirty) {
+      onOpenChange(false)
+      return
+    }
+    if (!draft.name.trim()) {
+      fail('name', '请填写名称，方便以后辨认。')
+      return
+    }
+    if (draft.accountSlots && !draft.accountSlots.length) {
+      return fail('scope', '请选择至少一个已绑定 API 的账号')
+    }
+    if (!image && scope && !locked && scopeIsEmpty(scope)) {
+      fail(
+        'scope',
+        `请至少选一个平台${isAdmin ? '或分组池' : ''}，或改选「全部可用」。`
+      )
+      return
+    }
+    const values = {} as Record<AmountField, number>
+    for (const field of AMOUNT_FIELDS) {
+      const value = parseAmount(amounts[field])
+      if (value === null) {
+        fail(field, AMOUNT_ERROR)
+        return
+      }
+      values[field] = value
+    }
+    if (image && typeof policy === 'string') return
+    setError(null)
+    submitting.current = true
+    onSubmit({
+      ...draft,
+      ...values,
+      ...(image && typeof policy !== 'string' ? { image: policy } : {}),
+    })
+  }
+
+  const number = (
+    field: 'quota_requests' | 'rpm',
+    label: string,
+    options: number[]
+  ) => (
+    <Pick
+      id={`${uid}-${field}`}
+      label={label}
+      value={String(draft[field])}
+      onChange={(v) => patch({ [field]: Number(v) })}
+      options={withCurrent(options, draft[field]).map((n) => [
+        String(n),
+        n ? `${fmtNum(n)} 次` : '不限',
+      ])}
+    />
+  )
+  const amount = (field: AmountField, label: string) => (
+    <div className='space-y-1.5'>
+      <Label htmlFor={`${uid}-${field}`}>{label}</Label>
+      <Input
+        id={`${uid}-${field}`}
+        inputMode='decimal'
+        placeholder='不限'
+        className='tabular-nums'
+        value={amounts[field]}
+        {...errorProps(field)}
+        onChange={(e) => {
+          setError(null)
+          setAmounts((a) => ({ ...a, [field]: e.target.value }))
+        }}
+      />
+      {errorText(field)}
+    </div>
+  )
+
+  const sentence = draft.accountSlots
+    ? {
+        tone: 'ok' as const,
+        text: `仅使用选中的 ${draft.accountSlots.length} 个 OpenAI API 账号。`,
+      }
+    : locked
+      ? {
+          tone: 'ok' as const,
+          text: '范围由管理员设置，保存其他设置不会改变它。',
+        }
+      : image
+        ? typeof policy === 'string'
+          ? { tone: 'warn' as const, text: policy }
+          : {
+              tone: 'ok' as const,
+              text: `只能用 ${policy.allowed_models.length} 个生图模型，资源来自${policy.pool_binding_mode === 'all_resources' ? '全部可用账号' : `${policy.allowed_pool_ids.length} 个分组池`}。不能聊天。`,
+            }
+        : scope
+          ? scopeSentence(scope, {
+              isAdmin,
+              poolName,
+              ownerName: scope.owner_id ? userName(scope.owner_id) : undefined,
+              preview: fresh,
+            })
+          : {
+              tone: 'ok' as const,
+              text: '范围保持不变，只保存其他设置。',
+            }
+  const changeText =
+    initial && editable && scopeChanged && !scopeIsEmpty(scope) && fresh
+      ? fresh.change
+        ? scopeChangeText(fresh.change)
+          ? `保存后比现在${scopeChangeText(fresh.change)}。`
+          : '保存后能用的账号和渠道和现在一样。'
+        : '暂时算不出保存后的增减。'
+      : ''
+  const windows = WINDOWS.filter(([f]) => parseAmount(amounts[f])).length
+  const usd = parseAmount(amounts.quota_usd)
+  const models = parseModelList(draft.allowed_models).length
+  const moreText = [
+    draft.expires_in_days === null
+      ? initial?.expires_at
+        ? `有效期 ${keyExpiryText(initial).text}`
+        : '永不过期'
+      : draft.expires_in_days
+        ? `${draft.expires_in_days} 天后过期`
+        : '永不过期',
+    usd
+      ? `上限 ${fmtUsd(usd)}`
+      : draft.quota_requests
+        ? `上限 ${fmtNum(draft.quota_requests)} 次`
+        : '额度不限',
+    draft.max_concurrency === null
+      ? '默认并发'
+      : draft.max_concurrency
+        ? `并发 ${draft.max_concurrency}`
+        : '并发不限',
+    draft.rpm ? `每分钟 ${fmtNum(draft.rpm)} 次` : '',
+    windows ? `${windows} 个时段上限` : '',
+    image ? '' : models ? `限 ${models} 个模型` : '模型不限',
+    draft.device_id_trust === 'untrusted' ? '中转' : '',
+    scope?.owner_id ? `归属 ${userName(scope.owner_id)}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  const group = draft.group_id ?? initial?.group_id ?? 1
+  const groupList = groups.data ?? []
+  const ownerId = scope?.owner_id ?? initial?.owner_id ?? ''
+  const owners = (users.data?.items ?? []).filter(
+    (u) => u.enabled || u.id === ownerId
+  )
+  const title = initial ? '编辑密钥' : image ? '创建生图密钥' : '创建密钥'
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) leave('close')
+      }}
+    >
+      <DialogContent className='flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:rounded-none max-sm:border-0 sm:max-w-2xl'>
+        <DialogHeader className='px-4 pt-4 pb-3 text-start sm:px-6 sm:pt-5'>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription className='sr-only'>
+            设置密钥的名称、能用的资源、额度和限速
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          noValidate
+          autoComplete='off'
+          className='flex min-h-0 flex-1 flex-col'
+          onSubmit={(e) => {
+            e.preventDefault()
+            submit()
+          }}
+        >
+          <div className='min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-4 pt-1 pb-5 sm:px-6'>
+            <div className='space-y-1.5'>
+              <Label htmlFor={`${uid}-name`}>名称</Label>
+              <Input
+                id={`${uid}-name`}
+                required
+                maxLength={100}
+                value={draft.name}
+                placeholder={image ? '例如：海报生成' : '例如：办公电脑'}
+                {...errorProps('name')}
+                onChange={(e) => patch({ name: e.target.value })}
+              />
+              {errorText('name')}
+            </div>
+
+            {isAdmin && !image && !initial && (
+              <label className='flex items-center gap-2 text-sm'>
+                <input
+                  type='checkbox'
+                  checked={!!draft.accountSlots}
+                  onChange={(e) =>
+                    patch({ accountSlots: e.target.checked ? [] : undefined })
+                  }
+                />
+                仅使用指定账号的 OpenAI API
+              </label>
+            )}
+            {!image &&
+              !draft.accountSlots &&
+              (draft.scope
+                ? draft.scope.access_mode === 'all' ||
+                  draft.scope.platforms.includes('openai') ||
+                  draft.scope.allowed_pool_ids.length > 0
+                : canSetSpeed(initial ?? {})) && (
+                <SpeedSettings
+                  value={draft.openai_speed_policy}
+                  onChange={(v) => patch({ openai_speed_policy: v })}
+                />
+              )}
+            {draft.accountSlots ? (
+              <section className='space-y-2'>
+                <h3 className='text-sm font-semibold'>OpenAI API 账号</h3>
+                {isAdmin && accounts.isLoading && (
+                  <Skeleton className='h-12 w-full' />
+                )}
+                {isAdmin && accounts.isError && (
+                  <p>账号加载失败，已保留原选择。</p>
+                )}
+                {accounts.data?.items
+                  .filter((a) => a.has_key)
+                  .map((a) => (
+                    <label
+                      key={a.vm_id}
+                      className='flex items-center gap-2 text-sm'
+                    >
+                      <input
+                        type='checkbox'
+                        checked={draft.accountSlots?.includes(a.vm_id)}
+                        onChange={(e) =>
+                          patch({
+                            accountSlots: e.target.checked
+                              ? [...(draft.accountSlots ?? []), a.vm_id]
+                              : draft.accountSlots?.filter(
+                                  (v) => v !== a.vm_id
+                                ),
+                          })
+                        }
+                      />
+                      {a.slot_name}
+                      {a.enabled ? '' : '（已停用）'}
+                    </label>
+                  ))}
+                {isAdmin &&
+                  accounts.data &&
+                  !accounts.data.items.some((a) => a.has_key) && (
+                    <p>当前没有已绑定 API 的账号。</p>
+                  )}
+                <p className='text-sm'>
+                  已选择 {draft.accountSlots.length} 个账号
+                </p>
+                {errorText('scope')}
+              </section>
+            ) : image ? (
+              <div
+                onChange={() => setImageTouched(true)}
+                onClick={(e) => {
+                  if ((e.target as HTMLElement).closest('button'))
+                    setImageTouched(true)
+                }}
+              >
+                <Suspense fallback={<Skeleton className='h-48 w-full' />}>
+                  <ImageKeyFields
+                    initial={initial}
+                    pools={pools.data}
+                    poolsLoading={pools.isPending}
+                    poolsError={pools.isError}
+                    users={users.data?.items}
+                    onPolicy={setPolicy}
+                  />
+                </Suspense>
+              </div>
+            ) : !scope || locked ? (
+              <section className='space-y-2'>
+                <h3 className='text-sm font-semibold'>能用什么</h3>
+                <div className='space-y-2 rounded-lg border border-(--status-caution)/40 bg-(--status-caution-bg) p-3 text-sm'>
+                  {locked ? (
+                    <p>这把密钥的范围由管理员设置，你可以改其他设置。</p>
+                  ) : view?.kind === 'legacy' ? (
+                    <>
+                      <p className='font-medium'>旧配置：{view.text}</p>
+                      <p className='text-xs'>
+                        {view.why}只改其他设置时，权限保持不变。
+                      </p>
+                      <Button
+                        type='button'
+                        size='sm'
+                        variant='outline'
+                        onClick={() =>
+                          patch({ scope: convertedScope(initial!) })
+                        }
+                      >
+                        改用新规则
+                      </Button>
+                    </>
+                  ) : (
+                    <p>
+                      范围暂时读不出来，请稍后刷新再改。其他设置可以照常保存。
+                    </p>
+                  )}
+                </div>
+              </section>
+            ) : (
+              <section className='space-y-4'>
+                <div className='space-y-2'>
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <h3 className='text-sm font-semibold'>能用什么</h3>
+                    {converting ? (
+                      <Button
+                        type='button'
+                        size='sm'
+                        variant='ghost'
+                        onClick={() => patch({ scope: null })}
+                      >
+                        恢复旧配置
+                      </Button>
+                    ) : null}
+                  </div>
+                  {converting && view.kind === 'legacy' ? (
+                    <p className='text-xs text-(--status-caution)'>
+                      原来是旧配置：{view.text}。{view.why}
+                    </p>
+                  ) : null}
+                  <ChoiceTiles
+                    label='能用什么'
+                    value={scope.access_mode}
+                    onChange={(access_mode) =>
+                      patchScope({
+                        access_mode,
+                        ...(access_mode === 'all' ? { platforms: [] } : {}),
+                      })
+                    }
+                    choices={[
+                      {
+                        value: 'all',
+                        title: '全部可用',
+                        detail: isAdmin
+                          ? '全部账号，含以后新增的；不含 API 渠道'
+                          : '全部 Anthropic 和 OpenAI 账号，含以后新增的',
+                      },
+                      {
+                        value: 'scoped',
+                        title: '指定范围',
+                        detail: isAdmin
+                          ? '按平台选，也可以只选分组池'
+                          : '按平台选',
+                      },
+                    ]}
+                  />
+                </div>
+
+                {scope.access_mode === 'scoped' ? (
+                  <fieldset
+                    id={`${uid}-scope`}
+                    tabIndex={-1}
+                    className='outline-none motion-safe:animate-in motion-safe:duration-200 motion-safe:fade-in-0'
+                    {...errorProps('scope')}
+                  >
+                    <legend className='mb-2 text-sm font-medium'>
+                      平台
+                      <span className='font-normal text-muted-foreground'>
+                        （可多选，选中即可用该平台全部账号）
+                      </span>
+                    </legend>
+                    <div className='grid gap-2 sm:grid-cols-3'>
+                      {KEY_PLATFORMS.filter(
+                        (p) => isAdmin || p !== 'google'
+                      ).map((p) => (
+                        <PlatformTile
+                          key={p}
+                          platform={p}
+                          count={preview.data?.platforms[p]}
+                          loading={preview.isPending}
+                          checked={scope.platforms.includes(p)}
+                          onChange={(on) =>
+                            patchScope({
+                              platforms: KEY_PLATFORMS.filter((x) =>
+                                x === p ? on : scope.platforms.includes(x)
+                              ),
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </fieldset>
+                ) : null}
+
+                {isAdmin ? (
+                  <KeyPoolPicker
+                    pools={pools.data}
+                    loading={pools.isPending}
+                    failed={pools.isError}
+                    onRetry={() => void pools.refetch()}
+                    selected={scope.allowed_pool_ids}
+                    poolName={poolName}
+                    counts={fresh?.pools}
+                    onChange={(ids) =>
+                      patchScope({
+                        allowed_pool_ids: ids,
+                        ...(scope.default_pool_id &&
+                        !ids.includes(scope.default_pool_id)
+                          ? { default_pool_id: null }
+                          : {}),
+                      })
+                    }
+                  />
+                ) : null}
+                {errorText('scope')}
+              </section>
+            )}
+
+            <Collapsible
+              open={more}
+              onOpenChange={setMore}
+              className='rounded-lg border bg-card'
+            >
+              <CollapsibleTrigger className='flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2.5 text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50'>
+                <span className='min-w-0'>
+                  <span className='block text-sm font-medium'>更多设置</span>
+                  <span className='block text-xs text-muted-foreground'>
+                    {moreText}
+                  </span>
+                </span>
+                <RowIcon
+                  d={ICON.down}
+                  className={cn(
+                    'size-4 shrink-0 transition-transform duration-200 motion-reduce:transition-none',
+                    more && 'rotate-180'
+                  )}
+                />
+              </CollapsibleTrigger>
+              <CollapsibleContent className='space-y-5 px-3 pt-1 pb-4'>
+                <Group title='额度与有效期'>
+                  <Pick
+                    id={`${uid}-days`}
+                    label='有效期'
+                    value={
+                      draft.expires_in_days === null
+                        ? 'keep'
+                        : String(draft.expires_in_days)
+                    }
+                    onChange={(v) =>
+                      patch({
+                        expires_in_days: v === 'keep' ? null : Number(v),
+                      })
+                    }
+                    options={[
+                      ...(initial
+                        ? [
+                            [
+                              'keep',
+                              `保持不变（${keyExpiryText(initial).text}）`,
+                            ] as [string, string],
+                          ]
+                        : []),
+                      ...DAYS.map((n): [string, string] => [
+                        String(n),
+                        n ? `${initial ? '从今天起 ' : ''}${n} 天` : '永不过期',
+                      ]),
+                    ]}
+                  />
+                  {amount('quota_usd', '总金额上限（美元）')}
+                  {number('quota_requests', '总请求次数', REQUESTS)}
+                  {isAdmin && !image ? (
+                    <Pick
+                      id={`${uid}-group`}
+                      label='计费分组'
+                      value={String(group)}
+                      disabled={!groups.data}
+                      hint={
+                        groups.isError
+                          ? '分组列表没有加载出来，暂时不能修改。'
+                          : undefined
+                      }
+                      onChange={(v) => patch({ group_id: Number(v) })}
+                      options={[
+                        ...(groupList.some((g) => g.id === group)
+                          ? []
+                          : [
+                              [String(group), `分组 ${group}`] as [
+                                string,
+                                string,
+                              ],
+                            ]),
+                        ...groupList.map((g): [string, string] => [
+                          String(g.id),
+                          `${g.name}（${g.rate_multiplier}×）`,
+                        ]),
+                      ]}
+                    />
+                  ) : null}
+                </Group>
+
+                <Group title='速率'>
+                  <Pick
+                    id={`${uid}-concurrency`}
+                    label='同时进行的请求'
+                    value={
+                      draft.max_concurrency === null
+                        ? 'default'
+                        : String(draft.max_concurrency)
+                    }
+                    onChange={(v) =>
+                      patch({
+                        max_concurrency: v === 'default' ? null : Number(v),
+                      })
+                    }
+                    options={[
+                      ...(initial
+                        ? []
+                        : [
+                            [
+                              'default',
+                              defaultConcurrency == null
+                                ? '跟随系统默认'
+                                : `跟随系统默认（${defaultConcurrency || '不限'}）`,
+                            ] as [string, string],
+                          ]),
+                      ...withCurrent(
+                        CONCURRENCY,
+                        draft.max_concurrency ?? 0
+                      ).map((n): [string, string] => [
+                        String(n),
+                        n ? `${n} 个` : '不限',
+                      ]),
+                    ]}
+                  />
+                  {number('rpm', '每分钟请求', RPM)}
+                  <fieldset className='sm:col-span-2'>
+                    <legend className='mb-2 text-sm font-medium'>
+                      时段金额上限（美元）
+                    </legend>
+                    <div className='grid gap-3 sm:grid-cols-3'>
+                      {WINDOWS.map(([field, label]) => (
+                        <div key={field}>{amount(field, label)}</div>
+                      ))}
+                    </div>
+                  </fieldset>
+                </Group>
+
+                {image ? null : (
+                  <Group title='模型与客户端'>
+                    <div className='space-y-1.5 sm:col-span-2'>
+                      <Label htmlFor={`${uid}-models`}>只允许这些模型</Label>
+                      <Input
+                        id={`${uid}-models`}
+                        value={draft.allowed_models}
+                        placeholder='留空表示不限'
+                        aria-describedby={`${uid}-models-hint`}
+                        onChange={(e) =>
+                          patch({ allowed_models: e.target.value })
+                        }
+                      />
+                      <p
+                        id={`${uid}-models-hint`}
+                        className='text-xs text-muted-foreground'
+                      >
+                        填客户端请求里写的模型名，用逗号分隔；名单外的模型返回
+                        400。
+                      </p>
+                    </div>
+                    {isAdmin && scope?.allowed_pool_ids.length ? (
+                      <Pick
+                        id={`${uid}-priority`}
+                        label='先用哪个分组池'
+                        hint='只影响先后，不影响能用什么。'
+                        value={scope.default_pool_id ?? 'none'}
+                        onChange={(v) =>
+                          patchScope({
+                            default_pool_id: v === 'none' ? null : v,
+                          })
+                        }
+                        options={[
+                          ['none', '不指定（先账号，后 API 渠道）'],
+                          ...scope.allowed_pool_ids.map(
+                            (id): [string, string] => [id, poolName(id)]
+                          ),
+                        ]}
+                      />
+                    ) : null}
+                    {isAdmin ? (
+                      <label className='flex min-h-6 cursor-pointer items-start gap-2 text-sm sm:col-span-2 pointer-coarse:min-h-11'>
+                        <input
+                          type='checkbox'
+                          className='mt-0.5 size-4 shrink-0'
+                          checked={draft.device_id_trust === 'untrusted'}
+                          onChange={(e) =>
+                            patch({
+                              device_id_trust: e.target.checked
+                                ? 'untrusted'
+                                : 'trusted',
+                            })
+                          }
+                        />
+                        <span>
+                          用于中转，不信任客户端上报的设备 ID
+                          <span className='block text-xs text-muted-foreground'>
+                            多个终端用户共用这把密钥时勾选：不按设备封禁，会话封禁、拒答指纹和相似拦截照常。
+                          </span>
+                        </span>
+                      </label>
+                    ) : null}
+                  </Group>
+                )}
+
+                {isAdmin && !image ? (
+                  <Group title='归属'>
+                    <Pick
+                      id={`${uid}-owner`}
+                      label='资源归属'
+                      hint={
+                        !scope
+                          ? '改用新规则后才能更换归属。'
+                          : users.isError
+                            ? '用户列表没有加载出来，暂时不能修改。'
+                            : '密钥只能用归属方名下的资源。'
+                      }
+                      disabled={!scope || !users.data}
+                      value={ownerId || 'platform'}
+                      onChange={(v) =>
+                        patchScope({ owner_id: v === 'platform' ? null : v })
+                      }
+                      options={[
+                        ['platform', '平台资源'],
+                        ...(ownerId && !owners.some((u) => u.id === ownerId)
+                          ? [[ownerId, ownerId] as [string, string]]
+                          : []),
+                        ...owners.map((u): [string, string] => [
+                          u.id,
+                          u.username,
+                        ]),
+                      ]}
+                    />
+                  </Group>
+                ) : null}
+
+                {isAdmin && initial && onReissue ? (
+                  <Group title='用途'>
+                    <div className='flex flex-wrap items-center gap-3 text-sm sm:col-span-2'>
+                      {image ? '生图专属密钥' : '普通密钥'}
+                      ，创建后不能直接更换。
+                      <Button
+                        type='button'
+                        size='sm'
+                        variant='outline'
+                        disabled={pending}
+                        onClick={() => leave('reissue')}
+                      >
+                        更换用途并新建
+                      </Button>
+                    </div>
+                  </Group>
+                ) : null}
+              </CollapsibleContent>
+            </Collapsible>
+          </div>
+
+          <div className='space-y-3 border-t bg-card px-4 pt-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] sm:px-6'>
+            <div role='status' className='flex items-start gap-2 text-sm'>
+              {sentence.tone === 'ok' ? (
+                <RowIcon
+                  d={ICON.ok}
+                  className='mt-0.5 size-4 shrink-0 text-(--status-ok)'
+                />
+              ) : (
+                <RowIcon
+                  d={ICON.warn}
+                  className='mt-0.5 size-4 shrink-0 text-(--status-caution)'
+                />
+              )}
+              <div className='min-w-0 break-words'>
+                {sentence.text}
+                {changeText ? (
+                  <span className='block text-xs text-(--status-caution)'>
+                    {changeText}
+                  </span>
+                ) : null}
+                {editable && preview.isError ? (
+                  <span className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                    资源数量没有加载出来
+                    {awaitingChange ? '，看到增减后才能保存' : ''}。
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='ghost'
+                      onClick={() => void preview.refetch()}
+                    >
+                      重新加载数量
+                    </Button>
+                  </span>
+                ) : awaitingChange ? (
+                  <span className='block text-xs text-muted-foreground'>
+                    正在核对保存后的增减…
+                  </span>
+                ) : null}
+              </div>
+            </div>
+            {saveError ? (
+              <p
+                role='alert'
+                className='rounded-md border border-destructive/40 px-3 py-2 text-sm text-destructive'
+              >
+                没有保存成功：{saveError.message}
+              </p>
+            ) : null}
+            <DialogFooter>
+              <Button
+                type='button'
+                variant='outline'
+                disabled={pending}
+                onClick={() => leave('close')}
+              >
+                取消
+              </Button>
+              <Button
+                type='submit'
+                loading={pending}
+                disabled={
+                  pending ||
+                  conflict ||
+                  awaitingChange ||
+                  (image && typeof policy === 'string')
+                }
+              >
+                {initial ? '保存密钥' : title}
+              </Button>
+            </DialogFooter>
+          </div>
+        </form>
+        <ConfirmDialog
+          open={leaving !== null}
+          onOpenChange={(next) => {
+            if (!next) setLeaving(null)
+          }}
+          title='放弃未保存的修改？'
+          desc='关闭后，刚才填的内容不会保留。'
+          confirmText='放弃修改'
+          cancelBtnText='继续编辑'
+          destructive
+          handleConfirm={() => {
+            if (leaving) finish(leaving)
+          }}
+        />
+      </DialogContent>
+    </Dialog>
+  )
 }
 
-function Field({
+function Group({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className='space-y-3 border-t pt-3'>
+      <h3 className='text-sm font-semibold'>{title}</h3>
+      <div className='grid gap-3 sm:grid-cols-2'>{children}</div>
+    </section>
+  )
+}
+
+function Pick({
+  id,
   label,
-  htmlFor,
-  children,
+  value,
+  options,
+  onChange,
+  disabled,
+  hint,
 }: {
+  id: string
   label: string
-  htmlFor?: string
-  children: ReactNode
+  value: string
+  options: [value: string, label: string][]
+  onChange: (value: string) => void
+  disabled?: boolean
+  hint?: string
 }) {
   return (
-    <div className='space-y-1'>
-      <Label htmlFor={htmlFor}>{label}</Label>
-      {children}
+    <div className='min-w-0 space-y-1.5'>
+      <Label htmlFor={id}>{label}</Label>
+      <Select value={value} onValueChange={onChange} disabled={disabled}>
+        <SelectTrigger
+          id={id}
+          className='w-full'
+          aria-describedby={hint ? `${id}-hint` : undefined}
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map(([v, text]) => (
+            <SelectItem key={v} value={v}>
+              {text}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {hint ? (
+        <p id={`${id}-hint`} className='text-xs text-muted-foreground'>
+          {hint}
+        </p>
+      ) : null}
     </div>
   )
 }
 
-const SelectField = memo(function SelectField({
-  label,
-  className,
-  ...props
-}: Omit<ComponentProps<typeof OptionSelect>, 'triggerProps'> & {
-  label: string
-  className?: string
+function PlatformTile({
+  platform,
+  count,
+  loading,
+  checked,
+  onChange,
+}: {
+  platform: KeyPlatform
+  count: number | null | undefined
+  loading: boolean
+  checked: boolean
+  onChange: (on: boolean) => void
 }) {
-  const id = useId()
   return (
-    <Field label={label} htmlFor={id}>
-      <OptionSelect {...props} triggerProps={{ id, className }} />
-    </Field>
+    <label className='relative flex min-h-11 cursor-pointer flex-col gap-0.5 rounded-lg border bg-card py-2.5 ps-3 pe-9 hover:border-select-border/60 has-[:checked]:border-select-border has-[:checked]:bg-select-surface has-[:focus-visible]:ring-[3px] has-[:focus-visible]:ring-select-border/40'>
+      <input
+        type='checkbox'
+        className='sr-only'
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span
+        className={cn(
+          'flex items-center gap-2 text-sm font-medium',
+          checked && 'text-select-fg'
+        )}
+      >
+        <KeyPlatformIcon platform={platform} className='size-4' />
+        {KEY_PLATFORM_LABELS[platform]}
+      </span>
+      <span className='text-xs text-muted-foreground tabular-nums'>
+        {count != null ? `${count} 个账号` : loading ? '正在统计…' : '账号数 —'}
+      </span>
+      <span
+        aria-hidden='true'
+        className={cn(
+          'absolute top-3 right-3 inline-flex size-4 items-center justify-center rounded border',
+          checked
+            ? 'border-select-solid bg-select-solid text-select-solid-fg'
+            : 'border-muted-foreground/60'
+        )}
+      >
+        {checked ? <RowIcon d={ICON.check} className='size-3' /> : null}
+      </span>
+    </label>
   )
-})
-
-function leavePool(next: KeyLimitsDraft) {
-  next.pool_binding_mode = 'legacy_scope'
-  next.allowed_pool_ids = []
 }
 
-function groupOptions(api: boolean, hasPools: boolean) {
-  const options: [string, string][] = [
-    ['all', api ? 'all · 全部协议' : 'all · 全局可调度'],
-  ]
-  if (!api && hasPools) options.push(['pool', '账号池'])
-  options.push(
-    ['anthropic', api ? 'anthropic · Anthropic 协议' : 'anthropic'],
-    ['openai', api ? 'openai · OpenAI 协议' : 'openai']
-  )
-  if (hasPools) options.push(['openai_apikey', 'OpenAI(apikey)'])
-  if (!api && hasPools) options.push(['gemini', 'Gemini · CRAGAnti'])
-  return options
-}
-
-const NumSelect = memo(function NumSelect({
-  field,
-  mode,
+function SpeedSettings({
   value,
   onChange,
 }: {
-  field: PresetField
-  mode: 'create' | 'edit'
-  value: number
-  onChange: (field: PresetField, n: number) => void
-}) {
-  const spec = PRESETS[field]
-  const values = mode === 'edit' && 'editValue' in spec
-    ? withCurrent(spec.values, spec.editValue)
-    : spec.values
-  return (
-    <SelectField
-      label={spec.label}
-      value={String(value)}
-      onValueChange={(v) => onChange(field, Number(v))}
-      options={withCurrent(values, value).map((n) => [
-        String(n),
-        optLabel(field, n),
-      ])}
-    />
-  )
-})
-
-const ImageKeyFields = lazy(() => import('./image-key-fields'))
-
-function SpeedSettings({ value, onChange }: {
   value?: OpenaiSpeedPolicy | null
   onChange: (value: OpenaiSpeedPolicy) => void
 }) {
@@ -188,611 +1143,48 @@ function SpeedSettings({ value, onChange }: {
         ))}
       </div>
       <div className='grid gap-3 sm:grid-cols-2'>
-        <SelectField
-          label='仅支持 Fast 的模型'
-          value={policy.fast_only}
-          onValueChange={(v) => onChange({ ...policy, fast_only: v === 'fast' ? 'fast' : 'inherit' })}
-          options={[['inherit', '跟随客户端'], ['fast', 'Fast']]}
-        />
-        <SelectField
-          label='支持 Ultrafast 的模型'
-          value={policy.ultrafast_capable}
-          onValueChange={(v) => onChange({ ...policy, ultrafast_capable: v === 'fast' || v === 'ultrafast' ? v : 'inherit' })}
-          options={[['inherit', '跟随客户端'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast']]}
-        />
+        <label className='grid gap-1 text-sm'>
+          仅支持 Fast 的模型
+          <OptionSelect
+            triggerProps={{}}
+            value={policy.fast_only}
+            onValueChange={(v) =>
+              onChange({
+                ...policy,
+                fast_only: v === 'fast' ? 'fast' : 'inherit',
+              })
+            }
+            options={[
+              ['inherit', '跟随客户端'],
+              ['fast', 'Fast'],
+            ]}
+          />
+        </label>
+        <label className='grid gap-1 text-sm'>
+          支持 Ultrafast 的模型
+          <OptionSelect
+            triggerProps={{}}
+            value={policy.ultrafast_capable}
+            onValueChange={(v) =>
+              onChange({
+                ...policy,
+                ultrafast_capable:
+                  v === 'fast' || v === 'ultrafast' ? v : 'inherit',
+              })
+            }
+            options={[
+              ['inherit', '跟随客户端'],
+              ['fast', 'Fast'],
+              ['ultrafast', 'Ultrafast'],
+            ]}
+          />
+        </label>
       </div>
       <p className='text-xs leading-relaxed text-muted-foreground'>
-        仅影响这把密钥的 Codex OAuth 和 SIWC 请求，支持持续推理。指定速度会覆盖客户端选择，可能增加额度消耗。
+        仅影响这把密钥的 Codex OAuth 和 SIWC
+        请求，支持持续推理。指定速度会覆盖客户端选择，可能增加额度消耗。
         所选档位不可用时，按 Ultrafast → Fast → 标准逐级降档。
       </p>
     </fieldset>
   )
 }
-
-type KeyLimitsDialogProps = {
-  isAdmin?: boolean
-  imageSupported?: boolean
-  startImage?: boolean
-  saveError?: Error | null
-  onReissue?: () => void
-  mode: 'create' | 'edit'
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  initial?: ApiKeyItem | null
-  pending: boolean
-  onSubmit: (draft: KeyLimitsDraft) => void
-  vms?: Vm[]
-  vmsReady?: boolean
-  vmsError?: boolean
-  pools?: SchedulerPool[]
-  poolsLoading?: boolean
-  poolsError?: boolean
-  channels?: ApiEndpoint[]
-  channelsLoading?: boolean
-  channelsError?: boolean
-}
-
-export function KeyLimitsDialog(props: KeyLimitsDialogProps) {
-  return (
-    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
-      <DialogContent>
-        <KeyLimitsEditor key={props.initial?.id ?? String(props.startImage)} {...props} />
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function KeyLimitsEditor({
-  isAdmin,
-  imageSupported,
-  startImage,
-  saveError,
-  onReissue,
-  mode,
-  open,
-  onOpenChange,
-  initial,
-  pending,
-  onSubmit,
-  vms = EMPTY_VMS,
-  vmsReady = false,
-  vmsError = false,
-  pools,
-  poolsLoading = false,
-  poolsError = false,
-  channels,
-  channelsLoading,
-  channelsError,
-}: KeyLimitsDialogProps) {
-  const [draft, setDraft] = useState(() =>
-    keyDraft(mode === 'edit' ? initial : null, pools !== undefined)
-  )
-  const base = useRef<{ identity: string; draft: KeyLimitsDraft } | null>(null)
-  const modelsInput = useRef<HTMLInputElement>(null)
-  const fieldId = useId()
-  const hasPools = pools !== undefined
-  const canIssueImages = isAdmin && imageSupported
-  const [image, setImage] = useState(initial?.key_mode === 'image_only' || !!startImage)
-  const [policy, setPolicy] = useState<ImagePolicy | null>(null)
-  const conflict = saveError && 'code' in saveError && saveError.code === 'image_config_conflict'
-
-  useLayoutEffect(() => {
-    if (!open) {
-      base.current = null
-      return
-    }
-    if (mode === 'edit' && !initial) return
-    const identity = JSON.stringify([
-      mode,
-      initial?.id,
-      initial?.owner_id,
-      initial?.permission_tier,
-      hasPools,
-    ])
-    const next = keyDraft(mode === 'edit' ? initial : null, hasPools)
-    const previous = base.current
-    base.current = { identity, draft: next }
-    // Model text only affects the submitted payload. Let the input own typing
-    // and refresh it only when opening a record or when it is still pristine.
-    const field = modelsInput.current
-    if (
-      field &&
-      field.value !== next.allowed_models &&
-      (previous?.identity !== identity ||
-        field.value === previous.draft.allowed_models)
-    ) {
-      field.value = next.allowed_models
-    }
-    if (previous?.identity === identity) {
-      setDraft((local) => {
-        // The selector edits the default pool. A refreshed membership list
-        // remains authoritative as long as all three snapshots are strict.
-        const strict =
-          local.pool_binding_mode === 'strict_pool' &&
-          previous.draft.pool_binding_mode === 'strict_pool' &&
-          next.pool_binding_mode === 'strict_pool'
-        return reconcileDraft(
-          local,
-          previous.draft,
-          next,
-          strict ? SCOPE_FIELDS : POOL_SCOPE_FIELDS
-        )
-      })
-    } else {
-      setDraft(next)
-    }
-  }, [open, mode, initial, hasPools])
-
-  const changeField = useCallback(<K extends keyof KeyLimitsDraft,>(field: K, value: KeyLimitsDraft[K]) => {
-    setDraft(d => ({ ...d, [field]: value }))
-  }, [])
-  const preset = (field: PresetField) => (
-    <NumSelect
-      field={field}
-      mode={mode}
-      value={draft[field]}
-      onChange={changeField}
-    />
-  )
-  const apiAccounts = draft.group_type === 'openai_apikey'
-  const inventoryLabel = apiAccounts ? '可用账号' : '可用 VM'
-  const isApi =
-    draft.category === 'api' &&
-    !apiAccounts &&
-    draft.pool_binding_mode !== 'strict_pool'
-  const retainedIds =
-    mode === 'edit' && initial?.group_type === 'openai_apikey'
-      ? initial.allowed_vms || EMPTY_IDS
-      : EMPTY_IDS
-  const legacyApi =
-    mode === 'edit' &&
-    initial?.category === 'api' &&
-    initial.group_type !== 'openai_apikey' &&
-    !initial.api_endpoint_id
-  const unchangedChannel =
-    !!draft.api_endpoint_id &&
-    initial?.api_endpoint_id === draft.api_endpoint_id
-  const channelId = draft.api_endpoint_id
-  const { options: channelOptions, selected: selectedChannel, hasEnabled } = useMemo(() => {
-    const enabled = isApi ? (channels || []).filter(channel => !channel.disabled) : []
-    const selected = enabled.find(channel => channel.id === channelId)
-    const options: [string, string][] = enabled.map(channel => [
-      channel.id, `${channel.name || channel.id} · ${channel.protocol ?? ''} · ${channel.base_url ?? ''}`,
-    ])
-    if (channelId && unchangedChannel && !selected) options.unshift([channelId, `原渠道不可用 · ${channelId}`])
-    if (legacyApi) options.unshift(['__legacy__', '沿用原协议筛选（未绑定）'])
-    return { options, selected, hasEnabled: enabled.length > 0 }
-  }, [isApi, channels, channelId, unchangedChannel, legacyApi])
-  const initialGroup = initial?.group_type
-  const selectChannel = useCallback((id: string) => {
-    const legacy = id === '__legacy__'
-    setDraft(d => ({
-      ...d, api_endpoint_id: legacy ? '' : id, group_type: legacy ? groupTypeOf(initialGroup) : 'all',
-    }))
-  }, [initialGroup])
-  const { group_type, allowed_vms } = draft
-  const requirement = vmSelectionMode(draft)
-  const selectedAccounts = apiAccounts ? allowed_vms : undefined
-  const listed = useMemo(
-    () => isApi ? EMPTY_VMS : vmsInGroup(vms, group_type, retainedIds, selectedAccounts),
-    [isApi, vms, group_type, retainedIds, selectedAccounts]
-  )
-  const selection = useMemo(
-    () => visibleVmSelection(allowed_vms, requirement, vmsReady, listed),
-    [allowed_vms, requirement, vmsReady, listed]
-  )
-  const toggleSlot = useCallback((id: string, checked: boolean) => {
-    setDraft((d) => ({
-      ...d,
-      allowed_vms: checked
-        ? [...d.allowed_vms, id]
-        : d.allowed_vms.filter((v) => v !== id),
-    }))
-  }, [])
-  function selectCategory(value: string) {
-    setDraft(d => {
-      const next = { ...d, vm_pool_id: d.vm_pool_id, api_endpoint_id: d.api_endpoint_id }
-      next.category = value === 'api' || value === 'all' ? value : 'oauth'
-      if (next.category === 'oauth') next.api_endpoint_id = ''
-      if (value === 'oauth' && d.group_type === 'openai_apikey') next.group_type = 'openai'
-      if (value === 'api') {
-        next.vm_pool_id = ''
-        if (d.group_type !== 'openai_apikey') next.allowed_vms = []
-        if (d.group_type === 'pool' || d.group_type === 'gemini') next.group_type = 'all'
-        if (d.group_type === 'pool') leavePool(next)
-      }
-      return next
-    })
-  }
-
-  function selectGroup(value: string) {
-    const group = value === 'pool' ? 'pool' : groupTypeOf(value)
-    const rows = isApi && group !== 'openai_apikey' ? [] : vmsInGroup(vms, group)
-    const keep = new Set(rows.map(vm => vm.id))
-    setDraft(d => {
-      const next = { ...d, group_type: group, allowed_vms: d.allowed_vms.filter(id => keep.has(id)) }
-      if (group === 'openai_apikey' || group === 'gemini') {
-        next.category = group === 'gemini' ? 'oauth' : 'api'
-        next.api_endpoint_id = ''
-      }
-      if (hasPools) {
-        next.vm_pool_id = !isApi && group === 'pool' ? d.vm_pool_id || '' : ''
-        if (d.group_type === 'pool' && group !== 'pool') leavePool(next)
-      }
-      return next
-    })
-  }
-  const scopeBlocked = image ? !canIssueImages || !policy || !!conflict :
-    (mode === 'edit' && !initial) ||
-    (isApi
-      ? !selectedChannel &&
-        !unchangedChannel &&
-        !(legacyApi && !draft.api_endpoint_id)
-      : draft.group_type === 'pool'
-        ? !draft.vm_pool_id
-        : draft.group_type !== 'all' &&
-          draft.group_type !== 'gemini' &&
-          selection.blocked)
-
-  return (
-    <>
-      <DialogHeader>
-        <DialogTitle>
-          {mode === 'create'
-            ? '生成密钥'
-            : `编辑 · ${initial?.name || initial?.id || ''}`}
-        </DialogTitle>
-      </DialogHeader>
-      {mode === 'edit' && initial ? (
-        <p className='text-xs text-muted-foreground'>
-          <span className='font-mono'>
-            {initial.key_prefix || initial.prefix || initial.id}
-          </span>
-          {initial.inflight ? ` · 进行中 ${initial.inflight}` : ''}
-        </p>
-      ) : null}
-      <div className='grid gap-3 sm:grid-cols-2'>
-        {mode === 'create' ? (
-          <Field label='名称' htmlFor={`${fieldId}-name`}>
-            <Input
-              id={`${fieldId}-name`}
-              value={draft.name}
-              placeholder='client-a'
-              onChange={(e) => changeField('name', e.target.value)}
-            />
-          </Field>
-        ) : null}
-        {canIssueImages && mode === 'create' ? (
-          <SelectField label='用途' value={image ? 'image' : 'standard'}
-            options={[[ 'standard', '普通密钥' ], [ 'image', '生图专属密钥' ]]}
-            onValueChange={(v) => { setPolicy(null); setImage(v === 'image') }} />
-        ) : null}
-        {pools && !image ? (
-          <SelectField
-            label='分类'
-            value={draft.category}
-            onValueChange={selectCategory}
-            options={[
-              ['oauth', 'OAuth 槽位'],
-              ['api', 'API 直连'],
-              ...(draft.category === 'all' || initial?.category === 'all'
-                ? [['all', '全部（OAuth + API）'] as const]
-                : []),
-            ]}
-          />
-        ) : null}
-        {preset('max_concurrency')}
-        {preset('quota_requests')}
-        <Field label='USD 额度' htmlFor={`${fieldId}-budget`}>
-          <Input
-            id={`${fieldId}-budget`}
-            type='number'
-            min={0}
-            step='0.01'
-            value={draft.quota_usd}
-            onChange={(e) => changeField('quota_usd', Number(e.target.value))}
-          />
-        </Field>
-        {preset('rpm')}
-        {mode === 'create' ? preset('expires_in_days') : null}
-        {image ? (
-          <div className='space-y-2 sm:col-span-2'>
-            {canIssueImages ? (
-              <Suspense fallback={<Skeleton className='h-32' />}>
-                <ImageKeyFields initial={initial} pools={pools} poolsLoading={poolsLoading}
-                  poolsError={poolsError} onPolicy={setPolicy} />
-              </Suspense>
-            ) : <p>当前控制面不支持修改生图专属密钥。</p>}
-            {conflict ? <p role='alert'>配置已变更，请关闭后重新打开。</p> : null}
-          </div>
-        ) : <>
-        {isApi ? (
-          <div className='space-y-1 sm:col-span-2'>
-            <SelectField
-              label='API 渠道'
-              className='w-full'
-              placeholder='选择已启用的渠道'
-              value={draft.api_endpoint_id || (legacyApi ? '__legacy__' : '')}
-              onValueChange={selectChannel}
-              options={channelOptions}
-            />
-            <p className='text-xs text-muted-foreground'>
-              {selectedChannel
-                ? selectedChannel.models?.length
-                  ? selectedChannel.protocol === 'gemini'
-                    ? `已保存 ${selectedChannel.models.length} 个模型；默认走原生 Gemini（/v1beta 与 /v1），同时支持 OpenAI / Anthropic 多协议调用。`
-                    : `已保存 ${selectedChannel.models.length} 个模型；此密钥只调用所选渠道。`
-                  : '此渠道尚未保存模型。请先到 API 页面获取模型。'
-                : channelsError
-                  ? '无法加载 API 渠道。请重试。'
-                  : channelsLoading
-                    ? '正在加载 API 渠道…'
-                    : unchangedChannel
-                      ? '原渠道已停用或删除，调用不会切换到其他渠道。'
-                      : !hasEnabled
-                        ? '暂无已启用的 API 渠道。请先配置渠道。'
-                        : '选择渠道后，此密钥只调用该渠道。'}
-            </p>
-          </div>
-        ) : null}
-        {!isApi || (legacyApi && !draft.api_endpoint_id) ? (
-          <SelectField
-            label={isApi ? 'API 协议' : '平台 / 分组'}
-            value={draft.group_type}
-            onValueChange={selectGroup}
-            options={groupOptions(isApi, hasPools)}
-          />
-        ) : null}
-        {!isApi &&
-          (draft.group_type === 'pool' ? (
-            <div className='space-y-1'>
-              <SelectField
-                label='账号池'
-                disabled={poolsLoading && !pools?.length}
-                placeholder={poolsLoading ? '正在加载账号池…' : '选择账号池'}
-                value={draft.vm_pool_id || ''}
-                onValueChange={(id) => changeField('vm_pool_id', id)}
-                options={(pools || []).map((pool) => [
-                  pool.id,
-                  `${pool.name ?? ''} · ${poolOptionMeta(pool)}`,
-                ])}
-              />
-              {poolsError && !pools?.length ? (
-                <p role='alert' className='text-xs text-destructive'>账号池加载失败，请重试。</p>
-              ) : null}
-            </div>
-          ) : draft.group_type === 'gemini' ? (
-            <p className='text-xs text-muted-foreground sm:col-span-2'>
-              仅用于 Gemini 宿主机账号，不使用 VM 或直连渠道。默认支持原生
-              Gemini（/v1beta 与 /v1），同时兼容 OpenAI Chat / Responses 与
-              Anthropic Messages 协议。
-            </p>
-          ) : draft.group_type === 'all' ? (
-            <p className='text-xs text-muted-foreground sm:col-span-2'>
-              all 是最高权限，不再选择 VM。
-            </p>
-          ) : (
-            <div className='sm:col-span-2'>
-              <Field label={apiAccounts ? '使用这些账号的 API key' : '可用 VM'}>
-                {!vmsReady ? (
-                  <p role='status' className='text-xs text-muted-foreground'>
-                    {vmsError
-                      ? `无法加载${inventoryLabel}，请刷新后重试。保存已暂停。`
-                      : `正在核对${inventoryLabel}…`}
-                  </p>
-                ) : selection.removed.length > 0 ? (
-                  <p role='status' className='text-xs text-muted-foreground'>
-                    已排除当前不可用的旧选择：{selection.removed.join(', ')}。
-                    请确认{inventoryLabel}后保存。
-                  </p>
-                ) : null}
-                <KeyLimitsVmList listed={listed} selectedIds={selection.ids} retainedIds={retainedIds}
-                  apiAccounts={apiAccounts} vmsReady={vmsReady} vmsError={vmsError} onToggle={toggleSlot} />
-                {apiAccounts ? (
-                  <p className='text-xs text-muted-foreground'>
-                    显示已配置 API key 的账号，余额不限制选择和调用。
-                    已有绑定可保留或移除。 各账号请求沿用绑定代理，API
-                    独立开关关闭时暂停调用。
-                  </p>
-                ) : null}
-              </Field>
-            </div>
-          ))}
-        {hasPools ? (
-          <label className='flex items-center gap-2 text-sm sm:col-span-2'>
-            <input
-              type='checkbox'
-              checked={draft.device_id_trust === 'untrusted'}
-              onChange={(e) =>
-                changeField('device_id_trust', e.target.checked ? 'untrusted' : 'trusted')
-              }
-            />
-            中转 Key 使用共享设备标识，按会话独立处理
-          </label>
-        ) : null}
-        {canSetSpeed(draft) && (draft.group_type !== 'pool' ||
-          !['anthropic', 'gemini', 'google', 'api'].includes(pools?.find(p => p.id === draft.default_pool_id)?.provider_scope ?? '')) ? (
-          <SpeedSettings
-            value={draft.openai_speed_policy}
-            onChange={(v) => changeField('openai_speed_policy', v)}
-          />
-        ) : null}
-        <div className='sm:col-span-2'>
-          <Field label='允许的模型' htmlFor={`${fieldId}-models`}>
-            <Input
-              id={`${fieldId}-models`}
-              ref={modelsInput}
-              defaultValue={draft.allowed_models}
-              placeholder='留空不限，例如 claude-sonnet-5, gpt-6-sol'
-            />
-          </Field>
-          <p className='mt-1 text-xs text-muted-foreground'>
-            按客户端请求里写的模型名匹配（不分大小写，映射前，Claude Code 的
-            [1m] 后缀自动忽略），逗号分隔；名单外的模型直接返回 400。
-          </p>
-        </div>
-        </>}
-      </div>
-      <DialogFooter>
-        {mode === 'edit' && canIssueImages && onReissue ? (
-          <Button variant='outline' onClick={onReissue} disabled={pending}>
-            {image ? '另建普通密钥' : '另建生图专属密钥'}
-          </Button>
-        ) : null}
-        <Button
-          variant='outline'
-          onClick={() => onOpenChange(false)}
-          disabled={pending}
-        >
-          取消
-        </Button>
-        <Button
-          onClick={() => {
-            if (!scopeBlocked)
-              onSubmit({
-                ...draft,
-                ...(image && policy ? { image: policy, imageVersion: initial?.image_config_version } : {}),
-                allowed_vms: selection.ids,
-                allowed_models:
-                  modelsInput.current?.value ?? draft.allowed_models,
-              })
-          }}
-          disabled={
-            pending || (mode === 'create' && !draft.name.trim()) || scopeBlocked
-          }
-          loading={pending}
-        >
-          {mode === 'create' ? '生成' : '保存'}
-        </Button>
-      </DialogFooter>
-    </>
-  )
-}
-
-type ChoiceControls = {
-  apiAccounts: boolean
-  disabled: boolean
-  onToggle: (id: string, checked: boolean) => void
-}
-
-export function KeyLimitsVmList({
-  uid, listed, selectedIds, vmsReady, vmsError, retainedIds = [], apiAccounts = false, onToggle,
-}: {
-  uid?: string
-  listed: Vm[]
-  selectedIds: string[]
-  retainedIds?: string[]
-  apiAccounts?: boolean
-  vmsReady: boolean
-  vmsError: boolean
-  onToggle: ChoiceControls['onToggle']
-}) {
-  if (!vmsReady && !vmsError && !listed.length) {
-    return <div aria-busy='true' aria-label='正在加载账号'><Skeleton className='h-12 w-full' /></div>
-  }
-  return (
-    <div id={uid} className='max-h-40 space-y-1 overflow-y-auto rounded-md border p-2'>
-      {!listed.length ? (
-        <p className='text-xs text-muted-foreground'>
-          {vmsError ? '账号列表加载失败' : apiAccounts ? '尚无已配置 API key 的账号' : '该分组下没有 VM'}
-        </p>
-      ) : (
-        <VmChoices rows={listed} selectedIds={selectedIds} retainedIds={retainedIds}
-          apiAccounts={apiAccounts} disabled={!vmsReady} onToggle={onToggle} />
-      )}
-    </div>
-  )
-}
-
-const VmChoices = memo(function VmChoices({
-  rows,
-  selectedIds,
-  retainedIds,
-  ...controls
-}: ChoiceControls & {
-  rows: Vm[]
-  selectedIds: string[]
-  retainedIds: string[]
-}) {
-  const selected = new Set(selectedIds)
-  const retained = useMemo(() => new Set(retainedIds), [retainedIds])
-  return rows.map((vm) => (
-    <VmChoice
-      key={vm.id}
-      vm={vm}
-      checked={selected.has(vm.id)}
-      retained={retained.has(vm.id)}
-      {...controls}
-    />
-  ))
-})
-
-const VmChoice = memo(function VmChoice({
-  vm,
-  checked,
-  retained,
-  apiAccounts,
-  disabled,
-  onToggle,
-}: ChoiceControls & {
-  vm: Vm
-  checked: boolean
-  retained: boolean
-}) {
-  const title = apiAccounts ? null : slotDisplayTitle(vm)
-  const code = apiAccounts ? null : slotCodeOf(vm)
-  const balanceStatus = apiAccounts
-    ? openaiApiBalanceStatusText(vm.openai_api)
-    : null
-  return (
-    <label className='flex items-center gap-2 text-sm'>
-      <input
-        type='checkbox'
-        className='size-3.5'
-        checked={checked}
-        disabled={disabled}
-        onChange={(e) => onToggle(vm.id, e.currentTarget.checked)}
-      />
-      {apiAccounts ? (
-        <span className='min-w-0 flex-1'>
-          <span className='block truncate'>
-            {vm.email || vm.name || vm.id}
-            {retained && !isOpenaiApiKeyCandidate(vm) ? ' · 已选账号' : ''}
-          </span>
-          <span className='block text-xs text-muted-foreground'>
-            {vm.openai_api?.balance != null
-              ? `API $${formatBalanceAmount(vm.openai_api.balance)}`
-              : 'API 余额未知'}
-            {balanceStatus ? ` · ${balanceStatus}` : ''}
-            {vm.openai_api?.quota_blocked ? ' · 上游额度阻断' : ''}
-            {' · '}
-            {vm.openai_api?.has_key
-              ? `key 已保存 · API ${vm.openai_api.enabled ? '已开启' : '已关闭'}`
-              : '尚未配置 key'}
-          </span>
-        </span>
-      ) : (
-        <>
-          <span className='truncate' title={slotRawEmail(vm) || undefined}>
-            {title}
-          </span>
-          {code && code !== title ? (
-            <span className='font-mono text-xs text-muted-foreground'>
-              {code}
-            </span>
-          ) : null}
-        </>
-      )}
-    </label>
-  )
-})
-
-const SCOPE_FIELDS = [
-  'category',
-  'api_endpoint_id',
-  'group_type',
-  'vm_pool_id',
-  'pool_binding_mode',
-  'allowed_vms',
-] as const
-const POOL_SCOPE_FIELDS = [...SCOPE_FIELDS, 'allowed_pool_ids'] as const

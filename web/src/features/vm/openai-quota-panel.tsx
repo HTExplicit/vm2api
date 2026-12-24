@@ -110,7 +110,7 @@ export function OpenaiQuotaPanel({
         return (
           <div key={w.key} className='grid gap-1.5'>
             <Meter
-              label={codexWindowMeterLabel(w.key, w.durationMs ? w.durationMs / 60_000 : null)}
+              label={codexWindowMeterLabel(w.key, w.windowMinutes ?? null)}
               value={w.pct}
               hint={hint}
             />

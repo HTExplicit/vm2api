@@ -153,7 +153,8 @@ pub(crate) async fn handle_codex_video(
     inflight: InflightGuard,
 ) -> Response {
     let req_id = resolve_request_id(req.headers());
-    let resp = match handle_inner(state, route, req_id.clone(), req, inflight).await {
+    // Keep the large video future out of the shared router's poll frame, even on other routes.
+    let resp = match Box::pin(handle_inner(state, route, req_id.clone(), req, inflight)).await {
         Ok(resp) | Err(resp) => resp,
     };
     stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
@@ -180,7 +181,9 @@ async fn handle_inner(
             "Codex video requires the Codex dataplane platform enabled",
         ));
     }
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     if routing.raw["codex"]["enabled"] == false {
         return Err(reject(400, "codex_disabled", "Codex routing is disabled"));
     }

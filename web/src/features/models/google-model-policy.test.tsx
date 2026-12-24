@@ -17,6 +17,7 @@ import {
   hydratePolicy,
   preferredGeminiDefaultEffort,
 } from './policy'
+import { modelPolicyQueryOptions } from './queries'
 
 describe('OpenAI image model policy', () => {
   it('distinguishes a disabled default target from explicit passthrough', () => {
@@ -676,7 +677,7 @@ describe('Google Gemini model row', () => {
       },
       params: { max_tokens_default: 4096, max_tokens_cap: 8192 },
     })
-    client.setQueryData(['panel', 'model-policy', 'anthropic'], {
+    client.setQueryData(modelPolicyQueryOptions('anthropic', true).queryKey, {
       policy: {
         models: {
           'claude-m1': mkModel('Claude M1', 'claude'),
@@ -1082,7 +1083,7 @@ describe('Google Gemini model row', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
-    client.setQueryData(['panel', 'model-policy', 'anthropic'], {
+    client.setQueryData(modelPolicyQueryOptions('anthropic', true).queryKey, {
       policy: {
         models: {
           'claude-m1': {
