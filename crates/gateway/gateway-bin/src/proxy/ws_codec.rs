@@ -760,6 +760,16 @@ impl WsConnectionReplay {
         self.latest_global = Some((id, metadata));
     }
 
+    pub(super) fn owns_live_parent(
+        &self,
+        id: &str,
+        meta: &gateway_upstream::ResponseMetadata,
+    ) -> bool {
+        self.latest_global
+            .as_ref()
+            .is_some_and(|(key, m)| key == id && m == meta)
+    }
+
     pub(super) fn implicit_global(
         &self,
         body: &serde_json::Map<String, serde_json::Value>,

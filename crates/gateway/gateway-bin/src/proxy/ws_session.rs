@@ -70,6 +70,9 @@ pub(super) fn resolve_ws_turn_replay(
         .or_else(|| implicit.map(|(id, _)| id))
     {
         let metadata = prev_store.metadata(id).ok_or_else(ws_previous_not_found)?;
+        if metadata.siwc && !replay.owns_live_parent(id, &metadata) {
+            return Err(ws_previous_not_found());
+        }
         // The store derives input_audio from expanded items, including new warmup audio.
         if implicit.is_some_and(|(_, expected)| {
             expected.api_key_id != metadata.api_key_id

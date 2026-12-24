@@ -462,6 +462,14 @@ jobs:
             test ! -e data/browser-runtime && test ! -e vms/active.json
             test -f migrations/070_execution_board_epochs.sql
             Xvfb -help >/dev/null 2>&1
+            /opt/vm2api/image-bin/kin-scheduler --socket /tmp/scheduler.sock --token "$(printf "%064d" 1)" &
+            pid=$!
+            trap "kill $pid" EXIT
+            for i in 1 2 3 4 5; do
+              test ! -S /tmp/scheduler.sock || exit 0
+              sleep 1
+            done
+            exit 1
           '
           pg_password=$(openssl rand -hex 24)
           echo "::add-mask::$pg_password"

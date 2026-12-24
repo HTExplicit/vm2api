@@ -1,6 +1,8 @@
 //! Sign in with ChatGPT grants. Keep the existing per-slot JSON format. A grant
 //! never follows a VM ID across a change of the underlying OAuth account.
 mod bind;
+mod catalog;
+mod collaboration;
 mod journal;
 mod responses;
 pub use bind::{cancel, finish, start};
@@ -243,7 +245,34 @@ impl Slot {
         let mut r = self.record()?.ok_or_else(reauth)?;
         self.ensure_owner(&r)?;
         if active && can_renew(&r) && refresh_at(&r) <= now() {
-            r = journal::renew(self, &r, client).await?;
+            // A live refresh owns its pending receipt until it completes. Another
+            // request must not interpret that marker as a crashed exchange.
+            use std::sync::{Arc, LazyLock, Weak};
+            type Gate = tokio::sync::Mutex<()>;
+            static GATES: LazyLock<
+                parking_lot::Mutex<std::collections::HashMap<PathBuf, Weak<Gate>>>,
+            > = LazyLock::new(Default::default);
+            let gate = {
+                let mut gates = GATES.lock();
+                gates.retain(|_, v| v.strong_count() > 0);
+                let entry = gates.entry(self.dir.clone()).or_default();
+                entry.upgrade().unwrap_or_else(|| {
+                    let gate = Arc::new(Gate::new(()));
+                    *entry = Arc::downgrade(&gate);
+                    gate
+                })
+            };
+            let _guard = gate.lock().await;
+            let latest = self.record()?.ok_or_else(reauth)?;
+            self.ensure_owner(&latest)?;
+            if latest["revision"] != r["revision"] || latest["owner"] != r["owner"] {
+                return Err(error(409, "siwc_account_changed"));
+            }
+            r = if can_renew(&latest) && refresh_at(&latest) <= now() {
+                journal::renew(self, &latest, client).await?
+            } else {
+                latest
+            };
         }
         if !valid(&r) {
             return Err(reauth());
@@ -294,19 +323,20 @@ impl Slot {
             .json()
             .await
             .map_err(|_| network())?;
-        let rows: Vec<_>=data["models"].as_array().ok_or_else(network)?.iter().filter_map(|m|{
-            let slug=m["slug"].as_str().filter(|s|!s.is_empty())?;
-            let mut catalog=json!({});
-            for key in ["supported_in_api","service_tiers","supported_reasoning_levels","default_reasoning_level","context_window","max_context_window","input_modalities"]{
-                if let Some(v)=m.get(key){catalog[key]=v.clone();}
-            }
-            Some(json!({"id":slug,"name":m["display_name"].as_str().unwrap_or(slug),"visible":m["visibility"]=="list",
-                "persistent_checked":m["supported_reasoning_levels"].as_array().is_some_and(|a|a.iter().any(|e|e["effort"]=="persistent")),"catalog":catalog}))
-        }).collect();
+        let rows: Vec<_> = data["models"]
+            .as_array()
+            .ok_or_else(network)?
+            .iter()
+            .filter_map(catalog::row)
+            .collect();
         if rows.is_empty() {
             return Err(error(503, "siwc_catalog_unavailable"));
         }
-        self.update(&r, &json!({"models":rows,"models_fetched_at":now()}))?;
+        let patch = json!({"models":rows,"models_fetched_at":now()});
+        if patch.to_string().len() > 12 * 1024 * 1024 {
+            return Err(error(503, "siwc_catalog_unavailable"));
+        }
+        self.update(&r, &patch)?;
         self.view()
     }
 }

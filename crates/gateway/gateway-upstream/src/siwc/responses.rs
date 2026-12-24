@@ -1,3 +1,4 @@
+use super::collaboration::Mapping;
 use super::*;
 use crate::{
     api_direct::ApiDirectBodyStream,
@@ -19,10 +20,59 @@ use tokio_tungstenite::{
 
 type Socket = WebSocketStream<reqwest::Upgraded>;
 struct Live {
-    socket: Socket,
+    socket: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Socket>>>,
     at: Instant,
     response_id: String,
     history: Prefix,
+    mapping: Mapping,
+}
+// Keep reading while idle so upstream ping frames are answered and a dead
+// connection cannot be mistaken for an available incremental parent.
+fn park(mut ws: Socket, history: Prefix, id: &str, key: [u8; 32], mapping: Mapping) {
+    let (socket, mut take) =
+        tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<Socket>>();
+    let at = Instant::now();
+    {
+        let mut pool = IDLE.lock();
+        if pool.len() >= 128 && !pool.contains_key(&key) {
+            return;
+        }
+        pool.insert(
+            key,
+            Live {
+                socket: Some(socket),
+                history,
+                mapping,
+                at,
+                response_id: id.to_owned(),
+            },
+        );
+    }
+    tokio::spawn(async move {
+        let mut ping = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        loop {
+            tokio::select! {
+                reply=&mut take=>{
+                    if let Ok(tx)=reply { let _=tx.send(ws); }
+                    break;
+                }
+                _=ping.tick()=>{
+                    if at.elapsed()>=Duration::from_secs(180) ||
+                        !matches!(tokio::time::timeout(Duration::from_secs(3),ws.send(Message::Ping(Bytes::new()))).await,Ok(Ok(()))) {break;}
+                }
+                next=ws.next()=>{
+                    if !matches!(next,Some(Ok(Message::Ping(_)|Message::Pong(_)))) {break;}
+                }
+            }
+        }
+        let mut pool = IDLE.lock();
+        if pool.get(&key).is_some_and(|entry| entry.at == at) {
+            pool.remove(&key);
+        }
+    });
 }
 static IDLE: LazyLock<Mutex<HashMap<[u8; 32], Live>>> = LazyLock::new(Default::default);
 #[derive(Default, Clone)]
@@ -248,6 +298,53 @@ async fn connect(client: &reqwest::Client, record: &Value, body: &Value) -> Resu
     let stream = response.upgrade().await.map_err(|_| network())?;
     Ok(Socket::from_raw_socket(stream, Role::Client, None).await)
 }
+fn http_body(res: reqwest::Response, idle: Duration, mapping: Mapping) -> CodexBodyStream {
+    let translate = mapping.active() && res.status().is_success();
+    let mut stream = ApiDirectBodyStream::from_reqwest_response(res, idle);
+    if !translate {
+        return CodexBodyStream::Http(stream);
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        let mut buf = bytes::BytesMut::new();
+        let mut scanned = 0;
+        while let Some(chunk) = stream.next_chunk().await {
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
+            buf.extend_from_slice(&bytes);
+            while let Some(n) = buf[scanned..].iter().position(|b| *b == b'\n') {
+                let line = buf.split_to(scanned + n + 1).freeze();
+                scanned = 0;
+                let data = if let Some(mut event) = line
+                    .strip_prefix(b"data:")
+                    .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                {
+                    mapping.restore(&mut event);
+                    Bytes::from(format!("data: {event}\n"))
+                } else {
+                    line
+                };
+                if tx.send(Ok(data)).await.is_err() {
+                    return;
+                }
+            }
+            scanned = buf.len();
+            if scanned > 16 * 1024 * 1024 {
+                return;
+            }
+        }
+        if !buf.is_empty() {
+            let _ = tx.send(Ok(buf.freeze())).await;
+        }
+    });
+    CodexBodyStream::Channel(rx)
+}
+
 pub(crate) async fn dispatch(
     slot: Slot,
     vm: &VmRuntimeRecord,
@@ -313,8 +410,33 @@ pub(crate) async fn dispatch(
     let mut live = {
         let mut pool = IDLE.lock();
         pool.retain(|_, c| c.at.elapsed() < Duration::from_secs(180));
+        let wanted = body["previous_response_id"]
+            .as_str()
+            .filter(|id| !id.is_empty());
+        if let Some(id) = wanted
+            && !pool.get(&auth_key).is_some_and(|l| l.response_id == id)
+        {
+            return Err(previous_missing());
+        }
         pool.remove(&auth_key)
     };
+    let cached = if let Some(mut parent) = live.take() {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if parent.socket.take().is_some_and(|s| s.send(reply).is_ok()) {
+            live = Some(parent);
+            tokio::time::timeout(Duration::from_secs(4), rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if cached.is_none() {
+        live = None;
+    }
     let has_parent = nonempty(&body["previous_response_id"]);
     if has_parent && live.is_none() {
         return Err(previous_missing());
@@ -352,6 +474,10 @@ pub(crate) async fn dispatch(
     if cancel.is_cancelled() {
         return Err(error(499, "request_cancelled"));
     }
+    let mapping = Mapping::from_request(
+        &mut body,
+        live.as_ref().filter(|_| has_parent).map(|p| &p.mapping),
+    );
     if live.is_none() && socket.is_none() {
         // Only a failed upgrade can fall back. Never repeat a submitted turn.
         let req = request(&client, http::Method::POST, &record, &body)?
@@ -370,15 +496,11 @@ pub(crate) async fn dispatch(
         return Ok(CodexUpstreamResponse {
             status,
             headers,
-            body: CodexBodyStream::Http(ApiDirectBodyStream::from_reqwest_response(res, idle)),
+            body: http_body(res, idle, mapping),
         });
     }
     let mut history = frame(&mut body, live.as_ref())?;
-    let mut ws = live
-        .take()
-        .map(|l| l.socket)
-        .or(socket)
-        .ok_or_else(network)?;
+    let mut ws = cached.or(socket).ok_or_else(network)?;
     let wire = Message::text(body.to_string());
     drop(body);
     tokio::time::timeout(first, ws.send(wire))
@@ -388,6 +510,7 @@ pub(crate) async fn dispatch(
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
         let mut timeout = first;
+        let mut last_event = Instant::now();
         loop {
             let item = tokio::select! {
                 _=tx.closed()=>return,
@@ -396,12 +519,25 @@ pub(crate) async fn dispatch(
             };
             let text = match item {
                 Ok(Some(Ok(Message::Text(t)))) => t,
-                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
+                    let budget = idle.saturating_mul(2).saturating_sub(last_event.elapsed());
+                    if budget.is_zero() {
+                        break;
+                    }
+                    timeout = idle.min(budget);
+                    continue;
+                }
                 _ => break,
             };
-            let Ok(event) = serde_json::from_str::<Value>(&text) else {
+            let Ok(mut event) = serde_json::from_str::<Value>(&text) else {
                 break;
             };
+            if event["type"] == "response.completed" {
+                for item in event["response"]["output"].as_array().into_iter().flatten() {
+                    history.push(item)
+                }
+            }
+            mapping.restore(&mut event);
             let kind = event["type"].as_str().unwrap_or_default();
             if !kind
                 .bytes()
@@ -411,36 +547,22 @@ pub(crate) async fn dispatch(
                 break;
             }
             let sse = Bytes::from(format!("event: {kind}\ndata: {}\n\n", event));
-            if tx.send(Ok(sse)).await.is_err() {
+            if kind == "response.completed" {
+                let Some(id) = event["response"]["id"].as_str().filter(|s| !s.is_empty()) else {
+                    let _ = tx.send(Ok(sse)).await;
+                    return;
+                };
+                park(ws, history, id, auth_key, mapping);
+                let _ = tx.send(Ok(sse)).await;
+                return;
+            }
+            if tx.send(Ok(sse)).await.is_err()
+                || matches!(kind, "response.incomplete" | "response.failed" | "error")
+            {
                 return;
             }
             timeout = idle;
-            match kind {
-                "response.completed" => {
-                    let Some(id) = event["response"]["id"].as_str().filter(|s| !s.is_empty())
-                    else {
-                        return;
-                    };
-                    for item in event["response"]["output"].as_array().into_iter().flatten() {
-                        history.push(item)
-                    }
-                    let mut pool = IDLE.lock();
-                    if pool.len() < 128 {
-                        pool.insert(
-                            auth_key,
-                            Live {
-                                at: Instant::now(),
-                                history,
-                                socket: ws,
-                                response_id: id.to_owned(),
-                            },
-                        );
-                    }
-                    return;
-                }
-                "response.incomplete" | "response.failed" | "error" => return,
-                _ => {}
-            }
+            last_event = Instant::now();
         }
         let _=tx.send(Ok(Bytes::from_static(b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"siwc_response_outcome_unknown\",\"message\":\"The upstream stream ended before a final response.\"}}}\n\n"))).await;
     });
