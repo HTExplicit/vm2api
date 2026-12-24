@@ -311,12 +311,14 @@ impl Slot {
     }
 }
 pub fn client(proxy: Option<&str>) -> Result<reqwest::Client> {
-    let p = proxy
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| error(503, "siwc_proxy_required"))?;
-    let builder = reqwest::Client::builder()
-        .no_proxy()
-        .proxy(reqwest::Proxy::all(p).map_err(|_| network())?)
+    let p = proxy.ok_or_else(|| error(503, "siwc_proxy_required"))?;
+    let builder = reqwest::Client::builder().no_proxy();
+    let builder = if p.is_empty() {
+        builder
+    } else {
+        builder.proxy(reqwest::Proxy::all(p).map_err(|_| network())?)
+    };
+    let builder = builder
         .user_agent("vm2api")
         .https_only(true)
         .http1_only()

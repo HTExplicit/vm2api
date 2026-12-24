@@ -4,7 +4,7 @@ mod cdp;
 mod runtime;
 use super::{
     CpRoutesState,
-    vm_codex::{codex_maint_exclusive, host_proxy_url_for_vm},
+    vm_codex::{bound_exit, codex_maint_exclusive},
 };
 use axum::{
     Extension,
@@ -136,7 +136,7 @@ impl Context {
     }
     fn check(&self) -> Result<()> {
         if !codex_maint_exclusive(&self.cp)
-            || host_proxy_url_for_vm(&self.slot()?).as_deref() != Some(&self.proxy)
+            || bound_exit(&self.slot()?).as_deref() != Some(&self.proxy)
         {
             return Err("browser_binding_changed");
         }
@@ -164,7 +164,7 @@ impl Context {
         Ok(())
     }
     async fn prepare(&mut self) -> Result<()> {
-        self.proxy = host_proxy_url_for_vm(&self.slot()?).ok_or("proxy_required")?;
+        self.proxy = bound_exit(&self.slot()?).ok_or("proxy_required")?;
         let data = match self.purpose.as_str() {
             "siwc" => {
                 let slot = siwc::Slot::new(&self.cp.project_root, &self.id).map_err(|_| FAILED)?;

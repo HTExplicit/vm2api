@@ -645,7 +645,8 @@ impl FleetSnapshotStore for RuntimeViewStore {
             if !vm.proxy_ready {
                 return None;
             }
-            let proxy = vm.proxy_url.as_deref().filter(|s| !s.is_empty())?;
+            let exit = crate::bound_codex_egress(vm.proxy_id.as_deref(), vm.proxy_url.as_deref())?;
+            let proxy = (!exit.is_empty()).then_some(exit);
             let account = vm.account_id.as_deref().filter(|s| !s.is_empty())?;
             let mut ep = (*self.get_api_endpoint(endpoint)?).clone();
             if !ep.enabled
@@ -673,12 +674,12 @@ impl FleetSnapshotStore for RuntimeViewStore {
             ep.api_key_entries = vec![ApiEndpointKeyRecord {
                 id: CompactString::from(row.get::<_, &str>(0)),
                 api_key: api_key.clone(),
-                proxy_url: Some(proxy.to_owned()),
+                proxy_url: proxy.clone(),
                 disabled: false,
                 cooldown_until_ms: until,
             }];
             ep.api_key = api_key;
-            ep.proxy_url = Some(proxy.to_owned());
+            ep.proxy_url = proxy;
             ep.headers.clear();
             Some(ep)
         })

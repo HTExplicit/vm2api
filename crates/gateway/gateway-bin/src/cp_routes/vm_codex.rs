@@ -431,6 +431,12 @@ pub struct LoadedCodexSlot {
     pub direct: bool,
 }
 
+pub(super) fn bound_exit(vm: &Value) -> Option<String> {
+    gateway_store::bound_codex_egress(
+        vm["proxy"]["id"].as_str(),
+        host_proxy_url_for_vm(vm).as_deref(),
+    )
+}
 impl LoadedCodexSlot {
     fn apply_refresh(&mut self, outcome: RefreshOutcome) {
         // Follow only the identity returned by this refresh. Reloading the slot

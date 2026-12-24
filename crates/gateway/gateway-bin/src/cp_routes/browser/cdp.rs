@@ -79,7 +79,11 @@ fn child(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 async fn launch(ctx: &Context, tasks: &mut JoinSet<()>) -> Result<(Child, Child, Cdp)> {
     let (binary, dir) = runtime::paths(ctx)?;
-    let local = relay(&ctx.proxy, tasks).await?;
+    let proxy_arg = if ctx.proxy.is_empty() {
+        "--no-proxy-server".to_owned()
+    } else {
+        format!("--proxy-server={}", relay(&ctx.proxy, tasks).await?)
+    };
     let mut display = child("Xvfb")
         .args([
             "-displayfd",
@@ -121,7 +125,7 @@ async fn launch(ctx: &Context, tasks: &mut JoinSet<()>) -> Result<(Child, Child,
             "--fingerprint-profile={}",
             dir.join("fingerprint.json").display()
         ))
-        .arg(format!("--proxy-server={local}"))
+        .arg(proxy_arg)
         .arg("about:blank")
         .stderr(Stdio::piped())
         .spawn()

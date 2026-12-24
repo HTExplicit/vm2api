@@ -114,7 +114,7 @@ fn to_view(id: &str, vm: &LoadedCodexSlot, mut data: Value) -> Value {
         Some("invalid_key")
     } else if data["disabled"] == 1 {
         Some("upstream_disabled")
-    } else if vm.proxy_url.is_none() {
+    } else if crate::cp_routes::vm_codex::bound_exit(v).is_none() {
         Some("proxy_missing")
     } else if data["cooling"] == true {
         Some("rate_limited")
@@ -124,7 +124,7 @@ fn to_view(id: &str, vm: &LoadedCodexSlot, mut data: Value) -> Value {
     let p = &v["proxy"];
     let mut item = json!({"vm_id":id,"account_id":vm.account_id,"slot_name":v["name"].as_str().unwrap_or(id),
         "email":v["codex"]["email"].as_str().or_else(||v["email"].as_str()).unwrap_or_default(),
-        "proxy":{"id":p["id"],"name":p["name"].as_str().unwrap_or_default(),"available":vm.proxy_url.is_some()},
+        "proxy":{"id":p["id"],"name":p["name"].as_str().unwrap_or_default(),"available":crate::cp_routes::vm_codex::bound_exit(v).is_some()},
         "pro_eligible":pro(v),"enabled":enabled,"has_key":bound,"call_status":state,"call_error":parse(&data["call_error_json"]),
         "claim_status":data["claim_status"].as_str().unwrap_or("unknown"),"setup_status":data["setup_status"].as_str().unwrap_or("idle"),
         "offer":parse(&data["offer_json"]),"benefit":parse(&data["benefit_json"]),"destinations":parse(&data["destinations_json"]),

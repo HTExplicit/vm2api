@@ -44,11 +44,12 @@ pub(super) async fn refresh(cp: &CpRoutesState, id: &str, vm: &LoadedCodexSlot) 
         return Err(LOGIN);
     }
     let headers = &session["headers"];
-    let mut req = gateway_upstream::siwc::client(vm.proxy_url.as_deref())
-        .map_err(|_| "proxy_required")?
-        .get(URL)
-        .header("openai-organization", &org)
-        .timeout(Duration::from_secs(30));
+    let mut req =
+        gateway_upstream::siwc::client(crate::cp_routes::vm_codex::bound_exit(&vm.vm).as_deref())
+            .map_err(|_| "proxy_required")?
+            .get(URL)
+            .header("openai-organization", &org)
+            .timeout(Duration::from_secs(30));
     for field in [
         "authorization",
         "user-agent",
@@ -74,7 +75,10 @@ pub(super) async fn refresh(cp: &CpRoutesState, id: &str, vm: &LoadedCodexSlot) 
     let total = amount(&data["total_available"]).ok_or(BALANCE)?;
     let paid = amount(&data["total_paid_available"]);
     let current = account(cp, id)?;
-    if &current.account_id != acc || current.proxy_url != vm.proxy_url {
+    if &current.account_id != acc
+        || crate::cp_routes::vm_codex::bound_exit(&current.vm)
+            != crate::cp_routes::vm_codex::bound_exit(&vm.vm)
+    {
         return Err(INVALID);
     }
     let now = CpRoutesState::now_iso();

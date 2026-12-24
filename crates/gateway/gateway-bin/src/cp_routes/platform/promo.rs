@@ -14,7 +14,10 @@ struct Session<'a> {
 impl Session<'_> {
     fn check(&self) -> Result<()> {
         let v = account(self.cp, self.id)?;
-        if v.account_id != self.vm.account_id || v.proxy_url != self.vm.proxy_url {
+        if v.account_id != self.vm.account_id
+            || crate::cp_routes::vm_codex::bound_exit(&v.vm)
+                != crate::cp_routes::vm_codex::bound_exit(&self.vm.vm)
+        {
             return Err(INVALID);
         }
         Ok(())
@@ -105,7 +108,8 @@ pub(super) async fn run(
         return Err("api_promo_pro_required");
     }
     let client =
-        gateway_upstream::siwc::client(vm.proxy_url.as_deref()).map_err(|_| "proxy_required")?;
+        gateway_upstream::siwc::client(crate::cp_routes::vm_codex::bound_exit(&vm.vm).as_deref())
+            .map_err(|_| "proxy_required")?;
     let mut m = Session {
         cp,
         vm,

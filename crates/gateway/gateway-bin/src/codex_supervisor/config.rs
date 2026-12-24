@@ -497,20 +497,7 @@ pub fn local_codex_vm_records(project_root: &Path, include_down: bool) -> Vec<Va
 /// with ambient proxy variables stripped (`codex_kernel_env`), so the slot's exit must be passed
 /// explicitly as its `proxy_url`.
 pub(super) fn local_egress_proxy_url_from(lookup: impl Fn(&str) -> Option<String>) -> String {
-    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
-        if let Some(v) = lookup(key)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-        {
-            return match v.get(..9) {
-                Some(head) if head.eq_ignore_ascii_case("socks5://") => {
-                    format!("socks5h://{}", &v[9..])
-                }
-                _ => v,
-            };
-        }
-    }
-    String::new()
+    gateway_store::deployment_proxy_from(lookup)
 }
 
 /// `resolveSlotProxy` for a local Codex slot: `(proxy_url, proxy_required)`.

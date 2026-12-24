@@ -260,7 +260,8 @@ pub(crate) async fn dispatch(
     if !vm.proxy_ready || !vm.schedulable || matches!(vm.status.as_str(), "disabled" | "stopped") {
         return Err(network());
     }
-    let client = client(vm.proxy_url.as_deref())?;
+    let exit = gateway_store::bound_codex_egress(vm.proxy_id.as_deref(), vm.proxy_url.as_deref());
+    let client = client(exit.as_deref())?;
     let record = slot.access(&client, true).await?;
     if record["enabled"] != true {
         return Err(error(409, "siwc_mode_changed"));
@@ -296,7 +297,7 @@ pub(crate) async fn dispatch(
     let auth_key: [u8; 32] = Sha256::digest(
         json!([
             vm.vm_id.as_str(),
-            vm.proxy_url,
+            exit,
             scope,
             record["revision"],
             record["owner"],

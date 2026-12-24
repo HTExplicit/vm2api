@@ -89,7 +89,9 @@ async fn handle(
                 Ok(vm) => vm,
                 Err(e) => return e.into_response(),
             };
-            let Ok(client) = siwc::client(vm.proxy_url.as_deref()) else {
+            let Ok(client) =
+                siwc::client(crate::cp_routes::vm_codex::bound_exit(&vm.vm).as_deref())
+            else {
                 return fail(StatusCode::SERVICE_UNAVAILABLE, "siwc_proxy_required");
             };
             match action {
@@ -167,7 +169,9 @@ pub fn maintain(weak: Weak<CpRoutesState>) {
                 {
                     continue;
                 }
-                let Ok(client) = siwc::client(vm.proxy_url.as_deref()) else {
+                let Ok(client) =
+                    siwc::client(crate::cp_routes::vm_codex::bound_exit(&vm.vm).as_deref())
+                else {
                     continue;
                 };
                 if due {

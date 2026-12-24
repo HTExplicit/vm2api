@@ -1808,3 +1808,44 @@ mod tests {
         assert_eq!(strip_cc_1m_suffix("claude-模型 [1M]"), "claude-模型");
     }
 }
+
+/// A missing exit is an error. Only an explicit local binding may use the
+/// deployment proxy, or the host route if no deployment proxy was configured.
+pub fn bound_codex_egress(id: Option<&str>, url: Option<&str>) -> Option<String> {
+    if let Some(value) = url.filter(|s| !s.trim().is_empty()) {
+        return Some(value.to_owned());
+    }
+    if id != Some("px-local") {
+        return None;
+    }
+    Some(deployment_proxy_from(|k| std::env::var(k).ok()))
+}
+
+pub fn deployment_proxy_from(lookup: impl Fn(&str) -> Option<String>) -> String {
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Some(v) = lookup(key)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            if v.get(..9)
+                .is_some_and(|s| s.eq_ignore_ascii_case("socks5://"))
+            {
+                return format!("socks5h://{}", &v[9..]);
+            }
+            return v;
+        }
+    }
+    String::new()
+}
+
+#[test]
+fn explicit_local_is_distinct_from_unbound_and_remote() {
+    assert!(bound_codex_egress(None, None).is_none());
+    assert!(bound_codex_egress(Some("px-local-node"), None).is_none());
+    assert!(bound_codex_egress(Some("px-local"), None).is_some());
+    assert!(deployment_proxy_from(|_| None).is_empty());
+    assert_eq!(
+        deployment_proxy_from(|k| (k == "ALL_PROXY").then(|| "socks5://localhost:9001".into())),
+        "socks5h://localhost:9001"
+    );
+}
