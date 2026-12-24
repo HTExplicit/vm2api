@@ -1,0 +1,170 @@
+{
+ "schema": 1,
+ "routes": [
+  {
+   "method": "GET",
+   "path": "/api/panel/account-browser",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/browser/mod.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/account-browser/check",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/browser/mod.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/account-browser/install",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/browser/mod.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/vms/:id/browser",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/browser/mod.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/:id/browser/open",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/browser/mod.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/:id/browser/close",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/browser/mod.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/:id/browser-ticket",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/browser/mod.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/vms/:id/siwc",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/siwc.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/panel/vms/:id/siwc",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/siwc.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/panel/vms/:id/siwc",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/siwc.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/:id/siwc/bind",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/siwc.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/:id/siwc/callback",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/siwc.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/:id/siwc/cancel",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/siwc.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/:id/siwc/models",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/siwc.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "WS",
+   "path": "/api/panel/vms/:id/browser/ws",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/ws.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  }
+ ]
+}

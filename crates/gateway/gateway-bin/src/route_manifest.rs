@@ -765,6 +765,31 @@ mod tests {
     }
 
     #[test]
+    fn embedded_account_auth_routes_exclude_retired_api() {
+        let routes = RouteManifest::embedded();
+        for (verb, path) in [
+            ("GET", "/api/panel/account-browser"),
+            ("GET", "/api/panel/vms/example/siwc"),
+            ("POST", "/api/panel/vms/example/browser/open"),
+            ("WS", "/api/panel/vms/example/browser/ws"),
+        ] {
+            assert!(matches!(
+                routes.classify(verb, path),
+                RouteClass::Registered(_)
+            ));
+        }
+        for path in [
+            "/api/panel/openai-apikey",
+            "/api/panel/vms/example/openai-api",
+        ] {
+            assert!(!matches!(
+                routes.classify("GET", path),
+                RouteClass::Registered(_)
+            ));
+        }
+    }
+
+    #[test]
     fn catch_all_only_covers_get_and_loses_to_specific_rows() {
         let m = manifest(&format!(
             "{},{},{}",
