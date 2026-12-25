@@ -462,10 +462,66 @@ pub(crate) fn normalize_ws_responses_input(
     }
 }
 
+// Large tool results can exceed the WS cache budget long before the upstream
+// context limit. Keep a complete, bounded local copy when it compresses well.
+const MAX_SIWC_REPLAY_INPUT: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+enum ReplayInput {
+    Plain(serde_json::Value),
+    Packed(Box<[u8]>),
+}
+
+impl ReplayInput {
+    fn pack(input: &serde_json::Value, budget: usize) -> Option<Box<[u8]>> {
+        if budget == 0 || !input.is_array() {
+            return None;
+        }
+        // A fixed slice bounds compressed output. Limit the bytes fed into
+        // zstd as well, including JSON escaping missed by the size estimate.
+        let mut bytes = vec![0; budget];
+        let cursor = std::io::Cursor::new(bytes.as_mut_slice());
+        let mut encoder = zstd::stream::write::Encoder::new(cursor, 1).ok()?;
+        let mut writer = std::io::BufWriter::new(&mut encoder);
+        {
+            struct Limited<W>(W, usize);
+            impl<W: std::io::Write> std::io::Write for Limited<W> {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if buf.len() > self.1 {
+                        return Err(std::io::Error::other("SIWC replay input too large"));
+                    }
+                    let n = self.0.write(buf)?;
+                    self.1 -= n;
+                    Ok(n)
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    self.0.flush()
+                }
+            }
+            serde_json::to_writer(Limited(&mut writer, MAX_SIWC_REPLAY_INPUT), input).ok()?;
+        }
+        writer.into_inner().ok()?;
+        let used = encoder.finish().ok()?.position() as usize;
+        bytes.truncate(used);
+        Some(bytes.into_boxed_slice())
+    }
+
+    fn items(&self) -> Result<Vec<serde_json::Value>, serde_json::Value> {
+        match self {
+            Self::Plain(input) => Ok(normalize_ws_responses_input(Some(input))),
+            Self::Packed(bytes) => {
+                let raw = zstd::bulk::decompress(bytes, MAX_SIWC_REPLAY_INPUT)
+                    .map_err(|_| ws_previous_not_found())?;
+                serde_json::from_slice(&raw).map_err(|_| ws_previous_not_found())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WsReplaySnapshot {
     pub(crate) metadata: gateway_upstream::ResponseMetadata,
-    pub(crate) input: serde_json::Value,
+    input: ReplayInput,
     pub(crate) output: Vec<serde_json::Value>,
     pub(crate) session_fields: Option<serde_json::Map<String, serde_json::Value>>,
     pub(crate) request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
@@ -546,9 +602,10 @@ fn replaces_compaction(
             == expected
 }
 
-pub(crate) fn expand_ws_previous_response(
+fn expand_ws_previous_response(
     body: &mut serde_json::Map<String, serde_json::Value>,
     snapshot: &WsReplaySnapshot,
+    mut expanded: Vec<serde_json::Value>,
     inherit_instructions: bool,
 ) {
     body.remove("previous_response_id");
@@ -569,11 +626,30 @@ pub(crate) fn expand_ws_previous_response(
             }
         }
     }
-    if snapshot.metadata.siwc && replaces_compaction(body, compacted_context(&snapshot.output)) {
-        return;
-    }
-    let mut expanded = normalize_ws_responses_input(Some(&snapshot.input));
     let delta = normalize_ws_responses_input(body.get("input"));
+    if snapshot.metadata.siwc
+        && !snapshot.local_interrupt
+        && let Some(summary) = compacted_context(&snapshot.output)
+    {
+        if replaces_compaction(body, Some(summary)) {
+            return;
+        }
+        // A successful compaction consumes its trigger. On a delta following
+        // that checkpoint, replay the returned summary, never the command
+        // that produced it or the pre-compaction transcript a second time.
+        if snapshot.output.len() == 1
+            && expanded
+                .last()
+                .is_some_and(|item| item["type"] == "compaction_trigger")
+        {
+            expanded.retain(|item| {
+                matches!(
+                    item["type"].as_str(),
+                    Some("additional_tools" | "configuration_update")
+                )
+            });
+        }
+    }
     if snapshot.local_interrupt {
         append_interrupted_calls(&mut expanded, &snapshot.output, &delta);
     } else {
@@ -760,9 +836,8 @@ impl WsConnectionReplay {
             return;
         }
         self.forget(&id);
-        let entry_bytes = id
+        let fixed_bytes = id
             .len()
-            .saturating_add(estimate_ws_json_bytes(&input))
             .saturating_add(
                 output
                     .iter()
@@ -773,13 +848,24 @@ impl WsConnectionReplay {
             .saturating_add(estimate_ws_map_bytes(request_defaults.as_ref()))
             .saturating_add(ws_chain_session_id.as_ref().map_or(0, String::len))
             .saturating_add(64);
-        // Never keep a second unbounded copy of a large SIWC transcript.
-        // The global store retains the authenticated metadata even if the body
-        // was too large. Only the live upstream socket may advance that chain.
-        if metadata.siwc && !is_warmup && entry_bytes > self.max_bytes {
-            self.remember_global(id, metadata, session_fields, &output);
-            return;
-        }
+        let input_bytes = estimate_ws_json_bytes(&input);
+        let mut entry_bytes = fixed_bytes.saturating_add(input_bytes);
+        let input = if metadata.siwc && !is_warmup && entry_bytes > self.max_bytes {
+            let budget = self.max_bytes.saturating_sub(fixed_bytes);
+            let packed = (input_bytes <= MAX_SIWC_REPLAY_INPUT)
+                .then(|| ReplayInput::pack(&input, budget))
+                .flatten();
+            let Some(packed) = packed else {
+                // No partial snapshot. Only the authenticated live socket can
+                // continue with a delta when the entire input cannot fit.
+                self.remember_global(id, metadata, session_fields, &output);
+                return;
+            };
+            entry_bytes = fixed_bytes + packed.len();
+            ReplayInput::Packed(packed)
+        } else {
+            ReplayInput::Plain(input)
+        };
         let snap = WsReplaySnapshot {
             metadata,
             input,
@@ -895,7 +981,7 @@ impl WsConnectionReplay {
             let snap = self.resolve_explicit(&prev_id)?;
             authorize(&snap.metadata)?;
             let chain_sid = snap.ws_chain_session_id.clone();
-            expand_ws_previous_response(body, snap, snap.is_warmup);
+            expand_ws_previous_response(body, snap, snap.input.items()?, snap.is_warmup);
             return Ok(chain_sid);
         }
         if !explicit_prev_key && !is_warmup {
@@ -916,7 +1002,7 @@ impl WsConnectionReplay {
                 }) {
                     return Ok(last_snap.ws_chain_session_id.clone());
                 }
-                let prev_input = normalize_ws_responses_input(Some(&last_snap.input));
+                let prev_input = last_snap.input.items()?;
                 let already_full = (!prev_input.is_empty()
                     && incoming_input.len()
                         >= prev_input.len().saturating_add(last_snap.output.len())
@@ -925,13 +1011,78 @@ impl WsConnectionReplay {
                 if !already_full {
                     authorize(&last_snap.metadata)?;
                     let chain_sid = last_snap.ws_chain_session_id.clone();
-                    expand_ws_previous_response(body, last_snap, true);
+                    expand_ws_previous_response(body, last_snap, prev_input, true);
                     return Ok(chain_sid);
                 }
             }
         }
         Ok(None)
     }
+}
+
+#[test]
+fn siwc_packed_history_and_compaction_are_complete_and_bounded() {
+    let mut replay = WsConnectionReplay::new(4, 1024);
+    let metadata = gateway_upstream::ResponseMetadata {
+        siwc: true,
+        ..Default::default()
+    };
+    let original = json!([{"type":"message","role":"user","content":"abc".repeat(4096)}]);
+    let call = json!({"type":"function_call","call_id":"f","arguments":"{}","name":"read"});
+    replay.remember(
+        "resp_big",
+        original.clone(),
+        vec![call.clone()],
+        None,
+        None,
+        None,
+        false,
+        metadata.clone(),
+    );
+    assert!(matches!(
+        replay.latest().unwrap().input,
+        ReplayInput::Packed(_)
+    ));
+    assert!(replay.total_bytes <= 1024);
+    let mut delta = json!({"previous_response_id":"resp_big", "input":[{"type":"function_call_output","call_id":"f","output":"ok"}]});
+    let before = delta.clone();
+    assert!(
+        replay
+            .apply_to_turn(delta.as_object_mut().unwrap(), false, |_| Err(
+                ws_previous_not_found()
+            ))
+            .is_err()
+    );
+    assert_eq!(delta, before);
+    replay
+        .apply_to_turn(delta.as_object_mut().unwrap(), false, |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        delta["input"],
+        json!([original[0], call, before["input"][0]])
+    );
+    assert!(delta.get("previous_response_id").is_none());
+    let summary = json!({"type":"compaction","encrypted_content":"opaque"});
+    replay.remember(
+        "resp_summary",
+        json!([original[0],{"type":"compaction_trigger"}]),
+        vec![summary.clone()],
+        None,
+        None,
+        None,
+        false,
+        metadata,
+    );
+    let next = json!({"type":"message","role":"user","content":"next"});
+    for items in [json!([next]), json!([summary, next])] {
+        let mut body = json!({"previous_response_id":"resp_summary", "input":items});
+        replay
+            .apply_to_turn(body.as_object_mut().unwrap(), false, |_| Ok(()))
+            .unwrap();
+        assert_eq!(body["input"], json!([summary, next]));
+    }
+    assert!(ReplayInput::pack(&original, 4).is_none());
+    assert!(ReplayInput::Packed(vec![0; 5].into()).items().is_err());
 }
 
 pub(super) fn ws_previous_not_found() -> serde_json::Value {

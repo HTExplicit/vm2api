@@ -1864,15 +1864,18 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 exit_id,
             )
         } else {
-            let mut report = decoded_stream_failure(
-                is_codex_responses_stream(
-                    target_channel,
-                    &ctx_clone.endpoint_kind,
-                    &ctx_clone.headers,
-                ),
-                transport_error,
-                stream_error_code.as_deref(),
-            );
+            let mut report = codex_request_rejection(target_channel, stream_error.as_ref())
+                .unwrap_or_else(|| {
+                    decoded_stream_failure(
+                        is_codex_responses_stream(
+                            target_channel,
+                            &ctx_clone.endpoint_kind,
+                            &ctx_clone.headers,
+                        ),
+                        transport_error,
+                        stream_error_code.as_deref(),
+                    )
+                });
             report.quota_headers = quota_hdrs;
             report.exit_id = exit_id;
             report
@@ -2105,6 +2108,29 @@ fn classify_committed_gemini_stream_failure(
     }
 }
 
+// HTTP 200 commits the stream, not the turn. The Responses decoder still
+// identifies invalid_request_error frames as 400. A rejected input must not
+// ban the whole slot or break other continuations pinned to the same account.
+fn codex_request_rejection(
+    channel: TargetChannel,
+    error: Option<&gateway_ir::CanonicalStreamError>,
+) -> Option<FailureReport> {
+    let error = error?;
+    if channel != TargetChannel::CodexOAuth || error.status != 400 || error.retryable {
+        return None;
+    }
+    Some(FailureReport {
+        http_status: 400,
+        error_class: if error.is_context_length_exceeded {
+            ErrorClass::ContextTooLong
+        } else {
+            ErrorClass::RequestProtocol
+        },
+        retry_after_sec: Some(0),
+        ..FailureReport::default()
+    })
+}
+
 // A committed Codex stream can end without a terminal frame. A lost stream
 // alone is not evidence that the entire account returned HTTP 502.
 fn decoded_stream_failure(
@@ -2195,6 +2221,33 @@ mod decoded_failure_tests {
         }
     }
 
+    #[test]
+    fn codex_request_errors_do_not_ban_the_slot_after_stream_commit() {
+        for code in [
+            "unsupported_persisted_item_context",
+            "validation_error",
+            "previous_response_not_found",
+        ] {
+            let mut error = gateway_ir::CanonicalStreamError {
+                code: code.into(),
+                message: String::new(),
+                status: 400,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            let report = codex_request_rejection(TargetChannel::CodexOAuth, Some(&error)).unwrap();
+            assert_eq!(report.http_status, 400);
+            assert_eq!(
+                scheduler_core::health::infer_error_class(&report),
+                ErrorClass::RequestProtocol
+            );
+            assert!(codex_request_rejection(TargetChannel::GeminiCrag, Some(&error)).is_none());
+            for status in [401, 403, 429, 502, 503] {
+                error.status = status;
+                assert!(codex_request_rejection(TargetChannel::CodexOAuth, Some(&error)).is_none());
+            }
+        }
+    }
     #[test]
     fn codex_eof_or_reset_does_not_report_an_account_502() {
         for (kind, code) in [

@@ -221,13 +221,15 @@ tool_timeout_sec = 320
 
 `stream` 可省略，显式指定时必须为 `true`。每轮走既有鉴权、密钥范围、限流、调度、用量与日志链路；响应为独立 JSON `response.*` 事件，不带 `event:` / `data:` 或 `[DONE]`。同连接串行执行，接收队列最多 32 条，累计排队字节还受现有请求体上限约束；超过帧/字节上限关闭 1009，队列条数超限关闭 1008，二进制帧关闭 1003。客户端断开会取消当前 hop。普通 GET 未带 Upgrade 返回 426。
 
-每条客户端连接保存最多 32 条、共 8 MiB 的完整回放快照，包含本轮输入、推理和工具输出。SIWC 上一次成功响应超过快照预算时，网关可在原连接上使用该响应 ID 继续发送增量。单独保留的请求默认参数最多 1 MiB，工具名称映射最多 64 KiB。不会保存残缺历史，也不会把增量请求单独作为完整输入重试。
+每条客户端连接保存最多 32 条、共 8 MiB 的完整回放快照，包含本轮输入、推理和工具输出。SIWC 快照超出预算时，网关尝试用 zstd 无损压缩数组形式的输入，参与压缩的原始输入限 32 MiB。压缩后整条快照仍放不下时，仅在原连接上使用父响应 ID 续接。单独保留的请求默认参数最多 1 MiB，工具名称映射最多 64 KiB。不会保存残缺历史，也不会把增量请求单独作为完整输入重试。
 
 增量续接须匹配原密钥、账号、认证、出口、会话、模型和流。SIWC 超出快照预算时，原连接可保留最多 64 KiB 的会话字段，用于补齐后续增量省略的标识。客户端带父响应 ID 重发压缩后的历史时，若其中的压缩内容与该响应返回的 `encrypted_content` 一致，网关直接使用新历史，避免重复拼接压缩前的输入。没有完整快照且无法继续时，网关返回 `400 previous_response_not_found`，客户端需移除 `previous_response_id` 并提供完整上下文。
 
 `websocket.enabled` 和 `codex.websocket.enabled` 同时开启时接受客户端 WS，关闭任一开关会使新握手和后续 create 返回 `403 websocket_disabled`。当 `codex.upstream_transport` 为 `http` 时，网关把客户端 WS 请求转为上游 HTTP/SSE。SIWC 可以在客户端 WS 本地完成 `generate:false` 预热，首次生成时携带完整输入。原生 Codex 在强制 HTTP 时对预热返回 `400 unsupported_prewarm`。[OpenAI 传输配置](PANEL_API.md#openai-传输与隐私)
 
-SIWC 为每条客户端 WebSocket 独立保留上游连接。即使多个窗口使用相同的密钥、账号和会话标识，也不能互相取走连接或续接对方的父响应。HTTP 请求单独复用连接。复用最近完成的响应时，只有适配后的历史前缀匹配才省略已发送的历史。空闲时定期保活，三分钟后或客户端 WebSocket 断开时释放连接。生成发出后若断线且结果不明，网关结束本轮，不自动重发。失败、取消或中断的轮次不能作为上游增量父响应。
+SIWC 为每条客户端 WebSocket 独立保留上游连接。即使多个窗口使用相同的密钥、账号和会话标识，也不能互相取走连接或续接对方的父响应。HTTP 请求单独复用连接。空闲时定期保活，允许接收额度通知，三分钟后或客户端 WebSocket 断开时释放连接。
+
+网关仅在历史前缀匹配时将完整输入改成增量。若上游在首个业务事件中明确拒绝该父响应或持久化上下文，网关复核绑定后可在原连接上补发一次完整输入。收到业务输出、断线或结果不明时不重发。失败、取消或中断的轮次不能作为上游增量父响应。Codex 流内的请求校验错误仍计入失败记录，但不触发整号 5xx 冷却。
 
 客户端在同一 WebSocket 上用 `response.interrupt` 中断已有响应 ID 的 SIWC 生成时，网关先返回 `response.interrupt.accepted`。本地取消后若该轮尚无终止事件，网关发送 `response.incomplete`，其中 `incomplete_details.reason` 为 `interrupted`，`output` 为空。客户端随后可用该 ID 作为 `previous_response_id` 追加输入。网关在当前连接的回放缓存中保留该轮输入和已通过 `response.output_item.done` 交付的完整工具调用。续接携带工具结果（含取消结果）时，仅补回历史中缺失且类型与 `call_id` 都匹配的调用。没有对应结果的调用和其他部分输出均不回放。上游自行中断不适用此规则。
 
@@ -371,7 +373,7 @@ curl -sS http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $KEY"
 - **Google Gemini 基础模型抽象**：对外目录将 Google Gemini 统一抽象为基础模型 ID（剥离 `-(minimal|low|medium|high|xhigh)` 分档后缀）；可思考模型默认思考等级为 `medium`（无 `medium` 档时取模型支持的最低档，档位为空时回落 `medium`），图像等非思考模型公开 `thinking.supported: false` / `effort.supported: false`。调用方直接传基础模型 ID，并可通过 `thinkingLevel` / `reasoning_effort` / `output_config.effort` 指定思考等级（兼容旧分档别名，调度前自动还原到基础模型与对应档位）。
 - **`/v1beta/models`**：`GET /v1beta/models` 与 `GET /v1beta/models/:model` 按 Google 原生模型条目形状返回（`name: "models/<id>"`、`baseModelId`、`displayName`、`supportedGenerationMethods` 等），沿用相同密钥/号池与策略过滤规则。
 
-Codex 目录按密钥、号池和模型权限声明能力。模型可走 SIWC 时，`supports_search_tool` 为 `false`。普通函数、自定义工具和受模型支持的图片输入可正常使用。独立 `/v1/alpha/search` 使用选中槽位的普通 OAuth 凭据。搜索请求携带的模型 ID 标识发起搜索的会话。自动和固定槽位搜索均检查槽位的模型白名单，包括 Astra Ultrafast 会话发起的搜索。
+Codex 目录按密钥、号池和模型权限声明能力。模型可走 SIWC 时，`supports_search_tool` 为 `false`。普通函数、自定义工具和受模型支持的图片输入可正常使用。独立 `/v1/alpha/search` 使用选中槽位的普通 OAuth 凭据。本地宿主逐槽模式通过该槽绑定出口发送搜索请求，共享内核仍使用账号操作接口。搜索请求携带的模型 ID 标识发起搜索的会话。自动和固定槽位搜索均检查槽位的模型白名单，包括 Astra Ultrafast 会话发起的搜索。
 
 独立图像生成和编辑使用选中槽位的普通 OAuth 凭据，即使该槽位已开启 SIWC。自动和固定槽位请求都遵守模型白名单，排除 Free 套餐。直接指定图像模型的 Chat 和 Responses 请求共用这一通道。SIWC 文本请求中的 `image_generation` 工具仍不受支持。
 

@@ -58,6 +58,31 @@ struct Live {
     history: Prefix,
     mapping: Mapping,
 }
+
+impl Live {
+    fn matches_id(&self, id: &str) -> bool {
+        self.response_id == id
+            || gateway_proto::wire::openai_responses::responses_wire_id(&self.response_id) == id
+    }
+}
+
+fn idle_control(text: &str) -> bool {
+    if text.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    is_control(&event)
+}
+
+fn is_control(event: &Value) -> bool {
+    event["type"].as_str().is_some_and(|kind| {
+        matches!(kind, "ping" | "keepalive" | "response.keepalive")
+            || crate::codex_rate_limits::CODEX_RATE_LIMIT_FRAME_TYPES.contains(&kind)
+    })
+}
+
 // Keep reading while idle so upstream ping frames are answered and a dead
 // connection cannot be mistaken for an available incremental parent.
 fn park(
@@ -104,7 +129,11 @@ fn park(
                         !matches!(tokio::time::timeout(Duration::from_secs(3),ws.send(Message::Ping(Bytes::new()))).await,Ok(Ok(()))) {break;}
                 }
                 next=ws.next()=>{
-                    if !matches!(next,Some(Ok(Message::Ping(_)|Message::Pong(_)))) {break;}
+                    match next {
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(Message::Text(text))) if idle_control(&text) => {}
+                        _ => break,
+                    }
                 }
             }
         }
@@ -121,7 +150,7 @@ fn take_live(key: PoolKey, binding: Binding, wanted: Option<&str>) -> Result<Opt
     pool.retain(|_, c| c.at.elapsed() < Duration::from_secs(180));
     let matching = pool.get(&key).filter(|c| c.binding == binding);
     if let Some(id) = wanted
-        && !matching.is_some_and(|c| c.response_id == id)
+        && matching.is_none_or(|c| !c.matches_id(id))
     {
         // A stale ID must not take the socket away from its real successor.
         return Err(previous_missing());
@@ -279,35 +308,117 @@ fn prepare(mut v: Value, session: Option<&str>) -> Result<Value> {
     Ok(v)
 }
 
-fn frame(v: &mut Value, live: Option<&Live>) -> Result<Prefix> {
+// A store:false request can carry complete inline output. Avoid asking the
+// service to look up IDs for those items, but leave references and call IDs intact.
+fn inline_history(body: &mut Value) {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let references: std::collections::HashSet<String> = items
+        .iter()
+        .filter(|item| item["type"] == "item_reference" || item.get("type").is_none())
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect();
+    for item in items {
+        if item["id"].as_str().is_none_or(|id| references.contains(id)) {
+            continue;
+        }
+        let complete = match item["type"].as_str() {
+            Some("reasoning" | "compaction" | "compaction_summary") => {
+                nonempty(&item["encrypted_content"])
+            }
+            Some("message") => {
+                item["role"] == "assistant"
+                    && (nonempty(&item["content"])
+                        || item["content"]
+                            .as_array()
+                            .is_some_and(|parts| !parts.is_empty()))
+            }
+            Some("function_call" | "custom_tool_call") => {
+                nonempty(&item["call_id"])
+                    && nonempty(&item["name"])
+                    && (item["arguments"].is_string() || item["input"].is_string())
+            }
+            _ => false,
+        };
+        if complete && let Some(obj) = item.as_object_mut() {
+            obj.remove("id");
+        }
+    }
+}
+
+fn frame(v: &mut Value, live: Option<&Live>) -> Result<(Prefix, Option<Vec<Value>>)> {
     let previous = v["previous_response_id"].as_str().filter(|s| !s.is_empty());
+    let incremental = previous.is_some();
     let mut prefix = if let Some(id) = previous {
-        live.filter(|c| c.response_id == id)
-            .ok_or_else(previous_missing)?
-            .history
-            .clone()
+        let parent = live
+            .filter(|c| c.matches_id(id))
+            .ok_or_else(previous_missing)?;
+        v["previous_response_id"] = json!(parent.response_id);
+        parent.history.clone()
     } else {
         Prefix::default()
     };
     let mut omit = 0;
     for item in v["input"].as_array().into_iter().flatten() {
         prefix.push(item);
-        if previous.is_none() && live.is_some_and(|c| prefix.matches(&c.history)) {
+        if !incremental && live.is_some_and(|c| prefix.matches(&c.history)) {
             omit = prefix.len;
         }
     }
+    let mut omitted = None;
     if omit > 0
         && let Some(c) = live
+        && v["input"].as_array().is_some_and(|items| {
+            items.len() > omit
+                && !items[omit..].iter().any(|item| {
+                    matches!(
+                        item["type"].as_str(),
+                        Some(
+                            "compaction_trigger"
+                                | "compaction"
+                                | "compaction_summary"
+                                | "compactionSummary"
+                        )
+                    )
+                })
+        })
     {
         v["previous_response_id"] = json!(c.response_id);
-        v["input"]
-            .as_array_mut()
-            .ok_or_else(unsupported)?
-            .drain(..omit);
+        omitted = Some(
+            v["input"]
+                .as_array_mut()
+                .ok_or_else(unsupported)?
+                .drain(..omit)
+                .collect(),
+        );
+    } else if !incremental {
+        inline_history(v);
     }
     v.as_object_mut().ok_or_else(unsupported)?.remove("stream");
     v["type"] = json!("response.create");
-    Ok(prefix)
+    Ok((prefix, omitted))
+}
+
+// Only an explicit rejection of a gateway-created incremental frame can
+// authorize a single full send. The first business event consumes the option.
+fn rejected_parent(event: &Value) -> bool {
+    let error = &event["error"];
+    event["type"] == "error"
+        && event.get("status").is_none_or(|status| status == 400)
+        && error["type"] == "invalid_request_error"
+        && matches!(
+            error["code"].as_str(),
+            Some("previous_response_not_found" | "unsupported_persisted_item_context")
+        )
+}
+
+fn restore_full(mut body: Value, mut prefix: Vec<Value>) -> Option<Value> {
+    body.as_object_mut()?.remove("previous_response_id");
+    prefix.append(body["input"].as_array_mut()?);
+    body["input"] = Value::Array(prefix);
+    inline_history(&mut body);
+    Some(body)
 }
 fn request(
     client: &reqwest::Client,
@@ -534,6 +645,7 @@ pub(crate) async fn dispatch(
     );
     if live.is_none() && socket.is_none() {
         // Only a failed upgrade can fall back. Never repeat a submitted turn.
+        inline_history(&mut body);
         let req = request(&client, http::Method::POST, &record, &body)?
             .header("accept", "text/event-stream")
             .json(&body);
@@ -553,10 +665,10 @@ pub(crate) async fn dispatch(
             body: http_body(res, idle, mapping),
         });
     }
-    let mut history = frame(&mut body, live.as_ref())?;
+    let (mut history, omitted) = frame(&mut body, live.as_ref())?;
     let mut ws = cached.or(socket).ok_or_else(network)?;
     let wire = Message::text(body.to_string());
-    drop(body);
+    let mut recovery = omitted.map(|prefix| (body, prefix));
     tokio::time::timeout(first, ws.send(wire))
         .await
         .map_err(|_| unknown())?
@@ -590,6 +702,31 @@ pub(crate) async fn dispatch(
             let Ok(mut event) = serde_json::from_str::<Value>(&text) else {
                 break;
             };
+            if rejected_parent(&event)
+                && let Some((sent, prefix)) = recovery.take()
+                && !cancel.is_cancelled()
+                && !tx.is_closed()
+                && let Ok(Some(current)) = slot.record()
+                && current["enabled"] == true
+                && current["revision"] == record["revision"]
+                && current["access_token"] == record["access_token"]
+                && valid(&current)
+                && slot.ensure_owner(&current).is_ok()
+                && let Some(full) = restore_full(sent, prefix)
+            {
+                let wire = Message::text(full.to_string());
+                if cancel.is_cancelled() || tx.is_closed() {
+                    return;
+                }
+                if !matches!(tokio::time::timeout(first, ws.send(wire)).await, Ok(Ok(()))) {
+                    break;
+                }
+                continue;
+            }
+            // Once any non-control event has arrived, no full resubmission is safe.
+            if !is_control(&event) {
+                recovery = None;
+            }
             if event["type"] == "response.completed" {
                 for item in event["response"]["output"].as_array().into_iter().flatten() {
                     history.push(item)
@@ -685,9 +822,51 @@ mod tests {
         for (key, id) in [(b, "resp_b"), (a, "resp_a"), (http, "resp_http")] {
             let parent = take_live(key, binding, Some(id)).unwrap().unwrap();
             let mut delta = json!({"previous_response_id":id, "input":[{"type":"message"}]});
-            assert_eq!(frame(&mut delta, Some(&parent)).unwrap().len, 1);
+            assert_eq!(frame(&mut delta, Some(&parent)).unwrap().0.len, 1);
             assert!(take_live(key, binding, Some(id)).is_err());
         }
+    }
+
+    #[test]
+    fn siwc_recovery_only_uses_complete_history_on_explicit_parent_rejection() {
+        let first = json!({"type":"message","role":"user","content":"question"});
+        let call = json!({"type":"function_call","id":"fc_test","call_id":"call_1","name":"test","arguments":"{}"});
+        let result = json!({"type":"function_call_output","call_id":"call_1","output":"ok"});
+        let mut parent = Live {
+            binding: [0; 32],
+            socket: None,
+            at: Instant::now(),
+            response_id: "raw_parent".into(),
+            history: Prefix::default(),
+            mapping: Mapping::default(),
+        };
+        parent.history.push(&first);
+        parent.history.push(&call);
+        let mut body = json!({"input":[first,call,result],"store":false});
+        let (_, prefix) = frame(&mut body, Some(&parent)).unwrap();
+        assert_eq!(body["input"], json!([result]));
+        assert_eq!(body["previous_response_id"], "raw_parent");
+        let full = restore_full(body, prefix.unwrap()).unwrap();
+        assert!(full.get("previous_response_id").is_none());
+        assert!(full["input"][1].get("id").is_none());
+        assert_eq!(full["input"][1]["call_id"], "call_1");
+        assert_eq!(full["input"][2], result);
+        let mut raw = json!({"input":[result],"previous_response_id":"resp_raw_parent"});
+        assert!(frame(&mut raw, Some(&parent)).unwrap().1.is_none());
+        assert_eq!(raw["previous_response_id"], "raw_parent");
+        let mut compact = json!({"input":[first,call,{"type":"compaction_trigger"}]});
+        assert!(frame(&mut compact, Some(&parent)).unwrap().1.is_none());
+        assert!(compact.get("previous_response_id").is_none());
+        let mut error = json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"unsupported_persisted_item_context"}});
+        assert!(rejected_parent(&error));
+        error["status"] = json!(502);
+        assert!(!rejected_parent(&error));
+        error["status"] = json!(400);
+        error["error"]["code"] = json!("validation_error");
+        assert!(!rejected_parent(&error));
+        assert!(idle_control(r#"{"type":"codex.rate_limits"}"#));
+        assert!(!idle_control(r#"{"type":"response.failed"}"#));
+        assert!(!idle_control("not JSON"));
     }
 
     #[test]

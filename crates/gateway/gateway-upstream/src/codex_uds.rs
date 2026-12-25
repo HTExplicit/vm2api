@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 
+mod search;
 mod slot_identity;
 pub use slot_identity::{
     ResolvedCodexSlotIdentity, inject_codex_identity_options, resolve_codex_slot_identity,
@@ -1944,6 +1945,17 @@ impl CodexUdsClient {
         &self,
         vm: &VmRuntimeRecord,
     ) -> Result<Option<CompactString>, GatewayError> {
+        Ok(self
+            .dedicated_credential(vm)
+            .await?
+            .map(|(workspace, _)| workspace))
+    }
+
+    // Resolve workspace and access token from the same atomic credential snapshot.
+    async fn dedicated_credential(
+        &self,
+        vm: &VmRuntimeRecord,
+    ) -> Result<Option<(CompactString, String)>, GatewayError> {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
         let path = self
@@ -1958,13 +1970,13 @@ impl CodexUdsClient {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(stale_response_owner()),
         };
-        let file: serde_json::Value =
+        let mut file: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| stale_response_owner())?;
         // Match the dedicated kernel's first usable account and workspace precedence.
         let account = file["accounts"]
-            .as_array()
+            .as_array_mut()
             .ok_or_else(stale_response_owner)?
-            .iter()
+            .iter_mut()
             .find(|account| {
                 account["access_token"]
                     .as_str()
@@ -1986,7 +1998,10 @@ impl CodexUdsClient {
                 workspace(&claims["https://api.openai.com/auth"])
             })
         });
-        id.map(Some).ok_or_else(stale_response_owner)
+        let serde_json::Value::String(token) = account["access_token"].take() else {
+            return Err(stale_response_owner());
+        };
+        Ok(Some((id.ok_or_else(stale_response_owner)?, token)))
     }
 
     /// Keep the actual account generation visible to the caller, including after a safe retry.
@@ -2280,6 +2295,29 @@ impl CodexUdsClient {
             ));
         }
         let target = self.resolve_codex_target(vm);
+        // The account ops endpoint belongs to the shared kernel (ABI 2).
+        // Local dedicated kernels have no such endpoint, including SIWC slots.
+        if op_clean == "search"
+            && is_codex_per_slot_mode()
+            && !target.is_shared
+            && self.resolve_http_mock_url(vm).is_none()
+            && !vm.is_kvm
+            && !self
+                .direct_dialer
+                .as_ref()
+                .is_some_and(|d| d.resolve_vm_node_id(&self.project_root, vm).is_some())
+        {
+            return self
+                .dispatch_slot_search(
+                    vm,
+                    acct_clean,
+                    body,
+                    headers,
+                    first_byte_timeout,
+                    stream_idle_timeout,
+                )
+                .await;
+        }
         let effective_gen = if env_generation >= 1 {
             env_generation
         } else if target.is_shared {
