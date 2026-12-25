@@ -16,12 +16,10 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use vm2_panel::handlers::proxies::{ProxyService, SharedSlots};
 use vm2_slot::exit::{ExitChange, apply_bind_vm_proxy};
-use vm2_slot::exit_control::{
-    BOUND_UNAVAILABLE_PREFIX, EXIT_RELEASED_PREFIX, ExitAudit, ExitController, with_auth,
-};
+use vm2_slot::exit_control::{EXIT_RELEASED_PREFIX, ExitAudit, ExitController, with_auth};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::package_import::PackageExit;
-use vm2_slot::schedule_state::{apply_clear_unschedulable, apply_unschedulable};
+use vm2_slot::schedule_state::apply_unschedulable;
 
 pub struct ControllerPackageExit {
     pub svc: Arc<ProxyService>,
@@ -97,36 +95,21 @@ impl ControllerPackageExit {
             return Err(fail("vm_not_found", "vm not found"));
         };
         let mut next = vm.clone();
-        apply_bind_vm_proxy(&mut next, row.map(with_auth).as_ref());
-        let now = (ctl.now_ms)();
         match row {
-            // SAFEFIX M1: clearing the exit marks the record like the panel's unbind
-            // (`proxy_required` + `exit_released:<old id>`): no boot gives it a new exit.
-            None if vm2_slot::naming::has_bound_exit(vm.get("proxy")) => {
-                let from = vm2_slot::exit::bound_proxy_id(&JsValue::Object(vm.clone()))
-                    .unwrap_or_default();
-                let _ = apply_unschedulable(
-                    &mut next,
-                    "proxy_required",
-                    Some(JsValue::from(format!("{EXIT_RELEASED_PREFIX}{from}"))),
-                    now,
-                );
-            }
-            // A new exit lifts the released / unusable marker (`proxy_rebind`, as the panel's bind).
-            Some(_)
-                if next.get("unschedulable").is_some_and(|u| {
-                    let d = u
-                        .get("detail")
-                        .map(JsValue::to_js_string)
+            Some(row) => ctl.apply_proxy_binding(vm_id, &mut next, &with_auth(row)),
+            None => {
+                apply_bind_vm_proxy(&mut next, None);
+                if vm2_slot::naming::has_bound_exit(vm.get("proxy")) {
+                    let from = vm2_slot::exit::bound_proxy_id(&JsValue::Object(vm.clone()))
                         .unwrap_or_default();
-                    u.get("reason").and_then(JsValue::as_str) == Some("proxy_required")
-                        && (d.starts_with(EXIT_RELEASED_PREFIX)
-                            || d.starts_with(BOUND_UNAVAILABLE_PREFIX))
-                }) =>
-            {
-                let _ = apply_clear_unschedulable(&mut next, "proxy_rebind", now);
+                    let _ = apply_unschedulable(
+                        &mut next,
+                        "proxy_required",
+                        Some(JsValue::from(format!("{EXIT_RELEASED_PREFIX}{from}"))),
+                        (ctl.now_ms)(),
+                    );
+                }
             }
-            _ => {}
         }
         let change = if vm2_slot::naming::has_bound_exit(vm.get("proxy")) {
             ExitChange::Explicit

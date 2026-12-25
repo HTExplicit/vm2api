@@ -276,6 +276,36 @@ impl<S: SlotRecords> ExitController<S> {
         })
     }
 
+    /// Reconcile the schedule only after a successful bind to a usable pool
+    /// row. Legacy proxy_required records can have no detail at all.
+    pub fn apply_proxy_binding(&self, vm_id: &str, vm: &mut JsObject, proxy: &JsObject) {
+        apply_bind_vm_proxy(vm, Some(proxy));
+        if vm
+            .get("unschedulable")
+            .and_then(|u| u.get("reason"))
+            .and_then(JsValue::as_str)
+            != Some("proxy_required")
+            || !has_bound_exit(vm.get("proxy"))
+        {
+            return;
+        }
+        let Some(id) = proxy
+            .get("id")
+            .and_then(JsValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if self
+            .pool
+            .pool
+            .usable_proxy_for_vm(vm_id)
+            .is_some_and(|row| row.get("id").and_then(JsValue::as_str) == Some(id))
+        {
+            let _ = apply_clear_unschedulable(vm, "proxy_rebind", self.now());
+        }
+    }
+
     /// Applies probe / enable / disable side effects as `proxy_cooldown` holds
     /// (`reconcileProxyScheduleHold`, vm-registry.mjs:1038). Never touches `vm.proxy`.
     pub fn apply_cascades(&mut self, cascades: &[Cascade]) {
@@ -329,7 +359,7 @@ impl<S: SlotRecords> ExitController<S> {
             .bind(proxy_id, vm_id, false)
             .map_err(|e| ControlError::Pool(e.to_string()))?;
         let mut next = vm.clone();
-        apply_bind_vm_proxy(&mut next, Some(&with_auth(&row)));
+        self.apply_proxy_binding(vm_id, &mut next, &with_auth(&row));
         if let Err(e) = self.write_vm(vm_id, next.clone(), ExitChange::AssignWhenUnbound) {
             self.pool.pool.rows = rows_before;
             return Err(e.into());
@@ -417,7 +447,7 @@ impl<S: SlotRecords> ExitController<S> {
                 let same_id = bound_proxy_id(&JsValue::Object(vm.clone()))
                     == row.get("id").map(JsValue::to_js_string);
                 let mut next = vm.clone();
-                apply_bind_vm_proxy(&mut next, Some(&with_auth(&row)));
+                self.apply_proxy_binding(vm_id, &mut next, &with_auth(&row));
                 if same_id && next != vm {
                     self.write_vm(vm_id, next, ExitChange::Forbidden)?;
                 }
@@ -425,7 +455,7 @@ impl<S: SlotRecords> ExitController<S> {
             }
             Ok(ExitDecision::Assigned(row)) => {
                 let mut next = vm.clone();
-                apply_bind_vm_proxy(&mut next, Some(&with_auth(&row)));
+                self.apply_proxy_binding(vm_id, &mut next, &with_auth(&row));
                 if let Err(e) = self.write_vm(vm_id, next.clone(), ExitChange::AssignWhenUnbound) {
                     self.pool.pool.rows = rows_before;
                     return Err(e.into());
@@ -470,19 +500,11 @@ impl<S: SlotRecords> ExitController<S> {
     ) -> Result<ExitAudit, ControlError> {
         let vm = self.slots.get(vm_id).ok_or(ControlError::VmNotFound)?;
         let mut next = vm.clone();
-        apply_bind_vm_proxy(&mut next, proxy);
-        let now = self.now();
         match proxy {
-            Some(_) => {
-                if Self::released(&next)
-                    || next.get("unschedulable").is_some_and(|u| {
-                        str_or_empty(u.get("detail")).starts_with(BOUND_UNAVAILABLE_PREFIX)
-                    })
-                {
-                    let _ = apply_clear_unschedulable(&mut next, "proxy_rebind", now);
-                }
-            }
+            Some(row) => self.apply_proxy_binding(vm_id, &mut next, row),
             None => {
+                apply_bind_vm_proxy(&mut next, None);
+                let now = self.now();
                 let from = bound_proxy_id(&JsValue::Object(vm.clone())).unwrap_or_default();
                 let _ = apply_unschedulable(
                     &mut next,
@@ -893,6 +915,78 @@ mod check_boot_tests {
     fn row(enabled: bool, bound: &[&str]) -> Value {
         json!({ "id": "px-1", "scheme": "socks5", "host": "10.0.0.1", "port": 1080,
                 "enabled": enabled, "status": "ok", "bound_vm_ids": bound })
+    }
+
+    #[test]
+    fn local_rebind_clears_legacy_proxy_marker_without_starting_or_resuming() {
+        let id = "vm-a-01";
+        let mut c = controller(Value::Null, vec![]);
+        let local = c.pool.pool.ensure_local_for_node(None);
+        let vm = c.slots.0.get_mut(id).unwrap();
+        vm.set("status", "stopped");
+        vm.set("schedule_off", true);
+        vm.set("schedule_off_reason", "stopped");
+        apply_unschedulable(vm, "proxy_required", None, 1).unwrap();
+        c.explicit_bind(&local, id, "operator").unwrap();
+        let saved = &c.slots.0[id];
+        assert!(!saved.contains_key("unschedulable"));
+        assert_eq!(
+            str_or_empty(saved.get("schedule_disabled_reason")),
+            "stopped"
+        );
+        assert_eq!(str_or_empty(saved.get("status")), "stopped");
+        assert_eq!(saved.get("schedule_manual"), Some(&JsValue::Bool(true)));
+        assert_eq!(saved.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert!(has_bound_exit(saved.get("proxy")));
+    }
+
+    #[test]
+    fn rebind_preserves_unrelated_restrictions_and_rejects_unusable_rows() {
+        let id = "vm-a-01";
+        let mut c = controller(Value::Null, vec![row(true, &[])]);
+        let vm = c.slots.0.get_mut(id).unwrap();
+        apply_unschedulable(
+            vm,
+            "no_credential",
+            Some(JsValue::from("bound_proxy_unavailable:px-1")),
+            1,
+        )
+        .unwrap();
+        c.explicit_bind("px-1", id, "operator").unwrap();
+        let saved = &c.slots.0[id];
+        assert_eq!(
+            str_or_empty(saved.get("schedule_disabled_reason")),
+            "no_credential"
+        );
+
+        let mut c = controller(Value::Null, vec![row(false, &[])]);
+        let vm = c.slots.0.get_mut(id).unwrap();
+        apply_unschedulable(vm, "proxy_required", None, 1).unwrap();
+        assert!(c.explicit_bind("px-1", id, "operator").is_err());
+        assert_eq!(
+            str_or_empty(c.slots.0[id].get("schedule_disabled_reason")),
+            "proxy_required"
+        );
+    }
+
+    #[test]
+    fn keeping_a_usable_exit_clears_only_the_proxy_reason() {
+        let id = "vm-a-01";
+        let mut c = controller(
+            json!({"id":"px-1","host":"10.0.0.1","port":1080}),
+            vec![row(true, &[id])],
+        );
+        let vm = c.slots.0.get_mut(id).unwrap();
+        apply_hold(vm, "maintenance", None, 1).unwrap();
+        apply_unschedulable(vm, "proxy_required", None, 2).unwrap();
+        c.boot(id, BootKind::Start, None, true).unwrap();
+        let saved = &c.slots.0[id];
+        assert!(!saved.contains_key("unschedulable"));
+        assert_eq!(
+            str_or_empty(saved.get("schedule_disabled_reason")),
+            "maintenance"
+        );
+        assert_eq!(saved.get("schedulable"), Some(&JsValue::Bool(false)));
     }
 
     #[test]
