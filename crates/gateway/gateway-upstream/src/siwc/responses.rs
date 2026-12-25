@@ -19,7 +19,39 @@ use tokio_tungstenite::{
 };
 
 type Socket = WebSocketStream<reqwest::Upgraded>;
+type Binding = [u8; 32];
+
+// Two Codex windows (including child threads) can legitimately share every
+// outbound session field. None of those fields identifies the client socket.
+pub struct WsConnection(Uuid);
+
+impl Default for WsConnection {
+    fn default() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Drop for WsConnection {
+    fn drop(&mut self) {
+        // Dropping the sender also wakes the parked reader, closing the socket.
+        IDLE.lock().remove(&PoolKey::Ws(self.0));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PoolKey {
+    Http(Binding),
+    Ws(Uuid),
+}
+
+impl PoolKey {
+    fn new(connection: Option<&WsConnection>, binding: Binding) -> Self {
+        connection.map_or(Self::Http(binding), |c| Self::Ws(c.0))
+    }
+}
+
 struct Live {
+    binding: Binding,
     socket: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Socket>>>,
     at: Instant,
     response_id: String,
@@ -28,7 +60,14 @@ struct Live {
 }
 // Keep reading while idle so upstream ping frames are answered and a dead
 // connection cannot be mistaken for an available incremental parent.
-fn park(mut ws: Socket, history: Prefix, id: &str, key: [u8; 32], mapping: Mapping) {
+fn park(
+    mut ws: Socket,
+    history: Prefix,
+    id: &str,
+    key: PoolKey,
+    binding: Binding,
+    mapping: Mapping,
+) {
     let (socket, mut take) =
         tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<Socket>>();
     let at = Instant::now();
@@ -40,6 +79,7 @@ fn park(mut ws: Socket, history: Prefix, id: &str, key: [u8; 32], mapping: Mappi
         pool.insert(
             key,
             Live {
+                binding,
                 socket: Some(socket),
                 history,
                 mapping,
@@ -74,7 +114,23 @@ fn park(mut ws: Socket, history: Prefix, id: &str, key: [u8; 32], mapping: Mappi
         }
     });
 }
-static IDLE: LazyLock<Mutex<HashMap<[u8; 32], Live>>> = LazyLock::new(Default::default);
+static IDLE: LazyLock<Mutex<HashMap<PoolKey, Live>>> = LazyLock::new(Default::default);
+
+fn take_live(key: PoolKey, binding: Binding, wanted: Option<&str>) -> Result<Option<Live>> {
+    let mut pool = IDLE.lock();
+    pool.retain(|_, c| c.at.elapsed() < Duration::from_secs(180));
+    let matching = pool.get(&key).filter(|c| c.binding == binding);
+    if let Some(id) = wanted
+        && !matching.is_some_and(|c| c.response_id == id)
+    {
+        // A stale ID must not take the socket away from its real successor.
+        return Err(previous_missing());
+    }
+    if matching.is_none() {
+        return Ok(None);
+    }
+    Ok(pool.remove(&key))
+}
 #[derive(Default, Clone)]
 struct Prefix {
     hash: Sha256,
@@ -91,7 +147,11 @@ impl Prefix {
     }
 }
 fn previous_missing() -> GatewayError {
-    error(400, "previous_response_not_found")
+    GatewayError::Blocked {
+        http_status: 400,
+        code: "previous_response_not_found".into(),
+        message: "Cannot resume on this connection. Resend the full input history without previous_response_id.".into(),
+    }
 }
 fn unknown() -> GatewayError {
     error(502, "siwc_response_outcome_unknown")
@@ -345,11 +405,13 @@ fn http_body(res: reqwest::Response, idle: Duration, mapping: Mapping) -> CodexB
     CodexBodyStream::Channel(rx)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch(
     slot: Slot,
     vm: &VmRuntimeRecord,
     env: &CodexKernelEnvelope,
     scope: &str,
+    connection: Option<&std::sync::Arc<WsConnection>>,
     first: Duration,
     idle: Duration,
     cancel: CancelToken,
@@ -407,19 +469,11 @@ pub(crate) async fn dispatch(
         .to_string(),
     )
     .into();
-    let mut live = {
-        let mut pool = IDLE.lock();
-        pool.retain(|_, c| c.at.elapsed() < Duration::from_secs(180));
-        let wanted = body["previous_response_id"]
-            .as_str()
-            .filter(|id| !id.is_empty());
-        if let Some(id) = wanted
-            && !pool.get(&auth_key).is_some_and(|l| l.response_id == id)
-        {
-            return Err(previous_missing());
-        }
-        pool.remove(&auth_key)
-    };
+    let key = PoolKey::new(connection.map(AsRef::as_ref), auth_key);
+    let wanted = body["previous_response_id"]
+        .as_str()
+        .filter(|id| !id.is_empty());
+    let mut live = take_live(key, auth_key, wanted)?;
     let cached = if let Some(mut parent) = live.take() {
         let (reply, rx) = tokio::sync::oneshot::channel();
         if parent.socket.take().is_some_and(|s| s.send(reply).is_ok()) {
@@ -508,7 +562,11 @@ pub(crate) async fn dispatch(
         .map_err(|_| unknown())?
         .map_err(|_| unknown())?;
     let (tx, rx) = tokio::sync::mpsc::channel(8);
+    // Keep ownership through park(), including a late completion racing
+    // downstream disconnect. The idle reader itself must not hold this guard.
+    let connection = connection.cloned();
     tokio::spawn(async move {
+        let _connection = connection;
         let mut timeout = first;
         let mut last_event = Instant::now();
         loop {
@@ -552,7 +610,7 @@ pub(crate) async fn dispatch(
                     let _ = tx.send(Ok(sse)).await;
                     return;
                 };
-                park(ws, history, id, auth_key, mapping);
+                park(ws, history, id, key, auth_key, mapping);
                 let _ = tx.send(Ok(sse)).await;
                 return;
             }
@@ -577,4 +635,74 @@ pub(crate) async fn dispatch(
         headers,
         body: CodexBodyStream::Channel(rx),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remember(
+        key: PoolKey,
+        binding: Binding,
+        id: &str,
+    ) -> tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Socket>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        IDLE.lock().insert(
+            key,
+            Live {
+                binding,
+                socket: Some(tx),
+                at: Instant::now(),
+                response_id: id.into(),
+                history: Prefix::default(),
+                mapping: Mapping::default(),
+            },
+        );
+        rx
+    }
+
+    #[test]
+    fn same_binding_clients_keep_independent_parents() {
+        let binding = [1; 32];
+        let first = WsConnection::default();
+        let second = WsConnection::default();
+        let a = PoolKey::new(Some(&first), binding);
+        let b = PoolKey::new(Some(&second), binding);
+        let http = PoolKey::new(None, binding);
+        let _a = remember(a, binding, "resp_a");
+        let _b = remember(b, binding, "resp_b");
+        let _http = remember(http, binding, "resp_http");
+        for (key, identity, id) in [
+            (a, binding, "resp_b"),
+            (b, binding, "resp_a"),
+            (a, [2; 32], "resp_a"),
+            (http, binding, "resp_a"),
+        ] {
+            assert!(matches!(take_live(key, identity, Some(id)),
+                Err(GatewayError::Blocked {http_status: 400, code, ..}) if code == "previous_response_not_found"));
+        }
+        assert!(take_live(a, [2; 32], None).unwrap().is_none());
+        for (key, id) in [(b, "resp_b"), (a, "resp_a"), (http, "resp_http")] {
+            let parent = take_live(key, binding, Some(id)).unwrap().unwrap();
+            let mut delta = json!({"previous_response_id":id, "input":[{"type":"message"}]});
+            assert_eq!(frame(&mut delta, Some(&parent)).unwrap().len, 1);
+            assert!(take_live(key, binding, Some(id)).is_err());
+        }
+    }
+
+    #[test]
+    fn disconnect_releases_even_a_late_completion() {
+        let connection = std::sync::Arc::new(WsConnection::default());
+        let writer = connection.clone();
+        let binding = [3; 32];
+        let key = PoolKey::new(Some(&connection), binding);
+        drop(connection);
+        let mut reader = remember(key, binding, "resp_late");
+        drop(writer);
+        assert!(matches!(
+            reader.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(take_live(key, binding, None).unwrap().is_none());
+    }
 }

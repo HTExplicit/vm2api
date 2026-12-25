@@ -1834,6 +1834,10 @@ impl CodexUdsClient {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Forward the verified owners, client connection and transport limits to the selected Codex backend"
+    )]
     pub(crate) async fn dispatch_scoped(
         &self,
         vm: &VmRuntimeRecord,
@@ -1841,6 +1845,7 @@ impl CodexUdsClient {
         owner: Option<&CodexResponseOwner>,
         file: Option<&CodexFileOwnership>,
         scope: &str,
+        siwc_connection: Option<&std::sync::Arc<crate::siwc::WsConnection>>,
         first: Duration,
         idle: Duration,
         cancel: crate::codex_ws::CancelToken,
@@ -1850,7 +1855,17 @@ impl CodexUdsClient {
             self.verify_response_owner(vm, owner, None)?;
             self.verify_file_owner(vm, file, None)?;
             envelope.account = None;
-            return crate::siwc::dispatch(slot, vm, envelope, scope, first, idle, cancel).await;
+            return crate::siwc::dispatch(
+                slot,
+                vm,
+                envelope,
+                scope,
+                siwc_connection,
+                first,
+                idle,
+                cancel,
+            )
+            .await;
         }
         self.dispatch_responses_in_place(
             vm,

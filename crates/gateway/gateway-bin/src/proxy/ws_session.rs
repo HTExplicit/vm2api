@@ -70,9 +70,6 @@ pub(super) fn resolve_ws_turn_replay(
         .or_else(|| implicit.map(|(id, _)| id))
     {
         let metadata = prev_store.metadata(id).ok_or_else(ws_previous_not_found)?;
-        if metadata.siwc && !replay.owns_live_parent(id, &metadata) {
-            return Err(ws_previous_not_found());
-        }
         // The store derives input_audio from expanded items, including new warmup audio.
         if implicit.is_some_and(|(_, expected)| {
             expected.api_key_id != metadata.api_key_id
@@ -86,12 +83,19 @@ pub(super) fn resolve_ws_turn_replay(
         {
             return Err(ws_previous_not_found());
         }
-        if implicit.is_some() {
+        let used_prev_store_fallback = if metadata.siwc {
+            replay.restore_live_parent(&id.to_owned(), &metadata, body_map)?
+        } else {
+            true
+        };
+        if let Some((id, _)) = implicit
+            && used_prev_store_fallback
+        {
             body_map.insert("previous_response_id".into(), json!(id));
         }
         return Ok(WsTurnReplayResolution {
             ws_chain_session_id: metadata.root_session_id.as_ref().map(ToString::to_string),
-            used_prev_store_fallback: true,
+            used_prev_store_fallback,
             metadata: Some(metadata),
         });
     }
@@ -132,7 +136,7 @@ pub(super) fn remember_ws_turn_replay(
     // to hit the truncated connection snapshot, strip `previous_response_id`, and silently drop
     // Turn 1 history/defaults. Advance the implicit chain using only the global reference.
     if used_prev_store_fallback {
-        replay.remember_global(id.into(), metadata);
+        replay.remember_global(id.into(), metadata, session_fields, &output);
         return;
     }
     replay.remember(
@@ -509,6 +513,7 @@ async fn run_responses_ws_session(
     let mut queued_bytes: usize = 0;
     let mut replay =
         WsConnectionReplay::new(RESPONSES_WS_REPLAY_MAX_ITEMS, RESPONSES_WS_REPLAY_MAX_BYTES);
+    let siwc_connection = std::sync::Arc::new(gateway_upstream::siwc::WsConnection::default());
     let mut connection_session_id: Option<String> = None;
 
     loop {
@@ -856,9 +861,11 @@ async fn run_responses_ws_session(
             enabled_platforms,
         };
 
+        let ingress =
+            gateway_upstream::UnifiedIngress::from(u_ctx).with_siwc_connection(&siwc_connection);
         let mut exec_fut = Box::pin(
             dp.failover
-                .execute_unified_with_replay(u_ctx, None, None, None, None, metadata),
+                .execute_unified_with_replay(ingress, None, None, None, None, metadata),
         );
         let mut client_closed = false;
         let mut turn_cancelled = false;

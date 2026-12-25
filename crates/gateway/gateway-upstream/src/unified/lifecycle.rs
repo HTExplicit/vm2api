@@ -388,15 +388,26 @@ fn plan_keepalive(
 pub struct UnifiedIngress {
     ctx: UnifiedRequestContext,
     parsed: Option<Result<Arc<ParsedInbound>, super::WireError>>,
+    pub(super) siwc_connection: Option<Arc<crate::siwc::WsConnection>>,
 }
 
 impl From<UnifiedRequestContext> for UnifiedIngress {
     fn from(ctx: UnifiedRequestContext) -> Self {
-        Self { ctx, parsed: None }
+        Self {
+            ctx,
+            parsed: None,
+            siwc_connection: None,
+        }
     }
 }
 
 impl UnifiedIngress {
+    /// Only the downstream WebSocket handler can supply this connection identity.
+    pub fn with_siwc_connection(mut self, connection: &Arc<crate::siwc::WsConnection>) -> Self {
+        self.siwc_connection = Some(Arc::clone(connection));
+        self
+    }
+
     pub fn routing_vendor(
         &mut self,
         fleet: &dyn gateway_store::FleetSnapshotStore,

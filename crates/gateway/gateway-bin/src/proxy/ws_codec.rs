@@ -348,7 +348,11 @@ pub(super) fn ws_frame_body_session_fields(
     body: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let mut out = serde_json::Map::new();
-    for &key in WS_CALLER_SESSION_BODY_KEYS {
+    for key in WS_CALLER_SESSION_BODY_KEYS
+        .iter()
+        .copied()
+        .chain(["stream_id"])
+    {
         if let Some(s) = body
             .get(key)
             .and_then(serde_json::Value::as_str)
@@ -471,14 +475,19 @@ pub(crate) struct WsReplaySnapshot {
     bytes: usize,
 }
 
-pub(crate) fn expand_ws_previous_response(
+fn restore_session_fields(
     body: &mut serde_json::Map<String, serde_json::Value>,
-    snapshot: &WsReplaySnapshot,
-    inherit_instructions: bool,
+    fields: Option<&serde_json::Map<String, serde_json::Value>>,
+    siwc: bool,
 ) {
-    body.remove("previous_response_id");
+    if siwc
+        && !body.contains_key("stream_id")
+        && let Some(stream) = fields.and_then(|sf| sf.get("stream_id"))
+    {
+        body.insert("stream_id".into(), stream.clone());
+    }
     if ws_frame_body_session_id(body).is_none() {
-        if let Some(ref sf) = snapshot.session_fields {
+        if let Some(sf) = fields {
             for &key in WS_CALLER_SESSION_BODY_KEYS {
                 if !body.contains_key(key) {
                     if let Some(v) = sf.get(key) {
@@ -508,6 +517,46 @@ pub(crate) fn expand_ws_previous_response(
             }
         }
     }
+}
+
+// Only a client-supplied replacement carrying the exact compacted context from
+// this response can start a fresh snapshot. Never treat a bare delta as history.
+fn compacted_context(items: &[serde_json::Value]) -> Option<[u8; 32]> {
+    use gateway_proto::wire::openai_responses::is_compaction_block_type;
+    use sha2::{Digest, Sha256};
+    let item = items
+        .iter()
+        .rev()
+        .find(|item| item["type"].as_str().is_some_and(is_compaction_block_type))?;
+    let content = item["encrypted_content"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    Some(Sha256::digest(content.as_bytes()).into())
+}
+
+fn replaces_compaction(
+    body: &serde_json::Map<String, serde_json::Value>,
+    expected: Option<[u8; 32]>,
+) -> bool {
+    expected.is_some()
+        && body
+            .get("input")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|items| compacted_context(items))
+            == expected
+}
+
+pub(crate) fn expand_ws_previous_response(
+    body: &mut serde_json::Map<String, serde_json::Value>,
+    snapshot: &WsReplaySnapshot,
+    inherit_instructions: bool,
+) {
+    body.remove("previous_response_id");
+    restore_session_fields(
+        body,
+        snapshot.session_fields.as_ref(),
+        snapshot.metadata.siwc,
+    );
     if let Some(ref defaults) = snapshot.request_defaults {
         for &key in WS_INHERITED_RESPONSE_CONFIG_KEYS {
             if key == "instructions" && !inherit_instructions {
@@ -519,6 +568,9 @@ pub(crate) fn expand_ws_previous_response(
                 }
             }
         }
+    }
+    if snapshot.metadata.siwc && replaces_compaction(body, compacted_context(&snapshot.output)) {
+        return;
     }
     let mut expanded = normalize_ws_responses_input(Some(&snapshot.input));
     let delta = normalize_ws_responses_input(body.get("input"));
@@ -625,9 +677,17 @@ fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
                     | "reasoning"
                     | "compaction"
                     | "compaction_summary"
+                    | "compactionSummary"
             )
         )
     })
+}
+
+struct GlobalParent {
+    id: String,
+    metadata: gateway_upstream::ResponseMetadata,
+    session_fields: Option<serde_json::Map<String, serde_json::Value>>,
+    compaction: Option<[u8; 32]>,
 }
 
 pub(crate) struct WsConnectionReplay {
@@ -635,7 +695,7 @@ pub(crate) struct WsConnectionReplay {
     max_bytes: usize,
     items: HashMap<String, WsReplaySnapshot>,
     order: VecDeque<String>,
-    latest_global: Option<(String, gateway_upstream::ResponseMetadata)>,
+    latest_global: Option<GlobalParent>,
     total_bytes: usize,
 }
 
@@ -717,7 +777,7 @@ impl WsConnectionReplay {
         // The global store retains the authenticated metadata even if the body
         // was too large. Only the live upstream socket may advance that chain.
         if metadata.siwc && !is_warmup && entry_bytes > self.max_bytes {
-            self.remember_global(id, metadata);
+            self.remember_global(id, metadata, session_fields, &output);
             return;
         }
         let snap = WsReplaySnapshot {
@@ -755,19 +815,40 @@ impl WsConnectionReplay {
         &mut self,
         id: String,
         metadata: gateway_upstream::ResponseMetadata,
+        session_fields: Option<serde_json::Map<String, serde_json::Value>>,
+        output: &[serde_json::Value],
     ) {
         self.forget(&id);
-        self.latest_global = Some((id, metadata));
+        self.latest_global = Some(GlobalParent {
+            id,
+            session_fields: session_fields
+                .filter(|sf| metadata.siwc && estimate_ws_map_bytes(Some(sf)) <= 64 * 1024),
+            compaction: if metadata.siwc {
+                compacted_context(output)
+            } else {
+                None
+            },
+            metadata,
+        });
     }
 
-    pub(super) fn owns_live_parent(
+    pub(super) fn restore_live_parent(
         &self,
         id: &str,
         meta: &gateway_upstream::ResponseMetadata,
-    ) -> bool {
-        self.latest_global
+        body: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<bool, serde_json::Value> {
+        let parent = self
+            .latest_global
             .as_ref()
-            .is_some_and(|(key, m)| key == id && m == meta)
+            .filter(|p| p.id == id && p.metadata == *meta)
+            .ok_or_else(ws_previous_not_found)?;
+        restore_session_fields(body, parent.session_fields.as_ref(), true);
+        if replaces_compaction(body, parent.compaction) {
+            body.remove("previous_response_id");
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     pub(super) fn implicit_global(
@@ -775,7 +856,7 @@ impl WsConnectionReplay {
         body: &serde_json::Map<String, serde_json::Value>,
         is_warmup: bool,
     ) -> Option<(&str, &gateway_upstream::ResponseMetadata)> {
-        let (id, metadata) = self.latest_global.as_ref()?;
+        let parent = self.latest_global.as_ref()?;
         if is_warmup
             || body.contains_key("previous_response_id")
             || ws_input_contains_prior_assistant_turn(&normalize_ws_responses_input(
@@ -784,7 +865,7 @@ impl WsConnectionReplay {
         {
             return None;
         }
-        Some((id, metadata))
+        Some((&parent.id, &parent.metadata))
     }
 
     pub(crate) fn latest(&self) -> Option<&WsReplaySnapshot> {

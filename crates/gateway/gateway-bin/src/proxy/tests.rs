@@ -772,6 +772,101 @@ fn ws_compacted_history_replaces_previous_snapshot() {
 }
 
 #[test]
+fn ws_siwc_oversized_parent_stays_local_until_verified_compaction() {
+    use gateway_upstream::{CodexResponseOwner, PreviousResponseStore, ResponseMetadata};
+    let store = PreviousResponseStore::new();
+    let metadata = ResponseMetadata {
+        siwc: true,
+        api_key_id: "key".into(),
+        root_session_id: Some("root".into()),
+        codex_owner: Some(CodexResponseOwner {
+            node_key: "codex_vm:slot".into(),
+            account_id: Some("account".into()),
+            kernel_account: None,
+        }),
+        ..Default::default()
+    };
+    let mut replay = WsConnectionReplay::new(4, 512);
+    let other = WsConnectionReplay::new(4, 512);
+    let resolve = |conn: &WsConnectionReplay, body: &mut serde_json::Value| {
+        resolve_ws_turn_replay(
+            conn,
+            &store,
+            body.as_object_mut().unwrap(),
+            false,
+            "key",
+            |_| Some("account".into()),
+        )
+    };
+    let session = json!({"prompt_cache_key":"cache", "stream_id":"stream"});
+    let summary = json!({"type":"compaction","encrypted_content":"opaque"});
+    for (id, fallback, output) in [
+        ("resp_big", false, vec![]),
+        ("resp_compact", true, vec![summary.clone()]),
+    ] {
+        store.record_turn_with_metadata(
+            id,
+            vec![],
+            vec![],
+            vec![],
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            metadata.clone(),
+            false,
+        );
+        remember_ws_turn_replay(
+            &mut replay,
+            fallback,
+            id,
+            json!("x".repeat(1024)),
+            output,
+            ws_frame_body_session_fields(session.as_object().unwrap()),
+            None,
+            None,
+            false,
+            metadata.clone(),
+        );
+        let mut delta = json!({"previous_response_id":id,"input":"more"});
+        let original = delta.clone();
+        assert!(resolve(&other, &mut delta).is_err());
+        assert_eq!(delta, original);
+        assert!(
+            resolve(&replay, &mut delta)
+                .unwrap()
+                .used_prev_store_fallback
+        );
+        assert_eq!(delta["prompt_cache_key"], "cache");
+        assert_eq!(delta["stream_id"], "stream");
+        assert_eq!(delta["input"], "more");
+        let mut implicit = json!({"input":"more", "stream_id":"different"});
+        assert!(
+            resolve(&replay, &mut implicit)
+                .unwrap()
+                .used_prev_store_fallback
+        );
+        assert_eq!(implicit["stream_id"], "different");
+        assert_eq!(implicit["previous_response_id"], id);
+    }
+    let mut stale = json!({"previous_response_id":"resp_big", "input":"old"});
+    assert!(resolve(&replay, &mut stale).is_err());
+    let mut replacement = json!({"previous_response_id":"resp_compact","input":[summary,{"type":"message","role":"user"}]});
+    let mut wrong = replacement.clone();
+    wrong["input"][0]["encrypted_content"] = json!("unrelated");
+    assert!(
+        resolve(&replay, &mut wrong)
+            .unwrap()
+            .used_prev_store_fallback
+    );
+    assert_eq!(wrong["previous_response_id"], "resp_compact");
+    let resolved = resolve(&replay, &mut replacement).unwrap();
+    assert!(!resolved.used_prev_store_fallback);
+    assert_eq!(resolved.metadata, Some(metadata));
+    assert!(replacement.get("previous_response_id").is_none());
+    assert_eq!(replacement["input"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     let mut replay = WsConnectionReplay::new(2, 1024 * 1024);
     let mut defaults = serde_json::Map::new();

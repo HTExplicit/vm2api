@@ -223,11 +223,11 @@ tool_timeout_sec = 320
 
 每条客户端连接保存最多 32 条、共 8 MiB 的完整回放快照，包含本轮输入、推理和工具输出。SIWC 上一次成功响应超过快照预算时，网关可在原连接上使用该响应 ID 继续发送增量。单独保留的请求默认参数最多 1 MiB，工具名称映射最多 64 KiB。不会保存残缺历史，也不会把增量请求单独作为完整输入重试。
 
-增量续接须匹配原密钥、账号、认证、出口、会话、模型和流。没有完整快照且无法继续时，网关返回 `400 previous_response_not_found`，客户端需移除 `previous_response_id` 并提供完整上下文。其他连接不能使用原连接的回放状态。
+增量续接须匹配原密钥、账号、认证、出口、会话、模型和流。SIWC 超出快照预算时，原连接可保留最多 64 KiB 的会话字段，用于补齐后续增量省略的标识。客户端带父响应 ID 重发压缩后的历史时，若其中的压缩内容与该响应返回的 `encrypted_content` 一致，网关直接使用新历史，避免重复拼接压缩前的输入。没有完整快照且无法继续时，网关返回 `400 previous_response_not_found`，客户端需移除 `previous_response_id` 并提供完整上下文。
 
 `websocket.enabled` 和 `codex.websocket.enabled` 同时开启时接受客户端 WS，关闭任一开关会使新握手和后续 create 返回 `403 websocket_disabled`。当 `codex.upstream_transport` 为 `http` 时，网关把客户端 WS 请求转为上游 HTTP/SSE。SIWC 可以在客户端 WS 本地完成 `generate:false` 预热，首次生成时携带完整输入。原生 Codex 在强制 HTTP 时对预热返回 `400 unsupported_prewarm`。[OpenAI 传输配置](PANEL_API.md#openai-传输与隐私)
 
-SIWC 按密钥、账号、认证、模型、出口和会话隔离上游 WebSocket。复用最近完成的响应时，只有适配后的历史前缀匹配才省略已发送的历史。空闲时定期保活，三分钟后释放连接。引用无法恢复的父响应时，客户端需重发完整上下文。生成发出后若断线且结果不明，网关结束本轮，不自动重发。失败、取消或中断的轮次不能作为上游增量父响应。
+SIWC 为每条客户端 WebSocket 独立保留上游连接。即使多个窗口使用相同的密钥、账号和会话标识，也不能互相取走连接或续接对方的父响应。HTTP 请求单独复用连接。复用最近完成的响应时，只有适配后的历史前缀匹配才省略已发送的历史。空闲时定期保活，三分钟后或客户端 WebSocket 断开时释放连接。生成发出后若断线且结果不明，网关结束本轮，不自动重发。失败、取消或中断的轮次不能作为上游增量父响应。
 
 客户端在同一 WebSocket 上用 `response.interrupt` 中断已有响应 ID 的 SIWC 生成时，网关先返回 `response.interrupt.accepted`。本地取消后若该轮尚无终止事件，网关发送 `response.incomplete`，其中 `incomplete_details.reason` 为 `interrupted`，`output` 为空。客户端随后可用该 ID 作为 `previous_response_id` 追加输入。网关在当前连接的回放缓存中保留该轮输入和已通过 `response.output_item.done` 交付的完整工具调用。续接携带工具结果（含取消结果）时，仅补回历史中缺失且类型与 `call_id` 都匹配的调用。没有对应结果的调用和其他部分输出均不回放。上游自行中断不适用此规则。
 

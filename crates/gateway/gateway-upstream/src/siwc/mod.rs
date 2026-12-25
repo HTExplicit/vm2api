@@ -6,6 +6,7 @@ mod collaboration;
 mod journal;
 mod responses;
 pub use bind::{cancel, finish, start};
+pub use responses::WsConnection;
 pub(crate) use responses::dispatch;
 
 use crate::error::GatewayError;
