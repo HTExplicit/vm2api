@@ -84,7 +84,9 @@ pub(super) fn resolve_ws_turn_replay(
             return Err(ws_previous_not_found());
         }
         let used_prev_store_fallback = if metadata.siwc {
-            replay.restore_live_parent(&id.to_owned(), &metadata, body_map)?
+            // The explicit ID borrows body_map, which restoration may modify.
+            let parent_id = id.to_owned();
+            replay.restore_live_parent(&parent_id, &metadata, body_map)?
         } else {
             true
         };
