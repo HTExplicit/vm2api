@@ -538,6 +538,7 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
             include_str!("../../../../migrations/054_codex_health_grant.sql"),
             include_str!("../../../../migrations/061_codex_drain_order.sql"),
             include_str!("../../../../migrations/063_request_quota_holds.sql"),
+            include_str!("../../../../migrations/066p01_api_keys_openai_speed.sql"),
             include_str!("../../../../migrations/069_request_recovery.sql"),
         ))
         .await
