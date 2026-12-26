@@ -3,7 +3,7 @@
 git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share/wrap-cli` 里的 ELF / glibc / 客体系统资产都不进 git：
 
 - `web/dist`、Rust 二进制（控制面 `kin-gateway`、出口代理 `kin-proxy`，Rust 1.98.0）由源码编译（镜像构建内或本机），不随 `deploy/payload.json` 分发。仓库已无 Go 模块。
-- 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`5.0.0`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
+- 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`6.0.47`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
 
 ## 完整应用交付
 

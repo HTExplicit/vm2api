@@ -192,9 +192,9 @@ exec ${realGit} "$@"
       if (originRemote) {
         // A mirror install: the official URL is unreachable and only `origin` works.
         await git('remote', 'add', 'origin', root)
-        await git('config', 'url./nonexistent/.insteadOf', 'https://github.com/dofastted/vm2api.git')
+        await git('config', 'url./nonexistent/.insteadOf', 'https://github.com/HTExplicit/vm2api.git')
       } else {
-        await git('config', 'url.' + root + '.insteadOf', 'https://github.com/dofastted/vm2api.git')
+        await git('config', 'url.' + root + '.insteadOf', 'https://github.com/HTExplicit/vm2api.git')
       }
       fs.writeFileSync(path.join(root, '.gitignore'), 'operator.conf\n')
       fs.writeFileSync(path.join(root, '.dockerignore'), '*.md\n')
@@ -334,7 +334,7 @@ test('source upgrade builds the backend, preserves overrides, recreates it, and 
     timeoutIdx !== -1,
     'panel upgrade must pass an explicit stop timeout so pre-existing containers are not SIGKILLed at 10s',
   )
-  assert.equal(up[timeoutIdx + 1], '45')
+  assert.equal(up[timeoutIdx + 1], '60')
   assert.ok(up.includes('vm2api'))
   assert.ok(result.calls.some((args) => args[0] === 'exec'))
   assert.match(result.stdout, /restarted and verified at v1\.2\.7/)
@@ -528,7 +528,7 @@ test('image upgrade refreshes the host deploy/install.sh to the verified tag (#4
   assert.equal(result.code, 0, result.stderr)
   assert.equal(
     result.installer,
-    '#!/usr/bin/env bash\n# installer https://raw.githubusercontent.com/dofastted/vm2api/v1.2.7/deploy/install.sh\n',
+    '#!/usr/bin/env bash\n# installer https://raw.githubusercontent.com/HTExplicit/vm2api/v1.2.7/deploy/install.sh\n',
   )
   const failed = await runUpgrade({ source: false, env: { FAIL_INSTALLER: '1' } })
   assert.equal(failed.code, 0, failed.stderr)
@@ -782,7 +782,7 @@ test('docker-compose.yml and panel-upgrade.sh align stop grace period with the g
   const drainMs = gatewayConfig.match(/KIN_SHUTDOWN_DRAIN_TIMEOUT_MS"\)[\s\S]*?unwrap_or\(([\d_]+)\)/)?.[1]
   assert.ok(drainMs, 'expected the gateway drain default in config.rs')
   const standaloneWorstCaseSec = Math.ceil(Number(drainMs.replaceAll('_', '')) / 1000) + 3
-  assert.equal(defaultStopGraceSec, 45)
+  assert.equal(defaultStopGraceSec, 60)
   assert.ok(
     defaultStopGraceSec >= standaloneWorstCaseSec,
     `stop_grace_period (${defaultStopGraceSec}s) must cover standalone shutdown budget (${standaloneWorstCaseSec}s)`,
@@ -790,11 +790,11 @@ test('docker-compose.yml and panel-upgrade.sh align stop grace period with the g
 
   const fromDotEnv = await runUpgrade({
     source: false,
-    dotEnvExtra: 'VM2API_STOP_GRACE_PERIOD="60s" # custom grace\n',
+    dotEnvExtra: 'VM2API_STOP_GRACE_PERIOD="70s" # custom grace\n',
   })
   assert.equal(fromDotEnv.code, 0, fromDotEnv.stderr)
   const upDotEnv = fromDotEnv.calls.find((args) => args.includes('up'))
-  assert.equal(upDotEnv[upDotEnv.indexOf('-t') + 1], '60')
+  assert.equal(upDotEnv[upDotEnv.indexOf('-t') + 1], '70')
 
   const fromEnvVar = await runUpgrade({
     source: false,
@@ -812,7 +812,7 @@ test('docker-compose.yml and panel-upgrade.sh align stop grace period with the g
     })
     assert.equal(fallback.code, 0, fallback.stderr)
     const upFallback = fallback.calls.find((args) => args.includes('up'))
-    assert.equal(upFallback[upFallback.indexOf('-t') + 1], '45', `invalid grace ${invalid} must fall back to 45s`)
+    assert.equal(upFallback[upFallback.indexOf('-t') + 1], '60', `invalid grace ${invalid} must fall back to 60s`)
   }
 })
 

@@ -441,12 +441,12 @@ resolve_stop_grace_seconds() {
   fi
   raw="${raw%s}"
   case "$raw" in
-    ''|*[!0-9]*) printf '45\n' ;;
+    ''|*[!0-9]*) printf '60\n' ;;
     *)
       if [ "$raw" -gt 0 ]; then
         printf '%s\n' "$raw"
       else
-        printf '45\n'
+        printf '60\n'
       fi
       ;;
   esac
