@@ -489,7 +489,7 @@ async fn thinking_display_and_auto_compact_window_trigger_kernel_persona_sync() 
 async fn max_request_mib_validates_bounds_and_probe_intervals_reject_out_of_range() {
     let (mut rt, _gateway) = routing_fixture("bounds", json!({}));
     rt.max_body_bytes = 64.0 * 1024.0 * 1024.0;
-    for bad in [json!(4), json!(129), json!(16.5), json!("32"), json!(null)] {
+    for bad in [json!(7), json!(193), json!(16.5), json!("32"), json!(null)] {
         let err = rt
             .put(json!({"failover":{"max_request_mib":bad}}))
             .await
@@ -506,6 +506,20 @@ async fn max_request_mib_validates_bounds_and_probe_intervals_reject_out_of_rang
         .unwrap();
     // View reflects process ceiling (64 MiB).
     assert_eq!(ok["failover"]["max_request_mib"], json!(64));
+    rt.max_body_bytes = 192.0 * 1024.0 * 1024.0;
+    for mib in [8, 160, 192] {
+        let saved = rt
+            .put(json!({"failover":{"max_request_mib":mib}}))
+            .await
+            .unwrap();
+        assert_eq!(saved["failover"]["max_request_mib"], json!(mib));
+        assert_eq!(rt.view().await["failover"]["max_request_mib"], json!(mib));
+        let slot_doc = vm2_slot::json_bridge::from_serde(&rt.current());
+        assert_eq!(
+            vm2_slot::kernel_config::max_request_bytes(Some(&slot_doc)),
+            f64::from(mib) * 1024.0 * 1024.0
+        );
+    }
     for (vendor, interval, ttl) in [
         ("anthropic", 29, 30),
         ("anthropic", 30, 172_801),

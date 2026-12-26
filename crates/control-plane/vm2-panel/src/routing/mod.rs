@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
-use vm2_core::config::MAX_ACCOUNTS_PER_REQUEST;
+use vm2_core::config::{MAX_ACCOUNTS_PER_REQUEST, MAX_REQUEST_MIB, MIN_REQUEST_MIB};
 use vm2_core::routing::vendors;
 
 /// `{ ok: false, status, body }` of a rejected PUT.
@@ -611,11 +611,11 @@ impl RoutingRuntime {
         }
         if plain_object(fo).is_some_and(|m| m.contains_key("max_request_mib")) {
             let mib = prop(fo, "max_request_mib");
-            let ok = int_of(mib).is_some_and(|n| (8.0..=128.0).contains(&n));
+            let ok = int_of(mib).is_some_and(|n| (MIN_REQUEST_MIB..=MAX_REQUEST_MIB).contains(&n));
             if !ok {
                 return Err(validate::bad(
                     "invalid_failover_max_request_mib",
-                    "请求体上限必须为 8–128 的整数 MiB",
+                    format!("请求体上限必须为 {MIN_REQUEST_MIB}–{MAX_REQUEST_MIB} 的整数 MiB"),
                 ));
             }
         }

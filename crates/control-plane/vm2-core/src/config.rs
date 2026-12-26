@@ -17,6 +17,8 @@ pub const DEFAULT_MAX_ACCOUNTS_PER_REQUEST: f64 = 4.0;
 pub const DEFAULT_QUEUE_KEEPALIVE_DELAY_MS: f64 = 50_000.0;
 pub const QUEUE_KEEPALIVE_DELAY_MAX_MS: f64 = 90_000.0;
 pub const DEFAULT_MAX_REQUEST_BYTES: f64 = 32.0 * 1024.0 * 1024.0;
+pub const MIN_REQUEST_MIB: f64 = 8.0;
+pub const MAX_REQUEST_MIB: f64 = 192.0;
 const DEFAULT_DRAIN_TIMEOUT_MS: f64 = 25_000.0;
 const EMBEDDED_DRAIN_TIMEOUT_MS: f64 = 5_000.0;
 
@@ -86,10 +88,15 @@ pub fn queue_keepalive_delay_ms(env: &EnvMap, routing: Js<'_>, fallback_ms: Opti
 /// core/config.mjs:79 `maxRequestBytes(routing, fallbackBytes)`.
 pub fn max_request_bytes(routing: Js<'_>, fallback_bytes: f64) -> f64 {
     let mib = to_number(prop(prop(routing, "failover"), "max_request_mib"));
+    request_bytes_from_mib(mib, fallback_bytes)
+}
+
+/// The gateway and slot writers parse different document types but must agree on byte limits.
+pub fn request_bytes_from_mib(mib: f64, fallback_bytes: f64) -> f64 {
     if !mib.is_finite() || mib <= 0.0 {
         return fallback_bytes;
     }
-    160f64.min(8f64.max(math_round(mib))) * 1024.0 * 1024.0
+    math_round(mib).clamp(MIN_REQUEST_MIB, MAX_REQUEST_MIB) * 1024.0 * 1024.0
 }
 
 /// core/config.mjs:87 `inboundBodyLimit(routing, ceilingBytes)`.

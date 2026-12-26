@@ -866,7 +866,14 @@ mod tests {
         );
         assert_eq!(
             resolve_inbound_body_limit_bytes(&large, 192 * MIB),
-            160 * MIB
+            192 * MIB
+        );
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 256 } }),
+                256 * MIB
+            ),
+            192 * MIB
         );
         // The default process ceiling remains 128 MiB.
         assert_eq!(
