@@ -35,6 +35,8 @@ import {
 import { restrictionBadgeText } from '@/lib/vm-status'
 import {
   availabilityStateOf,
+  requestLimit,
+  requestLimitNote,
   seatTitle,
   slotNodeLabel,
   vmCredDead,
@@ -452,7 +454,7 @@ function InstanceCell({ vm }: { vm: Vm }) {
 
 function ExitCell({ vm }: { vm: Vm }) {
   const { perms } = useVmActions()
-  const egress = vm.gemini?.computer_profile?.egress
+  const egress = vm.gemini?.proxy_id ? vm.gemini.computer_profile?.egress : null
   const geo = egress?.geo ?? null
   const chip = formatGeminiGeoChip(geo)
   const source = classifyGeoSource(geo?.source)
@@ -884,7 +886,24 @@ function overflowShortfall(vm: Vm): string {
     vm.gemini && v.sticky_overflow_limit === 'kernel_not_reloaded'
       ? '宿主未更新或上限未应用'
       : OVERFLOW_LIMIT_TEXT[v.sticky_overflow_limit]
-  return `；老会话可超出 ${v.sticky_overflow_usable ?? 0}/${v.sticky_overflow ?? 0}，${why}`
+  return `老会话可超出 ${v.sticky_overflow_usable ?? 0}/${v.sticky_overflow ?? 0}，${why}`
+}
+
+/** 请求中 / 现在的上限。上限变化时格子里直接能看到，差在哪里写在悬停提示里。 */
+function InflightCell({ vm, inflight }: { vm: Vm; inflight: number }) {
+  const max = requestLimit(vm) || '不限'
+  const title = [
+    `当前执行中请求 ${inflight}/${max}`,
+    requestLimitNote(vm.gemini ?? vm),
+    overflowShortfall(vm),
+  ]
+    .filter(Boolean)
+    .join('；')
+  return (
+    <span title={title}>
+      {inflight}/{max}
+    </span>
+  )
 }
 
 const zero = (n: number) => (n ? fmtNum(n) : <span className='ve-3'>0</span>)
@@ -950,11 +969,7 @@ const COLS: Record<string, Col> = {
       r.inflight == null ? (
         NONE
       ) : (
-        <span
-          title={`当前执行中请求 ${r.inflight}/${Number(r.vm.max_concurrency) || '不限'}${overflowShortfall(r.vm)}`}
-        >
-          {zero(r.inflight)}
-        </span>
+        <InflightCell vm={r.vm} inflight={r.inflight} />
       ),
   },
   spend: {

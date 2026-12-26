@@ -30,12 +30,6 @@ impl CodexCreditsHeaders {
         self.unlimited || self.has_credits
     }
 
-    pub fn is_spendable_at(&self, now_ms: u64) -> bool {
-        self.is_spendable()
-            && self.fetched_at_ms > 0
-            && now_ms.saturating_sub(self.fetched_at_ms) <= scheduler_proto::CODEX_CREDITS_TTL_MS
-    }
-
     pub fn expires_at_ms(&self) -> Option<u64> {
         if self.is_spendable() && self.fetched_at_ms > 0 {
             Some(
@@ -343,9 +337,7 @@ pub(crate) fn parse_http_date_ms(input: &str) -> Option<u64> {
     None
 }
 
-/// Parse `retry-after` / `retry-after-ms` header (numeric seconds/ms, RFC3339 timestamp,
-/// or RFC 9110 HTTP-date relative to `now_ms`), falling back to spent Codex window reset headers.
-pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
+fn parse_explicit_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
     if let Some(raw) = header_str(headers, "retry-after") {
         if raw.is_empty() {
             return None;
@@ -366,6 +358,15 @@ pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
     }
     if let Some(ms) = parse_retry_after_ms_only(headers) {
         return Some(ms.div_ceil(1000).max(1));
+    }
+    None
+}
+
+/// Parse `retry-after` / `retry-after-ms` header (numeric seconds/ms, RFC3339 timestamp,
+/// or RFC 9110 HTTP-date relative to `now_ms`), falling back to spent Codex window reset headers.
+pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
+    if let Some(secs) = parse_explicit_retry_after_sec(headers, now_ms) {
+        return Some(secs);
     }
     for role in ["secondary", "primary"] {
         let used_name = format!("x-codex-{role}-used-percent");
@@ -860,6 +861,9 @@ pub fn extract_codex_runtime_persist_event(
     let parsed_rl = parse_codex_ratelimit_headers(headers, now_ms);
     let credits = parse_codex_credits_headers(headers, now_ms);
     let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
+    if is_single_model_capacity_error(status.as_u16(), &text_lower) {
+        return None;
+    }
     let is_usage_limit = !status.is_success() && is_codex_usage_limit_text(&text_lower);
     // A provider overload or a model-only gate may arrive with HTTP 429.
     // Keep passive quota observations, but do not park the entire account.
@@ -1008,18 +1012,39 @@ pub fn to_scheduler_quota_headers_with_context(
     body_snippet: Option<&str>,
     now_ms: u64,
 ) -> Option<QuotaHeaders> {
+    let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
+    let single_model_capacity = is_single_model_capacity_body(&text_lower);
     let anth = parse_anthropic_ratelimit_headers(headers);
-    let codex = parse_codex_ratelimit_headers(headers, now_ms);
-    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status")
-        || codex
-            .as_ref()
-            .and_then(|c| c.quota_util_5h_pct)
-            .is_some_and(|p| p >= 100.0);
-    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status")
-        || codex
-            .as_ref()
-            .and_then(|c| c.quota_util_7d_pct)
-            .is_some_and(|p| p >= 100.0);
+    let mut codex = parse_codex_ratelimit_headers(headers, now_ms);
+    if single_model_capacity && let Some(c) = codex.as_mut() {
+        if c.quota_util_5h_pct.is_some_and(|p| p >= 100.0) {
+            c.quota_util_5h_pct = None;
+            c.quota_reset_5h_at_ms = None;
+        }
+        if c.quota_util_7d_pct.is_some_and(|p| p >= 100.0) {
+            c.quota_util_7d_pct = None;
+            c.quota_reset_7d_at_ms = None;
+        }
+        if c.quota_util_5h_pct.is_none()
+            && c.quota_util_7d_pct.is_none()
+            && c.quota_reset_5h_at_ms.is_none()
+            && c.quota_reset_7d_at_ms.is_none()
+        {
+            codex = None;
+        }
+    }
+    let rejected_5h = !single_model_capacity
+        && (is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status")
+            || codex
+                .as_ref()
+                .and_then(|c| c.quota_util_5h_pct)
+                .is_some_and(|p| p >= 100.0));
+    let rejected_7d = !single_model_capacity
+        && (is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status")
+            || codex
+                .as_ref()
+                .and_then(|c| c.quota_util_7d_pct)
+                .is_some_and(|p| p >= 100.0));
     let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -1511,7 +1536,7 @@ pub(crate) fn is_codex_usage_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("usage limit reached")
 }
 
-fn is_plan_limit_text(text_lower: &str) -> bool {
+pub(crate) fn is_plan_limit_text(text_lower: &str) -> bool {
     if text_lower.contains("extra usage required") {
         return false;
     }
@@ -1521,6 +1546,15 @@ fn is_plan_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("out of extra usage")
         || text_lower.contains("individual quota reached")
         || is_codex_usage_limit_text(text_lower)
+}
+
+pub(crate) fn is_single_model_capacity_body(text_lower: &str) -> bool {
+    !is_plan_limit_text(text_lower)
+        && scheduler_core::health::is_single_model_capacity_rate_limit_text(text_lower)
+}
+
+fn is_single_model_capacity_error(code: u16, text_lower: &str) -> bool {
+    matches!(code, 429 | 503) && is_single_model_capacity_body(text_lower)
 }
 
 fn is_refusal_text(text_lower: &str) -> bool {
@@ -1592,8 +1626,21 @@ pub fn parse_passive_upstream_signals(
     body_snippet: Option<&str>,
     now_ms: u64,
 ) -> PassiveUpstreamSignals {
+    let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
+    let code = status.as_u16();
+    let single_model_capacity = is_single_model_capacity_error(code, &text_lower);
     let anth_quota = parse_anthropic_ratelimit_headers(headers).unwrap_or_default();
-    let codex_quota = parse_codex_ratelimit_headers(headers, now_ms).unwrap_or_default();
+    let mut codex_quota = parse_codex_ratelimit_headers(headers, now_ms).unwrap_or_default();
+    if single_model_capacity {
+        if codex_quota.quota_util_5h_pct.is_some_and(|p| p >= 100.0) {
+            codex_quota.quota_util_5h_pct = None;
+            codex_quota.quota_reset_5h_at_ms = None;
+        }
+        if codex_quota.quota_util_7d_pct.is_some_and(|p| p >= 100.0) {
+            codex_quota.quota_util_7d_pct = None;
+            codex_quota.quota_reset_7d_at_ms = None;
+        }
+    }
     let codex_credits = parse_codex_credits_headers(headers, now_ms);
     let base_quota = PassiveQuotaHeaders {
         quota_util_5h_pct: anth_quota
@@ -1613,10 +1660,12 @@ pub fn parse_passive_upstream_signals(
         parse_pct_header(headers, "anthropic-ratelimit-unified-7d_oi-utilization");
     let quota_reset_fable_at_ms =
         parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
-    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status")
-        || codex_quota.quota_util_5h_pct.is_some_and(|p| p >= 100.0);
-    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status")
-        || codex_quota.quota_util_7d_pct.is_some_and(|p| p >= 100.0);
+    let rejected_5h = !single_model_capacity
+        && (is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status")
+            || codex_quota.quota_util_5h_pct.is_some_and(|p| p >= 100.0));
+    let rejected_7d = !single_model_capacity
+        && (is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status")
+            || codex_quota.quota_util_7d_pct.is_some_and(|p| p >= 100.0));
     let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -1626,11 +1675,13 @@ pub fn parse_passive_upstream_signals(
             || rep_claim.contains("7d_oi");
     let short_window_limited = has_short_window_zero(headers);
     let (body_retry_ms, _, _) = parse_body_retry_and_reset_ms(body_snippet, now_ms);
-    let retry_after_sec = parse_retry_after_sec(headers, now_ms)
-        .or_else(|| body_retry_ms.map(|ms| ms.div_ceil(1000).max(1)));
+    let retry_after_sec = if single_model_capacity {
+        parse_explicit_retry_after_sec(headers, now_ms)
+    } else {
+        parse_retry_after_sec(headers, now_ms)
+    }
+    .or_else(|| body_retry_ms.map(|ms| ms.div_ceil(1000).max(1)));
 
-    let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
-    let code = status.as_u16();
     let overloaded = code == 529 || (code >= 500 && is_overloaded_text(&text_lower));
     let refusal = (code == 400 || code == 422 || code == 200) && is_refusal_text(&text_lower);
 
@@ -1878,6 +1929,19 @@ pub fn classify_upstream_http_response(
             retry_after_sec: signals.retry_after_sec,
             ..Default::default()
         },
+        429 if is_single_model_capacity_error(code, &text_lower) => UpstreamHttpClassification {
+            error_class: ErrorClass::RateLimit429,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new(
+                scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE,
+            ),
+            retry_after_sec: signals.retry_after_sec,
+            quota_exhausted_confirmed: Some(false),
+            ..Default::default()
+        },
         429 => {
             let account_exhausted =
                 signals.rejected_5h || signals.rejected_7d || is_plan_limit_text(&text_lower);
@@ -1939,6 +2003,19 @@ pub fn classify_upstream_http_response(
                 ..Default::default()
             }
         }
+        503 if is_single_model_capacity_error(code, &text_lower) => UpstreamHttpClassification {
+            error_class: ErrorClass::RateLimit429,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new(
+                scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE,
+            ),
+            retry_after_sec: signals.retry_after_sec,
+            quota_exhausted_confirmed: Some(false),
+            ..Default::default()
+        },
         500..=599 => {
             if text_lower.contains("acp_models_uninitialized") {
                 // CRAGGemini >= 0.6.18 already performs an in-process session/new retry plus a
@@ -2826,8 +2903,35 @@ pub fn apply_upstream_response_telemetry(
     )
 }
 
+/// [`apply_upstream_response_telemetry`] for one upstream attempt that began at
+/// `attempt_started_at_ms`. The scheduler compares that start time with the slot's latest
+/// OAuth rotation to recognise an `auth_dead` observation that only reports the access token
+/// the rotation replaced (#4740).
+pub fn apply_upstream_attempt_response_telemetry(
+    engine: &SchedulerEngine,
+    node_key: NodeKey,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    attempt_started_at_ms: u64,
+) -> Option<TelemetryBatchResponse> {
+    if node_key.starts_with("codex_vm:") {
+        return None;
+    }
+    apply_response_at(
+        engine,
+        node_key,
+        status,
+        headers,
+        body_snippet,
+        ResponseSample::Attempt(attempt_started_at_ms),
+    )
+}
+
 pub(crate) enum ResponseSample<'a> {
     Other,
+    /// A Claude attempt that began at the carried epoch ms.
+    Attempt(u64),
     Codex(u64, &'a scheduler_proto::CodexGrant),
 }
 
@@ -2840,7 +2944,7 @@ pub(crate) fn apply_response_at(
     sample: ResponseSample<'_>,
 ) -> Option<TelemetryBatchResponse> {
     let now_ms = match sample {
-        ResponseSample::Other => engine.now_ms(),
+        ResponseSample::Other | ResponseSample::Attempt(_) => engine.now_ms(),
         ResponseSample::Codex(at, _) => at,
     };
     let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
@@ -2934,6 +3038,12 @@ pub(crate) fn apply_response_at(
         node_key,
         schedulable: auth_dead_reason.as_ref().map(|_| false),
         unschedulable_reason: auth_dead_reason.map(Some),
+        // The scheduler reads this only on an `auth_dead` lock; the other updates carry it
+        // for uniformity and ignore it.
+        attempt_started_at_ms: match sample {
+            ResponseSample::Attempt(started_at_ms) => Some(started_at_ms),
+            ResponseSample::Other | ResponseSample::Codex(..) => None,
+        },
         quota_util_5h_pct: util_5h,
         quota_util_7d_pct: util_7d,
         quota_fable_util_7d_pct: util_fable_7d,
@@ -2964,7 +3074,9 @@ pub(crate) fn apply_response_at(
         nodes: vec![upd],
     };
     Some(match sample {
-        ResponseSample::Other => engine.update_telemetry_from(source, req),
+        ResponseSample::Other | ResponseSample::Attempt(_) => {
+            engine.update_telemetry_from(source, req)
+        }
         ResponseSample::Codex(at, grant) => engine.update_telemetry_from_at(source, req, at, grant),
     })
 }
@@ -4463,5 +4575,118 @@ mod tests {
         let rejected = classify(401, "UNAUTHENTICATED");
         assert!(rejected.auth_dead, "{rejected:?}");
         assert_eq!(rejected.error_class, ErrorClass::AuthError);
+    }
+
+    #[test]
+    fn codex_turn_rate_limit_exceeded_capacity_429_is_model_scoped_and_never_quota_exhausted() {
+        let now_ms = 1_700_000_000_000;
+        let capacity_body = r#"{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}"#;
+
+        // 1. Plain HTTP 429 without quota headers -> model-scoped RateLimit429, never QuotaExhausted.
+        let empty = HeaderMap::new();
+        let plain = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &empty,
+            Some(capacity_body),
+            now_ms,
+        );
+        assert_eq!(plain.error_class, ErrorClass::RateLimit429);
+        assert_eq!(
+            plain.reason.as_str(),
+            scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE
+        );
+        assert!(plain.retryable);
+        assert!(!plain.retry_same_account);
+        assert_eq!(plain.quota_exhausted_confirmed, Some(false));
+        assert!(
+            extract_codex_runtime_persist_event(
+                &scheduler_proto::CodexGrant::default(),
+                "vm-04",
+                StatusCode::TOO_MANY_REQUESTS,
+                &empty,
+                Some(capacity_body),
+                now_ms,
+            )
+            .is_none(),
+            "single-model capacity 429 must not persist account-wide codex_limited_until"
+        );
+
+        // 2. Even if upstream echoes a 100% primary header on a single-model capacity 429 while
+        //    7d usage is healthy (5%), it must NOT escalate to QuotaExhausted, pull the 5h reset,
+        //    or overwrite the node's 5h quota meter.
+        let h_100 = header_map(&[
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-primary-reset-after-seconds", "18000"),
+            ("x-codex-secondary-used-percent", "5"),
+            ("x-codex-secondary-window-minutes", "10080"),
+        ]);
+        let with_hdr = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &h_100,
+            Some(capacity_body),
+            now_ms,
+        );
+        assert_eq!(with_hdr.error_class, ErrorClass::RateLimit429);
+        assert_eq!(
+            with_hdr.reason.as_str(),
+            scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE
+        );
+        assert_eq!(with_hdr.retry_after_sec, None);
+        assert_eq!(with_hdr.quota_exhausted_confirmed, Some(false));
+
+        let signals = parse_passive_upstream_signals(
+            StatusCode::TOO_MANY_REQUESTS,
+            &h_100,
+            Some(capacity_body),
+            now_ms,
+        );
+        assert!(!signals.rejected_5h);
+        assert!(!signals.rejected_7d);
+        assert_eq!(signals.quota.quota_util_5h_pct, None);
+        assert_eq!(signals.quota.quota_util_7d_pct, Some(5.0));
+
+        let sched_q = to_scheduler_quota_headers_with_context(&h_100, Some(capacity_body), now_ms)
+            .expect("healthy 7d header retained");
+        assert!(!sched_q.rejected_5h);
+        assert!(!sched_q.rejected_7d);
+        assert_eq!(sched_q.quota_util_5h_pct, None);
+        assert_eq!(sched_q.quota_util_7d_pct, Some(5.0));
+        assert_eq!(sched_q.resets_at_ms, None);
+
+        // 3. Explicit Retry-After on a single-model capacity 429 is still honored.
+        let h_ra = header_map(&[("retry-after", "25")]);
+        let with_ra = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &h_ra,
+            Some(capacity_body),
+            now_ms,
+        );
+        assert_eq!(with_ra.error_class, ErrorClass::RateLimit429);
+        assert_eq!(with_ra.retry_after_sec, Some(25));
+
+        // 4. Control: genuine whole-account quota exhaustion (5h=100% generic 429 or explicit
+        //    `usage_limit_reached`) still classifies as QuotaExhausted and persists limited_until.
+        let generic_100 = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &h_100,
+            Some(r#"{"error":{"type":"rate_limit_error","message":"Too many requests"}}"#),
+            now_ms,
+        );
+        assert_eq!(generic_100.error_class, ErrorClass::QuotaExhausted);
+        assert_eq!(generic_100.reason.as_str(), "account_quota_exhausted");
+        assert_eq!(generic_100.retry_after_sec, Some(18000));
+        assert!(
+            extract_codex_runtime_persist_event(
+                &scheduler_proto::CodexGrant::default(),
+                "vm-04",
+                StatusCode::TOO_MANY_REQUESTS,
+                &h_100,
+                Some(r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#),
+                now_ms,
+            )
+            .and_then(|ev| ev.limited_until_ms)
+            .is_some()
+        );
     }
 }

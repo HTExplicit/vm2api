@@ -12,14 +12,12 @@ use axum::routing::post;
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
-#[cfg(unix)]
-use gateway_bin::start_embedded_scheduler_uds;
 use gateway_bin::{
-    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
     WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
-    AuthStore, CacheInvalidator, DbBackend, LogSink, hmac_sha256_hex, resolve_api_key_hash_secret,
+    CacheInvalidator, DbBackend, LogSink, hmac_sha256_hex, resolve_api_key_hash_secret,
 };
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
@@ -42,7 +40,7 @@ use tokio::process::Command;
 use tower::ServiceExt;
 
 #[cfg(unix)]
-pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invalidate() {
+pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs() {
     let Some(pg) = TestPg::open("anthropic_e2e").await else {
         return;
     };
@@ -109,7 +107,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
 
     // 2. Open fully wired Phase 1 runtime & seed PostgreSQL
     let raw_key = "sk-e2e-live-key-001";
-    let sock_path = data_dir.join("run").join("scheduler.sock");
     let token = "tok_e2e_secret".to_owned();
     let cfg = GatewayConfig {
         project_root: tmp.path.clone(),
@@ -118,14 +115,10 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Anthropic,
-        scheduler_socket: sock_path.clone(),
-        scheduler_cap_file: data_dir.join("run").join("scheduler.cap.json"),
         scheduler_token_file: data_dir.join("run").join("scheduler.token"),
         internal_token: token.clone(),
-        manage_node: false,
         // These tests push their own snapshots. The minimal schema cannot feed the Rust topology controller.
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
 
@@ -141,7 +134,7 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         .expect("refresh api endpoints");
     wired.store.risk.refresh_all().await.expect("refresh risk");
 
-    // 3. Bootstrap SchedulerEngine with `api_endpoint:ep1` and mount UDS scheduler host
+    // 3. Bootstrap SchedulerEngine with `api_endpoint:ep1`
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-e2e"),
         role: Role::Leader,
@@ -200,26 +193,9 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         ..Default::default()
     });
 
-    let uds_host = start_embedded_scheduler_uds(
-        Arc::clone(&engine),
-        sock_path.clone(),
-        Some(cfg.scheduler_token_file.clone()),
-        Some(cfg.scheduler_cap_file.clone()),
-        token.clone(),
-        Some(Arc::clone(&wired.cache_sink)),
-        5_000,
-    )
-    .await
-    .expect("start UDS scheduler");
-
-    // 4. Dispatch real `POST /v1/messages` through `gateway-bin` in `DataplaneMode::Anthropic`
+    // 4. Dispatch real `POST /v1/messages` through `gateway-bin`
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    );
+    let state = GatewayHttpState::new(handover, Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
 
     let req_body = r#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"say hi"}]}"#;
@@ -342,46 +318,6 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
         "api_keys.quota_used must reflect non-zero USD spend, got {key_quota_used}"
     );
 
-    // 7. Verify UDS `POST /internal/v1/cache/invalidate` clears L1 cache
-    let uds_stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(uds_stream))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let inv_req = http::Request::builder()
-        .method(Method::POST)
-        .uri("/internal/v1/cache/invalidate")
-        .header("host", "localhost")
-        .header("x-kin-internal-token", &token)
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{"prefixes":["apikey:"],"reason":"e2e"}"#))
-        .unwrap();
-    // Billing flushes can invalidate auth entries and the L1 TTL can expire while
-    // the database assertions run. Seed a fresh entry immediately before the UDS call.
-    wired
-        .store
-        .cache
-        .invalidate_prefixes(&["apikey:".into()], Some("e2e_setup"));
-    wired
-        .store
-        .auth
-        .authenticate_api_key(raw_key)
-        .await
-        .unwrap()
-        .expect("seeded test API key should authenticate");
-    let inv_resp = sender.send_request(inv_req).await.unwrap();
-    assert_eq!(inv_resp.status(), StatusCode::OK);
-    let inv_json: Value =
-        serde_json::from_slice(&inv_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(inv_json["ok"], true);
-    assert!(
-        inv_json["invalidated"].as_u64().unwrap_or(0) >= 1,
-        "expected cached apikey entry invalidated, got {inv_json}"
-    );
-
-    uds_host.shutdown().await;
     up_task.abort();
     drop(wired);
     pg.cleanup().await;
@@ -457,7 +393,7 @@ async fn check_endpoint_protocols(base: &str, master: &str, pg: &TestPg) {
 }
 
 #[cfg(unix)]
-pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
+pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
     let tmp = TempDir::new("real-bin");
     let data_dir = tmp.path.join("data");
     fs::create_dir_all(&data_dir).unwrap();
@@ -505,7 +441,6 @@ pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
     let gw_port = probe.local_addr().unwrap().port();
     drop(probe);
 
-    let sock_path = data_dir.join("run").join("scheduler.sock");
     let token = "tok_real_bin_123";
 
     let master = uuid::Uuid::new_v4().to_string();
@@ -517,7 +452,6 @@ pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
         .env("KIN_PROJECT_ROOT", &tmp.path)
         .env("KIN_DATA_DIR", &data_dir)
         .env("VM2API_DATABASE_URL", &pg.url)
-        .env("KIN_SCHEDULER_SOCK", &sock_path)
         .env("KIN_SCHEDULER_TOKEN", token)
         .env("KIN_STANDBY", "1")
         .env("KIN_SHUTDOWN_DRAIN_TIMEOUT_MS", "2000")
@@ -607,28 +541,9 @@ pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
         .unwrap();
     assert_eq!(t_resp["metrics_logging_enabled"], true);
 
-    // UDS `/internal/v1/cache/invalidate` works
-    let uds = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(uds))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let u_resp = sender
-        .send_request(
-            http::Request::builder()
-                .method(Method::POST)
-                .uri("/internal/v1/cache/invalidate")
-                .header("host", "localhost")
-                .header("x-kin-internal-token", token)
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"prefixes":["apikey:"]}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(u_resp.status(), StatusCode::OK);
+    // The internal token is published for local tools.
+    let token_file = data_dir.join("run").join("scheduler.token");
+    assert_eq!(std::fs::read_to_string(token_file).unwrap(), token);
 
     // Send SIGUSR1 -> handover-jobs-stopped + handover-released + role=draining
     unsafe {
@@ -727,9 +642,7 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
@@ -766,12 +679,7 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
     bootstrap_gates(&engine);
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    );
+    let state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
 
     // 1. Disabled API key -> 403 api_key_disabled
@@ -1051,9 +959,7 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
@@ -1140,12 +1046,7 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    );
+    let state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
 
     // 1. P1-3: disallowed model is rejected by SchedulerEngine before touching upstream
@@ -1267,7 +1168,6 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
 #[cfg(unix)]
 pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_redaction_e2e()
  {
-    use gateway_bin::DataplanePlatforms;
     use scheduler_proto::ModelFamily;
 
     let Some(pg) = TestPg::open("wave3_unified").await else {
@@ -1453,7 +1353,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
 
     // 4. Wire full runtime & bootstrap SchedulerEngine with Claude, Codex, and Gemini pools
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 
     let raw_key = "sk-wave3-unified-key";
     let cfg = GatewayConfig {
@@ -1467,10 +1367,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::All,
-        dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, &format!("http://{ant_addr}")).await;
@@ -1660,13 +1557,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
 
     super::fixtures::seed_gemini_model_test(&engine, "gemini_env:genv1", "gemini-2.5-pro");
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
     let app = build_gateway_router(state.clone());
 
     // A) `zstd`-compressed `POST /v1/responses` + NativeRedactor scrub + SseRedactionRestorer restore!

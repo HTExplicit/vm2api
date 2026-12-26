@@ -1,3 +1,4 @@
+use super::placement::compute_pool_operator_directive_mask;
 use super::*;
 use gateway_ir::{
     ClientOrigin, DirectiveRole, FlatToolDef, NormalizedFlatRequest, RoutingFacts, TargetChannel,
@@ -299,7 +300,6 @@ fn tools_track_scrubs_cli_identities_and_routing_json_switches_and_json_tool_out
             "waf_sanitizer": {
                 "enabled": true,
                 "strip_billing_headers": true,
-                "strip_sdk_intro": true,
                 "strip_ctf_policy": "auto",
                 "rewrite_agent_guidelines": true,
                 "rewrite_codemode": true,
@@ -1126,7 +1126,7 @@ fn run_naive_place_then_waf_for_order_test(
     } else {
         DataUrlMode::Keep
     };
-    sanitizer.apply_transport_hygiene_and_data_urls_with_mode(
+    transport::apply_transport_hygiene_and_data_urls_with_mode(
         draft,
         cfg.min_data_url_bytes,
         data_url_mode,

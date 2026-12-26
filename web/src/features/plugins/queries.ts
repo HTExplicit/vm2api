@@ -6,7 +6,9 @@ import type {
   PluginDetail,
   PluginDetailResponse,
   PluginListResponse,
+  DubiasRunResponse,
   PluginRunResponse,
+  ProbeAudioKind,
 } from '@/types/panel-plugins'
 import { api } from '@/lib/api'
 
@@ -114,5 +116,84 @@ export function recoverPluginSlot(id: string, vmId: string) {
   }>(`/api/panel/plugins/${encodeURIComponent(id)}/recover`, {
     method: 'POST',
     body: JSON.stringify({ vm_id: vmId }),
+  })
+}
+
+const audioPath = (id: string) =>
+  `/api/panel/plugins/${encodeURIComponent(id)}/audio`
+
+/** One clip as a `data:` URL, for listening. */
+export function pluginAudioQueryOptions(
+  id: string,
+  kind: ProbeAudioKind,
+  version: string
+) {
+  return queryOptions({
+    queryKey: ['panel', 'plugin-audio', id, kind, version],
+    queryFn: () => api<{ data_url: string }>(`${audioPath(id)}?kind=${kind}`),
+    staleTime: Infinity,
+  })
+}
+
+/** Upload or replace the custom clip; without `data` only answer and prompt change. */
+export function uploadPluginAudio(
+  id: string,
+  body: {
+    answer: string
+    prompt: string
+    data?: string
+    filename?: string
+  }
+) {
+  return api<PluginDetail>(audioPath(id), {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  })
+}
+
+export function deletePluginAudio(id: string) {
+  return api<PluginDetail>(audioPath(id), { method: 'DELETE' })
+}
+
+export function setPelicanManualVerdict(
+  vmId: string,
+  verdict: 'normal' | 'degraded' | 'clear',
+  syncOpenAiDegraded: boolean
+) {
+  return api<PluginDetail>('/api/panel/plugins/pelican-bicycle', {
+    method: 'PUT',
+    body: JSON.stringify({
+      manual_verdict: {
+        vm_id: vmId,
+        verdict,
+        sync_openai_degraded: syncOpenAiDegraded,
+      },
+    }),
+  })
+}
+
+export function runDubiasPlugin(vmId?: string, onlyUntested = false) {
+  return api<DubiasRunResponse>('/api/panel/plugins/dubias-fingerprint/run', {
+    method: 'POST',
+    body: JSON.stringify(
+      vmId ? { vm_id: vmId } : onlyUntested ? { only_untested: true } : {}
+    ),
+  })
+}
+
+export function setDubiasManualVerdict(
+  vmId: string,
+  verdict: 'normal' | 'degraded' | 'clear',
+  syncOpenAiDegraded = true
+) {
+  return api<PluginDetail>('/api/panel/plugins/dubias-fingerprint', {
+    method: 'PUT',
+    body: JSON.stringify({
+      manual_verdict: {
+        vm_id: vmId,
+        verdict,
+        sync_openai_degraded: syncOpenAiDegraded,
+      },
+    }),
   })
 }

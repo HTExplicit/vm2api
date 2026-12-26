@@ -8,8 +8,8 @@ use gateway_store::{
     StoreError, UsageLogRow, VmRuntimeRecord,
 };
 use gateway_upstream::{
-    ApiDirectClient, CragUdsClient, EnabledTargetPlatforms, FailoverRunner, InboundEndpointKind,
-    UnifiedExecutionOutcome, UnifiedRequestContext,
+    ApiDirectClient, CragUdsClient, FailoverRunner, InboundEndpointKind, UnifiedExecutionOutcome,
+    UnifiedRequestContext,
 };
 use http::{HeaderMap, HeaderValue, StatusCode};
 use parking_lot::RwLock;
@@ -307,7 +307,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -331,7 +330,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -364,7 +362,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -392,7 +389,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -430,7 +426,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     // Empty fleet -> fails scheduling instead of returning a synthetic cache response.
@@ -465,7 +460,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -491,7 +485,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -516,7 +509,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -539,7 +531,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -570,7 +561,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -599,7 +589,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     assert!(
@@ -621,7 +610,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     assert!(
@@ -653,7 +641,6 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
         api_key: managed_all_key(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     }
     };
 
@@ -697,7 +684,6 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     assert!(
@@ -765,7 +751,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -796,7 +781,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -822,7 +806,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -846,7 +829,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -871,7 +853,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: restricted_models_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -896,7 +877,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: anthropic_only_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -1212,7 +1192,6 @@ mod pre_first_frame_failure_exits {
                         api_key: key,
                         client_ip: Some(CompactString::const_new("127.0.0.1")),
                         device_id: None,
-                        enabled_platforms: EnabledTargetPlatforms::all(),
                     })
                     .await
                     .unwrap();
@@ -1268,9 +1247,10 @@ mod pre_first_frame_failure_exits {
         let (eng_unavail, _, out_unavail, _) =
             run_one_gemini_sse("genv_unavail", addr_503_unavail, true).await;
         let UnifiedExecutionOutcome::Immediate(resp_unavail) = out_unavail else {
-            panic!("expected pre-commit Immediate 503 on SSE UNAVAILABLE frame");
+            panic!("expected pre-commit Immediate 429 on SSE UNAVAILABLE frame");
         };
-        assert_eq!(resp_unavail.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_unavail.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(String::from_utf8_lossy(&resp_unavail.body).contains("号池负载过高，稍后再试"));
         assert_eq!(eng_unavail.health().active_leases, 0);
         let (cd_unavail, _, perm_unavail, _) =
             eng_unavail.node_health_snapshot("gemini_env:genv_unavail");
@@ -1286,9 +1266,9 @@ mod pre_first_frame_failure_exits {
         );
         let (eng_cap, _, out_cap, _) = run_one_gemini_sse("genv_cap", addr_503_cap, true).await;
         let UnifiedExecutionOutcome::Immediate(resp_cap) = out_cap else {
-            panic!("expected pre-commit Immediate 503 on SSE MODEL_CAPACITY_EXHAUSTED frame");
+            panic!("expected pre-commit Immediate 429 on SSE MODEL_CAPACITY_EXHAUSTED frame");
         };
-        assert_eq!(resp_cap.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_cap.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(eng_cap.health().active_leases, 0);
         let (cd_cap, _, perm_cap, _) = eng_cap.node_health_snapshot("gemini_env:genv_cap");
         assert_eq!(
@@ -1509,7 +1489,6 @@ mod pre_first_frame_failure_exits {
                 },
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }
         };
         let sid = Some("11111111-2222-4333-8444-555555555555");
@@ -1773,7 +1752,6 @@ mod pre_first_frame_failure_exits {
                     api_key: master_key.clone(),
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -1844,7 +1822,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1896,7 +1873,6 @@ mod pre_first_frame_failure_exits {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     }
 
@@ -1915,6 +1891,76 @@ mod pre_first_frame_failure_exits {
     );
     const COMPLETED: &[u8] =
         sse_chunk!(r#"{"type":"response.completed","response":{"status":"completed"}}"#);
+    const UNSUPPORTED_FILE: &[u8] = sse_chunk!(
+        r#"{"type":"response.failed","sequence_number":0,"response":{"id":"resp_file","object":"response","status":"failed","error":{"code":"unsupported_file","message":"The file type you uploaded is not supported. Supported extensions: art, bat, ..."}}}"#
+    );
+
+    #[tokio::test]
+    async fn codex_response_failed_only_bans_the_slot_for_server_faults() {
+        const TEXT: &[u8] =
+            sse_chunk!(r#"{"type":"response.output_text.delta","delta":"partial"}"#);
+        const SERVER: &[u8] = sse_chunk!(
+            r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"The file type you uploaded is not supported. Supported extensions: art, bat, ..."}}}"#
+        );
+        const INVALID: &[u8] = sse_chunk!(
+            r#"{"type":"response.failed","response":{"error":{"type":"invalid_request_error","code":"bad_field","message":"Bad input"}}}"#
+        );
+        const STATUS: &[u8] =
+            sse_chunk!(r#"{"type":"error","status":422,"error":{"message":"Invalid content"}}"#);
+        const CODE: &[u8] = sse_chunk!(
+            r#"{"type":"response.failed","response":{"error":{"code":"invalid_value","message":"Bad file"}}}"#
+        );
+        for (failure, message) in [
+            // Same text, different upstream codes. Only the server fault should ban the slot.
+            (SERVER, "Supported extensions: art, bat"),
+            (UNSUPPORTED_FILE, "Supported extensions: art, bat"),
+            (INVALID, "Bad input"),
+            (CODE, "Bad file"),
+            (STATUS, "Invalid content"),
+        ] {
+            let (addr, server) = spawn_chunked_upstream(
+                StatusCode::OK,
+                vec![("content-type", "text/event-stream")],
+                [TEXT, failure],
+            )
+            .await;
+            let mut fleet = TestFleet::default();
+            fleet.add_codex_vm("cvm-1", "acct-test", addr);
+            let sink = Arc::new(RecordingLogSink::default());
+            let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+            let mut request = codex_request(true);
+            if failure == CODE {
+                request.endpoint_kind = InboundEndpointKind::OpenAiResponsesWs;
+                request.raw_body = Bytes::from_static(
+                    br#"{"type":"response.create","model":"gpt-5.4","input":"hello"}"#,
+                );
+            }
+            let (status, body) = run_codex_request(&runner, request).await;
+            server.abort();
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("response.failed"), "{body}");
+            if failure == UNSUPPORTED_FILE {
+                assert!(body.contains(r#""code":"unsupported_file""#), "{body}");
+            }
+            assert!(body.contains(message), "{body}");
+            assert_eq!(sink.attempts.lock().unwrap().len(), 1);
+            assert_eq!(engine.health().active_leases, 0);
+            let node = "codex_vm:cvm-1";
+            if failure == SERVER {
+                assert_eq!(
+                    engine.transient_ban_snapshot(node).1,
+                    Some(scheduler_proto::TransientBanCause::Server5xx)
+                );
+            } else {
+                assert_eq!(
+                    engine.transient_ban_snapshot(node),
+                    (0, None, None),
+                    "{body}"
+                );
+                assert_eq!(engine.node_health_snapshot(node), (0, 0, false, 0));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn codex_overload_tags_the_actual_http_or_stream_attempt_once() {
@@ -2012,6 +2058,13 @@ mod pre_first_frame_failure_exits {
     async fn run_codex_with_backup<const N: usize>(
         chunks: [&'static [u8]; N],
     ) -> (StatusCode, String, Vec<RequestAttemptRow>) {
+        run_codex_with_backup_mode(chunks, true).await
+    }
+
+    async fn run_codex_with_backup_mode<const N: usize>(
+        chunks: [&'static [u8]; N],
+        streaming: bool,
+    ) -> (StatusCode, String, Vec<RequestAttemptRow>) {
         // Separate HTTP body frames exercise the read boundary without timing sleeps.
         let headers = vec![("content-type", "text/event-stream")];
         let (first, first_server) =
@@ -2064,8 +2117,20 @@ mod pre_first_frame_failure_exits {
         });
         assert!(sync.applied);
 
-        let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
-        let (status, body) = match outcome {
+        let (status, body) = run_codex_request(&runner, codex_request(streaming)).await;
+        first_server.abort();
+        second_server.abort();
+        assert_eq!(engine.health().active_leases, 0);
+        let attempts = std::mem::take(&mut *sink.attempts.lock().unwrap());
+        (status, body, attempts)
+    }
+
+    async fn run_codex_request(
+        runner: &FailoverRunner,
+        request: UnifiedRequestContext,
+    ) -> (StatusCode, String) {
+        let outcome = runner.execute_unified(request).await.unwrap();
+        match outcome {
             UnifiedExecutionOutcome::Stream(mut response) => {
                 let mut bytes = Vec::new();
                 while let Some(chunk) = response.body_rx.recv().await {
@@ -2078,12 +2143,7 @@ mod pre_first_frame_failure_exits {
                 String::from_utf8(response.body.to_vec()).unwrap(),
             ),
             other => panic!("expected Rust dispatch, got {other:?}"),
-        };
-        first_server.abort();
-        second_server.abort();
-        assert_eq!(engine.health().active_leases, 0);
-        let attempts = std::mem::take(&mut *sink.attempts.lock().unwrap());
-        (status, body, attempts)
+        }
     }
 
     #[tokio::test]
@@ -2264,9 +2324,10 @@ mod pre_first_frame_failure_exits {
             let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
             let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
             let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
-                panic!("expected persistent single-slot overload to terminate with 503");
+                panic!("expected persistent single-slot overload to terminate with 429");
             };
-            assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(String::from_utf8_lossy(&resp.body).contains("号池负载过高，稍后再试"));
             assert_eq!(hits.load(Ordering::SeqCst), 3);
             let rows = sink.attempts.lock().unwrap();
             assert_eq!(rows.len(), 3, "{rows:?}");
@@ -2479,6 +2540,8 @@ mod pre_first_frame_failure_exits {
         assert_eq!(rows[0].downstream_committed, Some(0));
         assert_eq!(rows[0].action.as_deref(), Some("stop"));
 
+        assert_file_error_stops_before_backup(true).await;
+
         let (status, body, rows) = run_codex_with_backup([CREATED, COMPLETED]).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(rows.len(), 1);
@@ -2487,6 +2550,25 @@ mod pre_first_frame_failure_exits {
             body.contains("resp_first") && body.contains("response.completed"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn codex_response_non_stream_file_error_stops_before_backup() {
+        assert_file_error_stops_before_backup(false).await;
+    }
+
+    async fn assert_file_error_stops_before_backup(streaming: bool) {
+        let (status, body, rows) = run_codex_with_backup_mode([UNSUPPORTED_FILE], streaming).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], "unsupported_file");
+        assert_eq!(
+            body["error"]["message"],
+            "The file type you uploaded is not supported. Supported extensions: art, bat, ..."
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error_code.as_deref(), Some("unsupported_file"));
+        assert_eq!(rows[0].action.as_deref(), Some("stop"));
     }
 
     #[tokio::test]
@@ -2679,7 +2761,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -2918,7 +2999,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -2968,7 +3048,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3180,7 +3259,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3457,7 +3535,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3505,7 +3582,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3540,7 +3616,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3797,7 +3872,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3853,7 +3927,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -3886,7 +3959,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -4108,7 +4180,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -4293,7 +4364,6 @@ mod pre_first_frame_failure_exits {
                     api_key: key.clone(),
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -4332,7 +4402,6 @@ mod pre_first_frame_failure_exits {
                     api_key: key.clone(),
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await;
             assert!(
@@ -4364,7 +4433,6 @@ mod pre_first_frame_failure_exits {
                     api_key: key,
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -4473,7 +4541,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
             api_key: key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4510,7 +4577,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
             api_key: key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4572,7 +4638,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
             api_key: key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4615,7 +4680,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
                 api_key: key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await;
         assert!(

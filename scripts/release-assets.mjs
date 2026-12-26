@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Extract the complete pinned payload and source-built egress from one final image. */
+/** Extract the complete pinned payload from one final image. */
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -16,6 +16,8 @@ export function imageAssets(manifest) {
   const assets = new Map()
   for (const file of manifest.files) {
     const source = file.path
+      .replace(/^share\/wrap-cli\/cli-node$/, 'release-assets/cli-node')
+      .replace(/^dist\/crag-v2-licensed-amd64\.tar\.gz$/, 'image-crag/crag-v2-licensed-amd64.tar.gz')
       .replace(/^bin\//, 'image-bin/')
       .replace(/^share\/wrap-cli\//, 'image-wrap-cli/')
       .replace(/^share\/crag\//, 'image-crag/')
@@ -27,8 +29,8 @@ export function imageAssets(manifest) {
       existing.sources.push(source)
     } else assets.set(file.asset, { file, sources: [source] })
   }
-  assert.equal(assets.size, 22, 'the release contains twenty-two pinned upstream assets')
-  assets.set('kin-egress', { sources: ['image-bin/kin-egress'] })
+  assert.equal(assets.size, 21, 'the release contains twenty-one pinned upstream assets')
+  assert.ok(assets.get('kin-egress')?.file, 'missing pinned egress')
   return assets
 }
 
@@ -81,7 +83,8 @@ export function supplierBuildFor(manifest, readRelease) {
   const assets = []
   for (const [name, { file }] of imageAssets(manifest)) {
     if (!file) continue
-    const tag = file.release || manifest.release
+    const tag = file.release || (file.path.startsWith('share/crag/') || file.path.startsWith('dist/')
+      ? manifest.crag_release : manifest.release)
     if (!releases.has(tag)) {
       const release = readRelease(tag)
       assert.equal(release.tag_name, tag)
@@ -101,7 +104,7 @@ export function supplierBuildFor(manifest, readRelease) {
 }
 
 export function writeProvenance({ manifest, dir, image, sourceCommit, upstreamBuild, cragBuild, assets }) {
-  const pinnedAssets = assets.filter((asset) => asset.name !== 'kin-egress')
+  const pinnedAssets = assets
   for (const asset of pinnedAssets) {
     const upstream = upstreamBuild.assets.find((item) => item.name === asset.name)
     assert.equal(asset.size, upstream.size, `${asset.name}: upstream provenance size mismatch`)
@@ -128,15 +131,6 @@ export function writeProvenance({ manifest, dir, image, sourceCommit, upstreamBu
         assets: upstreamBuild.assets.filter((asset) => pinnedAssets.some((item) => item.name === asset.name)),
       },
       crag: cragBuild,
-    },
-    source_built: {
-      'kin-egress': {
-        repository: 'HTExplicit/vm2api',
-        source_commit: sourceCommit,
-        path: 'worker/cmd/kin-egress',
-        toolchain_image: 'golang:1.26-bookworm',
-        build_flags: ['-buildvcs=false', '-trimpath', '-ldflags=-s -w'],
-      },
     },
     assets,
   }
@@ -219,7 +213,7 @@ function main() {
   verifyDraft(readRelease(), opts.tag)
   run('gh', ['release', 'upload', opts.tag, '--clobber', ...expected.map((file) => path.join(opts.dest, file.name))])
   verifyReleaseAssets(readRelease(), opts.tag, expected)
-  console.log(`All 24 draft assets verified for ${opts.image}; twenty-two upstream pins and image-built egress match`)
+  console.log(`All 22 draft assets verified for ${opts.image}; twenty-one upstream pins match`)
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()

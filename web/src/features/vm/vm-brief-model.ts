@@ -103,6 +103,14 @@ export function quotaReading(w: WindowReadout): QuotaReading {
 
 export function slotQuota(vm: Vm, now: number): SlotQuota {
   const env = vm.gemini
+  if (vm.siwc) {
+    return {
+      kind: 'text',
+      reason: 'vacant',
+      title: '不读取额度',
+      detail: 'SIWC 账号不参与调度',
+    }
+  }
   if (vmCredDead(vm) && !needsServiceFix(vm)) {
     return {
       kind: 'text',
@@ -300,7 +308,11 @@ function stateReason(vm: Vm, now: number): string {
   }
   if (state === 'unavailable') {
     if (vm.gemini) {
-      if (vm.gemini.auth_state === 'disabled') return '已停用'
+      if (
+        vm.gemini.auth_state === 'disabled' &&
+        vm.gemini.auth_method !== 'api_key'
+      )
+        return '已停用'
       if (vmManuallyOff(vm)) return '已手动暂停调度'
       const status = geminiAccountStatus(vm.gemini, vm.unschedulable_text)
       const health = vm.gemini.account_health
@@ -318,6 +330,7 @@ function stateReason(vm: Vm, now: number): string {
       }
       return reason ?? status.authorization.text
     }
+    if (vm.siwc) return poolStatus(vm).text
     if (!vm.has_token) return '无凭证，等待导入'
     if (vmManuallyOff(vm)) return '已手动暂停调度'
     return vm.unschedulable_text || poolStatus(vm).text || '不可用'
@@ -355,12 +368,12 @@ export function slotAction(vm: Vm): SlotAction {
   }
   const env = vm.gemini
   if (env) {
-    const byKey = env.auth_method === 'api_key'
+    if (env.auth_method === 'api_key') {
+      return { kind: 'detail', label: '管理环境' }
+    }
     if (env.auth_state === 'disabled') return { kind: 'enable', label: '启用' }
     if (env.account_health?.status === 'reauth_required') {
-      return byKey
-        ? { kind: 'detail', label: '配置密钥' }
-        : { kind: 'reauth', label: '重新授权' }
+      return { kind: 'reauth', label: '重新授权' }
     }
     if (vmManuallyOff(vm)) return { kind: 'switch' }
     const badge = geminiGoogleAccountBadge(env)
@@ -369,11 +382,7 @@ export function slotAction(vm: Vm): SlotAction {
     }
     if (env.account_health?.status === 'restricted')
       return { kind: 'recover', label: '立即复测' }
-    if (!vm.has_token) {
-      return byKey
-        ? { kind: 'detail', label: '配置密钥' }
-        : { kind: 'reauth', label: '去授权' }
-    }
+    if (!vm.has_token) return { kind: 'reauth', label: '去授权' }
     return {
       kind: 'detail',
       label:
@@ -381,6 +390,11 @@ export function slotAction(vm: Vm): SlotAction {
           ? '去拉取模型'
           : '管理环境',
     }
+  }
+  if (vm.siwc) {
+    return vm.siwc.refresh_error === 'reauth_required'
+      ? { kind: 'reauth', label: '重新授权' }
+      : { kind: 'detail', label: '查看账号' }
   }
   if (!vm.has_token) return { kind: 'reauth', label: '绑定凭证' }
   if (needsServiceFix(vm)) return { kind: 'service', label: '恢复服务' }

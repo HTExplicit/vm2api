@@ -477,11 +477,17 @@ struct CodexImageStreamEnvelope<'a> {
     error: Option<serde::de::IgnoredAny>,
 }
 
+pub(super) fn payload_image_count(payload: &Value) -> u32 {
+    payload["data"]
+        .as_array()
+        .map_or(0, |rows| rows.len() as u32)
+}
+
 #[derive(Default)]
 pub(super) struct CodexImageStreamEvidence {
     pub(super) model: Option<String>,
     pub(super) usage: Option<Value>,
-    completed: bool,
+    pub(super) completed: u32,
     failed: bool,
 }
 
@@ -505,7 +511,7 @@ impl CodexImageStreamEvidence {
                 .flatten()
                 .any(|s| !s.0.trim().is_empty())
         {
-            self.completed = true;
+            self.completed += 1;
             self.model = env.model.or_else(|| self.model.take());
         }
         if let Some(usage) = env.usage.filter(Value::is_object) {
@@ -514,7 +520,7 @@ impl CodexImageStreamEvidence {
     }
 
     pub(super) fn delivered(&self) -> bool {
-        self.completed && !self.failed
+        self.completed > 0 && !self.failed
     }
 }
 

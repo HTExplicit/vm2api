@@ -43,15 +43,16 @@ proxy-core.workspace = true
 redis.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 scheduler-core.workspace = true
-scheduler-daemon.workspace = true
 scheduler-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shardx = { version = "=2.1.9", default-features = false }
+subtle.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 tokio-rustls.workspace = true

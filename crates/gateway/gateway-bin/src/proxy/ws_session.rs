@@ -4,13 +4,14 @@ use super::ws_codec::{
     codex_upstream_transport_is_http, decode_ws_response_create_frame,
     interrupt_target_response_id, is_responses_websocket_enabled, is_ws_protocol_warmup,
     peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_error_frame,
-    ws_extract_request_defaults, ws_frame_body_session_fields, ws_frame_body_session_id,
-    ws_http_error_to_frame, ws_previous_not_found, ws_upgrade_header_session_id,
+    ws_error_frame_value, ws_extract_request_defaults, ws_frame_body_session_fields,
+    ws_frame_body_session_id, ws_previous_not_found, ws_rendered_error_frame, ws_retry_after,
+    ws_upgrade_header_session_id,
 };
 use super::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
     current_time_ms, extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
-    localized_error_response, resolve_request_id, to_enabled_target_platforms,
+    localized_error_response, resolve_request_id,
 };
 use crate::handover::InflightGuard;
 use axum::extract::FromRequestParts;
@@ -26,8 +27,8 @@ use gateway_proto::wire::InboundParser;
 use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
 use gateway_store::{ApiKeyAuthRecord, QuotaCheckVerdict, check_api_key_quota};
 use gateway_upstream::{
-    EnabledTargetPlatforms, GatewayError, InboundEndpointKind, PreviousResponseStore,
-    ResponseMetadata, UnifiedExecutionOutcome, UnifiedRequestContext,
+    GatewayError, InboundEndpointKind, PreviousResponseStore, ResponseMetadata,
+    UnifiedExecutionOutcome, UnifiedRequestContext,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -487,14 +488,12 @@ pub(super) async fn handle_responses_websocket(
 
     let headers = parts.headers;
     let path = parts.uri.path().to_owned();
-    let platforms = to_enabled_target_platforms(state.dataplane_platforms);
     let rate_limiter = state.rate_limiter.clone();
     let max_body_bytes = state.max_body_bytes;
     let ws_frame_limit = crate::config::resolve_inbound_body_limit_bytes(
         &dp.fleet_store.routing().raw,
         max_body_bytes,
-    )
-    .max(max_body_bytes);
+    );
 
     ws.max_frame_size(ws_frame_limit)
         .max_message_size(ws_frame_limit)
@@ -506,7 +505,6 @@ pub(super) async fn handle_responses_websocket(
                 path,
                 raw_token,
                 rate_limiter,
-                platforms,
                 max_body_bytes,
                 inflight,
             )
@@ -525,7 +523,6 @@ async fn run_responses_ws_session(
     path: String,
     raw_token: String,
     rate_limiter: Option<GatewayRateLimiter>,
-    enabled_platforms: EnabledTargetPlatforms,
     max_body_bytes: usize,
     inflight: InflightGuard,
 ) {
@@ -627,24 +624,38 @@ async fn run_responses_ws_session(
         };
 
         let is_warmup = is_ws_protocol_warmup(&body_map);
-        if is_warmup && codex_upstream_transport_is_http(&routing_snap.raw) {
-            let err_frame = ws_error_frame(
-                400,
-                "invalid_request_error",
-                "unsupported_prewarm",
-                "generate=false warmup requires upstream WebSocket",
-                None,
-                None,
-                None,
+        if is_warmup {
+            let warmup_vendor = gateway_upstream::request_vendor(
+                &InboundEndpointKind::OpenAiResponsesWs,
+                body_map
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                &live_key,
+                dp.fleet_store.as_ref(),
             );
-            if socket
-                .send(WsMessage::Text(err_frame.into()))
-                .await
-                .is_err()
-            {
-                break;
+            let warmup_routing = dp
+                .fleet_store
+                .routing_for_vendor(routing_snap.clone(), warmup_vendor);
+            if codex_upstream_transport_is_http(&warmup_routing.raw) {
+                let err_frame = ws_error_frame(
+                    400,
+                    "invalid_request_error",
+                    "unsupported_prewarm",
+                    "generate=false warmup requires upstream WebSocket",
+                    None,
+                    None,
+                    None,
+                );
+                if socket
+                    .send(WsMessage::Text(err_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
             }
-            continue;
         }
 
         let WsTurnReplayResolution {
@@ -720,7 +731,7 @@ async fn run_responses_ws_session(
             dp.fleet_store.as_ref(),
         );
         let routing_snap = dp.fleet_store.routing_for_vendor(routing_snap, vendor);
-        if routing_snap.raw.pointer("/websocket/enabled") == Some(&serde_json::Value::Bool(false)) {
+        if !is_responses_websocket_enabled(&routing_snap.raw) {
             let frame = ws_error_frame(
                 403,
                 "permission_error",
@@ -905,7 +916,6 @@ async fn run_responses_ws_session(
             api_key: live_key,
             client_ip: client_ip.clone(),
             device_id: device_id.clone(),
-            enabled_platforms,
         };
 
         let ingress =
@@ -1111,8 +1121,7 @@ async fn run_responses_ws_session(
             }
             Ok(UnifiedExecutionOutcome::Immediate(rendered)) => {
                 drop(conc_permit);
-                let err_frame =
-                    ws_http_error_to_frame(rendered.status.as_u16(), &rendered.body).to_string();
+                let err_frame = ws_rendered_error_frame(&rendered).to_string();
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await
@@ -1133,37 +1142,46 @@ async fn run_responses_ws_session(
                                 .iter()
                                 .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported)
                 );
-                let is_queue_full = matches!(
-                    &sched_err,
-                    scheduler_proto::ScheduleError::PoolQueueFull { .. }
-                );
-                let (status, err_type, code_str) = if is_model_unsupported {
-                    (404u16, "invalid_request_error", "model_not_found")
-                } else if is_queue_full {
-                    (429u16, "overloaded_error", "pool_capacity_exhausted")
-                } else {
-                    let st = sched_err.http_status_code();
-                    let ty = match st {
-                        429 => "rate_limit_error",
-                        403 => "permission_error",
-                        400 | 422 => "invalid_request_error",
-                        _ => "api_error",
+                let err_frame =
+                    if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err) {
+                        let mut frame = ws_error_frame_value(
+                            429,
+                            "rate_limit_error",
+                            "pool_overloaded",
+                            gateway_upstream::CLIENT_POOL_BUSY_MESSAGE.to_owned(),
+                            None,
+                            Some(json!({ "retry_after_sec": sec })),
+                            None,
+                        );
+                        ws_retry_after(&mut frame, Some(sec));
+                        frame.to_string()
+                    } else {
+                        let (status, err_type, code_str) = if is_model_unsupported {
+                            (404u16, "invalid_request_error", "model_not_found")
+                        } else {
+                            let st = sched_err.http_status_code();
+                            let ty = match st {
+                                429 => "rate_limit_error",
+                                403 => "permission_error",
+                                400 | 422 => "invalid_request_error",
+                                _ => "api_error",
+                            };
+                            (st, ty, sched_err.code().as_str())
+                        };
+                        let retry = sched_err.retry_after_sec();
+                        let details = retry.map(|sec| json!({ "retry_after_sec": sec }));
+                        let mut frame = ws_error_frame_value(
+                            status,
+                            err_type,
+                            code_str,
+                            sched_err.to_string(),
+                            None,
+                            details,
+                            None,
+                        );
+                        ws_retry_after(&mut frame, retry);
+                        frame.to_string()
                     };
-                    (st, ty, sched_err.code().as_str())
-                };
-                let details = sched_err
-                    .retry_after_sec()
-                    .or_else(|| is_queue_full.then_some(1))
-                    .map(|sec| json!({ "retry_after_sec": sec }));
-                let err_frame = ws_error_frame(
-                    status,
-                    err_type,
-                    code_str,
-                    sched_err.to_string(),
-                    None,
-                    details,
-                    None,
-                );
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await

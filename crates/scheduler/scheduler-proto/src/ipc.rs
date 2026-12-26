@@ -123,6 +123,9 @@ pub struct NodeTelemetryUpdate {
     pub active_hours_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_util_5h_pct: Option<f32>,
+    /// The zero used for admission represents a retired window, not an observed 0%.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_5h_absent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_util_7d_pct: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +208,8 @@ pub struct NodeTelemetryUpdate {
     pub new_sessions_blocked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_sessions_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_images_used: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,6 +317,17 @@ pub struct NodeTelemetryUpdate {
     /// exempting admin diagnostics/probes and image requests regardless of key mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded_restricted: Option<bool>,
+    /// Epoch ms of the slot's latest OAuth credential rotation. The control plane keeps it
+    /// current from `vm.claude.refreshed_at`; the data plane compares it with an attempt's
+    /// start time to tell a stale-token 401 from a genuinely rejected credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_rotated_at_ms: Option<u64>,
+    /// Epoch ms at which the upstream attempt behind this update began. The data plane stamps
+    /// it on an `auth_dead` observation: a 401 from an attempt that began before the slot's
+    /// latest rotation reports the access token that rotation replaced, not the credential
+    /// now in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_started_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -543,6 +559,15 @@ pub struct AcquireRequest {
     /// enqueue buffer, and pool/recovery queue waits so scheduling never outlives the caller).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// Number of generated images requested by this call (`0` for non-image requests).
+    /// When `> 0`, Codex nodes with an active `daily_image_limit` check and reserve this count
+    /// atomically against their per-account daily image ledger without affecting text requests.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub requested_image_count: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Default for AcquireRequest {
@@ -587,6 +612,7 @@ impl Default for AcquireRequest {
             model_group: None,
             bypass_model_group_quota: false,
             max_wait_ms: None,
+            requested_image_count: 0,
         }
     }
 }
@@ -1088,10 +1114,9 @@ pub struct LiveNodeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_subagents_per_session: Option<u32>,
     pub sessions: Vec<LiveSessionEntry>,
-    /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
-    /// this node is in-flight and later turns of the same session queue behind it).
-    /// This is the node's own queue, unlike the pool-level `queue_depth` which the panel
-    /// used to project onto every member.
+    /// Requests waiting for THIS node: later turns behind its sticky session gate, and
+    /// pool-queue requests no other node may take. A request another node may still take
+    /// counts only in the pool-level `queue_depth`.
     #[serde(default)]
     pub session_queue_depth: u32,
     #[serde(default)]

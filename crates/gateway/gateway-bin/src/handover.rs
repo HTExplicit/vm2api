@@ -399,7 +399,7 @@ impl HandoverCoordinator {
         let fd = bootstrap_lock_fd.unwrap_or(-1);
         #[cfg(unix)]
         if fd >= 0 {
-            // Ensure hosted Node child processes NEVER inherit PID 1's exclusive FD=9 lock.
+            // Ensure child processes NEVER inherit PID 1's exclusive FD=9 lock.
             unsafe {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 {
@@ -449,11 +449,6 @@ impl HandoverCoordinator {
     /// The draining peer's applied load while `LoadReader` runs (`None` otherwise).
     pub fn foreign_load(&self) -> Option<Value> {
         self.load_reader.lock().as_ref().map(LoadReader::snapshot)
-    }
-
-    /// Attach a custom `LoadSink` folded by `LoadReader` during blue/green overlap.
-    pub fn set_load_sink(&self, sink: Arc<dyn LoadSink>) {
-        *self.load_sink.lock() = sink;
     }
 
     /// Non-blocking exclusive `flock(2)` on `data_dir` for a blue/green leader booted without an
@@ -748,23 +743,6 @@ impl HandoverCoordinator {
     pub fn lock_bootstrap_fd_exclusive(&self) -> std::io::Result<()> {
         let fd = self.ensure_lock_fd()?;
         Self::flock_retry_eintr(fd, libc::LOCK_EX)
-    }
-
-    /// Blue-green Step 2 (`SIGUSR1`):
-    /// 1. Emit `handover-jobs-stopped`;
-    /// 2. Bounded in-flight settle barrier (never exceeds `bg-deploy.sh`'s 20s handover window);
-    /// 3. Drain Rust billing write-behind deltas, flush (not close) `LogSink` (incl. Redis `live:inflight`) +
-    ///    sideband observability (`credential_lifecycles`, `evidence_files`, `live:recent`);
-    /// 4. Durably flush & persist `DirtyDeltaRing` (`scheduler_sticky_bindings` / penalties / watermarks);
-    /// 5. Switch role to `Draining`, release `FD=9` `flock`, emit exact `handover-released` JSON.
-    pub async fn handle_sigusr1(
-        &self,
-        log_sink: Option<&Arc<dyn LogSink>>,
-        billing_auth: Option<&Arc<GatewayAuthStore>>,
-        engine: Option<&Arc<SchedulerEngine>>,
-    ) -> bool {
-        self.handle_sigusr1_with_persistence(log_sink, billing_auth, engine, None, None)
-            .await
     }
 
     pub async fn handle_sigusr1_with_persistence(
@@ -1156,18 +1134,6 @@ impl HandoverCoordinator {
         ));
     }
 
-    /// Blue-green Step 6 (`SIGHUP`): run the
-    /// exclusive pass (`entrypoint_sync` + Codex stale kernel recycle + deferred tasks) and emit
-    /// `handover-exclusive`.
-    pub async fn handle_sighup(&self) {
-        self.handle_sighup_bluegreen(
-            Vec::new(),
-            async { events::empty_codex_recycled() },
-            async { Vec::new() },
-        )
-        .await;
-    }
-
     pub async fn handle_sighup_bluegreen<CFut, MFut>(
         &self,
         deferred_keys: Vec<String>,
@@ -1184,16 +1150,6 @@ impl HandoverCoordinator {
     /// Post-drain shutdown finalizer called after in-flight streams and background jobs have stopped:
     /// stop `LoadWriter` (removing `handover-load.json`) & `LoadReader` -> drain Billing -> drain
     /// `LogSink` (including Redis `live:inflight`) -> flush observability -> durably persist `DirtyDeltaRing` -> release `FD=9` flock.
-    pub async fn finalize_sigterm(
-        &self,
-        log_sink: Option<&Arc<dyn LogSink>>,
-        billing_auth: Option<&Arc<GatewayAuthStore>>,
-        engine: Option<&Arc<SchedulerEngine>>,
-    ) {
-        self.finalize_sigterm_with_persistence(log_sink, billing_auth, engine, None, None)
-            .await;
-    }
-
     pub async fn finalize_sigterm_with_persistence(
         &self,
         log_sink: Option<&Arc<dyn LogSink>>,
@@ -1227,25 +1183,6 @@ impl HandoverCoordinator {
         if let Err(e) = self.unlock_bootstrap_fd() {
             warn!(error = %e, "unlock_bootstrap_fd failed during SIGTERM");
         }
-    }
-
-    /// Blue-green Step 5 / Shutdown (`SIGTERM`): drain in-flight Rust streams -> drain Billing &
-    /// `LogSink` -> flush `DirtyDeltaRing` -> unlock `FD=9`.
-    pub async fn handle_sigterm(
-        &self,
-        log_sink: Option<&Arc<dyn LogSink>>,
-        billing_auth: Option<&Arc<GatewayAuthStore>>,
-    ) {
-        self.set_shutting_down(true);
-        let drained = self
-            .wait_inflight_drain(self.shutdown_drain_timeout())
-            .await;
-        info!(
-            drained,
-            remaining = self.in_flight_count(),
-            "gateway in-flight drain complete"
-        );
-        self.finalize_sigterm(log_sink, billing_auth, None).await;
     }
 }
 
@@ -1568,7 +1505,7 @@ mod tests {
     }
 
     /// The promoted standby must pick up what the outgoing leader flushed to PostgreSQL. Uses a live PG when
-    /// `VM2API_TEST_PG_URL` / `TEST_PG_URL` is set (isolated schema, dropped afterwards), otherwise it is
+    /// `VM2API_TEST_PG_URL` is set (isolated schema, dropped afterwards), otherwise it is
     /// skipped like the PG-backed tests in `wiring.rs`.
     #[tokio::test]
     async fn sigusr2_rehydrates_sticky_bindings_from_postgres_on_promotion() {
@@ -1576,12 +1513,7 @@ mod tests {
         use gateway_store::{StoreDatabase, build_pg_pool};
         use scheduler_proto::{ModelFamily, StickyQuery, StickyScopeKind};
 
-        let Some(base_pg) = std::env::var("VM2API_TEST_PG_URL")
-            .ok()
-            .or_else(|| std::env::var("TEST_PG_URL").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(base_pg) = gateway_store::test_pg_url() else {
             return;
         };
         let schema = format!(

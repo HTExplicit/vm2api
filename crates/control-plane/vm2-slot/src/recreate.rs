@@ -948,13 +948,14 @@ mod tests {
             host_map: Vec::new(),
             running_as_root: true,
             gid: 0,
-            seccomp_dir: "/opt/vm2api/legacy/node/src/lib/vm".into(),
+            seccomp_dir: "/opt/vm2api/crates/control-plane/vm2-slot/data/slotdrv".into(),
             linux: true,
             apparmor_enabled: false,
             userns_restricted: false,
             vhost_vsock_usable: false,
             vsock_device: false,
             lxcfs_files: false,
+            sys_dmi_id: false,
             worker_bin: false,
             kernel_bin: false,
             oauth_helper: false,
@@ -963,7 +964,9 @@ mod tests {
 
     fn base_info(vm: &JsValue, env: &SlotEnv, running: bool) -> InspectInfo {
         let img = start_image(vm, env).image;
-        let seccomp = "seccomp=/opt/vm2api/legacy/node/src/lib/vm/crag-v2-seccomp.json".to_string();
+        let seccomp =
+            "seccomp=/opt/vm2api/crates/control-plane/vm2-slot/data/slotdrv/crag-v2-seccomp.json"
+                .to_string();
         InspectInfo {
             name: "kin-d13".into(),
             running,
