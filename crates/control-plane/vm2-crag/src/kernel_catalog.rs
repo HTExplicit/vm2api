@@ -27,9 +27,34 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.26-crag-6.0.47",
+        label: Some(
+            "6.0.47（推荐）全内存零 PTY 单进程 SHM 遥测与多租户隔离加固（需配套升级网关，绑定 CC 2.1.354）",
+        ),
+        size: 174600383,
+        manifest_sha256: "6c3da1620b83fb3c297a3ac9b2909d288baa5adf7ee6c2fd91c9ce5e50214a2c",
+        sha256: "a1826b0d129b8065871867077fc3a30301dad05305baf25f989ad46637f243c5",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.25-crag-6.0.46",
+        label: Some(
+            "6.0.46 续接对话少写盘，损坏的续接记录自动隔离（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
+        ),
+        size: 175210283,
+        manifest_sha256: "7df2f8514fe2d001ad6fd2c571c98bd2251513392bc16ae32738638d44c96cad",
+        sha256: "7134fdc625ed5c05f9c5d7b013b0015c603ebe27825db32e901fec97a67a1de4",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.24-crag-6.0.45",
+        label: Some("6.0.45 请求体上限跟随网页设置，最高 128M（需配套升级网关，绑定 CC 2.1.354）"),
+        size: 175210361,
+        manifest_sha256: "49a34263b3169a135dedd9e4a36286575b702d48c680c7559a37238712873719",
+        sha256: "7cfff92b8ba30c40774d8b34c38da5d7f42afbd85d3e0f0d43ef1f5fe7b75a1c",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.24-crag-6.0.44",
         label: Some(
-            "6.0.44（推荐）修复 Opus 5.6 和 Sonnet 5.6 的系统提示与工具定义（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
+            "6.0.44 修复 Opus 5.6 和 Sonnet 5.6 的系统提示与工具定义（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
         ),
         size: 175210140,
         manifest_sha256: "7fa1d3d209255f4d694fe9a4aa0c2d61530fdf63c0e5f8436765c2ac21c6cc2c",

@@ -235,8 +235,8 @@ test('every shipped PostgreSQL migration classifies without throwing', () => {
   }
 })
 
-test('027_dashboard_cost_breakdown_and_account_rollup.sql is strictly blue-green additive at 5M rows', () => {
-  const migName = '027_dashboard_cost_breakdown_and_account_rollup.sql'
+test('033_dashboard_cost_breakdown_and_account_rollup.sql is strictly blue-green additive at 5M rows', () => {
+  const migName = '033_dashboard_cost_breakdown_and_account_rollup.sql'
   const sql = fs.readFileSync(path.join(PG_MIG_DIR, migName), 'utf8')
   const stmts = splitStatements(sql)
   assert.equal(stmts.length, 10, '8 single-action ADD COLUMN + 1 CREATE TABLE + 1 CREATE INDEX')
@@ -255,8 +255,8 @@ test('027_dashboard_cost_breakdown_and_account_rollup.sql is strictly blue-green
   assert.deepEqual(verdict.reasons, [])
 })
 
-test('030_cluster_node_creator.sql adds three nullable creator columns and is blue-green additive (no CHECK)', () => {
-  const name = '030_cluster_node_creator.sql'
+test('036_cluster_node_creator.sql adds three nullable creator columns and is blue-green additive (no CHECK)', () => {
+  const name = '036_cluster_node_creator.sql'
   const sql = fs.readFileSync(path.join(PG_MIG_DIR, name), 'utf8')
   const stmts = splitStatements(sql)
   assert.equal(stmts.length, 3, 'expected one ADD COLUMN per creator column')
@@ -277,8 +277,8 @@ test('030_cluster_node_creator.sql adds three nullable creator columns and is bl
   assert.deepEqual(verdict.reasons, [])
 })
 
-test('028_panel_sessions.sql is strictly blue-green additive at 5M rows with no DML', () => {
-  const name = '028_panel_sessions.sql'
+test('034_panel_sessions.sql is strictly blue-green additive at 5M rows with no DML', () => {
+  const name = '034_panel_sessions.sql'
   const sql = fs.readFileSync(path.join(PG_MIG_DIR, name), 'utf8')
   const stmts = splitStatements(sql)
   assert.equal(stmts.length, 3, 'expected CREATE TABLE + 2 CREATE INDEX statements')

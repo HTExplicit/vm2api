@@ -1,6 +1,6 @@
 import type { StatusTone } from '@/types/status'
 import { fmtCountdown, pct } from '@/lib/format'
-import { fablePlanDenied, windowLimited } from '@/lib/vm-status'
+import { fablePlanDenied, requestLimit, windowLimited } from '@/lib/vm-status'
 
 /**
  * Fable 配额子系统的共享状态机。权威参考是 index.html 里的
@@ -209,18 +209,6 @@ export function fableState(subject: FableSubject): {
   return { usedPct: null, tone: { key: 'none', cls: 'none', text: '—' } }
 }
 
-/** Fable 5h 冷却/占满归一到 0-100，用于卡片小轨道。对齐 `fableUtil`。 */
-export function fableUtil(subject: FableSubject): number {
-  const coolUntil = num(subject.fable_cooldown_until)
-  if (coolUntil && coolUntil > Date.now()) return 100
-  const fb = subject.fable as Record<string, unknown> | undefined
-  if (fb?.banned) return 100
-  if (fableWeeklyFull(subject) && fableUsedOf(subject) == null) {
-    return 100
-  }
-  return pct(fableUsedOf(subject))
-}
-
 export type SessionCapacity = {
   active: number
   max: number
@@ -275,7 +263,7 @@ export function concInfo(
   tiers?: Record<string, { max_concurrency?: number }>
 ): ConcurrencyInfo {
   const max =
-    num(subject.max_concurrency) ||
+    requestLimit(subject) ||
     defaultConc(tiers, String(subject.account_tier || ''))
   const inf = num(subject.inflight)
   const coolUntil = num(subject.fable_cooldown_until)

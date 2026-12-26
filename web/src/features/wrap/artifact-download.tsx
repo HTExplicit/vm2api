@@ -40,14 +40,6 @@ export const CRAG_ASSETS = [
   'manifest.json',
 ] as const
 
-export const CRAGGEMINI_ASSETS = [
-  'craggemini',
-  'craggemini.payload.enc',
-  'libagy_bridge.so',
-  'crag-license-public.pem',
-  'manifest.json',
-] as const
-
 type Access = {
   crag_asset?: string
   products: Record<
@@ -551,7 +543,7 @@ export function ArtifactDownload({
                   <Button
                     type='button'
                     variant={canInstallToSystem ? 'outline' : 'default'}
-                    className='min-h-11'
+                    className='min-h-11 max-md:h-auto max-md:max-w-full max-md:whitespace-normal'
                     disabled={!effectiveTag || Boolean(pendingMode)}
                     loading={pendingMode === 'package'}
                     onClick={() => void downloadGeminiPackage()}

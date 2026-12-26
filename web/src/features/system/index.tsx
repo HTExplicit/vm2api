@@ -60,7 +60,6 @@ export function SystemPromptPage() {
   const routing = useQuery(routingQueryOptions())
   const qc = useQueryClient()
   const [draft, setDraft] = useState<Record<string, unknown>>({})
-  const [personaProblems, setPersonaProblems] = useState<string[]>([])
   const [discardKey, setDiscardKey] = useState(0)
   const [brand, setBrand] = useState<SystemPromptBrand | 'openai'>('anthropic')
   const compatibility = (draft.compatibility as Record<string, unknown>) || {}
@@ -110,17 +109,12 @@ export function SystemPromptPage() {
   const googleProblem = cragGeminiPromptProblem(
     draft.compatibility as Record<string, unknown> | undefined
   )
-  const problems = [
-    ...personaProblems,
-    ...(googleProblem ? [googleProblem] : []),
-  ]
-  const blocked = problems.length > 0
+  const blocked = Boolean(googleProblem)
   const saveDraft = () =>
     save.mutate(compatibilityPatch(compatibility, serverCompatibility))
 
   const discard = () => {
     setDraft(routing.data ?? {})
-    setPersonaProblems([])
     setDiscardKey((k) => k + 1)
   }
 
@@ -130,7 +124,7 @@ export function SystemPromptPage() {
       e.preventDefault()
       if (!dirty || save.isPending) return
       if (blocked) {
-        toast.error(problems[0])
+        toast.error(googleProblem)
         return
       }
       saveDraft()
@@ -153,18 +147,18 @@ export function SystemPromptPage() {
         />
       }
     >
-      <div className={cn('space-y-5', dirty && 'pb-16')}>
+      <div className={cn('space-y-5', dirty && 'md:pb-16')}>
         <div className='flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl bg-muted/45 px-3.5 py-2 text-xs text-muted-foreground'>
           <Info className='size-3.5 shrink-0 text-primary' aria-hidden />
           {brand === 'anthropic' ? (
             <>
-              <span>
+              <span className='max-md:basis-[calc(100%-22px)]'>
                 全局默认策略，作用于选择「继承全局」的 Anthropic
                 分组池；池级独立策略优先。
               </span>
               <Link
                 to='/pools'
-                className='ml-auto inline-flex items-center gap-0.5 font-medium text-primary underline-offset-4 hover:underline'
+                className='m-tap ml-auto inline-flex items-center gap-0.5 font-medium text-primary underline-offset-4 hover:underline'
               >
                 分组池策略
                 <ArrowUpRight className='size-3.5' aria-hidden />
@@ -203,8 +197,9 @@ export function SystemPromptPage() {
                 routing.data?.compatibility as
                   Record<string, unknown> | undefined
               }
-              onChange={(next) => setDraft({ ...draft, compatibility: next })}
-              onProblemsChange={setPersonaProblems}
+              onChange={(next) =>
+                setDraft((prev) => ({ ...prev, compatibility: next }))
+              }
             />
           </div>
           <div
@@ -251,7 +246,7 @@ export function SystemPromptPage() {
       </div>
       {dirty ? (
         <SaveBar
-          blockedReason={blocked ? problems[0] : undefined}
+          blockedReason={googleProblem || undefined}
           saving={save.isPending}
           onSave={saveDraft}
           onDiscard={discard}

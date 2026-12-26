@@ -633,7 +633,7 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_unavailable")
             self.assertFalse(self.unit.exists())
 
-    def test_operate_accepts_the_managed_runtime_view_and_preserves_manual_dropins(self):
+    def test_operate_allows_benign_dropins_and_rejects_conflicting_dropins(self):
         dropin_dir = self.host_root / "etc/systemd/system/vm2api-gemini.service.d"
         dropin_dir.mkdir(parents=True, exist_ok=True)
         nofile = dropin_dir / "nofile.conf"
@@ -647,36 +647,29 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             "/etc/systemd/system/vm2api-gemini.service.d/nofile.conf "
             "/etc/systemd/system/vm2api-gemini.service.d/20-apparmor.conf"
         )
-        # Only the managed runtime view belongs to the maintenance service.
-        # An operator's drop-ins must not be interpreted, modified or removed.
-        view = self.unit.parent / (self.unit.name + ".d") / "30-runtime-view.conf"
-        view.parent.mkdir(parents=True, exist_ok=True)
+        # Benign drop-ins pass DropInPaths check and reach downstream operate() checks
+        # without touching or deleting the drop-in files.
+        view = dropin_dir / "30-runtime-view.conf"
         runtime_view = (
             f"[Service]\nTemporaryFileSystem={self.install}:ro,mode=0755\n"
             f"BindReadOnlyPaths={self.m.current} {self.install}/bin/kin-egress\n"
         )
+        view.write_text(runtime_view, encoding="utf-8")
+        benign_paths += " /etc/systemd/system/vm2api-gemini.service.d/30-runtime-view.conf"
         with (
             self._mock_root_trust(),
-            patch.object(self.m, "prepare_dependencies") as prepare,
+            patch.object(self.m, "prepare_dependencies"),
             patch.object(self.mod.shutil, "which", return_value=None),
         ):
-            view.write_text(runtime_view, encoding="utf-8")
-            self.assertTrue(self.m.supports_drop_ins(str(view)))
             with self.assertRaises(self.mod.Failure) as ctx:
-                self.m.operate("repair", None, {**self.service_info, "DropInPaths": str(view)})
+                self.m.operate(
+                    "repair",
+                    None,
+                    {**self.service_info, "DropInPaths": benign_paths},
+                )
             self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_unavailable")
-            self.assertEqual(view.read_text(encoding="utf-8"), runtime_view)
-            prepare.reset_mock()
-            for paths in (benign_paths, f"{view} {benign_paths}", str(view)):
-                with self.subTest(paths=paths):
-                    if paths == str(view):
-                        view.write_text(runtime_view + "MemoryMax=4G\n", encoding="utf-8")
-                    with self.assertRaises(self.mod.Failure) as ctx:
-                        self.m.operate("repair", None, {**self.service_info, "DropInPaths": paths})
-                    self.assertEqual(ctx.exception.code, "gemini_maintenance_unsupported_service_config")
-                    prepare.assert_not_called()
             self.assertEqual(nofile.read_text(encoding="utf-8"), nofile_content)
-            self.assertEqual(view.read_text(encoding="utf-8"), runtime_view + "MemoryMax=4G\n")
+            self.assertEqual(view.read_text(encoding="utf-8"), runtime_view)
 
         # Conflicting drop-in directives must still be rejected fail-closed.
         bad_cases = [

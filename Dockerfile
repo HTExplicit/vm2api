@@ -1,4 +1,4 @@
-# Control plane. Only source is in git: the console, kin-scheduler and kin-gateway build here;
+# Control plane. Only source is in git: the console, kin-gateway and kin-proxy build here;
 # the slot payloads come from deploy/payload.json. Node is used to build, never at runtime.
 # Multi-arch OCI index digest (linux/amd64 + linux/arm64), verified against Docker Hub.
 ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
@@ -13,11 +13,6 @@ COPY web/ ./
 COPY config/capacity-defaults.json /src/config/capacity-defaults.json
 RUN pnpm build && node scripts/compress-dist.mjs
 
-FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS egress
-WORKDIR /src
-COPY worker/ ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-egress ./cmd/kin-egress
-
 FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
 RUN apt-get update \
   && apt-get install -y --no-install-recommends musl-tools \
@@ -30,13 +25,12 @@ COPY config/capacity-defaults.json ./config/capacity-defaults.json
 COPY config/claude-code-spec.json ./config/claude-code-spec.json
 COPY migrations/ ./migrations/
 COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json
-RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
+RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
      RUSTUP_TOOLCHAIN="${RUST_VERSION}" \
      cargo build --release --locked --target x86_64-unknown-linux-musl --bin kin-proxy \
   && mkdir -p /out \
-  && cp target/release/kin-scheduler /out/kin-scheduler \
   && cp target/release/kin-gateway /out/kin-gateway \
   && cp target/x86_64-unknown-linux-musl/release/kin-proxy /out/kin-proxy
 
@@ -47,9 +41,20 @@ COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
 COPY scripts/lib/crag-package.mjs scripts/lib/crag-package.mjs
 RUN node scripts/fetch-payload.mjs --dest /payload --skip-os --crag-arch all
 
+# Only the amd64 control image ships this patched wrap CLI. Keep the fetched
+# release intact for manifest verification and the independent ARM64 build.
+FROM --platform=linux/amd64 node:24-bookworm AS wrap-reader
+WORKDIR /build
+ADD --checksum=sha256:402162aad30af47e60dbd767fb2e64ca394ace9727ba1f40283641f1d1b91657 https://github.com/upx/upx/releases/download/v5.2.1/upx-5.2.1-amd64_linux.tar.xz upx.tar.xz
+RUN tar -xJf upx.tar.xz --strip-components=1 upx-5.2.1-amd64_linux/upx
+COPY deploy/patch-wrap-reader.mjs deploy/read-ndjson.js ./
+COPY --from=payload /payload/share/wrap-cli/ /wrap/
+RUN ./upx -d /wrap/cli-node && node patch-wrap-reader.mjs /wrap/cli-node \
+    && ./upx -5 /wrap/cli-node && ./upx -t /wrap/cli-node
+
 FROM ${RUNTIME_IMAGE}
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client tzdata \
+  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 python3-numpy postgresql-client tzdata \
     libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 \
     libdbus-1-3 libdrm2 libexpat1 libgbm1 libglib2.0-0 libnspr4 libnss3 \
     libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
@@ -66,17 +71,22 @@ RUN touch /opt/vm2api/config/.image-defaults
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
+COPY THIRD_PARTY_NOTICES.txt ./
 COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
 COPY docker/kin-kvm ./docker/kin-kvm
 COPY --from=web /src/web/dist ./web/dist
+# Offline Dubias scorer: must match the path in vm2-monitors `dubias_scorer.rs`.
+COPY tools/dubias/ web/vendor/dubias/bank.json web/vendor/dubias/detector.bin ./quality/
+RUN echo '{"model":"gpt-6.3-astra"}' | python3 -IB quality/worker.py | grep -q '"code":"ready"'
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
-COPY --from=egress /out/kin-egress /opt/vm2api/image-bin/kin-egress
-COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
+# The running wrap CLI uses the patched reader. Publish the exact supplier file.
+COPY --from=payload /payload/share/wrap-cli/cli-node /opt/vm2api/release-assets/cli-node
+COPY --from=payload /payload/dist/crag-v2-licensed-amd64.tar.gz /opt/vm2api/image-crag/crag-v2-licensed-amd64.tar.gz
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
-COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
+COPY --from=wrap-reader /wrap/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
 # No Node.js here. The shim maps the `node ...` calls of upgrade scripts already on operators'
 # hosts to kin-gateway; they `test -f` a helper before running it, so empty helpers stay too.
@@ -96,11 +106,9 @@ ENV HOST=0.0.0.0 \
     KIN_PROJECT_ROOT=/opt/vm2api \
     KIN_DATA_DIR=/opt/vm2api/data \
     KIN_KERNEL_BIN=/opt/vm2api/bin/kin-kernel \
-    KIN_WORKER_BIN=/opt/vm2api/bin/kin-worker \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
-    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler \
     KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]

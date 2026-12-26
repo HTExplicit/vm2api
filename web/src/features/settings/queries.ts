@@ -35,12 +35,7 @@ export type ReleaseStatus = {
   changelog: ChangelogEntry[]
   needs_wrap_cli_sync: boolean
   db_engine?: string
-  pg_migration_required?: boolean
-  pg_only_min_version?: string
-  sqlite_last_tag?: string
   upgrade_command: string
-  migrate_pg_command?: string
-  keep_sqlite_command?: string
   check_command: string
   repo: string
   source_error?: string | null
@@ -68,6 +63,14 @@ export function routingQueryOptions() {
     queryFn: () => api<Record<string, unknown>>('/api/panel/routing'),
   })
 }
+
+/** 显示账号上限和调度状态的查询，按前缀刷新。 */
+export const ACCOUNT_KEYS = [
+  ['panel', 'vms'],
+  ['panel', 'vm'],
+  ['panel', 'gemini-environments'],
+  ['panel', 'gemini-stats'],
+] as const
 
 export function updatePanelRouting(body: Record<string, unknown>) {
   return api<RoutingReceipt>('/api/panel/routing', {
@@ -236,7 +239,7 @@ export function runHealthProbe(
   })
 }
 
-/** `GET /api/panel/outbound-profile` → `src/lib/admin/outbound-profile.mjs`. */
+/** `GET /api/panel/outbound-profile` → `vm2-panel/src/handlers/proxies.rs`. */
 export type OutboundProfile = {
   preset: string
   cli_version: string
@@ -310,8 +313,6 @@ export function geminiDaemonStatusQueryOptions() {
 export type GeminiConfig = {
   ok?: boolean
   telemetry_enabled: boolean
-  default_platform?: string
-  fallback_geos?: string[]
 }
 
 export const GEMINI_CONFIG_KEY = ['panel', 'gemini', 'config'] as const

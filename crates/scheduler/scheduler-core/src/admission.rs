@@ -9,6 +9,7 @@ use crate::account_cap::AccountConcurrency;
 use crate::daily_gate::{
     DailySessionLedger, SessionGateLimits, next_day_reset_ms, timezone_offset_minutes,
 };
+use crate::daily_image_gate::DailyImageLedger;
 use crate::node_state::{
     BAN_PROBE_MIN_INTERVAL_MS, COLD_INSPECT_FLAGS, FLAG_HOST_MEM_PRESSURE, FLAG_INACTIVE_HOURS,
     FLAG_NEW_SESSIONS_BLOCKED, FLAG_SINK_RATE_LIMIT, HARD_UNAVAIL_FLAGS, NodeMetricsSnapshot,
@@ -1329,6 +1330,7 @@ pub fn classify_node_with_state(
     continuing_known_session: bool,
     continuing_own_session: bool,
     daily_ledger: Option<&DailySessionLedger>,
+    daily_image_ledger: Option<&DailyImageLedger>,
     accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> (NodeClassification, NodeMetricsSnapshot) {
@@ -1460,6 +1462,34 @@ pub fn classify_node_with_state(
         ));
         cls.live_reason = Some("missing_capability");
         return (cls, metrics);
+    }
+
+    // Before every cooldown: until the account's next day no recovery lets this node take the
+    // images, so it carries no recovery time to queue for and is never a probe candidate.
+    if let Some(req) = req_opt
+        && req.requested_image_count > 0
+        && !req.is_admin_diagnostic
+        && let Some(ledger) = daily_image_ledger
+    {
+        let quota_override = match st_opt {
+            Some(s) if s.quota_override_live_authoritative => s.quota_override_live.as_ref(),
+            _ => node.quota_override.as_ref(),
+        };
+        let limit = DailyImageLedger::resolve_limit(&snap.raw.codex_quota, node, quota_override);
+        if limit > 0 {
+            let used = ledger.effective_used(
+                &DailyImageLedger::account_key(node),
+                snap.daily_reset_timezone(),
+                now_ms,
+            );
+            if used.saturating_add(req.requested_image_count) > limit {
+                cls.restricted_band = 2;
+                cls.dispatchable_now = false;
+                cls.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                cls.exclude_detail = Some(format!("daily_image_limit={used}/{limit}"));
+                return (cls, metrics);
+            }
+        }
     }
 
     // R1/R2 transient ban (Timeout / Server5xx, 30s): Unavailable inside the window and while the
@@ -1650,7 +1680,10 @@ pub fn classify_node_with_state(
             cls.live_reason = Some("unschedulable");
             return (cls, metrics);
         }
-        if park_reason == Some("all_api_keys_cooling") {
+        if matches!(
+            park_reason,
+            Some("all_api_keys_cooling" | crate::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+        ) {
             cls.push_restrict(RestrictReason::RateLimited429);
         } else {
             cls.push_restrict(RestrictReason::QuotaGateReached);
@@ -1708,7 +1741,11 @@ pub fn classify_node_with_state(
                 cls.restricted_band = cls.restricted_band.max(2);
                 cls.dispatchable_now = false;
                 let hit5 = block5 && metrics.quota_util_5h_pct >= lim5;
-                let hit7 = block7 && metrics.quota_util_7d_pct >= lim7;
+                let spent = codex_week_spent(node, metrics.quota_util_7d_pct);
+                let hit7 = spent || (block7 && metrics.quota_util_7d_pct >= lim7);
+                if spent {
+                    cls.push_restrict(RestrictReason::Quota7dExhausted);
+                }
                 if let Some(st) = st_opt {
                     if hit5 {
                         if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
@@ -1863,7 +1900,9 @@ pub fn classify_node_with_state(
                 let mut earliest_mc: Option<u64> = None;
                 let mut any_overloaded = false;
                 for mc in st.model_cooldowns.values() {
-                    if mc.until_ms > now_ms {
+                    if mc.until_ms > now_ms
+                        && !crate::health::is_single_model_only_cooldown_reason(mc.reason.as_str())
+                    {
                         earliest_mc = Some(match earliest_mc {
                             Some(prev) => prev.min(mc.until_ms),
                             None => mc.until_ms,
@@ -1972,6 +2011,15 @@ pub fn classify_node_with_state(
     {
         cls.probe_eligible_until_ms = None;
     }
+    // Live status (including seat frames) needs the weekly reset, not the first short
+    // cooldown to expire. Request retries keep their normal earliest wakeup.
+    if req_opt.is_none()
+        && cls
+            .restrict_reasons
+            .contains(&RestrictReason::Quota7dExhausted)
+    {
+        cls.restriction_until_ms = st_opt.and_then(NodeMutable::effective_quota_7d_reset_at_ms);
+    }
     (cls, metrics)
 }
 
@@ -2000,6 +2048,7 @@ pub fn classify_node(
     continuing_known_session: bool,
     continuing_own_session: bool,
     daily_ledger: Option<&DailySessionLedger>,
+    daily_image_ledger: Option<&DailyImageLedger>,
     accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> (NodeClassification, NodeMetricsSnapshot) {
@@ -2009,7 +2058,8 @@ pub fn classify_node(
             node.node_type == NodeType::ClaudeVm && snap.raw.anthropic_quota.is_some();
         let needs_caps = !pool.required_runtime_capabilities.is_empty();
         let has_static_cold = (node.node_type == NodeType::CodexVm
-            && snap.raw.codex_quota.daily_session_limit > 0)
+            && (snap.raw.codex_quota.daily_session_limit > 0
+                || (req.requested_image_count > 0 && snap.raw.codex_quota.daily_image_limit > 0)))
             || req.api_key_scope.image_model_ids.is_some()
             || node.temp_unschedulable_until_ms.is_some()
             || node.quota_override.is_some()
@@ -2101,6 +2151,7 @@ pub fn classify_node(
                 continuing_known_session,
                 continuing_own_session,
                 daily_ledger,
+                daily_image_ledger,
                 accounts,
                 now_ms,
             )
@@ -2116,6 +2167,7 @@ pub fn classify_node(
             continuing_known_session,
             continuing_own_session,
             daily_ledger,
+            daily_image_ledger,
             accounts,
             now_ms,
         ),
@@ -2160,7 +2212,7 @@ pub fn filter_members_for<'a>(
 }
 
 /// Detailed Stage 0 filter returning `(admitted, excluded, earliest_restricted_until_ms)`.
-/// Uses `PoolCompiledIndex` pre-resolved `NodeRuntimeState` handles to avoid DashMap lookups on hot path.
+/// Uses the snapshot's pre-resolved `NodeRuntimeState` handles to avoid DashMap lookups on hot path.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_members_detailed<'a>(
     snap: &'a IndexedSnapshot,
@@ -2180,6 +2232,7 @@ pub fn filter_members_detailed<'a>(
         req,
         nodes,
         daily_ledger,
+        None,
         now_ms,
         continuing_node,
         own_continuing_node,
@@ -2239,6 +2292,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
     req: &AcquireRequest,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     daily_ledger: Option<&DailySessionLedger>,
+    daily_image_ledger: Option<&DailyImageLedger>,
     now_ms: u64,
     continuing_node: Option<&NodeKey>,
     own_continuing_node: Option<&NodeKey>,
@@ -2508,6 +2562,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             continuing_known_session,
             continuing_own_session,
             daily_ledger,
+            daily_image_ledger,
             accounts,
             now_ms,
         );
@@ -2549,7 +2604,18 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     transient_ban: cls.transient_ban,
                 });
             }
-            if let Some(cd_until) = cls.probe_eligible_until_ms {
+            // A kernel-local cooldown takes no probe, whatever else made the node eligible.
+            let probe_until = cls.probe_eligible_until_ms.filter(|_| {
+                !node_rt.as_ref().is_some_and(|rt| {
+                    let st = rt.inner.lock();
+                    st.temp_unschedulable_reason.as_deref()
+                        == Some(crate::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+                        && st
+                            .temp_unschedulable_until_ms
+                            .is_some_and(|until| until > now_ms)
+                })
+            });
+            if let Some(cd_until) = probe_until {
                 let short_recoverable = suppress_short_probe_window_ms > 0
                     && cd_until <= now_ms.saturating_add(suppress_short_probe_window_ms);
                 if !short_recoverable {
@@ -3103,6 +3169,11 @@ fn quota_soft_exhausted_at(
     quota_soft_exhausted_with_state(node, None, metrics, policy, now_ms)
 }
 
+/// Per-slot thresholds control early cutoffs. A spent plan still needs spendable credits.
+pub(crate) fn codex_week_spent(node: &BackendNodeConfig, used_pct: f32) -> bool {
+    node.node_type == NodeType::CodexVm && used_pct >= 100.0
+}
+
 fn quota_soft_exhausted_with_state(
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
@@ -3122,7 +3193,9 @@ fn quota_soft_exhausted_with_state(
         }
     }
     let (lim5, lim7, block5, block7) = effective_codex_limits(node, st, policy);
-    (block5 && metrics.quota_util_5h_pct >= lim5) || (block7 && metrics.quota_util_7d_pct >= lim7)
+    codex_week_spent(node, metrics.quota_util_7d_pct)
+        || (block5 && metrics.quota_util_5h_pct >= lim5)
+        || (block7 && metrics.quota_util_7d_pct >= lim7)
 }
 
 fn temp_park_detail_live(until: Option<u64>, reason: Option<&str>, now_ms: u64) -> Option<String> {
@@ -3210,6 +3283,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         false,
         false,
         Some(daily_ledger),
+        None,
         accounts,
         now_ms,
     );
@@ -3368,6 +3442,7 @@ mod fable_7d_gate_tests {
             false,
             None,
             None,
+            None,
             1_000,
         );
         assert!(
@@ -3388,6 +3463,7 @@ mod fable_7d_gate_tests {
             false,
             false,
             false,
+            None,
             None,
             None,
             1_000,
@@ -3427,6 +3503,7 @@ mod fable_7d_gate_tests {
             false,
             false,
             false,
+            None,
             None,
             None,
             1_000,
@@ -3630,6 +3707,7 @@ mod overload_reason_split_tests {
                 false,
                 false,
                 false,
+                None,
                 None,
                 None,
                 now_ms,
@@ -4196,6 +4274,7 @@ mod api_endpoint_protocol_tests {
             false,
             false,
             false,
+            None,
             None,
             None,
             now,

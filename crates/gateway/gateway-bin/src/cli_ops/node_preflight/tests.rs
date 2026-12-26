@@ -1,5 +1,5 @@
 use super::*;
-use crate::route_manifest::{OwnerConfig, RouteManifest, RouteOwnership};
+use crate::route_manifest::{OwnerConfig, RouteManifest};
 
 fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs
@@ -35,7 +35,7 @@ fn settings_that_ask_for_node_are_listed() {
     }
 }
 
-const RUST_DEFAULTS: [(&str, &str); 14] = [
+const RUST_DEFAULTS: [(&str, &str); 15] = [
     ("KIN_LEGACY_NODE", "0"),
     ("KIN_LEGACY_NODE", ""),
     ("KIN_GATEWAY_ENABLED", "1"),
@@ -49,6 +49,10 @@ const RUST_DEFAULTS: [(&str, &str); 14] = [
     ("KIN_RUST_DATAPLANE_MODE", " "),
     ("KIN_RUST_DATAPLANE_PLATFORMS", "all"),
     ("KIN_RUST_DATAPLANE_PLATFORMS", "anthropic,codex,gemini,api"),
+    (
+        "KIN_RUST_DATAPLANE_PLATFORMS",
+        " Claude, openai,google,direct ",
+    ),
     ("KIN_NODE_INTERNAL_PORT", "8788"),
 ];
 
@@ -82,24 +86,17 @@ fn every_environment_that_hosts_node_today_is_listed() {
         cases.push(vars(&[(&key, "node")]));
     }
     for env in cases {
-        let manifest = RouteManifest::embedded();
-        let owners = OwnerConfig::from_vars(&manifest, env.clone()).unwrap();
-        assert!(
-            RouteOwnership::new(manifest, owners).needs_node(),
-            "{env:?}"
-        );
         assert!(!node_settings(env.clone()).is_empty(), "{env:?}");
     }
 }
 
-/// The other direction: what passes never needs Node, so nothing is left to forward to it.
+/// The other direction: what passes the preflight is accepted by the ownership settings check.
 #[test]
-fn nothing_that_passes_needs_node() {
+fn what_passes_is_accepted_by_the_ownership_check() {
     for (key, value) in RUST_DEFAULTS {
         let manifest = RouteManifest::embedded();
-        let owners = OwnerConfig::from_vars(&manifest, vars(&[(key, value)])).unwrap();
         assert!(
-            !RouteOwnership::new(manifest, owners).needs_node(),
+            OwnerConfig::from_vars(&manifest, vars(&[(key, value)])).is_ok(),
             "{key}={value}"
         );
     }

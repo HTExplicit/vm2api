@@ -20,12 +20,14 @@ import {
   vmsListQueryOptions,
 } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { SiwcPanel } from '@/features/vm/siwc-panel'
 
-type CodexImportMode = 'oauth' | 'json'
+type CodexImportMode = 'oauth' | 'json' | 'siwc'
 
 const MODES: { id: CodexImportMode; label: string }[] = [
   { id: 'oauth', label: 'OAuth' },
   { id: 'json', label: '账号文件' },
+  { id: 'siwc', label: 'SIWC 独立登录' },
 ]
 
 type Link = {
@@ -108,7 +110,9 @@ export function CodexCredentialPanel({
   const perms = useVmPerms()
   const [browserOpen, setBrowserOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
-  const [mode, setMode] = useState<CodexImportMode>('oauth')
+  const [picked, setMode] = useState<CodexImportMode>('oauth')
+  // 一槽一号：已用 SIWC 上号的槽要先清除凭证，才能换别的方式。
+  const mode = vm.siwc ? 'siwc' : picked
   const [text, setText] = useState('')
   const [code, setCode] = useState('')
   const [link, setLink] = useState<Link>(EMPTY_LINK)
@@ -253,12 +257,18 @@ export function CodexCredentialPanel({
 
   return (
     <div className='space-y-3'>
-      <Hint>
-        对齐 Codex Desktop：OAuth 授权或账号文件（auth.json）。不要用 Claude
-        sessionKey、Setup Token 或 Console Key。一槽一号。
-      </Hint>
-      <Seg value={mode} onChange={setMode} disabled={busy} />
-      {perms.admin ? (
+      {vm.siwc ? (
+        <Hint>换用 OAuth 或账号文件前，请先清除凭证。</Hint>
+      ) : (
+        <>
+          <Hint>
+            对齐 Codex Desktop：OAuth 授权或账号文件（auth.json）。不要用 Claude
+            sessionKey、Setup Token 或 Console Key。一槽一号。
+          </Hint>
+          <Seg value={mode} onChange={setMode} disabled={busy} />
+        </>
+      )}
+      {perms.admin && mode !== 'siwc' ? (
         <div className='flex flex-wrap items-center gap-2'>
           <Button
             size='sm'
@@ -278,7 +288,9 @@ export function CodexCredentialPanel({
           </span>
         </div>
       ) : null}
-      {mode === 'oauth' ? (
+      {mode === 'siwc' ? (
+        <SiwcPanel vm={vm} onCommitted={onCommitted} />
+      ) : mode === 'oauth' ? (
         linkReady ? (
           <div className='space-y-2'>
             <div className='flex flex-wrap items-center gap-2'>
@@ -443,7 +455,7 @@ export function CodexCredentialPanel({
           </Button>
         </div>
       )}
-      {perms.admin && (vm.has_token || vm.codex_siwc) ? (
+      {perms.admin && !vm.siwc && (vm.has_token || vm.codex_siwc) ? (
         <CodexSiwcPanel
           key={vm.id}
           vm={vm}

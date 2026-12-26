@@ -17,7 +17,7 @@ WebSocket 握手鉴权不走 `Authorization`。面板先 `POST` 对应的 `shell
 
 终端和账号浏览器的 `location` 必须写在会设置 `Connection ""` 的 `location /` 或 `location /api/` **前面**。`Connection ""` 会剥掉 `Upgrade`，后面的 Node 收不到 101。
 
-只有 Node、没有前门时，`proxy_pass` 指 Node（Compose 默认 `:8787`）：
+`proxy_pass` 指向控制面网关 `kin-gateway`（Compose 默认 `:8787`）：
 
 ```nginx
 location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/browser/ws|gemini/environments/[^/]+/terminal/ws)$ {
@@ -31,25 +31,6 @@ location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/browser/ws|gem
     proxy_send_timeout 3600s;
 }
 ```
-
-网关前门（如 `kin-gateway`）在 `:8787`、托管 Node 在 `:8788` 时，前门不转发控制面内部升级链路，shell 必须直连 Node `:8788`，不要指 `:8787`：
-
-```nginx
-location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|vms/[^/]+/browser/ws|gemini/environments/[^/]+/terminal/ws)$ {
-    proxy_pass http://127.0.0.1:8788;
-    proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_buffering off;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-}
-```
-
-只写 `cluster/nodes` 时，集群终端正常，槽运维终端失败；缺少 `browser` 时，对应浏览器连接失败。表中路径都要覆盖。
 
 改完 `nginx -t`，然后 `systemctl reload nginx`。不要为此重启 `kin-gateway`。
 
@@ -67,10 +48,10 @@ curl -sk -D - -o /dev/null \
 
 | 状态行 | 含义 |
 |---|---|
-| `101 Switching Protocols` | nginx 已把 Upgrade 交给 Node |
-| `401`，`Connection: keep-alive`，正文 `missing_api_key` | 没进 WebSocket location，落到了普通 `/api/`。Go 前门或 Node 把它当成要登录的 HTTP 请求 |
-| `401`，且 location 已匹配 | ticket 空、过期或用过。向对应的票据接口重新发起 POST |
-| `502` / `504` | `proxy_pass` 指错端口，或 Node 没在听 |
+| `101 Switching Protocols` | nginx 已把 Upgrade 交给网关 |
+| `401`，`Connection: keep-alive`，正文 `missing_api_key` | 没进 shell location，落到了普通 `/api/`。网关把它当成要登录的 HTTP 请求 |
+| `401`，且 location 已匹配 | ticket 空、过期或用过。重新申请对应终端的 ticket |
+| `502` / `504` | `proxy_pass` 指错端口，或控制面没在听 |
 
 再确认实际生效的是哪一段：
 
@@ -92,7 +73,7 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://<域名>/
 grep -o 'assets/ws-terminal[^"]*' /var/www/kin-console/index.html
 ```
 
-这两个 200，但握手不是 101：只查 nginx location，不用重编 `web/dist`，也不用重启 Node。
+这两个 200，但握手不是 101：只查 nginx location，不用重编 `web/dist`，也不用重启控制面。
 
 ## 静态资源与 JSON 响应压缩（gzip / brotli）
 

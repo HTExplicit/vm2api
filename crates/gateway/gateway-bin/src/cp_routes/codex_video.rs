@@ -4,14 +4,15 @@
 //! gateway. Only `file_id` ownership is kept (see `CodexFileOwnershipRegistry`): confirming a
 //! file or calling a tool must come from the key that created it and runs on the same account.
 
+use super::codex_media::{MediaCall, MediaOperation, json_rpc_failure};
 use super::inference_extra::{
     check_codex_key_scope, collect_non_codex_vm_exclusions, header_trimmed,
     map_codex_feature_error, read_bounded_decompressed_body,
 };
 use crate::handover::InflightGuard;
 use crate::p2_routes::{
-    ActionAcquireSpec, action_timeouts_for_codex, build_action_acquire_request, codex_account_ref,
-    resolve_codex_env_generation, schedule_error_to_response,
+    ActionAcquireSpec, MediaBilling, action_timeouts_for_codex, build_action_acquire_request,
+    codex_account_ref, resolve_codex_env_generation, schedule_error_to_response,
 };
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
@@ -25,20 +26,26 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::{
     CODEX_CAP_VIDEO_FILES, CODEX_CAP_VIDEO_MCP, CodexFileLookupResult, CodexFileOwnership,
     CodexKernelFeatureError, CodexVideoFile, LeaseGuard, body_is_account_binding_changed,
 };
-use scheduler_proto::{ErrorClass, FailureReport, ModelFamily, NodeKey, ReleaseOutcome};
+use scheduler_proto::{
+    ErrorClass, ExcludeReason, FailureReport, ModelFamily, NodeKey, ReleaseOutcome, ScheduleError,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
+use vm2_core::routing::{CodexMedia, CodexMediaPrices};
 
 const FILES_PATH: &str = "/v1/openai/backend-api/files";
 const MCP_PATH: &str = "/v1/openai/backend-api/ps/mcp";
 const DEFAULT_MODEL: &str = "gpt-5.4";
+/// The only video tool that is charged.
+const VIDEO_VIEW: &str = "video_understanding.video_view";
 /// The kernel rejects larger operation bodies.
 const MAX_BODY_BYTES: usize = 128 * 1024;
 /// Tool results inline frames and audio as Base64; the kernel caps the upstream reply at 64 MiB.
@@ -80,6 +87,14 @@ fn reject(status: u16, code: &'static str, message: impl Into<String>) -> Respon
 
 fn invalid(message: &'static str) -> Response {
     reject(400, "invalid_request_error", message)
+}
+
+pub(super) fn video_disabled() -> Response {
+    reject(
+        403,
+        "codex_video_disabled",
+        "Codex video is disabled by the administrator",
+    )
 }
 
 /// Unknown, expired and foreign files share one answer so IDs cannot be probed.
@@ -132,7 +147,7 @@ fn tool_call_file(message: &Value) -> Result<(String, Option<String>), Response>
                 .ok_or_else(|| invalid("arguments.path.download_url is required"))?;
             (args["path"]["file_id"].as_str(), Some(url_hash(url)))
         }
-        Some("video_understanding.video_view") => (
+        Some(VIDEO_VIEW) => (
             args["source_ref"]
                 .as_str()
                 .and_then(|s| s.strip_prefix("sediment://")),
@@ -165,8 +180,9 @@ async fn handle_inner(
     route: CodexVideoRoute,
     req_id: CompactString,
     req: Request,
-    _inflight: InflightGuard,
+    inflight: InflightGuard,
 ) -> Result<Response, Response> {
+    let started_at = tokio::time::Instant::now();
     let dp = state.dataplane.as_ref().ok_or_else(|| {
         reject(
             503,
@@ -174,18 +190,16 @@ async fn handle_inner(
             "Rust unified dataplane is not initialized",
         )
     })?;
-    if !state.dataplane_platforms.codex {
-        return Err(reject(
-            503,
-            "codex_files_disabled",
-            "Codex video requires the Codex dataplane platform enabled",
-        ));
-    }
     let routing = dp
         .fleet_store
         .routing_for_vendor(dp.fleet_store.routing(), "openai");
     if routing.raw["codex"]["enabled"] == false {
         return Err(reject(400, "codex_disabled", "Codex routing is disabled"));
+    }
+    // Confirming only finishes an upload that was created while video was still on.
+    if !matches!(route, CodexVideoRoute::Confirm(_)) && !CodexMedia::of(&routing.raw["codex"]).video
+    {
+        return Err(video_disabled());
     }
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let deadline_ms = cfg.total_retry_deadline_ms.max(1);
@@ -210,7 +224,7 @@ async fn handle_inner(
             .map(|permit| (model, permit)),
         Err(resp) => Err(resp),
     };
-    let (default_model, _permit) = match admitted {
+    let (default_model, permit) = match admitted {
         Ok(v) => v,
         Err(resp) => {
             if let Some(rpm) = rpm {
@@ -233,8 +247,10 @@ async fn handle_inner(
 
     let mut session = None;
     let mut model = default_model;
-    let mut file: Option<(String, CodexFileOwnership, CodexVideoFile)> = None;
-    let (op, capability) = match &route {
+    let mut billing = MediaBilling::LogOnly;
+    // File this request works on, plus the hash of the `download_url` it presents.
+    let mut file = None;
+    let name = match &route {
         CodexVideoRoute::Create => {
             if let Some(m) = body["codex_model"].as_str() {
                 model = check_codex_key_scope(&api_key, Some(m), DEFAULT_MODEL)?;
@@ -252,49 +268,123 @@ async fn handle_inner(
                         .filter(|s| !s.is_empty())
                 })
                 .map(CompactString::from);
-            ("video_create", CODEX_CAP_VIDEO_FILES)
+            "files.create"
         }
         CodexVideoRoute::Confirm(id) => {
-            file = Some(owned_file(dp, &api_key, id).await?);
+            file = Some((id.clone(), None));
             body = json!({"file_id": id, "confirm": body});
-            ("video_confirm", CODEX_CAP_VIDEO_FILES)
+            "files.confirm"
         }
         CodexVideoRoute::Mcp => {
             if let Some(resp) = mcp_control_reply(&body) {
                 return Ok(resp);
             }
-            if body["method"] == "tools/call" {
-                let (id, hash) = tool_call_file(&body)?;
-                let owned = owned_file(dp, &api_key, &id).await?;
-                let known = &owned.2.download_hash;
-                if known.is_none() || hash.is_some_and(|h| Some(&h) != known.as_ref()) {
-                    return Err(unavailable());
+            let name = match body["method"].as_str() {
+                Some("tools/call") => {
+                    file = Some(tool_call_file(&body)?);
+                    if body["params"]["name"] == VIDEO_VIEW {
+                        billing = MediaBilling::PerCall {
+                            key: "video_view",
+                            price: CodexMediaPrices::of(&routing.raw["codex"]).video_view,
+                        };
+                        VIDEO_VIEW
+                    } else {
+                        "video_understanding.get_metadata"
+                    }
                 }
-                file = Some(owned);
+                Some("initialize") => "video_understanding.initialize",
+                Some("tools/list") => "video_understanding.tools_list",
+                _ => "video_understanding.other",
+            };
+            if let Some(scope) =
+                CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str())
+                && let Some(meta) = body.pointer_mut("/params/_meta")
+            {
+                scope.metadata(meta);
             }
-            ("video_mcp", CODEX_CAP_VIDEO_MCP)
+            name
         }
     };
-    if let Some((_, _, video)) = &file {
-        model = check_codex_key_scope(&api_key, Some(video.model.as_str()), DEFAULT_MODEL)?;
-    }
 
-    let done = dispatch(
+    let operation = MediaOperation {
+        protocol: "openai.video",
+        via: "codex-video",
+        name: name.to_owned(),
+        billing,
+    };
+    let call = MediaCall::new(
         dp,
-        &api_key,
-        &parts.headers,
-        &req_id,
-        Operation {
-            op,
-            capability,
-            model: &model,
-            body: &body,
-            owner: file.as_ref().map(|(_, owner, _)| owner),
-            session,
-        },
-        deadline,
-    )
-    .await?;
+        api_key,
+        (&parts.method, &parts.uri, &parts.headers),
+        req_id,
+        operation,
+        (started_at, deadline),
+        (Some(permit), inflight),
+    );
+    let handover = Arc::clone(&state.handover);
+    let resp = call
+        .run(move |call| {
+            Box::pin(async move {
+                let file = match file {
+                    Some((id, hash)) => {
+                        Some(usable_file(&call.dp, &call.api_key, &route, id, hash).await?)
+                    }
+                    None => None,
+                };
+                if let Some((_, _, video)) = &file {
+                    model =
+                        check_codex_key_scope(&call.api_key, Some(&video.model), DEFAULT_MODEL)?;
+                }
+                call.reserve(&handover, rpm).await?;
+                serve(call, route, &body, model, session, file).await
+            })
+        })
+        .await;
+    Ok(resp)
+}
+
+type OwnedFile = (String, CodexFileOwnership, CodexVideoFile);
+
+/// A tool only takes a confirmed file, presented with the `download_url` it was confirmed with.
+async fn usable_file(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    route: &CodexVideoRoute,
+    id: String,
+    hash: Option<String>,
+) -> Result<OwnedFile, Response> {
+    let owned = owned_file(dp, api_key, id).await?;
+    let known = &owned.2.download_hash;
+    if *route == CodexVideoRoute::Mcp
+        && (known.is_none() || hash.is_some_and(|h| Some(&h) != known.as_ref()))
+    {
+        return Err(unavailable());
+    }
+    Ok(owned)
+}
+
+async fn serve(
+    call: &mut MediaCall,
+    route: CodexVideoRoute,
+    body: &Value,
+    model: String,
+    session: Option<CompactString>,
+    file: Option<OwnedFile>,
+) -> Result<Response, Response> {
+    let (op, capability) = match route {
+        CodexVideoRoute::Create => ("video_create", CODEX_CAP_VIDEO_FILES),
+        CodexVideoRoute::Confirm(_) => ("video_confirm", CODEX_CAP_VIDEO_FILES),
+        CodexVideoRoute::Mcp => ("video_mcp", CODEX_CAP_VIDEO_MCP),
+    };
+    let operation = Operation {
+        op,
+        capability,
+        model: &model,
+        body,
+        owner: file.as_ref().map(|(_, owner, _)| owner),
+        session,
+    };
+    let done = dispatch(call, operation).await?;
 
     match route {
         CodexVideoRoute::Create => {
@@ -304,7 +394,7 @@ async fn handle_inner(
                 .filter(|id| valid_file_id(id))
                 .ok_or_else(bad_reply)?;
             let owner = CodexFileOwnership {
-                api_key_id: api_key.id.clone(),
+                api_key_id: call.api_key.id.clone(),
                 node_key: done.vm.node_key.clone(),
                 node_id: done.vm.vm_id.clone(),
                 account_ref: codex_account_ref(&done.vm).into(),
@@ -316,7 +406,7 @@ async fn handle_inner(
                     download_hash: None,
                 }),
             };
-            save(dp, id, owner).await?;
+            save(&call.dp, id, owner).await?;
         }
         CodexVideoRoute::Confirm(_) => {
             let value = parse_reply(&done.body)?;
@@ -326,10 +416,10 @@ async fn handle_inner(
                 let url = value["download_url"].as_str().ok_or_else(bad_reply)?;
                 video.download_hash = Some(url_hash(url));
                 owner.video = Some(video);
-                save(dp, &id, owner).await?;
+                save(&call.dp, &id, owner).await?;
             }
         }
-        CodexVideoRoute::Mcp => {}
+        CodexVideoRoute::Mcp => call.failure = json_rpc_failure(&done.body),
     }
     Ok((
         [(header::CONTENT_TYPE, "application/json")],
@@ -361,19 +451,19 @@ async fn save(dp: &GatewayDataPlane, id: &str, owner: CodexFileOwnership) -> Res
 async fn owned_file(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
-    id: &str,
-) -> Result<(String, CodexFileOwnership, CodexVideoFile), Response> {
+    id: String,
+) -> Result<OwnedFile, Response> {
     let found = dp
         .failover
         .codex_file_registry()
-        .lookup_checked(id, api_key.id.as_str())
+        .lookup_checked(&id, api_key.id.as_str())
         .await
         .map_err(|_| registry_unavailable())?;
     let CodexFileLookupResult::Owned(owner) = found else {
         return Err(unavailable());
     };
     let video = owner.video.clone().ok_or_else(unavailable)?;
-    Ok((id.to_owned(), owner, video))
+    Ok((id, owner, video))
 }
 
 struct Operation<'a> {
@@ -393,14 +483,9 @@ struct Done {
     binding_generation: u64,
 }
 
-async fn dispatch(
-    dp: &GatewayDataPlane,
-    api_key: &ApiKeyAuthRecord,
-    headers: &HeaderMap,
-    req_id: &CompactString,
-    operation: Operation<'_>,
-    deadline: tokio::time::Instant,
-) -> Result<Done, Response> {
+async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done, Response> {
+    let dp = &call.dp.clone();
+    let (req_id, deadline) = (&call.req_id.clone(), call.deadline);
     let (first_byte, idle, attempts) = action_timeouts_for_codex(dp);
     let mut excluded: Vec<NodeKey> = match operation.owner {
         Some(owner) => dp
@@ -428,8 +513,8 @@ async fn dispatch(
         }
         let acquire = build_action_acquire_request(
             dp,
-            api_key,
-            headers,
+            &call.api_key,
+            &call.headers,
             ActionAcquireSpec {
                 image_route: None,
                 request_id: req_id.clone(),
@@ -456,8 +541,19 @@ async fn dispatch(
             .await
         {
             Ok(acquired) => acquired,
-            // Prefer the upstream answer over "no more accounts".
-            Err(err) => return Err(last.unwrap_or_else(|| schedule_error_to_response(err))),
+            Err(err) => {
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    owner = operation.owner.map(|owner| owner.node_key.as_str()),
+                    error = %err,
+                    accounts = %refused_accounts(&err),
+                    "codex video got no account"
+                );
+                // Prefer the upstream answer over "no more accounts".
+                return Err(last.unwrap_or_else(|| schedule_error_to_response(err)));
+            }
         };
         let node = &acquired.selected_node;
         let guard = LeaseGuard::with_node(
@@ -480,9 +576,10 @@ async fn dispatch(
             guard.release_aborted(Some("video_file_unavailable".into()));
             return Err(unavailable());
         }
+        call.tried(&vm);
         let env_generation = resolve_codex_env_generation(dp, &vm).await;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let call = async {
+        let exchange = async {
             let (mut resp, binding) = dp
                 .failover
                 .codex_client()
@@ -510,7 +607,7 @@ async fn dispatch(
                 })?;
             Ok::<_, CodexKernelFeatureError>((resp.status, resp.headers, raw, binding))
         };
-        match tokio::time::timeout_at(deadline, call).await {
+        match tokio::time::timeout_at(deadline, exchange).await {
             // A reply that fills the limit was cut off there.
             Ok(Ok((status, _, body, _)))
                 if status.is_success() && body.len() >= MAX_RESPONSE_BYTES =>
@@ -529,6 +626,15 @@ async fn dispatch(
                 });
             }
             Ok(Ok((status, up_headers, body, _))) => {
+                // The upstream body may describe the account, so it stays out of the log too.
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    node = %node.node_key,
+                    status = status.as_u16(),
+                    "codex video rejected upstream"
+                );
                 // The slot was re-bound to another login, which does not hold this file.
                 if operation.owner.is_some()
                     && status == StatusCode::CONFLICT
@@ -562,14 +668,37 @@ async fn dispatch(
                 err @ (CodexKernelFeatureError::UnsupportedCapability { .. }
                 | CodexKernelFeatureError::InvalidRequest(_)),
             )) => {
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    node = %node.node_key,
+                    error = %err,
+                    "codex video not accepted by the kernel"
+                );
                 guard.release_aborted(Some("video_unsupported".into()));
                 return Err(map_codex_feature_error(err));
             }
             Ok(Err(err)) => {
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    node = %node.node_key,
+                    error = %err,
+                    "codex video kernel call failed"
+                );
                 guard.release_aborted(Some("video_transport_failed".into()));
                 last = Some(map_codex_feature_error(err));
             }
             Err(_) => {
+                tracing::warn!(
+                    request_id = %req_id,
+                    op = operation.op,
+                    attempt,
+                    node = %node.node_key,
+                    "codex video deadline exceeded"
+                );
                 guard.release_aborted(Some("video_deadline_exceeded".into()));
                 break;
             }
@@ -577,6 +706,37 @@ async fn dispatch(
         excluded.push(node.node_key.clone());
     }
     Err(last.unwrap_or_else(|| reject(504, "worker_timeout", "Codex video deadline exceeded")))
+}
+
+/// Why the accounts this operation could use were refused: full ones stay in `order`, the rest are
+/// in `excluded`. The nodes it ruled out itself (every other account, for an existing file) would
+/// bury the one that matters.
+fn refused_accounts(err: &ScheduleError) -> String {
+    let Some(explain) = err.explain() else {
+        return String::new();
+    };
+    let waited = explain.order.iter().map(|entry| {
+        format!(
+            "{}:in_flight={}/{},sessions={}/{},account={}/{}",
+            entry.node,
+            entry.in_flight,
+            entry.max_conc,
+            entry.active_sessions,
+            entry.max_sessions,
+            entry.account_in_flight,
+            entry.account_max_conc
+        )
+    });
+    let excluded = explain
+        .excluded
+        .iter()
+        .filter(|entry| entry.reason != ExcludeReason::ExplicitExclude)
+        .map(|entry| format!("{}:{:?}({})", entry.node, entry.reason, entry.detail));
+    waited
+        .chain(excluded)
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Upstream error bodies may describe the account, so only the status and retry hint pass through.
@@ -604,6 +764,45 @@ fn upstream_rejection(status: StatusCode, headers: &HeaderMap) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scheduler_proto::{DecisionExplain, ExcludedEntry, OrderEntry};
+
+    #[test]
+    fn refused_accounts_name_the_full_and_the_cooled_but_not_the_ruled_out() {
+        let excluded = |node: &str, reason, detail: &str| ExcludedEntry {
+            pool_id: "p".into(),
+            node: node.into(),
+            reason,
+            detail: detail.into(),
+            transient_ban: None,
+        };
+        let err = ScheduleError::PoolExhausted {
+            retry_after_sec: None,
+            explain: Box::new(DecisionExplain {
+                order: vec![OrderEntry {
+                    node: "full".into(),
+                    tier: 1,
+                    sub_weight: 10,
+                    sub_bucket: 0,
+                    in_flight: 4,
+                    max_conc: 4,
+                    account_in_flight: 0,
+                    account_max_conc: 0,
+                    active_sessions: 3,
+                    max_sessions: 5,
+                    sunk: false,
+                }],
+                excluded: vec![
+                    excluded("other", ExcludeReason::ExplicitExclude, "ruled out"),
+                    excluded("cooled", ExcludeReason::NodeCooldown, "10s left"),
+                ],
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            refused_accounts(&err),
+            "full:in_flight=4/4,sessions=3/5,account=0/0, cooled:NodeCooldown(10s left)"
+        );
+    }
 
     #[test]
     fn video_paths_accept_one_plain_file_segment() {

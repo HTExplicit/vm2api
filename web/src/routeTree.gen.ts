@@ -28,6 +28,7 @@ import { Route as AuthenticatedLifecyclesRouteImport } from './routes/_authentic
 import { Route as AuthenticatedLogsRouteImport } from './routes/_authenticated/logs'
 import { Route as AuthenticatedMachinesRouteImport } from './routes/_authenticated/machines'
 import { Route as AuthenticatedModelsRouteImport } from './routes/_authenticated/models'
+import { Route as AuthenticatedMoreRouteImport } from './routes/_authenticated/more'
 import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticated/overview'
 import { Route as AuthenticatedPelicanRouteImport } from './routes/_authenticated/pelican'
 import { Route as AuthenticatedPluginsRouteImport } from './routes/_authenticated/plugins'
@@ -36,6 +37,7 @@ import { Route as AuthenticatedRiskRouteImport } from './routes/_authenticated/r
 import { Route as AuthenticatedSpecsRouteImport } from './routes/_authenticated/specs'
 import { Route as AuthenticatedStatisticsRouteImport } from './routes/_authenticated/statistics'
 import { Route as AuthenticatedSystemRouteImport } from './routes/_authenticated/system'
+import { Route as AuthenticatedTodoRouteImport } from './routes/_authenticated/todo'
 import { Route as AuthenticatedUsersRouteImport } from './routes/_authenticated/users'
 import { Route as AuthenticatedWrapRouteImport } from './routes/_authenticated/wrap'
 import { Route as AuthenticatedPoolsIndexRouteImport } from './routes/_authenticated/pools/index'
@@ -140,6 +142,11 @@ const AuthenticatedModelsRoute = AuthenticatedModelsRouteImport.update({
   path: '/models',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedMoreRoute = AuthenticatedMoreRouteImport.update({
+  id: '/more',
+  path: '/more',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedOverviewRoute = AuthenticatedOverviewRouteImport.update({
   id: '/overview',
   path: '/overview',
@@ -178,6 +185,11 @@ const AuthenticatedStatisticsRoute = AuthenticatedStatisticsRouteImport.update({
 const AuthenticatedSystemRoute = AuthenticatedSystemRouteImport.update({
   id: '/system',
   path: '/system',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedTodoRoute = AuthenticatedTodoRouteImport.update({
+  id: '/todo',
+  path: '/todo',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedUsersRoute = AuthenticatedUsersRouteImport.update({
@@ -243,6 +255,7 @@ export interface FileRoutesByFullPath {
   '/logs': typeof AuthenticatedLogsRoute
   '/machines': typeof AuthenticatedMachinesRoute
   '/models': typeof AuthenticatedModelsRoute
+  '/more': typeof AuthenticatedMoreRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/pelican': typeof AuthenticatedPelicanRoute
   '/plugins': typeof AuthenticatedPluginsRoute
@@ -251,6 +264,7 @@ export interface FileRoutesByFullPath {
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
   '/system': typeof AuthenticatedSystemRoute
+  '/todo': typeof AuthenticatedTodoRoute
   '/users': typeof AuthenticatedUsersRoute
   '/wrap': typeof AuthenticatedWrapRoute
   '/pools/$poolId': typeof AuthenticatedPoolsPoolIdRoute
@@ -278,6 +292,7 @@ export interface FileRoutesByTo {
   '/logs': typeof AuthenticatedLogsRoute
   '/machines': typeof AuthenticatedMachinesRoute
   '/models': typeof AuthenticatedModelsRoute
+  '/more': typeof AuthenticatedMoreRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/pelican': typeof AuthenticatedPelicanRoute
   '/plugins': typeof AuthenticatedPluginsRoute
@@ -286,6 +301,7 @@ export interface FileRoutesByTo {
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
   '/system': typeof AuthenticatedSystemRoute
+  '/todo': typeof AuthenticatedTodoRoute
   '/users': typeof AuthenticatedUsersRoute
   '/wrap': typeof AuthenticatedWrapRoute
   '/': typeof AuthenticatedIndexRoute
@@ -316,6 +332,7 @@ export interface FileRoutesById {
   '/_authenticated/logs': typeof AuthenticatedLogsRoute
   '/_authenticated/machines': typeof AuthenticatedMachinesRoute
   '/_authenticated/models': typeof AuthenticatedModelsRoute
+  '/_authenticated/more': typeof AuthenticatedMoreRoute
   '/_authenticated/overview': typeof AuthenticatedOverviewRoute
   '/_authenticated/pelican': typeof AuthenticatedPelicanRoute
   '/_authenticated/plugins': typeof AuthenticatedPluginsRoute
@@ -324,6 +341,7 @@ export interface FileRoutesById {
   '/_authenticated/specs': typeof AuthenticatedSpecsRoute
   '/_authenticated/statistics': typeof AuthenticatedStatisticsRoute
   '/_authenticated/system': typeof AuthenticatedSystemRoute
+  '/_authenticated/todo': typeof AuthenticatedTodoRoute
   '/_authenticated/users': typeof AuthenticatedUsersRoute
   '/_authenticated/wrap': typeof AuthenticatedWrapRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
@@ -355,6 +373,7 @@ export interface FileRouteTypes {
     | '/logs'
     | '/machines'
     | '/models'
+    | '/more'
     | '/overview'
     | '/pelican'
     | '/plugins'
@@ -363,6 +382,7 @@ export interface FileRouteTypes {
     | '/specs'
     | '/statistics'
     | '/system'
+    | '/todo'
     | '/users'
     | '/wrap'
     | '/pools/$poolId'
@@ -390,6 +410,7 @@ export interface FileRouteTypes {
     | '/logs'
     | '/machines'
     | '/models'
+    | '/more'
     | '/overview'
     | '/pelican'
     | '/plugins'
@@ -398,6 +419,7 @@ export interface FileRouteTypes {
     | '/specs'
     | '/statistics'
     | '/system'
+    | '/todo'
     | '/users'
     | '/wrap'
     | '/'
@@ -427,6 +449,7 @@ export interface FileRouteTypes {
     | '/_authenticated/logs'
     | '/_authenticated/machines'
     | '/_authenticated/models'
+    | '/_authenticated/more'
     | '/_authenticated/overview'
     | '/_authenticated/pelican'
     | '/_authenticated/plugins'
@@ -435,6 +458,7 @@ export interface FileRouteTypes {
     | '/_authenticated/specs'
     | '/_authenticated/statistics'
     | '/_authenticated/system'
+    | '/_authenticated/todo'
     | '/_authenticated/users'
     | '/_authenticated/wrap'
     | '/_authenticated/'
@@ -589,6 +613,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedModelsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/more': {
+      id: '/_authenticated/more'
+      path: '/more'
+      fullPath: '/more'
+      preLoaderRoute: typeof AuthenticatedMoreRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/overview': {
       id: '/_authenticated/overview'
       path: '/overview'
@@ -643,6 +674,13 @@ declare module '@tanstack/react-router' {
       path: '/system'
       fullPath: '/system'
       preLoaderRoute: typeof AuthenticatedSystemRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/todo': {
+      id: '/_authenticated/todo'
+      path: '/todo'
+      fullPath: '/todo'
+      preLoaderRoute: typeof AuthenticatedTodoRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/users': {
@@ -718,6 +756,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedLogsRoute: typeof AuthenticatedLogsRoute
   AuthenticatedMachinesRoute: typeof AuthenticatedMachinesRoute
   AuthenticatedModelsRoute: typeof AuthenticatedModelsRoute
+  AuthenticatedMoreRoute: typeof AuthenticatedMoreRoute
   AuthenticatedOverviewRoute: typeof AuthenticatedOverviewRoute
   AuthenticatedPelicanRoute: typeof AuthenticatedPelicanRoute
   AuthenticatedPluginsRoute: typeof AuthenticatedPluginsRoute
@@ -726,6 +765,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedSpecsRoute: typeof AuthenticatedSpecsRoute
   AuthenticatedStatisticsRoute: typeof AuthenticatedStatisticsRoute
   AuthenticatedSystemRoute: typeof AuthenticatedSystemRoute
+  AuthenticatedTodoRoute: typeof AuthenticatedTodoRoute
   AuthenticatedUsersRoute: typeof AuthenticatedUsersRoute
   AuthenticatedWrapRoute: typeof AuthenticatedWrapRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
@@ -751,6 +791,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedLogsRoute: AuthenticatedLogsRoute,
   AuthenticatedMachinesRoute: AuthenticatedMachinesRoute,
   AuthenticatedModelsRoute: AuthenticatedModelsRoute,
+  AuthenticatedMoreRoute: AuthenticatedMoreRoute,
   AuthenticatedOverviewRoute: AuthenticatedOverviewRoute,
   AuthenticatedPelicanRoute: AuthenticatedPelicanRoute,
   AuthenticatedPluginsRoute: AuthenticatedPluginsRoute,
@@ -759,6 +800,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedSpecsRoute: AuthenticatedSpecsRoute,
   AuthenticatedStatisticsRoute: AuthenticatedStatisticsRoute,
   AuthenticatedSystemRoute: AuthenticatedSystemRoute,
+  AuthenticatedTodoRoute: AuthenticatedTodoRoute,
   AuthenticatedUsersRoute: AuthenticatedUsersRoute,
   AuthenticatedWrapRoute: AuthenticatedWrapRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,

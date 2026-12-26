@@ -613,7 +613,28 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       expect(editor).toContain('role="radiogroup" aria-label="调度优先级"')
-      expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      expect(editor).toMatch(
+        /<input[^>]*type="radio"[^>]*aria-checked="true"[^>]*value="8"[^>]*>8</
+      )
+      const limits = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmSchedulingEditor
+            vm={{
+              ...vm,
+              max_primary_sessions: 100,
+              max_primary_sessions_override: true,
+            }}
+          />
+        </QueryClientProvider>
+      )
+      if (platform === 'openai') {
+        const input = limits.match(/<input[^>]*aria-label="主会话上限"[^>]*>/)
+        expect(input?.[0]).toContain('max="256"')
+        expect(input?.[0]).toContain('value="100"')
+      } else {
+        expect(limits).toMatch(/<select[^>]*aria-label="主会话上限"/)
+        expect(limits).not.toContain('<option value="21">')
+      }
     }
   )
 
@@ -802,6 +823,32 @@ describe('VM account column kernel label', () => {
     expect(drawer).toContain('px-011f7746')
   })
 
+  it('shows a disabled Gemini slot without a proxy as unbound', () => {
+    const vm = geminiSlot({
+      ...unavailableGemini,
+      id: 'gemini-unbound',
+      name: 'Gemini unbound',
+      auth_state: 'disabled',
+      schedule_state: 'off',
+      operator_disabled: true,
+      auth_method: 'oauth',
+      runtime_ready: false,
+      billing_ready: false,
+      kernel_version: null,
+      created_at: null,
+      updated_at: null,
+      models: [],
+      account: null,
+      proxy_id: null,
+      proxy_ready: false,
+    })
+    expect(vm.proxy).toBeUndefined()
+    expect(vm.proxy_configured).toBe(false)
+    const exit = cellOf(html(<Table vms={[vm]} />), 'exit', vm.id)
+    expect(exit).toContain('未绑定')
+    expect(exit).not.toContain('直连')
+  })
+
   it('renders a Gemini slot proxy with the same chip as a normal slot', () => {
     const pool = [
       {
@@ -899,7 +946,7 @@ describe('VM account column kernel label', () => {
       name: 'Pending Gemini',
       proxy_id: 'px-011f7746',
       auth_state: 'authorized',
-      auth_method: 'api_key',
+      auth_method: 'oauth',
       runtime_ready: false,
       billing_ready: false,
       kernel_version: '0.3.0',
@@ -956,7 +1003,6 @@ describe('VM account column kernel label', () => {
 
     const table = html(<Table vms={vms} />)
     expect(table.match(/role="switch"/g)).toHaveLength(vms.length)
-    expect(table).toContain('按量计费')
     expect(table).not.toContain('无效凭证')
 
     const drawer = (vm: Vm) => textOf(html(<Drawer vm={vm} />))
@@ -966,7 +1012,7 @@ describe('VM account column kernel label', () => {
     expect(drawer(failed)).toContain('最近连通测试失败')
     expect(drawer(failed)).toContain('Google 403：地区不受支持或账号受限')
     for (const vm of vms) {
-      expect(drawer(vm)).toContain('已配置 API Key')
+      expect(drawer(vm)).toContain('已完成官方 Google 授权')
       expect(drawer(vm)).toContain('已发现 1 个模型')
     }
     expect(drawer(verified)).toContain('gemini-2.5-pro')
@@ -1200,11 +1246,13 @@ describe('VM list summary', () => {
         'inflight'
       )
     expect(cell({ inflight: 1, max_concurrency: 4 })).toMatch(
-      /title="当前执行中请求 1\/4">1</
+      /title="当前执行中请求 1\/4">1\/4</
     )
     expect(cell({ inflight: 0, max_concurrency: 1 })).toContain('请求 0/1')
     expect(cell({ inflight: 2 })).toContain('请求 2/不限')
-    expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(/请求 3\/2">3</)
+    expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(
+      /请求 3\/2">3\/2</
+    )
     expect(
       cell({
         inflight: 2,
@@ -1214,6 +1262,18 @@ describe('VM list summary', () => {
         sticky_overflow_limit: 'kernel_capacity',
       })
     ).toContain('请求 2/2；老会话可超出 0/3，本机内核放不下')
+    expect(
+      cell({
+        inflight: 5,
+        max_concurrency: 8,
+        effective_max_concurrency: 5,
+        sticky_overflow: 3,
+        sticky_overflow_usable: 0,
+        sticky_overflow_limit: 'kernel_not_reloaded',
+      })
+    ).toContain(
+      '请求 5/5；设置为 8，运行中的内核现在最多 5；老会话可超出 0/3，内核重载后生效'
+    )
     const google = geminiSlot({
       id: 'gem-1',
       name: 'gem-1',
@@ -1221,13 +1281,14 @@ describe('VM list summary', () => {
       auth_method: 'oauth',
       models: [],
       inflight: 2,
-      max_concurrency: 2,
+      max_concurrency: 4,
+      effective_max_concurrency: 2,
       sticky_overflow: 1,
       sticky_overflow_usable: 0,
       sticky_overflow_limit: 'kernel_not_reloaded',
     } as unknown as Parameters<typeof geminiSlot>[0])
     expect(html(<Table vms={[google]} />)).toContain(
-      '老会话可超出 0/1，宿主未更新或上限未应用'
+      '请求 2/2；设置为 4，运行中的内核现在最多 2；老会话可超出 0/1，宿主未更新或上限未应用'
     )
   })
 })
@@ -1543,6 +1604,9 @@ describe('Gemini VM page full UI alignment', () => {
       expect(view).not.toMatch(/剩余 \d+%/)
       expect(view).not.toContain('class="ve-tr"')
     }
+    expect(html(<Drawer vm={apiKeySlot} />)).toContain(
+      'API Key（已停用，请改用 API 渠道）'
+    )
   })
 
   it('renders Gemini scheduling switch, priority badge, restriction, paused, and owner states', () => {
@@ -1871,6 +1935,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     )
     expect(apiKey).toContain('API Key')
     expect(apiKey).toContain('>按量计费<')
+    expect(apiKey).toContain('已停用，请改用 API 渠道')
     expect(apiKey).not.toContain('遥测')
     expect(apiKey).not.toContain('不适用')
 
@@ -3695,6 +3760,14 @@ describe('状态、额度与占位', () => {
     expect(cellOf(table, 'inflight', 'vm-cx-occ-2')).toContain(
       '当前执行中请求 3/4'
     )
+
+    expect(
+      html(
+        <VmSchedulingBlock
+          vm={{ ...cappedCodex, effective_max_concurrency: 3 }}
+        />
+      )
+    ).toContain('>1/3<')
 
     const schedHtml = html(<VmSchedulingBlock vm={cappedCodex} />)
     expect(schedHtml).toContain('会话占用')

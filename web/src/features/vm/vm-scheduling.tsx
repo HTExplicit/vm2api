@@ -13,6 +13,9 @@ import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import {
+  requestLimit,
+  requestLimitNote,
+  seatStateLabel,
   seatTitle,
   sessionBreakdown,
   vmSessionOccupancy,
@@ -36,6 +39,7 @@ import { WeightTierBadge } from '@/features/pools/pool-badges'
 import {
   DAILY_SESSION_LIMIT_MAX,
   DAILY_SESSION_STEPS,
+  sessionLimitMax,
 } from '@/features/settings/quota-values'
 import {
   ChipGroup,
@@ -52,6 +56,7 @@ import {
   withCurrent,
 } from '@/features/vm/scheduling-steps'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { VmPoolMembershipEditor } from '@/features/vm/vm-pool-membership'
 import {
   DAY_LABELS,
   DAY_PRESET_DAYS,
@@ -95,11 +100,7 @@ function SeatSessionList({ sessions }: { sessions: Vm['seat_sessions'] }) {
           #{Number(seat.index)}{' '}
           {shortSession(String(seat.session_id || '')) || '—'}
           <span className='ms-1 font-sans'>
-            {seat.state === 'active'
-              ? '在线'
-              : seat.state === 'held'
-                ? '保留中'
-                : '占用'}
+            {seatStateLabel(seat.state)}
             {Number(seat.inflight) > 1 ? ` ×${seat.inflight}` : ''}
             {!seat.parent_session_id &&
             (seat.subagents_max != null ||
@@ -164,7 +165,7 @@ export function VmSchedulingBlock({
   const codex = isCodexVm(vm)
   const inherited = vm.scheduling_inherited
   const inf = conc?.inf ?? (Number(vm.inflight) || 0)
-  const concMax = conc?.max ?? Number(vm.max_concurrency ?? 0)
+  const concMax = conc?.max ?? requestLimit(vm)
   const rpmMax = rpm?.max ?? Number(vm.max_rpm ?? 0)
   const rpmNow = rpm?.n ?? (Number(vm.rpm) || 0)
   const occ = vmSessionOccupancy(vm)
@@ -178,6 +179,7 @@ export function VmSchedulingBlock({
     : vm.quota_policy
   const quotaOverride = vm.quota_override || {}
   const level = Number(vm.schedule_level)
+  const hasLevel = Number.isInteger(level) && level >= 1 && level <= 10
   const canEdit = useVmPerms().admin
   const qc = useQueryClient()
 
@@ -284,11 +286,14 @@ export function VmSchedulingBlock({
           label='同时请求数'
           value={`${inf}/${concMax || '不限'}`}
           own={vm.concurrency_override}
-          title={
+          title={[
             vm.concurrency_override
               ? `已自定义，套餐默认值 ${inherited?.max_concurrency ?? '—'}`
-              : '跟随套餐默认值'
-          }
+              : '跟随套餐默认值',
+            requestLimitNote(vm),
+          ]
+            .filter(Boolean)
+            .join('；')}
         />
         <Tile
           label='每分钟请求数'
@@ -456,21 +461,23 @@ export function VmSchedulingBlock({
               )
             })}
       </div>
-      {Number.isInteger(level) && level >= 1 && level <= 10 ? (
+      {hasLevel || vm.pools?.length || canEdit ? (
         <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
-          <div className='flex flex-wrap items-center gap-1.5'>
-            <span className='text-muted-foreground'>权重模式</span>
-            <WeightTierBadge
-              tier={level}
-              mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
-            />
+          {hasLevel ? (
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <span className='text-muted-foreground'>权重模式</span>
+              <WeightTierBadge
+                tier={level}
+                mode={vm.schedule_level_mode === 'manual' ? 'manual' : 'auto'}
+              />
+            </div>
+          ) : (
+            <span className='text-muted-foreground'>所属分组池</span>
+          )}
+          <div className='flex flex-wrap items-center gap-2'>
+            <NodePoolBadges pools={vm.pools} maxVisible={3} />
+            {canEdit ? <VmPoolMembershipEditor key={vm.id} vm={vm} /> : null}
           </div>
-          <NodePoolBadges pools={vm.pools} maxVisible={3} />
-        </div>
-      ) : vm.pools?.length ? (
-        <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px]'>
-          <span className='text-muted-foreground'>所属分组池</span>
-          <NodePoolBadges pools={vm.pools} maxVisible={3} />
         </div>
       ) : null}
     </div>
@@ -529,6 +536,8 @@ function KnobRow({
 export function VmSchedulingEditor({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
   const [open, setOpen] = useState(false)
+  // 打开时的设置。保存只提交相对它改过的项，开着期间别处的改动不会被写回旧值。
+  const [base, setBase] = useState(vm)
   const [draft, setDraft] = useState(() => draftOf(vm))
   const codex = isCodexVm(vm)
   const inherited = vm.scheduling_inherited
@@ -566,7 +575,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
       toast.error('至少保留一个工作日')
       return
     }
-    const body = patchOf(vm, draft)
+    const body = patchOf(base, draft)
     if (!Object.keys(body).length) {
       setOpen(false)
       return
@@ -607,6 +616,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
         size='sm'
         className='h-7 shrink-0 cursor-pointer gap-1 px-2.5 text-xs shadow-sm'
         onClick={() => {
+          setBase(vm)
           setDraft(draftOf(vm))
           setOpen(true)
         }}
@@ -676,6 +686,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 <FamilyLimitSelect
                   label='主会话上限'
                   min={1}
+                  max={sessionLimitMax(codex)}
                   value={draft.primary.value}
                   onChange={(value) =>
                     value != null &&
@@ -708,6 +719,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 <FamilyLimitSelect
                   label='每个主会话的子代理上限'
                   min={0}
+                  max={sessionLimitMax(codex)}
                   value={draft.subagents.value}
                   onChange={(value) =>
                     value != null &&
@@ -724,7 +736,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 desc={
                   codex
                     ? '同时在飞的 OpenAI 请求数；执行满时按账号池等待或借执行，保留会话绑定。'
-                    : '同一时刻在飞的请求数；满了在本 VM 排队，不切号。'
+                    : '同时执行的请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。内核只开「会话占位上限 + 老会话可超出」个槽，设得更高不会生效。'
                 }
                 inheritedText={
                   inherited ? String(inherited.max_concurrency || '不限') : '—'
@@ -782,7 +794,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               ) : null}
               <KnobRow
                 label='每分钟请求数上限'
-                desc='每分钟请求数；满了排队等窗口，不切号。'
+                desc='每分钟请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。'
                 inheritedText={
                   inherited ? String(inherited.max_rpm || '不限') : '—'
                 }
@@ -965,7 +977,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                           })
                         }
                         className={cn(
-                          'h-7 min-w-8 cursor-pointer rounded-md border px-2 text-xs transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+                          'h-7 min-w-8 cursor-pointer rounded-md border px-2 text-xs transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 max-md:min-w-11',
                           on
                             ? 'border-primary bg-primary text-primary-foreground'
                             : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'

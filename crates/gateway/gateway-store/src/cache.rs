@@ -20,6 +20,7 @@ mod codex_files;
 mod listeners;
 mod redis_slot;
 mod state;
+mod translations;
 mod turn_lease;
 pub use listeners::{
     RedisUsageLogsEvent, spawn_pg_notify_listener, spawn_redis_invalidation_subscriber,
@@ -31,6 +32,42 @@ use state::{
     PendingKeyInvalidationSet,
 };
 pub use turn_lease::TurnLeaseOp;
+
+/// Race a single write with positive, nonce-specific evidence. The caller's
+/// timeout surrounds both futures. A miss never authorizes a second write.
+pub async fn confirm_redis_write<T>(
+    budget: Duration,
+    write: impl Future<Output = redis::RedisResult<T>>,
+    check: impl Future<Output = redis::RedisResult<Option<T>>>,
+) -> redis::RedisResult<(T, bool)> {
+    let mut write = std::pin::pin!(write);
+    let mut check = std::pin::pin!(check);
+    let first = tokio::select! {
+        biased;
+        result = &mut write => Some(result),
+        _ = tokio::time::sleep(budget / 2) => None,
+    };
+    let result = match first {
+        Some(result) => result,
+        None => tokio::select! {
+            biased;
+            result = &mut write => result,
+            proof = &mut check => {
+                return match proof {
+                    Ok(Some(v)) => Ok((v, true)),
+                    _ => write.await.map(|v| (v, false)),
+                };
+            }
+        },
+    };
+    match result {
+        Ok(value) => Ok((value, false)),
+        Err(error) => match check.await {
+            Ok(Some(value)) => Ok((value, true)),
+            _ => Err(error),
+        },
+    }
+}
 
 /// One sequenced entry persisted in `{key_prefix}usage_logs:journal` for provable cross-instance
 /// continuity and gap detection.
@@ -662,67 +699,6 @@ return seq
         .await
     }
 
-    /// Read the active `{prefix}live:recent` ZSET window (`min_score_ms..=+inf`, up to `limit`
-    /// items sorted stably by `(score ASC, member ASC)`) and batch-`MGET` their
-    /// `{prefix}live:recent:req:{id}` payloads.
-    ///
-    /// Returns `None` when cache Redis is unavailable or any Redis call fails so the caller can
-    /// distinguish an empty window from a Redis outage.
-    pub async fn read_live_recent_window(
-        &self,
-        min_score_ms: i64,
-        limit: usize,
-    ) -> Option<Vec<(String, i64, Option<String>)>> {
-        let mut conn = self.redis_connection()?;
-        let cap = limit.clamp(1, 5_000) as isize;
-        let zset_key = self.redis_key(crate::observability::LIVE_RECENT_ZSET_KEY);
-        let pairs: Vec<(String, f64)> = self
-            .redis_op(async {
-                redis::cmd("ZRANGEBYSCORE")
-                    .arg(&zset_key)
-                    .arg(min_score_ms)
-                    .arg("+inf")
-                    .arg("WITHSCORES")
-                    .arg("LIMIT")
-                    .arg(0isize)
-                    .arg(cap)
-                    .query_async(&mut conn)
-                    .await
-            })
-            .await?;
-        if pairs.is_empty() {
-            return Some(Vec::new());
-        }
-        let mut payloads: Vec<Option<String>> = Vec::with_capacity(pairs.len());
-        for chunk in pairs.chunks(128) {
-            let keys: Vec<String> = chunk
-                .iter()
-                .map(|(id, _)| {
-                    self.redis_key(&format!(
-                        "{}{}",
-                        crate::observability::LIVE_RECENT_REQ_PREFIX,
-                        id
-                    ))
-                })
-                .collect();
-            let batch: Vec<Option<String>> = self
-                .redis_op(async { redis::cmd("MGET").arg(&keys).query_async(&mut conn).await })
-                .await?;
-            if batch.len() == chunk.len() {
-                payloads.extend(batch);
-            } else {
-                payloads.extend(std::iter::repeat_n(None, chunk.len()));
-            }
-        }
-        Some(
-            pairs
-                .into_iter()
-                .zip(payloads)
-                .map(|((id, score), payload)| (id, score as i64, payload))
-                .collect(),
-        )
-    }
-
     /// Batch-`MGET` `{prefix}live:recent:req:{id}` for specific request IDs.
     pub async fn mget_live_recent_entries(
         &self,
@@ -795,18 +771,6 @@ return seq
             slot.is_configured()
         } else {
             self.cache_slot.is_configured()
-        }
-    }
-
-    pub fn is_redis_raw_connected(&self) -> bool {
-        self.cache_slot.is_raw_connected()
-    }
-
-    pub fn is_state_redis_raw_connected(&self) -> bool {
-        if let Some(slot) = self.separate_state_slot() {
-            slot.is_raw_connected()
-        } else {
-            self.cache_slot.is_raw_connected()
         }
     }
 
@@ -943,16 +907,8 @@ return seq
         self.cache_slot.hit_count()
     }
 
-    pub fn l2_miss_count(&self) -> u64 {
-        self.cache_slot.miss_count()
-    }
-
     pub fn l2_error_count(&self) -> u64 {
         self.cache_slot.error_count()
-    }
-
-    pub fn l2_circuit_trip_count(&self) -> u64 {
-        self.cache_slot.circuit_trip_count()
     }
 
     pub fn state_l2_error_count(&self) -> u64 {
@@ -969,22 +925,6 @@ return seq
 
     pub fn record_l2_miss(&self) {
         self.cache_slot.record_miss();
-    }
-
-    pub fn record_state_l2_hit(&self) {
-        if let Some(slot) = self.separate_state_slot() {
-            slot.record_hit();
-        } else {
-            self.cache_slot.record_hit();
-        }
-    }
-
-    pub fn record_state_l2_miss(&self) {
-        if let Some(slot) = self.separate_state_slot() {
-            slot.record_miss();
-        } else {
-            self.cache_slot.record_miss();
-        }
     }
 
     /// Snapshot live L1 + dual-Redis L2 cache metrics aligned with Node's
