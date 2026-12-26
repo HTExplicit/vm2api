@@ -25,6 +25,13 @@ type Binding = [u8; 32];
 // outbound session field. None of those fields identifies the client socket.
 pub struct WsConnection(Uuid);
 
+// Request-local intent must not leak to a queued turn or an in-flight
+// completion on the same connection. Never trust a client-supplied header.
+pub(crate) struct WsTurn {
+    pub(crate) connection: std::sync::Arc<WsConnection>,
+    pub(crate) local_compaction: bool,
+}
+
 impl Default for WsConnection {
     fn default() -> Self {
         Self(Uuid::new_v4())
@@ -425,7 +432,14 @@ fn inline_history(body: &mut Value) {
     }
 }
 
-fn frame(v: &mut Value, live: Option<&Live>) -> Result<(Prefix, Option<Vec<Value>>)> {
+fn frame(
+    v: &mut Value,
+    live: Option<&Live>,
+    turn: Option<&WsTurn>,
+) -> Result<(Prefix, Option<Vec<Value>>)> {
+    // Even an exact prefix match cannot anchor a new window to the old one.
+    // Keep the checked-out socket and start its history hash from scratch.
+    let live = live.filter(|_| !turn.is_some_and(|t| t.local_compaction));
     let previous = v["previous_response_id"].as_str().filter(|s| !s.is_empty());
     let incremental = previous.is_some();
     let mut prefix = if let Some(id) = previous {
@@ -769,7 +783,7 @@ pub(crate) async fn dispatch(
     vm: &VmRuntimeRecord,
     env: &mut CodexKernelEnvelope,
     scope: &str,
-    connection: Option<&std::sync::Arc<WsConnection>>,
+    turn: Option<&WsTurn>,
     expected: Option<&crate::codex_uds::PersistentProfile>,
     forced_tier: Option<&mut crate::unified::key_speed::Tier>,
     first: Duration,
@@ -803,6 +817,7 @@ pub(crate) async fn dispatch(
         .to_string(),
     )
     .into();
+    let connection = turn.map(|t| &t.connection);
     let key = PoolKey::new(connection.map(AsRef::as_ref), auth_key);
     let wanted = body["previous_response_id"]
         .as_str()
@@ -911,7 +926,7 @@ pub(crate) async fn dispatch(
             body: http_body(res, idle, mapping),
         });
     }
-    let (mut history, omitted) = frame(&mut body, live.as_ref())?;
+    let (mut history, omitted) = frame(&mut body, live.as_ref(), turn)?;
     let mode = if omitted.is_some() {
         "verified_prefix"
     } else if has_parent {
@@ -1131,7 +1146,7 @@ mod tests {
         for (key, id) in [(b, "resp_b"), (a, "resp_a"), (http, "resp_http")] {
             let parent = take_live(key, binding, Some(id)).unwrap().unwrap();
             let mut delta = json!({"previous_response_id":id, "input":[{"type":"message"}]});
-            assert_eq!(frame(&mut delta, Some(&parent)).unwrap().0.len, 1);
+            assert_eq!(frame(&mut delta, Some(&parent), None).unwrap().0.len, 1);
             assert!(take_live(key, binding, Some(id)).is_err());
         }
     }
@@ -1247,7 +1262,7 @@ mod tests {
         parent.history.push(&first);
         parent.history.push(&call);
         let mut body = json!({"input":[first,call,result],"store":false});
-        let (_, prefix) = frame(&mut body, Some(&parent)).unwrap();
+        let (_, prefix) = frame(&mut body, Some(&parent), None).unwrap();
         assert_eq!(body["input"], json!([result]));
         assert_eq!(body["previous_response_id"], "raw_parent");
         let full = restore_full(body, prefix.unwrap()).unwrap();
@@ -1256,10 +1271,15 @@ mod tests {
         assert_eq!(full["input"][1]["call_id"], "call_1");
         assert_eq!(full["input"][2], result);
         let mut raw = json!({"input":[result],"previous_response_id":"resp_raw_parent"});
-        assert!(frame(&mut raw, Some(&parent)).unwrap().1.is_none());
+        assert!(frame(&mut raw, Some(&parent), None).unwrap().1.is_none());
         assert_eq!(raw["previous_response_id"], "raw_parent");
         let mut compact = json!({"input":[first,call,{"type":"compaction_trigger"}]});
-        assert!(frame(&mut compact, Some(&parent)).unwrap().1.is_none());
+        assert!(
+            frame(&mut compact, Some(&parent), None)
+                .unwrap()
+                .1
+                .is_none()
+        );
         assert!(compact.get("previous_response_id").is_none());
         let mut error = json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"unsupported_persisted_item_context"}});
         assert!(rejected_parent(&error));
@@ -1271,6 +1291,39 @@ mod tests {
         assert!(idle_control(r#"{"type":"codex.rate_limits"}"#));
         assert!(!idle_control(r#"{"type":"response.failed"}"#));
         assert!(!idle_control("not JSON"));
+    }
+
+    #[test]
+    fn local_compaction_forces_one_full_frame_then_allows_a_new_prefix() {
+        let mut turn = WsTurn {
+            connection: Default::default(),
+            local_compaction: true,
+        };
+        let same = json!({"type":"message","role":"developer","content":"instructions"});
+        let mut parent = Live {
+            binding: [0; 32],
+            socket: None,
+            at: Instant::now(),
+            response_id: "before".into(),
+            history: Prefix::default(),
+            mapping: Mapping::default(),
+        };
+        parent.history.push(&same);
+        let full = json!([same, {"type":"message","role":"user","content":"summary"}]);
+        let mut body = json!({"input":full,"stream":true});
+        let (history, omitted) = frame(&mut body, Some(&parent), Some(&turn)).unwrap();
+        assert!(omitted.is_none());
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["input"], full);
+        parent.history = history;
+        parent.response_id = "after".into();
+        turn.local_compaction = false;
+        let delta = json!({"type":"message","role":"user","content":"continue"});
+        body["input"].as_array_mut().unwrap().push(delta.clone());
+        let (_, prefix) = frame(&mut body, Some(&parent), Some(&turn)).unwrap();
+        assert_eq!(prefix.as_ref(), full.as_array());
+        assert_eq!(body["previous_response_id"], "after");
+        assert_eq!(body["input"], json!([delta]));
     }
 
     #[test]
