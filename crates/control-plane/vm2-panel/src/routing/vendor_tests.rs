@@ -513,7 +513,10 @@ async fn max_request_mib_validates_bounds_and_probe_intervals_reject_out_of_rang
             .await
             .unwrap();
         assert_eq!(saved["failover"]["max_request_mib"], json!(mib));
-        assert_eq!(rt.view().await["failover"]["max_request_mib"], json!(mib));
+        assert_eq!(
+            rt.view().await["data"]["failover"]["max_request_mib"],
+            json!(mib)
+        );
         let slot_doc = vm2_slot::json_bridge::from_serde(&rt.current());
         assert_eq!(
             vm2_slot::kernel_config::max_request_bytes(Some(&slot_doc)),
