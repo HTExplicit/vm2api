@@ -657,10 +657,12 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
             google_hits.lock().unwrap().len() > google_hits_before,
             "auto_fallback test must hit mock Google AI Plan upstream (not scheduler-only 503)"
         );
+        // The manual clock keeps the account banned throughout the retry window.
+        // This request reached the provider, unlike the allowlist rejection above.
         assert_eq!(
             no_fb_resp.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "auto_fallback on overlay-only model should fail when Google AI Plan returns 503"
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overlay-only failure must preserve the mock Google AI Plan 503"
         );
         assert_eq!(
             audit_craggemini_hits.load(Ordering::SeqCst),
