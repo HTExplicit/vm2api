@@ -1925,7 +1925,9 @@ fn codex_response_failed_classifies_input_codes_without_message_matching() {
         (Some("rate_limit_exceeded"), 429, true),
         (Some("turn_rate_limit_exceeded"), 429, true),
         (Some("model_rate_limit_exceeded"), 429, true),
-        (Some("insufficient_quota"), 502, true),
+        // Managed Codex recognizes explicit account quota signals, even without HTTP status.
+        (Some("insufficient_quota"), 429, true),
+        (Some("usage_limit_reached"), 429, true),
         (Some("authentication_error"), 401, false),
     ] {
         assert_eq!(decode(code), (status, retryable), "{code:?}");
