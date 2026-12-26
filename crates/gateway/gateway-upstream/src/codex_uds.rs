@@ -2379,7 +2379,7 @@ impl CodexUdsClient {
         let target = self.resolve_codex_target(vm);
         // The account ops endpoint belongs to the shared kernel (ABI 2).
         // Local dedicated kernels have no such endpoint, including SIWC slots.
-        if op_clean == "search"
+        if let Some(slot_op) = search::SlotOp::parse(op_clean)
             && is_codex_per_slot_mode()
             && !target.is_shared
             && self.resolve_http_mock_url(vm).is_none()
@@ -2390,7 +2390,8 @@ impl CodexUdsClient {
                 .is_some_and(|d| d.resolve_vm_node_id(&self.project_root, vm).is_some())
         {
             return self
-                .dispatch_slot_search(
+                .dispatch_slot_op(
+                    slot_op,
                     vm,
                     acct_clean,
                     body,

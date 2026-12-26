@@ -69,7 +69,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) queue_wait_ms_val: Option<i64>,
     pub(super) scheduling_ms_val: Option<i64>,
     pub(super) raw_first_byte_ms: i64,
-    pub(super) raw_hop_first_byte_ms: i64,
+    pub(super) raw_hop_started: Instant,
     pub(super) client_session_clone: Option<String>,
     pub(super) scheduler_session_clone: Option<String>,
     pub(super) outbound_session_clone: Option<String>,
@@ -136,7 +136,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         queue_wait_ms_val,
         scheduling_ms_val,
         raw_first_byte_ms,
-        raw_hop_first_byte_ms,
+        raw_hop_started,
         client_session_clone,
         scheduler_session_clone,
         outbound_session_clone,
@@ -205,7 +205,9 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                     scheduling_ms: scheduling_ms_val,
                 }),
                 Some(raw_first_byte_ms),
-                None,
+                stream_diagnostics
+                    .raw_output_at
+                    .map(|t| t.saturating_duration_since(started_at).as_millis() as i64),
                 session_id_for_log(client_session_clone.as_deref()),
                 session_id_for_log(scheduler_session_clone.as_deref()),
                 session_id_for_log(outbound_session_clone.as_deref()),
@@ -271,7 +273,14 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                         return;
                     }
                     Ok(Some(Ok(chunk))) => {
+                        let first = stream_diagnostics.raw_output_at.is_none();
                         telemetry.observe(&chunk, &mut stream_diagnostics);
+                        if first && let Some(t) = stream_diagnostics.raw_output_at {
+                            inflight_guard.update_phase(|m| {
+                                m.ttft_ms =
+                                    Some(t.saturating_duration_since(started_at).as_millis() as i64)
+                            });
+                        }
                         if let Err(error) = keepalive.push_raw(&mut processor, &chunk).await {
                             protocol_error = Some(error);
                             break;
@@ -525,7 +534,13 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         {
             ticket.commit(raw_history_usage);
         }
-        let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
+        let _ = lease_guard.release_ok(
+            stream_diagnostics
+                .raw_output_at
+                .map(|t| t.saturating_duration_since(raw_hop_started).as_millis() as u64),
+            None,
+            quota_hdrs,
+        );
     }
 
     let extra_billing = if let Some(ref out) = outcome {
@@ -554,6 +569,9 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     } else {
         telemetry.observed_extra_billing.clone()
     };
+    let raw_first_token_ms = stream_diagnostics
+        .raw_output_at
+        .map(|t| t.saturating_duration_since(started_at).as_millis() as i64);
     let raw_upstream_service_tier = observed_service_tier.clone();
     let eff_service_tier = observed_service_tier.or(req_service_tier_clone);
     let total_ms = started_at.elapsed().as_millis() as i64;
@@ -652,7 +670,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             scheduling_ms: scheduling_ms_val,
             stop_reason,
             first_byte_ms: Some(raw_first_byte_ms),
-            first_token_ms: Some(raw_first_byte_ms),
+            first_token_ms: raw_first_token_ms,
             generation_ms: Some(total_ms.saturating_sub(raw_first_byte_ms)),
             final_state,
             error_code,
@@ -1247,6 +1265,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     );
     if first_token_ms.is_some() {
         hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
+        inflight_guard.update_phase(|m| m.ttft_ms = first_token_ms);
     }
 
     if let Some(iters) = decoder.usage_iterations() {
@@ -1567,6 +1586,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     if !had_first_token && first_token_ms.is_some() && hop_first_token_ms.is_none()
                     {
                         hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
+                        inflight_guard.update_phase(|m| m.ttft_ms = first_token_ms);
                     }
                     super::codex_feedback::advise_client(
                         target_channel,
@@ -2312,7 +2332,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     scheduling_ms: scheduling_ms_val,
                     stop_reason: observed_stop_reason,
                     first_byte_ms: Some(generic_first_byte_ms),
-                    first_token_ms: first_token_ms.or(Some(generic_first_byte_ms)),
+                    first_token_ms,
                     generation_ms: Some(total_ms.saturating_sub(generic_first_byte_ms)),
                     final_state,
                     error_code,

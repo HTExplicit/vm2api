@@ -747,6 +747,7 @@ impl AttemptCooldownScope {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    pub(super) raw_output_at: Option<Instant>,
     pub(super) codex_route: Option<crate::codex_uds::CodexRoute>,
     pub(super) stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(super) retry_after: Option<u64>,
@@ -1052,6 +1053,9 @@ impl RawAttemptTelemetry {
         if name.is_some() {
             diagnostics.observe_frame(name.as_deref(), &data);
         }
+        if diagnostics.raw_output_at.is_none() && raw_output(name.as_deref(), &data) {
+            diagnostics.raw_output_at = Some(Instant::now());
+        }
         observe_sse_billing_frame(
             name.as_deref(),
             &data,
@@ -1061,6 +1065,65 @@ impl RawAttemptTelemetry {
             &mut self.observed_stop_reason,
         );
     }
+}
+
+// A handshake, usage update, empty delta or terminal error is not output.
+fn raw_output(event: Option<&str>, data: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+    let text = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+    let delta = &v["delta"];
+    let block = &v["content_block"];
+    match v["type"].as_str().or(event) {
+        Some("content_block_delta") => {
+            text(&delta["text"]) || text(&delta["thinking"]) || text(&delta["partial_json"])
+        }
+        Some("content_block_start") => {
+            text(&block["text"])
+                || text(&block["thinking"])
+                || matches!(block["type"].as_str(), Some("tool_use" | "server_tool_use"))
+        }
+        Some(
+            "response.output_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.function_call_arguments.delta",
+        ) => text(delta),
+        Some("response.output_item.added") => matches!(
+            v["item"]["type"].as_str(),
+            Some("function_call" | "custom_tool_call")
+        ),
+        _ => v["choices"].as_array().is_some_and(|choices| {
+            choices.iter().any(|c| {
+                let d = &c["delta"];
+                text(&d["content"])
+                    || text(&d["reasoning_content"])
+                    || d["tool_calls"]
+                        .as_array()
+                        .is_some_and(|tools| !tools.is_empty())
+            })
+        }),
+    }
+}
+
+#[test]
+fn raw_ttft_requires_an_output_event() {
+    let mut telemetry = RawAttemptTelemetry::default();
+    let mut diag = AttemptDiagnostics::default();
+    for frame in [
+        r#"{"type":"message_start"}"#,
+        r#"{"type":"content_block_delta","delta":{"text":""}}"#,
+        r#"{"type":"error","error":{"code":"invalid_request_error"}}"#,
+    ] {
+        telemetry.observe(format!("data: {frame}\n\n").as_bytes(), &mut diag);
+        assert!(diag.raw_output_at.is_none());
+    }
+    telemetry.observe(
+        b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"yes\"}}\n\n",
+        &mut diag,
+    );
+    assert!(diag.raw_output_at.is_some());
 }
 
 pub(super) fn observe_sse_billing_frame(

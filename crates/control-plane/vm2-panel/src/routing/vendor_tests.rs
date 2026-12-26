@@ -489,7 +489,7 @@ async fn thinking_display_and_auto_compact_window_trigger_kernel_persona_sync() 
 async fn max_request_mib_validates_bounds_and_probe_intervals_reject_out_of_range() {
     let (mut rt, _gateway) = routing_fixture("bounds", json!({}));
     rt.max_body_bytes = 64.0 * 1024.0 * 1024.0;
-    for bad in [json!(7), json!(193), json!(16.5), json!("32"), json!(null)] {
+    for bad in [json!(7), json!(257), json!(16.5), json!("32"), json!(null)] {
         let err = rt
             .put(json!({"failover":{"max_request_mib":bad}}))
             .await
@@ -506,8 +506,8 @@ async fn max_request_mib_validates_bounds_and_probe_intervals_reject_out_of_rang
         .unwrap();
     // View reflects process ceiling (64 MiB).
     assert_eq!(ok["failover"]["max_request_mib"], json!(64));
-    rt.max_body_bytes = 192.0 * 1024.0 * 1024.0;
-    for mib in [8, 160, 192] {
+    rt.max_body_bytes = 256.0 * 1024.0 * 1024.0;
+    for mib in [8, 160, 192, 256] {
         let saved = rt
             .put(json!({"failover":{"max_request_mib":mib}}))
             .await

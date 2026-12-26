@@ -479,54 +479,100 @@ pub(crate) fn normalize_ws_responses_input(
 
 // Large tool results can exceed the WS cache budget long before the upstream
 // context limit. Keep a complete, bounded local copy when it compresses well.
-const MAX_SIWC_REPLAY_INPUT: usize = 64 * 1024 * 1024;
+const MAX_SIWC_REPLAY_INPUT: usize = 256 * 1024 * 1024;
+// Only the newest oversized snapshot survives eviction. Cap spillover across
+// all connections, including old and new copies during replacement.
+const MAX_PACKED_SNAPSHOT: usize = 192 * 1024 * 1024;
+static EXTRA_REPLAY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(384 * 1024);
+
+#[derive(Debug)]
+struct PackedInput {
+    bytes: Box<[u8]>,
+    expanded: usize,
+    _extra: Option<tokio::sync::SemaphorePermit<'static>>,
+}
 
 #[derive(Clone, Debug)]
 enum ReplayInput {
     Plain(serde_json::Value),
-    Packed(Box<[u8]>),
+    Packed(std::sync::Arc<PackedInput>),
+}
+
+struct Limited<W> {
+    inner: W,
+    remaining: usize,
+}
+
+impl<W: std::io::Write> std::io::Write for Limited<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.remaining {
+            return Err(std::io::Error::other("SIWC replay input too large"));
+        }
+        let n = self.inner.write(buf)?;
+        self.remaining -= n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 impl ReplayInput {
-    fn pack(input: &serde_json::Value, budget: usize) -> Option<Box<[u8]>> {
+    fn pack(
+        input: &serde_json::Value,
+        budget: usize,
+        fixed: usize,
+    ) -> Option<std::sync::Arc<PackedInput>> {
         if budget == 0 || !input.is_array() {
             return None;
         }
-        // A fixed slice bounds compressed output. Limit the bytes fed into
-        // zstd as well, including JSON escaping missed by the size estimate.
-        let mut bytes = vec![0; budget];
-        let cursor = std::io::Cursor::new(bytes.as_mut_slice());
-        let mut encoder = zstd::stream::write::Encoder::new(cursor, 1).ok()?;
-        let mut writer = std::io::BufWriter::new(&mut encoder);
-        {
-            struct Limited<W>(W, usize);
-            impl<W: std::io::Write> std::io::Write for Limited<W> {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    if buf.len() > self.1 {
-                        return Err(std::io::Error::other("SIWC replay input too large"));
-                    }
-                    let n = self.0.write(buf)?;
-                    self.1 -= n;
-                    Ok(n)
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    self.0.flush()
-                }
-            }
-            serde_json::to_writer(Limited(&mut writer, MAX_SIWC_REPLAY_INPUT), input).ok()?;
-        }
-        writer.into_inner().ok()?;
-        let used = encoder.finish().ok()?.position() as usize;
-        bytes.truncate(used);
-        Some(bytes.into_boxed_slice())
+        let ceiling = if budget == RESPONSES_WS_REPLAY_MAX_BYTES {
+            MAX_PACKED_SNAPSHOT.min(budget + EXTRA_REPLAY.available_permits() * 1024)
+        } else {
+            budget
+        };
+        let limit = ceiling.checked_sub(fixed)?;
+        // Stream JSON into zstd. Do not allocate a ceiling-sized buffer for
+        // every turn or every decompression.
+        let encoder = zstd::stream::write::Encoder::new(
+            Limited {
+                inner: Vec::new(),
+                remaining: limit,
+            },
+            1,
+        )
+        .ok()?;
+        let mut writer = Limited {
+            inner: std::io::BufWriter::new(encoder),
+            remaining: MAX_SIWC_REPLAY_INPUT,
+        };
+        serde_json::to_writer(&mut writer, input).ok()?;
+        let expanded = MAX_SIWC_REPLAY_INPUT - writer.remaining;
+        let compressed = writer.inner.into_inner().ok()?.finish().ok()?.inner;
+        let extra = (compressed.len() + fixed)
+            .saturating_sub(budget)
+            .div_ceil(1024);
+        let permit = if extra > 0 {
+            Some(EXTRA_REPLAY.try_acquire_many(extra.try_into().ok()?).ok()?)
+        } else {
+            None
+        };
+        Some(std::sync::Arc::new(PackedInput {
+            bytes: compressed.into_boxed_slice(),
+            expanded,
+            _extra: permit,
+        }))
     }
 
     fn items(&self) -> Result<Vec<serde_json::Value>, serde_json::Value> {
         match self {
             Self::Plain(input) => Ok(normalize_ws_responses_input(Some(input)).into_owned()),
-            Self::Packed(bytes) => {
-                let raw = zstd::bulk::decompress(bytes, MAX_SIWC_REPLAY_INPUT)
+            Self::Packed(packed) => {
+                let raw = zstd::bulk::decompress(&packed.bytes, packed.expanded)
                     .map_err(|_| ws_previous_not_found())?;
+                if raw.len() != packed.expanded {
+                    return Err(ws_previous_not_found());
+                }
                 serde_json::from_slice(&raw).map_err(|_| ws_previous_not_found())
             }
         }
@@ -657,7 +703,7 @@ fn expand_ws_previous_response(
     snapshot: &WsReplaySnapshot,
     mut expanded: Vec<serde_json::Value>,
     inherit_instructions: bool,
-) {
+) -> Result<(), serde_json::Value> {
     body.remove("previous_response_id");
     restore_session_fields(
         body,
@@ -669,84 +715,146 @@ fn expand_ws_previous_response(
         snapshot.request_defaults.as_ref(),
         inherit_instructions,
     );
-    let delta = normalize_ws_responses_input(body.get("input"));
-    if snapshot.metadata.siwc
-        && !snapshot.local_interrupt
-        && let Some(summary) = compacted_context(&snapshot.output)
-    {
-        if replaces_compaction(body, Some(summary)) {
-            return;
-        }
-        // A successful compaction consumes its trigger. On a delta following
-        // that checkpoint, replay the returned summary, never the command
-        // that produced it or the pre-compaction transcript a second time.
-        expanded.retain(is_configuration);
-    } else if snapshot.metadata.siwc
-        && !snapshot.local_interrupt
-        && !expanded.is_empty()
-        && delta.starts_with(&expanded)
-        && delta[expanded.len()..].starts_with(&snapshot.output)
-    {
-        // A complete explicit resend already includes both sides of the parent.
-        return;
-    }
+    let mut delta = match body.remove("input") {
+        Some(serde_json::Value::Array(items)) => items,
+        value => normalize_ws_responses_input(value.as_ref()).into_owned(),
+    };
     if snapshot.metadata.siwc {
+        if let Some(summary) =
+            compacted_context(&snapshot.output).filter(|_| !snapshot.local_interrupt)
+        {
+            if compacted_context(&delta) == Some(summary) {
+                body.insert("input".into(), serde_json::Value::Array(delta));
+                return Ok(());
+            }
+            expanded.retain(is_configuration);
+        } else if !expanded.is_empty()
+            && delta.starts_with(&expanded)
+            && (snapshot.local_interrupt || delta[expanded.len()..].starts_with(&snapshot.output))
+        {
+            // The caller has supplied the original input, possibly followed by
+            // the completed output. Never prepend either part twice.
+            delta.drain(..expanded.len());
+            if !snapshot.local_interrupt && delta.starts_with(&snapshot.output) {
+                delta.drain(..snapshot.output.len());
+            }
+        }
         expanded.retain(|item| item["type"] != "compaction_trigger");
-    }
-    if snapshot.local_interrupt {
-        append_interrupted_calls(&mut expanded, &snapshot.output, &delta);
+        append_siwc_output(
+            &mut expanded,
+            &snapshot.output,
+            &delta,
+            snapshot.local_interrupt,
+        )?;
     } else {
         expanded.extend(snapshot.output.iter().cloned());
     }
-    match body.remove("input") {
-        Some(serde_json::Value::Array(items)) => expanded.extend(items),
-        value => expanded.extend(normalize_ws_responses_input(value.as_ref()).into_owned()),
-    }
+    expanded.append(&mut delta);
     body.insert("input".to_owned(), serde_json::Value::Array(expanded));
+    Ok(())
 }
 
-// Only restore completed calls paired with a tool result. Neither partial
-// assistant text nor a call already present in the transcript is replayed.
-fn append_interrupted_calls(
+// Pair only calls completed on this connection. The client can return a
+// subset of parallel results or include the call itself in a full resend.
+fn append_siwc_output(
     history: &mut Vec<serde_json::Value>,
     completed: &[serde_json::Value],
     delta: &[serde_json::Value],
-) {
+    interrupted: bool,
+) -> Result<(), serde_json::Value> {
     fn key(item: &serde_json::Value, output: bool) -> Option<(bool, &str)> {
         let custom = match (item["type"].as_str()?, output) {
             ("function_call_output", true) | ("function_call", false) => false,
             ("custom_tool_call_output", true) | ("custom_tool_call", false) => true,
             _ => return None,
         };
-        let id = item["call_id"].as_str()?.trim();
-        (!id.is_empty()).then_some((custom, id))
+        let id = item["call_id"].as_str()?;
+        (!id.trim().is_empty()).then_some((custom, id))
     }
-    let mut wanted: std::collections::HashSet<_> =
-        delta.iter().filter_map(|v| key(v, true)).collect();
+    let mut wanted = std::collections::HashSet::new();
+    for k in delta.iter().filter_map(|v| key(v, true)) {
+        if !wanted.insert(k) {
+            return Err(ws_previous_not_found());
+        }
+    }
     for k in history.iter().chain(delta).filter_map(|v| key(v, false)) {
         wanted.remove(&k);
     }
-    let missing: Vec<_> = completed
-        .iter()
-        .filter(|v| key(v, false).is_some_and(|k| wanted.remove(&k)))
-        .cloned()
-        .collect();
-    history.extend(missing);
+    let mut additions = Vec::new();
+    for item in completed {
+        if matches!(
+            item["type"].as_str(),
+            Some("function_call" | "custom_tool_call")
+        ) {
+            if !key(item, false).is_some_and(|k| wanted.remove(&k)) {
+                continue;
+            }
+        } else if interrupted {
+            continue;
+        }
+        additions.push(item.clone());
+    }
+    if !wanted.is_empty() {
+        return Err(ws_previous_not_found());
+    }
+    history.extend(additions);
+    Ok(())
 }
 
 #[test]
-fn siwc_interrupt_pairs_by_type_and_id_once() {
+fn siwc_pairs_only_matching_calls_and_never_replays_partial_text() {
     let calls = json!([{"type":"function_call","call_id":"f"},{"type":"custom_tool_call","call_id":"c"},{"type":"message"},{"type":"function_call","call_id":"f"}]);
     let delta = json!([{"type":"function_call_output","call_id":"f"},{"type":"function_call_output","call_id":"c"}]);
     let mut history = vec![];
+    let output = calls.as_array().unwrap();
+    let results = delta.as_array().unwrap();
+    assert!(append_siwc_output(&mut history, output, results, true).is_err());
+    assert!(history.is_empty());
     for _ in 0..2 {
-        append_interrupted_calls(
-            &mut history,
-            calls.as_array().unwrap(),
-            delta.as_array().unwrap(),
-        );
+        append_siwc_output(&mut history, output, &results[..1], true).unwrap();
     }
     assert_eq!(history, vec![calls[0].clone()]);
+    history.clear();
+    append_siwc_output(&mut history, output, &results[..1], false).unwrap();
+    assert_eq!(history, vec![calls[0].clone(), calls[2].clone()]);
+}
+
+#[test]
+fn siwc_interrupt_retains_packed_history_and_rejects_dead_socket() {
+    let mut replay = WsConnectionReplay::new(4, 1024);
+    let meta = gateway_upstream::ResponseMetadata {
+        siwc: true,
+        ..Default::default()
+    };
+    let first = json!({"type":"message","role":"user","content":"a".repeat(12*1024)});
+    replay.remember(
+        "packed",
+        json!([first]),
+        vec![json!({"type":"message","role":"assistant","content":"partial"})],
+        None,
+        None,
+        None,
+        false,
+        meta.clone(),
+    );
+    replay.mark_local_interrupt("packed");
+    let next = json!({"type":"message","role":"user","content":"next"});
+    for input in [json!("next"), json!([first, next])] {
+        let mut body = json!({"previous_response_id":"resp_packed","input":input});
+        assert!(replay.expanded_size_hint(body.as_object().unwrap()) > 1024);
+        replay
+            .apply_to_turn(body.as_object_mut().unwrap(), false, |_| Ok(()))
+            .unwrap();
+        assert_eq!(body["input"], json!([first, next]));
+    }
+    replay.remember_global("lost".into(), meta.clone(), None, None, &[]);
+    replay.mark_local_interrupt("lost");
+    let mut body = json!({"input":"next"});
+    assert!(
+        replay
+            .restore_live_parent("resp_lost", &meta, body.as_object_mut().unwrap())
+            .is_err()
+    );
 }
 
 fn estimate_ws_json_bytes(val: &serde_json::Value) -> usize {
@@ -811,6 +919,7 @@ struct GlobalParent {
     session_fields: Option<serde_json::Map<String, serde_json::Value>>,
     request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
     compaction: Option<[u8; 32]>,
+    interrupted: bool,
 }
 
 pub(crate) struct WsConnectionReplay {
@@ -835,8 +944,36 @@ impl WsConnectionReplay {
     }
 
     pub(super) fn mark_local_interrupt(&mut self, id: &str) {
-        if let Some(snapshot) = self.items.get_mut(id) {
+        let wire = gateway_proto::wire::openai_responses::responses_wire_id(id);
+        if let Some(snapshot) = self.items.get_mut(&wire) {
             snapshot.local_interrupt = true;
+        }
+        // A cancelled generation does not leave a resumable upstream socket.
+        // Never send its ID if we could not retain a complete local transcript.
+        if let Some(parent) = self
+            .latest_global
+            .as_mut()
+            .filter(|p| p.metadata.siwc && p.id == wire)
+        {
+            parent.interrupted = true;
+        }
+    }
+
+    pub(super) fn expanded_size_hint(
+        &self,
+        body: &serde_json::Map<String, serde_json::Value>,
+    ) -> usize {
+        let snap = match body.get("previous_response_id") {
+            Some(v) => v.as_str().and_then(|id| self.resolve_explicit(id).ok()),
+            None => self.latest(),
+        };
+        match snap {
+            Some(WsReplaySnapshot {
+                input: ReplayInput::Packed(p),
+                ..
+            }) => p.expanded,
+            Some(snap) => snap.bytes,
+            None => 0,
         }
     }
 
@@ -917,9 +1054,8 @@ impl WsConnectionReplay {
         let input_bytes = estimate_ws_json_bytes(&input);
         let mut entry_bytes = fixed_bytes.saturating_add(input_bytes);
         let input = if metadata.siwc && !is_warmup && entry_bytes > self.max_bytes {
-            let budget = self.max_bytes.saturating_sub(fixed_bytes);
             let packed = (input_bytes <= MAX_SIWC_REPLAY_INPUT)
-                .then(|| ReplayInput::pack(&input, budget))
+                .then(|| ReplayInput::pack(&input, self.max_bytes, fixed_bytes))
                 .flatten();
             let Some(packed) = packed else {
                 // No partial snapshot. Only the authenticated live socket can
@@ -927,7 +1063,7 @@ impl WsConnectionReplay {
                 self.remember_global(id, metadata, session_fields, request_defaults, &output);
                 return;
             };
-            entry_bytes = fixed_bytes + packed.len();
+            entry_bytes = fixed_bytes + packed.bytes.len();
             ReplayInput::Packed(packed)
         } else {
             ReplayInput::Plain(input)
@@ -999,6 +1135,7 @@ impl WsConnectionReplay {
         self.forget(&id);
         self.latest_global = Some(GlobalParent {
             id,
+            interrupted: false,
             request_defaults: request_defaults
                 .filter(|d| metadata.siwc && estimate_ws_map_bytes(Some(d)) <= 1024 * 1024),
             session_fields: session_fields
@@ -1032,6 +1169,9 @@ impl WsConnectionReplay {
             .as_ref()
             .filter(|p| p.id == id && p.metadata == *meta)
             .ok_or_else(ws_previous_not_found)?;
+        if parent.interrupted {
+            return Err(ws_previous_not_found());
+        }
         restore_session_fields(body, parent.session_fields.as_ref(), true);
         let implicit = !body.contains_key("previous_response_id");
         restore_defaults(body, parent.request_defaults.as_ref(), implicit);
@@ -1087,7 +1227,7 @@ impl WsConnectionReplay {
             let snap = self.resolve_explicit(&prev_id)?;
             authorize(&snap.metadata)?;
             let chain_sid = snap.ws_chain_session_id.clone();
-            expand_ws_previous_response(body, snap, snap.input.items()?, snap.is_warmup);
+            expand_ws_previous_response(body, snap, snap.input.items()?, snap.is_warmup)?;
             return Ok(chain_sid);
         }
         if !explicit_prev_key && !is_warmup {
@@ -1114,7 +1254,7 @@ impl WsConnectionReplay {
                 if !already_full {
                     authorize(&last_snap.metadata)?;
                     let chain_sid = last_snap.ws_chain_session_id.clone();
-                    expand_ws_previous_response(body, last_snap, prev_input, true);
+                    expand_ws_previous_response(body, last_snap, prev_input, true)?;
                     return Ok(chain_sid);
                 }
             }
@@ -1184,8 +1324,60 @@ fn siwc_packed_history_and_compaction_are_complete_and_bounded() {
             .unwrap();
         assert_eq!(body["input"], json!([summary, next]));
     }
-    assert!(ReplayInput::pack(&original, 4).is_none());
-    assert!(ReplayInput::Packed(vec![0; 5].into()).items().is_err());
+    assert!(ReplayInput::pack(&original, 4, 0).is_none());
+    assert!(
+        ReplayInput::Packed(std::sync::Arc::new(PackedInput {
+            bytes: vec![0; 5].into(),
+            expanded: 5,
+            _extra: None
+        }))
+        .items()
+        .is_err()
+    );
+}
+
+#[test]
+#[ignore = "isolated memory check with a large synthetic transcript"]
+fn siwc_large_turn_memory_check() {
+    use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+    let mut replay =
+        WsConnectionReplay::new(RESPONSES_WS_REPLAY_MAX_ITEMS, RESPONSES_WS_REPLAY_MAX_BYTES);
+    let meta = gateway_upstream::ResponseMetadata {
+        siwc: true,
+        ..Default::default()
+    };
+    // Exercise both the spillover path and a near-limit expanded input.
+    let mut data = String::with_capacity(255 * 1024 * 1024);
+    for _ in 0..(24 * 1024 * 1024 / 32) {
+        use std::fmt::Write;
+        write!(&mut data, "{}", uuid::Uuid::new_v4().simple()).unwrap();
+    }
+    data.extend(std::iter::repeat_n('x', 231 * 1024 * 1024));
+    let mut item = json!({"type":"message","role":"user"});
+    item["content"] = serde_json::Value::String(data);
+    replay.remember(
+        "packed",
+        serde_json::Value::Array(vec![item]),
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        meta,
+    );
+    assert!(replay.total_bytes > RESPONSES_WS_REPLAY_MAX_BYTES);
+    replay.mark_local_interrupt("packed");
+    let mut body =
+        json!({"previous_response_id":"packed","model":"test","input":"next","stream":true});
+    replay
+        .apply_to_turn(body.as_object_mut().unwrap(), false, |_| Ok(()))
+        .unwrap();
+    let raw = serde_json::to_vec(&body).unwrap();
+    assert!(raw.len() > 255 * 1024 * 1024 && raw.len() < 256 * 1024 * 1024);
+    let parsed = OpenAiResponsesWireParser
+        .parse(&raw, &http::HeaderMap::new())
+        .unwrap();
+    std::hint::black_box((body, parsed));
 }
 
 pub(super) fn ws_previous_not_found() -> serde_json::Value {

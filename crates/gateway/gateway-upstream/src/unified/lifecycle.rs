@@ -1044,7 +1044,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
             action: Some("stop".to_owned()),
             downstream_committed: Some(1),
             terminal_state: row.final_state.clone(),
-            ttft_ms: first_byte_ms,
+            ttft_ms: first_token_ms,
             latency_ms: Some(now_ms.saturating_sub(committed.started_ms) as i64),
             wait_ms: scheduler_wait_ms(committed.queue_wait_ms, committed.scheduling_ms),
             queue_wait_ms: committed.queue_wait_ms,

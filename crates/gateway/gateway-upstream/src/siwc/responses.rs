@@ -342,7 +342,7 @@ fn normalize_compaction(items: &mut Vec<Value>) {
     if boundary.is_none() && !items.iter().any(|i| i["type"] == "compaction_trigger") {
         return;
     }
-    let results: std::collections::HashSet<String> = boundary
+    let results: std::collections::HashSet<_> = boundary
         .into_iter()
         .flat_map(|idx| &items[idx + 1..])
         .filter(|item| {
@@ -351,7 +351,12 @@ fn normalize_compaction(items: &mut Vec<Value>) {
                 Some("function_call_output" | "custom_tool_call_output")
             )
         })
-        .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
+        .filter_map(|item| {
+            Some((
+                item["type"] == "custom_tool_call_output",
+                item["call_id"].as_str()?.to_owned(),
+            ))
+        })
         .collect();
     let mut index = 0;
     items.retain(|item| {
@@ -369,9 +374,9 @@ fn normalize_compaction(items: &mut Vec<Value>) {
         ) || (matches!(
             item["type"].as_str(),
             Some("function_call" | "custom_tool_call")
-        ) && item["call_id"]
-            .as_str()
-            .is_some_and(|id| results.contains(id)))
+        ) && item["call_id"].as_str().is_some_and(|id| {
+            results.contains(&(item["type"] == "custom_tool_call", id.to_owned()))
+        }))
     });
 }
 
@@ -474,15 +479,78 @@ fn frame(v: &mut Value, live: Option<&Live>) -> Result<(Prefix, Option<Vec<Value
 
 // Only an explicit rejection of a gateway-created incremental frame can
 // authorize a single full send. The first business event consumes the option.
+fn rejection_error(event: &Value) -> Option<&Value> {
+    if event.get("status").is_some_and(|s| s != 400) {
+        return None;
+    }
+    match event["type"].as_str()? {
+        "error" => Some(&event["error"]),
+        "response.failed" => {
+            let response = &event["response"];
+            if !response["usage"].is_null()
+                || !response["output"].is_null()
+                    && !response["output"].as_array().is_some_and(Vec::is_empty)
+            {
+                return None;
+            }
+            Some(&response["error"])
+        }
+        _ => None,
+    }
+}
+
 fn rejected_parent(event: &Value) -> bool {
-    let error = &event["error"];
-    event["type"] == "error"
-        && event.get("status").is_none_or(|status| status == 400)
-        && error["type"] == "invalid_request_error"
+    let Some(error) = rejection_error(event) else {
+        return false;
+    };
+    (error["type"] == "invalid_request_error"
+        || (event["type"] == "response.failed" && error["type"].is_null()))
         && (matches!(
             error["code"].as_str(),
             Some("previous_response_not_found" | "unsupported_persisted_item_context")
         ) || (error["code"] == "validation_error" && error["param"] == "previous_response_id"))
+}
+
+fn missing_call(event: &Value) -> Option<&str> {
+    let error = rejection_error(event)?;
+    if error["code"] != "validation_error" {
+        return None;
+    }
+    let id = error["message"]
+        .as_str()?
+        .strip_prefix("No tool output found for function call ")?
+        .trim_end_matches('.');
+    (!id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
+    .then_some(id)
+}
+
+fn recover_rejected(event: &Value, recovery: &mut Option<(Value, Vec<Value>)>) -> Option<Value> {
+    if is_control(event) {
+        return None;
+    }
+    let (sent, prefix) = recovery.take()?;
+    let missing = missing_call(event);
+    if !rejected_parent(event) && missing.is_none() {
+        return None;
+    }
+    if let Some(id) = missing {
+        // Only a call omitted by the gateway and a real result in this
+        // delta can justify replaying a rejected tool continuation.
+        if !prefix
+            .iter()
+            .any(|i| i["type"] == "function_call" && i["call_id"] == id)
+            || !sent["input"]
+                .as_array()?
+                .iter()
+                .any(|i| i["type"] == "function_call_output" && i["call_id"] == id)
+        {
+            return None;
+        }
+    }
+    restore_full(sent, prefix)
 }
 
 fn restore_full(mut body: Value, mut prefix: Vec<Value>) -> Option<Value> {
@@ -497,12 +565,15 @@ fn restore_full(mut body: Value, mut prefix: Vec<Value>) -> Option<Value> {
     }
     normalize_compaction(&mut prefix);
     let mut calls = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
     for item in &prefix {
         match item["type"].as_str() {
             Some("function_call" | "custom_tool_call") => {
                 let custom = item["type"] == "custom_tool_call";
                 if !nonempty(&item["name"])
                     || !item[if custom { "input" } else { "arguments" }].is_string()
+                    || !nonempty(&item["call_id"])
+                    || !seen.insert(item["call_id"].as_str()?)
                     || !calls.insert((custom, item["call_id"].as_str()?))
                 {
                     return None;
@@ -890,8 +961,8 @@ pub(crate) async fn dispatch(
             let Ok(mut event) = serde_json::from_str::<Value>(&text) else {
                 break;
             };
-            if rejected_parent(&event)
-                && let Some((sent, prefix)) = recovery.take()
+            if recovery.is_some()
+                && let Some(full) = recover_rejected(&event, &mut recovery)
                 && !cancel.is_cancelled()
                 && !tx.is_closed()
                 && let Ok(Some(current)) = slot.record()
@@ -900,7 +971,6 @@ pub(crate) async fn dispatch(
                 && current["access_token"] == record["access_token"]
                 && valid(&current)
                 && slot.ensure_owner(&current).is_ok()
-                && let Some(full) = restore_full(sent, prefix)
             {
                 tracing::info!(
                     stage = "recover",
@@ -916,10 +986,6 @@ pub(crate) async fn dispatch(
                     break;
                 }
                 continue;
-            }
-            // Once any non-control event has arrived, no full resubmission is safe.
-            if !is_control(&event) {
-                recovery = None;
             }
             if event["type"] == "response.completed" {
                 for item in event["response"]["output"].as_array().into_iter().flatten() {
@@ -1122,6 +1188,47 @@ mod tests {
         assert!(rejected_parent(
             &json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"validation_error","param":"previous_response_id"}})
         ));
+    }
+
+    #[test]
+    fn siwc_failed_frames_need_real_paired_output_before_first_business_event() {
+        let call =
+            json!({"type":"function_call","call_id":"call_one","name":"read","arguments":"{}"});
+        let make = || {
+            Some((
+                json!({"previous_response_id":"p","input":[{"type":"function_call_output","call_id":"call_one","output":"ok"}]}),
+                vec![call.clone()],
+            ))
+        };
+        let failed = json!({"type":"response.failed","response":{"status":"failed","error":{"code":"validation_error","message":"No tool output found for function call call_one."}}});
+        let mut recovery = make();
+        assert!(recover_rejected(&json!({"type":"ping"}), &mut recovery).is_none());
+        let full = recover_rejected(&failed, &mut recovery).unwrap();
+        assert_eq!(full["input"][0], call);
+        assert!(recover_rejected(&failed, &mut recovery).is_none());
+        for kind in ["response.created", "response.output_text.delta", "error"] {
+            let mut recovery = make();
+            assert!(recover_rejected(&json!({"type":kind}), &mut recovery).is_none());
+            assert!(recover_rejected(&failed, &mut recovery).is_none());
+        }
+        let mut other = failed.clone();
+        other["response"]["error"]["message"] =
+            json!("No tool output found for function call call_other.");
+        assert!(recover_rejected(&other, &mut make()).is_none());
+        other["response"]["error"]["code"] = json!("unsupported_persisted_item_context");
+        assert!(recover_rejected(&other, &mut make()).is_some());
+        other["response"]["usage"] = json!({"output_tokens":1});
+        assert!(recover_rejected(&other, &mut make()).is_none());
+        let mut checkpoint = vec![
+            json!({"type":"custom_tool_call","call_id":"call_one"}),
+            call.clone(),
+            json!({"type":"compaction_trigger"}),
+            json!({"type":"compaction","encrypted_content":"a"}),
+            json!({"type":"function_call_output","call_id":"call_one","output":"ok"}),
+        ];
+        normalize_compaction(&mut checkpoint);
+        assert_eq!(checkpoint.len(), 3);
+        assert_eq!(checkpoint[0], call);
     }
 
     #[test]

@@ -5785,10 +5785,11 @@ impl FailoverRunner {
                         }
                         let _ = lease_guard.commit();
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
-                        let raw_hop_first_byte_ms = hop_started_at.elapsed().as_millis() as i64;
                         inflight_guard.update_phase(|m| {
                             m.phase = CompactString::const_new("streaming");
-                            m.ttft_ms = Some(raw_first_byte_ms);
+                            m.ttft_ms = diagnostics.raw_output_at.map(|t| {
+                                t.saturating_duration_since(started_at).as_millis() as i64
+                            });
                         });
 
                         let mut resp_headers = HeaderMap::new();
@@ -5899,7 +5900,7 @@ impl FailoverRunner {
                                 queue_wait_ms_val,
                                 scheduling_ms_val,
                                 raw_first_byte_ms,
-                                raw_hop_first_byte_ms,
+                                raw_hop_started: hop_started_at,
                                 client_session_clone,
                                 scheduler_session_clone,
                                 outbound_session_clone,
@@ -6325,7 +6326,7 @@ impl FailoverRunner {
                     let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
                     inflight_guard.update_phase(|m| {
                         m.phase = CompactString::const_new("streaming");
-                        m.ttft_ms = Some(generic_first_byte_ms);
+                        m.ttft_ms = None;
                     });
 
                     let stream_custom_tool_names = shared_flat.effective_custom_tool_names();

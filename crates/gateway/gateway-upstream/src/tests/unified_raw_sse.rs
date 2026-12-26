@@ -416,6 +416,8 @@ async fn converted_stream_logs_content_and_timeout_seen_only_at_eof() {
         let row = &rows[0];
         if timeout {
             assert_eq!(row.error_code.as_deref(), Some("stream_timeout"));
+            assert!(row.first_byte_ms.is_some());
+            assert!(row.first_token_ms.is_none());
         } else {
             assert!(String::from_utf8_lossy(&body).contains("tail-only"));
             assert!(row.first_token_ms.unwrap() > row.first_byte_ms.unwrap());
@@ -457,7 +459,7 @@ async fn raw_sse_finish_disconnect_logs_cancelled_and_bills_only_observed_usage(
     assert_eq!(attempt.error_code.as_deref(), Some("client_cancelled"));
     assert_eq!(attempt.downstream_committed, Some(1));
     assert_eq!(attempt.upstream_status, Some(200));
-    assert_eq!(attempt.ttft_ms, usage[0].first_byte_ms);
+    assert_eq!(attempt.ttft_ms, usage[0].first_token_ms);
     assert!(attempt.usage_json.is_none());
     // #4497: a client disconnect is logged as cancelled (never success) and bills only the
     // usage the upstream already reported (message_start input_tokens=100); nothing is invented.
@@ -657,7 +659,7 @@ async fn raw_sse_verified_missing_terminal_with_closed_receiver_is_aborted() {
     assert_eq!(attempt.error_code.as_deref(), Some("client_cancelled"));
     assert_eq!(attempt.downstream_committed, Some(1));
     assert_eq!(attempt.upstream_status, Some(200));
-    assert_eq!(attempt.ttft_ms, usage[0].first_byte_ms);
+    assert_eq!(attempt.ttft_ms, usage[0].first_token_ms);
     assert!(attempt.usage_json.is_none());
     assert!(auth.deltas.lock().unwrap().is_empty());
     server.abort();
