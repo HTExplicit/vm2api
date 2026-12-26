@@ -430,6 +430,12 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
         .expect("seed request quota holds");
     client
         .batch_execute(include_str!(
+            "../../../../../../migrations/066p01_api_keys_openai_speed.sql"
+        ))
+        .await
+        .expect("seed speed policy and usage log trace");
+    client
+        .batch_execute(include_str!(
             "../../../../../../migrations/069_request_recovery.sql"
         ))
         .await
