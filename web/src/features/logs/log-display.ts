@@ -592,6 +592,19 @@ export function effectiveMultiplier(value: number | null): number | null {
     : null
 }
 
+function speedLabel(tier: string | null | undefined) {
+  if (tier === 'priority' || tier === 'fast') return 'Fast'
+  if (tier === 'ultrafast') return 'Ultrafast'
+  return null
+}
+
+/** A traced downgrade to default takes precedence over legacy tier fields. */
+export function sentSpeedLabel(row: UsageLogRow) {
+  const sent = row.specialSettings?.find((s) => s.key === 'sent_tier')?.value
+  if (sent != null) return speedLabel(sent)
+  return speedLabel(row.serviceTier) ?? (row.speed === 'fast' ? 'Fast' : null)
+}
+
 /** Use the effective billing band for cost labels. */
 export function hasFastMode(row: UsageLogRow): boolean {
   const tier = row.subscriptionBillingTier ?? row.completedBillingTier

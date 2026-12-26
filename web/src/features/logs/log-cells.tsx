@@ -16,6 +16,7 @@ import {
   livePhaseBadgeClass,
   livePhaseLabel,
   resolveThinkingEffortDisplay,
+  sentSpeedLabel,
   statusBadgeClass,
   statusBadgeLabel,
   statusBadgeTooltip,
@@ -276,6 +277,24 @@ export function ThinkingEffortDisplay({
   )
 }
 
+export function SentSpeedBadge({ row }: { row: UsageLogRow }) {
+  const speed = sentSpeedLabel(row)
+  if (!speed) return null
+  const description = row.upstreamServiceTier
+    ? `发送档位 ${speed} · 上游回显 ${row.upstreamServiceTier}`
+    : `发送档位 ${speed}`
+  return (
+    <Badge
+      variant='outline'
+      className='h-4 border-orange-200 bg-orange-50 px-1 text-[10px] leading-tight text-orange-700 dark:border-orange-800 dark:bg-orange-950/30 dark:text-orange-300'
+      title={description}
+      aria-label={description}
+    >
+      {speed}
+    </Badge>
+  )
+}
+
 export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
   const requestedModel = row.originalModel ?? row.model
   const codexDeg =
@@ -313,6 +332,7 @@ export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
         >
           请求：{requestedModel ?? '未知'}
         </span>
+        <SentSpeedBadge row={row} />
         {codexDeg ? (
           <TooltipButton
             dataSlot='codex-degraded-badge'

@@ -649,6 +649,94 @@ describe('in-flight log row rendering and stable key transitions', () => {
   })
 })
 
+describe('sent speed on log rows', () => {
+  function renderRow(row: UsageLogRow, hideCost = false) {
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: [row], nextCursor: null, hasMore: false }] },
+    }
+    return renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        hiddenColumns={hideCost ? ['cost'] : []}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+  }
+
+  it.each([false, true])(
+    'shows unpriced Fast independently of cost (mobile=%s)',
+    (mobile) => {
+      mockState.isMobile = mobile
+      const row = makeLogRow({
+        model: 'gpt-6.3-astra',
+        originalModel: 'gpt-6.3-astra',
+        endpoint: '/v1/responses',
+        protocol: 'openai.responses',
+        serviceTier: 'fast',
+        upstreamServiceTier: 'default',
+        speed: 'standard',
+        costUsd: null,
+        actualCostUsd: null,
+        specialSettings: [
+          { key: 'sent_tier', label: '发送档位', value: 'priority' },
+          {
+            key: 'upstream_service_tier',
+            label: '上游档位回显',
+            value: 'default',
+          },
+        ],
+      })
+      for (const hideCost of [false, true]) {
+        const html = renderRow(row, hideCost)
+        expect(html.match(/>Fast</g)).toHaveLength(1)
+        expect(html).toContain('发送档位 Fast · 上游回显 default')
+        expect(html).not.toContain('$0.00')
+      }
+      const detail = renderToStaticMarkup(
+        <SummaryTab row={row} scrollToRedirect={false} />
+      )
+      expect(detail).toContain('发送档位: Fast（priority）')
+      expect(detail).toContain('上游档位回显: default')
+    }
+  )
+
+  it('uses the sent tier even when the target, billing band or echo differs', () => {
+    const row = makeLogRow({
+      serviceTier: 'ultrafast',
+      subscriptionBillingTier: 'standard',
+      upstreamServiceTier: 'default',
+      specialSettings: [
+        { key: 'key_tier', label: '密钥目标档位', value: 'ultrafast' },
+        { key: 'sent_tier', label: '发送档位', value: 'priority' },
+      ],
+    })
+    expect(renderRow(row)).toContain('>Fast<')
+    row.specialSettings[1].value = 'default'
+    expect(renderRow(row)).not.toMatch(/>(Fast|Ultrafast)</)
+    expect(
+      renderRow(makeLogRow({ upstreamServiceTier: 'priority' }))
+    ).not.toContain('>Fast<')
+  })
+
+  it.each([false, true])(
+    'keeps older rows, 1M and priced requests readable (mobile=%s)',
+    (mobile) => {
+      mockState.isMobile = mobile
+      const html = renderRow(
+        makeLogRow({ serviceTier: 'ultrafast', context1mApplied: true })
+      )
+      expect(html.match(/>Ultrafast</g)).toHaveLength(1)
+      expect(html).toContain('>1M<')
+      expect(html).toContain(formatCurrency(0.012, mobile ? 4 : 6))
+      expect(renderRow(makeLogRow({ speed: 'fast' }))).toContain('>Fast<')
+      expect(
+        renderRow(makeLogRow({ serviceTier: 'priority', costUsd: null }))
+      ).toContain('>Fast<')
+    }
+  )
+})
+
 describe('polling guards, multi-page anti-amplification, and summary decoupling', () => {
   it('stops both auto-fetch paths on 400 cursor_expired until a fresh first page', async () => {
     const qc = new QueryClient()

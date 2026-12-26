@@ -45,6 +45,7 @@ import {
   LOG_FOCUS_RING as FOCUS_RING,
   HrEndpointCell,
   RequestResponseModelDisplay,
+  SentSpeedBadge,
   StatusBadge,
   ThinkingEffortBadge,
   ThinkingEffortDisplay,
@@ -57,7 +58,6 @@ import {
   copyText,
   dedupeUsageLogs,
   displayInputTokens,
-  hasFastMode,
   isCommittedFailure,
   isInFlightLog,
   logRowKey,
@@ -196,8 +196,6 @@ function ToolContinuationsButton({
   )
 }
 
-const FAST_BADGE =
-  'text-[10px] leading-tight px-1 bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/30 dark:text-orange-300 dark:border-orange-800'
 const CONTEXT_1M_BADGE =
   'text-[10px] leading-tight px-1 bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/30 dark:text-purple-300 dark:border-purple-800'
 const TTL_BADGE =
@@ -263,46 +261,13 @@ function HeadCell({
   )
 }
 
-function CostBadges({ row }: { row: UsageLogRow }) {
-  const speed =
-    row.serviceTier === 'ultrafast'
-      ? 'Ultrafast'
-      : hasFastMode(row)
-        ? 'fast'
-        : null
-  const context1m = Boolean(row.context1mApplied)
-  if (speed && context1m) {
-    return (
-      <Badge
-        variant='outline'
-        className='gap-0 px-0.5 text-[9px] leading-3'
-        title={`${speed} + 1M 上下文`}
-      >
-        <span className='text-orange-700 dark:text-orange-300'>{speed}</span>
-        <span className='text-muted-foreground'>·</span>
-        <span className='text-purple-700 dark:text-purple-300'>1M</span>
-      </Badge>
-    )
-  }
-  if (speed) {
-    return (
-      <Badge
-        variant='outline'
-        className={FAST_BADGE}
-        title={`发送档位 ${speed}`}
-      >
-        {speed}
-      </Badge>
-    )
-  }
-  if (context1m) {
-    return (
-      <Badge variant='outline' className={CONTEXT_1M_BADGE}>
-        1M
-      </Badge>
-    )
-  }
-  return null
+function ContextBadge({ row }: { row: UsageLogRow }) {
+  if (!row.context1mApplied) return null
+  return (
+    <Badge variant='outline' className={CONTEXT_1M_BADGE}>
+      1M
+    </Badge>
+  )
 }
 
 function rowInlineError(row: UsageLogRow, inFlight: boolean): string | null {
@@ -687,7 +652,7 @@ const LogRow = memo(function LogRow({
               {row.costBreakdown?.imageBilling
                 ? imageAmount(row)
                 : formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
-              <CostBadges row={row} />
+              <ContextBadge row={row} />
             </TooltipButton>
           )}
         </div>
@@ -888,6 +853,7 @@ const MobileLogRow = memo(function MobileLogRow({
           <span className='min-w-0 truncate font-medium text-foreground'>
             {model || endpointLabel || '-'}
           </span>
+          <SentSpeedBadge row={row} />
           {audit.hasRedirect ? (
             <Badge
               variant='outline'
@@ -965,7 +931,7 @@ const MobileLogRow = memo(function MobileLogRow({
             {row.costBreakdown?.imageBilling
               ? imageAmount(row)
               : formatCurrency(row.actualCostUsd ?? row.costUsd, 4)}
-            <CostBadges row={row} />
+            <ContextBadge row={row} />
           </span>
         )}
       </div>

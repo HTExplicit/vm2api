@@ -974,7 +974,9 @@ export function SummaryTab({
               >
                 {setting.label}
                 {setting.value && setting.key !== 'mismatch'
-                  ? `: ${setting.value}`
+                  ? setting.key === 'sent_tier' && setting.value === 'priority'
+                    ? ': Fast（priority）'
+                    : `: ${setting.value}`
                   : ''}
               </Badge>
             ))}
