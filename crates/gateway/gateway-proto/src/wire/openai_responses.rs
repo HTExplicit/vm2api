@@ -2613,6 +2613,7 @@ struct ActiveToolCallItem {
 pub struct OpenAiResponsesStreamEncoder {
     ids: ResponseIds,
     response_tier: Option<CompactString>,
+    error_retry_after: Option<u64>,
     /// When `true`, writes newline-delimited bare JSON event objects (1 line = 1 WebSocket message)
     /// without `event:` / `data:` SSE wrappers.
     ws_bare_json: bool,
@@ -3025,6 +3026,10 @@ impl OpenAiResponsesStreamEncoder {
 }
 
 impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
+    fn set_error_retry_after(&mut self, seconds: u64) {
+        self.error_retry_after = Some(seconds);
+    }
+
     fn set_service_tier(&mut self, tier: Option<CompactString>) {
         self.response_tier = tier;
     }
@@ -3813,6 +3818,10 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         }
                     }),
                 );
+                if let Some(seconds) = self.error_retry_after.take() {
+                    fields.get_mut("response").expect("response inserted")["error"]["headers"] =
+                        json!({"retry-after":seconds.to_string()});
+                }
                 self.emit_event(out, "response.failed", fields);
                 self.saw_error = true;
             }

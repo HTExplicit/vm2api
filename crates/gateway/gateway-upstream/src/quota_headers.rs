@@ -861,8 +861,27 @@ pub fn extract_codex_runtime_persist_event(
     let credits = parse_codex_credits_headers(headers, now_ms);
     let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
     let is_usage_limit = !status.is_success() && is_codex_usage_limit_text(&text_lower);
-    let is_rate_limited =
-        !status.is_success() && (status == StatusCode::TOO_MANY_REQUESTS || is_usage_limit);
+    // A provider overload or a model-only gate may arrive with HTTP 429.
+    // Keep passive quota observations, but do not park the entire account.
+    use gateway_platform::codex_oauth::{CodexSignal, CodexSignalKind};
+    let signal = body_snippet
+        .filter(|_| !status.is_success())
+        .and_then(|body| serde_json::from_str(body).ok())
+        .and_then(|v| CodexSignal::parse(&v, status.as_u16()));
+    let scoped = parse_codex_quota_exhausted_confirmed(headers) != Some(true)
+        && signal.as_ref().is_some_and(|s| {
+            matches!(
+                s.kind,
+                CodexSignalKind::Overload | CodexSignalKind::Model | CodexSignalKind::RateLimit
+            )
+        });
+    let is_rate_limited = !scoped
+        && !status.is_success()
+        && (status == StatusCode::TOO_MANY_REQUESTS
+            || is_usage_limit
+            || signal
+                .as_ref()
+                .is_some_and(|s| s.kind == CodexSignalKind::Account));
 
     let mut limited_until_ms = None;
     let mut critical = false;
@@ -890,10 +909,29 @@ pub fn extract_codex_runtime_persist_event(
             .map(|sec| now_ms.saturating_add(sec.saturating_mul(1000)));
         let header_retry_ms = parse_retry_after_sec(headers, now_ms)
             .map(|sec| now_ms.saturating_add(sec.saturating_mul(1000)));
-        let until = soonest_cap_reset
-            .or(body_reset_ms)
-            .or(header_retry_ms)
-            .unwrap_or_else(|| now_ms.saturating_add(fallback_ms));
+        let until = if let Some(s) = signal
+            .as_ref()
+            .filter(|s| s.kind == CodexSignalKind::Account)
+        {
+            let at = s
+                .resets_at
+                .and_then(|v| v.checked_mul(1000))
+                .filter(|&t| t > now_ms);
+            let delay = s
+                .resets_in
+                .map(|n| now_ms.saturating_add(n.saturating_mul(1000)));
+            header_retry_ms
+                .or(at)
+                .or(delay)
+                .or(soonest_cap_reset)
+                .unwrap_or_else(|| now_ms.saturating_add(CODEX_DEFAULT_PARK_MS))
+                .min(now_ms.saturating_add(30 * 86_400_000))
+        } else {
+            soonest_cap_reset
+                .or(body_reset_ms)
+                .or(header_retry_ms)
+                .unwrap_or_else(|| now_ms.saturating_add(fallback_ms))
+        };
         limited_until_ms = Some(until);
         extra.insert(
             "codex_limited_until".to_owned(),
@@ -2997,6 +3035,34 @@ mod tests {
         assert_eq!(oi.reset.as_deref(), Some("1800600000"));
         assert_eq!(ev.representative_claim.as_deref(), Some("five_hour"));
         assert_eq!(ev.overage_status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn codex_429_overload_and_model_gates_never_park_the_account() {
+        let headers = header_map(&[("retry-after", "90")]);
+        for code in [
+            "server_is_overloaded",
+            "provider_overloaded",
+            "overloaded_error",
+            "overloaded",
+            "model_cooldown",
+            "rate_limit_exceeded",
+            "subscription_sharing_usage_limit_exceeded",
+            "usage_limit_reached",
+        ] {
+            let body =
+                serde_json::json!({"error":{"code":code,"type":"rate_limit_error"}}).to_string();
+            let parked = extract_codex_runtime_persist_event(
+                &Default::default(),
+                "fixture",
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Some(&body),
+                1000,
+            )
+            .and_then(|ev| ev.limited_until_ms);
+            assert_eq!(parked.is_some(), code == "usage_limit_reached", "{code}");
+        }
     }
 
     #[test]

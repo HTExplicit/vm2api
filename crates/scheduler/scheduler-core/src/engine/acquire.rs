@@ -679,9 +679,22 @@ impl SchedulerEngine {
         // 2. Apply failure attribution & poison detection BEFORE waking waiters on the failed node
         //    so any new cooldown/sink is already visible to woken waiters!
         let failure_snap = self.config.load();
-        if let FailureVerdict::PoisonAbort(reason) =
-            self.apply_failure_with_health(&old_lease, &req.failure, failure_snap.as_ref(), now)
-        {
+        let (current, verdict) = {
+            let _guard = self.health_tracker.lock_codex(&old_lease.node_key);
+            let accepted = self.accept_codex_feedback(&old_lease, Some(&req.failure), true);
+            (
+                accepted,
+                accepted.then(|| {
+                    self.apply_failure_with_health(
+                        &old_lease,
+                        &req.failure,
+                        failure_snap.as_ref(),
+                        now,
+                    )
+                }),
+            )
+        };
+        if let Some(FailureVerdict::PoisonAbort(reason)) = verdict {
             self.try_handoff_for_node(&old_lease.node_key);
             return Err(ScheduleError::PoisonAbort { reason });
         }
@@ -714,7 +727,8 @@ impl SchedulerEngine {
 
         // 4-in-1 atomic sticky unbind (L1 session + held_seats + L2 machine) + watermark bump on node faults.
         let eff_class = health::infer_error_class(&req.failure);
-        let node_fault = !health::is_request_scoped_failure(old_lease.node_type, &req.failure);
+        let node_fault =
+            current && !health::is_request_scoped_failure(old_lease.node_type, &req.failure);
         if node_fault {
             // R7: the failed attempt counts against the old node's quality EWMA.
             self.record_quality(&old_lease.node_key, false, None);

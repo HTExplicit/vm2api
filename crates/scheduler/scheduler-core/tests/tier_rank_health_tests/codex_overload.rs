@@ -260,3 +260,128 @@ async fn codex_overload_does_not_reban_a_half_open_probe() {
     release_ok(&eng, &recovered.lease_id);
     assert_eq!(eng.transient_ban_snapshot(FIRST), (0, None, None));
 }
+
+#[tokio::test]
+async fn codex_late_feedback_cannot_reverse_a_newer_result_or_reset() {
+    for reset in [true, false] {
+        let (eng, _) = setup(&["a", "b"], CredentialHealthMode::Enforce);
+        let pin = |id| {
+            let mut r = request(id);
+            r.pin_node_key = Some(FIRST.into());
+            r.is_admin_diagnostic = true;
+            r
+        };
+        let old = eng.acquire(pin("old")).await.unwrap();
+        let recent = eng.acquire(pin("new")).await.unwrap();
+        if reset {
+            release_err(
+                &eng,
+                &recent.lease_id,
+                ErrorClass::RateLimit429,
+                429,
+                Some(90),
+            );
+            assert_ne!(eng.model_cooldown_until_ms(FIRST, "gpt-5.4"), 0);
+            let result = eng.unrest(UnrestRequest {
+                node_key: FIRST.into(),
+                model_scope: Some("gpt-5.4".into()),
+                permanent_only: false,
+                clear_ban: true,
+                credential_replaced: false,
+            });
+            assert_eq!(result.cleared_cooldowns, 1);
+        } else {
+            release_ok(&eng, &recent.lease_id);
+        }
+        release_err(&eng, &old.lease_id, ErrorClass::RateLimit429, 429, Some(90));
+        assert_eq!(eng.model_cooldown_until_ms(FIRST, "gpt-5.4"), 0);
+        assert_eq!(eng.node_health_snapshot(FIRST), (0, 0, false, 0));
+    }
+}
+
+#[tokio::test]
+async fn codex_older_success_does_not_clear_new_overload_or_same_slot_rate_limit() {
+    let (eng, _) = setup(&["a"], CredentialHealthMode::Off);
+    let old = eng.acquire(request("old")).await.unwrap();
+    let later = eng.acquire(request("later")).await.unwrap();
+    overload(&eng, later.lease_id, Some("server_is_overloaded"), 503);
+    eng.commit(CommitRequest {
+        lease_id: old.lease_id.clone(),
+    });
+    release_ok(&eng, &old.lease_id);
+    assert_ne!(eng.node_health_snapshot(FIRST).1, 0);
+    let old = eng.acquire(request("s1")).await.unwrap();
+    let later = eng.acquire(request("s2")).await.unwrap();
+    release_err(
+        &eng,
+        &later.lease_id,
+        ErrorClass::RateLimit429,
+        429,
+        Some(90),
+    );
+    let before = eng.model_cooldown_until_ms(FIRST, "gpt-5.4");
+    release_ok(&eng, &old.lease_id);
+    assert_ne!(before, 0);
+    assert_eq!(eng.model_cooldown_until_ms(FIRST, "gpt-5.4"), before);
+}
+
+#[tokio::test]
+async fn codex_reset_fences_only_requested_scope_and_preserves_auth_rejection() {
+    let (eng, _) = setup(&["a"], CredentialHealthMode::Off);
+    let same = eng.acquire(request("same")).await.unwrap();
+    let mut other_req = request("other");
+    other_req.model = "gpt-other".into();
+    let other = eng.acquire(other_req).await.unwrap();
+    let auth = eng.acquire(request("auth")).await.unwrap();
+    let stale = eng.codex_stale_marker(&same.lease_id).unwrap();
+    let marker = eng.codex_stale_marker(&auth.lease_id).unwrap();
+    eng.unrest(UnrestRequest {
+        node_key: FIRST.into(),
+        model_scope: Some("gpt-5.4".into()),
+        permanent_only: false,
+        clear_ban: true,
+        credential_replaced: false,
+    });
+    release_err(
+        &eng,
+        &same.lease_id,
+        ErrorClass::RateLimit429,
+        429,
+        Some(90),
+    );
+    assert!(stale.load(std::sync::atomic::Ordering::Acquire));
+    release_err(
+        &eng,
+        &other.lease_id,
+        ErrorClass::RateLimit429,
+        429,
+        Some(90),
+    );
+    assert_ne!(eng.model_cooldown_until_ms(FIRST, "gpt-other"), 0);
+    release_err(&eng, &auth.lease_id, ErrorClass::AuthError, 401, None);
+    assert!(!marker.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn explicit_short_codex_limit_does_not_spill_to_other_models() {
+    let (eng, _) = setup(&["a"], CredentialHealthMode::Enforce);
+    let req = eng.acquire(request("first")).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: req.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: Some("model_cooldown".into()),
+        cooldown_scope: Some("gpt-5.4".into()),
+        retry_after_sec: Some(3),
+        ..Default::default()
+    });
+    assert_eq!(
+        eng.model_cooldown_until_ms(FIRST, "gpt-5.4"),
+        super::fixtures::BAN_T0 + 3000
+    );
+    assert_eq!(eng.node_health_snapshot(FIRST).1, 0);
+    let mut second = request("second");
+    second.model = "gpt-other".into();
+    assert!(eng.acquire(second).await.is_ok());
+}

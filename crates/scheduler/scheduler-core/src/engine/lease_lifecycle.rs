@@ -126,6 +126,13 @@ impl SchedulerEngine {
                     .is_some_and(|prior| prior != slot.node_key));
         let lease = ActiveLease {
             lifecycle: Default::default(),
+            feedback: if slot.node_type == NodeType::CodexVm {
+                self.nodes
+                    .get(&slot.node_key)
+                    .map(|rt| rt.codex_order.begin(&req.model))
+            } else {
+                None
+            },
             codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
             image_scope: req
                 .api_key_scope
@@ -346,20 +353,30 @@ impl SchedulerEngine {
         before_publish();
         // Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed success.
         let mut cleared_cooldown = false;
+        let stripe = self.health_tracker.lock_codex(&lease_snapshot.node_key);
+        let current = self.accept_codex_feedback(&lease_snapshot, None, false);
         if let Some(rt) = self.nodes.get(&lease_snapshot.node_key) {
-            cleared_cooldown = health::record_healthy_recovery(
-                &lease_snapshot.codex_grant,
-                &lease_snapshot.node_key,
-                &lease_snapshot.model,
-                lease_snapshot.quota_group.as_deref(),
-                lease_snapshot.is_probe_one,
-                Some(&lease_snapshot.lease_id),
-                Some(&lease_snapshot.lease_id),
-                &rt,
-                &self.delta_ring,
-                now,
-            );
+            if !current {
+                let mut st = rt.inner.lock();
+                if st.live_leases.contains(&lease_snapshot.lease_id) {
+                    st.committed_leases.insert(lease_snapshot.lease_id.clone());
+                }
+            } else {
+                cleared_cooldown = health::record_healthy_recovery(
+                    &lease_snapshot.codex_grant,
+                    &lease_snapshot.node_key,
+                    &lease_snapshot.model,
+                    lease_snapshot.quota_group.as_deref(),
+                    lease_snapshot.is_probe_one,
+                    Some(&lease_snapshot.lease_id),
+                    Some(&lease_snapshot.lease_id),
+                    &rt,
+                    &self.delta_ring,
+                    now,
+                );
+            }
         }
+        drop(stripe);
         if cleared_cooldown {
             self.try_handoff_for_node(&lease_snapshot.node_key);
         }
@@ -811,70 +828,72 @@ impl SchedulerEngine {
         // Step 1: Health / sticky attribution BEFORE triggering handoff so any newly applied
         // cooldown/429-sink is immediately respected by woken waiters!
         if outcome == ReleaseOutcome::Ok {
-            self.record_quality(&lease.node_key, true, ttft_ms);
-            if let Some(rt) = self.nodes.get(&lease.node_key) {
-                let _ = health::record_healthy_recovery(
-                    &lease.codex_grant,
-                    &lease.node_key,
-                    &lease.model,
-                    lease.quota_group.as_deref(),
-                    lease.is_probe_one,
-                    None,
-                    Some(&lease.lease_id),
-                    &rt,
-                    &self.delta_ring,
-                    now,
-                );
-            }
-            if lease.is_probe_one {
-                self.clear_pool_probe_timestamp(&lease.resolved_pool_id);
-            }
-            health::mark_provider_healthy(&self.provider_last_healthy, lease.provider, now);
-            if lease.committed {
-                let snap = self.config.load();
-                let mode = snap
-                    .raw
-                    .credential_health
-                    .mode_for_node_type(lease.node_type);
-                let _guard = self.health_tracker.lock_codex(&lease.node_key);
-                if mode != CredentialHealthMode::Off
-                    && !self.uses_gemini_model_test(&lease.node_key)
-                    && self
-                        .health_tracker
-                        .accepts(&lease.node_key, &lease.codex_grant)
-                {
-                    // Never hold the node mutex while updating the health tracker.
-                    let lock_generation = if mode == CredentialHealthMode::Enforce
-                        && lease.node_type == NodeType::GeminiEnv
-                    {
-                        self.nodes
-                            .get(&lease.node_key)
-                            .map(|rt| rt.inner.lock().credential_lock_generation)
-                    } else {
-                        None
-                    };
-                    let out = self.health_tracker.observe_inference_success(
-                        lease.node_type,
+            let _guard = self.health_tracker.lock_codex(&lease.node_key);
+            if self.accept_codex_feedback(&lease, None, true) {
+                self.record_quality(&lease.node_key, true, ttft_ms);
+                if let Some(rt) = self.nodes.get(&lease.node_key) {
+                    let _ = health::record_healthy_recovery(
+                        &lease.codex_grant,
                         &lease.node_key,
-                        &snap.raw,
+                        &lease.model,
+                        lease.quota_group.as_deref(),
+                        lease.is_probe_one,
+                        None,
+                        Some(&lease.lease_id),
+                        &rt,
                         &self.delta_ring,
                         now,
                     );
-                    if mode == CredentialHealthMode::Enforce
-                        && out.verdict.is_some_and(|v| !v.quarantined)
+                }
+                if lease.is_probe_one {
+                    self.clear_pool_probe_timestamp(&lease.resolved_pool_id);
+                }
+                health::mark_provider_healthy(&self.provider_last_healthy, lease.provider, now);
+                if lease.committed {
+                    let snap = self.config.load();
+                    let mode = snap
+                        .raw
+                        .credential_health
+                        .mode_for_node_type(lease.node_type);
+                    if mode != CredentialHealthMode::Off
+                        && !self.uses_gemini_model_test(&lease.node_key)
+                        && self
+                            .health_tracker
+                            .accepts(&lease.node_key, &lease.codex_grant)
                     {
-                        if let Some(rt) = self.nodes.get(&lease.node_key) {
-                            let mut st = rt.inner.lock();
-                            if let Some(generation) = lock_generation
-                                && out.accepted > 0
-                            {
-                                st.recover_gemini_inference_lock(generation);
-                                st.sync_fast(&rt.fast);
-                            }
-                            if st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
-                                st.node_cooldown_until_ms = 0;
-                                st.node_cooldown_reason = None;
-                                st.sync_fast(&rt.fast);
+                        // Never hold the node mutex while updating the health tracker.
+                        let lock_generation = if mode == CredentialHealthMode::Enforce
+                            && lease.node_type == NodeType::GeminiEnv
+                        {
+                            self.nodes
+                                .get(&lease.node_key)
+                                .map(|rt| rt.inner.lock().credential_lock_generation)
+                        } else {
+                            None
+                        };
+                        let out = self.health_tracker.observe_inference_success(
+                            lease.node_type,
+                            &lease.node_key,
+                            &snap.raw,
+                            &self.delta_ring,
+                            now,
+                        );
+                        if mode == CredentialHealthMode::Enforce
+                            && out.verdict.is_some_and(|v| !v.quarantined)
+                        {
+                            if let Some(rt) = self.nodes.get(&lease.node_key) {
+                                let mut st = rt.inner.lock();
+                                if let Some(generation) = lock_generation
+                                    && out.accepted > 0
+                                {
+                                    st.recover_gemini_inference_lock(generation);
+                                    st.sync_fast(&rt.fast);
+                                }
+                                if st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
+                                    st.node_cooldown_until_ms = 0;
+                                    st.node_cooldown_reason = None;
+                                    st.sync_fast(&rt.fast);
+                                }
                             }
                         }
                     }
@@ -883,13 +902,6 @@ impl SchedulerEngine {
         } else {
             let node_fault = outcome == ReleaseOutcome::Error
                 && failure.is_some_and(|f| !health::is_request_scoped_failure(lease.node_type, f));
-            if node_fault
-                && !lease.committed
-                && !lease.strict_session_overflow
-                && !lease.is_ephemeral_probe
-            {
-                self.unbind_lease_sticks_on_fault(&lease, now);
-            }
             let is_post_commit_timeout = lease.committed
                 && (outcome == ReleaseOutcome::Timeout
                     || failure.is_some_and(|f| {
@@ -898,28 +910,39 @@ impl SchedulerEngine {
             if outcome != ReleaseOutcome::Aborted && !is_post_commit_timeout {
                 if let Some(f) = failure {
                     let failure_snap = self.config.load();
-                    let verdict =
-                        self.apply_failure_with_health(&lease, f, failure_snap.as_ref(), now);
-                    // R7: only failures attributed to the node count against its quality
-                    // (request faults and cross-node poison requests do not).
-                    if matches!(verdict, FailureVerdict::Recorded)
-                        && !health::is_request_scoped_failure(lease.node_type, f)
-                    {
-                        self.record_quality(&lease.node_key, false, ttft_ms);
-                    }
-                    self.schedule_node_wakeup_if_needed(&lease.node_key, now);
-                    // Only a permanent/auth/credential-unavailable node drops its L1 session pins.
-                    // A transient ban (30s on 5xx) is a slot switch for *this* request — the node
-                    // comes back by itself, and unbinding every sticky session on the slot throws
-                    // away their prompt caches and scatters traffic across accounts. Health
-                    // re-admits the node after the ban window; sessions pinned to it keep their
-                    // affinity (they simply queue on the pool gate while it is banned).
-                    if self.is_node_hard_exclude_unavailable(
-                        &lease.node_key,
-                        Some(failure_snap.as_ref()),
-                        now,
-                    ) {
-                        self.unbind_sticks_for_unavailable_node(None, &lease.node_key);
+                    let guard = self.health_tracker.lock_codex(&lease.node_key);
+                    if self.accept_codex_feedback(&lease, Some(f), true) {
+                        let verdict =
+                            self.apply_failure_with_health(&lease, f, failure_snap.as_ref(), now);
+                        drop(guard);
+                        if node_fault
+                            && !lease.committed
+                            && !lease.strict_session_overflow
+                            && !lease.is_ephemeral_probe
+                        {
+                            self.unbind_lease_sticks_on_fault(&lease, now);
+                        }
+                        // R7: only failures attributed to the node count against its quality
+                        // (request faults and cross-node poison requests do not).
+                        if matches!(verdict, FailureVerdict::Recorded)
+                            && !health::is_request_scoped_failure(lease.node_type, f)
+                        {
+                            self.record_quality(&lease.node_key, false, ttft_ms);
+                        }
+                        self.schedule_node_wakeup_if_needed(&lease.node_key, now);
+                        // Only a permanent/auth/credential-unavailable node drops its L1 session pins.
+                        // A transient ban (30s on 5xx) is a slot switch for *this* request — the node
+                        // comes back by itself, and unbinding every sticky session on the slot throws
+                        // away their prompt caches and scatters traffic across accounts. Health
+                        // re-admits the node after the ban window; sessions pinned to it keep their
+                        // affinity (they simply queue on the pool gate while it is banned).
+                        if self.is_node_hard_exclude_unavailable(
+                            &lease.node_key,
+                            Some(failure_snap.as_ref()),
+                            now,
+                        ) {
+                            self.unbind_sticks_for_unavailable_node(None, &lease.node_key);
+                        }
                     }
                 }
             }

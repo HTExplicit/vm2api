@@ -23,6 +23,7 @@
 
 mod attempt_prep;
 mod billing_and_logging;
+mod codex_feedback;
 mod codex_overload;
 mod dispatch;
 mod failure_and_retry;
@@ -921,6 +922,10 @@ impl FailoverRunner {
         let mut account_model_unsupported_nodes: usize = 0;
         let mut node_attempt_counts: HashMap<NodeKey, usize> = HashMap::new();
         let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
+        // These constraints live for this turn only. Never transfer an
+        // overload exclusion to a subsequent input on the same connection.
+        let mut siwc_backup = false;
+        let mut attempted_accounts = HashSet::<CompactString>::new();
         let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
         let mut queue_recovered = false;
         let mut gemini_model_capacity_nodes: HashSet<NodeKey> = HashSet::new();
@@ -1002,6 +1007,22 @@ impl FailoverRunner {
 
         // Restrict both SIWC and native OAuth attempts to
         // the credential-bound catalog, keeping API-direct requests independent.
+        let mut settings = if codex_responses {
+            match crate::codex_persistent::Settings::parse(inbound_body_json) {
+                Ok(settings) => settings,
+                Err(param) => {
+                    let body = json!({"error":{"type":"invalid_request_error","code":"invalid_persistent_request","param":param,"message":"SDK Persistent requires a 24h deadline, a hosted clock, full input history and no explicit effort"}});
+                    return Ok(UnifiedExecutionOutcome::Immediate(
+                        RenderedClientResponse::json(
+                            StatusCode::BAD_REQUEST,
+                            Bytes::from(body.to_string()),
+                        ),
+                    ));
+                }
+            }
+        } else {
+            Default::default()
+        };
         if codex_responses
             && let Some(param) = crate::log_fields::invalid_codex_effort(inbound_body_json)
         {
@@ -1013,9 +1034,10 @@ impl FailoverRunner {
                 ),
             ));
         }
-        let persistent = codex_responses
-            && crate::log_fields::responses_effort(inbound_body_json)
-                .is_some_and(|s| s.eq_ignore_ascii_case("disabled"));
+        let persistent = settings.sdk
+            || (codex_responses
+                && crate::log_fields::responses_effort(inbound_body_json)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("disabled")));
         let mut speed = key_speed::SpeedPlan::default();
         let speed_policy =
             ctx.api_key
@@ -1206,6 +1228,19 @@ impl FailoverRunner {
                 )));
             }
         }
+        if settings.sdk {
+            settings.start(
+                inbound_body_json,
+                &json!([
+                    ctx.api_key.id,
+                    ctx.api_key.owner_id,
+                    origin_pool_id,
+                    sched_model,
+                    has_stable_scheduler_session.then_some(session_id.as_str())
+                ]),
+                chrono::Utc::now().timestamp(),
+            );
+        }
         let build_acq_req = |acq_req_ctx: &attempt_prep::AcquireRequestBuildCtx<'_>,
                              attempt_no: u32,
                              excluded: Vec<NodeKey>,
@@ -1315,7 +1350,31 @@ impl FailoverRunner {
                     );
                     return Err(GatewayError::Schedule(sched_err));
                 }
-                let next_acq = build_acq_req(
+                let codex_retry = prev_acq.node_type == NodeType::CodexVm
+                    && matches!(
+                        fail_report.error_class,
+                        ErrorClass::RateLimit429
+                            | ErrorClass::QuotaExhausted
+                            | ErrorClass::Overloaded529
+                    );
+                if codex_retry {
+                    hard_exclude_nodes.push(prev_acq.node_key.clone());
+                    let account = &prev_acq.codex_grant.account_key;
+                    if !account.is_empty() {
+                        attempted_accounts.insert(account.clone());
+                    }
+                    let snapshot = self.engine().config_snapshot();
+                    for vm in self.fleet_store().list_vms() {
+                        if vm.node_key.starts_with("codex_vm:")
+                            && snapshot.codex_grant(&vm.node_key).is_some_and(|grant| {
+                                attempted_accounts.contains(&grant.account_key)
+                            })
+                        {
+                            hard_exclude_nodes.push(vm.node_key.clone());
+                        }
+                    }
+                }
+                let mut next_acq = build_acq_req(
                     &acq_req_ctx,
                     host_wait.scheduler_attempt(attempt_idx as u32),
                     hard_exclude_nodes.clone(),
@@ -1323,6 +1382,58 @@ impl FailoverRunner {
                     &attempt_model_gated_nodes,
                     queue_recovered,
                 );
+                if codex_retry {
+                    next_acq.no_queue = true;
+                    if siwc_backup {
+                        let (base, alias) =
+                            gateway_platform::codex_oauth::resolve_codex_fast_alias(sched_model);
+                        let model = base.rsplit('/').next().unwrap_or(&base);
+                        let (model, alias) =
+                            if let Some(stripped) = model.strip_suffix("-ultrafast") {
+                                (stripped, Some("ultrafast".to_owned()))
+                            } else {
+                                (model, alias)
+                            };
+                        let required = if speed.target != key_speed::Tier::Standard {
+                            speed.best(&prev_acq.node_key)
+                        } else {
+                            match inbound_body_json["service_tier"]
+                                .as_str()
+                                .or(alias.as_deref())
+                            {
+                                Some("ultrafast") => key_speed::Tier::Ultra,
+                                Some("priority" | "fast") => key_speed::Tier::Fast,
+                                _ => key_speed::Tier::Standard,
+                            }
+                        };
+                        let allowed = &mut next_acq.api_key_scope.allowed_node_keys;
+                        let mut eligible = Vec::new();
+                        for vm in self.fleet_store().list_vms() {
+                            if !vm.node_key.starts_with("codex_vm:")
+                                || !vm.schedulable
+                                || !vm.proxy_ready
+                                || (!allowed.is_empty() && !allowed.contains(&vm.node_key))
+                                || next_acq.exclude_nodes.contains(&vm.node_key)
+                            {
+                                continue;
+                            }
+                            if let Some(Ok(row)) = self
+                                .codex_client()
+                                .account_model(&vm.vm_id, model, false)
+                                .await
+                                && row["siwc"] == true
+                                && key_speed::Support::from_row(&row, model).best(required)
+                                    == required
+                            {
+                                eligible.push(vm.node_key.clone());
+                            }
+                        }
+                        if eligible.is_empty() {
+                            eligible.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+                        }
+                        *allowed = eligible;
+                    }
+                }
                 let allowed_keys = next_acq.api_key_scope.allowed_node_keys.clone();
                 match speed
                     .acquire(
@@ -1751,6 +1862,7 @@ impl FailoverRunner {
                 && speed.target != key_speed::Tier::Standard)
                 .then(|| speed.best(&node.node_key));
             let selection = AttemptDiagnostics {
+                stale: self.engine().codex_stale_marker(&acquired.lease_id),
                 speed_trace: forced_tier.map(|actual| json!({
                     "client": inbound_body_json["service_tier"].as_str()
                         .filter(|s| matches!(*s, "priority" | "ultrafast" | "fast" | "auto" | "default" | "flex" | "standard"))
@@ -2112,6 +2224,9 @@ impl FailoverRunner {
                     });
                 }
                 let mut diagnostics = selection.clone();
+                if hop_in_slot > 1 && node.node_type == NodeType::CodexVm {
+                    diagnostics.stale = self.engine().renew_codex_attempt(&acquired.lease_id);
+                }
                 let mut make_attempt_log = |diagnostics: &AttemptDiagnostics,
                                             upstream_status: Option<i32>,
                                             upstream_type: Option<String>,
@@ -2395,6 +2510,7 @@ impl FailoverRunner {
                         turn_binding,
                         turn_session.as_deref(),
                         expected_profile.as_ref(),
+                        &settings,
                         forced_tier,
                         Some(deadline),
                         Some(&mut inflight_guard),
@@ -2604,7 +2720,14 @@ impl FailoverRunner {
                                 retryable: host_block,
                                 is_context_length_exceeded: false,
                             };
-                            let mut rendered_err = write_error_as(inbound_proto, &err);
+                            let mut rendered_err = if code == "siwc_unsupported_capability" {
+                                RenderedClientResponse::json(StatusCode::BAD_REQUEST,Bytes::from(json!({
+                                    "error":{"type":"invalid_request_error","code":code,"param":message,
+                                             "message":"SIWC cannot express this configuration update"}
+                                }).to_string()))
+                            } else {
+                                write_error_as(inbound_proto, &err)
+                            };
                             if host_block {
                                 rendered_err.headers.insert(
                                     http::header::RETRY_AFTER,
@@ -2913,9 +3036,8 @@ impl FailoverRunner {
                     dec.set_cc_identity(Arc::clone(identity));
                 }
                 let siwc = target_channel == TargetChannel::CodexOAuth
-                    && up_headers
-                        .get("x-codex-transport")
-                        .is_some_and(|t| t == "ws-siwc" || t == "http-siwc");
+                    && codex_feedback::siwc_transport(&up_headers);
+                siwc_backup = siwc;
                 let response_metadata = |channel| ResponseMetadata {
                     siwc,
                     api_key_id: ctx.api_key.id.clone(),
@@ -2935,6 +3057,8 @@ impl FailoverRunner {
                 let upstream_model = attempt_meta.upstream_model;
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
                 diagnostics.observe_headers(&up_headers);
+                diagnostics.retry_after =
+                    parse_retry_after_sec(&up_headers, self.engine().now_ms());
                 let attempt_reasoning_effort = attempt_meta.actual_reasoning_effort;
                 let attempt_has_tools = attempt_meta.has_tools;
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
@@ -3169,11 +3293,18 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(resp));
                         }
                     };
+                    let mut codex_signal = None;
                     let mut cc_error = None;
                     let mut audio_failover = None;
                     let mut crag_local_validation = false;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        if target_channel == TargetChannel::CodexOAuth {
+                            codex_signal = gateway_platform::codex_oauth::CodexSignal::parse(
+                                &body,
+                                up_status.as_u16(),
+                            );
+                        }
                         crag_local_validation = crag_messages_400
                             && failure_and_retry::is_crag_local_validation(&up_headers, &body);
                         if input_audio
@@ -3212,14 +3343,25 @@ impl FailoverRunner {
                         .is_some_and(|class| class.reason == IMAGE_GENERATION_BLOCKED);
                     let diagnostic_body = (!image_blocked).then_some(err_text.as_str());
                     let codex_quota = if target_channel == TargetChannel::CodexOAuth {
-                        self.apply_codex_response(
-                            node.node_key.clone(),
-                            node.node_id.as_str(),
-                            &node.codex_grant,
-                            up_status,
-                            &up_headers,
-                            Some(&err_text),
-                        )
+                        let account_limit = codex_signal.as_ref().is_some_and(|s| {
+                            s.kind == gateway_platform::codex_oauth::CodexSignalKind::Account
+                        });
+                        if !matches!(up_status.as_u16(), 401 | 403)
+                            && !self
+                                .engine()
+                                .codex_quota_feedback_current(&acquired.lease_id, account_limit)
+                        {
+                            None
+                        } else {
+                            self.apply_codex_response(
+                                node.node_key.clone(),
+                                node.node_id.as_str(),
+                                &node.codex_grant,
+                                up_status,
+                                &up_headers,
+                                Some(&err_text),
+                            )
+                        }
                     } else {
                         let _ = apply_upstream_response_telemetry(
                             self.engine(),
@@ -3247,6 +3389,7 @@ impl FailoverRunner {
                     // ABI 2 shared kernel targets are strictly excluded (shared kernel is the sole credential writer).
                     let mut codex_refresh_grant_dead_reason: Option<CompactString> = None;
                     if target_channel == TargetChannel::CodexOAuth
+                        && !siwc
                         && !codex_401_refreshed
                         && is_codex_token_expired_401(up_status, Some(&err_text))
                         && Instant::now() < deadline
@@ -4015,10 +4158,13 @@ impl FailoverRunner {
                         } else {
                             class.error_class
                         };
-                    let overload_code = (target_channel == TargetChannel::CodexOAuth)
-                        .then(|| codex_overload::http_code(&err_bytes))
-                        .flatten();
-                    let pending = PendingAttemptFailure {
+                    let overload_code = codex_signal
+                        .as_ref()
+                        .filter(|s| {
+                            s.kind == gateway_platform::codex_oauth::CodexSignalKind::Overload
+                        })
+                        .map(|s| s.code);
+                    let mut pending = PendingAttemptFailure {
                         scheduler_signature: if image_blocked {
                             Some(class.reason.clone())
                         } else if audio_unsupported {
@@ -4052,6 +4198,18 @@ impl FailoverRunner {
                             .as_ref(),
                         None,
                     );
+                    if let Some(signal) = &codex_signal {
+                        codex_feedback::apply_http(
+                            &mut pending,
+                            signal,
+                            &mut diagnostics,
+                            sched_model,
+                            self.engine().now_ms(),
+                            siwc,
+                        );
+                        pending.canonical.retryable &= !failover_veto;
+                        canonical.clone_from(&pending.canonical);
+                    }
                     let upstream_body = (!err_text.is_empty())
                         .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
                     let mut attempt_log = make_attempt_log(
@@ -4771,8 +4929,35 @@ impl FailoverRunner {
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     )
                             };
+                            if let Some(signal) = codex_feedback::signal(target_channel, &decoder) {
+                                codex_feedback::apply(
+                                    &mut pending,
+                                    signal,
+                                    &mut diagnostics,
+                                    sched_model,
+                                    self.engine().now_ms(),
+                                );
+                            }
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
+                            }
+                            // The collector can see tool output even before the
+                            // client has received bytes. Never submit that work twice.
+                            if target_channel == TargetChannel::CodexOAuth
+                                && (response_stream::responses_output_started(&decoder)
+                                    || pending.canonical.code == "siwc_response_outcome_unknown"
+                                    || (siwc
+                                        && matches!(
+                                            pending.canonical.code.as_str(),
+                                            "truncated_response"
+                                                | "truncated_stream"
+                                                | "stream_disconnected"
+                                                | "stream_timeout"
+                                                | "upstream_decode_error"
+                                                | "upstream_stream_error"
+                                        )))
+                            {
+                                force_non_retryable = true;
                             }
                             if force_non_retryable {
                                 pending.canonical.retryable = false;
@@ -5725,8 +5910,35 @@ impl FailoverRunner {
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     )
                             };
+                            if let Some(signal) = codex_feedback::signal(target_channel, &decoder) {
+                                codex_feedback::apply(
+                                    &mut pending,
+                                    signal,
+                                    &mut diagnostics,
+                                    sched_model,
+                                    self.engine().now_ms(),
+                                );
+                            }
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
+                            }
+                            // The collector can see tool output even before the
+                            // client has received bytes. Never submit that work twice.
+                            if target_channel == TargetChannel::CodexOAuth
+                                && (response_stream::responses_output_started(&decoder)
+                                    || pending.canonical.code == "siwc_response_outcome_unknown"
+                                    || (siwc
+                                        && matches!(
+                                            pending.canonical.code.as_str(),
+                                            "truncated_response"
+                                                | "truncated_stream"
+                                                | "stream_disconnected"
+                                                | "stream_timeout"
+                                                | "upstream_decode_error"
+                                                | "upstream_stream_error"
+                                        )))
+                            {
+                                force_non_retryable = true;
                             }
                             if force_non_retryable {
                                 pending.canonical.retryable = false;

@@ -128,6 +128,7 @@ async fn handle(
 }
 
 pub fn maintain(weak: Weak<CpRoutesState>) {
+    tokio::spawn(maintain_native_catalogs(weak.clone()));
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -183,4 +184,104 @@ pub fn maintain(weak: Weak<CpRoutesState>) {
             }
         }
     });
+}
+
+// A slow catalog request must never delay an SIWC token exchange. This loop
+// is serial, skips stopped/held slots and has no inference or refresh path.
+async fn maintain_native_catalogs(weak: Weak<CpRoutesState>) {
+    use super::{
+        codex_catalog::{CODEX_CATALOG_ORIGINATOR, CODEX_MODELS_URL, account_catalog_version},
+        vm_codex::bound_exit,
+    };
+    use std::collections::HashMap;
+    let mut retries = HashMap::<String, i64>::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let Some(cp) = weak.upgrade() else { break };
+        if !codex_maint_exclusive(&cp) {
+            continue;
+        }
+        let dir = cp.vm_store.vms_dir();
+        let Ok(ids) =
+            tokio::task::spawn_blocking(move || vm2_slot::vm_file::list_slot_ids(&dir)).await
+        else {
+            continue;
+        };
+        let version = account_catalog_version(&cp);
+        let active_native = |vm: &Value| {
+            active(vm)
+                && vm["status"] == "running"
+                && vm["schedule_off"] != true
+                && vm["schedulable"] != false
+                && vm["node_id"]
+                    .as_str()
+                    .is_none_or(|id| id.is_empty() || id == "local")
+        };
+        retries.retain(|_, next| *next > CpRoutesState::now_ms());
+        for id in ids {
+            if !codex_maint_exclusive(&cp) {
+                break;
+            }
+            if retries.contains_key(&id) {
+                continue;
+            }
+            let Ok(vm) = load_codex_slot(&cp, &id) else {
+                continue;
+            };
+            if !active_native(&vm.vm) || vm.access.is_empty() {
+                continue;
+            }
+            let Ok(slot) = Slot::new(&cp.project_root, &id) else {
+                continue;
+            };
+            let Ok(record) = slot.record() else { continue };
+            if record.is_some_and(|r| r["enabled"] == true) || !slot.native_catalog_due(&vm.access)
+            {
+                continue;
+            }
+            let exit = bound_exit(&vm.vm);
+            let Ok(client) = siwc::client(exit.as_deref()) else {
+                continue;
+            };
+            retries.insert(id.clone(), CpRoutesState::now_ms() + 60_000);
+            let mut req = client
+                .get(CODEX_MODELS_URL)
+                .query(&[("client_version", version.as_str())])
+                .timeout(Duration::from_secs(15))
+                .bearer_auth(&vm.access)
+                .header("accept", "application/json")
+                .header(
+                    "user-agent",
+                    format!("{CODEX_CATALOG_ORIGINATOR}/{version} (linux x86_64)"),
+                )
+                .header("originator", CODEX_CATALOG_ORIGINATOR)
+                .header("version", &version);
+            if !vm.account_id.is_empty() {
+                req = req.header("chatgpt-account-id", &vm.account_id);
+            }
+            let Ok(res) = req.send().await else { continue };
+            if !res.status().is_success()
+                || res.content_length().is_some_and(|s| s > 16 * 1024 * 1024)
+            {
+                continue;
+            }
+            let Ok(payload) = res.json::<Value>().await else {
+                continue;
+            };
+            if !codex_maint_exclusive(&cp) {
+                break;
+            }
+            let Ok(current) = load_codex_slot(&cp, &id) else {
+                continue;
+            };
+            if active_native(&current.vm)
+                && bound_exit(&current.vm) == exit
+                && current.access == vm.access
+                && current.account_id == vm.account_id
+                && slot.save_native_catalog(&vm.access, &payload).is_ok()
+            {
+                retries.remove(&id);
+            }
+        }
+    }
 }

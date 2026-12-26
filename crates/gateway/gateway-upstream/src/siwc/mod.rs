@@ -126,6 +126,42 @@ impl Slot {
                 .clone(),
         )
     }
+    /// The ordinary OAuth partition has its own token-bound capability cache.
+    /// A global policy sync must never populate it from a different account.
+    pub fn native_catalog_due(&self, token: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        let Ok(Some(cache)) = read(&self.dir.join("codex-persistent.json")) else {
+            return true;
+        };
+        let age = now().saturating_sub(cache["fetched_at"].as_i64().unwrap_or_default());
+        !(0..600_000).contains(&age)
+            || cache["binding"] != hex::encode(Sha256::digest(token.as_bytes()))
+    }
+
+    pub fn save_native_catalog(&self, token: &str, payload: &Value) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let rows: Vec<_> = payload["models"]
+            .as_array()
+            .ok_or_else(network)?
+            .iter()
+            .filter_map(catalog::row)
+            .collect();
+        if rows.is_empty() || token.is_empty() {
+            return Err(error(503, "persistent_catalog_unavailable"));
+        }
+        let cache = json!({"models":rows,"fetched_at":now(),"binding":hex::encode(Sha256::digest(token.as_bytes()))});
+        if cache.to_string().len() > 12 * 1024 * 1024 {
+            return Err(error(503, "persistent_catalog_unavailable"));
+        }
+        let _lock = self.lock()?;
+        if self.account()?["access_token"] != token
+            || self.record()?.is_some_and(|r| r["enabled"] == true)
+        {
+            return Err(error(409, "siwc_account_changed"));
+        }
+        save(&self.dir.join("codex-persistent.json"), &cache)
+    }
+
     pub fn oauth_presence(&self) -> Result<Value> {
         let a = self.account()?;
         let expiry = claims(&a["access_token"])["exp"]
@@ -404,11 +440,79 @@ fn can_renew(r: &Value) -> bool {
 }
 fn refresh_at(r: &Value) -> i64 {
     let expiry = if valid(r) {
-        r["expires_at"].as_i64().unwrap_or_default() - 300_000
+        let expires = r["expires_at"].as_i64().unwrap_or_default();
+        let due = expires.saturating_sub(300_000);
+        // A capped session may return a successful exchange whose new access
+        // token is already inside the lead window. Anchor to the saved success
+        // (never to the time of this check, which would postpone it forever).
+        match r["last_refresh_success_at"].as_i64() {
+            Some(last) if last >= due && last < expires => {
+                let remaining = expires - last;
+                last + (remaining / 2).max(30_000).min(remaining)
+            }
+            _ => due,
+        }
     } else {
         0
     };
     expiry
         .max(r["earliest_refresh_at"].as_i64().unwrap_or_default())
         .max(r["retry_at"].as_i64().unwrap_or_default())
+}
+
+#[test]
+fn short_grant_renewal_backs_off_until_half_life_without_delaying_rejections() {
+    let last = now();
+    let mut r = json!({"access_token":"example", "last_refresh_success_at":last, "expires_at":last+240_000});
+    assert_eq!(refresh_at(&r), last + 120_000);
+    r["earliest_refresh_at"] = json!(last + 150_000);
+    assert_eq!(refresh_at(&r), last + 150_000);
+    r["earliest_refresh_at"] = Value::Null;
+    r["expires_at"] = json!(last + 45_000);
+    assert_eq!(refresh_at(&r), last + 30_000);
+    r["expires_at"] = json!(last + 12_000);
+    assert_eq!(refresh_at(&r), last + 12_000);
+    r["access_rejected"] = json!(true);
+    assert!(refresh_at(&r) <= last);
+    r["access_rejected"] = json!(false);
+    r["expires_at"] = json!(last + 3_600_000);
+    assert_eq!(refresh_at(&r), last + 3_300_000);
+}
+
+#[test]
+fn native_catalog_is_atomic_and_does_not_cross_grant_or_partition() {
+    let dir = std::env::temp_dir().join(format!("vm2api-catalog-{}", Uuid::new_v4()));
+    let slot = Slot::new(&dir, "test").unwrap();
+    fs::create_dir_all(&slot.dir).unwrap();
+    let credentials = slot.dir.join("codex-credentials.json");
+    save(
+        &credentials,
+        &json!({"accounts":[{"access_token":"sample"}]}),
+    )
+    .unwrap();
+    let catalog = json!({"models":[{"slug":"fixture","visibility":"list","supported_in_api":true,
+        "supported_reasoning_levels":[{"effort":"persistent"}],
+        "model_messages":{"persistent_instructions":"continue","persistent_turn_budget":{"budget_seconds":900,"instructions":"budget","deadline_template":"{{deadline}}"}}}]});
+    assert!(slot.native_catalog_due("sample"));
+    slot.save_native_catalog("sample", &catalog).unwrap();
+    assert!(!slot.native_catalog_due("sample"));
+    let path = slot.dir.join("codex-persistent.json");
+    let cache = read(&path).unwrap().unwrap();
+    assert!(!cache.to_string().contains("sample"));
+    assert!(crate::codex_uds::profile(&cache["models"][0], "fixture").is_some());
+    assert!(
+        slot.save_native_catalog("sample", &json!({"models":[]}))
+            .is_err()
+    );
+    save(
+        &credentials,
+        &json!({"accounts":[{"access_token":"replacement"}]}),
+    )
+    .unwrap();
+    assert!(slot.native_catalog_due("replacement"));
+    assert!(slot.save_native_catalog("sample", &catalog).is_err());
+    save(&slot.path(), &json!({"enabled":true})).unwrap();
+    assert!(slot.save_native_catalog("replacement", &catalog).is_err());
+    assert_eq!(read(&path).unwrap().unwrap(), cache);
+    fs::remove_dir_all(dir).unwrap();
 }

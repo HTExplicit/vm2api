@@ -1847,12 +1847,21 @@ impl CodexUdsClient {
         file: Option<&CodexFileOwnership>,
         scope: &str,
         siwc_connection: Option<&std::sync::Arc<crate::siwc::WsConnection>>,
+        settings: &crate::codex_persistent::Settings,
+        expected: Option<&PersistentProfile>,
         first: Duration,
         idle: Duration,
         cancel: crate::codex_ws::CancelToken,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
         let slot = crate::siwc::Slot::new(&self.project_root, vm.vm_id.as_str())?;
         if slot.record()?.is_some_and(|r| r["enabled"] == true) {
+            if let Some(param) = &settings.unsupported {
+                return Err(GatewayError::Blocked {
+                    http_status: 400,
+                    code: "siwc_unsupported_capability".into(),
+                    message: param.clone(),
+                });
+            }
             self.verify_response_owner(vm, owner, None)?;
             self.verify_file_owner(vm, file, None)?;
             envelope.account = None;
@@ -1862,11 +1871,51 @@ impl CodexUdsClient {
                 envelope,
                 scope,
                 siwc_connection,
+                expected,
                 first,
                 idle,
                 cancel,
             )
             .await;
+        }
+        if settings.seen {
+            let model = envelope
+                .body
+                .model
+                .rsplit('/')
+                .next()
+                .unwrap_or(&envelope.body.model);
+            let row = self
+                .account_model(vm.vm_id.as_str(), model, false)
+                .await
+                .and_then(Result::ok);
+            if settings.sdk
+                && !row.as_ref().is_some_and(|r| {
+                    r["siwc"] != true
+                        && profile(r, model).is_some_and(|p| p.clock && Some(&p) == expected)
+                })
+            {
+                return Err(GatewayError::Blocked {
+                    http_status: 503,
+                    code: "persistent_catalog_unavailable".into(),
+                    message: "The active account catalog changed".into(),
+                });
+            }
+            let mut out = if let Some(map) = envelope.body.raw_passthrough.take() {
+                serde_json::Value::Object(map)
+            } else {
+                serde_json::to_value(&envelope.body).map_err(|_| stale_response_owner())?
+            };
+            settings.render_oauth(
+                &mut out,
+                &row.unwrap_or_default()["catalog"]["model_messages"],
+                chrono::Utc::now().timestamp(),
+            );
+            let serde_json::Value::Object(map) = out else {
+                return Err(stale_response_owner());
+            };
+            envelope.body.reasoning = map.get("reasoning").cloned();
+            envelope.body.raw_passthrough = Some(map);
         }
         self.dispatch_responses_in_place(
             vm,

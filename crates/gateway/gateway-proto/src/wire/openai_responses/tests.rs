@@ -422,6 +422,7 @@ fn openai_responses_sse_and_ws_encoders_monotonic_seq_assembled_completed_and_ze
 
     // Mid-stream error emits `event: response.failed` and NO `[DONE]`
     let mut err_enc = OpenAiResponsesStreamEncoder::new_sse();
+    err_enc.set_error_retry_after(91);
     let mut err_out = BytesMut::new();
     err_enc
         .encode(
@@ -439,6 +440,7 @@ fn openai_responses_sse_and_ws_encoders_monotonic_seq_assembled_completed_and_ze
     let err_sse = std::str::from_utf8(&err_out).unwrap();
     assert!(err_sse.contains("event: response.failed\n"));
     assert!(!err_sse.contains("[DONE]"));
+    assert!(err_sse.contains(r#""retry-after":"91""#));
 }
 
 #[test]

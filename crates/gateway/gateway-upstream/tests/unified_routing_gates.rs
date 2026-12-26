@@ -2273,6 +2273,9 @@ mod pre_first_frame_failure_exits {
             assert_eq!(rows[0].action.as_deref(), Some("retry_same_slot"));
             assert_eq!(rows[1].action.as_deref(), Some("retry_same_slot"));
             assert_eq!(rows[2].action.as_deref(), Some("stop"));
+            let (until, rank, banned, consecutive) = engine.node_health_snapshot("codex_vm:cvm-1");
+            assert_eq!((until, banned, consecutive), (0, false, 0));
+            assert_ne!(rank, 0);
             server.abort();
             assert_eq!(engine.health().active_leases, 0);
         }

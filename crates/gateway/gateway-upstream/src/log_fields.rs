@@ -429,6 +429,9 @@ pub(crate) fn responses_effort(body: &Value) -> Option<&str> {
 /// (`reasoningEffortOf` parity in `src/lib/protocol/log-fields.mjs:81-102`).
 pub fn reasoning_effort_of_inbound(inbound: &Value) -> Option<&'static str> {
     if inbound.get("input").is_some() {
+        if crate::codex_persistent::sdk_active(inbound) {
+            return Some("persistent");
+        }
         if let Some(raw) = responses_effort(inbound) {
             if raw.eq_ignore_ascii_case("off") {
                 return Some("none");

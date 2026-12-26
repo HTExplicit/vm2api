@@ -113,6 +113,9 @@ pub trait ClientStreamEncoder: Send {
 
     fn set_service_tier(&mut self, _tier: Option<compact_str::CompactString>) {}
 
+    /// Provider retry advice for a terminal frame after HTTP headers were sent.
+    fn set_error_retry_after(&mut self, _seconds: u64) {}
+
     fn set_usage_iterations(&mut self, _iterations: Option<Vec<serde_json::Value>>) {}
 
     fn encode(&mut self, ev: FlatStreamEvent, out: &mut BytesMut) -> Result<(), WireError>;
