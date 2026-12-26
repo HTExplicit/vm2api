@@ -343,6 +343,15 @@ impl Slot {
         if self.ensure_owner(r).is_err() {
             return Some(Err(()));
         }
+        Self::catalog_model(r, model, fresh)
+    }
+
+    // Only use with a record already verified by access() or ensure_owner().
+    fn catalog_model(
+        r: &Value,
+        model: &str,
+        fresh: bool,
+    ) -> Option<std::result::Result<Value, ()>> {
         if fresh
             && now().saturating_sub(r["models_fetched_at"].as_i64().unwrap_or_default()) >= 600_000
         {

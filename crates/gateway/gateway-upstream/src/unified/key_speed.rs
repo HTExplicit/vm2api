@@ -4,7 +4,7 @@ use super::{AcquireRequest, Arc, HashMap, LeaseGuard, NodeKey, SchedulerEngine, 
 use scheduler_proto::{AcquireResponse, FailureReport, ScheduleError};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
-pub(super) enum Tier {
+pub(crate) enum Tier {
     #[default]
     Standard,
     Fast,
@@ -12,7 +12,34 @@ pub(super) enum Tier {
 }
 
 impl Tier {
-    pub(super) fn wire(self) -> Option<&'static str> {
+    pub(super) fn label(self) -> &'static str {
+        self.wire().unwrap_or("default")
+    }
+
+    /// The selected slot and model stay fixed. A stale, missing or narrower
+    /// catalog can only lower a key preference, never confer a new privilege.
+    pub(crate) fn apply_to(
+        &mut self,
+        envelope: &mut gateway_platform::codex_oauth::CodexKernelEnvelope,
+        row: Option<&Value>,
+    ) {
+        let model = envelope.body.model.rsplit('/').next().unwrap_or_default();
+        *self = row
+            .filter(|r| r["id"] == model)
+            .map(|r| Support::from_row(r, model))
+            .unwrap_or_default()
+            .best(*self);
+        envelope.set_service_tier(self.wire());
+    }
+
+    pub(super) fn record(self, trace: &mut Value) {
+        if trace["sent"] != self.label() {
+            trace["sent"] = self.label().into();
+            trace["fallback"] = "capability_changed".into();
+        }
+    }
+
+    pub(crate) fn wire(self) -> Option<&'static str> {
         match self {
             Self::Standard => None,
             Self::Fast => Some("priority"),
@@ -145,6 +172,86 @@ impl SpeedPlan {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn envelope(passthrough: bool) -> gateway_platform::codex_oauth::CodexKernelEnvelope {
+        let body = json!({
+            "model":"openai/gpt-6.2-astra",
+            "service_tier":"ultrafast",
+            "reasoning":{"effort":"disabled"},
+            "input":[{"type":"function_call_output","call_id":"c","output":"ok"}]
+        });
+        let mut env: gateway_platform::codex_oauth::CodexKernelEnvelope =
+            serde_json::from_value(json!({
+                "body":body, "headers":{"x-codex-routing-hint":"model=openai/gpt-6.2-astra;tier=ultrafast"},
+                "session":{"session_id":"fixture","previous_response_id":"resp_parent"}, "stream":true
+            })).unwrap();
+        if passthrough {
+            env.body.raw_passthrough = body.as_object().cloned();
+        }
+        env
+    }
+
+    #[test]
+    fn final_speed_recheck_only_downgrades_and_preserves_a_bound_turn() {
+        let row = json!({"id":"gpt-6.2-astra","siwc":true,"visible":true,
+            "catalog":{"supported_in_api":true,"service_tiers":[{"id":"priority"},{"id":"ultrafast"}]}});
+        let mut native = row.clone();
+        native["siwc"] = false.into();
+        let mut other = row.clone();
+        other["id"] = "other".into();
+        let mut hidden = row.clone();
+        hidden["visible"] = false.into();
+        for (planned, live, expected) in [
+            (Tier::Ultra, Some(&row), Tier::Ultra),
+            (Tier::Fast, Some(&row), Tier::Fast),
+            (Tier::Standard, Some(&row), Tier::Standard),
+            (Tier::Ultra, Some(&native), Tier::Fast),
+            (Tier::Ultra, Some(&hidden), Tier::Standard),
+            (Tier::Ultra, Some(&other), Tier::Standard),
+            (Tier::Fast, None, Tier::Standard),
+            (Tier::Ultra, None, Tier::Standard),
+        ] {
+            for raw in [false, true] {
+                let mut env = envelope(raw);
+                let mut sent = planned;
+                let mut trace =
+                    json!({"target":"ultrafast", "sent":planned.label(), "fallback":"capacity"});
+                sent.apply_to(&mut env, live);
+                sent.record(&mut trace);
+                assert_eq!(sent, expected);
+                assert_eq!(trace["target"], "ultrafast");
+                assert_eq!(trace["sent"], expected.label());
+                assert_eq!(
+                    trace["fallback"],
+                    if planned == sent {
+                        "capacity"
+                    } else {
+                        "capability_changed"
+                    }
+                );
+                let wire = serde_json::to_value(&env.body).unwrap();
+                assert_eq!(
+                    wire.get("service_tier").and_then(Value::as_str),
+                    expected.wire()
+                );
+                assert_eq!(env.body.service_tier.as_deref(), expected.wire());
+                assert_eq!(wire["input"][0]["call_id"], "c");
+                assert_eq!(wire["reasoning"]["effort"], "disabled");
+                assert_eq!(
+                    env.session.previous_response_id.as_deref(),
+                    Some("resp_parent")
+                );
+                let suffix = expected
+                    .wire()
+                    .map(|s| format!(";tier={s}"))
+                    .unwrap_or_default();
+                assert_eq!(
+                    env.headers["x-codex-routing-hint"],
+                    format!("model=openai/gpt-6.2-astra{suffix}")
+                );
+            }
+        }
+    }
 
     #[test]
     fn scoped_tiers_and_siwc_boundary() {

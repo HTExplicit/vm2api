@@ -542,6 +542,7 @@ pub(super) struct ClientCancelDropState {
     pub(super) cache_ttl: Option<ProtoCacheTtl>,
     pub(super) fast_mode: bool,
     pub(super) observed_service_tier: Option<String>,
+    pub(super) speed_trace: Option<Value>,
 }
 
 impl ClientCancelDropState {
@@ -556,6 +557,7 @@ impl ClientCancelDropState {
         self.observed_usage = FlatUsage::default();
         self.extra_billing = ExtraBillingUsage::default();
         self.observed_service_tier = None;
+        self.speed_trace = None;
     }
 
     pub(super) fn observe_usage(&mut self, usage: &FlatUsage) {
@@ -640,6 +642,7 @@ impl ClientCancelDropGuard {
                 cache_ttl: None,
                 fast_mode: false,
                 observed_service_tier: None,
+                speed_trace: None,
             },
         }
     }
@@ -698,6 +701,7 @@ impl Drop for ClientCancelDropGuard {
                 persona_hide: self.state.persona_hide.as_ref(),
                 cache_ttl: self.state.cache_ttl,
                 fast_mode: self.state.fast_mode,
+                speed_trace: self.state.speed_trace.as_ref(),
                 service_tier: eff_tier,
                 upstream_service_tier: self.state.observed_service_tier.as_deref(),
             }),
@@ -763,6 +767,7 @@ pub(super) struct CancelledUsageBilling<'a> {
     pub(super) persona_hide: Option<&'a PersonaHideConfig>,
     pub(super) cache_ttl: Option<ProtoCacheTtl>,
     pub(super) fast_mode: bool,
+    pub(super) speed_trace: Option<&'a Value>,
     pub(super) service_tier: Option<&'a str>,
     pub(super) upstream_service_tier: Option<&'a str>,
 }
@@ -816,6 +821,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
     let mut billed_snapshot: Option<BilledSnapshot> = None;
     let mut billing_pending: Option<(BillingDelta, bool)> = None;
 
+    let speed_trace = billing.as_ref().and_then(|b| b.speed_trace);
     if let Some(b) = billing {
         let mut usage = b.observed_usage.copied().unwrap_or_default();
         if let Some(hide_cfg) = b.persona_hide {
@@ -853,6 +859,8 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                     requested_model,
                     up_model_str,
                     b.service_tier,
+                    speed_trace,
+                    b.upstream_service_tier,
                 );
             let pricing_in = UnifiedPricingInput {
                 input_tokens: in_tok,
@@ -944,6 +952,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
         model: (!requested_model.is_empty()).then(|| requested_model.to_owned()),
         requested_model: (!requested_model.is_empty()).then(|| requested_model.to_owned()),
         upstream_model: upstream_model_opt,
+        openai_speed_trace: speed_trace.map(Value::to_string),
         model_mismatch,
         stream: Some(i32::from(stream)),
         has_tools: Some(i32::from(has_tools)),

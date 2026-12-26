@@ -634,26 +634,19 @@ fn http_body(res: reqwest::Response, idle: Duration, mapping: Mapping) -> CodexB
     CodexBodyStream::Channel(rx)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn dispatch(
-    slot: Slot,
-    vm: &VmRuntimeRecord,
-    env: &CodexKernelEnvelope,
-    scope: &str,
-    connection: Option<&std::sync::Arc<WsConnection>>,
+fn prepare_for_grant(
+    env: &mut CodexKernelEnvelope,
+    record: &Value,
     expected: Option<&crate::codex_uds::PersistentProfile>,
-    first: Duration,
-    idle: Duration,
-    cancel: CancelToken,
-) -> Result<CodexUpstreamResponse> {
-    if !vm.proxy_ready || !vm.schedulable || matches!(vm.status.as_str(), "disabled" | "stopped") {
-        return Err(network());
-    }
-    let exit = gateway_store::bound_codex_egress(vm.proxy_id.as_deref(), vm.proxy_url.as_deref());
-    let client = client(exit.as_deref())?;
-    let record = slot.access(&client, true).await?;
-    if record["enabled"] != true {
-        return Err(error(409, "siwc_mode_changed"));
+    forced_tier: Option<&mut crate::unified::key_speed::Tier>,
+) -> Result<Value> {
+    // Resolve the key preference against the same grant used to send
+    // this turn, after any renewal. Explicit client tiers still use the
+    // normal model and entitlement checks below.
+    if let Some(tier) = forced_tier {
+        let model = env.body.model.rsplit('/').next().unwrap_or_default();
+        let row = Slot::catalog_model(record, model, true).and_then(std::result::Result::ok);
+        tier.apply_to(env, row.as_ref());
     }
     let mut body = prepare(
         serde_json::to_value(&env.body).map_err(|_| unsupported())?,
@@ -696,6 +689,33 @@ pub(crate) async fn dispatch(
             return Err(error(400, "siwc_speed_unavailable"));
         }
     }
+    Ok(body)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch(
+    slot: Slot,
+    vm: &VmRuntimeRecord,
+    env: &mut CodexKernelEnvelope,
+    scope: &str,
+    connection: Option<&std::sync::Arc<WsConnection>>,
+    expected: Option<&crate::codex_uds::PersistentProfile>,
+    forced_tier: Option<&mut crate::unified::key_speed::Tier>,
+    first: Duration,
+    idle: Duration,
+    cancel: CancelToken,
+) -> Result<CodexUpstreamResponse> {
+    if !vm.proxy_ready || !vm.schedulable || matches!(vm.status.as_str(), "disabled" | "stopped") {
+        return Err(network());
+    }
+    let exit = gateway_store::bound_codex_egress(vm.proxy_id.as_deref(), vm.proxy_url.as_deref());
+    let client = client(exit.as_deref())?;
+    let record = slot.access(&client, true).await?;
+    if record["enabled"] != true {
+        return Err(error(409, "siwc_mode_changed"));
+    }
+    let mut body = prepare_for_grant(env, &record, expected, forced_tier)?;
+    let model = body["model"].as_str().ok_or_else(unsupported)?;
     let auth_key: [u8; 32] = Sha256::digest(
         json!([
             vm.vm_id.as_str(),
@@ -964,6 +984,42 @@ pub(crate) async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_expiry_after_admission_keeps_parent_and_explicit_tier_rules() {
+        use crate::unified::key_speed::Tier;
+        let mut env: CodexKernelEnvelope = serde_json::from_value(json!({
+            "body":{"model":"gpt-6.3-astra","service_tier":"priority",
+                "input":[{"type":"function_call_output","call_id":"c","output":"ok"}]},
+            "headers":{}, "session":{"session_id":"fixture","previous_response_id":"resp_parent"},
+            "stream":true
+        }))
+        .unwrap();
+        let mut grant = json!({"models_fetched_at":now(),"models":[{
+            "id":"gpt-6.3-astra","visible":true,"catalog":{"supported_in_api":true,
+                "service_tiers":[{"id":"priority"}]}}]});
+        let mut tier = Tier::Fast;
+        let fresh = prepare_for_grant(&mut env, &grant, None, Some(&mut tier)).unwrap();
+        assert_eq!(fresh["service_tier"], "priority");
+        grant["models_fetched_at"] = json!(now() - 600_000);
+        let sent = prepare_for_grant(&mut env, &grant, None, Some(&mut tier)).unwrap();
+        assert_eq!(tier, Tier::Standard);
+        assert!(sent.get("service_tier").is_none());
+        assert_eq!(sent["previous_response_id"], "resp_parent");
+        assert_eq!(sent["input"], fresh["input"]);
+        assert_eq!(sent["prompt_cache_key"], fresh["prompt_cache_key"]);
+
+        // Without key override the caller's explicit choice must still be checked.
+        grant["models"][0]["catalog"]["service_tiers"] = json!([]);
+        env.set_service_tier(Some("priority"));
+        assert!(matches!(prepare_for_grant(&mut env,&grant,None,None),
+            Err(GatewayError::Blocked {code, ..}) if code=="siwc_speed_unavailable"));
+        grant["models"] = json!([]);
+        assert!(
+            matches!(prepare_for_grant(&mut env,&grant,None,Some(&mut tier)),
+            Err(GatewayError::Blocked {code, ..}) if code=="siwc_model_unavailable")
+        );
+    }
 
     fn remember(
         key: PoolKey,

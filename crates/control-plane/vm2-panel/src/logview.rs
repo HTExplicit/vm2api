@@ -630,7 +630,12 @@ fn special_settings(row: &Value) -> Value {
         out.push(json!({"key":"key_tier","label":"密钥目标档位","value":t["target"]}));
         out.push(json!({"key":"sent_tier","label":"发送档位","value":t["sent"]}));
         if let Some(reason) = t["fallback"].as_str() {
-            out.push(json!({"key":"speed_fallback","label":"降档原因","value": if reason == "capacity" { "目标档位暂时繁忙" } else { "无可用的兼容账号" }}));
+            let label = match reason {
+                "capacity" => "目标档位暂时繁忙",
+                "capability_changed" => "发送前未能确认原加速档位",
+                _ => "无可用的兼容账号",
+            };
+            out.push(json!({"key":"speed_fallback","label":"降档原因","value":label}));
         }
     }
     match s("service_tier") {
@@ -1233,6 +1238,23 @@ pub fn page_name_ids(rows: &[Value], attempts: &[Value]) -> NameIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays_speed_recheck_separately_from_capacity() {
+        let row = json!({"openai_speed_trace":json!({"target":"priority","sent":"default","fallback":"capability_changed"}).to_string()});
+        let settings = special_settings(&row);
+        let entries = settings.as_array().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["key"] == "sent_tier" && e["value"] == "default")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["key"] == "speed_fallback" && e["value"] == "发送前未能确认原加速档位")
+        );
+    }
 
     #[test]
     fn to_usage_log_row_projects_codex_degradation_and_special_setting() {

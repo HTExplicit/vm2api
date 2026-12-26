@@ -1849,6 +1849,7 @@ impl CodexUdsClient {
         siwc_connection: Option<&std::sync::Arc<crate::siwc::WsConnection>>,
         settings: &crate::codex_persistent::Settings,
         expected: Option<&PersistentProfile>,
+        forced_tier: Option<&mut crate::unified::key_speed::Tier>,
         first: Duration,
         idle: Duration,
         cancel: crate::codex_ws::CancelToken,
@@ -1872,11 +1873,24 @@ impl CodexUdsClient {
                 scope,
                 siwc_connection,
                 expected,
+                forced_tier,
                 first,
                 idle,
                 cancel,
             )
             .await;
+        }
+        if let Some(tier) = forced_tier {
+            let model = envelope.body.model.rsplit('/').next().unwrap_or_default();
+            let row = if tier.wire().is_some() {
+                self.account_model(vm.vm_id.as_str(), model, true)
+                    .await
+                    .and_then(Result::ok)
+                    .filter(|r| r["siwc"] != true)
+            } else {
+                None
+            };
+            tier.apply_to(envelope, row.as_ref());
         }
         if settings.seen {
             let model = envelope
