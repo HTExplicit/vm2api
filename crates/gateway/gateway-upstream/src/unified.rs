@@ -1388,6 +1388,12 @@ impl FailoverRunner {
                         let (base, alias) =
                             gateway_platform::codex_oauth::resolve_codex_fast_alias(sched_model);
                         let model = base.rsplit('/').next().unwrap_or(&base);
+                        let (model, alias) =
+                            if let Some(stripped) = model.strip_suffix("-ultrafast") {
+                                (stripped, Some("ultrafast".to_owned()))
+                            } else {
+                                (model, alias)
+                            };
                         let required = if speed.target != key_speed::Tier::Standard {
                             speed.best(&prev_acq.node_key)
                         } else {

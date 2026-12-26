@@ -40,6 +40,23 @@ fn retry(signal: &CodexSignal, header: Option<u64>, now: u64) -> (u64, &'static 
     (60, "default")
 }
 
+pub(super) fn advise_client(
+    channel: TargetChannel,
+    decoder: &AnyUpstreamDecoder,
+    diag: &AttemptDiagnostics,
+    encoder: &mut dyn gateway_proto::wire::ClientStreamEncoder,
+    now: u64,
+) {
+    if let Some(s) = signal(channel, decoder) {
+        let (seconds, source) = retry(s, diag.retry_after, now);
+        if s.kind != CodexSignalKind::Auth
+            && (s.kind != CodexSignalKind::Overload || source == "retry-after")
+        {
+            encoder.set_error_retry_after(seconds);
+        }
+    }
+}
+
 pub(super) fn apply(
     p: &mut PendingAttemptFailure,
     s: &CodexSignal,

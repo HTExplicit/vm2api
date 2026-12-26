@@ -1199,6 +1199,13 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             col.set_usage_iterations(Some(owned));
         }
     }
+    super::codex_feedback::advise_client(
+        target_channel,
+        &decoder,
+        &stream_diagnostics,
+        encoder.as_mut(),
+        log_engine.now_ms(),
+    );
     let first_bytes = encode_stream_events(
         initial_events,
         &mut restorer,
@@ -1471,6 +1478,13 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     {
                         hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
                     }
+                    super::codex_feedback::advise_client(
+                        target_channel,
+                        &decoder,
+                        &stream_diagnostics,
+                        encoder.as_mut(),
+                        log_engine.now_ms(),
+                    );
                     let out_bytes = encode_stream_events(
                         raw_evs,
                         &mut restorer,
@@ -1689,6 +1703,13 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &mut observed_stop_reason,
             &mut stream_error,
         );
+        super::codex_feedback::advise_client(
+            target_channel,
+            &decoder,
+            &stream_diagnostics,
+            encoder.as_mut(),
+            log_engine.now_ms(),
+        );
         if flush_stream_tail(
             &tx,
             tail_evs,
@@ -1887,7 +1908,14 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 codex_request_rejection(target_channel, stream_error.as_ref()).unwrap_or_else(
                     || {
                         decoded_stream_failure(
-                            target_channel == TargetChannel::CodexOAuth,
+                            is_codex_responses_stream(
+                                target_channel,
+                                &ctx_clone.endpoint_kind,
+                                &ctx_clone.headers,
+                            ) || (target_channel == TargetChannel::CodexOAuth
+                                && stream_error_code.as_deref().is_some_and(|c| {
+                                    scheduler_core::health::codex_overload_code(c).is_some()
+                                })),
                             transport_error,
                             stream_error_code.as_deref(),
                         )

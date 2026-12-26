@@ -361,3 +361,27 @@ async fn codex_reset_fences_only_requested_scope_and_preserves_auth_rejection() 
     release_err(&eng, &auth.lease_id, ErrorClass::AuthError, 401, None);
     assert!(!marker.load(std::sync::atomic::Ordering::Acquire));
 }
+
+#[tokio::test]
+async fn explicit_short_codex_limit_does_not_spill_to_other_models() {
+    let (eng, _) = setup(&["a"], CredentialHealthMode::Enforce);
+    let req = eng.acquire(request("first")).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: req.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: Some("model_cooldown".into()),
+        cooldown_scope: Some("gpt-5.4".into()),
+        retry_after_sec: Some(3),
+        ..Default::default()
+    });
+    assert_eq!(
+        eng.model_cooldown_until_ms(FIRST, "gpt-5.4"),
+        super::fixtures::BAN_T0 + 3000
+    );
+    assert_eq!(eng.node_health_snapshot(FIRST).1, 0);
+    let mut second = request("second");
+    second.model = "gpt-other".into();
+    assert!(eng.acquire(second).await.is_ok());
+}

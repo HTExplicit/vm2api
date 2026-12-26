@@ -790,15 +790,25 @@ pub fn apply_failure(
                     .and_then(effective_rate_limit_reset_ms)
                     .filter(|&r| r > now_ms)
                     .map(|r| r.saturating_sub(now_ms).max(1_000));
-                let retry_ms = header_reset_ms
-                    .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)));
+                // An explicit Codex model cooldown is authoritative even for
+                // the only slot. A different quota window cannot extend it.
+                let codex_limit = lease.node_type == NodeType::CodexVm
+                    && failure.cooldown_scope.is_some()
+                    && failure.retry_after_sec.is_some_and(|s| s > 0);
+                let explicit_ms = failure.retry_after_sec.map(|s| s.saturating_mul(1000));
+                let retry_ms = if codex_limit {
+                    explicit_ms
+                } else {
+                    header_reset_ms.or(explicit_ms)
+                };
                 let quota_near_limit = snap
                     .and_then(|s| s.get_node(&lease.node_key).map(|node| (s, node)))
                     .map(|(s, node)| is_quota_near_limit_for_cooldown(s, node, &st, now_ms))
                     .unwrap_or_else(|| st.effective_max_quota_pct(now_ms) >= 90.0);
                 let api_endpoint_timed_cooldown =
                     lease.node_type == NodeType::ApiEndpoint && failure.retry_after_sec != Some(0);
-                let deterministic_rate_limit = api_endpoint_timed_cooldown
+                let deterministic_rate_limit = codex_limit
+                    || api_endpoint_timed_cooldown
                     || header_reset_ms.is_some()
                     || quota_near_limit
                     || failure
@@ -864,7 +874,7 @@ pub fn apply_failure(
                     st.sink_seq = 0;
                     st.sink_is_rate_limit = false;
                     st.sink_expires_at_ms = 0;
-                } else if explicitly_scoped && !is_last_dispatchable_in_pool {
+                } else if explicitly_scoped && (!is_last_dispatchable_in_pool || codex_limit) {
                     // Explicitly scoped limit: leave the sink untouched (neither arm nor clear).
                 } else {
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1200,11 +1210,23 @@ pub fn apply_failure(
                             .min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
                         s
                     };
-                    let dur_ms = failure
-                        .quota_headers
-                        .as_ref()
-                        .and_then(effective_rate_limit_reset_ms)
-                        .map(|reset| reset.saturating_sub(now_ms).max(1_000))
+                    let codex_retry =
+                        if lease.node_type == NodeType::CodexVm && explicit_account_wide {
+                            failure
+                                .retry_after_sec
+                                .filter(|s| *s > 0)
+                                .map(|s| s.saturating_mul(1000))
+                        } else {
+                            None
+                        };
+                    let dur_ms = codex_retry
+                        .or_else(|| {
+                            failure
+                                .quota_headers
+                                .as_ref()
+                                .and_then(effective_rate_limit_reset_ms)
+                                .map(|reset| reset.saturating_sub(now_ms).max(1_000))
+                        })
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
                             NODE_COOLDOWN_LADDER_MS
