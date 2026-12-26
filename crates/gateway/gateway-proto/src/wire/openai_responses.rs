@@ -949,7 +949,6 @@ pub(crate) fn parse_responses_dom(
         .passthrough
         .prompt_cache_key
         .clone()
-        .or_else(|| req.passthrough.previous_response_id.clone())
         .or_else(|| {
             ["conversation_id", "session_id", "thread_id"]
                 .iter()
@@ -990,7 +989,8 @@ pub(crate) fn parse_responses_dom(
                             .map(str::to_owned)
                     })
                 })
-        });
+        })
+        .or_else(|| req.passthrough.previous_response_id.clone());
 
     for (k, v) in obj {
         if matches!(

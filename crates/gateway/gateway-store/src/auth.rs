@@ -680,6 +680,12 @@ impl AuthStore for GatewayAuthStore {
         self.request_hold.is_some()
     }
 
+    fn retain_unknown_request(&self) {
+        if let Some(hold) = &self.request_hold {
+            hold.retain_unknown();
+        }
+    }
+
     async fn reserve_for_dispatch(
         &self,
         key_id: &str,

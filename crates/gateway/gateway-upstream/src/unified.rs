@@ -396,6 +396,86 @@ use gateway_proto::convert::{
 
 pub use crate::craggemini_client::GEMINI_FIRST_BYTE_TIMEOUT_CODE;
 
+fn unavailable_response_owner(
+    owner: Option<&CodexResponseOwner>,
+    error: &scheduler_proto::ScheduleError,
+) -> Option<CanonicalStreamError> {
+    use scheduler_proto::{ExcludeReason as Reason, ScheduleError};
+    let owner = owner?;
+    let unavailable = match error {
+        ScheduleError::NodeNotFound(_) => true,
+        ScheduleError::PoolExhausted { explain, .. } | ScheduleError::NodeBusy { explain, .. } => {
+            explain.excluded.iter().any(|entry| {
+                entry.node == owner.node_key
+                    && matches!(
+                        entry.reason,
+                        Reason::MemberDisabled
+                            | Reason::NodeMissing
+                            | Reason::NodeDisabled
+                            | Reason::KeyScopeFiltered
+                            | Reason::NotSchedulable
+                            | Reason::QuotaExhausted
+                            | Reason::ProxyNotReady
+                            | Reason::PermanentUnschedulable
+                            | Reason::NodeCooldown
+                            | Reason::ModelCooldown
+                            | Reason::InactiveHours
+                    )
+            })
+        }
+        _ => false,
+    };
+    unavailable.then(|| CanonicalStreamError {
+        code: "response_not_portable".into(),
+        message: "The original account is unavailable. Resend the full input history without previous_response_id on a new connection.".to_owned(),
+        status: 409, retryable: false, is_context_length_exceeded: false,
+    })
+}
+
+#[test]
+fn owner_exclusions_only_block_bound_continuations() {
+    use scheduler_proto::{DecisionExplain, ExcludeReason, ExcludedEntry, ScheduleError};
+    let owner = CodexResponseOwner {
+        node_key: "codex_vm:home".into(),
+        account_id: Some("account".into()),
+        kernel_account: None,
+    };
+    let excluded = |reason, node: &str| ScheduleError::PoolExhausted {
+        retry_after_sec: None,
+        explain: Box::new(DecisionExplain {
+            excluded: vec![ExcludedEntry {
+                pool_id: "pool".into(),
+                node: node.into(),
+                reason,
+                detail: String::new(),
+                transient_ban: None,
+            }],
+            ..Default::default()
+        }),
+    };
+    for reason in [
+        ExcludeReason::NotSchedulable,
+        ExcludeReason::QuotaExhausted,
+        ExcludeReason::KeyScopeFiltered,
+    ] {
+        let err = excluded(reason, "codex_vm:home");
+        let rejection = unavailable_response_owner(Some(&owner), &err).unwrap();
+        assert_eq!(rejection.status, 409);
+        assert_eq!(rejection.code, "response_not_portable");
+        assert!(unavailable_response_owner(None, &err).is_none());
+        assert!(
+            unavailable_response_owner(Some(&owner), &excluded(reason, "codex_vm:other")).is_none()
+        );
+    }
+    assert!(
+        unavailable_response_owner(
+            Some(&owner),
+            &excluded(ExcludeReason::CapacityFull, "codex_vm:home")
+        )
+        .is_none()
+    );
+}
+
 fn previous_response_not_found(protocol: WireProtocol) -> UnifiedExecutionOutcome {
     UnifiedExecutionOutcome::Immediate(write_error_as(
         protocol,
@@ -1279,7 +1359,8 @@ impl FailoverRunner {
                             }
                             return Ok(UnifiedExecutionOutcome::Immediate(resp));
                         }
-                        let guard = quota_guard_rejection(&sched_err);
+                        let guard = unavailable_response_owner(codex_response_owner, &sched_err)
+                            .or_else(|| quota_guard_rejection(&sched_err));
                         self.record_schedule_rejection(
                             &ctx,
                             &parsed_inbound,
@@ -1369,7 +1450,8 @@ impl FailoverRunner {
                                 is_context_length_exceeded: false,
                             })
                         } else {
-                            quota_guard_rejection(&sched_err)
+                            unavailable_response_owner(codex_response_owner, &sched_err)
+                                .or_else(|| quota_guard_rejection(&sched_err))
                         };
                         self.record_schedule_rejection(
                             &ctx,
@@ -2368,6 +2450,12 @@ impl FailoverRunner {
                             code,
                             mut message,
                         }) => {
+                            if target_channel == TargetChannel::CodexOAuth
+                                && code == "siwc_response_outcome_unknown"
+                                && let Some(auth) = &cancel_state.request_store
+                            {
+                                auth.retain_unknown_request();
+                            }
                             let host_block = target_channel == TargetChannel::GeminiCrag
                                 && pinned_node_key.is_none()
                                 && http_status == 503

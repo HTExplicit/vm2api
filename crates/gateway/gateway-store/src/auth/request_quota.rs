@@ -6,7 +6,7 @@ use super::{
 use crate::PgPool;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -47,9 +47,19 @@ pub(super) struct RequestHold {
     pool: PgPool,
     cache: Arc<GatewayCache>,
     claimed: AtomicBool,
+    flushes: Arc<AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl RequestHold {
+    pub(super) fn retain_unknown(&self) {
+        // Fence the refund and late cancellation paths with the same one-shot
+        // claim used for settlement. Do not synthesize a terminal delta.
+        if !self.claimed.swap(true, Ordering::AcqRel) {
+            tracing::warn!(op_id = %self.op_id, "unconfirmed dispatch retained for reconciliation");
+        }
+    }
+
     pub(super) fn claim(&self, key_id: &str, requests: u64) -> bool {
         self.key_id == key_id && requests == 1 && !self.claimed.swap(true, Ordering::AcqRel)
     }
@@ -78,7 +88,7 @@ pub(super) async fn release(
 impl Drop for RequestHold {
     fn drop(&mut self) {
         if self.claimed.load(Ordering::Acquire) {
-            // The billing queue now owns this op, including PG/Redis replay.
+            // Either the billing queue owns this op or its outcome is unknown.
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -92,7 +102,11 @@ impl Drop for RequestHold {
             self.op_id.clone(),
             self.owner.clone(),
         );
+        // Register synchronously, before the final request guard can unblock shutdown.
+        // The same shutdown barrier covers both terminal commits and cancellation refunds.
+        let guard = super::billing::InFlightFlushGuard::acquire(&self.flushes, &self.notify);
         rt.spawn(async move {
+            let _guard = guard;
             for backoff in [0, 50, 250] {
                 if backoff > 0 {
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
@@ -275,6 +289,8 @@ impl GatewayAuthStore {
                 pool: self.db.pool().clone(),
                 cache: self.cache.clone(),
                 claimed: AtomicBool::new(false),
+                flushes: self.in_flight_flushes.clone(),
+                notify: self.flush_notify.clone(),
             });
         }
         tracing::debug!(target: "gateway_dispatch::pg_written", request_id = %request);
@@ -366,11 +382,13 @@ impl GatewayAuthStore {
             .query(
                 "WITH expired AS (
             SELECT op_id FROM request_quota_holds WHERE prepare_until <= statement_timestamp()
+              AND dispatch_intent_at IS NULL AND scheduler_request_id IS NULL AND terminal_delta IS NULL
             ORDER BY prepare_until LIMIT 64 FOR UPDATE SKIP LOCKED
         ), reclaimed AS (
             DELETE FROM request_quota_holds USING expired e WHERE request_quota_holds.op_id=e.op_id
         ), due AS (
             SELECT op_id FROM request_quota_holds WHERE recover_after <= statement_timestamp()
+              AND terminal_delta IS NOT NULL
             ORDER BY recover_after LIMIT 32 FOR UPDATE SKIP LOCKED
         ) UPDATE request_quota_holds h SET recover_after=clock_timestamp()+interval '15 seconds'
           FROM due WHERE h.op_id=due.op_id RETURNING h.op_id,h.api_key_id,h.terminal_delta",

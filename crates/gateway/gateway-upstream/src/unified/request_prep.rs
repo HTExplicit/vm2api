@@ -53,10 +53,6 @@ pub(super) fn resolve_unified_scheduler_identity(
             .or_else(|| outer.and_then(|o| o.get("previous_response_id")))
             .and_then(Value::as_str)
             .is_some_and(|id| id.trim() == metadata_session)
-            && super::attempt_prep::request_contains_input_audio(
-                body,
-                WireProtocol::OpenAiResponses,
-            )
         {
             metadata_session = "";
         }

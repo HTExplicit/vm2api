@@ -232,6 +232,10 @@ impl PendingAttemptFailure {
             || is_context_length_exceeded_message(&canonical.message)
         {
             ErrorClass::ContextTooLong
+        } else if canonical.code == "subscription_sharing_usage_limit_exceeded" {
+            ErrorClass::RateLimit429
+        } else if canonical.code == "usage_limit_reached" {
+            ErrorClass::QuotaExhausted
         } else if matches!(canonical.status, 408 | 504) {
             ErrorClass::Timeout
         } else if canonical.code.as_str() == "runtime_queue_full"
@@ -2110,15 +2114,23 @@ pub fn summarize_schedule_error(
     sched_err: &scheduler_proto::ScheduleError,
 ) -> (String, Option<String>) {
     if let Some(explain) = sched_err.explain() {
+        // Keep the full set of reasons visible even when the per-node preview is capped.
+        let reason_name = |reason: scheduler_proto::ExcludeReason| {
+            serde_json::to_value(reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{reason:?}").to_ascii_lowercase())
+        };
+        let mut counts = std::collections::BTreeMap::new();
+        for entry in &explain.excluded {
+            *counts.entry(reason_name(entry.reason)).or_insert(0usize) += 1;
+        }
         let preview: Vec<String> = explain
             .excluded
             .iter()
             .take(8)
             .map(|e| {
-                let reason = serde_json::to_value(e.reason)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{:?}", e.reason).to_ascii_lowercase());
+                let reason = reason_name(e.reason);
                 if e.detail.is_empty() {
                     format!("{}:{reason}", e.node)
                 } else {
@@ -2132,7 +2144,7 @@ pub fn summarize_schedule_error(
             String::new()
         };
         let summary = format!(
-            "resolved_pool={} cfg_v={} order={} excluded={} [{}{more}]",
+            "resolved_pool={} cfg_v={} order={} excluded={} reasons={counts:?} [{}{more}]",
             explain.resolved_pool_id,
             explain.config_version,
             explain.order.len(),

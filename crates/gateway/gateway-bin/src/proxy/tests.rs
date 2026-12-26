@@ -772,6 +772,96 @@ fn ws_compacted_history_replaces_previous_snapshot() {
 }
 
 #[test]
+fn siwc_parent_alias_defaults_and_compaction_are_owner_scoped() {
+    use gateway_upstream::{CodexResponseOwner, PreviousResponseStore, ResponseMetadata};
+    let store = PreviousResponseStore::new();
+    let metadata = ResponseMetadata {
+        siwc: true,
+        api_key_id: "key".into(),
+        root_session_id: Some("session".into()),
+        codex_owner: Some(CodexResponseOwner {
+            node_key: "codex_vm:slot".into(),
+            account_id: Some("account".into()),
+            kernel_account: None,
+        }),
+        ..Default::default()
+    };
+    let mut replay = WsConnectionReplay::new(4, 2048);
+    let parent = decode_ws_response_create_frame(br#"{"type":"response.create","stream_id":"stream","session_id":"session","response":{"model":"gpt-test","prompt_cache_key":"cache","tools":[{"type":"function","name":"read"}],"reasoning":{"effort":"high"}}}"#).unwrap();
+    let summary = json!({"type":"compactionSummary","encrypted_content":"opaque"});
+    let resolve =
+        |replay: &WsConnectionReplay, body: &mut serde_json::Value, key: &str, acct: &str| {
+            resolve_ws_turn_replay(
+                replay,
+                &store,
+                body.as_object_mut().unwrap(),
+                false,
+                key,
+                |_| Some(acct.into()),
+            )
+        };
+    replay.remember(
+        "raw_parent",
+        json!([{"type":"message","content":"old"},{"type":"compaction_trigger"}]),
+        vec![summary.clone()],
+        ws_frame_body_session_fields(&parent),
+        ws_extract_request_defaults(&parent),
+        None,
+        false,
+        metadata.clone(),
+    );
+    let mut delta = json!({"previous_response_id":"raw_parent","input":"next","client_metadata":{"turn_id":"turn"}});
+    let before = delta.clone();
+    assert!(resolve(&replay, &mut delta, "other", "account").is_err());
+    assert!(resolve(&replay, &mut delta, "key", "other").is_err());
+    assert_eq!(delta, before);
+    assert!(
+        !resolve(&replay, &mut delta, "key", "account")
+            .unwrap()
+            .used_prev_store_fallback
+    );
+    assert_eq!(delta["input"][0], summary);
+    assert_eq!(delta["input"].as_array().unwrap().len(), 2);
+    assert_eq!(delta["prompt_cache_key"], "cache");
+    assert_eq!(delta["stream_id"], "stream");
+    assert_eq!(delta["reasoning"]["effort"], "high");
+    assert_eq!(delta["model"], "gpt-test");
+    let mut replace = json!({"input":[summary],"tools":[]});
+    assert!(resolve(&replay, &mut replace, "wrong", "account").is_err());
+    assert!(
+        resolve(&replay, &mut replace, "key", "account")
+            .unwrap()
+            .metadata
+            .is_some()
+    );
+    assert_eq!(replace["tools"], json!([]));
+    replay.remember_global(
+        "latest".into(),
+        metadata,
+        ws_frame_body_session_fields(&parent),
+        ws_extract_request_defaults(&parent),
+        &[],
+    );
+    let mut next = json!({"previous_response_id":"latest","input":"more"});
+    assert!(
+        resolve(&replay, &mut next, "key", "account")
+            .unwrap()
+            .used_prev_store_fallback
+    );
+    assert_eq!(next["previous_response_id"], "resp_latest");
+    assert_eq!(next["tools"][0]["name"], "read");
+    assert!(
+        resolve(
+            &WsConnectionReplay::new(4, 2048),
+            &mut next,
+            "key",
+            "account"
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn ws_siwc_oversized_parent_stays_local_until_verified_compaction() {
     use gateway_upstream::{CodexResponseOwner, PreviousResponseStore, ResponseMetadata};
     let store = PreviousResponseStore::new();

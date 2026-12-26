@@ -69,7 +69,26 @@ pub(super) fn resolve_ws_turn_replay(
         .filter(|id| !id.is_empty() && !replay.contains(id))
         .or_else(|| implicit.map(|(id, _)| id))
     {
-        let metadata = prev_store.metadata(id).ok_or_else(ws_previous_not_found)?;
+        // The stream pump publishes the process cache asynchronously. A new frame
+        // can arrive before that write. Only this connection may vouch for a live
+        // SIWC parent, never another socket with the same key and account.
+        let local = replay.live_parent(id);
+        let id = local.map_or(id, |(wire, _)| wire).to_owned();
+        let stored = prev_store.metadata(&id);
+        if let (Some((_, expected)), Some(found)) = (local, stored.as_ref())
+            && expected != found
+        {
+            tracing::warn!(
+                stage = "resolve",
+                parent_match = false,
+                reason = "metadata_changed",
+                "SIWC replay rejected"
+            );
+            return Err(ws_previous_not_found());
+        }
+        let metadata = stored
+            .or_else(|| local.map(|(_, meta)| meta.clone()))
+            .ok_or_else(ws_previous_not_found)?;
         // The store derives input_audio from expanded items, including new warmup audio.
         if implicit.is_some_and(|(_, expected)| {
             expected.api_key_id != metadata.api_key_id
@@ -79,20 +98,16 @@ pub(super) fn resolve_ws_turn_replay(
             || ((is_warmup
                 || metadata.codex_owner.is_none()
                 || id.starts_with(PreviousResponseStore::WS_WARMUP_PREFIX))
-                && !prev_store.contains_fresh(id))
+                && !prev_store.contains_fresh(&id))
         {
             return Err(ws_previous_not_found());
         }
         let used_prev_store_fallback = if metadata.siwc {
-            // The explicit ID borrows body_map, which restoration may modify.
-            let parent_id = id.to_owned();
-            replay.restore_live_parent(&parent_id, &metadata, body_map)?
+            replay.restore_live_parent(&id, &metadata, body_map)?
         } else {
             true
         };
-        if let Some((id, _)) = implicit
-            && used_prev_store_fallback
-        {
+        if (implicit.is_some() || metadata.siwc) && used_prev_store_fallback {
             body_map.insert("previous_response_id".into(), json!(id));
         }
         return Ok(WsTurnReplayResolution {
@@ -138,7 +153,13 @@ pub(super) fn remember_ws_turn_replay(
     // to hit the truncated connection snapshot, strip `previous_response_id`, and silently drop
     // Turn 1 history/defaults. Advance the implicit chain using only the global reference.
     if used_prev_store_fallback {
-        replay.remember_global(id.into(), metadata, session_fields, &output);
+        replay.remember_global(
+            id.into(),
+            metadata,
+            session_fields,
+            request_defaults,
+            &output,
+        );
         return;
     }
     replay.remember(
@@ -506,7 +527,7 @@ async fn run_responses_ws_session(
     rate_limiter: Option<GatewayRateLimiter>,
     enabled_platforms: EnabledTargetPlatforms,
     max_body_bytes: usize,
-    _inflight: InflightGuard,
+    inflight: InflightGuard,
 ) {
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
@@ -520,7 +541,14 @@ async fn run_responses_ws_session(
 
     loop {
         while pending_queue.is_empty() {
-            let msg = socket.recv().await;
+            let msg = tokio::select! {
+                biased;
+                _ = inflight.shutdown_started() => {
+                    close_ws_with_code(&mut socket, 1012, "Service restart").await;
+                    return;
+                }
+                msg = socket.recv() => msg,
+            };
             match handle_ws_incoming_message(
                 &mut socket,
                 &dp,
@@ -538,6 +566,10 @@ async fn run_responses_ws_session(
             }
         }
 
+        if inflight.shutting_down() {
+            close_ws_with_code(&mut socket, 1012, "Service restart").await;
+            return;
+        }
         let Some(frame_bytes) = pending_queue.pop_front() else {
             continue;
         };
@@ -629,6 +661,12 @@ async fn run_responses_ws_session(
         ) {
             Ok(res) => res,
             Err(err_val) => {
+                tracing::warn!(
+                    stage = "resolve",
+                    parent_match = false,
+                    explicit = body_map.contains_key("previous_response_id"),
+                    "WebSocket replay rejected"
+                );
                 if socket
                     .send(WsMessage::Text(err_val.to_string().into()))
                     .await
@@ -849,6 +887,13 @@ async fn run_responses_ws_session(
             }
         };
 
+        // Authentication and admission may have yielded while the service was closing.
+        // Never start another dispatch from an already upgraded or queued socket.
+        if inflight.shutting_down() {
+            drop(conc_permit);
+            close_ws_with_code(&mut socket, 1012, "Service restart").await;
+            return;
+        }
         let req_id = CompactString::from(format!("ws_{}", uuid::Uuid::new_v4().simple()));
         let u_ctx = UnifiedRequestContext {
             request_id: req_id,

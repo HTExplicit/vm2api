@@ -150,6 +150,46 @@ async fn lost_commit_confirmation_requires_exact_live_operation_and_stage() {
 }
 
 #[tokio::test]
+async fn unconfirmed_dispatch_is_not_billed_or_refunded_by_shutdown() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let (request, db) = auth
+        .prepare_request("k", "unknown", false)
+        .await
+        .unwrap()
+        .unwrap();
+    request.arm_request_impl(db, "scheduler").await.unwrap();
+    request.retain_unknown_request();
+    request.retain_unknown_request();
+    let op = live_op(&pg).await.unwrap();
+    drop(request);
+    auth.drain_billing_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(live_op(&pg).await.as_deref(), Some(op.as_str()));
+    assert_eq!(auth.recover_requests().await.unwrap(), 0);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_cancelled_hold_refund() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let (request, db) = auth
+        .prepare_request("k", "shutdown", false)
+        .await
+        .unwrap()
+        .unwrap();
+    request.arm_request_impl(db, "scheduler").await.unwrap();
+    drop(request);
+    auth.drain_billing_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(live_op(&pg).await.is_none());
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn dispatch_arms_with_one_checkout_and_returns_it_before_scheduling() {
     let Some(pg) = fixture().await else { return };
     let a = store(&pg);

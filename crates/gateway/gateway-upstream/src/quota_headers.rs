@@ -1233,8 +1233,16 @@ pub(crate) fn parse_openai_429_reset_after_sec(raw: &str, now_ms: u64) -> Option
         return None;
     };
     let err = val.get("error")?.as_object()?;
-    let err_type = err.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if err_type != "usage_limit_reached" && err_type != "rate_limit_exceeded" {
+    if !["type", "code"].iter().any(|key| {
+        matches!(
+            err.get(*key).and_then(|v| v.as_str()),
+            Some(
+                "usage_limit_reached"
+                    | "rate_limit_exceeded"
+                    | "subscription_sharing_usage_limit_exceeded"
+            )
+        )
+    }) {
         return None;
     }
     let parse_num = |v: Option<&serde_json::Value>| -> Option<u64> {
@@ -1456,6 +1464,9 @@ fn is_unconfirmed_auth_failure(text_lower: &str) -> bool {
 /// OpenAI/Codex usage-limit body matcher, aligned with `CODEX_USAGE_LIMIT_MESSAGE_RE`
 /// and `/usage_limit_reached/` in `legacy/node/src/lib/pool/codex-slot-pool.mjs:207,358-370`.
 pub(crate) fn is_codex_usage_limit_text(text_lower: &str) -> bool {
+    if text_lower.contains("subscription_sharing_usage_limit_exceeded") {
+        return false;
+    }
     text_lower.contains("usage_limit_reached")
         || text_lower.contains("the usage limit has been reached")
         || text_lower.contains("usage limit has been reached")
@@ -1694,6 +1705,22 @@ pub fn classify_upstream_http_response(
                 && !unauthorized_detail
                 && is_wording_only_ban_text(&text_lower),
             upstream_reason: extract_structured_upstream_reason(&text_lower),
+            ..Default::default()
+        };
+    }
+
+    // Sharing throttles do not prove that the account's 5h or weekly budget is empty.
+    if matches!(code, 400 | 403 | 429)
+        && text_lower.contains("subscription_sharing_usage_limit_exceeded")
+    {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::RateLimit429,
+            reason: CompactString::const_new("subscription_sharing_usage_limit_exceeded"),
+            retryable: true,
+            retry_same_account: false,
+            retry_after_sec: signals
+                .retry_after_sec
+                .or_else(|| parse_openai_429_reset_after_sec(raw, now_ms)),
             ..Default::default()
         };
     }
@@ -2268,7 +2295,6 @@ fn is_gemini_upstream_overload_503_text(text_lower: &str) -> bool {
         || text_lower.contains("high demand")
         || text_lower.contains("service is currently unavailable")
         || text_lower.contains("service temporarily unavailable")
-        || text_lower.contains("temporarily unavailable")
         || text_lower.contains("service unavailable")
         || text_lower == "unavailable"
         || text_lower.starts_with("unavailable:")
@@ -3812,6 +3838,29 @@ mod tests {
         assert!(maint.retry_same_account);
         assert!(!maint.auth_dead);
         assert!(!maint.refusal);
+    }
+
+    #[test]
+    fn gemini_generic_503_and_subscription_sharing_are_distinct() {
+        let empty = HeaderMap::new();
+        let generic = classify_gemini_provider_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &empty,
+            Some(r#"{"error":{"message":"Interactions temporarily unavailable"}}"#),
+            0,
+        );
+        assert_eq!(generic.error_class, ErrorClass::Server5xx);
+        let sharing = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &empty,
+            Some(
+                r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached","resets_in_seconds":90}}"#,
+            ),
+            0,
+        );
+        assert_eq!(sharing.error_class, ErrorClass::RateLimit429);
+        assert_eq!(sharing.retry_after_sec, Some(90));
+        assert!(!sharing.auth_dead && sharing.retryable && !sharing.retry_same_account);
     }
 
     #[test]

@@ -31,6 +31,10 @@ pub trait AuthStore: Send + Sync {
         false
     }
 
+    /// The provider may have accepted the send but did not confirm an outcome.
+    /// Leave an outstanding durable hold for reconciliation, without billing it.
+    fn retain_unknown_request(&self) {}
+
     async fn reserve_for_dispatch(
         &self,
         key_id: &str,

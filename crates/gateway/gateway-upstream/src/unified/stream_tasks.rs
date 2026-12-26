@@ -1853,6 +1853,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
 
     let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
+    if target_channel == TargetChannel::CodexOAuth
+        && stream_error_code.as_deref() == Some("siwc_response_outcome_unknown")
+    {
+        auth_store.retain_unknown_request();
+    }
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
         let failure = if is_committed_gemini_stream_channel(target_channel) {
@@ -2116,7 +2121,25 @@ fn codex_request_rejection(
     error: Option<&gateway_ir::CanonicalStreamError>,
 ) -> Option<FailureReport> {
     let error = error?;
-    if channel != TargetChannel::CodexOAuth || error.status != 400 || error.retryable {
+    if channel != TargetChannel::CodexOAuth {
+        return None;
+    }
+    if matches!(
+        error.code.as_str(),
+        "usage_limit_reached" | "subscription_sharing_usage_limit_exceeded"
+    ) {
+        return Some(FailureReport {
+            http_status: 429,
+            error_class: if error.code == "usage_limit_reached" {
+                ErrorClass::QuotaExhausted
+            } else {
+                ErrorClass::RateLimit429
+            },
+            error_signature: Some(error.code.to_string()),
+            ..FailureReport::default()
+        });
+    }
+    if error.status != 400 || error.retryable {
         return None;
     }
     Some(FailureReport {
@@ -2145,9 +2168,12 @@ fn decoded_stream_failure(
             Some(code) if scheduler_core::health::codex_overload_code(code).is_some() => {
                 Some((503, ErrorClass::Overloaded529))
             }
-            Some("upstream_stream_error" | "stream_reset" | "stream_disconnected") => {
-                Some((200, ErrorClass::Transport))
-            }
+            Some(
+                "siwc_response_outcome_unknown"
+                | "upstream_stream_error"
+                | "stream_reset"
+                | "stream_disconnected",
+            ) => Some((200, ErrorClass::Transport)),
             Some(_) => None,
             None => Some((
                 200,
@@ -2221,6 +2247,27 @@ mod decoded_failure_tests {
         }
     }
 
+    #[test]
+    fn codex_stream_limits_are_not_server_faults() {
+        for (code, expected) in [
+            ("usage_limit_reached", ErrorClass::QuotaExhausted),
+            (
+                "subscription_sharing_usage_limit_exceeded",
+                ErrorClass::RateLimit429,
+            ),
+        ] {
+            let error = gateway_ir::CanonicalStreamError {
+                code: code.into(),
+                message: String::new(),
+                status: 429,
+                retryable: true,
+                is_context_length_exceeded: false,
+            };
+            let report = codex_request_rejection(TargetChannel::CodexOAuth, Some(&error)).unwrap();
+            assert_eq!(report.error_class, expected);
+            assert_eq!(report.http_status, 429);
+        }
+    }
     #[test]
     fn codex_request_errors_do_not_ban_the_slot_after_stream_commit() {
         for code in [

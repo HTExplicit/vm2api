@@ -309,6 +309,24 @@ pub struct InflightGuard {
     coordinator: Arc<HandoverCoordinator>,
 }
 
+impl InflightGuard {
+    pub(crate) fn shutting_down(&self) -> bool {
+        self.coordinator.is_shutting_down()
+    }
+
+    pub(crate) async fn shutdown_started(&self) {
+        loop {
+            let wake = self.coordinator.shutdown_notify.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if self.shutting_down() {
+                return;
+            }
+            wake.await;
+        }
+    }
+}
+
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         let prev = self.coordinator.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -324,6 +342,7 @@ impl Drop for InflightGuard {
 pub struct HandoverCoordinator {
     role: AtomicU8,
     shutting_down: AtomicBool,
+    shutdown_notify: Notify,
     in_flight: AtomicUsize,
     drain_notify: Notify,
     lock_fd: AtomicI32,
@@ -392,6 +411,7 @@ impl HandoverCoordinator {
         Self {
             role: AtomicU8::new(initial_role as u8),
             shutting_down: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
             in_flight: AtomicUsize::new(0),
             drain_notify: Notify::new(),
             lock_fd: AtomicI32::new(fd),
@@ -563,6 +583,9 @@ impl HandoverCoordinator {
 
     pub fn set_shutting_down(&self, val: bool) {
         self.shutting_down.store(val, Ordering::Release);
+        if val {
+            self.shutdown_notify.notify_waiters();
+        }
     }
 
     pub fn in_flight_count(&self) -> usize {
@@ -1270,6 +1293,22 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
+
+    #[tokio::test]
+    async fn shutdown_wakes_idle_and_rejects_queued_ws_turns() {
+        let coord = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let guard = coord.track_request();
+        let wake = guard.shutdown_started();
+        tokio::pin!(wake);
+        assert!(matches!(futures_util::poll!(&mut wake), Poll::Pending));
+        coord.set_shutting_down(true);
+        assert!(guard.shutting_down());
+        assert!(matches!(futures_util::poll!(&mut wake), Poll::Ready(())));
+        assert!(matches!(
+            futures_util::poll!(Box::pin(guard.shutdown_started())),
+            Poll::Ready(())
+        ));
+    }
 
     #[tokio::test]
     async fn wait_inflight_drain_never_loses_wakeup_and_respects_timeout() {

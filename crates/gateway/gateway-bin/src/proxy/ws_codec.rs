@@ -50,18 +50,25 @@ pub(crate) const RESPONSES_WS_REPLAY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const WS_CALLER_SESSION_BODY_KEYS: &[&str] = &[
     "session_id",
     "conversation_id",
+    "thread_id",
     "prompt_cache_key",
     "conversation",
 ];
-const WS_CLIENT_METADATA_SESSION_KEYS: &[&str] =
-    &["session_id", "conversation_id", "thread_id", "turn_id"];
+// turn_id changes on every request and must neither seed nor be inherited by a session.
+const WS_CLIENT_METADATA_SESSION_KEYS: &[&str] = &["session_id", "conversation_id", "thread_id"];
 const WS_INHERITED_RESPONSE_CONFIG_KEYS: &[&str] = &[
+    "model",
     "instructions",
     "tools",
     "tool_choice",
     "parallel_tool_calls",
+    "reasoning",
+    "text",
+    "include",
+    "truncation",
 ];
 pub(super) const WS_UPGRADE_SCOPED_SESSION_HEADERS: &[&str] = &[
+    "session-id",
     "session_id",
     "x-session-id",
     "x-conversation-id",
@@ -284,6 +291,16 @@ pub(crate) fn decode_ws_response_create_frame(
                 );
             }
         }
+        for &key in WS_CALLER_SESSION_BODY_KEYS
+            .iter()
+            .chain(&["stream_id", "client_metadata"])
+        {
+            if !merged.contains_key(key)
+                && let Some(v) = outer.remove(key)
+            {
+                merged.insert(key.to_owned(), v);
+            }
+        }
         merged.insert("stream".to_owned(), serde_json::Value::Bool(true));
         return Ok(merged);
     }
@@ -420,6 +437,7 @@ pub(super) fn ws_frame_body_session_id(
 
 pub(super) fn ws_upgrade_header_session_id(headers: &http::HeaderMap) -> Option<String> {
     for &name in &[
+        "session-id",
         "session_id",
         "x-session-id",
         "x-conversation-id",
@@ -464,7 +482,7 @@ pub(crate) fn normalize_ws_responses_input(
 
 // Large tool results can exceed the WS cache budget long before the upstream
 // context limit. Keep a complete, bounded local copy when it compresses well.
-const MAX_SIWC_REPLAY_INPUT: usize = 32 * 1024 * 1024;
+const MAX_SIWC_REPLAY_INPUT: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 enum ReplayInput {
@@ -536,11 +554,22 @@ fn restore_session_fields(
     fields: Option<&serde_json::Map<String, serde_json::Value>>,
     siwc: bool,
 ) {
-    if siwc
-        && !body.contains_key("stream_id")
-        && let Some(stream) = fields.and_then(|sf| sf.get("stream_id"))
-    {
-        body.insert("stream_id".into(), stream.clone());
+    if siwc && let Some(fields) = fields {
+        // A per-turn client_metadata.turn_id does not replace the cache key or stream.
+        // Never overwrite an explicit session, including an explicit clear.
+        for key in [
+            "stream_id",
+            "prompt_cache_key",
+            "session_id",
+            "thread_id",
+            "conversation_id",
+        ] {
+            if !body.contains_key(key)
+                && let Some(v) = fields.get(key)
+            {
+                body.insert(key.into(), v.clone());
+            }
+        }
     }
     if ws_frame_body_session_id(body).is_none() {
         if let Some(sf) = fields {
@@ -602,6 +631,30 @@ fn replaces_compaction(
             == expected
 }
 
+fn restore_defaults(
+    body: &mut serde_json::Map<String, serde_json::Value>,
+    defaults: Option<&serde_json::Map<String, serde_json::Value>>,
+    inherit_instructions: bool,
+) {
+    if let Some(defaults) = defaults {
+        for &key in WS_INHERITED_RESPONSE_CONFIG_KEYS {
+            if (key != "instructions" || inherit_instructions)
+                && !body.contains_key(key)
+                && let Some(value) = defaults.get(key)
+            {
+                body.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+}
+
+fn is_configuration(item: &serde_json::Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("additional_tools" | "configuration_update")
+    )
+}
+
 fn expand_ws_previous_response(
     body: &mut serde_json::Map<String, serde_json::Value>,
     snapshot: &WsReplaySnapshot,
@@ -614,18 +667,11 @@ fn expand_ws_previous_response(
         snapshot.session_fields.as_ref(),
         snapshot.metadata.siwc,
     );
-    if let Some(ref defaults) = snapshot.request_defaults {
-        for &key in WS_INHERITED_RESPONSE_CONFIG_KEYS {
-            if key == "instructions" && !inherit_instructions {
-                continue;
-            }
-            if !body.contains_key(key) {
-                if let Some(v) = defaults.get(key) {
-                    body.insert(key.to_owned(), v.clone());
-                }
-            }
-        }
-    }
+    restore_defaults(
+        body,
+        snapshot.request_defaults.as_ref(),
+        inherit_instructions,
+    );
     let delta = normalize_ws_responses_input(body.get("input"));
     if snapshot.metadata.siwc
         && !snapshot.local_interrupt
@@ -637,18 +683,18 @@ fn expand_ws_previous_response(
         // A successful compaction consumes its trigger. On a delta following
         // that checkpoint, replay the returned summary, never the command
         // that produced it or the pre-compaction transcript a second time.
-        if snapshot.output.len() == 1
-            && expanded
-                .last()
-                .is_some_and(|item| item["type"] == "compaction_trigger")
-        {
-            expanded.retain(|item| {
-                matches!(
-                    item["type"].as_str(),
-                    Some("additional_tools" | "configuration_update")
-                )
-            });
-        }
+        expanded.retain(is_configuration);
+    } else if snapshot.metadata.siwc
+        && !snapshot.local_interrupt
+        && !expanded.is_empty()
+        && delta.starts_with(&expanded)
+        && delta[expanded.len()..].starts_with(&snapshot.output)
+    {
+        // A complete explicit resend already includes both sides of the parent.
+        return;
+    }
+    if snapshot.metadata.siwc {
+        expanded.retain(|item| item["type"] != "compaction_trigger");
     }
     if snapshot.local_interrupt {
         append_interrupted_calls(&mut expanded, &snapshot.output, &delta);
@@ -763,6 +809,7 @@ struct GlobalParent {
     id: String,
     metadata: gateway_upstream::ResponseMetadata,
     session_fields: Option<serde_json::Map<String, serde_json::Value>>,
+    request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
     compaction: Option<[u8; 32]>,
 }
 
@@ -831,7 +878,10 @@ impl WsConnectionReplay {
         is_warmup: bool,
         metadata: gateway_upstream::ResponseMetadata,
     ) {
-        let id = id.into();
+        let mut id = id.into();
+        if metadata.siwc {
+            id = gateway_proto::wire::openai_responses::responses_wire_id(&id);
+        }
         if id.is_empty() {
             return;
         }
@@ -848,6 +898,22 @@ impl WsConnectionReplay {
             .saturating_add(estimate_ws_map_bytes(request_defaults.as_ref()))
             .saturating_add(ws_chain_session_id.as_ref().map_or(0, String::len))
             .saturating_add(64);
+        // A completed checkpoint supersedes the transcript even when the latter
+        // cannot be packed. Keep configuration and any output after the summary.
+        let mut input = match input {
+            serde_json::Value::String(text)
+                if metadata.siwc && text.len() >= RESPONSES_WS_REPLAY_MAX_BYTES =>
+            {
+                json!([{"type":"message","role":"user","content":text}])
+            }
+            other => other,
+        };
+        if metadata.siwc
+            && compacted_context(&output).is_some()
+            && let Some(items) = input.as_array_mut()
+        {
+            items.retain(is_configuration);
+        }
         let input_bytes = estimate_ws_json_bytes(&input);
         let mut entry_bytes = fixed_bytes.saturating_add(input_bytes);
         let input = if metadata.siwc && !is_warmup && entry_bytes > self.max_bytes {
@@ -858,7 +924,7 @@ impl WsConnectionReplay {
             let Some(packed) = packed else {
                 // No partial snapshot. Only the authenticated live socket can
                 // continue with a delta when the entire input cannot fit.
-                self.remember_global(id, metadata, session_fields, &output);
+                self.remember_global(id, metadata, session_fields, request_defaults, &output);
                 return;
             };
             entry_bytes = fixed_bytes + packed.len();
@@ -866,6 +932,18 @@ impl WsConnectionReplay {
         } else {
             ReplayInput::Plain(input)
         };
+        if metadata.siwc {
+            tracing::debug!(
+                stage = "snapshot",
+                mode = if matches!(&input, ReplayInput::Packed(_)) {
+                    "packed"
+                } else {
+                    "plain"
+                },
+                bytes = entry_bytes,
+                "SIWC replay"
+            );
+        }
         let snap = WsReplaySnapshot {
             metadata,
             input,
@@ -885,7 +963,7 @@ impl WsConnectionReplay {
     }
 
     pub(super) fn contains(&self, id: &str) -> bool {
-        self.items.contains_key(id)
+        self.resolve_explicit(id).is_ok()
     }
 
     pub(crate) fn resolve_explicit(
@@ -894,6 +972,13 @@ impl WsConnectionReplay {
     ) -> Result<&WsReplaySnapshot, serde_json::Value> {
         self.items
             .get(previous_id)
+            .or_else(|| {
+                self.items
+                    .get(&gateway_proto::wire::openai_responses::responses_wire_id(
+                        previous_id,
+                    ))
+                    .filter(|s| s.metadata.siwc)
+            })
             .ok_or_else(ws_previous_not_found)
     }
 
@@ -902,11 +987,20 @@ impl WsConnectionReplay {
         id: String,
         metadata: gateway_upstream::ResponseMetadata,
         session_fields: Option<serde_json::Map<String, serde_json::Value>>,
+        request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
         output: &[serde_json::Value],
     ) {
+        let id = if metadata.siwc {
+            tracing::debug!(stage = "snapshot", mode = "live", "SIWC replay");
+            gateway_proto::wire::openai_responses::responses_wire_id(&id)
+        } else {
+            id
+        };
         self.forget(&id);
         self.latest_global = Some(GlobalParent {
             id,
+            request_defaults: request_defaults
+                .filter(|d| metadata.siwc && estimate_ws_map_bytes(Some(d)) <= 1024 * 1024),
             session_fields: session_fields
                 .filter(|sf| metadata.siwc && estimate_ws_map_bytes(Some(sf)) <= 64 * 1024),
             compaction: if metadata.siwc {
@@ -916,6 +1010,15 @@ impl WsConnectionReplay {
             },
             metadata,
         });
+    }
+
+    pub(super) fn live_parent(
+        &self,
+        id: &str,
+    ) -> Option<(&str, &gateway_upstream::ResponseMetadata)> {
+        let p = self.latest_global.as_ref()?;
+        (p.metadata.siwc && p.id == gateway_proto::wire::openai_responses::responses_wire_id(id))
+            .then_some((&p.id, &p.metadata))
     }
 
     pub(super) fn restore_live_parent(
@@ -930,6 +1033,8 @@ impl WsConnectionReplay {
             .filter(|p| p.id == id && p.metadata == *meta)
             .ok_or_else(ws_previous_not_found)?;
         restore_session_fields(body, parent.session_fields.as_ref(), true);
+        let implicit = !body.contains_key("previous_response_id");
+        restore_defaults(body, parent.request_defaults.as_ref(), implicit);
         if replaces_compaction(body, parent.compaction) {
             body.remove("previous_response_id");
             return Ok(false);
@@ -945,9 +1050,10 @@ impl WsConnectionReplay {
         let parent = self.latest_global.as_ref()?;
         if is_warmup
             || body.contains_key("previous_response_id")
-            || ws_input_contains_prior_assistant_turn(&normalize_ws_responses_input(
-                body.get("input"),
-            ))
+            || (!replaces_compaction(body, parent.compaction)
+                && ws_input_contains_prior_assistant_turn(&normalize_ws_responses_input(
+                    body.get("input"),
+                )))
         {
             return None;
         }
@@ -989,17 +1095,14 @@ impl WsConnectionReplay {
                 let incoming_input = normalize_ws_responses_input(body.get("input"));
                 // Codex resends a replacement history after remote compaction. Prepending
                 // the prior snapshot would replay compaction_trigger and duplicate the summary.
-                if last_snap.output.iter().any(|item| {
-                    matches!(
-                        item.get("type").and_then(serde_json::Value::as_str),
-                        Some("compaction" | "compaction_summary")
-                    )
-                }) && incoming_input.iter().any(|item| {
-                    matches!(
-                        item.get("type").and_then(serde_json::Value::as_str),
-                        Some("compaction" | "compaction_summary")
-                    )
-                }) {
+                if replaces_compaction(body, compacted_context(&last_snap.output)) {
+                    authorize(&last_snap.metadata)?;
+                    restore_session_fields(
+                        body,
+                        last_snap.session_fields.as_ref(),
+                        last_snap.metadata.siwc,
+                    );
+                    restore_defaults(body, last_snap.request_defaults.as_ref(), true);
                     return Ok(last_snap.ws_chain_session_id.clone());
                 }
                 let prev_input = last_snap.input.items()?;

@@ -61,8 +61,8 @@ struct Live {
 
 impl Live {
     fn matches_id(&self, id: &str) -> bool {
-        self.response_id == id
-            || gateway_proto::wire::openai_responses::responses_wire_id(&self.response_id) == id
+        use gateway_proto::wire::openai_responses::responses_wire_id;
+        !id.trim().is_empty() && responses_wire_id(&self.response_id) == responses_wire_id(id)
     }
 }
 
@@ -152,6 +152,17 @@ fn take_live(key: PoolKey, binding: Binding, wanted: Option<&str>) -> Result<Opt
     if let Some(id) = wanted
         && matching.is_none_or(|c| !c.matches_id(id))
     {
+        let reason = match pool.get(&key) {
+            None => "no_socket",
+            Some(c) if c.binding != binding => "binding_changed",
+            Some(_) => "different_parent",
+        };
+        tracing::warn!(
+            stage = "checkout",
+            parent_match = false,
+            reason,
+            "SIWC continuation unavailable"
+        );
         // A stale ID must not take the socket away from its real successor.
         return Err(previous_missing());
     }
@@ -308,6 +319,61 @@ fn prepare(mut v: Value, session: Option<&str>) -> Result<Value> {
     Ok(v)
 }
 
+fn checkpoint(item: &Value) -> bool {
+    item["type"]
+        .as_str()
+        .is_some_and(gateway_proto::wire::openai_responses::is_compaction_block_type)
+        && nonempty(&item["encrypted_content"])
+}
+
+// A checkpoint consumes earlier triggers. Only a final trigger requests another
+// compaction. Preserve tool calls needed by results after a checkpoint.
+fn normalize_compaction(items: &mut Vec<Value>) {
+    let last = items.len().saturating_sub(1);
+    // A standalone compact response can retain user messages ahead of the
+    // encrypted summary. Only cut an obsolete prefix when it includes a trigger
+    // or an earlier checkpoint. The connection cache handles the delta case.
+    let boundary = items.iter().rposition(checkpoint).filter(|idx| {
+        items[..*idx]
+            .iter()
+            .any(|i| checkpoint(i) || i["type"] == "compaction_trigger")
+    });
+    if boundary.is_none() && !items.iter().any(|i| i["type"] == "compaction_trigger") {
+        return;
+    }
+    let results: std::collections::HashSet<String> = boundary
+        .into_iter()
+        .flat_map(|idx| &items[idx + 1..])
+        .filter(|item| {
+            matches!(
+                item["type"].as_str(),
+                Some("function_call_output" | "custom_tool_call_output")
+            )
+        })
+        .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
+        .collect();
+    let mut index = 0;
+    items.retain(|item| {
+        let i = index;
+        index += 1;
+        if item["type"] == "compaction_trigger" {
+            return i == last;
+        }
+        if boundary.is_none_or(|b| i >= b) {
+            return true;
+        }
+        matches!(
+            item["type"].as_str(),
+            Some("additional_tools" | "configuration_update")
+        ) || (matches!(
+            item["type"].as_str(),
+            Some("function_call" | "custom_tool_call")
+        ) && item["call_id"]
+            .as_str()
+            .is_some_and(|id| results.contains(id)))
+    });
+}
+
 // A store:false request can carry complete inline output. Avoid asking the
 // service to look up IDs for those items, but leave references and call IDs intact.
 fn inline_history(body: &mut Value) {
@@ -324,20 +390,26 @@ fn inline_history(body: &mut Value) {
             continue;
         }
         let complete = match item["type"].as_str() {
-            Some("reasoning" | "compaction" | "compaction_summary") => {
+            Some("reasoning" | "compaction" | "compaction_summary" | "compactionSummary") => {
                 nonempty(&item["encrypted_content"])
             }
             Some("message") => {
-                item["role"] == "assistant"
-                    && (nonempty(&item["content"])
-                        || item["content"]
-                            .as_array()
-                            .is_some_and(|parts| !parts.is_empty()))
+                matches!(
+                    item["role"].as_str(),
+                    Some("assistant" | "user" | "system" | "developer")
+                ) && (nonempty(&item["content"])
+                    || item["content"]
+                        .as_array()
+                        .is_some_and(|parts| !parts.is_empty()))
             }
             Some("function_call" | "custom_tool_call") => {
                 nonempty(&item["call_id"])
                     && nonempty(&item["name"])
                     && (item["arguments"].is_string() || item["input"].is_string())
+            }
+            Some("function_call_output" | "custom_tool_call_output") => {
+                nonempty(&item["call_id"])
+                    && (item["output"].is_string() || item["output"].is_array())
             }
             _ => false,
         };
@@ -392,9 +464,8 @@ fn frame(v: &mut Value, live: Option<&Live>) -> Result<(Prefix, Option<Vec<Value
                 .drain(..omit)
                 .collect(),
         );
-    } else if !incremental {
-        inline_history(v);
     }
+    inline_history(v);
     v.as_object_mut().ok_or_else(unsupported)?.remove("stream");
     v["type"] = json!("response.create");
     Ok((prefix, omitted))
@@ -407,15 +478,50 @@ fn rejected_parent(event: &Value) -> bool {
     event["type"] == "error"
         && event.get("status").is_none_or(|status| status == 400)
         && error["type"] == "invalid_request_error"
-        && matches!(
+        && (matches!(
             error["code"].as_str(),
             Some("previous_response_not_found" | "unsupported_persisted_item_context")
-        )
+        ) || (error["code"] == "validation_error" && error["param"] == "previous_response_id"))
 }
 
 fn restore_full(mut body: Value, mut prefix: Vec<Value>) -> Option<Value> {
     body.as_object_mut()?.remove("previous_response_id");
     prefix.append(body["input"].as_array_mut()?);
+    if prefix.iter().any(|item| {
+        item["type"] == "item_reference"
+            || (item["type"] == "reasoning" && !nonempty(&item["encrypted_content"]))
+            || (item.get("type").is_none() && item.get("id").is_some())
+    }) {
+        return None;
+    }
+    normalize_compaction(&mut prefix);
+    let mut calls = std::collections::HashSet::new();
+    for item in &prefix {
+        match item["type"].as_str() {
+            Some("function_call" | "custom_tool_call") => {
+                let custom = item["type"] == "custom_tool_call";
+                if !nonempty(&item["name"])
+                    || !item[if custom { "input" } else { "arguments" }].is_string()
+                    || !calls.insert((custom, item["call_id"].as_str()?))
+                {
+                    return None;
+                }
+            }
+            Some("function_call_output" | "custom_tool_call_output") => {
+                if !calls.remove(&(
+                    item["type"] == "custom_tool_call_output",
+                    item["call_id"].as_str()?,
+                )) || !(item["output"].is_string() || item["output"].is_array())
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !calls.is_empty() {
+        return None;
+    }
     body["input"] = Value::Array(prefix);
     inline_history(&mut body);
     Some(body)
@@ -545,6 +651,11 @@ pub(crate) async fn dispatch(
     {
         body["previous_response_id"] = json!(id);
     }
+    if !nonempty(&body["previous_response_id"])
+        && let Some(items) = body.get_mut("input").and_then(Value::as_array_mut)
+    {
+        normalize_compaction(items);
+    }
     let model = body["model"].as_str().ok_or_else(unsupported)?;
     if let Some(rows) = record["models"].as_array() {
         let row = rows
@@ -604,6 +715,12 @@ pub(crate) async fn dispatch(
     }
     let has_parent = nonempty(&body["previous_response_id"]);
     if has_parent && live.is_none() {
+        tracing::warn!(
+            stage = "checkout",
+            parent_match = true,
+            reason = "socket_closed",
+            "SIWC continuation unavailable"
+        );
         return Err(previous_missing());
     }
     let first = if first.is_zero() {
@@ -666,6 +783,19 @@ pub(crate) async fn dispatch(
         });
     }
     let (mut history, omitted) = frame(&mut body, live.as_ref())?;
+    let mode = if omitted.is_some() {
+        "verified_prefix"
+    } else if has_parent {
+        "live"
+    } else {
+        "full"
+    };
+    tracing::debug!(
+        stage = "send",
+        mode,
+        parent_match = live.is_some(),
+        "SIWC dispatch"
+    );
     let mut ws = cached.or(socket).ok_or_else(network)?;
     let wire = Message::text(body.to_string());
     let mut recovery = omitted.map(|prefix| (body, prefix));
@@ -714,6 +844,12 @@ pub(crate) async fn dispatch(
                 && slot.ensure_owner(&current).is_ok()
                 && let Some(full) = restore_full(sent, prefix)
             {
+                tracing::info!(
+                    stage = "recover",
+                    mode,
+                    reason = "explicit_parent_rejection",
+                    "SIWC full history retry"
+                );
                 let wire = Message::text(full.to_string());
                 if cancel.is_cancelled() || tx.is_closed() {
                     return;
@@ -734,6 +870,19 @@ pub(crate) async fn dispatch(
             }
             mapping.restore(&mut event);
             let kind = event["type"].as_str().unwrap_or_default();
+            if matches!(kind, "response.failed" | "error") {
+                tracing::warn!(
+                    stage = "upstream",
+                    mode,
+                    parent_match = has_parent || mode == "verified_prefix",
+                    reason = if rejected_parent(&event) {
+                        "parent_rejected"
+                    } else {
+                        "no_safe_retry"
+                    },
+                    "SIWC turn rejected"
+                );
+            }
             if !kind
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -825,6 +974,60 @@ mod tests {
             assert_eq!(frame(&mut delta, Some(&parent)).unwrap().0.len, 1);
             assert!(take_live(key, binding, Some(id)).is_err());
         }
+    }
+
+    #[test]
+    fn siwc_inline_checkpoint_preserves_config_and_calls_not_stale_ids() {
+        let mut supplied = vec![
+            json!({"type":"message","role":"user","content":"keep"}),
+            json!({"type":"compaction","encrypted_content":"a"}),
+        ];
+        normalize_compaction(&mut supplied);
+        assert_eq!(supplied.len(), 2);
+        assert!(
+            restore_full(
+                json!({"input":[{"type":"function_call_output","call_id":"orphan","output":"ok"}]}),
+                vec![]
+            )
+            .is_none()
+        );
+        let mut body = json!({"input":[
+            {"type":"additional_tools","tools":[]},
+            {"type":"message","role":"user","content":"old"},
+            {"type":"function_call","id":"f","call_id":"pair","name":"read","arguments":"{}"},
+            {"type":"compaction_trigger"},
+            {"type":"compaction","id":"old","encrypted_content":"old"},
+            {"type":"compactionSummary","id":"c","encrypted_content":"opaque"},
+            {"type":"function_call_output","id":"result","call_id":"pair","output":"ok"},
+            {"type":"reasoning","id":"r","encrypted_content":"cipher"},
+            {"type":"compaction_trigger"},{"type":"compaction_trigger"}
+        ]});
+        normalize_compaction(body["input"].as_array_mut().unwrap());
+        inline_history(&mut body);
+        assert_eq!(body["input"].as_array().unwrap().len(), 6);
+        assert_eq!(body["input"][0]["type"], "additional_tools");
+        assert_eq!(body["input"][1]["call_id"], "pair");
+        assert_eq!(body["input"][2]["encrypted_content"], "opaque");
+        assert_eq!(body["input"][3]["call_id"], "pair");
+        assert_eq!(body["input"][4]["encrypted_content"], "cipher");
+        assert_eq!(body["input"][5]["type"], "compaction_trigger");
+        assert!(
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i.get("id").is_none())
+        );
+        assert!(
+            restore_full(
+                json!({"input":[]}),
+                vec![json!({"type":"item_reference","id":"missing"})]
+            )
+            .is_none()
+        );
+        assert!(rejected_parent(
+            &json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"validation_error","param":"previous_response_id"}})
+        ));
     }
 
     #[test]

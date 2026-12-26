@@ -21,13 +21,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-struct InFlightFlushGuard {
+pub(super) struct InFlightFlushGuard {
     counter: Arc<AtomicUsize>,
     notify: Arc<tokio::sync::Notify>,
 }
 
 impl InFlightFlushGuard {
-    fn acquire(counter: &Arc<AtomicUsize>, notify: &Arc<tokio::sync::Notify>) -> Self {
+    pub(super) fn acquire(counter: &Arc<AtomicUsize>, notify: &Arc<tokio::sync::Notify>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
         Self {
             counter: Arc::clone(counter),

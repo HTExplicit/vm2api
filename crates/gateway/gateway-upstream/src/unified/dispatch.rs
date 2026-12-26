@@ -727,24 +727,34 @@ impl FailoverRunner {
                 let slot_epoch = vm_rec
                     .map_or(0, |v| v.slot_epoch)
                     .saturating_add(reset_generation);
+                // Parent IDs are routing hints. They change every turn and cannot
+                // seed the account's live socket, even after history expansion.
+                let parent_id = inbound_val.and_then(|raw| {
+                    let (body, outer) =
+                        gateway_proto::session_identity::unwrap_ws_response_envelope(raw);
+                    body.get("previous_response_id")
+                        .or_else(|| outer?.get("previous_response_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                });
                 let raw_codex_caller = draft
                     .facts()
                     .session_key
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && Some(*s) != parent_id)
                     .or_else(|| {
                         draft
                             .passthrough()
                             .prompt_cache_key
                             .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && Some(*s) != parent_id)
                     })
                     .or_else(|| {
                         fallback_session_seed
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && Some(*s) != parent_id)
                     })
                     .unwrap_or("");
                 let user_agent = ctx
