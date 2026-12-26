@@ -380,7 +380,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     assert_eq!(attempts[0].downstream_committed, Some(1));
     assert_eq!(attempts[0].action.as_deref(), Some("complete"));
     assert_eq!(attempts[0].terminal_state.as_deref(), Some("verified"));
-    assert_eq!(attempts[0].ttft_ms, Some(320));
+    assert_eq!(attempts[0].ttft_ms, Some(350));
     assert_eq!(attempts[0].latency_ms, Some(1600));
 
     let until = test_engine.now_ms() + 120_000;

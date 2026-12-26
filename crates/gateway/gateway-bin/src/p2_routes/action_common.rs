@@ -2,8 +2,9 @@
 //! classification, redaction, concurrency recheck, and billing/observability logging.
 
 use super::image_routes::{ImageRoute, ImageRouteError};
-use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
+use crate::decompress::DecompressError;
 use crate::handover::InflightGuard;
+use crate::proxy::large_body::LargeBody;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, current_time_ms, extract_api_key_token_with_uri,
     extract_client_ip, extract_device_id, flatten_headers_lowercase, localized_error_response,
@@ -102,30 +103,40 @@ pub(crate) async fn read_decompressed_request_parts(
     let body_limit =
         crate::config::resolve_inbound_body_limit_bytes(routing_raw, state.max_body_bytes);
     let (mut parts, body) = req.into_parts();
-    let raw_bytes =
-        match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, body_limit)).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => {
-                return Err(crate::proxy::body_read_error_response(
-                    WireProtocol::OpenAiResponses,
-                    e,
-                    body_limit,
-                ));
+    let large = LargeBody::default();
+    let raw_bytes = match tokio::time::timeout_at(deadline, large.read(body, body_limit)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) if large.busy() => {
+            return Err(LargeBody::response(WireProtocol::OpenAiResponses));
+        }
+        Ok(Err(e)) => {
+            return Err(crate::proxy::body_read_error_response(
+                WireProtocol::OpenAiResponses,
+                e,
+                body_limit,
+            ));
+        }
+        Err(_) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "gateway_timeout",
+                format!(
+                    "Pre-commit deadline ({deadline_ms}ms) exceeded while reading request body"
+                ),
+            ));
+        }
+    };
+    let plain_bytes = large
+        .decode(&mut parts.headers, raw_bytes, body_limit)
+        .map_err(|e| {
+            if large.busy() {
+                LargeBody::response(WireProtocol::OpenAiResponses)
+            } else {
+                read_request_plain_bytes_err(e)
             }
-            Err(_) => {
-                return Err(localized_error_response(
-                    WireProtocol::OpenAiResponses,
-                    504,
-                    "gateway_timeout",
-                    format!(
-                        "Pre-commit deadline ({deadline_ms}ms) exceeded while reading request body"
-                    ),
-                ));
-            }
-        };
-    let plain_bytes = decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit)
-        .map_err(read_request_plain_bytes_err)?;
-    Ok((parts, plain_bytes))
+        })?;
+    Ok((parts, large.attach(plain_bytes)))
 }
 
 pub(super) fn parse_json_object_or_400(plain_bytes: &[u8]) -> Result<Value, Response> {

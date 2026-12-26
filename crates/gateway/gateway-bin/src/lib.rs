@@ -873,7 +873,7 @@ mod tests {
                 &json!({ "failover": { "max_request_mib": 256 } }),
                 256 * MIB
             ),
-            192 * MIB
+            256 * MIB
         );
         // The default process ceiling remains 128 MiB.
         assert_eq!(

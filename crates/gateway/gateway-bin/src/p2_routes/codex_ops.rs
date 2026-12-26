@@ -605,7 +605,11 @@ pub(super) async fn execute_codex_account_op_with_failover(
             }
             Err(e) if e.is_blocked() => {
                 if let Some(guard) = active_lease.take() {
-                    let _ = guard.release_aborted(Some("file_unavailable".into()));
+                    let reason = match &e {
+                        GatewayError::Blocked { code, .. } => Some(code.as_str().into()),
+                        _ => None,
+                    };
+                    let _ = guard.release_aborted(reason);
                 }
                 return Err(blocked_response(e));
             }
@@ -1036,7 +1040,11 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             }
             Err(e) if e.is_blocked() => {
                 if let Some(guard) = active_lease.take() {
-                    let _ = guard.release_aborted(Some("file_unavailable".into()));
+                    let reason = match &e {
+                        GatewayError::Blocked { code, .. } => Some(code.as_str().into()),
+                        _ => None,
+                    };
+                    let _ = guard.release_aborted(reason);
                 }
                 return Err(blocked_response(e));
             }

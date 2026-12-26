@@ -332,14 +332,13 @@ pub(super) fn observe_stream_events_for_log(
             *stream_error = Some(err.clone());
         }
         if first_token_ms.is_none()
-            && matches!(
-                ev,
-                FlatStreamEvent::TextDelta { .. }
-                    | FlatStreamEvent::ThinkingDelta { .. }
-                    | FlatStreamEvent::ToolCallStart { .. }
-                    | FlatStreamEvent::ToolCallArgsDelta { .. }
-                    | FlatStreamEvent::MediaOutput { .. }
-            )
+            && match ev {
+                FlatStreamEvent::TextDelta { text, .. }
+                | FlatStreamEvent::ThinkingDelta { text, .. } => !text.is_empty(),
+                FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } => !partial_json.is_empty(),
+                FlatStreamEvent::ToolCallStart { .. } | FlatStreamEvent::MediaOutput { .. } => true,
+                _ => false,
+            }
         {
             *first_token_ms = Some(started_at.elapsed().as_millis() as i64);
         }
@@ -602,7 +601,7 @@ pub(super) async fn record_usage_and_billing_impl(
             ),
             downstream_committed: Some(1),
             terminal_state: Some(final_state.to_owned()),
-            ttft_ms: meta.first_byte_ms,
+            ttft_ms: meta.first_token_ms,
             latency_ms: Some(duration_ms),
             wait_ms: scheduler_wait_ms(meta.queue_wait_ms, meta.scheduling_ms),
             queue_wait_ms: meta.queue_wait_ms,

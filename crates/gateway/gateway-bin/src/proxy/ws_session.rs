@@ -1,3 +1,4 @@
+use super::large_body::{self, LargeBody};
 use super::ws_codec::{
     RESPONSES_WS_QUEUE_LIMIT, RESPONSES_WS_REPLAY_MAX_BYTES, RESPONSES_WS_REPLAY_MAX_ITEMS,
     WS_UPGRADE_SCOPED_SESSION_HEADERS, WsConnectionReplay, WsTurnObserver,
@@ -181,6 +182,30 @@ enum WsIngressAction {
     Closed,
 }
 
+async fn large_busy(socket: &mut WebSocket) -> WsIngressAction {
+    let mut frame = ws_error_frame_value(
+        503,
+        "api_error",
+        large_body::BUSY,
+        large_body::MESSAGE,
+        None,
+        None,
+        None,
+    );
+    ws_retry_after(&mut frame, Some(2));
+    if socket
+        .send(WsMessage::Text(frame.to_string().into()))
+        .await
+        .is_err()
+    {
+        WsIngressAction::Closed
+    } else {
+        WsIngressAction::Continue
+    }
+}
+
+type PendingFrames = VecDeque<(axum::extract::ws::Utf8Bytes, LargeBody)>;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "WS ingress handler coordinates socket, queue, limits, and active turn state"
@@ -189,7 +214,7 @@ async fn handle_ws_incoming_message(
     socket: &mut WebSocket,
     dp: &GatewayDataPlane,
     msg: Option<Result<WsMessage, axum::Error>>,
-    pending_queue: &mut VecDeque<Vec<u8>>,
+    pending_queue: &mut PendingFrames,
     queued_bytes: &mut usize,
     max_body_bytes: usize,
     active_turn: bool,
@@ -311,8 +336,13 @@ async fn handle_ws_incoming_message(
                 close_ws_with_code(socket, 1008, "Responses WebSocket receive queue is full").await;
                 return WsIngressAction::Closed;
             }
-            *queued_bytes = queued_bytes.saturating_add(bytes.len());
-            pending_queue.push_back(bytes.to_vec());
+            let large = LargeBody::default();
+            let total = queued_bytes.saturating_add(bytes.len());
+            if !large.admit(total) {
+                return large_busy(socket).await;
+            }
+            *queued_bytes = total;
+            pending_queue.push_back((utf8, large));
             WsIngressAction::Continue
         }
     }
@@ -529,7 +559,7 @@ async fn run_responses_ws_session(
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
     let mut turn_counter: u64 = 0;
-    let mut pending_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut pending_queue: PendingFrames = VecDeque::new();
     let mut queued_bytes: usize = 0;
     let mut replay =
         WsConnectionReplay::new(RESPONSES_WS_REPLAY_MAX_ITEMS, RESPONSES_WS_REPLAY_MAX_BYTES);
@@ -567,12 +597,12 @@ async fn run_responses_ws_session(
             close_ws_with_code(&mut socket, 1012, "Service restart").await;
             return;
         }
-        let Some(frame_bytes) = pending_queue.pop_front() else {
+        let Some((frame_bytes, large)) = pending_queue.pop_front() else {
             continue;
         };
         queued_bytes = queued_bytes.saturating_sub(frame_bytes.len());
 
-        let mut body_map = match decode_ws_response_create_frame(&frame_bytes) {
+        let mut body_map = match decode_ws_response_create_frame(frame_bytes.as_bytes()) {
             Ok(m) => m,
             Err(err_val) => {
                 if socket
@@ -586,6 +616,8 @@ async fn run_responses_ws_session(
             }
         };
 
+        let frame_len = frame_bytes.len();
+        drop(frame_bytes);
         turn_counter += 1;
         let routing_snap = dp.fleet_store.routing();
         if !is_responses_websocket_enabled(&routing_snap.raw) {
@@ -658,6 +690,12 @@ async fn run_responses_ws_session(
             }
         }
 
+        if !large.admit(frame_len.saturating_add(replay.expanded_size_hint(&body_map))) {
+            if matches!(large_busy(&mut socket).await, WsIngressAction::Closed) {
+                return;
+            }
+            continue;
+        }
         let WsTurnReplayResolution {
             mut ws_chain_session_id,
             used_prev_store_fallback,
@@ -715,10 +753,6 @@ async fn run_responses_ws_session(
             }
         }
 
-        let turn_input_snapshot = body_map
-            .get("input")
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
         let turn_session_fields = ws_frame_body_session_fields(&body_map);
         let turn_request_defaults = ws_extract_request_defaults(&body_map);
         let vendor = gateway_upstream::request_vendor(
@@ -746,7 +780,7 @@ async fn run_responses_ws_session(
             }
             continue;
         }
-        let normalized_bytes = match serde_json::to_vec(&serde_json::Value::Object(body_map)) {
+        let normalized_bytes = match serde_json::to_vec(&body_map) {
             Ok(b) => b,
             Err(e) => {
                 let err_frame = ws_error_frame(
@@ -768,6 +802,32 @@ async fn run_responses_ws_session(
                 continue;
             }
         };
+
+        let limit =
+            crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, max_body_bytes);
+        if normalized_bytes.len() > limit {
+            let frame = ws_error_frame(
+                413,
+                "invalid_request_error",
+                "body_too_large",
+                "Expanded WebSocket request exceeds the request body limit",
+                None,
+                None,
+                None,
+            );
+            if socket.send(WsMessage::Text(frame.into())).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        if !large.admit(normalized_bytes.len()) {
+            if matches!(large_busy(&mut socket).await, WsIngressAction::Closed) {
+                return;
+            }
+            continue;
+        }
+        let turn_input_snapshot = body_map.remove("input").unwrap_or_else(|| json!([]));
+        drop(body_map);
 
         // Handle `"generate": false` warmup frame (`store !== true`): synthesize bare JSON warmup
         // events and store warmup directives/items in both `PreviousResponseStore` and connection
@@ -920,10 +980,14 @@ async fn run_responses_ws_session(
 
         let ingress =
             gateway_upstream::UnifiedIngress::from(u_ctx).with_siwc_connection(&siwc_connection);
-        let mut exec_fut = Box::pin(
-            dp.failover
-                .execute_unified_with_replay(ingress, None, None, None, None, metadata),
-        );
+        let mut exec_fut = Box::pin(dp.failover.execute_unified_with_replay(
+            ingress,
+            None,
+            None,
+            Some(std::sync::Arc::new(large.clone())),
+            None,
+            metadata,
+        ));
         let mut client_closed = false;
         let mut turn_cancelled = false;
         let exec_outcome = loop {
@@ -1084,7 +1148,6 @@ async fn run_responses_ws_session(
                     break;
                 }
                 let siwc = stream_resp.response_metadata.siwc;
-                let local_siwc = siwc && stream_cancelled && observer.terminal.is_none();
                 if stream_cancelled {
                     let end = if siwc {
                         observer.local_siwc_interrupt()
@@ -1097,9 +1160,10 @@ async fn run_responses_ws_session(
                         }
                     }
                 }
-                if observer.should_remember()
-                    && (!siwc || local_siwc || observer.terminal == Some("completed"))
-                {
+                // A real interrupted terminal can race the local cancel.
+                // Neither variant leaves a resumable upstream socket.
+                let interrupted_siwc = siwc && observer.terminal == Some("incomplete");
+                if observer.should_remember() {
                     if let Some(resp_id) = observer.response_id.clone() {
                         remember_ws_turn_replay(
                             &mut replay,
@@ -1113,7 +1177,7 @@ async fn run_responses_ws_session(
                             false,
                             stream_resp.response_metadata,
                         );
-                        if local_siwc {
+                        if interrupted_siwc {
                             replay.mark_local_interrupt(&resp_id);
                         }
                     }

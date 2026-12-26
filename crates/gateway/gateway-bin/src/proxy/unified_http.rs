@@ -3,8 +3,9 @@ use super::{
     GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429, answer_unhandled,
     extract_api_key_token_with_uri, extract_client_ip, extract_device_id, rollback_rpm_bounded,
 };
-use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
+use crate::decompress::DecompressError;
 use crate::handover::InflightGuard;
+use crate::proxy::large_body::LargeBody;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -363,6 +364,7 @@ async fn handle_unified_http_inner(
         crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, body_ceiling)
     };
     let (mut parts, body) = req.into_parts();
+    let large = LargeBody::default();
     let failure_log = PreCommitFailureLog {
         request_id: req_id.as_str(),
         path: parts.uri.path().to_owned(),
@@ -429,13 +431,11 @@ async fn handle_unified_http_inner(
         frame
     }));
     tracing::debug!(target: "gateway_dispatch::read_start", request_id = %req_id);
-    let raw_bytes = match tokio::time::timeout_at(
-        pre_auth_deadline,
-        axum::body::to_bytes(body, body_limit),
-    )
-    .await
+    let raw_bytes = match tokio::time::timeout_at(pre_auth_deadline, large.read(body, body_limit))
+        .await
     {
         Ok(Ok(b)) => b,
+        Ok(Err(_)) if large.busy() => return LargeBody::response(proto),
         Ok(Err(e)) => {
             return body_read_error_response(proto, e, body_limit);
         }
@@ -453,34 +453,29 @@ async fn handle_unified_http_inner(
     };
 
     tracing::debug!(target: "gateway_dispatch::body_read", request_id = %req_id);
-    let plain_bytes =
-        match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
-            Ok(b) => b,
-            Err(DecompressError::PayloadTooLarge(max_bytes)) => {
-                return localized_error_response(
-                    proto,
-                    413,
-                    "payload_too_large",
-                    format!("decompressed request body exceeds {max_bytes} bytes"),
-                );
-            }
-            Err(DecompressError::UnsupportedEncoding(enc)) => {
-                return localized_error_response(
-                    proto,
-                    415,
-                    "unsupported_content_encoding",
-                    format!("unsupported Content-Encoding `{enc}`"),
-                );
-            }
-            Err(e) => {
-                return localized_error_response(
-                    proto,
-                    400,
-                    "invalid_compressed_body",
-                    e.to_string(),
-                );
-            }
-        };
+    let plain_bytes = match large.decode(&mut parts.headers, raw_bytes, body_limit) {
+        Ok(b) => b,
+        Err(_) if large.busy() => return LargeBody::response(proto),
+        Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!("decompressed request body exceeds {max_bytes} bytes"),
+            );
+        }
+        Err(DecompressError::UnsupportedEncoding(enc)) => {
+            return localized_error_response(
+                proto,
+                415,
+                "unsupported_content_encoding",
+                format!("unsupported Content-Encoding `{enc}`"),
+            );
+        }
+        Err(e) => {
+            return localized_error_response(proto, 400, "invalid_compressed_body", e.to_string());
+        }
+    };
 
     tracing::debug!(target: "gateway_dispatch::decoded", request_id = %req_id);
     tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
@@ -690,7 +685,7 @@ async fn handle_unified_http_inner(
     tracing::debug!(target: "gateway_dispatch::context_start", request_id = %req_id);
 
     let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
-        Arc::clone(&inflight) as Arc<dyn std::any::Any + Send + Sync>;
+        Arc::new((Arc::clone(&inflight), large));
     let failover = Arc::clone(&dp.failover);
     let pre_commit_keepalive = keepalive_plan.as_ref().map(|plan| plan.committed.clone());
     let quota_hint_clear = conc_permit.quota_hint_clear();
