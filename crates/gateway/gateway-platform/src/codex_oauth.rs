@@ -432,6 +432,22 @@ pub struct CodexKernelEnvelope {
     pub options: Option<CodexKernelOptions>,
 }
 
+impl CodexKernelEnvelope {
+    /// Update the wire body and kernel hint together after selecting a key's
+    /// final speed tier. Native Responses serializes the passthrough map.
+    pub fn set_service_tier(&mut self, tier: Option<&str>) {
+        self.body.service_tier = tier.map(str::to_owned);
+        if let Some(raw) = &mut self.body.raw_passthrough {
+            if let Some(tier) = tier {
+                raw.insert("service_tier".into(), Value::String(tier.to_owned()));
+            } else {
+                raw.remove("service_tier");
+            }
+        }
+        sync_routing_hint(&mut self.headers, &self.body);
+    }
+}
+
 /// Per-attempt configuration for assembling [`CodexKernelEnvelope`] alongside [`CodexOAuthPayload`].
 #[derive(Clone, Debug, Default)]
 pub struct CodexKernelEnvelopeConfig {
@@ -1513,8 +1529,13 @@ pub fn build_codex_kernel_headers_for_slot_with_proto(
         }
     }
 
+    sync_routing_hint(&mut out, payload);
+    out
+}
+
+fn sync_routing_hint(out: &mut BTreeMap<String, String>, payload: &CodexOAuthPayload) {
     let model = payload.model.trim();
-    if !model.is_empty() && !is_codex_guardian_sampler_headers(&out) {
+    if !model.is_empty() && !is_codex_guardian_sampler_headers(out) {
         let tier = payload
             .service_tier
             .as_deref()
@@ -1528,8 +1549,6 @@ pub fn build_codex_kernel_headers_for_slot_with_proto(
             };
         out.insert("x-codex-routing-hint".to_owned(), routing_hint);
     }
-
-    out
 }
 
 fn btree_headers_to_header_map(src: &BTreeMap<String, String>) -> HeaderMap {

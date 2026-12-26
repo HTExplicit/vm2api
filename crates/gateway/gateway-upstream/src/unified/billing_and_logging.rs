@@ -203,7 +203,18 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
     req_model: &str,
     up_model: &str,
     service_tier: Option<&'a str>,
+    speed_trace: Option<&'a Value>,
+    upstream_tier: Option<&'a str>,
 ) -> Option<&'a str> {
+    // A key preference may have removed or replaced the alias tier. Prefer
+    // the provider's observation, otherwise use what actually left the slot.
+    if target_channel == TargetChannel::CodexOAuth
+        && let Some(sent) = speed_trace.and_then(|v| v["sent"].as_str())
+    {
+        return upstream_tier
+            .filter(|t| !t.trim().is_empty())
+            .or(Some(sent));
+    }
     if matches!(target_channel, TargetChannel::CodexOAuth)
         && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
             .1
@@ -215,6 +226,25 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
         return Some("priority");
     }
     service_tier
+}
+
+#[test]
+fn key_fallback_is_not_overridden_by_a_fast_alias() {
+    let trace =
+        serde_json::json!({"target":"priority","sent":"default","fallback":"capability_changed"});
+    let tier = |trace, observed| {
+        resolve_effective_billing_service_tier(
+            TargetChannel::CodexOAuth,
+            "gpt-6.3-astra-fast",
+            "gpt-6.3-astra",
+            Some("priority"),
+            trace,
+            observed,
+        )
+    };
+    assert_eq!(tier(Some(&trace), None), Some("default"));
+    assert_eq!(tier(Some(&trace), Some("priority")), Some("priority"));
+    assert_eq!(tier(None, None), Some("priority"));
 }
 
 pub(super) struct DispatchedAttemptMeta {
@@ -412,8 +442,14 @@ pub(super) async fn record_usage_and_billing_impl(
         cloned.model = resolved_image_model.clone();
         cloned
     });
-    let effective_service_tier =
-        resolve_effective_billing_service_tier(target_channel, req_model, up_model, service_tier);
+    let effective_service_tier = resolve_effective_billing_service_tier(
+        target_channel,
+        req_model,
+        up_model,
+        service_tier,
+        meta.diagnostics.speed_trace.as_ref(),
+        meta.upstream_service_tier.as_deref(),
+    );
     let pricing_in = UnifiedPricingInput {
         input_tokens: in_tok,
         output_tokens: out_tok,
@@ -788,6 +824,7 @@ impl FailoverRunner {
                 persona_hide: cancel.attempt_persona_hide,
                 cache_ttl: cancel.effective_cache_ttl,
                 fast_mode: cancel.effective_fast_mode,
+                speed_trace: diagnostics.speed_trace.as_ref(),
                 service_tier: pre_eff_tier.as_deref(),
                 upstream_service_tier: telemetry.observed_service_tier.as_deref(),
             }),
