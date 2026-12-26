@@ -613,7 +613,9 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       expect(editor).toContain('role="radiogroup" aria-label="调度优先级"')
-      expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      expect(editor).toMatch(
+        /<input[^>]*type="radio"[^>]*aria-checked="true"[^>]*value="8"[^>]*>8</
+      )
       const limits = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <VmSchedulingEditor

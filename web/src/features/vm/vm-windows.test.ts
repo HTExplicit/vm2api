@@ -321,7 +321,7 @@ describe('Codex custom 24h window (#1744)', () => {
         pct: 1,
         note: null,
         reset: resetAt,
-        durationMs: 24 * 3600_000,
+        windowMinutes: 1440,
       },
     ])
     const timing = windowTiming(rows[0], now)
@@ -364,7 +364,7 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
         pct: 24,
         note: null,
         reset: reset7d,
-        durationMs: 10080 * 60_000,
+        windowMinutes: 10080,
       },
     ])
     expect(vmWindows(clean, now).map((w) => [w.key, w.label])).toEqual([
@@ -431,7 +431,7 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
         pct: null,
         note: '待刷新',
         reset: null,
-        durationMs: 10080 * 60_000,
+        windowMinutes: 10080,
       },
     ])
   })

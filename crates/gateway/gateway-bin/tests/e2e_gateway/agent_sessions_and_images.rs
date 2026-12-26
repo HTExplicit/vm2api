@@ -2901,11 +2901,7 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
 #[cfg(unix)]
 pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_and_bridge() {
     use axum::routing::post;
-    use gateway_bin::DataplanePlatforms;
-    use gateway_store::{
-        ApiKeyAuthRecord, AuthStore, AuthStoreConfig, BillingDelta, ConcurrencyPermit,
-        GatewayAuthStore, StoreError,
-    };
+    use gateway_store::{AuthStoreConfig, GatewayAuthStore};
     use hyper_util::rt::TokioIo;
     use std::sync::Mutex;
 

@@ -3898,8 +3898,8 @@ fn sealed_thinking_to_responses_item_for_slot(
 
 mod decoder;
 mod feedback;
-pub use feedback::{CodexSignal, CodexSignalKind};
 pub use decoder::ResponsesUpstreamEventDecoder;
+pub use feedback::{CodexSignal, CodexSignalKind};
 
 mod key_scope;
 pub use key_scope::CodexKeyScope;
