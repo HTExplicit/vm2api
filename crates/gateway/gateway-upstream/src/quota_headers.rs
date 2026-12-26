@@ -869,9 +869,12 @@ pub fn extract_codex_runtime_persist_event(
         .and_then(|body| serde_json::from_str(body).ok())
         .and_then(|v| CodexSignal::parse(&v, status.as_u16()));
     let scoped = parse_codex_quota_exhausted_confirmed(headers) != Some(true)
-        && signal
-            .as_ref()
-            .is_some_and(|s| matches!(s.kind, CodexSignalKind::Overload | CodexSignalKind::Model));
+        && signal.as_ref().is_some_and(|s| {
+            matches!(
+                s.kind,
+                CodexSignalKind::Overload | CodexSignalKind::Model | CodexSignalKind::RateLimit
+            )
+        });
     let is_rate_limited = !scoped
         && !status.is_success()
         && (status == StatusCode::TOO_MANY_REQUESTS
@@ -3043,9 +3046,12 @@ mod tests {
             "overloaded_error",
             "overloaded",
             "model_cooldown",
+            "rate_limit_exceeded",
+            "subscription_sharing_usage_limit_exceeded",
             "usage_limit_reached",
         ] {
-            let body = serde_json::json!({"error":{"code":code}}).to_string();
+            let body =
+                serde_json::json!({"error":{"code":code,"type":"rate_limit_error"}}).to_string();
             let parked = extract_codex_runtime_persist_event(
                 &Default::default(),
                 "fixture",

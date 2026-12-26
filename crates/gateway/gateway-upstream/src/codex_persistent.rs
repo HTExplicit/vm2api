@@ -23,7 +23,8 @@ impl Deadlines {
             }
             return entry.1;
         }
-        let end = supplied.unwrap_or(now + DAY);
+        let limit = now + DAY;
+        let end = supplied.map_or(limit, |s| s.min(limit));
         if self.0.len() >= 4096 {
             self.0.pop_front();
         }
@@ -487,6 +488,16 @@ mod tests {
     }
 
     #[test]
+    fn replays_can_shorten_but_never_extend_the_day() {
+        let mut clocks = Deadlines::default();
+        let k = [1; 32];
+        assert_eq!(clocks.resolve(k, Some(10 * DAY), 100), 100 + DAY);
+        assert_eq!(clocks.resolve(k, Some(2000), 200), 2000);
+        assert_eq!(clocks.resolve(k, Some(9000), 300), 2000);
+        assert_eq!(clocks.resolve(k, None, 3000), 2000);
+    }
+
+    #[test]
     fn explicit_utc_deadline_and_hosted_clock_history_are_consumed() {
         let mut v = sdk();
         v["input"].as_array_mut().unwrap().extend([
@@ -495,8 +506,9 @@ mod tests {
             json!({"type":"reasoning_deadline","deadline":"2027-01-02T03:04:05Z"}),
         ]);
         let mut s = Settings::parse(&v).unwrap();
-        s.start(&v, &json!(["fixed-time"]), 2000);
-        s.render_oauth(&mut v, &templates(), 3000);
+        let end = s.deadline.unwrap();
+        s.start(&v, &json!(["fixed-time"]), end - 7200);
+        s.render_oauth(&mut v, &templates(), end - 3600);
         assert!(v.to_string().contains("2027-01-02 03:04:05 UTC"));
         assert!(!v.to_string().contains("clock_call"));
         assert!(!v.to_string().contains("reasoning_deadline"));

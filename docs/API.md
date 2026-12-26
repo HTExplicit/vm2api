@@ -64,7 +64,7 @@ x-api-key: sk-vm-…
 
 Rust 网关接受 Responses SDK 的 `reasoning.experimental.persistent.deadline="24h"` 和 `tools: [{"type":"clock"}]`，同时省略 `reasoning.effort` 或设为 `null`。账号目录必须支持持续推理和时钟。配置冲突返回 400 `invalid_persistent_request`，`param` 指向对应字段。SIWC 转发托管时钟及顶层设置，无法等价传递的动态更新仍会被拒绝。
 
-Codex OAuth 将 SDK 设置转换为持续指令、截止时间和 UTC 时间提醒。普通同名函数保留。工具调用、追加指令和重试沿用本轮截止时间，最终答复后的新用户轮次重新计时。首次遇到本轮的 UTC `reasoning_deadline` 时可用它恢复原截止时间，后续回放不能延长已有预算。按调用者、模型、会话和当前轮次在进程内缓存最多 4096 条，保留 48 小时，以便超时返回的工具结果仍能找到原截止时间。HTTP 需要重发完整历史、工具和设置，WebSocket 可在同一连接上通过已知 `previous_response_id` 续接。预热不会启动计时。
+Codex OAuth 将 SDK 设置转换为持续指令、截止时间和 UTC 时间提醒。普通同名函数保留。工具调用、追加指令和重试沿用本轮截止时间，最终答复后的新用户轮次重新计时。首次遇到本轮的 UTC `reasoning_deadline` 时可用它恢复原截止时间，最长 24 小时，后续回放不能延长已有预算。按调用者、模型、会话和当前轮次在进程内缓存最多 4096 条，保留 48 小时，以便超时返回的工具结果仍能找到原截止时间。HTTP 需要重发完整历史、工具和设置，WebSocket 可在同一连接上通过已知 `previous_response_id` 续接。预热不会启动计时。
 
 Codex 0.177.0 起可通过带 `client_version` 的模型目录发现 `persistent`。只有调用者可访问的账号明确声明该模式并提供有效的 `model_messages.persistent_instructions` 和 `persistent_turn_budget` 时才显示。普通档位仍为默认值。客户端生成持续指令、时间预算和工具上下文，网关保留原生 Responses 的 `reasoning.effort=disabled`。旧客户端使用本地目录时，已构造好的原生请求同样按账号能力校验。
 

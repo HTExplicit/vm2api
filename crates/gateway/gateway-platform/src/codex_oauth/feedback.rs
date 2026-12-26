@@ -97,8 +97,6 @@ impl CodexSignal {
             } else if let Some(code) = find(&[
                 "subscription_sharing_usage_limit_exceeded",
                 "rate_limit_exceeded",
-                "rate_limit_error",
-                "rate_limit",
             ]) {
                 (RateLimit, code, 429)
             } else if matches!(status, 200 | 429 | 500 | 502 | 503 | 529)
@@ -111,6 +109,10 @@ impl CodexSignal {
                 .or_else(|| (status == 529).then_some("provider_overloaded"))
             {
                 (Overload, code, if status == 200 { 503 } else { status })
+            } else if let Some(code) = find(&["rate_limit_error", "rate_limit"]) {
+                // A generic HTTP 429 envelope must not hide a specific
+                // provider overload code. Explicit limits take priority above.
+                (RateLimit, code, 429)
             } else if status == 429 && http < 400 {
                 (RateLimit, "rate_limit_exceeded", 429)
             } else {
@@ -155,6 +157,11 @@ mod tests {
                 json!({"error_type":"subscription_sharing_usage_limit_exceeded"}),
                 400,
                 CodexSignalKind::RateLimit,
+            ),
+            (
+                json!({"error":{"code":"server_is_overloaded","type":"rate_limit_error"}}),
+                429,
+                CodexSignalKind::Overload,
             ),
             (
                 json!({"error":{"upstream_code":"provider_overloaded"}}),
