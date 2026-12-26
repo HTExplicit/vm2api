@@ -20,7 +20,7 @@ import { degradationReason } from './openai-degradation-tooltip'
 import { PoolMembershipSummary } from './pool-membership-summary'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { useTreeDrag } from './use-tree-drag'
-import { PlatformMark } from './vm-account-identity'
+import { PlatformMark, VmGptRoute } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
 import type { VmBatchSelection } from './vm-batch-selection'
@@ -276,6 +276,7 @@ const Tile = memo(function Tile({
         >
           {name}
         </button>
+        <VmGptRoute vm={vm} compact />
         {poolNames && poolNames.length > 1 ? (
           <span
             className='shrink-0 rounded border bg-muted px-1 text-[11px] font-medium text-foreground tabular-nums'

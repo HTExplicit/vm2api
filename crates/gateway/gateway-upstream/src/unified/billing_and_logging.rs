@@ -151,6 +151,16 @@ pub(super) fn extract_image_tool_model_from_inbound(
     None
 }
 
+impl AttemptDiagnostics {
+    /// Preserve the transport for pricing and for attempts that never selected a route.
+    pub(super) fn usage_via(&self, channel: TargetChannel) -> &'static str {
+        match (channel, self.codex_route) {
+            (TargetChannel::CodexOAuth, Some(route)) => route.via(),
+            _ => target_channel_via(channel),
+        }
+    }
+}
+
 pub(super) fn target_channel_via(ch: TargetChannel) -> &'static str {
     match ch {
         TargetChannel::CcNativeCrag => "crag-uds",
@@ -672,7 +682,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 final_account_id: Some(account_id.to_owned()),
                 usage_account_id: (!logged_usage_account_id.is_empty())
                     .then_some(logged_usage_account_id),
-                via: Some(via_str.to_owned()),
+                via: Some(meta.diagnostics.usage_via(target_channel).to_owned()),
                 upstream_type: None,
                 final_state: Some(final_state.to_owned()),
                 error_code: meta.error_code,
@@ -856,7 +866,7 @@ impl FailoverRunner {
             Some(cancel.logged_vm_id),
             Some(cancel.account_id),
             Some(cancel.logged_usage_account_id),
-            Some(target_channel_via(cancel.target_channel)),
+            Some(diagnostics.usage_via(cancel.target_channel)),
             cancel.attempt_idx as i32,
             None,
             None,

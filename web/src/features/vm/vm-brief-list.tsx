@@ -33,7 +33,7 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationKey } from './openai-degradation-state'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
-import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
+import { PlatformMark, SlotCodeBadge, VmGptRoute } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
 import type { VmBatchSelection } from './vm-batch-selection'
@@ -165,6 +165,7 @@ const BriefRow = memo(function BriefRow({
           >
             {slotListName(vm)}
           </button>
+          <VmGptRoute vm={vm} compact />
           <TierBadge vm={vm} />
           <KernelTag vm={vm} />
           <ActiveVmBadge vm={vm} />

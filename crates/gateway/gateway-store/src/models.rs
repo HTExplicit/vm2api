@@ -1291,6 +1291,8 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct InflightMeta {
     pub request_id: CompactString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<CompactString>,
     pub api_key_id: Option<CompactString>,
     pub owner_id: Option<CompactString>,
     #[serde(default)]

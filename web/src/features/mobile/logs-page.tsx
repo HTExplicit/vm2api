@@ -29,7 +29,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Main } from '@/components/layout/main'
 import { meQueryOptions } from '@/features/auth/queries'
-import { SentSpeedBadge } from '@/features/logs/log-cells'
+import { SentSpeedBadge, UsageRouteBadge } from '@/features/logs/log-cells'
 import { UsageLogsFilters } from '@/features/logs/filters/usage-logs-filters'
 import {
   displayInputTokens,
@@ -121,6 +121,7 @@ function LogRow({
             {row.originalModel || row.model || row.endpoint || '-'}
           </span>
           <SentSpeedBadge row={row} />
+          <UsageRouteBadge row={row} />
           <RelativeTime date={row.createdAt} mode={timeMode} fallback='-' />
         </span>
         <span className='l2'>

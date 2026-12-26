@@ -44,11 +44,29 @@ export function SlotCodeBadge({
   )
 }
 
-export function VmGptRoute({ vm }: { vm: Vm }) {
+export function VmGptRoute({
+  vm,
+  compact = false,
+}: {
+  vm: Vm
+  compact?: boolean
+}) {
   if (!isCodexVm(vm)) return null
+  if (vm.siwc || vm.credential_mode === 'siwc') {
+    return <GptRouteBadge via='siwc-login' />
+  }
   const siwc = vm.codex_siwc
+  if (
+    !siwc?.enabled &&
+    !vm.has_token &&
+    !vm.has_refresh &&
+    !vm.codex_oauth?.has_access &&
+    !vm.codex_oauth?.has_refresh
+  )
+    return null
   return (
     <GptRouteBadge
+      compact={compact}
       via={siwc?.enabled ? 'codex-siwc' : 'codex-kernel'}
       reauth={siwc?.enabled && siwc.status === 'reauth_required'}
     />

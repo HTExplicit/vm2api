@@ -295,6 +295,20 @@ export function SentSpeedBadge({ row }: { row: UsageLogRow }) {
   )
 }
 
+export function UsageRouteBadge({ row }: { row: UsageLogRow }) {
+  const hasAttempt = Boolean(row.vmId && (row.attemptCount ?? 0) > 0)
+  const via =
+    row.via === 'siwc-prewarm' || (row.via === 'codex-siwc' && row.vmId)
+      ? row.via
+      : hasAttempt &&
+          ['codex-kernel', 'codex-search', 'codex-images'].includes(
+            row.via ?? ''
+          )
+        ? 'codex-kernel'
+        : null
+  return via ? <GptRouteBadge via={via} /> : null
+}
+
 export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
   const requestedModel = row.originalModel ?? row.model
   const codexDeg =
@@ -306,16 +320,6 @@ export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
       ? row.errorDetails.codex_degraded_detail
       : '上游响应命中模型降级指纹')
   const mappedImage = imageMappingStatus(row)
-  const hasAttempt = Boolean(row.vmId && (row.attemptCount ?? 0) > 0)
-  const via =
-    row.via === 'siwc-prewarm' || (row.via === 'codex-siwc' && row.vmId)
-      ? row.via
-      : hasAttempt &&
-          ['codex-kernel', 'codex-search', 'codex-images'].includes(
-            row.via ?? ''
-          )
-        ? 'codex-kernel'
-        : null
   return (
     <div className='flex min-w-0 flex-col leading-4'>
       <div className='flex min-w-0 items-center gap-1.5'>
@@ -349,7 +353,7 @@ export function RequestResponseModelDisplay({ row }: { row: UsageLogRow }) {
             </Badge>
           </TooltipButton>
         ) : null}
-        {via ? <GptRouteBadge via={via} /> : null}
+        <UsageRouteBadge row={row} />
         {mappedImage === 'unconfirmed' && (
           <span
             className='shrink-0 text-xs text-amber-700 dark:text-amber-400'
