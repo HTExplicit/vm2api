@@ -4,7 +4,7 @@ import { Check } from 'lucide-react'
 import { slotCodeOf, slotListName } from '@/lib/vm-kind'
 import { useNow } from '@/hooks/use-now'
 import { degradationReason } from '@/features/vm/openai-degradation-tooltip'
-import { PlatformMark } from '@/features/vm/vm-account-identity'
+import { PlatformMark, VmGptRoute } from '@/features/vm/vm-account-identity'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
 import {
   degradationOnly,
@@ -126,6 +126,7 @@ const Row = memo(function Row({
         </span>
         <RowQuota vm={vm} now={now} />
         <span className='l2'>
+          <VmGptRoute vm={vm} compact />
           {reason ? (
             <span className='why' data-state={state}>
               {reason}

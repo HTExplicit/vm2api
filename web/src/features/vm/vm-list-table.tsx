@@ -81,8 +81,7 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
-import { VmGptRoute } from './vm-account-identity'
-import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
+import { PlatformMark, SlotCodeBadge, VmGptRoute } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
 import type { VmBatchSelection } from './vm-batch-selection'
@@ -412,7 +411,7 @@ function IdentityCell({
             )}
           </span>
           <ActiveVmBadge vm={vm} />
-          <VmGptRoute vm={vm} />
+          {vm.siwc ? null : <VmGptRoute vm={vm} />}
           {restrictionBadgeText(vm) && (
             <span className='text-xs text-(--status-caution)'>
               {restrictionBadgeText(vm)}

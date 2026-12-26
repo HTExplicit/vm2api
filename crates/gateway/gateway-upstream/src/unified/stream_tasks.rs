@@ -26,8 +26,7 @@ use super::{
     enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation, flush_stream_tail,
     is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
     prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log, target_channel_via,
-    valid_utf8_prefix_len,
+    record_usage_and_billing_standalone, session_id_for_log, valid_utf8_prefix_len,
 };
 
 fn mark_gemini_stream_conv_conflicted(
@@ -196,7 +195,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 Some(raw_logged_vm_id.as_str()),
                 Some(acct_id_str.as_str()),
                 Some(raw_logged_usage_account_id.as_str()),
-                Some(target_channel_via(target_channel)),
+                Some(stream_diagnostics.usage_via(target_channel)),
                 attempt_count_val,
                 Some(CommittedCancelAttempt {
                     attempt_no: attempt_no_val,
@@ -1189,7 +1188,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             Some(conv_logged_vm_id.as_str()),
             Some(acct_id_str.as_str()),
             Some(conv_logged_usage_account_id.as_str()),
-            Some(target_channel_via(target_channel)),
+            Some(stream_diagnostics.usage_via(target_channel)),
             attempt_count_val,
             Some(CommittedCancelAttempt {
                 attempt_no: attempt_no_val,

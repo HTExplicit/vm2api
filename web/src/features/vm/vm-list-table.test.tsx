@@ -18,7 +18,10 @@ import { geminiSlot } from './gemini-slot'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { DEGRADATION_LABEL } from './openai-degradation-state'
 import { degradationTooltip } from './openai-degradation-tooltip'
+import { MobileVmRows } from '@/features/mobile/vm-rows'
 import { VmBriefList } from './vm-brief-list'
+import { VmTree } from './vm-tree'
+import { buildTree, parseTreePrefs } from './vm-tree-model'
 import { groupSlots } from './vm-brief-model'
 import { VmDrawerBody, VmDrawerHead } from './vm-drawer'
 import {
@@ -565,6 +568,53 @@ describe('Claude account warm-up', () => {
       expect(render(value)).toContain(label)
     }
   )
+})
+
+describe('GPT route badges', () => {
+  const grant = {
+    enabled: true,
+    bound: true,
+    status: 'ready',
+    has_token: true,
+    expires_at: null,
+    next_refresh_at: null,
+    models: null,
+  }
+  const slot = { id: 'vm-c-01', platform: 'openai', has_token: true }
+  it('shows the same enabled route in all account views', () => {
+    const vms = [{ ...slot, codex_siwc: grant }]
+    const prefs = parseTreePrefs(null)
+    for (const view of [
+      <Table vms={vms} />,
+      <Brief vms={vms} />,
+      <MobileVmRows vms={vms} showCode openId={null} onOpen={noop} />,
+      <VmTree
+        tree={buildTree(vms, prefs, false)}
+        groupBy={prefs.groupBy}
+        detail={false}
+        showSlotCode
+        collapsed={[]}
+        openId={null}
+        onOpen={noop}
+        onCollapse={noop}
+        onMove={noop}
+      />,
+    ]) {
+      const result = html(view)
+      expect(result).toContain('data-gpt-route="codex-siwc"')
+      expect(result).not.toContain('data-gpt-route="codex-kernel"')
+    }
+  })
+
+  it('distinguishes a disabled grant, reauthorization and an empty slot', () => {
+    expect(render({ ...slot, codex_siwc: { ...grant, enabled: false } }))
+      .toContain('data-gpt-route="codex-kernel"')
+    expect(render({
+      ...slot, has_token: false,
+      codex_siwc: { ...grant, has_token: false, status: 'reauth_required' },
+    })).toContain('需重新绑定')
+    expect(render({ ...slot, has_token: false })).not.toContain('data-gpt-route')
+  })
 })
 
 describe('VM scheduling priority', () => {

@@ -8,6 +8,21 @@ use super::support::{
 use gateway_proto::convert::parse_inbound_normalized;
 use gateway_proto::wire::anthropic::record_anthropic_signature_owner;
 
+#[test]
+fn codex_route_is_local_to_the_dispatched_attempt() {
+    use crate::codex_uds::CodexRoute;
+    let selected = AttemptDiagnostics::default();
+    let mut first = selected.clone();
+    first.codex_route = Some(CodexRoute::Siwc);
+    assert_eq!(first.usage_via(TargetChannel::CodexOAuth), "codex-siwc");
+    assert_eq!(first.usage_via(TargetChannel::GeminiCrag), "craggemini");
+    let mut retry = selected;
+    assert_eq!(retry.usage_via(TargetChannel::CodexOAuth), "codex-uds");
+    retry.codex_route = Some(CodexRoute::Kernel);
+    assert_eq!(retry.usage_via(TargetChannel::CodexOAuth), "codex-kernel");
+    assert_eq!(first.usage_via(TargetChannel::CodexOAuth), "codex-siwc");
+}
+
 pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemini() {
     let log_sink = Arc::new(CaptureLogSink::new());
     let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
@@ -153,7 +168,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     )
     .await;
 
-    // 2. Codex / codex-uds HTTP 200 row with master key.
+    // 2. SIWC on the Codex channel, HTTP 200 with a master key.
     let codex_ctx = UnifiedRequestContext {
         request_id: CompactString::const_new("req-codex-200"),
         api_key: gateway_store::ApiKeyAuthRecord {
@@ -193,6 +208,10 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         900,
         None,
         UnifiedUsageLogMeta {
+            diagnostics: AttemptDiagnostics {
+                codex_route: Some(crate::codex_uds::CodexRoute::Siwc),
+                ..Default::default()
+            },
             client_session_id: Some("codex-client-1".to_owned()),
             scheduler_session_id: Some("codex-client-1".to_owned()),
             outbound_session_id: Some("4b71b0d3-1111-4222-8333-444444444444".to_owned()),
@@ -309,7 +328,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
 
     let r_codex = &rows[1];
     assert_eq!(r_codex.upstream_type, None);
-    assert_eq!(r_codex.via.as_deref(), Some("codex-uds"));
+    assert_eq!(r_codex.via.as_deref(), Some("codex-siwc"));
     assert_eq!(r_codex.final_state.as_deref(), Some("verified"));
     assert_eq!(r_codex.protocol.as_deref(), Some("openai.responses"));
     assert_eq!(

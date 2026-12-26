@@ -742,6 +742,7 @@ impl FailoverRunner {
                 user_agent: inflight_user_agent,
                 client_ip: ctx.client_ip.clone(),
                 log_mode: Some(CompactString::const_new(log_cfg.as_str())),
+                via: None,
             },
         );
 
@@ -2024,6 +2025,7 @@ impl FailoverRunner {
                     CompactString::const_new("upstream")
                 };
                 m.vm_id = Some(CompactString::from(logged_vm_id.as_str()));
+                m.via = None;
                 m.outbound_session_id = None;
                 m.account_id = Some(account_id.clone());
                 m.vm_owner_user_id = self
@@ -2303,6 +2305,7 @@ impl FailoverRunner {
                 if hop_in_slot > 1 {
                     inflight_guard.update_phase(|m| {
                         m.phase = CompactString::const_new("retrying");
+                        m.via = None;
                         m.outbound_session_id = None;
                         m.attempt_count = total_hops as u32;
                     });
@@ -2372,7 +2375,9 @@ impl FailoverRunner {
                     None => std::borrow::Cow::Borrowed(&*DEFAULT_ANTHROPIC_SANITIZER_CFG),
                 };
                 let make_pre_dispatch_log_snap =
-                    |slot_ctx: &SlotContext, upstream_status: Option<i32>| LastAttemptLogSnapshot {
+                    |slot_ctx: &SlotContext,
+                     upstream_status: Option<i32>,
+                     diagnostics: &AttemptDiagnostics| LastAttemptLogSnapshot {
                         upstream_error_message: None,
                         upstream_model: slot_ctx
                             .model_override
@@ -2382,7 +2387,7 @@ impl FailoverRunner {
                         logged_vm_id: logged_vm_id.clone(),
                         account_id: slot_ctx.account_id.to_string(),
                         logged_usage_account_id: logged_usage_account_id.clone(),
-                        via_str: target_channel_via(target_channel),
+                        via_str: diagnostics.usage_via(target_channel),
                         upstream_type: None,
                         upstream_status,
                         attempt_count: attempt_idx as i32,
@@ -2463,8 +2468,11 @@ impl FailoverRunner {
                             {
                                 UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                 UnifiedAttemptFailureAction::SwitchToNextNode => {
-                                    last_attempt_log_snap =
-                                        Some(make_pre_dispatch_log_snap(&slot_ctx, Some(503)));
+                                    last_attempt_log_snap = Some(make_pre_dispatch_log_snap(
+                                        &slot_ctx,
+                                        Some(503),
+                                        &diagnostics,
+                                    ));
                                     last_attempt_failure = Some(pending);
                                     break;
                                 }
@@ -2477,7 +2485,11 @@ impl FailoverRunner {
                                         started_at,
                                         &pending,
                                         &resp,
-                                        make_pre_dispatch_log_snap(&slot_ctx, Some(503)),
+                                        make_pre_dispatch_log_snap(
+                                            &slot_ctx,
+                                            Some(503),
+                                            &diagnostics,
+                                        ),
                                     );
                                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                                 }
@@ -2628,7 +2640,7 @@ impl FailoverRunner {
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     self.dispatch_built_attempt_with_sub_key(
-                        &mut diagnostics.hop_request_id,
+                        &mut diagnostics,
                         &image_rewrites,
                         &ctx,
                         &parsed_inbound,
@@ -2821,6 +2833,7 @@ impl FailoverRunner {
                                         last_attempt_log_snap = Some(make_pre_dispatch_log_snap(
                                             &slot_ctx,
                                             Some(http_status as i32),
+                                            &diagnostics,
                                         ));
                                         last_attempt_failure = Some(pending);
                                         break;
@@ -2847,6 +2860,7 @@ impl FailoverRunner {
                                             make_pre_dispatch_log_snap(
                                                 &slot_ctx,
                                                 Some(http_status as i32),
+                                                &diagnostics,
                                             ),
                                         );
                                         return Ok(UnifiedExecutionOutcome::Immediate(resp));
@@ -2879,7 +2893,7 @@ impl FailoverRunner {
                             }
                             if !log_cfg.is_off() {
                                 let now_ms = self.engine().now_ms();
-                                let via_str = target_channel_via(target_channel);
+                                let via_str = diagnostics.usage_via(target_channel);
                                 let user_agent = ctx
                                     .headers
                                     .get(http::header::USER_AGENT)
@@ -3112,8 +3126,11 @@ impl FailoverRunner {
                             {
                                 UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                 UnifiedAttemptFailureAction::SwitchToNextNode => {
-                                    last_attempt_log_snap =
-                                        Some(make_pre_dispatch_log_snap(&slot_ctx, None));
+                                    last_attempt_log_snap = Some(make_pre_dispatch_log_snap(
+                                        &slot_ctx,
+                                        None,
+                                        &diagnostics,
+                                    ));
                                     last_attempt_failure = Some(pending);
                                     break;
                                 }
@@ -3141,7 +3158,7 @@ impl FailoverRunner {
                                         started_at,
                                         &pending,
                                         &resp,
-                                        make_pre_dispatch_log_snap(&slot_ctx, None),
+                                        make_pre_dispatch_log_snap(&slot_ctx, None, &diagnostics),
                                     );
                                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                                 }
@@ -3237,6 +3254,7 @@ impl FailoverRunner {
                     };
                 }
                 let err_outbound_capture = attempt_outbound_capture.clone();
+                let dispatched_via = diagnostics.usage_via(target_channel);
                 let make_post_dispatch_log_snap =
                     |upstream_status: Option<i32>, upstream_type: Option<String>, refusal: bool| {
                         LastAttemptLogSnapshot {
@@ -3246,7 +3264,7 @@ impl FailoverRunner {
                             logged_vm_id: logged_vm_id.clone(),
                             account_id: slot_ctx.account_id.to_string(),
                             logged_usage_account_id: logged_usage_account_id.clone(),
-                            via_str: target_channel_via(target_channel),
+                            via_str: dispatched_via,
                             upstream_type,
                             upstream_status,
                             attempt_count: attempt_idx as i32,
@@ -3280,7 +3298,7 @@ impl FailoverRunner {
                 cancel_state.account_id = Some(slot_ctx.account_id.to_string());
                 cancel_state.logged_usage_account_id = Some(logged_usage_account_id.clone());
                 cancel_state.upstream_model = Some(upstream_model.clone());
-                cancel_state.via_str = Some(target_channel_via(target_channel));
+                cancel_state.via_str = Some(dispatched_via);
                 cancel_state.target_channel = Some(target_channel);
                 cancel_state.attempt_count = attempt_idx as i32;
                 cancel_state.attempt_has_tools = attempt_has_tools;

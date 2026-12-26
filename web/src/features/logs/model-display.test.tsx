@@ -259,6 +259,9 @@ describe('requested and returned model display', () => {
   it('leaves unknown routes and pre-admission failures unlabelled', () => {
     expect(cell()).not.toContain('data-slot="badge"')
     expect(
+      cell({ via: 'codex-uds', vmId: 'slot-a', attemptCount: 1 })
+    ).not.toContain('data-gpt-route')
+    expect(
       cell({ via: 'codex-kernel', statusCode: 429, attemptCount: 0 })
     ).not.toContain('data-slot="badge"')
     expect(statusBadgeLabel(200, 'siwc-prewarm', null)).toBe('预热完成')

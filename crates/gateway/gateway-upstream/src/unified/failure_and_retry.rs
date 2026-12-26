@@ -747,6 +747,7 @@ impl AttemptCooldownScope {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    pub(super) codex_route: Option<crate::codex_uds::CodexRoute>,
     pub(super) stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(super) retry_after: Option<u64>,
     pub(super) speed_trace: Option<Value>,

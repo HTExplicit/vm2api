@@ -55,7 +55,7 @@ jobs:
           cat > release-notes.md <<'NOTES'
           HTExplicit/vm2api 维护版。本次变更与升级说明见下方对应版本的 CHANGELOG.md。
 
-          本轮仅支持 linux/amd64。镜像内的 21 个固定载荷按 deploy/payload.json 和官方 payload-2026.12.26-codex-kernel-0.5.26、payload-2026.12.26-crag-6.0.47 核对，包括原版 CLI、出口程序和已签名 CRAG 归档。另附 build-provenance.json，共 22 个附件。从 25607 升级会执行 072 和 073 迁移，先备份 PostgreSQL 18 和宿主配置，确认自动清理证据的保留规则，再重启控制面。
+          本轮仅支持 linux/amd64。镜像内的 21 个固定载荷按 deploy/payload.json 和官方 payload-2026.12.26-codex-kernel-0.5.26、payload-2026.12.26-crag-6.0.47 核对，包括原版 CLI、出口程序和已签名 CRAG 归档。另附 build-provenance.json，共 22 个附件。恢复 SIWC 和 Codex 标志及新请求的链路记录。从 27401 升级无新增数据库迁移，先备份再重建控制面。历史 codex-uds 日志保留原值。
           控制面镜像：`ghcr.io/htexplicit/vm2api:TAG` 和 `ghcr.io/htexplicit/vm2api:TAG-amd64`。
 
           变更与升级说明：[CHANGELOG.md](https://github.com/HTExplicit/vm2api/blob/TAG/CHANGELOG.md)。许可证与上游归属保留。

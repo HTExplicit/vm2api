@@ -41,6 +41,22 @@ pub use slot_identity::{
     ResolvedCodexSlotIdentity, inject_codex_identity_options, resolve_codex_slot_identity,
 };
 
+/// Backend selected for one Responses attempt, independent of the client protocol.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CodexRoute {
+    Kernel,
+    Siwc,
+}
+
+impl CodexRoute {
+    pub(crate) fn via(self) -> &'static str {
+        match self {
+            Self::Kernel => "codex-kernel",
+            Self::Siwc => "codex-siwc",
+        }
+    }
+}
+
 pub struct CodexUpstreamResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -1853,6 +1869,7 @@ impl CodexUdsClient {
         first: Duration,
         idle: Duration,
         cancel: crate::codex_ws::CancelToken,
+        on_route: impl FnOnce(CodexRoute),
     ) -> Result<CodexUpstreamResponse, GatewayError> {
         let slot = crate::siwc::Slot::new(&self.project_root, vm.vm_id.as_str())?;
         if slot.record()?.is_some_and(|r| r["enabled"] == true) {
@@ -1866,6 +1883,7 @@ impl CodexUdsClient {
             self.verify_response_owner(vm, owner, None)?;
             self.verify_file_owner(vm, file, None)?;
             envelope.account = None;
+            on_route(CodexRoute::Siwc);
             return crate::siwc::dispatch(
                 slot,
                 vm,
@@ -1931,6 +1949,7 @@ impl CodexUdsClient {
             envelope.body.reasoning = map.get("reasoning").cloned();
             envelope.body.raw_passthrough = Some(map);
         }
+        on_route(CodexRoute::Kernel);
         self.dispatch_responses_in_place(
             vm,
             envelope,

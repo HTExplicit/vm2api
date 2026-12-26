@@ -124,7 +124,7 @@ impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_built_attempt_with_sub_key(
         &self,
-        hop_request_id: &mut Option<String>,
+        diagnostics: &mut super::AttemptDiagnostics,
         image_rewrites: &[(String, String)],
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
@@ -161,6 +161,7 @@ impl FailoverRunner {
         GatewayError,
     > {
         use gateway_platform::gemini_native::GeminiPromptPayload;
+        let hop_request_id = &mut diagnostics.hop_request_id;
         // The upstream can take minutes to send headers. Publish the built request's
         // identity now, then let the response refine it (notably on Gemini).
         let mut publish_session = |session: Option<&str>| {
@@ -967,6 +968,14 @@ impl FailoverRunner {
                         fb_timeout,
                         idle_timeout,
                         direct_ws_cancel.clone(),
+                        |route| {
+                            diagnostics.codex_route = Some(route);
+                            if let Some(guard) = inflight {
+                                guard.update_phase(|m| {
+                                    m.via = Some(CompactString::const_new(route.via()))
+                                });
+                            }
+                        },
                     )
                     .await?;
                 attempt_meta.codex_kernel_account = envelope.account;

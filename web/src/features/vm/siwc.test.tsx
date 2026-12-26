@@ -29,6 +29,7 @@ import {
   type SiwcRow,
   submitSiwcCallbacks,
 } from './siwc'
+import { VmGptRoute } from './vm-account-identity'
 import { slotAction, slotQuota } from './vm-brief-model'
 import { needsAttention } from './vm-rack-model'
 
@@ -218,6 +219,9 @@ describe('SIWC 槽的标识', () => {
     expect(credentialStatus(signedIn).text).toBe('有效')
     expect(credentialStatus(ended).text).toBe('需重新授权')
     expect(credTypeLabel(credTypeOf(signedIn))).toBe('SIWC')
+    const badge = render(<VmGptRoute vm={signedIn} />)
+    expect(badge).toContain('SIWC 独立')
+    expect(badge).not.toContain('data-gpt-route="codex-kernel"')
     expect(credTypeFromMode('siwc')).toBe('siwc')
     expect(credEndpointOf(signedIn)).toBe('siwc')
     expect(canRefreshCredential(signedIn)).toBe(true)
