@@ -274,8 +274,9 @@ function rowInlineError(row: UsageLogRow, inFlight: boolean): string | null {
   if (inFlight) return null
   const isErr =
     (row.statusCode != null && row.statusCode >= 400) ||
-    isCommittedFailure(row.statusCode, row.finalState)
-  return isErr ? row.errorLabel || row.errorCode || null : null
+    isCommittedFailure(row.statusCode, row.finalState, row.via)
+  // The badge already displays a classified label. Avoid printing it twice.
+  return isErr && !row.errorLabel ? row.errorCode || null : null
 }
 
 function RowDetailButton({
@@ -301,8 +302,12 @@ function RowDetailButton({
       <StatusBadge
         statusCode={row.statusCode}
         finalState={row.finalState}
+        errorClass={row.errorClass}
+        errorLabel={row.errorLabel}
+        errorCode={row.errorCode}
         inFlight={inFlight}
         livePhase={live?.phase}
+        attemptCount={live?.attemptCount}
       />
       {inlineError ? (
         <span
@@ -632,7 +637,7 @@ const LogRow = memo(function LogRow({
           data-col='cost'
           style={columnStyles.cost}
           role='cell'
-          className='logs-text-mono px-1.5 text-right font-mono'
+          className='logs-text-mono min-w-0 overflow-hidden px-1.5 text-right font-mono'
         >
           {!row.costBreakdown?.imageBilling &&
           (nonBilling || row.costUsd == null) ? (
@@ -641,7 +646,7 @@ const LogRow = memo(function LogRow({
             <TooltipButton
               align='end'
               onClick={openRow}
-              buttonClassName={`inline-flex items-center gap-1 ${CELL_BTN}`}
+              buttonClassName={`inline-flex max-w-full items-center gap-1 ${CELL_BTN}`}
               contentClassName='max-w-[320px] p-3'
               content={
                 <Suspense fallback='计费详情加载中…'>
@@ -649,9 +654,11 @@ const LogRow = memo(function LogRow({
                 </Suspense>
               }
             >
-              {row.costBreakdown?.imageBilling
-                ? imageAmount(row)
-                : formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
+              <span className='min-w-0 max-w-full truncate'>
+                {row.costBreakdown?.imageBilling
+                  ? imageAmount(row)
+                  : formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
+              </span>
               <ContextBadge row={row} />
             </TooltipButton>
           )}
@@ -710,18 +717,17 @@ const LogRow = memo(function LogRow({
               <span>{formatDuration(row.durationMs)}</span>
             )}
             {(effectiveTtftMs != null && effectiveTtftMs > 0) || showRate ? (
-              <span
-                className='logs-text-meta truncate text-muted-foreground'
-                style={{ maxWidth: '100%' }}
-              >
-                {[
-                  effectiveTtftMs != null && effectiveTtftMs > 0
-                    ? `TTFT ${formatDuration(effectiveTtftMs)}`
-                    : null,
-                  showRate ? `${rate.toFixed(0)} t/s` : null,
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
+              <span className='logs-text-meta flex max-w-full min-w-0 justify-end gap-x-1.5 text-muted-foreground'>
+                {effectiveTtftMs != null && effectiveTtftMs > 0 ? (
+                  <span className='min-w-0 max-w-full truncate'>
+                    TTFT {formatDuration(effectiveTtftMs)}
+                  </span>
+                ) : null}
+                {showRate ? (
+                  <span className='min-w-0 max-w-full truncate'>
+                    {rate.toFixed(0)} t/s
+                  </span>
+                ) : null}
               </span>
             ) : null}
           </TooltipButton>
@@ -2053,10 +2059,9 @@ export function VirtualizedLogsTable({
                   }
                   const rowKey = logRowKey(row) || `row-${virtualRow.index}`
                   const inFlight = isInFlightLog(row)
-                  const committedFail = isCommittedFailure(
-                    row.statusCode,
-                    row.finalState
-                  )
+                  const committedFail =
+                    Boolean(row.errorClass) ||
+                    isCommittedFailure(row.statusCode, row.finalState, row.via)
                   const isFatalError =
                     !inFlight && row.statusCode != null && row.statusCode >= 500
                   const isWarnError =
