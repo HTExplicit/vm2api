@@ -2102,7 +2102,7 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
       'class="logs-text-mono min-w-0 overflow-hidden px-1.5 text-right font-mono"'
     )
     expect(html).toMatch(
-      /class="logs-text-meta truncate text-muted-foreground" style="max-width:100%">TTFT /
+      /data-col="performance"[^>]*class="[^"]*min-w-0 overflow-hidden[^"]*"[^>]*>.*?<span class="logs-text-meta flex max-w-full min-w-0 [^"]*"><span class="min-w-0 max-w-full truncate">TTFT [^<]+<\/span><span class="min-w-0 max-w-full truncate">[0-9]+ t\/s<\/span>/
     )
   })
 
