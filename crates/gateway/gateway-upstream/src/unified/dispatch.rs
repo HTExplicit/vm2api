@@ -72,6 +72,7 @@ impl FailoverRunner {
             None,
             None,
             None,
+            &Default::default(),
             None,
             None,
             None,
@@ -193,6 +194,7 @@ impl FailoverRunner {
         turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
         turn_session: Option<&str>,
         expected_profile: Option<&crate::codex_uds::PersistentProfile>,
+        persistent_settings: &crate::codex_persistent::Settings,
         forced_tier: Option<super::key_speed::Tier>,
         pre_commit_deadline: Option<Instant>,
         mut inflight: Option<&mut super::UnifiedInflightGuard>,
@@ -916,35 +918,36 @@ impl FailoverRunner {
                 );
                 publish_session(outbound_session_id.as_deref());
                 let active_effort = inbound_val.and_then(crate::log_fields::responses_effort);
-                let reasoning_effort =
-                    if active_effort.is_some_and(|v| v.eq_ignore_ascii_case("disabled")) {
-                        if self
-                            .codex_client()
-                            .persistent_support(&slot_ctx.slot_id, &upstream_model)
-                            .await
-                            .and_then(Result::ok)
-                            .as_ref()
-                            .is_none_or(|live| {
-                                expected_profile.is_some_and(|expected| live != expected)
-                            })
-                        {
-                            return Err(GatewayError::Proto(
-                                gateway_proto::ProtoError::InvalidRequest(
-                                    "model_persistent_unavailable".to_owned(),
-                                ),
-                            ));
-                        }
-                        Some("disabled".to_owned())
-                    } else {
-                        normalize_reasoning_effort(active_effort)
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                resolve_codex_logged_reasoning_effort(
-                                    envelope.body.effective_reasoning(),
-                                    None,
-                                )
-                            })
-                    };
+                let reasoning_effort = if persistent_settings.sdk
+                    || active_effort.is_some_and(|v| v.eq_ignore_ascii_case("disabled"))
+                {
+                    if self
+                        .codex_client()
+                        .persistent_support(&slot_ctx.slot_id, &upstream_model)
+                        .await
+                        .and_then(Result::ok)
+                        .as_ref()
+                        .is_none_or(|live| {
+                            expected_profile.is_some_and(|expected| live != expected)
+                        })
+                    {
+                        return Err(GatewayError::Proto(
+                            gateway_proto::ProtoError::InvalidRequest(
+                                "model_persistent_unavailable".to_owned(),
+                            ),
+                        ));
+                    }
+                    Some("disabled".to_owned())
+                } else {
+                    normalize_reasoning_effort(active_effort)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            resolve_codex_logged_reasoning_effort(
+                                envelope.body.effective_reasoning(),
+                                None,
+                            )
+                        })
+                };
                 let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
                 let mut attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
@@ -992,6 +995,8 @@ impl FailoverRunner {
                         codex_file_owner.as_ref(),
                         ctx.api_key.id.as_str(),
                         siwc_connection,
+                        persistent_settings,
+                        expected_profile,
                         fb_timeout,
                         idle_timeout,
                         direct_ws_cancel.clone(),
@@ -1037,6 +1042,7 @@ impl FailoverRunner {
                     UnifiedRawStream::CodexOrGemini(resp.body),
                     AnyUpstreamDecoder::Responses(
                         ResponsesUpstreamEventDecoder::default()
+                            .managed_codex()
                             .with_account_id(slot_ctx.account_id.clone()),
                     ),
                     attempt_meta,

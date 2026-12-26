@@ -1943,6 +1943,7 @@ impl NodeMutable {
 /// Per-node runtime state: lock-free `AtomicNodeFast` + fine-grained non-nested `Mutex<NodeMutable>`.
 #[derive(Debug, Default)]
 pub struct NodeRuntimeState {
+    pub(crate) codex_order: crate::engine::CodexOrder,
     pub fast: AtomicNodeFast,
     pub inner: Mutex<NodeMutable>,
     /// Local requests that could bring a root online while awaiting the board.

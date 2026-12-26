@@ -3873,7 +3873,9 @@ fn sealed_thinking_to_responses_item_for_slot(
 }
 
 mod decoder;
+mod feedback;
 pub use decoder::{CodexUpstreamEventDecoder, ResponsesUpstreamEventDecoder};
+pub use feedback::{CodexSignal, CodexSignalKind};
 
 #[cfg(test)]
 mod tests;

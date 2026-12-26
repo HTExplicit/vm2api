@@ -9,6 +9,7 @@
 //!   simultaneously and NEVER held across `.await`.
 
 mod acquire;
+mod codex_feedback;
 mod health_ops;
 mod inspect;
 mod lease_lifecycle;
@@ -36,6 +37,7 @@ use crate::session_gate::SessionGateTable;
 use crate::snapshot::IndexedSnapshot;
 use crate::tier_rank::{SwrrRound, TierBucketKey};
 use arc_swap::ArcSwap;
+pub(crate) use codex_feedback::{CodexAttempt, CodexOrder};
 use compact_str::CompactString;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};

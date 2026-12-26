@@ -62,9 +62,9 @@ x-api-key: sk-vm-…
 
 每次生成按密钥可用账号的模型目录识别速度，优先使用指定档位。Ultrafast 无可用兼容账号时尝试 Fast，再回到标准档。未确认支持加速的模型保留原请求。已绑定的会话、号池、授权范围和持续推理能力组仍有效。网关不会为提速重发已提交的生成。请求详情显示客户端档位、密钥目标、发送档位、可用的上游回显和降档原因。
 
-在 Node 兼容模式中，Responses SDK 可指定 `reasoning.experimental.persistent.deadline="24h"` 和 `tools: [{"type":"clock"}]`，同时省略 `reasoning.effort` 或设为 `null`。账号目录必须支持持续推理和时钟。配置冲突返回 400 `invalid_persistent_request`，`param` 指向对应字段。SIWC 转发托管时钟及顶层设置，无法等价传递的动态更新仍会被拒绝。
+Rust 网关接受 Responses SDK 的 `reasoning.experimental.persistent.deadline="24h"` 和 `tools: [{"type":"clock"}]`，同时省略 `reasoning.effort` 或设为 `null`。账号目录必须支持持续推理和时钟。配置冲突返回 400 `invalid_persistent_request`，`param` 指向对应字段。SIWC 转发托管时钟及顶层设置，无法等价传递的动态更新仍会被拒绝。
 
-Codex OAuth 将 SDK 设置转换为持续指令、截止时间和 UTC 时间提醒。普通同名函数保留。工具调用、追加指令和重试沿用本轮截止时间，最终答复后的新用户轮次重新计时。优先采用本轮最近的 UTC `reasoning_deadline`，否则按调用者、会话和当前轮次在进程内缓存，最多 4096 条，保存 24 小时。HTTP 需要重发完整历史、工具和设置，WebSocket 可在同一连接上通过已知 `previous_response_id` 续接。预热不会启动计时。
+Codex OAuth 将 SDK 设置转换为持续指令、截止时间和 UTC 时间提醒。普通同名函数保留。工具调用、追加指令和重试沿用本轮截止时间，最终答复后的新用户轮次重新计时。首次遇到本轮的 UTC `reasoning_deadline` 时可用它恢复原截止时间，后续回放不能延长已有预算。按调用者、模型、会话和当前轮次在进程内缓存最多 4096 条，保留 48 小时，以便超时返回的工具结果仍能找到原截止时间。HTTP 需要重发完整历史、工具和设置，WebSocket 可在同一连接上通过已知 `previous_response_id` 续接。预热不会启动计时。
 
 Codex 0.177.0 起可通过带 `client_version` 的模型目录发现 `persistent`。只有调用者可访问的账号明确声明该模式并提供有效的 `model_messages.persistent_instructions` 和 `persistent_turn_budget` 时才显示。普通档位仍为默认值。客户端生成持续指令、时间预算和工具上下文，网关保留原生 Responses 的 `reasoning.effort=disabled`。旧客户端使用本地目录时，已构造好的原生请求同样按账号能力校验。
 
@@ -82,9 +82,9 @@ Rust 控制面在提交生成之前尝试建立 SIWC 上游 WebSocket。握手�
 
 GPT 槽位（含 SIWC 和原生 Codex OAuth）收到明确的上游过载码 `server_is_overloaded`、`overloaded`、`overloaded_error`、`provider_overloaded` 或上游 HTTP 529 时，仅降低同一优先级内的排序。槽位仍可立即接单，成功后恢复排序，最后一次过载满 5 分钟也会恢复。过载不累计熔断次数，不创建账号或模型冷却。上游 `Retry-After` 仍可提示客户端。SIWC 已输出后不自动重发，同一请求重连时可换至合格的备用账号，新输入不继承上一轮的排除列表。真实限流、额度耗尽、认证失败和普通 503 仍按原策略处理。
 
-SIWC 在 HTTP、SSE 和 WebSocket 上将上游明确返回的额度耗尽和模型冷却归类为 429。已开始输出时以流内错误结束。优先使用有效的 `Retry-After`，其次读取 `resets_at`（Unix 秒）和 `resets_in_seconds`，均缺失时等待 60 秒。`model_cooldown` 只限制当前模型，账号额度耗尽限制整个槽位。日志的 `failure_diagnostics.cooldown` 记录范围、时间来源和换号结果，`staleFeedback` 标记未用于调度的过期反馈。
+SIWC 在 HTTP、SSE 和 WebSocket 上将上游明确返回的额度耗尽和模型冷却归类为 429。已开始输出时以流内错误结束。优先使用有效的 `Retry-After`，其次读取 `resets_at`（Unix 秒）和 `resets_in_seconds`，均缺失时等待 60 秒。`model_cooldown` 只限制当前模型，账号额度耗尽限制整个槽位。尝试日志的 `cooldown` 记录限制范围、时长和时间来源，`staleFeedback` 标记未用于调度的过期反馈。解除限制前发出的旧请求不能重新写回冷却，当前凭据的真实认证拒绝仍生效。
 
-运行中的槽位即使切回普通 Codex 也会保留已绑定授权的续期。停机、禁用和控制面交接时停止发起新续期。相同客户端与刷新令牌共享换票结果。控制面在请求前写入独占记录，成功后将加密结果保存到 `vms/.siwc-renewals/`，再原子更新匹配的槽位。保存失败只重试本地写入。重启后按记录恢复，重新绑定后的旧结果不得覆盖新凭据，同账号仍受已有 429 限制。若上游已消费令牌而成功结果未能持久化，只能使用仍有效的旧访问令牌并重新授权。
+正常情况下，SIWC 在到期前五分钟尝试续期。成功后仍处于该窗口时，按剩余寿命的一半安排下一次尝试，至少等待 30 秒，剩余不足 30 秒时等到到期。收到明确拒绝时不使用这项退避，始终遵守服务端最早续期时间。运行中的槽位即使切回普通 Codex 也会保留已绑定授权的续期。停机、禁用和控制面交接时停止发起新续期。相同客户端与刷新令牌共享换票结果。控制面在请求前写入独占记录，成功后将加密结果保存到 `vms/.siwc-renewals/`，再原子更新匹配的槽位。保存失败只重试本地写入。重启后按记录恢复，重新绑定后的旧结果不得覆盖新凭据，同账号仍受已有 429 限制。若上游已消费令牌而成功结果未能持久化，只能使用仍有效的旧访问令牌并重新授权。
 
 面板的 `codex_siwc` 分别报告 `access_valid`、`renewable`、`dispatch_ready`、`renewal_verified`、`last_refresh_success_at` 和 `recovery_state`。授权已保存不保证当前可接单。访问令牌被拒且尚未允许续期时暂停分配，定向请求返回 503 `siwc_refresh_pending`。代理拒绝连接不会使授权失效。备份包含受限的换票记录，恢复归档不会覆盖在线 SIWC 授权或放开已消费的令牌。
 
@@ -92,7 +92,7 @@ SIWC 在 HTTP、SSE 和 WebSocket 上将上游明确返回的额度耗尽和模�
 
 原生 Codex OAuth 的速度别名由模型页配置。SIWC 的 `<model>-fast` 和 `<model>-ultrafast` 按调用者可访问的账号目录自动公开。账号目录中可见、支持 API 的基础模型列出 `priority` 时可接 Fast，列出 `ultrafast` 时可接 Ultrafast。别名请求和显式 `service_tier` 共用同一选槽规则，Fast 发往上游时统一为 `priority`。GPT-6.2 Astra Ultrafast 仅使用 SIWC。所有可访问账号都缺少所请求的档位时，返回 HTTP 400 `model_fast_unavailable` 或 `model_ultrafast_unavailable`。首次查询账号目录失败且没有已确认可接单的账号时，返回 HTTP 503 `siwc_catalog_unavailable`。
 
-SIWC 在绑定、重新启用和运行中每十分钟刷新账号目录，查询失败时使用同一绑定上次成功的结果。
+SIWC 和普通 OAuth 使用独立的账号目录。普通 OAuth 以当前访问令牌校验本地能力缓存，运行且可调度的本地槽位按绑定出口定期检查，十分钟后重新获取。目录请求不轮换令牌，失败或换绑不覆盖已有目录。SIWC 按绑定维护目录，查询失败时使用同一绑定上次成功的结果。
 
 SIWC 和原生 Codex OAuth 按请求档位折算订阅费用。速度别名等价于在基础模型上指定 `service_tier`。GPT-6.3 Astra 的 Fast 为 2×，不支持 Ultrafast。GPT-6.2 Sol 和 Astra 的 Fast 为 2×、Ultrafast 为 6×。GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra、GPT-6 Sol 和 GPT-6 Luna 的 Fast 为 2.5×，其中 GPT-6.1 Sol 和 GPT-6 Astra 的 Ultrafast 为 8×。其他可用的 Fast 档采用 Pro 通用倍率 2.5×。标准档为 1×。[逐模型套餐倍率](https://learn.chatgpt.com/docs/pricing) · [Pro 套餐说明](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers)
 

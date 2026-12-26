@@ -32,6 +32,7 @@ impl SessionAncestor {
 pub struct ActiveLease {
     /// Serialize sticky publication with release/switch without holding a DashMap shard.
     pub(crate) lifecycle: std::sync::Arc<parking_lot::Mutex<SessionPublication>>,
+    pub(crate) feedback: Option<std::sync::Arc<crate::engine::CodexAttempt>>,
     pub codex_grant: scheduler_proto::CodexGrant,
     pub image_scope: Option<Box<scheduler_proto::ApiKeyScope>>,
     pub lease_id: LeaseId,

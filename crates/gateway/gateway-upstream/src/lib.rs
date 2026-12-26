@@ -3,6 +3,7 @@ pub mod anthropic_rate_limits;
 pub mod api_direct;
 pub mod cluster_direct;
 pub mod codex_degraded;
+mod codex_persistent;
 pub mod codex_rate_limits;
 pub mod codex_uds;
 pub mod codex_ws;

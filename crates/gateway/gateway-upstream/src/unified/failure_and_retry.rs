@@ -668,6 +668,8 @@ impl AttemptCooldownScope {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    pub(super) stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) retry_after: Option<u64>,
     pub(super) speed_trace: Option<Value>,
     pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
@@ -814,6 +816,13 @@ impl AttemptDiagnostics {
 
     pub(super) fn failure_details(&self, status: u16, code: &str, ty: Option<&str>) -> String {
         let mut details = self.error_details.clone();
+        if self
+            .stale
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        {
+            details.insert("staleFeedback".into(), Value::Bool(true));
+        }
         details.insert("upstream_status".into(), Value::from(status));
         if let Some(ty) = ty {
             details.insert("upstream_type".into(), Value::from(ty));
@@ -1164,7 +1173,12 @@ pub(super) fn emit_unified_pre_commit_attempt(
         let logging = ctx.log_enabled;
         let overload = ctx.overload.clone();
         let body = ctx.upstream_body.clone();
+        let diagnostics = ctx.diagnostics.clone();
+        let code = pending.canonical.code.clone();
+        let upstream_type = ty.to_owned();
         guard.after_attribution = Some(Box::new(move || {
+            row.error_details_json =
+                Some(diagnostics.failure_details(status, &code, Some(&upstream_type)));
             row.cooldown_until = lookup().and_then(|ms| i64::try_from(ms).ok());
             codex_overload::enqueue_attempt(
                 sink.as_ref(),
@@ -1559,6 +1573,14 @@ pub(super) fn render_pending_terminal_response(
     // Pinned admin diagnostics see the upstream error verbatim (dev `client_canonical_for`).
     if is_pinned_diagnostic {
         let mut rendered = write_error_as(inbound_proto, &pending.canonical);
+        if matches!(
+            pending.error_class,
+            ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted | ErrorClass::Overloaded529
+        ) && let Some(s) = pending.retry_after_sec
+            && let Ok(value) = HeaderValue::from_str(&s.to_string())
+        {
+            rendered.headers.insert(http::header::RETRY_AFTER, value);
+        }
         if inbound_proto == WireProtocol::Gemini {
             rendered = enrich_gemini_diagnostic_error_response(rendered, pending);
         }

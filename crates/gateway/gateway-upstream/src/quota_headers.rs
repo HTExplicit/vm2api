@@ -861,8 +861,23 @@ pub fn extract_codex_runtime_persist_event(
     let credits = parse_codex_credits_headers(headers, now_ms);
     let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
     let is_usage_limit = !status.is_success() && is_codex_usage_limit_text(&text_lower);
-    let is_rate_limited =
-        !status.is_success() && (status == StatusCode::TOO_MANY_REQUESTS || is_usage_limit);
+    // A provider overload or a model-only gate may arrive with HTTP 429.
+    // Keep passive quota observations, but do not park the entire account.
+    let scoped = status == StatusCode::TOO_MANY_REQUESTS
+        && parse_codex_quota_exhausted_confirmed(headers) != Some(true)
+        && body_snippet
+            .and_then(|body| serde_json::from_str(body).ok())
+            .and_then(|v| gateway_platform::codex_oauth::CodexSignal::parse(&v, status.as_u16()))
+            .is_some_and(|s| {
+                matches!(
+                    s.kind,
+                    gateway_platform::codex_oauth::CodexSignalKind::Overload
+                        | gateway_platform::codex_oauth::CodexSignalKind::Model
+                )
+            });
+    let is_rate_limited = !scoped
+        && !status.is_success()
+        && (status == StatusCode::TOO_MANY_REQUESTS || is_usage_limit);
 
     let mut limited_until_ms = None;
     let mut critical = false;
@@ -2997,6 +3012,31 @@ mod tests {
         assert_eq!(oi.reset.as_deref(), Some("1800600000"));
         assert_eq!(ev.representative_claim.as_deref(), Some("five_hour"));
         assert_eq!(ev.overage_status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn codex_429_overload_and_model_gates_never_park_the_account() {
+        let headers = header_map(&[("retry-after", "90")]);
+        for code in [
+            "server_is_overloaded",
+            "provider_overloaded",
+            "overloaded_error",
+            "overloaded",
+            "model_cooldown",
+            "usage_limit_reached",
+        ] {
+            let body = serde_json::json!({"error":{"code":code}}).to_string();
+            let parked = extract_codex_runtime_persist_event(
+                &Default::default(),
+                "fixture",
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Some(&body),
+                1000,
+            )
+            .and_then(|ev| ev.limited_until_ms);
+            assert_eq!(parked.is_some(), code == "usage_limit_reached", "{code}");
+        }
     }
 
     #[test]

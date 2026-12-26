@@ -1853,7 +1853,7 @@ pub fn codex_overload_code(code: &str) -> Option<&'static str> {
     .find(|candidate| candidate.eq_ignore_ascii_case(code.trim()))
 }
 
-fn codex_overload(node_type: NodeType, f: &FailureReport) -> bool {
+pub(crate) fn codex_overload(node_type: NodeType, f: &FailureReport) -> bool {
     node_type == NodeType::CodexVm
         && f.quota_exhausted_confirmed != Some(true)
         && (matches!(
@@ -2209,6 +2209,7 @@ mod tests {
         let node_key = CompactString::const_new("claude_vm:n1");
         let lease = ActiveLease {
             lifecycle: Default::default(),
+            feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
@@ -2356,6 +2357,7 @@ mod tests {
     fn codex_account_model_unsupported_400_cools_only_that_model() {
         let mk_lease = |node_key: &CompactString, node_type: NodeType| ActiveLease {
             lifecycle: Default::default(),
+            feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
@@ -2587,6 +2589,7 @@ mod tests {
     fn poison_tracker_requires_distinct_exit_id_when_present_and_preserves_none_behavior() {
         let make_lease = |node_id: &str, req_id: &str| ActiveLease {
             lifecycle: Default::default(),
+            feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
@@ -2809,6 +2812,7 @@ mod tests {
 
         let make_gemini_lease = |id: &str, nk: &NodeKey| ActiveLease {
             lifecycle: Default::default(),
+            feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
@@ -2952,6 +2956,7 @@ mod tests {
         let node_key = CompactString::const_new("gemini_env:g_step");
         let mut lease = ActiveLease {
             lifecycle: Default::default(),
+            feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
@@ -3125,6 +3130,7 @@ mod tests {
         let node_key = CompactString::const_new("api_endpoint:anth-097");
         let lease = ActiveLease {
             lifecycle: Default::default(),
+            feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,

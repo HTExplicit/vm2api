@@ -57,6 +57,8 @@ struct ToolCallItemState {
 /// `tool_arguments_mismatch` guard, and `response.completed`/`incomplete`/`failed`).
 #[derive(Debug, Default)]
 pub struct ResponsesUpstreamEventDecoder {
+    managed_codex: bool,
+    pub codex_signal: Option<super::CodexSignal>,
     ids: ResponseIds,
     pub(crate) response_tier: Option<CompactString>,
     origin_account_id: Option<CompactString>,
@@ -90,6 +92,25 @@ pub type CodexUpstreamEventDecoder = ResponsesUpstreamEventDecoder;
 impl ResponsesUpstreamEventDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn managed_codex(mut self) -> Self {
+        self.managed_codex = true;
+        self
+    }
+
+    fn terminal_error(&mut self, val: &Value) -> CanonicalStreamError {
+        let mut error = extract_responses_stream_error(val);
+        if self.managed_codex
+            && !error.is_context_length_exceeded
+            && let Some(s) = super::CodexSignal::parse(val, 200)
+        {
+            error.code = s.code.into();
+            error.status = s.status;
+            error.retryable = s.kind != super::CodexSignalKind::Auth;
+            self.codex_signal = Some(s);
+        }
+        error
     }
 
     pub fn with_account_id(mut self, account_id: impl Into<CompactString>) -> Self {
@@ -1308,7 +1329,7 @@ impl ResponsesUpstreamEventDecoder {
                 if let Some(open_idx) = self.open_tool_slot {
                     self.close_tool_slot(open_idx, out);
                 }
-                let err = extract_responses_stream_error(val);
+                let err = self.terminal_error(val);
                 self.terminated = true;
                 out.push(FlatStreamEvent::Error(err));
                 return Ok(());
@@ -1320,7 +1341,7 @@ impl ResponsesUpstreamEventDecoder {
                     if let Some(open_idx) = self.open_tool_slot {
                         self.close_tool_slot(open_idx, out);
                     }
-                    let err = extract_responses_stream_error(val);
+                    let err = self.terminal_error(val);
                     self.terminated = true;
                     out.push(FlatStreamEvent::Error(err));
                     return Ok(());

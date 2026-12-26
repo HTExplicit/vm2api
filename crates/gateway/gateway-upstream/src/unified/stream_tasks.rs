@@ -1869,18 +1869,31 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 exit_id,
             )
         } else {
-            let mut report = codex_request_rejection(target_channel, stream_error.as_ref())
-                .unwrap_or_else(|| {
-                    decoded_stream_failure(
-                        is_codex_responses_stream(
-                            target_channel,
-                            &ctx_clone.endpoint_kind,
-                            &ctx_clone.headers,
-                        ),
-                        transport_error,
-                        stream_error_code.as_deref(),
-                    )
-                });
+            let mut report = if let (Some(signal), Some(err)) = (
+                super::codex_feedback::signal(target_channel, &decoder),
+                stream_error.as_ref(),
+            ) {
+                let mut pending =
+                    super::PendingAttemptFailure::from_canonical(err.clone(), None, false);
+                super::codex_feedback::apply(
+                    &mut pending,
+                    signal,
+                    &mut stream_diagnostics,
+                    &req_model_str,
+                    log_engine.now_ms(),
+                );
+                pending.to_failure_report(None)
+            } else {
+                codex_request_rejection(target_channel, stream_error.as_ref()).unwrap_or_else(
+                    || {
+                        decoded_stream_failure(
+                            target_channel == TargetChannel::CodexOAuth,
+                            transport_error,
+                            stream_error_code.as_deref(),
+                        )
+                    },
+                )
+            };
             report.quota_headers = quota_hdrs;
             report.exit_id = exit_id;
             report

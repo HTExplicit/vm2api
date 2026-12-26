@@ -35,8 +35,8 @@ use vm2_slot::vm_file::{VmStore, scan_vm_records};
 
 const GPT_POLICY_SETTINGS_KEY: &str = "gpt_model_policy";
 const CATALOG_SYNC_SETTINGS_KEY: &str = "model_catalog_sync";
-const CODEX_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
-const CODEX_CATALOG_ORIGINATOR: &str = "codex_cli_rs";
+pub(super) const CODEX_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
+pub(super) const CODEX_CATALOG_ORIGINATOR: &str = "codex_cli_rs";
 const CODEX_CATALOG_VERSION_URL: &str = "https://registry.npmjs.org/@openai%2fcodex/latest";
 const CODEX_CATALOG_DEFAULT_VERSION: &str = "0.180.0";
 const CODEX_CATALOG_VERSION_TTL_MS: i64 = 6 * 60 * 60 * 1000;
@@ -509,6 +509,13 @@ async fn resolve_codex_catalog_version(
     configured: &str,
 ) -> Result<String, &'static str> {
     resolve_codex_catalog_version_for(&cp.http_direct, &cp.data_dir, configured).await
+}
+
+pub(super) fn account_catalog_version(cp: &CpRoutesState) -> String {
+    cp.routing.current()["codex"]["catalog_client_version"]
+        .as_str()
+        .and_then(normalize_catalog_version)
+        .unwrap_or_else(|| CODEX_CATALOG_DEFAULT_VERSION.to_owned())
 }
 
 fn fallback_codex_catalog_version(cached: Option<String>) -> String {

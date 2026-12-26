@@ -197,6 +197,9 @@ impl SchedulerEngine {
     ) -> HealthCredentialReplacedResponse {
         let guard = self.health_tracker.lock_codex(&req.node_key);
         let now = self.now_ms();
+        if let Some(node) = self.nodes.get(&req.node_key) {
+            node.codex_order.reset(None);
+        }
         let resp = self
             .health_tracker
             .credential_replaced_request(&req, &self.delta_ring, now);
@@ -277,7 +280,6 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         now: u64,
     ) -> FailureVerdict {
-        let _guard = self.health_tracker.lock_codex(&lease.node_key);
         // Topology binds the tracker and node together before publishing the
         // snapshot. Resolve both the lease and the snapshot under that lock.
         let mut bound;
@@ -713,6 +715,7 @@ impl SchedulerEngine {
         grant: &scheduler_proto::CodexGrant,
         until: u64,
     ) -> bool {
+        let guard = self.health_tracker.lock_codex(key);
         let Some(rt) = self.nodes.get(key) else {
             return false;
         };
@@ -734,7 +737,9 @@ impl SchedulerEngine {
         }
         st.sync_fast(&rt.fast);
         drop(st);
+        rt.codex_order.reset(None);
         drop(rt);
+        drop(guard);
         let node_key = scheduler_proto::NodeKey::from(key);
         self.delta_ring
             .record_penalty_delete(scheduler_proto::PenaltyDeleteKeyDto {
@@ -771,6 +776,11 @@ impl SchedulerEngine {
             };
         }
         let now = self.now_ms();
+        if !req.permanent_only
+            && let Some(node) = self.nodes.get(&req.node_key)
+        {
+            node.codex_order.reset(req.model_scope.as_deref());
+        }
         let resp = health::unrest_node(
             &self.nodes,
             &self.delta_ring,

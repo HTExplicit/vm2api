@@ -217,6 +217,7 @@ fn unsupported_tool(t: &Value) -> bool {
 }
 
 fn prepare(mut v: Value, session: Option<&str>) -> Result<Value> {
+    crate::codex_persistent::fold_siwc(&mut v);
     let obj = v.as_object_mut().ok_or_else(unsupported)?;
     for k in [
         "background",
@@ -545,7 +546,11 @@ fn request(
     }
     Ok(req)
 }
-async fn connect(client: &reqwest::Client, record: &Value, body: &Value) -> Result<Socket> {
+enum Handshake {
+    Upgraded(Box<Socket>),
+    Rejected(reqwest::Response),
+}
+async fn connect(client: &reqwest::Client, record: &Value, body: &Value) -> Result<Handshake> {
     use base64::engine::general_purpose::STANDARD;
     use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 16];
@@ -563,6 +568,11 @@ async fn connect(client: &reqwest::Client, record: &Value, body: &Value) -> Resu
         .send()
         .await
         .map_err(|_| network())?;
+    // A definitive provider rejection is already an answer. Do not lose
+    // Retry-After or send a second POST on the same limited credential.
+    if matches!(response.status().as_u16(), 401 | 403 | 429 | 503 | 529) {
+        return Ok(Handshake::Rejected(response));
+    }
     if response.status() != StatusCode::SWITCHING_PROTOCOLS
         || response
             .headers()
@@ -573,7 +583,9 @@ async fn connect(client: &reqwest::Client, record: &Value, body: &Value) -> Resu
         return Err(network());
     }
     let stream = response.upgrade().await.map_err(|_| network())?;
-    Ok(Socket::from_raw_socket(stream, Role::Client, None).await)
+    Ok(Handshake::Upgraded(Box::new(
+        Socket::from_raw_socket(stream, Role::Client, None).await,
+    )))
 }
 fn http_body(res: reqwest::Response, idle: Duration, mapping: Mapping) -> CodexBodyStream {
     let translate = mapping.active() && res.status().is_success();
@@ -629,6 +641,7 @@ pub(crate) async fn dispatch(
     env: &CodexKernelEnvelope,
     scope: &str,
     connection: Option<&std::sync::Arc<WsConnection>>,
+    expected: Option<&crate::codex_uds::PersistentProfile>,
     first: Duration,
     idle: Duration,
     cancel: CancelToken,
@@ -657,6 +670,14 @@ pub(crate) async fn dispatch(
         normalize_compaction(items);
     }
     let model = body["model"].as_str().ok_or_else(unsupported)?;
+    if let Some(expected) = expected
+        && !record["models"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|r| crate::codex_uds::profile(r, model).as_ref() == Some(expected))
+        })
+    {
+        return Err(error(503, "persistent_catalog_unavailable"));
+    }
     if let Some(rows) = record["models"].as_array() {
         let row = rows
             .iter()
@@ -760,6 +781,23 @@ pub(crate) async fn dispatch(
         &mut body,
         live.as_ref().filter(|_| has_parent).map(|p| &p.mapping),
     );
+    let socket = match socket {
+        Some(Handshake::Upgraded(ws)) => Some(*ws),
+        Some(Handshake::Rejected(response)) => {
+            let status = response.status();
+            if status == 401 {
+                let _ = slot.update(&record, &json!({"access_rejected":true}));
+            }
+            let mut headers = response.headers().clone();
+            headers.insert("x-codex-transport", HeaderValue::from_static("ws-siwc"));
+            return Ok(CodexUpstreamResponse {
+                status,
+                headers,
+                body: http_body(response, idle, mapping),
+            });
+        }
+        None => None,
+    };
     if live.is_none() && socket.is_none() {
         // Only a failed upgrade can fall back. Never repeat a submitted turn.
         inline_history(&mut body);

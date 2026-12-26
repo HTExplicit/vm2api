@@ -19,22 +19,6 @@ pub(super) struct CodexOverload {
     code: &'static str,
 }
 
-/// Scheduling needs the structured code even when notifications are off.
-pub(super) fn http_code(body: &[u8]) -> Option<&'static str> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let error = value
-        .get("error")
-        .filter(|v| !v.is_null())
-        .or_else(|| value.pointer("/response/error"))?;
-    scheduler_core::health::codex_overload_code(
-        error
-            .get("code")
-            .filter(|v| !v.is_null())
-            .unwrap_or(&error["type"])
-            .as_str()?,
-    )
-}
-
 impl CodexReceipt {
     pub(super) fn new(
         routing: &Value,
@@ -187,7 +171,11 @@ mod tests {
         assert!(receipt(&enabled, TargetChannel::GeminiCrag, Some("1"), 503, acct).is_none());
         assert!(receipt(&enabled, codex, Some("1"), 499, acct).is_none());
         let classify = |body: &[u8]| {
-            let code = super::http_code(body)?;
+            let signal = gateway_platform::codex_oauth::CodexSignal::parse(
+                &serde_json::from_slice(body).ok()?,
+                503,
+            )?;
+            let code = signal.code;
             receipt(&enabled, codex, Some("1"), 503, acct)
                 .unwrap()
                 .error(code)
