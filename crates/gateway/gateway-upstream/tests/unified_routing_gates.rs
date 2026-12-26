@@ -2148,7 +2148,6 @@ mod pre_first_frame_failure_exits {
 
         async fn spawn_counted_overload_upstream(
             fail_first_n: usize,
-            transport: &'static str,
         ) -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<()>) {
             let hits = Arc::new(AtomicUsize::new(0));
             let hits_srv = Arc::clone(&hits);
@@ -2174,7 +2173,6 @@ mod pre_first_frame_failure_exits {
                                             Ok::<_, Infallible>(
                                                 Response::builder()
                                                     .status(StatusCode::SERVICE_UNAVAILABLE)
-                                                    .header("x-codex-transport", transport)
                                                     .header("content-type", "application/json")
                                                     .body(body)
                                                     .unwrap(),
@@ -2215,7 +2213,7 @@ mod pre_first_frame_failure_exits {
         // 1. Single-node pool with real default `effective_node_cap = 4`: two transient 503
         //    overloads retry same-slot and recover on the 3rd attempt.
         {
-            let (addr, hits, server) = spawn_counted_overload_upstream(2, "http").await;
+            let (addr, hits, server) = spawn_counted_overload_upstream(2).await;
             let mut fleet = TestFleet {
                 routing_raw: json!({
                     "failover": {
@@ -2251,7 +2249,7 @@ mod pre_first_frame_failure_exits {
 
         // 2. Persistent 503 overload on a single-node pool terminates cleanly after 2 retries (3 hits).
         {
-            let (addr, hits, server) = spawn_counted_overload_upstream(10, "http").await;
+            let (addr, hits, server) = spawn_counted_overload_upstream(10).await;
             let mut fleet = TestFleet {
                 routing_raw: json!({
                     "failover": {
@@ -2282,33 +2280,13 @@ mod pre_first_frame_failure_exits {
             assert_eq!(engine.health().active_leases, 0);
         }
 
-        // A dispatched SIWC turn cannot use this same-slot HTTP fallback.
-        for transport in ["http-siwc", "ws-siwc"] {
-            let (addr, hits, server) = spawn_counted_overload_upstream(1, transport).await;
-            let mut fleet = TestFleet {
-                routing_raw: json!({"failover":{"max_same_account_retries":3,"same_account_retry_delay_ms":1}}),
-                ..Default::default()
-            };
-            fleet.add_codex_vm("cvm-1", "acct-only", addr);
-            let sink = Arc::new(RecordingLogSink::default());
-            let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink);
-            let result = runner.execute_unified(codex_request(true)).await.unwrap();
-            assert!(matches!(result, UnifiedExecutionOutcome::Immediate(_)));
-            assert_eq!(hits.load(Ordering::SeqCst), 1, "{transport}");
-            assert_eq!(engine.health().active_leases, 0);
-            let (until, _, banned, consecutive) = engine.node_health_snapshot("codex_vm:cvm-1");
-            assert_eq!((until, banned, consecutive), (0, false, 0));
-            server.abort();
-        }
-
         // 3. Small 2-node pool (`distinct_nodes_count = 2 < default effective_node_cap = 4`)
         //    under pool-wide overload: switches cvm-1 -> cvm-2 immediately, then retries cvm-2
         //    same-slot and recovers instead of failing with 503.
         {
-            let (first_addr, first_hits, first_server) =
-                spawn_counted_overload_upstream(10, "http").await;
+            let (first_addr, first_hits, first_server) = spawn_counted_overload_upstream(10).await;
             let (second_addr, second_hits, second_server) =
-                spawn_counted_overload_upstream(1, "http").await;
+                spawn_counted_overload_upstream(1).await;
             let mut fleet = TestFleet {
                 routing_raw: json!({
                     "failover": {

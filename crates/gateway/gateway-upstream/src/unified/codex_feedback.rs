@@ -57,6 +57,29 @@ pub(super) fn advise_client(
     }
 }
 
+pub(super) fn siwc_transport(headers: &http::HeaderMap) -> bool {
+    headers
+        .get("x-codex-transport")
+        .is_some_and(|t| t == "ws-siwc" || t == "http-siwc")
+}
+
+pub(super) fn apply_http(
+    p: &mut PendingAttemptFailure,
+    s: &CodexSignal,
+    diag: &mut AttemptDiagnostics,
+    model: &str,
+    now: u64,
+    siwc: bool,
+) {
+    // Preserve only the bounded native pre-output fallback granted by
+    // the HTTP classifier. A dispatched SIWC turn needs a different account.
+    let native_retry = !siwc && p.retry_same_account;
+    apply(p, s, diag, model, now);
+    if p.error_class == ErrorClass::Overloaded529 {
+        p.retry_same_account = native_retry && p.canonical.retryable;
+    }
+}
+
 pub(super) fn apply(
     p: &mut PendingAttemptFailure,
     s: &CodexSignal,
@@ -183,6 +206,49 @@ mod tests {
                     &report
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn only_native_pre_output_overload_preserves_an_allowed_same_slot_retry() {
+        let v = json!({"error":{"code":"server_is_overloaded"}});
+        let signal = CodexSignal::parse(&v, 503).unwrap();
+        for (transport, allowed, expected) in [
+            ("http-sse", true, true),
+            ("http-sse", false, false),
+            ("ws-siwc", true, false),
+            ("http-siwc", true, false),
+        ] {
+            // The local adapter owns this header. A remote HTTP fixture
+            // cannot set it, since the OAuth client stamps http-sse.
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                "x-codex-transport",
+                http::HeaderValue::from_static(transport),
+            );
+            let mut p = PendingAttemptFailure::from_canonical(
+                gateway_ir::CanonicalStreamError {
+                    code: "server_is_overloaded".into(),
+                    status: 503,
+                    message: "overloaded".into(),
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                },
+                None,
+                false,
+            );
+            p.retry_same_account = allowed;
+            apply_http(
+                &mut p,
+                &signal,
+                &mut AttemptDiagnostics::default(),
+                "gpt-5.4",
+                1000,
+                siwc_transport(&headers),
+            );
+            assert_eq!(p.retry_same_account, expected, "{transport}");
+            assert_eq!(p.error_class, ErrorClass::Overloaded529);
+            assert!(p.cooldown_scope.is_none());
         }
     }
 

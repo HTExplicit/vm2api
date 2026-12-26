@@ -3036,9 +3036,7 @@ impl FailoverRunner {
                     dec.set_cc_identity(Arc::clone(identity));
                 }
                 let siwc = target_channel == TargetChannel::CodexOAuth
-                    && up_headers
-                        .get("x-codex-transport")
-                        .is_some_and(|t| t == "ws-siwc" || t == "http-siwc");
+                    && codex_feedback::siwc_transport(&up_headers);
                 siwc_backup = siwc;
                 let response_metadata = |channel| ResponseMetadata {
                     siwc,
@@ -4201,21 +4199,15 @@ impl FailoverRunner {
                         None,
                     );
                     if let Some(signal) = &codex_signal {
-                        codex_feedback::apply(
+                        codex_feedback::apply_http(
                             &mut pending,
                             signal,
                             &mut diagnostics,
                             sched_model,
                             self.engine().now_ms(),
+                            siwc,
                         );
                         pending.canonical.retryable &= !failover_veto;
-                        // Preserve the bounded pre-output fallback for ordinary
-                        // OAuth HTTP overloads. SIWC must use another eligible
-                        // account, never the same transport after dispatch.
-                        if pending.error_class == ErrorClass::Overloaded529 {
-                            pending.retry_same_account =
-                                !siwc && pending.canonical.retryable && class.retry_same_account;
-                        }
                         canonical.clone_from(&pending.canonical);
                     }
                     let upstream_body = (!err_text.is_empty())
