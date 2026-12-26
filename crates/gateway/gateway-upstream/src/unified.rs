@@ -4209,6 +4209,13 @@ impl FailoverRunner {
                             self.engine().now_ms(),
                         );
                         pending.canonical.retryable &= !failover_veto;
+                        // Preserve the bounded pre-output fallback for ordinary
+                        // OAuth HTTP overloads. SIWC must use another eligible
+                        // account, never the same transport after dispatch.
+                        if pending.error_class == ErrorClass::Overloaded529 {
+                            pending.retry_same_account =
+                                !siwc && pending.canonical.retryable && class.retry_same_account;
+                        }
                         canonical.clone_from(&pending.canonical);
                     }
                     let upstream_body = (!err_text.is_empty())
