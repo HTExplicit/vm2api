@@ -1,13 +1,12 @@
 use super::large_body::{self, LargeBody};
 use super::ws_codec::{
     RESPONSES_WS_QUEUE_LIMIT, RESPONSES_WS_REPLAY_MAX_BYTES, RESPONSES_WS_REPLAY_MAX_ITEMS,
-    WS_UPGRADE_SCOPED_SESSION_HEADERS, WsConnectionReplay, WsTurnObserver,
+    WS_UPGRADE_SCOPED_SESSION_HEADERS, WsConnectionReplay, WsTurnKind, WsTurnObserver,
     codex_upstream_transport_is_http, decode_ws_response_create_frame,
-    interrupt_target_response_id, is_responses_websocket_enabled, is_ws_protocol_warmup,
-    peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_error_frame,
-    ws_error_frame_value, ws_extract_request_defaults, ws_frame_body_session_fields,
-    ws_frame_body_session_id, ws_previous_not_found, ws_rendered_error_frame, ws_retry_after,
-    ws_upgrade_header_session_id,
+    interrupt_target_response_id, is_responses_websocket_enabled, peek_ws_control_frame_kind,
+    response_interrupt_accepted_frame, ws_error_frame, ws_error_frame_value,
+    ws_extract_request_defaults, ws_frame_body_session_fields, ws_frame_body_session_id,
+    ws_previous_not_found, ws_rendered_error_frame, ws_retry_after, ws_upgrade_header_session_id,
 };
 use super::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
@@ -57,12 +56,13 @@ pub(super) fn resolve_ws_turn_replay(
     replay: &WsConnectionReplay,
     prev_store: &PreviousResponseStore,
     body_map: &mut serde_json::Map<String, serde_json::Value>,
-    is_warmup: bool,
+    kind: WsTurnKind,
     api_key_id: &str,
     account_for_vm: impl FnOnce(&str) -> Option<CompactString>,
 ) -> Result<WsTurnReplayResolution, serde_json::Value> {
     // Fall back only on a connection miss. A rejected snapshot must never
     // resolve to a different process-wide turn with the same response ID.
+    let is_warmup = kind == WsTurnKind::Warmup;
     let implicit = replay.implicit_global(body_map, is_warmup);
     if let Some(id) = body_map
         .get("previous_response_id")
@@ -74,7 +74,13 @@ pub(super) fn resolve_ws_turn_replay(
         // The stream pump publishes the process cache asynchronously. A new frame
         // can arrive before that write. Only this connection may vouch for a live
         // SIWC parent, never another socket with the same key and account.
-        let local = replay.live_parent(id);
+        let local = if kind == WsTurnKind::LocalCompaction {
+            // Validate the connection's owner even if the global cache has
+            // expired. We need neither its history nor a live upstream socket.
+            implicit
+        } else {
+            replay.live_parent(id)
+        };
         let id = local.map_or(id, |(wire, _)| wire).to_owned();
         let stored = prev_store.metadata(&id);
         if let (Some((_, expected)), Some(found)) = (local, stored.as_ref())
@@ -97,15 +103,16 @@ pub(super) fn resolve_ws_turn_replay(
                 || expected.root_session_id != metadata.root_session_id
                 || expected.codex_owner != metadata.codex_owner
         }) || !metadata.matches_owner(api_key_id, account_for_vm)
-            || ((is_warmup
-                || metadata.codex_owner.is_none()
-                || id.starts_with(PreviousResponseStore::WS_WARMUP_PREFIX))
+            || (kind != WsTurnKind::LocalCompaction
+                && (is_warmup
+                    || metadata.codex_owner.is_none()
+                    || id.starts_with(PreviousResponseStore::WS_WARMUP_PREFIX))
                 && !prev_store.contains_fresh(&id))
         {
             return Err(ws_previous_not_found());
         }
-        let used_prev_store_fallback = if metadata.siwc {
-            replay.restore_live_parent(&id, &metadata, body_map)?
+        let used_prev_store_fallback = if metadata.siwc || kind == WsTurnKind::LocalCompaction {
+            replay.restore_live_parent(&id, &metadata, body_map, kind)?
         } else {
             true
         };
@@ -119,7 +126,7 @@ pub(super) fn resolve_ws_turn_replay(
         });
     }
     let mut metadata = None;
-    let ws_chain_session_id = replay.apply_to_turn(body_map, is_warmup, |snapshot| {
+    let ws_chain_session_id = replay.apply_to_turn(body_map, kind, |snapshot| {
         if !snapshot.matches_owner(api_key_id, account_for_vm) {
             return Err(ws_previous_not_found());
         }
@@ -559,6 +566,7 @@ async fn run_responses_ws_session(
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
     let mut turn_counter: u64 = 0;
+    let mut local_compactions = 0u64;
     let mut pending_queue: PendingFrames = VecDeque::new();
     let mut queued_bytes: usize = 0;
     let mut replay =
@@ -655,7 +663,8 @@ async fn run_responses_ws_session(
             }
         };
 
-        let is_warmup = is_ws_protocol_warmup(&body_map);
+        let kind = WsTurnKind::classify(&body_map);
+        let is_warmup = kind == WsTurnKind::Warmup;
         if is_warmup {
             let warmup_vendor = gateway_upstream::request_vendor(
                 &InboundEndpointKind::OpenAiResponsesWs,
@@ -690,7 +699,7 @@ async fn run_responses_ws_session(
             }
         }
 
-        if !large.admit(frame_len.saturating_add(replay.expanded_size_hint(&body_map))) {
+        if !large.admit(frame_len.saturating_add(replay.expanded_size_hint(&body_map, kind))) {
             if matches!(large_busy(&mut socket).await, WsIngressAction::Closed) {
                 return;
             }
@@ -704,7 +713,7 @@ async fn run_responses_ws_session(
             &replay,
             dp.failover.previous_responses(),
             &mut body_map,
-            is_warmup,
+            kind,
             &live_key.id,
             |id| dp.fleet_store.get_vm(id)?.account_id.clone(),
         ) {
@@ -978,8 +987,22 @@ async fn run_responses_ws_session(
             device_id: device_id.clone(),
         };
 
-        let ingress =
-            gateway_upstream::UnifiedIngress::from(u_ctx).with_siwc_connection(&siwc_connection);
+        let replacement = kind == WsTurnKind::LocalCompaction;
+        if replacement {
+            local_compactions = local_compactions.saturating_add(1);
+            tracing::info!(
+                stage="replay",
+                reason="codex_local_compaction",
+                count=local_compactions,
+                previous_items=?replay.prior_items(),
+                input_items=turn_input_snapshot.as_array().map_or(0, Vec::len),
+                frame_bytes=frame_len,
+                request_bytes=u_ctx.raw_body.len(),
+                "Dispatching a WebSocket history replacement"
+            );
+        }
+        let ingress = gateway_upstream::UnifiedIngress::from(u_ctx)
+            .with_siwc_turn(&siwc_connection, replacement);
         let mut exec_fut = Box::pin(dp.failover.execute_unified_with_replay(
             ingress,
             None,

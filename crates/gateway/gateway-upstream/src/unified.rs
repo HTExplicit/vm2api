@@ -647,7 +647,7 @@ impl FailoverRunner {
         cancel_state: &mut ClientCancelDropState,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let inbound_proto = ingress.context().endpoint_kind.wire_protocol();
-        let siwc_connection = ingress.siwc_connection.take();
+        let siwc_turn = ingress.siwc_turn.take();
         let (ctx, parsed) = ingress.into_parts();
         tracing::debug!(target: "gateway_dispatch::unified", request_id = %ctx.request_id);
 
@@ -2648,7 +2648,7 @@ impl FailoverRunner {
                         &slot_ctx,
                         vm_rec.as_deref(),
                         codex_response_owner,
-                        siwc_connection.as_ref(),
+                        siwc_turn.as_ref(),
                         ep_rec.as_deref(),
                         chosen_sub_key.as_ref(),
                         &eff_cfg,

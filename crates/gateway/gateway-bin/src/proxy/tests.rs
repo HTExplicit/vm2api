@@ -1,3 +1,5 @@
+mod local_compaction;
+
 use super::agent_sessions_billing::{
     AgentSessionBillingCtx, AgentSessionExtraBilling, AgentSessionExtraBillingObserver,
     AgentSessionOutcomeRecorder, agent_stream_initial_first_chunk_ms,
@@ -7,10 +9,10 @@ use super::unified_http::{
     PreCommitRace, PreCommitTail, canonical_from_rendered, race_pre_commit_keepalive,
 };
 use super::ws_codec::{
-    WsConnectionReplay, WsTurnObserver, decode_ws_response_create_frame, is_ws_protocol_warmup,
-    normalize_ws_responses_input, peek_ws_control_frame_kind, response_interrupt_accepted_frame,
-    ws_extract_request_defaults, ws_frame_body_session_fields, ws_http_error_to_frame,
-    ws_rendered_error_frame,
+    WsConnectionReplay, WsTurnKind, WsTurnObserver, decode_ws_response_create_frame,
+    is_ws_protocol_warmup, normalize_ws_responses_input, peek_ws_control_frame_kind,
+    response_interrupt_accepted_frame, ws_extract_request_defaults, ws_frame_body_session_fields,
+    ws_http_error_to_frame, ws_rendered_error_frame,
 };
 use super::ws_session::{remember_ws_turn_replay, resolve_ws_turn_replay};
 use super::*;
@@ -766,7 +768,9 @@ fn ws_compacted_history_replaces_previous_snapshot() {
             json!({"input":[{"type":"additional_tools"},summary,{"type":"message","role":"user"}]});
         let expected = body.clone();
         let chain = replay
-            .apply_to_turn(body.as_object_mut().unwrap(), false, |_| Ok(()))
+            .apply_to_turn(body.as_object_mut().unwrap(), WsTurnKind::Standard, |_| {
+                Ok(())
+            })
             .unwrap();
         assert_eq!(chain.as_deref(), Some("chain"));
         assert_eq!(body, expected);
@@ -797,7 +801,7 @@ fn siwc_parent_alias_defaults_and_compaction_are_owner_scoped() {
                 replay,
                 &store,
                 body.as_object_mut().unwrap(),
-                false,
+                WsTurnKind::Standard,
                 key,
                 |_| Some(acct.into()),
             )
@@ -885,7 +889,7 @@ fn ws_siwc_oversized_parent_stays_local_until_verified_compaction() {
             conn,
             &store,
             body.as_object_mut().unwrap(),
-            false,
+            WsTurnKind::Standard,
             "key",
             |_| Some("account".into()),
         )
@@ -989,7 +993,7 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     )
     .unwrap();
     let chain_sid = replay
-        .apply_to_turn(&mut turn2_implicit, false, |_| Ok(()))
+        .apply_to_turn(&mut turn2_implicit, WsTurnKind::Standard, |_| Ok(()))
         .unwrap();
     assert_eq!(chain_sid.as_deref(), Some("chain_1"));
     assert_eq!(turn2_implicit["instructions"], "Rule 1");
@@ -1009,7 +1013,9 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     )
     .unwrap();
     let explicit_sid = replay
-        .apply_to_turn(&mut turn2_explicit_completed, false, |_| Ok(()))
+        .apply_to_turn(&mut turn2_explicit_completed, WsTurnKind::Standard, |_| {
+            Ok(())
+        })
         .unwrap();
     assert_eq!(explicit_sid.as_deref(), Some("chain_1"));
     assert!(turn2_explicit_completed.get("instructions").is_none());
@@ -1027,7 +1033,7 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     )
     .unwrap();
     replay
-        .apply_to_turn(&mut full_resend, false, |_| Ok(()))
+        .apply_to_turn(&mut full_resend, WsTurnKind::Standard, |_| Ok(()))
         .unwrap();
     assert_eq!(full_resend["input"].as_array().unwrap().len(), 3);
 
@@ -1037,7 +1043,7 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     )
     .unwrap();
     let err = replay
-        .apply_to_turn(&mut bad_prev, false, |_| Ok(()))
+        .apply_to_turn(&mut bad_prev, WsTurnKind::Standard, |_| Ok(()))
         .unwrap_err();
     assert_eq!(err["type"], "error");
     assert_eq!(err["status"], 400);
@@ -1059,7 +1065,7 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     )
     .unwrap();
     replay
-        .apply_to_turn(&mut after_warmup_omit, false, |_| Ok(()))
+        .apply_to_turn(&mut after_warmup_omit, WsTurnKind::Standard, |_| Ok(()))
         .unwrap();
     assert_eq!(after_warmup_omit["instructions"], "Rule 1");
     assert_eq!(after_warmup_omit["tools"], defaults["tools"]);
@@ -1070,7 +1076,7 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     )
     .unwrap();
     replay
-        .apply_to_turn(&mut after_warmup_cleared, false, |_| Ok(()))
+        .apply_to_turn(&mut after_warmup_cleared, WsTurnKind::Standard, |_| Ok(()))
         .unwrap();
     assert_eq!(after_warmup_cleared["instructions"], "");
     assert_eq!(after_warmup_cleared["tools"], defaults["tools"]);
@@ -1121,7 +1127,7 @@ fn ws_connection_replay_never_self_evicts_oversized_latest_turn_or_duplicates_mu
     )
     .unwrap();
     replay
-        .apply_to_turn(&mut mutated_full, false, |_| Ok(()))
+        .apply_to_turn(&mut mutated_full, WsTurnKind::Standard, |_| Ok(()))
         .unwrap();
     assert_eq!(mutated_full["input"].as_array().unwrap().len(), 3);
 }
@@ -1179,7 +1185,11 @@ fn ws_replay_checks_workspace_and_reconnect_warmup_key_before_expansion() {
             connection,
             &store,
             body.as_object_mut().unwrap(),
-            warmup,
+            if warmup {
+                WsTurnKind::Warmup
+            } else {
+                WsTurnKind::Standard
+            },
             key,
             |_| Some(workspace.into()),
         )
@@ -1194,7 +1204,7 @@ fn ws_replay_checks_workspace_and_reconnect_warmup_key_before_expansion() {
             connection,
             &store,
             body.as_object_mut().unwrap(),
-            true,
+            WsTurnKind::Warmup,
             "key-one",
             |vm| {
                 assert_eq!(vm, "b");
@@ -1238,7 +1248,11 @@ fn ws_global_restore_replaces_local_chain_and_never_forwards_evicted_warmup() {
             replay,
             &store,
             body.as_object_mut().unwrap(),
-            warmup,
+            if warmup {
+                WsTurnKind::Warmup
+            } else {
+                WsTurnKind::Standard
+            },
             "key",
             |vm| Some(vm.into()),
         )
@@ -1351,7 +1365,7 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         &replay_ws2,
         &prev_store,
         &mut turn2_body,
-        false,
+        WsTurnKind::Standard,
         "key-one",
         |_| None,
     )
@@ -1424,7 +1438,7 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         &replay_ws2,
         &prev_store,
         &mut turn3_body,
-        false,
+        WsTurnKind::Standard,
         "key-one",
         |_| None,
     )
@@ -1845,7 +1859,7 @@ fn ws_connection_replay_recognizes_tool_search_call_as_prior_assistant_turn() {
     )
     .unwrap();
     replay
-        .apply_to_turn(&mut full_history_turn2, false, |_| Ok(()))
+        .apply_to_turn(&mut full_history_turn2, WsTurnKind::Standard, |_| Ok(()))
         .unwrap();
     assert_eq!(
         full_history_turn2["input"].as_array().unwrap().len(),
@@ -1863,7 +1877,7 @@ fn ws_connection_replay_recognizes_tool_search_call_as_prior_assistant_turn() {
     )
     .unwrap();
     let chain = replay
-        .apply_to_turn(&mut delta_turn2, false, |_| Ok(()))
+        .apply_to_turn(&mut delta_turn2, WsTurnKind::Standard, |_| Ok(()))
         .unwrap();
     assert_eq!(chain.as_deref(), Some("chain_ts"));
     let expanded = delta_turn2["input"].as_array().unwrap();

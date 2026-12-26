@@ -178,6 +178,97 @@ pub(crate) fn is_ws_protocol_warmup(body: &serde_json::Map<String, serde_json::V
         && body.get("store") != Some(&serde_json::Value::Bool(true))
 }
 
+// An implicit turn can be a new client-side compaction transcript even
+// without assistant messages or an encrypted checkpoint. Decide once on
+// the original response.create input, before admission or history expansion.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum WsTurnKind {
+    Standard,
+    Warmup,
+    LocalCompaction,
+}
+
+// Codex local compaction wire marker. Match the entire first line, including
+// the newline. A request to summarize, or a quote later in a prompt, is a delta.
+pub(super) const CODEX_SUMMARY_LINE: &str = concat!(
+    "Another language model started to solve this problem and produced a summary of its thinking process. ",
+    "You also have access to the state of the tools that were used by that language model. ",
+    "Use this to build on the work that has already been done and avoid duplicating work. ",
+    "Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n"
+);
+
+fn begins_with_summary(content: &serde_json::Value) -> bool {
+    if let Some(text) = content.as_str() {
+        return text.starts_with(CODEX_SUMMARY_LINE);
+    }
+    // Text may span several content parts. Compare at most one marker's
+    // worth of bytes, without assembling a copy of the message or images.
+    let mut remaining = CODEX_SUMMARY_LINE.as_bytes();
+    for part in content.as_array().into_iter().flatten() {
+        if part["type"] != "input_text" {
+            continue;
+        }
+        let Some(text) = part["text"].as_str() else {
+            return false;
+        };
+        let n = remaining.len().min(text.len());
+        if remaining[..n] != text.as_bytes()[..n] {
+            return false;
+        }
+        remaining = &remaining[n..];
+        if remaining.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_compaction_input(input: &[serde_json::Value]) -> bool {
+    let mut summary = false;
+    for (index, item) in input.iter().enumerate() {
+        match (item.get("type"), item["role"].as_str()) {
+            (Some(kind), Some("developer")) if index == 0 && kind == "additional_tools" => {
+                if !item["tools"].as_array().is_some_and(|tools| {
+                    tools.iter().all(|tool| {
+                        tool["type"]
+                            .as_str()
+                            .is_some_and(|name| !name.trim().is_empty())
+                    })
+                }) {
+                    return false;
+                }
+            }
+            (kind, Some(role @ ("user" | "developer"))) if kind.is_none_or(|t| t == "message") => {
+                if !(item["content"].is_string() || item["content"].is_array()) {
+                    return false;
+                }
+                if role == "user" && !summary {
+                    summary = begins_with_summary(&item["content"]);
+                }
+            }
+            _ => return false,
+        }
+    }
+    summary
+}
+
+impl WsTurnKind {
+    pub(super) fn classify(body: &serde_json::Map<String, serde_json::Value>) -> Self {
+        if is_ws_protocol_warmup(body) {
+            Self::Warmup
+        } else if !body.contains_key("previous_response_id")
+            && body
+                .get("input")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|v| local_compaction_input(v))
+        {
+            Self::LocalCompaction
+        } else {
+            Self::Standard
+        }
+    }
+}
+
 pub(crate) fn decode_ws_response_create_frame(
     frame_bytes: &[u8],
 ) -> Result<serde_json::Map<String, serde_json::Value>, serde_json::Value> {
@@ -233,13 +324,8 @@ pub(crate) fn decode_ws_response_create_frame(
 
     let outer_generate = outer.get("generate").cloned();
     let outer_store = outer.get("store").cloned();
-    let outer_prev_id = outer
-        .get("previous_response_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
+    // A caller can explicitly clear the parent with null or an empty
+    // string. Preserve key presence for nested frames too.
     if let Some(inner_val) = outer.remove("response") {
         let mut merged = match inner_val {
             serde_json::Value::Object(m) => m,
@@ -278,13 +364,10 @@ pub(crate) fn decode_ws_response_create_frame(
                 merged.insert("store".to_owned(), s);
             }
         }
-        if !merged.contains_key("previous_response_id") {
-            if let Some(pid) = outer_prev_id {
-                merged.insert(
-                    "previous_response_id".to_owned(),
-                    serde_json::Value::String(pid),
-                );
-            }
+        if !merged.contains_key("previous_response_id")
+            && let Some(parent) = outer.remove("previous_response_id")
+        {
+            merged.insert("previous_response_id".into(), parent);
         }
         for &key in WS_CALLER_SESSION_BODY_KEYS
             .iter()
@@ -489,6 +572,7 @@ static EXTRA_REPLAY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 struct PackedInput {
     bytes: Box<[u8]>,
     expanded: usize,
+    items: usize,
     _extra: Option<tokio::sync::SemaphorePermit<'static>>,
 }
 
@@ -523,7 +607,8 @@ impl ReplayInput {
         budget: usize,
         fixed: usize,
     ) -> Option<std::sync::Arc<PackedInput>> {
-        if budget == 0 || !input.is_array() {
+        let items = input.as_array()?.len();
+        if budget == 0 {
             return None;
         }
         let ceiling = if budget == RESPONSES_WS_REPLAY_MAX_BYTES {
@@ -560,6 +645,7 @@ impl ReplayInput {
         Some(std::sync::Arc::new(PackedInput {
             bytes: compressed.into_boxed_slice(),
             expanded,
+            items,
             _extra: permit,
         }))
     }
@@ -647,8 +733,27 @@ fn restore_session_fields(
     }
 }
 
-// Only a client-supplied replacement carrying the exact compacted context from
-// this response can start a fresh snapshot. Never treat a bare delta as history.
+// Keep the authenticated session and only the defaults needed by a
+// self-contained transcript. Tool definitions belong to the new input.
+fn restore_compaction_defaults(
+    body: &mut serde_json::Map<String, serde_json::Value>,
+    session: Option<&serde_json::Map<String, serde_json::Value>>,
+    defaults: Option<&serde_json::Map<String, serde_json::Value>>,
+    siwc: bool,
+) {
+    restore_session_fields(body, session, siwc);
+    if let Some(defaults) = defaults {
+        for key in ["model", "instructions"] {
+            if !body.contains_key(key)
+                && let Some(value) = defaults.get(key)
+            {
+                body.insert(key.into(), value.clone());
+            }
+        }
+    }
+}
+
+// A native checkpoint replaces history only when its ciphertext matches.
 fn compacted_context(items: &[serde_json::Value]) -> Option<[u8; 32]> {
     use gateway_proto::wire::openai_responses::is_compaction_block_type;
     use sha2::{Digest, Sha256};
@@ -841,9 +946,11 @@ fn siwc_interrupt_retains_packed_history_and_rejects_dead_socket() {
     let next = json!({"type":"message","role":"user","content":"next"});
     for input in [json!("next"), json!([first, next])] {
         let mut body = json!({"previous_response_id":"resp_packed","input":input});
-        assert!(replay.expanded_size_hint(body.as_object().unwrap()) > 1024);
+        assert!(replay.expanded_size_hint(body.as_object().unwrap(), WsTurnKind::Standard) > 1024);
         replay
-            .apply_to_turn(body.as_object_mut().unwrap(), false, |_| Ok(()))
+            .apply_to_turn(body.as_object_mut().unwrap(), WsTurnKind::Standard, |_| {
+                Ok(())
+            })
             .unwrap();
         assert_eq!(body["input"], json!([first, next]));
     }
@@ -852,7 +959,12 @@ fn siwc_interrupt_retains_packed_history_and_rejects_dead_socket() {
     let mut body = json!({"input":"next"});
     assert!(
         replay
-            .restore_live_parent("resp_lost", &meta, body.as_object_mut().unwrap())
+            .restore_live_parent(
+                "resp_lost",
+                &meta,
+                body.as_object_mut().unwrap(),
+                WsTurnKind::Standard
+            )
             .is_err()
     );
 }
@@ -959,10 +1071,32 @@ impl WsConnectionReplay {
         }
     }
 
+    // A missing count means we only retained a live parent ID.
+    pub(super) fn prior_items(&self) -> Option<usize> {
+        if self.latest_global.is_some() {
+            return None;
+        }
+        Some(self.latest().map_or(0, |snap| {
+            let inputs = match &snap.input {
+                ReplayInput::Plain(v) => match v {
+                    serde_json::Value::Array(items) => items.len(),
+                    serde_json::Value::String(text) if !text.is_empty() => 1,
+                    _ => 0,
+                },
+                ReplayInput::Packed(p) => p.items,
+            };
+            inputs.saturating_add(snap.output.len())
+        }))
+    }
+
     pub(super) fn expanded_size_hint(
         &self,
         body: &serde_json::Map<String, serde_json::Value>,
+        kind: WsTurnKind,
     ) -> usize {
+        if kind == WsTurnKind::LocalCompaction {
+            return 0;
+        }
         let snap = match body.get("previous_response_id") {
             Some(v) => v.as_str().and_then(|id| self.resolve_explicit(id).ok()),
             None => self.latest(),
@@ -1163,12 +1297,24 @@ impl WsConnectionReplay {
         id: &str,
         meta: &gateway_upstream::ResponseMetadata,
         body: &mut serde_json::Map<String, serde_json::Value>,
+        kind: WsTurnKind,
     ) -> Result<bool, serde_json::Value> {
         let parent = self
             .latest_global
             .as_ref()
             .filter(|p| p.id == id && p.metadata == *meta)
             .ok_or_else(ws_previous_not_found)?;
+        // The replacement is self-contained even if a cancelled live
+        // parent can no longer accept a delta.
+        if kind == WsTurnKind::LocalCompaction {
+            restore_compaction_defaults(
+                body,
+                parent.session_fields.as_ref(),
+                parent.request_defaults.as_ref(),
+                meta.siwc,
+            );
+            return Ok(false);
+        }
         if parent.interrupted {
             return Err(ws_previous_not_found());
         }
@@ -1210,10 +1356,10 @@ impl WsConnectionReplay {
     /// Expands `body` using either explicit `previous_response_id` (400 if unknown on this
     /// connection) or implicit connection-level chaining when omitted and `body.input` does not
     /// already contain the prior history prefix.
-    pub(crate) fn apply_to_turn(
+    pub(super) fn apply_to_turn(
         &self,
         body: &mut serde_json::Map<String, serde_json::Value>,
-        is_warmup: bool,
+        kind: WsTurnKind,
         authorize: impl FnOnce(&gateway_upstream::ResponseMetadata) -> Result<(), serde_json::Value>,
     ) -> Result<Option<String>, serde_json::Value> {
         let explicit_prev_key = body.contains_key("previous_response_id");
@@ -1230,8 +1376,18 @@ impl WsConnectionReplay {
             expand_ws_previous_response(body, snap, snap.input.items()?, snap.is_warmup)?;
             return Ok(chain_sid);
         }
-        if !explicit_prev_key && !is_warmup {
+        if !explicit_prev_key && kind != WsTurnKind::Warmup {
             if let Some(last_snap) = self.latest() {
+                if kind == WsTurnKind::LocalCompaction {
+                    authorize(&last_snap.metadata)?;
+                    restore_compaction_defaults(
+                        body,
+                        last_snap.session_fields.as_ref(),
+                        last_snap.request_defaults.as_ref(),
+                        last_snap.metadata.siwc,
+                    );
+                    return Ok(last_snap.ws_chain_session_id.clone());
+                }
                 let incoming_input = normalize_ws_responses_input(body.get("input"));
                 // Codex resends a replacement history after remote compaction. Prepending
                 // the prior snapshot would replay compaction_trigger and duplicate the summary.
@@ -1291,14 +1447,16 @@ fn siwc_packed_history_and_compaction_are_complete_and_bounded() {
     let before = delta.clone();
     assert!(
         replay
-            .apply_to_turn(delta.as_object_mut().unwrap(), false, |_| Err(
-                ws_previous_not_found()
-            ))
+            .apply_to_turn(delta.as_object_mut().unwrap(), WsTurnKind::Standard, |_| {
+                Err(ws_previous_not_found())
+            })
             .is_err()
     );
     assert_eq!(delta, before);
     replay
-        .apply_to_turn(delta.as_object_mut().unwrap(), false, |_| Ok(()))
+        .apply_to_turn(delta.as_object_mut().unwrap(), WsTurnKind::Standard, |_| {
+            Ok(())
+        })
         .unwrap();
     assert_eq!(
         delta["input"],
@@ -1320,7 +1478,9 @@ fn siwc_packed_history_and_compaction_are_complete_and_bounded() {
     for items in [json!([next]), json!([summary, next])] {
         let mut body = json!({"previous_response_id":"resp_summary", "input":items});
         replay
-            .apply_to_turn(body.as_object_mut().unwrap(), false, |_| Ok(()))
+            .apply_to_turn(body.as_object_mut().unwrap(), WsTurnKind::Standard, |_| {
+                Ok(())
+            })
             .unwrap();
         assert_eq!(body["input"], json!([summary, next]));
     }
@@ -1329,6 +1489,7 @@ fn siwc_packed_history_and_compaction_are_complete_and_bounded() {
         ReplayInput::Packed(std::sync::Arc::new(PackedInput {
             bytes: vec![0; 5].into(),
             expanded: 5,
+            items: 0,
             _extra: None
         }))
         .items()
@@ -1370,7 +1531,9 @@ fn siwc_large_turn_memory_check() {
     let mut body =
         json!({"previous_response_id":"packed","model":"test","input":"next","stream":true});
     replay
-        .apply_to_turn(body.as_object_mut().unwrap(), false, |_| Ok(()))
+        .apply_to_turn(body.as_object_mut().unwrap(), WsTurnKind::Standard, |_| {
+            Ok(())
+        })
         .unwrap();
     let raw = serde_json::to_vec(&body).unwrap();
     assert!(raw.len() > 255 * 1024 * 1024 && raw.len() < 256 * 1024 * 1024);
