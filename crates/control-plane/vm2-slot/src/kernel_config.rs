@@ -94,7 +94,7 @@ pub const LEGACY_PROFILE_CLI_VERSION: &str = "2.1.296";
 pub const DEFAULT_STREAM_IDLE_MS: f64 = 180_000.0;
 pub const STREAM_IDLE_TIMEOUT_MIN_MS: f64 = 30_000.0;
 pub const STREAM_IDLE_TIMEOUT_MAX_MS: f64 = 3_600_000.0;
-pub const DEFAULT_MAX_REQUEST_BYTES: f64 = 32.0 * 1024.0 * 1024.0;
+pub const DEFAULT_MAX_REQUEST_BYTES: f64 = vm2_core::config::DEFAULT_MAX_REQUEST_BYTES;
 pub const SESSION_IDLE_TTL_DEFAULT: f64 = 600.0;
 pub const TELEMETRY_UPLOAD_INTERVAL_DEFAULT: f64 = 600.0;
 pub const DEFAULT_KVM_VSOCK_PORT: f64 = 7070.0;
@@ -211,10 +211,7 @@ pub fn stream_idle_timeout_ms(routing: Option<&JsValue>, env: &SlotEnv) -> f64 {
 /// `maxRequestBytes(routing)`.
 pub fn max_request_bytes(routing: Option<&JsValue>) -> f64 {
     let mib = js_number(get(routing, "failover").and_then(|f| f.get("max_request_mib")));
-    if !mib.is_finite() || mib <= 0.0 {
-        return DEFAULT_MAX_REQUEST_BYTES;
-    }
-    160f64.min(8f64.max(js_round(mib))) * 1024.0 * 1024.0
+    vm2_core::config::request_bytes_from_mib(mib, DEFAULT_MAX_REQUEST_BYTES)
 }
 
 /// `inboundBodyLimit(routing, KIN_MAX_BODY)`: caps `failover.max_request_mib` by `KIN_MAX_BODY`

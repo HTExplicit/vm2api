@@ -1542,7 +1542,7 @@ mod tests {
     fn kernel_request_limit_allows_framing_for_an_exact_limit_request() {
         let mut routing = RoutingSnapshot::default();
         assert_eq!(routing.kernel_request_limit(1024), None);
-        for mib in [128usize, 8] {
+        for mib in [192usize, 160, 128, 8] {
             routing.raw = json!({"failover":{"max_request_mib":mib}});
             let bytes = mib << 20;
             assert_eq!(routing.kernel_request_limit(1024), Some(bytes));

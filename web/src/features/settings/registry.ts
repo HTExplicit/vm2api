@@ -1720,9 +1720,9 @@ const SYSTEM: readonly SettingPage[] = [
     icon: HardDrive,
     basic: [
       G('请求体', [
-        N('单次请求最大', 'failover.max_request_mib', 'MiB', 8, 160, {
+        N('单次请求最大', 'failover.max_request_mib', 'MiB', 8, 192, {
           maxAt: 'max_body_mib',
-          hint: '三家共用。',
+          hint: '三家共用。实际大小还受网关进程和反向代理限制。',
         }),
       ]),
     ],

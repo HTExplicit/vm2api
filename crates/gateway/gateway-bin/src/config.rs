@@ -333,7 +333,7 @@ pub fn parse_max_body_env(raw: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_MAX_BODY_CEILING_BYTES)
 }
 
-/// Resolve inbound request body limit from `routing.failover.max_request_mib` (`8..=160` MiB,
+/// Resolve inbound request body limit from `routing.failover.max_request_mib` (`8..=192` MiB,
 /// default `32` MiB), capped by the process ceiling (`KIN_MAX_BODY`, default `128` MiB),
 /// matching `src/lib/core/config.mjs:69-91` (`maxRequestBytes` / `inboundBodyLimit`).
 pub fn resolve_inbound_body_limit_bytes(
