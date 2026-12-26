@@ -534,7 +534,7 @@ impl ReplayInput {
         let limit = ceiling.checked_sub(fixed)?;
         // Stream JSON into zstd. Do not allocate a ceiling-sized buffer for
         // every turn or every decompression.
-        let mut encoder = zstd::stream::write::Encoder::new(
+        let encoder = zstd::stream::write::Encoder::new(
             Limited {
                 inner: Vec::new(),
                 remaining: limit,
@@ -543,13 +543,12 @@ impl ReplayInput {
         )
         .ok()?;
         let mut writer = Limited {
-            inner: std::io::BufWriter::new(&mut encoder),
+            inner: std::io::BufWriter::new(encoder),
             remaining: MAX_SIWC_REPLAY_INPUT,
         };
         serde_json::to_writer(&mut writer, input).ok()?;
         let expanded = MAX_SIWC_REPLAY_INPUT - writer.remaining;
-        writer.inner.into_inner().ok()?;
-        let compressed = encoder.finish().ok()?.inner;
+        let compressed = writer.inner.into_inner().ok()?.finish().ok()?.inner;
         let extra = (compressed.len() + fixed)
             .saturating_sub(budget)
             .div_ceil(1024);
