@@ -7,6 +7,8 @@ use crate::cp_routes::vm_codex::write_codex_accounts;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use gateway_upstream::siwc::ISSUER;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -904,6 +906,35 @@ async fn codex_and_siwc_credentials_never_share_a_slot() {
         let refused = f.generate(id).await;
         assert_eq!(code(refused), (409, "siwc_account_conflict".into()), "{id}");
     }
+}
+
+#[tokio::test]
+async fn standalone_sign_in_accepts_only_a_clean_unbind_marker() {
+    let f = fixture().await;
+    let id = "vm-c-01";
+    let slot = Slot::new(&f.dir, id).unwrap();
+    let path = f.siwc.slot_dir(id).join("codex-siwc.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for record in [
+        json!({"state":"ready","enabled":false,"host_id":"host"}),
+        json!({"state":"reauth_required","enabled":false,"host_id":"host"}),
+        json!({"state":"unbound","enabled":false,"host_id":"host","refresh_token":"secret"}),
+        json!({"state":"unbound","enabled":true,"host_id":"host"}),
+    ] {
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert_eq!(code(f.generate(id).await).0, 409);
+    }
+    std::fs::write(&path, b"{").unwrap();
+    assert_eq!(code(f.generate(id).await).0, 409);
+    std::fs::write(
+        &path,
+        r#"{"state":"unbound","enabled":false,"host_id":"host"}"#,
+    )
+    .unwrap();
+    assert!(!slot.has_binding().unwrap());
+    slot.unbind().unwrap();
+    f.sign_in(id).await;
+    assert_eq!(slot.record().unwrap().unwrap()["host_id"], "host");
 }
 
 /// A Codex import that lands between the link and the callback wins; the code is not spent.
