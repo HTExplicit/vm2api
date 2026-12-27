@@ -98,7 +98,7 @@ enum Audience {
 
 #[derive(Deserialize)]
 pub struct Identity {
-    iss: String,
+    pub iss: String,
     pub sub: String,
     aud: Audience,
     azp: Option<String>,
