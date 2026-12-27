@@ -185,8 +185,9 @@ struct Prefix {
     len: usize,
 }
 // Normalize only the two lossless forms emitted by our Responses
-// renderer. IDs, phases, annotations, tools and all unknown fields still
-// require exact JSON. The original items remain intact for recovery.
+// renderer. It assigns a local assistant ID, which inline_history strips
+// before sending. References disable omission below. Phases, annotations,
+// tools and unknown fields still require exact JSON. Recovery keeps the originals.
 fn plain_message(v: &Value) -> Option<(&str, &str)> {
     let role = v["role"].as_str()?;
     if v["type"] != "message"
@@ -194,6 +195,7 @@ fn plain_message(v: &Value) -> Option<(&str, &str)> {
         || !v.as_object()?.keys().all(|k| {
             matches!(k.as_str(), "role" | "type" | "content")
                 || (k == "status" && role == "assistant" && v[k] == "completed")
+                || (k == "id" && role == "assistant" && v[k].is_string())
         })
     {
         return None;
@@ -506,6 +508,15 @@ fn frame(
     };
     let mut omit = 0;
     for item in v["input"].as_array().into_iter().flatten() {
+        // If any item can refer to an ID, keep the full input on the wire.
+        // Never elide the referenced message, even when the reference is
+        // in the suffix and the apparent prefix already matched.
+        if item["type"] == "item_reference"
+            || item.get("type").is_none() && item.get("id").is_some()
+        {
+            prefix.uncertain = true;
+            omit = 0;
+        }
         prefix.push(item);
         if !incremental && live.is_some_and(|c| prefix.matches(&c.history)) {
             omit = prefix.len;
@@ -1647,7 +1658,29 @@ mod tests {
         let rendered = json!({"type":"message","content":[{"type":"output_text","text":"same","annotations":[]}],"role":"assistant","status":"completed"});
         assert!(prefix(&reply).matches(&prefix(&rendered)));
         assert!(!prefix(&raw).matches(&prefix(&reply)));
-        for key in ["id", "phase", "extra", "status"] {
+        let mut local = rendered.clone();
+        local["id"] = json!("generated_id");
+        let parent = Live {
+            binding: [0; 32],
+            socket: None,
+            at: Instant::now(),
+            response_id: "parent".into(),
+            history: prefix(&reply),
+            mapping: Mapping::default(),
+        };
+        let mut next = json!({"input":[local,raw]});
+        let (_, removed) = frame(&mut next, Some(&parent), None).unwrap();
+        assert_eq!(removed, Some(vec![local.clone()]));
+        assert_eq!(next["input"], json!([raw]));
+        let mut referenced = json!({"input":[local,{"type":"item_reference","id":"generated_id"}]});
+        assert!(
+            frame(&mut referenced, Some(&parent), None)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert_eq!(referenced["input"][0]["id"], "generated_id");
+        for key in ["phase", "extra", "status"] {
             let mut other = rendered.clone();
             other[key] = json!("changed");
             assert!(!prefix(&other).matches(&prefix(&reply)));
