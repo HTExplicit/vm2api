@@ -759,7 +759,7 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
             ctx.slot_switched = switched;
             ctx.session_purified = purified;
             ctx.needs_signature_strip = purified;
-            // Omitted keys (`None, None`) default to `(true, false)`, plus all 4 explicit combinations.
+            // Omitted keys (`None, None`) default to `(false, false)`, plus all 4 explicit combinations.
             for (inbound_opt, switch_opt) in [
                 (None, None),
                 (Some(true), Some(false)),
@@ -767,7 +767,7 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
                 (Some(false), Some(false)),
                 (Some(false), Some(true)),
             ] {
-                let eff_inbound = inbound_opt.unwrap_or(true);
+                let eff_inbound = inbound_opt.unwrap_or(false);
                 let eff_switch = switch_opt.unwrap_or(false);
                 let mut routing = json!({
                     "compatibility": {
@@ -817,26 +817,32 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
                     .unwrap()
                 };
                 assert!(wire.contains("answer") && wire.contains("answer-b"));
-                let (expect_a_and_sealed, expect_b) = if switched {
-                    (eff_switch, eff_switch)
+                // Foreign-owned signatures are always rejected even under PreserveAll:
+                // - on `policy-a` (normal): `owned_b` is foreign (`policy-b != policy-a`)
+                // - on `policy-b` (switched/purified): `owned_a` is foreign (`policy-a != policy-b`)
+                let (expect_a, expect_sealed, expect_b) = if switched {
+                    (false, eff_switch, eff_switch)
                 } else if purified {
                     if eff_switch {
-                        (true, true)
+                        (false, true, true)
                     } else if eff_inbound {
-                        (false, true)
+                        (false, false, true)
                     } else {
-                        (false, false)
+                        (false, false, false)
                     }
                 } else {
-                    (eff_inbound, eff_inbound)
+                    (eff_inbound, eff_inbound, false)
                 };
-                for value in [owned_a, "sealed_policy_data"] {
-                    assert_eq!(
-                        wire.contains(value),
-                        expect_a_and_sealed,
-                        "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} {value}"
-                    );
-                }
+                assert_eq!(
+                    wire.contains(owned_a),
+                    expect_a,
+                    "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} {owned_a}"
+                );
+                assert_eq!(
+                    wire.contains("sealed_policy_data"),
+                    expect_sealed,
+                    "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} sealed_policy_data"
+                );
                 assert_eq!(
                     wire.contains(owned_b),
                     expect_b,
@@ -3303,12 +3309,18 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
             "caller_cwd_env_passthrough_v1"
         ]
     });
-    let vm_win = gateway_store::parse_vm_runtime_record(
+    let mut vm_win = gateway_store::parse_vm_runtime_record(
         std::path::Path::new("/virtual"),
         &raw_win_vm,
         &json!({}),
     )
     .expect("parse win32 vm record");
+    // 3-OS retirement: Docker/KVM VM records on disk are transparently coerced to Linux.
+    assert_eq!(vm_win.slot_os_family.as_deref(), Some("linux"));
+    assert_eq!(vm_win.slot_work_root.as_deref(), Some("/home/slotwin/work"));
+    // Explicitly test generic Win32 SSE `# Memory` reverse-mapping for native non-Docker nodes.
+    vm_win.slot_os_family = Some("win32".into());
+    vm_win.slot_work_root = Some(r"C:\Users\slotwin\work".into());
     fleet.0.lock().unwrap()[0] = vm_win;
     mode_win.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -5042,6 +5054,7 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
                     },
                     intercept: Some(PASS_INTERCEPT.to_owned()),
                     block_labels: None,
+                    refusal_kind: None,
                     block_details: None,
                 });
             }
@@ -5053,6 +5066,7 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
                         message: "请求被协议拦截: 决策模型判定违规".to_owned(),
                     },
                     block_labels: None,
+                    refusal_kind: None,
                     block_details: None,
                     intercept: Some(BLOCK_INTERCEPT.to_owned()),
                 })
@@ -5060,6 +5074,7 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
                 Ok(gateway_risk::PreDispatchSelectionOutcome {
                     decision: PreDispatchDecision::Allow,
                     block_labels: None,
+                    refusal_kind: None,
                     block_details: None,
                     intercept: Some(PASS_INTERCEPT.to_owned()),
                 })

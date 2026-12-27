@@ -831,10 +831,11 @@ impl ProcessNotify {
 
     async fn telegram_value(&self, cfg: &Value, message: &Value) -> Result<Value, String> {
         let tg = cfg.get("telegram").cloned().unwrap_or(Value::Null);
-        if !is_truthy(tg.get("bot_token")) || !is_truthy(tg.get("chat_id")) {
+        let resolved = crate::cp_wire::telegram::resolve_route_target(Some(&tg), message);
+        if resolved.bot_token.is_empty() || resolved.chat_id.is_empty() {
             return Err("telegram_not_configured".into());
         }
-        let token = tg.get("bot_token").map(js_str).unwrap_or_default();
+        let token = resolved.bot_token;
         let proxy = tg
             .get("proxy_url")
             .filter(|v| is_truthy(Some(v)))
@@ -1193,7 +1194,7 @@ impl ProcessPorts {
              WHEN LOWER(COALESCE(u.model, '')) LIKE 'gpt%' OR LOWER(COALESCE(u.model, '')) LIKE 'codex%' \
                OR LOWER(COALESCE(u.model, '')) LIKE 'o1%' OR LOWER(COALESCE(u.model, '')) LIKE 'o3%' \
                OR LOWER(COALESCE(u.model, '')) LIKE 'o4%' THEN 'openai' ELSE 'anthropic' END AS provider, \
-             COUNT(*)::bigint AS requests, SUM(COALESCE(u.total_cost, 0))::float8 AS total_cost, \
+             COUNT(*)::bigint AS requests, SUM(COALESCE(u.actual_cost, 0))::float8 AS total_cost, \
              SUM(CASE WHEN {err} THEN 1 ELSE 0 END)::bigint AS errors, \
              SUM(CASE WHEN {sla} THEN 1 ELSE 0 END)::bigint AS sla_errors, \
              COUNT(*) FILTER (WHERE {fault})::bigint AS fault_errors, \

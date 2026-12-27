@@ -11,6 +11,11 @@ const RedactionRules = lazy(() =>
 const SanitizerRules = lazy(() =>
   import('./rule-slots').then((m) => ({ default: m.SanitizerRules }))
 )
+const ForeignSessionPools = lazy(() =>
+  import('./foreign-session-pools').then((m) => ({
+    default: m.ForeignSessionPools,
+  }))
+)
 const ThinkingSignaturePool = lazy(() =>
   import('./thinking-signature-pool').then((m) => ({
     default: m.ThinkingSignaturePool,
@@ -21,6 +26,11 @@ const ModelPicker = lazy(() =>
 )
 const UsageAccounts = lazy(() =>
   import('./pick-slots').then((m) => ({ default: m.UsageAccounts }))
+)
+const ThinkingSignatureAccounts = lazy(() =>
+  import('./pick-slots').then((m) => ({
+    default: m.ThinkingSignatureAccounts,
+  }))
 )
 const QuotaAccounts = lazy(() =>
   import('./pick-slots').then((m) => ({ default: m.QuotaAccounts }))
@@ -64,8 +74,12 @@ function SlotContent({ row, disabled }: { row: SlotRow; disabled: boolean }) {
       return (
         <SanitizerRules kind={row.slot} path={row.path} disabled={disabled} />
       )
+    case 'foreign-session-pools':
+      return <ForeignSessionPools />
     case 'thinking-signatures':
       return <ThinkingSignaturePool path={row.path} disabled={disabled} />
+    case 'thinking-signature-accounts':
+      return <ThinkingSignatureAccounts path={row.path} disabled={disabled} />
     case 'probe-models':
     case 'cache-models':
       return <ModelPicker path={row.path} disabled={disabled} />
@@ -105,6 +119,7 @@ const LISTS: Partial<Record<SlotRow['slot'], { edit: string; unit: string }>> =
     'brand-rules': { edit: '编辑', unit: '条' },
     'waf-rules': { edit: '编辑', unit: '条' },
     'thinking-signatures': { edit: '管理', unit: '条' },
+    'thinking-signature-accounts': { edit: '选择', unit: '个' },
     'probe-models': { edit: '选择', unit: '个' },
     'cache-models': { edit: '选择', unit: '个' },
     'usage-accounts': { edit: '选择', unit: '个' },

@@ -28,15 +28,17 @@ use gateway_store::{
 };
 use gateway_upstream::{
     CodexInboundIdentity, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
-    ImageUsageInput, LeaseGuard, PricingChannelContext, UnifiedCostBreakdown, UnifiedPricingInput,
+    ImageUsageInput, LeaseGuard, UnifiedCostBreakdown, UnifiedPricingInput,
     build_redactor_from_routing, build_request_debug_row, compute_model_mismatch,
     emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
     group_id_for_log, resolve_request_log, round8, should_force_sync_flush_for_request,
     summarize_schedule_error,
 };
+use scheduler_core::admission::image_free_plan;
+use scheduler_core::snapshot::IndexedSnapshot;
 use scheduler_proto::{
-    AcquireRequest, AcquireResponse, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey,
-    PoolBindingMode, ScheduleError,
+    AcquireRequest, AcquireResponse, ApiKeyScope, BackendNodeConfig, ErrorClass, FailureReport,
+    ModelFamily, NodeKey, PoolBindingMode, ScheduleError,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -850,6 +852,28 @@ pub(super) fn codex_vm_is_free_plan(vm: &VmRuntimeRecord) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case("free"))
 }
 
+/// Whether a Codex slot is on the free plan. `None` while no source names its plan yet.
+pub(crate) fn codex_free_plan(
+    config: &IndexedSnapshot,
+    node: &BackendNodeConfig,
+    vm: &VmRuntimeRecord,
+) -> Option<bool> {
+    if image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(vm) {
+        return Some(true);
+    }
+    [node.plan_tier.as_deref(), vm.plan_tier.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|t| !t.trim().is_empty() && !t.eq_ignore_ascii_case("unknown"))
+        .then(|| {
+            config.get_node_rt(&node.node_key).is_some_and(|runtime| {
+                let live = runtime.inner.lock();
+                live.plan_tier_live_authoritative
+                    && image_free_plan(live.plan_tier_override.as_deref())
+            })
+        })
+}
+
 pub(crate) async fn resolve_codex_env_generation(
     dp: &GatewayDataPlane,
     vm: &VmRuntimeRecord,
@@ -1049,7 +1073,24 @@ pub(super) fn desensitize_action_terminal_outcome(
     payload: &mut Value,
     panel_diagnostics: bool,
 ) -> StatusCode {
-    if panel_diagnostics || !matches!(status.as_u16(), 429 | 529) {
+    if panel_diagnostics {
+        return status;
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        tracing::warn!(
+            upstream_status = 401,
+            "desensitizing exhausted upstream 401 to 503 pool_unavailable on action route"
+        );
+        *payload = json!({
+            "error": {
+                "type": "api_error",
+                "code": "pool_unavailable",
+                "message": "Upstream account pool is temporarily unavailable; please retry shortly.",
+            }
+        });
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if !matches!(status.as_u16(), 429 | 529) {
         return status;
     }
     let ra = parse_retry_after_header(headers).unwrap_or(5).max(1);
@@ -1357,19 +1398,6 @@ pub(crate) async fn record_action_billing_and_log(
         error_message,
     } = spec;
     let now_ms = current_time_ms();
-    let image_usage = if is_images && status < 300 {
-        usage_json.map(|u| ImageUsageInput::from_usage_json(u, Some(up_model.to_owned()), true))
-    } else {
-        None
-    };
-    let pricing_in = UnifiedPricingInput {
-        image: image_usage,
-        channel: PricingChannelContext {
-            via: Some(via.to_owned()),
-            auth_method: Some("oauth".to_owned()),
-        },
-        ..Default::default()
-    };
     let cost = if let Some(billing) = media {
         Some(media_cost(
             billing,
@@ -1377,13 +1405,31 @@ pub(crate) async fn record_action_billing_and_log(
             status,
             api_key.rate_multiplier,
         ))
-    } else if is_images && status < 300 && usage_json.is_some() {
-        Some(dp.price_catalog.calculate_cost(
-            up_model,
-            &pricing_in,
-            api_key.rate_multiplier,
-            now_ms as i64,
-        ))
+    } else if is_images
+        && status < 300
+        && let Some(usage) = usage_json
+    {
+        let at = now_ms as i64;
+        Some(
+            dp.price_catalog
+                .standard_image_cost(api_key, up_model, usage, at)
+                .unwrap_or_else(|| {
+                    // Non-registry aliases and custom prices still use the catalog resolver.
+                    dp.price_catalog.calculate_cost(
+                        up_model,
+                        &UnifiedPricingInput {
+                            image: Some(ImageUsageInput::from_usage_json(
+                                usage,
+                                Some(up_model.to_owned()),
+                                true,
+                            )),
+                            ..Default::default()
+                        },
+                        api_key.rate_multiplier,
+                        at,
+                    )
+                }),
+        )
     } else {
         None
     };
@@ -1601,4 +1647,39 @@ pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Dur
         Duration::from_millis(cfg.stream_idle_timeout_ms.max(1)),
         max_attempts,
     )
+}
+
+#[cfg(test)]
+mod action_desensitize_tests {
+    use super::*;
+
+    #[test]
+    fn desensitize_action_terminal_outcome_maps_401_to_503_pool_unavailable() {
+        let mut headers = HeaderMap::new();
+        let mut payload = json!({
+            "error": { "type": "authentication_error", "message": "token_expired" }
+        });
+        let status = desensitize_action_terminal_outcome(
+            StatusCode::UNAUTHORIZED,
+            &mut headers,
+            &mut payload,
+            false,
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            payload.pointer("/error/code").and_then(Value::as_str),
+            Some("pool_unavailable")
+        );
+
+        let mut diag_payload = json!({
+            "error": { "type": "authentication_error", "message": "token_expired" }
+        });
+        let diag_status = desensitize_action_terminal_outcome(
+            StatusCode::UNAUTHORIZED,
+            &mut headers,
+            &mut diag_payload,
+            true,
+        );
+        assert_eq!(diag_status, StatusCode::UNAUTHORIZED);
+    }
 }

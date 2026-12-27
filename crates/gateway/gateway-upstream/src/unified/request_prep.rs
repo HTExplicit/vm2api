@@ -493,6 +493,40 @@ pub(super) fn pool_chain_supports_model_family(
     }
 }
 
+/// Which kinds of node the origin pool and its fallbacks hold for a Gemini request:
+/// `(Google accounts, anything else)`. `allowed` empty = no restriction.
+pub(super) fn pool_chain_gemini_backends(
+    snap: &scheduler_core::snapshot::IndexedSnapshot,
+    origin_pool_id: &str,
+    scope: &scheduler_proto::ApiKeyScope,
+    allowed: &[NodeKey],
+    serves: &dyn Fn(&NodeKey) -> bool,
+) -> (bool, bool) {
+    let (mut accounts, mut others) = (false, false);
+    let mut visited: Vec<&str> = Vec::with_capacity(3);
+    let mut next = snap.resolve_authorized_pool(origin_pool_id, scope).ok();
+    while let Some(pool) = next {
+        visited.push(pool.id.as_str());
+        for m in pool.members.iter().filter(|m| m.enabled) {
+            if !allowed.is_empty() && !allowed.contains(&m.node_key) {
+                continue;
+            }
+            if m.node_type == NodeType::GeminiEnv {
+                accounts = true;
+            } else {
+                others = others || serves(&m.node_key);
+            }
+        }
+        next = pool
+            .fallback_pool_id
+            .as_deref()
+            .filter(|id| visited.len() < 3 && !visited.contains(id))
+            .and_then(|id| snap.resolve_authorized_pool(id, scope).ok())
+            .filter(|to| snap.fallback_prompt_allowed(pool, to));
+    }
+    (accounts, others)
+}
+
 pub(super) fn api_endpoint_matches_request(
     ep: &ApiEndpointRecord,
     model_family: ModelFamily,
@@ -1404,25 +1438,16 @@ pub(super) fn resolve_risk_session_id(
     if let Some(s) = facts_session.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(CompactString::from(s));
     }
-    [
-        "x-claude-code-session-id",
-        "x-session-id",
-        "x-conversation-id",
-        "x-opencode-session",
-        "x-opencode-session-id",
-        "session-id",
-        "session_id",
-        "thread-id",
-    ]
-    .iter()
-    .find_map(|hdr| {
-        headers
-            .get(*hdr)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
-    })
+    gateway_proto::session_identity::CALLER_SESSION_HEADER_KEYS
+        .iter()
+        .find_map(|hdr| {
+            headers
+                .get(*hdr)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from)
+        })
 }
 
 pub fn is_panel_diagnostics_request(api_key: &ApiKeyAuthRecord, headers: &HeaderMap) -> bool {

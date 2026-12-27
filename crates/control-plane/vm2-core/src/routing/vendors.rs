@@ -15,6 +15,7 @@ pub fn scheduler<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
 pub const PROBE_FIELDS: &[&str] = &[
     "cache_default",
     "match",
+    "block",
     "cache_models",
     "cache_model",
     "intercept_unofficial",
@@ -356,11 +357,10 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         .or_else(|| number(&pool["sticky_wait_timeout_ms"]))
         .unwrap_or(5000)
         .min(30000);
-    let overflow = match pool["session_overflow_policy"].as_str() {
-        Some(v @ ("wait_then_spill" | "spill_immediately" | "strict")) => v,
-        _ if busy > 0 => "wait_then_spill",
-        _ => "spill_immediately",
-    };
+    let overflow = pool["session_overflow_policy"]
+        .as_str()
+        .filter(|v| matches!(*v, "wait_then_spill" | "spill_immediately" | "strict"))
+        .unwrap_or("wait_then_spill");
     let enabled = sticky["enabled"] != false;
     let machine = sticky["machine_enabled"].as_bool().unwrap_or(enabled);
     let session_ttl = number(&sticky["session_ttl_seconds"])
@@ -452,7 +452,7 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
                     .or_else(|| doc["compatibility"]["eager_tool_streaming"].as_bool())
                     .unwrap_or(true)
             );
-            scheduler["signature_repair"] = json!(fail["signature_repair"] == true);
+            scheduler["signature_repair"] = json!(fail["signature_repair"] != false);
             scheduler["fable_requires_max"] = json!(pool["fable_requires_max"] != false);
             scheduler["fable_7d_gate"] = json!(pool["fable_7d_gate"] == true);
             session["reject_foreign_session"] =

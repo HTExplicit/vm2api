@@ -94,8 +94,8 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     match code {
         // Pinned diagnostics keep the existing terminal rendering and health accounting.
         "gemini_maintenance_draining" if pinned => Some((ErrorClass::KernelBusy, false)),
-        "gemini_admission_unavailable" if pinned => Some((ErrorClass::KernelBusy, true)),
-        "gemini_environment_conflict"
+        "gemini_admission_unavailable"
+        | "gemini_environment_conflict"
         | crate::craggemini_client::GEMINI_ENV_COLD
         | "gemini_operation_busy"
         | "gemini_turn_state_unavailable" => Some((ErrorClass::KernelBusy, true)),
@@ -122,6 +122,9 @@ pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 /// The one client wording for "the pool cannot take this request right now". Same text as
 /// `CLIENT_POOL_BUSY_MESSAGE` in `vm2-core`.
 pub const CLIENT_POOL_BUSY_MESSAGE: &str = "号池负载过高，稍后再试";
+
+/// Every key of the channel is bound to a proxy that was deleted, disabled or has no address.
+pub(super) const KEY_PROXY_UNAVAILABLE: &str = "api_key_proxy_unavailable";
 
 /// Cooldown expiry can be days away; clients must not sleep that long.
 const BUSY_RETRY_AFTER_MAX_SEC: u64 = 60;
@@ -625,11 +628,28 @@ impl PendingAttemptFailure {
     }
 }
 
+#[cfg(test)]
 pub(super) fn push_pre_commit_auth_dead_telemetry(
     engine: &SchedulerEngine,
     node_key: &NodeKey,
     pending: &PendingAttemptFailure,
     attempt_started_at_ms: Option<u64>,
+) {
+    push_pre_commit_auth_dead_telemetry_with_hook(
+        engine,
+        node_key,
+        pending,
+        attempt_started_at_ms,
+        None,
+    );
+}
+
+pub(super) fn push_pre_commit_auth_dead_telemetry_with_hook(
+    engine: &SchedulerEngine,
+    node_key: &NodeKey,
+    pending: &PendingAttemptFailure,
+    attempt_started_at_ms: Option<u64>,
+    claude_auth_dead_hook: Option<&crate::failover::ClaudeAuthDeadHook>,
 ) {
     if !pending.auth_dead || engine.uses_gemini_model_test(node_key) {
         return;
@@ -638,6 +658,15 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
         .auth_dead_reason
         .clone()
         .unwrap_or_else(|| CompactString::const_new("auth_dead"));
+    let timing = engine.classify_node_auth_dead(node_key.as_str(), engine.now_ms());
+    tracing::warn!(
+        target: "auth_dead_guard",
+        node_key = %node_key,
+        reason = %reason,
+        idle_since_last_200_sec = ?timing.idle_since_last_200_sec,
+        ban_discovery_kind = timing.discovery_kind.as_str(),
+        "auth_dead observed"
+    );
     engine.update_telemetry_from(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
@@ -645,12 +674,49 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
             nodes: vec![NodeTelemetryUpdate {
                 node_key: node_key.clone(),
                 schedulable: Some(false),
-                unschedulable_reason: Some(Some(reason)),
+                unschedulable_reason: Some(Some(reason.clone())),
                 attempt_started_at_ms,
                 ..Default::default()
             }],
         },
     );
+    if node_key.as_str().starts_with("claude_vm:")
+        && let Some(hook) = claude_auth_dead_hook
+    {
+        const HOOK_DEDUPE_TTL_MS: u64 = 15_000;
+        const HOOK_DEDUPE_MAX_ENTRIES: usize = 2_048;
+        static RECENT_HOOK_FIRES: std::sync::OnceLock<dashmap::DashMap<CompactString, u64>> =
+            std::sync::OnceLock::new();
+        let dedupe = RECENT_HOOK_FIRES.get_or_init(dashmap::DashMap::new);
+        let now_ms = engine.now_ms();
+        let should_fire = {
+            if dedupe.len() >= HOOK_DEDUPE_MAX_ENTRIES {
+                dedupe.retain(|_, ts| now_ms.saturating_sub(*ts) < HOOK_DEDUPE_TTL_MS);
+            }
+            let mut fire = true;
+            if let Some(prev) = dedupe.get(node_key.as_str()) {
+                if now_ms.saturating_sub(*prev) < HOOK_DEDUPE_TTL_MS {
+                    fire = false;
+                }
+            }
+            if fire {
+                dedupe.insert(CompactString::from(node_key.as_str()), now_ms);
+            }
+            fire
+        };
+        if should_fire {
+            let hook = std::sync::Arc::clone(hook);
+            let nk = node_key.clone();
+            let reason_owned = reason.to_string();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    hook(&nk, &reason_owned);
+                });
+            } else {
+                hook(&nk, &reason_owned);
+            }
+        }
+    }
 }
 
 pub(super) fn release_active_lease_with_failure(
@@ -1789,12 +1855,18 @@ pub(super) fn render_pending_terminal_response(
     let pool_busy = client.code.as_str() == "pool_overloaded";
     let mut rendered = write_error_as(inbound_proto, &client);
     // #3755: exhausted 429 / quota answers carry Retry-After so clients back off instead of
-    // hammering a cooling pool.
-    if pool_busy && !rendered.headers.contains_key(http::header::RETRY_AFTER) {
-        let retry_sec = pending
-            .retry_after_sec
-            .unwrap_or(5)
-            .clamp(1, BUSY_RETRY_AFTER_MAX_SEC);
+    // hammering a cooling pool. Terminal `gemini_admission_unavailable` also carries Retry-After: 1.
+    if (pool_busy || pending.canonical.code.as_str() == "gemini_admission_unavailable")
+        && !rendered.headers.contains_key(http::header::RETRY_AFTER)
+    {
+        let retry_sec = if pending.canonical.code.as_str() == "gemini_admission_unavailable" {
+            pending.retry_after_sec.unwrap_or(1).max(1)
+        } else {
+            pending
+                .retry_after_sec
+                .unwrap_or(5)
+                .clamp(1, BUSY_RETRY_AFTER_MAX_SEC)
+        };
         if let Ok(val) = HeaderValue::from_str(&retry_sec.to_string()) {
             rendered.headers.insert(http::header::RETRY_AFTER, val);
         }
@@ -1945,7 +2017,10 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     // `KernelBusy` (529) and transient `5xx`. A Codex account-level "model not supported" 400
     // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
-        || pending.canonical.code.as_str() == "model_not_found"
+        || matches!(
+            pending.canonical.code.as_str(),
+            "model_not_found" | KEY_PROXY_UNAVAILABLE
+        )
         || pending.scheduler_signature.as_deref()
             == Some(scheduler_core::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE)
         || account_model_unsupported;
@@ -2078,6 +2153,8 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
 
     if can_switch_next
         && !(is_codex_overload && !has_backup_candidate && *home_same_account_retries > 0)
+        && !(pending.canonical.code.as_str() == "gemini_admission_unavailable"
+            && !has_backup_candidate)
     {
         return UnifiedAttemptFailureAction::SwitchToNextNode;
     }
@@ -2514,9 +2591,9 @@ pub(super) fn is_advisor_tool_result_unprocessable_400(
 }
 
 pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
-    // Anthropic backticks `signature` and `thinking`. A thinking block bound to a different
-    // conversation opens with the same sentence and is not this fault.
-    let lower = body_text.to_ascii_lowercase().replace('`', "");
+    // Anthropic may quote `signature` and `thinking` with backticks or single quotes. A thinking
+    // block bound to a different conversation opens with the same sentence and is not this fault.
+    let lower = body_text.to_ascii_lowercase().replace(['`', '\''], "");
     status == StatusCode::BAD_REQUEST
         && lower.contains("invalid signature in thinking")
         && !lower.contains("bound to a different conversation")
@@ -2525,6 +2602,33 @@ pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &
 #[cfg(test)]
 mod diagnostic_enrichment_tests {
     use super::*;
+
+    #[test]
+    fn invalid_thinking_signature_400_matches_backticks_single_quotes_and_plain() {
+        for msg in [
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+            "messages.1.content.0: Invalid 'signature' in 'thinking' block",
+            "messages.1.content.0: Invalid signature in thinking block",
+        ] {
+            assert!(
+                is_invalid_thinking_signature_400(StatusCode::BAD_REQUEST, msg),
+                "expected match for {msg}"
+            );
+            assert!(
+                !is_invalid_thinking_signature_400(StatusCode::INTERNAL_SERVER_ERROR, msg),
+                "non-400 must not match {msg}"
+            );
+        }
+        for excluded in [
+            "Invalid `signature` in `thinking` block: bound to a different conversation",
+            "Invalid 'signature' in 'thinking' block: bound to a different conversation",
+        ] {
+            assert!(
+                !is_invalid_thinking_signature_400(StatusCode::BAD_REQUEST, excluded),
+                "different-conversation fault must not match {excluded}"
+            );
+        }
+    }
 
     fn verification_pending() -> PendingAttemptFailure {
         PendingAttemptFailure {
@@ -2849,5 +2953,27 @@ mod overload_retry_tests {
             );
             assert_eq!(retries, 0);
         }
+    }
+
+    #[test]
+    fn gemini_admission_unavailable_allows_failover_even_when_unpinned() {
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_admission_unavailable",
+                false,
+            ),
+            Some((ErrorClass::KernelBusy, true))
+        );
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_admission_unavailable",
+                true,
+            ),
+            Some((ErrorClass::KernelBusy, true))
+        );
     }
 }

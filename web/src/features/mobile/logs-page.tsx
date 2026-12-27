@@ -31,12 +31,12 @@ import { Main } from '@/components/layout/main'
 import { meQueryOptions } from '@/features/auth/queries'
 import { SentSpeedBadge, UsageRouteBadge } from '@/features/logs/log-cells'
 import { UsageLogsFilters } from '@/features/logs/filters/usage-logs-filters'
+import { StatusBadge } from '@/features/logs/log-cells'
 import {
   displayInputTokens,
   finalProviderName,
   isCommittedFailure,
   isInFlightLog,
-  livePhaseLabel,
   liveProviderName,
   resolveLiveMeta,
 } from '@/features/logs/log-display'
@@ -71,8 +71,8 @@ const OPEN_EXTRA = 124
 function cost(row: UsageLogRow): string {
   if (row.costBreakdown?.imageBilling) return imageAmount(row)
   if (isNonBillingEndpoint(row.endpoint)) return '不计费'
-  if (row.costUsd == null) return ''
-  return formatCurrency(row.actualCostUsd ?? row.costUsd, 4)
+  if (row.actualCostUsd == null) return ''
+  return formatCurrency(row.actualCostUsd, 6)
 }
 
 /** 日志里的 Gemini 编号带前缀，虚拟机清单里不带。 */
@@ -112,11 +112,13 @@ function LogRow({
     <div className='m-log'>
       <button type='button' aria-expanded={open} onClick={onToggle}>
         <span className='l1'>
-          <b data-state={inFlight ? 'run' : failed ? 'bad' : 'ok'}>
-            {inFlight
-              ? livePhaseLabel(live?.phase)
-              : (row.statusCode ?? '未知')}
-          </b>
+          <StatusBadge
+            statusCode={row.statusCode}
+            finalState={row.finalState}
+            inFlight={inFlight}
+            livePhase={live?.phase}
+            className='h-[var(--log-line)] px-1.5 py-0'
+          />
           <span className='model'>
             {row.originalModel || row.model || row.endpoint || '-'}
           </span>
@@ -126,7 +128,7 @@ function LogRow({
         </span>
         <span className='l2'>
           <span className='ve-ell'>{row.keyName || row.userName || '—'}</span>
-          <span className='flex-none'>{slot}</span>
+          <span className='ve-ell max-w-[42%]'>{slot}</span>
           <span className='flex-none'>
             {live?.startedAtMs != null ? (
               <LiveElapsedDuration
@@ -323,7 +325,7 @@ export function MobileLogs({
           onClick={() => onUpdatingChange(!updating)}
         >
           {updating ? <Pause aria-hidden /> : <Play aria-hidden />}
-          {updating ? '暂停更新' : '继续更新'}
+          {updating ? '暂停实时更新' : '开启实时更新'}
         </button>
         <button
           ref={menuRef}

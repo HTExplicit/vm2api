@@ -319,6 +319,21 @@ impl SchedulerEngine {
             && st.effective_crag_license_ok()
     }
 
+    /// The health verdict has let this Google account in: its credential works, even while a
+    /// quota or a cooldown holds it back right now. Unlike [`Self::is_node_effectively_schedulable`]
+    /// it does not flip with short limits. Accounts without a verdict count as working.
+    pub fn is_gemini_account_verified(&self, node_key: &str) -> bool {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return true;
+        };
+        let st = rt.inner.lock();
+        !st.permanent_unschedulable
+            && st
+                .gemini_health
+                .as_ref()
+                .is_none_or(|h| matches!(h.status, "available" | "restricted"))
+    }
+
     fn sync_overlay_runtime_flags(
         &self,
         bypass_crag_license_nodes: &HashSet<NodeKey>,
@@ -625,6 +640,7 @@ impl SchedulerEngine {
             self.unbind_sticks_matching_with_watermark(None, nk, *scope, false, now);
         }
 
+        let canary_armed = self.arm_cold_node_canaries(now, 0, 0);
         self.bootstrapped.store(true, Ordering::Release);
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
@@ -635,7 +651,7 @@ impl SchedulerEngine {
             None,
             None,
             Some(format!(
-                "config_version={config_version},orphans_reaped={orphans_reaped}"
+                "config_version={config_version},orphans_reaped={orphans_reaped},canary_armed={canary_armed}"
             )),
         );
 
@@ -705,12 +721,16 @@ impl SchedulerEngine {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
                 let rt = self.get_or_ensure_node_state(&node.node_key);
                 let binding = indexed.raw.gemini_turn_bindings.get(&node.node_key);
-                let verdict = self
-                    .health_tracker
-                    .bind_gemini(&node.node_key, binding, now);
+                let (verdict, generation_changed) =
+                    self.health_tracker
+                        .bind_gemini(&node.node_key, binding, now);
                 let mut st = rt.inner.lock();
-                if st.gemini_health.is_some() != verdict.is_some() {
+                if generation_changed || st.gemini_health.is_some() != verdict.is_some() {
                     st.gemini_recheck = None;
+                    st.permanent_unschedulable = false;
+                    st.permanent_reason = None;
+                    st.c_class_backoff_step = 0;
+                    st.first_byte_timeout_streak = 0;
                     if st.dataplane_locked_unschedulable {
                         st.dataplane_locked_unschedulable = false;
                         st.unschedulable_reason = None;
@@ -974,10 +994,32 @@ impl SchedulerEngine {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let (merged_nodes, evict_nodes, bypass_crag_license_nodes, cred_health_policy) = {
+        let (
+            merged_nodes,
+            evict_nodes,
+            bypass_crag_license_nodes,
+            cred_health_policy,
+            hot_added_claude_nodes,
+        ) = {
             req.config_snapshot.config_version = req.config_version;
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
+            let had_existing_nodes = !cur.raw.nodes.is_empty();
+            let hot_added_claude_nodes: Vec<NodeKey> = if had_existing_nodes {
+                merged
+                    .snapshot
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.node_type == NodeType::ClaudeVm
+                            && n.enabled
+                            && cur.get_node(&n.node_key).is_none()
+                    })
+                    .map(|n| n.node_key.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let node_meta: Vec<(NodeKey, NodeType, u32, Provider)> = merged
                 .snapshot
                 .nodes
@@ -1004,7 +1046,13 @@ impl SchedulerEngine {
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
-            (node_meta, evict_nodes, bypass_set, cred_health_policy)
+            (
+                node_meta,
+                evict_nodes,
+                bypass_set,
+                cred_health_policy,
+                hot_added_claude_nodes,
+            )
         };
 
         let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
@@ -1024,6 +1072,7 @@ impl SchedulerEngine {
                 .entry(provider)
                 .or_insert_with(|| AtomicU64::new(now));
         }
+        let _ = self.arm_new_claude_node_canaries(&hot_added_claude_nodes, now, 0);
         let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {

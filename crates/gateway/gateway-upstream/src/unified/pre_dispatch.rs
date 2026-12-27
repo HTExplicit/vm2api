@@ -28,10 +28,13 @@ use super::{
     keep_pin_on_model_gate_enabled, pool_chain_supports_model_family, quota_group_for_model,
     quota_reads, render_anthropic_count_tokens, render_gemini_count_tokens,
     render_openai_chat_count_tokens, render_responses_input_tokens, render_wire_error_response,
-    request_prep::AnthropicPromptRisk, resolve_codex_inbound_model_mapping,
-    resolve_gemini_model_group, resolve_gemini_transport_override, resolve_google_ai_plan_model,
-    resolve_pinned_node_key, resolve_request_log, resolve_unified_scheduler_identity,
-    session_affinity_first_enabled, warmup_mock_message, with_no_retry_header, write_error_as,
+    request_prep::AnthropicPromptRisk,
+    request_prep::{api_endpoint_matches_request, pool_chain_gemini_backends},
+    resolve_codex_inbound_model_mapping, resolve_gemini_model_group,
+    resolve_gemini_transport_override, resolve_google_ai_plan_model,
+    resolve_legacy_allowed_node_keys_for_request, resolve_pinned_node_key, resolve_request_log,
+    resolve_unified_scheduler_identity, session_affinity_first_enabled, warmup_mock_message,
+    with_no_retry_header, write_error_as,
 };
 
 pub(super) struct PreDispatchIngressState {
@@ -45,6 +48,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) codex_responses: bool,
     pub(super) codex_oauth: bool,
     pub(super) model_family: ModelFamily,
+    pub(super) exclude_gemini_accounts: bool,
     pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
     pub(super) gap_client: Option<Arc<crate::google_ai_plan::GoogleAiPlanClient>>,
     pub(super) gap_config: GoogleAiPlanConfig,
@@ -72,6 +76,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) gemini_owner_scope_str: Option<String>,
     pub(super) gemini_ban_model: String,
     pub(super) gemini_ban_session_id: Option<CompactString>,
+    pub(super) gemini_system_prefix_key: Option<(CompactString, CompactString)>,
 }
 
 pub(super) enum PreDispatchIngressOutcome {
@@ -406,6 +411,7 @@ impl FailoverRunner {
                 UnifiedExecutionOutcome::FallbackToNode,
             ));
         }
+        let mut resource_nodes: Vec<NodeKey> = Vec::new();
         if ctx.api_key.has_resource_scope() {
             let snapshot = self.engine().config_snapshot();
             let mut routes = ctx.api_key.resource_routes(
@@ -430,6 +436,7 @@ impl FailoverRunner {
                 ));
             };
             origin_pool_id = first.pool_id.clone();
+            resource_nodes = routes.into_iter().flat_map(|r| r.node_keys).collect();
         }
 
         // Step 1c0: `/v1/responses/compact` & `/responses/compact` are strictly Gemini-only.
@@ -643,22 +650,54 @@ impl FailoverRunner {
             ));
         }
 
+        // A Gemini model switched off in the panel never reaches a Google account. API endpoints
+        // are not covered by that switch, so a key that can reach one keeps the model there.
+        // An API key starts from its virtual pool of endpoints, unless it is bound to a pool of its
+        // own: that one may hold Google accounts.
+        let mut exclude_gemini_accounts = false;
+        if matches!(model_family, ModelFamily::Gemini | ModelFamily::Other)
+            && (explicit_pool.is_some() || (key_cat != "api" && !prefer_virtual_api_pool))
+            && let Some(err) = self.gemini_model_disabled_error(effective_routing_model)
+        {
+            let (accounts, others) = self.gemini_backends(
+                ctx,
+                inbound_proto,
+                model_family,
+                effective_routing_model,
+                &origin_pool_id,
+                &resource_nodes,
+                panel_diagnostics,
+            );
+            let others = others
+                && gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly);
+            if !others && (accounts || (model_family == ModelFamily::Gemini && key_cat != "api")) {
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                ));
+            }
+            exclude_gemini_accounts = true;
+        }
+
         // A disabled legacy converter must reject even a probe-shaped prompt.
         let conversion_disabled = crate::routing_gates::is_codex_completion(ctx, model_family)
             && !crate::routing_gates::codex_conversion_enabled(
                 &routing_snap.raw,
                 "openai.completions",
             );
-        // Step 1c1d: When the target vendor enables cached probes, short-circuit them
-        // BEFORE client/protocol routing gates (`codex`, `gemini`, `client_blocked`, `claude_code_only`)
-        // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
-        if !panel_diagnostics
-            && !conversion_disabled
+        // Step 1c1d: Probe hard-block guard (`health_probe.block`) + cached health-probe
+        // short-circuit (`health_probe.cache_default`), executed BEFORE routing gates and
+        // scheduler lease acquisition so probes never touch upstream accounts, while
+        // requiring model authorization (`allows_model`) upfront so disallowed models still
+        // receive the canonical model authorization error instead of a probe-block 403.
+        let model_allowed_for_probe = ctx.api_key.allows_model(&facts.requested_model);
+        let need_probe_eval = !panel_diagnostics
             && previous_metadata.is_none()
-            && hp_cfg.cache_default.enabled
-            && hp_cfg.intercept_unofficial
-            && ctx.api_key.allows_model(&facts.requested_model)
-        {
+            && model_allowed_for_probe
+            && (hp_cfg.block.enabled
+                || (!conversion_disabled
+                    && hp_cfg.cache_default.enabled
+                    && hp_cfg.intercept_unofficial));
+        if need_probe_eval {
             let mut official_for_probe =
                 matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
                     .then_some(true);
@@ -689,17 +728,37 @@ impl FailoverRunner {
                     }
                 }
             }
-            if let Some(outcome) = self.try_short_circuit_health_probe(
-                ctx,
-                &parsed_inbound,
-                &facts,
-                log_cfg,
-                device_for_probe.as_deref(),
-                &routing_snap.raw,
-                official_for_probe,
-                started_at,
-            ) {
-                return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+            if hp_cfg.block.enabled {
+                if let Some(outcome) = self.try_block_probe(
+                    ctx,
+                    &parsed_inbound,
+                    &facts,
+                    log_cfg,
+                    device_for_probe.as_deref(),
+                    &hp_cfg,
+                    official_for_probe,
+                    started_at,
+                ) {
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+                }
+            }
+            if !conversion_disabled
+                && hp_cfg.cache_default.enabled
+                && hp_cfg.intercept_unofficial
+                && ctx.api_key.allows_model(&facts.requested_model)
+            {
+                if let Some(outcome) = self.try_short_circuit_health_probe(
+                    ctx,
+                    &parsed_inbound,
+                    &facts,
+                    log_cfg,
+                    device_for_probe.as_deref(),
+                    &routing_snap.raw,
+                    official_for_probe,
+                    started_at,
+                ) {
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+                }
             }
         }
 
@@ -1332,7 +1391,7 @@ impl FailoverRunner {
             is_anthropic_count_tokens,
         );
         let mut effective_pre_session_id = sched_identity.effective_pre_session_id;
-        let effective_legacy_session_id = sched_identity.legacy_session_id;
+        let mut effective_legacy_session_id = sched_identity.legacy_session_id;
         let effective_client_session_id: Option<String> = sched_identity
             .audit_session_id
             .as_ref()
@@ -1418,6 +1477,43 @@ impl FailoverRunner {
             is_ephemeral_probe = false;
         }
 
+        // Secondary warm-account affinity for Gemini rolling-window / varied-first-user calls that
+        // omit an explicit session ID but share a long static systemInstruction (>= 2048 chars).
+        // Keeping each call's own derived `session_id` avoids SessionGate FIFO contention while
+        // feeding the most recently committed session ID for the same `(api_key, model, sys_fp)`
+        // into `legacy_session_id` so the scheduler prefers the warm account when available.
+        let gemini_system_prefix_key: Option<(CompactString, CompactString)> = if model_family
+            == ModelFamily::Gemini
+            && !is_ephemeral_probe
+            && !is_pre_gemini_compact
+            && direct_continuation_binding.is_none()
+            && matches!(
+                effective_session_id_source.as_deref(),
+                Some("derived_first_turn" | "derived_multi_turn")
+            ) {
+            gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
+                |sys_fp| {
+                    let canon_model = gateway_proto::session_identity::canonical_model_for_session(
+                        facts.requested_model.as_str(),
+                    );
+                    (canon_model, sys_fp)
+                },
+            )
+        } else {
+            None
+        };
+        if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+            if let Some(hot_sid) = self.gemini_system_prefix_affinity().lookup(
+                ctx.api_key.id.as_str(),
+                canon_model.as_str(),
+                sys_fp.as_str(),
+            ) {
+                if effective_pre_session_id.as_ref() != Some(&hot_sid) {
+                    effective_legacy_session_id = Some(hot_sid);
+                }
+            }
+        }
+
         let gemini_prefix_seed = if model_family == ModelFamily::Gemini {
             derive_gemini_prefix_seed_from_json(&ctx.raw_body)
                 .unwrap_or_else(|| facts.tail_text_8kb.clone())
@@ -1485,6 +1581,7 @@ impl FailoverRunner {
                     && !prefer_virtual_api_pool
                     && key_cat != "api",
                 model_family,
+                exclude_gemini_accounts,
                 gemini_transport_override,
                 gap_client,
                 gap_config,
@@ -1512,8 +1609,80 @@ impl FailoverRunner {
                 gemini_owner_scope_str,
                 gemini_ban_model,
                 gemini_ban_session_id,
+                gemini_system_prefix_key,
             },
         )))
+    }
+
+    /// `(Google accounts, anything else)` this Gemini request could be scheduled on.
+    #[allow(clippy::too_many_arguments)]
+    fn gemini_backends(
+        &self,
+        ctx: &UnifiedRequestContext,
+        inbound_proto: WireProtocol,
+        model_family: ModelFamily,
+        model: &str,
+        origin_pool_id: &PoolId,
+        resource_nodes: &[NodeKey],
+        panel_diagnostics: bool,
+    ) -> (bool, bool) {
+        let fleet = self.fleet_store().as_ref();
+        let snap = self.engine().config_snapshot();
+        let serves = |key: &NodeKey| {
+            snap.get_node(key).is_some_and(|node| {
+                node.enabled
+                    && match node.node_type {
+                        NodeType::ApiEndpoint => {
+                            fleet.get_api_endpoint(&node.node_id).is_none_or(|ep| {
+                                api_endpoint_matches_request(
+                                    &ep,
+                                    model_family,
+                                    Some(inbound_proto),
+                                    Some(model),
+                                )
+                            })
+                        }
+                        _ => model_family == ModelFamily::Other,
+                    }
+            })
+        };
+        let is_account = |key: &NodeKey| key.starts_with("gemini_env:");
+        if panel_diagnostics
+            && let Some(pin) = resolve_pinned_node_key(&ctx.headers, model_family, fleet)
+        {
+            return (is_account(&pin), !is_account(&pin));
+        }
+        if ctx.api_key.has_resource_scope() {
+            return (
+                resource_nodes.iter().any(is_account),
+                resource_nodes.iter().any(|k| !is_account(k) && serves(k)),
+            );
+        }
+        let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+            ctx.api_key.resolve_scheduler_pool_scope(origin_pool_id);
+        // Same rule as the acquire request: a pool-bound key is authorized by its pool alone.
+        let allowed = if panel_diagnostics
+            || pool_binding_mode == PoolBindingMode::StrictPool
+            || !allowed_pool_ids.is_empty()
+        {
+            Vec::new()
+        } else {
+            resolve_legacy_allowed_node_keys_for_request(
+                &ctx.api_key,
+                model_family,
+                Some(inbound_proto),
+                Some(model),
+                fleet,
+            )
+        };
+        let scope = scheduler_proto::ApiKeyScope {
+            api_key_id: ctx.api_key.id.clone(),
+            pool_binding_mode,
+            default_pool_id,
+            allowed_pool_ids,
+            ..Default::default()
+        };
+        pool_chain_gemini_backends(&snap, origin_pool_id, &scope, &allowed, &serves)
     }
 
     pub(super) fn render_local_count_tokens(
@@ -1665,11 +1834,15 @@ impl FailoverRunner {
         } else {
             eff_cfg.max_account_switches
         };
-        let eff_deadline_ms = if pre_commit_keepalive && facts.stream && !panel_diagnostics {
-            super::lifecycle::keepalive_deadline(
+        // WebSocket responses run on an already-upgraded socket kept alive with WS Ping frames
+        // rather than silent HTTP headers, so they must not hit the 55s silent HTTP proxy cap.
+        let has_live_keepalive =
+            pre_commit_keepalive || ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesWs;
+        let eff_deadline_ms = if has_live_keepalive && facts.stream && !panel_diagnostics {
+            super::lifecycle::keepalive_deadline_for_family(
                 &eff_cfg,
                 &routing_snap.raw,
-                model_family == ModelFamily::Gemini,
+                model_family,
                 || {
                     if !crate::gemini_timeout_scope::needs_token_estimate(ctx.raw_body.len()) {
                         return 0;
@@ -1692,7 +1865,8 @@ impl FailoverRunner {
             message,
         }) = self.pre_dispatch().evaluate_admission(&pre_input)
         {
-            let rendered = render_risk_block(inbound_proto, http_status, &code, &message);
+            // Admission only rejects models and clients, never a stored refusal.
+            let rendered = render_risk_block(inbound_proto, http_status, &code, &message, None);
             let admission_details = serde_json::json!({
                 "blocked_by": "admission",
                 "ban_scope": "request",
@@ -1824,14 +1998,46 @@ impl FailoverRunner {
                 http_status,
                 code,
                 message,
-            } => SelectedAccountVerdict::Block {
-                rendered: render_risk_block(inbound_proto, http_status, &code, &message),
-                code,
-                message,
-                intercept: outcome.intercept,
-                labels: outcome.block_labels,
-                block_details: outcome.block_details,
-            },
+            } => {
+                if code.as_str() == "refusal_guard" {
+                    let kind = outcome.refusal_kind.unwrap_or("unknown");
+                    let loop_key = pre_input
+                        .session_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            (!pre_input.api_key.id.is_empty())
+                                .then_some(pre_input.api_key.id.as_str())
+                        });
+                    if let Some(key) = loop_key {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        if let Some(hits) = record_refusal_loop_hit(key, now_ms) {
+                            tracing::warn!(
+                                target: "vm2api::risk",
+                                loop_key = %key,
+                                api_key_id = %pre_input.api_key.id,
+                                refusal_kind = kind,
+                                hits_in_10m = hits,
+                                "client retry loop amplifying refusal_guard 400; treat x-should-retry=false / x-vm2-retryable=false as non-retryable"
+                            );
+                        }
+                    }
+                }
+                SelectedAccountVerdict::Block {
+                    rendered: render_risk_block(
+                        inbound_proto,
+                        http_status,
+                        &code,
+                        &message,
+                        outcome.refusal_kind,
+                    ),
+                    code,
+                    message,
+                    intercept: outcome.intercept,
+                    labels: outcome.block_labels,
+                    block_details: outcome.block_details,
+                }
+            }
         })
     }
 
@@ -2201,6 +2407,7 @@ fn render_risk_block(
     http_status: u16,
     code: &CompactString,
     message: &str,
+    refusal_kind: Option<&'static str>,
 ) -> RenderedClientResponse {
     let effective_message = if message.trim().is_empty() {
         if code.as_str() == "refusal_guard" {
@@ -2223,9 +2430,25 @@ fn render_risk_block(
     );
     if matches!(
         code.as_str(),
-        "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
+        "refusal_guard"
+            | "client_protocol_400_guard"
+            | "gemini_429_stop_loss"
+            | "duplicate_request_blocked"
+            | "upstream_400_replay"
     ) {
         rendered = with_no_retry_header(rendered);
+        rendered.headers.insert(
+            http::header::HeaderName::from_static("x-vm2-retryable"),
+            http::HeaderValue::from_static("false"),
+        );
+    }
+    if code.as_str() == "refusal_guard"
+        && let Some(kind) = refusal_kind
+    {
+        rendered.headers.insert(
+            http::header::HeaderName::from_static("x-vm2-refusal-kind"),
+            http::HeaderValue::from_static(kind),
+        );
     }
     if http_status == 429 {
         let retry_after = extract_429_retry_after_secs(code, message);
@@ -2320,6 +2543,44 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) turn_session: Option<String>,
 }
 
+const REFUSAL_LOOP_WINDOW_MS: i64 = 10 * 60 * 1000;
+const REFUSAL_LOOP_WARN_THRESHOLD: u32 = 10;
+const REFUSAL_LOOP_WARN_EVERY: u32 = 50;
+const REFUSAL_LOOP_MAX_ENTRIES: usize = 4096;
+
+static REFUSAL_LOOP_TRACKER: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
+> = std::sync::OnceLock::new();
+
+/// Records a `refusal_guard` 400 hit for `key` in a 10-minute window.
+/// Returns `Some(hits)` when an operator loop-amplification warning should be emitted
+/// (at 10 hits, and every 50 hits thereafter).
+pub(super) fn record_refusal_loop_hit(key: &str, now_ms: i64) -> Option<u32> {
+    let mutex = REFUSAL_LOOP_TRACKER
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = mutex.lock().ok()?;
+    if map.len() >= REFUSAL_LOOP_MAX_ENTRIES {
+        map.retain(|_, (start_ms, _)| now_ms.saturating_sub(*start_ms) < REFUSAL_LOOP_WINDOW_MS);
+        if map.len() >= REFUSAL_LOOP_MAX_ENTRIES {
+            map.clear();
+        }
+    }
+    let entry = map.entry(key.to_owned()).or_insert((now_ms, 0));
+    if now_ms.saturating_sub(entry.0) >= REFUSAL_LOOP_WINDOW_MS {
+        entry.0 = now_ms;
+        entry.1 = 1;
+        return None;
+    }
+    entry.1 = entry.1.saturating_add(1);
+    if entry.1 == REFUSAL_LOOP_WARN_THRESHOLD
+        || (entry.1 > REFUSAL_LOOP_WARN_THRESHOLD && entry.1 % REFUSAL_LOOP_WARN_EVERY == 0)
+    {
+        Some(entry.1)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2362,5 +2623,59 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("false")
         );
+    }
+
+    /// Every wording of a stored-match kind, including the standalone ones: the header carries the
+    /// kind the gate matched and never one guessed from the text.
+    #[test]
+    fn refusal_kind_header_follows_the_match_not_the_wording() {
+        use serde_json::json;
+        use vm2_risk::copy::{RefusalMatch, refusal_guard_error};
+
+        let row =
+            |v: serde_json::Value| vm2_jscompat::json::parse(&v.to_string()).expect("row json");
+        let cases = [
+            ("exact", None, None),
+            ("similar", Some(0.97), None),
+            ("session", None, None),
+            ("session", None, Some(json!({ "reason": "jev:abuse" }))),
+            ("device", None, None),
+            (
+                "device",
+                None,
+                Some(json!({ "subject_kind": "session", "reason": "jev:abuse" })),
+            ),
+            ("cooldown", None, None),
+        ];
+        for (kind, score, fields) in cases {
+            let hit = RefusalMatch {
+                kind: kind.into(),
+                device_id: "dev-1".into(),
+                fingerprint: None,
+                score,
+                row: fields.map(row),
+            };
+            let error = refusal_guard_error(None, &hit);
+            let message = error.message();
+            let rendered = render_risk_block(
+                WireProtocol::Anthropic,
+                error.status,
+                &CompactString::const_new("refusal_guard"),
+                &message,
+                Some(kind),
+            );
+            assert_eq!(rendered.headers["x-vm2-refusal-kind"], kind, "{message}");
+        }
+    }
+
+    #[test]
+    fn record_refusal_loop_hit_warns_at_threshold() {
+        let key = "test-loop-session-p2";
+        let base = 1_700_000_000_000i64;
+        for i in 1..10 {
+            assert_eq!(record_refusal_loop_hit(key, base + i * 1000), None);
+        }
+        assert_eq!(record_refusal_loop_hit(key, base + 10_000), Some(10));
+        assert_eq!(record_refusal_loop_hit(key, base + 11_000), None);
     }
 }

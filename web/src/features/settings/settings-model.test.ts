@@ -118,6 +118,7 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     anthropic.brand_sanitizer.enabled anthropic.brand_sanitizer.custom_rules
     anthropic.thinking_signature_pool.enabled
     anthropic.thinking_signature_pool.signatures
+    anthropic.thinking_signature_pool.account_ids
     compatibility.preserve_thinking_signatures
     compatibility.preserve_thinking_signatures_on_switch
     compatibility.preserve_pruned_tool_results
@@ -771,24 +772,26 @@ describe('settings input', () => {
     expect(serverValue(unloaded, 'anthropic', onSwitch)).toBeUndefined()
     expect(closedParent(unloaded, {}, 'anthropic', repair)).toBeNull()
 
-    // routing.json 缺省时对齐后端默认值：入站不剥离(true)、切槽剥离(false)。
+    // routing.json 缺省时对齐后端默认值：入站剥离(false)、切槽剥离(false)。
+    const lockHint =
+      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
     const omitted = docsOf({ compatibility: {} })
-    expect(serverValue(omitted, 'anthropic', inbound)).toBe(true)
+    expect(serverValue(omitted, 'anthropic', inbound)).toBe(false)
     expect(serverValue(omitted, 'anthropic', onSwitch)).toBe(false)
-    expect(displayValue(inboundRow, true)).toBe('不剥离')
+    expect(displayValue(inboundRow, false)).toBe('剥离')
     expect(displayValue(switchRow, false)).toBe('剥离')
-    expect(closedParent(omitted, {}, 'anthropic', repair)).toBeNull()
+    expect(closedParent(omitted, {}, 'anthropic', repair)?.hint).toBe(lockHint)
     // 改回缺省值不算改动；改到另一侧只提交该字段的布尔值。
     expect(
-      withChange({}, omitted, 'anthropic', inbound, true).anthropic
+      withChange({}, omitted, 'anthropic', inbound, false).anthropic
     ).toEqual({})
     expect(
       buildRequests(
         omitted,
-        edit(omitted, 'anthropic', { [inbound]: false }),
+        edit(omitted, 'anthropic', { [inbound]: true }),
         'anthropic'
       ).routing
-    ).toEqual({ compatibility: { preserve_thinking_signatures: false } })
+    ).toEqual({ compatibility: { preserve_thinking_signatures: true } })
     expect(
       buildRequests(
         omitted,
@@ -800,8 +803,6 @@ describe('settings input', () => {
     })
 
     // 四种显式组合：仅两项都剥离且随机替换关闭时禁用签名报错自动修复；任一开启即解锁。
-    const lockHint =
-      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
     const matrix: readonly [boolean, boolean, boolean][] = [
       [true, false, false],
       [false, true, false],
@@ -1479,15 +1480,18 @@ describe('Anthropic thinking signature pool parser and settings model', () => {
 
     const enPath = 'anthropic.thinking_signature_pool.enabled'
     const sigsPath = 'anthropic.thinking_signature_pool.signatures'
+    const acctsPath = 'anthropic.thinking_signature_pool.account_ids'
     const omitted = docsOf({ anthropic: {} })
     expect(serverValue(omitted, 'anthropic', enPath)).toBe(false)
     expect(serverValue(omitted, 'anthropic', sigsPath)).toEqual([])
+    expect(serverValue(omitted, 'anthropic', acctsPath)).toEqual([])
     expect(
       buildRequests(
         omitted,
         edit(omitted, 'anthropic', {
           [enPath]: true,
           [sigsPath]: ['sig_a', 'sig_b'],
+          [acctsPath]: ['cf-pro-1', 'cf-pro-2'],
         }),
         'anthropic'
       ).routing
@@ -1496,6 +1500,7 @@ describe('Anthropic thinking signature pool parser and settings model', () => {
         thinking_signature_pool: {
           enabled: true,
           signatures: ['sig_a', 'sig_b'],
+          account_ids: ['cf-pro-1', 'cf-pro-2'],
         },
       },
     })
