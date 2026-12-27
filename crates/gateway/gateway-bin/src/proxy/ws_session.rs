@@ -8,6 +8,7 @@ use super::ws_codec::{
     ws_extract_request_defaults, ws_frame_body_session_fields, ws_frame_body_session_id,
     ws_previous_not_found, ws_rendered_error_frame, ws_retry_after, ws_upgrade_header_session_id,
 };
+use super::ws_io::WebSocket;
 use super::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
     current_time_ms, extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
@@ -16,12 +17,12 @@ use super::{
 use crate::handover::InflightGuard;
 use axum::extract::FromRequestParts;
 use axum::extract::Request;
-use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use gateway_ir::WireProtocol;
 use gateway_proto::wire::InboundParser;
 use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
@@ -33,12 +34,13 @@ use gateway_upstream::{
 use serde_json::json;
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio_tungstenite::tungstenite::{Message as WsMessage, Utf8Bytes, protocol::CloseFrame};
 use tracing::warn;
 
 async fn close_ws_with_code(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let _ = socket
         .send(WsMessage::Close(Some(CloseFrame {
-            code,
+            code: code.into(),
             reason: reason.into(),
         })))
         .await;
@@ -211,7 +213,7 @@ async fn large_busy(socket: &mut WebSocket) -> WsIngressAction {
     }
 }
 
-type PendingFrames = VecDeque<(axum::extract::ws::Utf8Bytes, LargeBody)>;
+type PendingFrames = VecDeque<(Utf8Bytes, LargeBody)>;
 
 #[expect(
     clippy::too_many_arguments,
@@ -220,7 +222,7 @@ type PendingFrames = VecDeque<(axum::extract::ws::Utf8Bytes, LargeBody)>;
 async fn handle_ws_incoming_message(
     socket: &mut WebSocket,
     dp: &GatewayDataPlane,
-    msg: Option<Result<WsMessage, axum::Error>>,
+    msg: Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>,
     pending_queue: &mut PendingFrames,
     queued_bytes: &mut usize,
     max_body_bytes: usize,
@@ -263,7 +265,12 @@ async fn handle_ws_incoming_message(
             WsIngressAction::Closed
         }
         None => WsIngressAction::Closed,
+        Some(Ok(WsMessage::Frame(_))) => WsIngressAction::Closed,
         Some(Ok(WsMessage::Text(utf8))) => {
+            let large = socket.get_mut().take_charge();
+            if large.busy() {
+                return large_busy(socket).await;
+            }
             let bytes = utf8.as_bytes();
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 return WsIngressAction::Continue;
@@ -343,12 +350,7 @@ async fn handle_ws_incoming_message(
                 close_ws_with_code(socket, 1008, "Responses WebSocket receive queue is full").await;
                 return WsIngressAction::Closed;
             }
-            let large = LargeBody::default();
-            let total = queued_bytes.saturating_add(bytes.len());
-            if !large.admit(total) {
-                return large_busy(socket).await;
-            }
-            *queued_bytes = total;
+            *queued_bytes = queued_bytes.saturating_add(bytes.len());
             pending_queue.push_back((utf8, large));
             WsIngressAction::Continue
         }
@@ -518,9 +520,17 @@ pub(super) async fn handle_responses_websocket(
         return resp;
     }
 
-    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-        Ok(u) => u,
-        Err(rej) => return rej.into_response(),
+    let on_upgrade = parts.extensions.get::<hyper::upgrade::OnUpgrade>().cloned();
+    if let Err(rej) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        return rej.into_response();
+    }
+    let Some(on_upgrade) = on_upgrade else {
+        return http::StatusCode::BAD_REQUEST.into_response();
+    };
+    let ws_key = if parts.version <= http::Version::HTTP_11 {
+        parts.headers.get(http::header::SEC_WEBSOCKET_KEY).cloned()
+    } else {
+        None
     };
 
     let headers = parts.headers;
@@ -532,9 +542,11 @@ pub(super) async fn handle_responses_websocket(
         max_body_bytes,
     );
 
-    ws.max_frame_size(ws_frame_limit)
-        .max_message_size(ws_frame_limit)
-        .on_upgrade(move |socket| async move {
+    super::ws_io::upgrade(
+        on_upgrade,
+        ws_key.as_ref(),
+        ws_frame_limit,
+        move |socket| async move {
             run_responses_ws_session(
                 socket,
                 dp,
@@ -546,7 +558,8 @@ pub(super) async fn handle_responses_websocket(
                 inflight,
             )
             .await;
-        })
+        },
+    )
 }
 
 #[expect(
@@ -582,7 +595,7 @@ async fn run_responses_ws_session(
                     close_ws_with_code(&mut socket, 1012, "Service restart").await;
                     return;
                 }
-                msg = socket.recv() => msg,
+                msg = socket.next() => msg,
             };
             match handle_ws_incoming_message(
                 &mut socket,
@@ -610,6 +623,34 @@ async fn run_responses_ws_session(
         };
         queued_bytes = queued_bytes.saturating_sub(frame_bytes.len());
 
+        let admitted = large.admit(frame_bytes.len(), "ws_parse");
+        tokio::pin!(admitted);
+        let ready = loop {
+            tokio::select! {
+                biased;
+                _=inflight.shutdown_started()=>{close_ws_with_code(&mut socket,1012,"Service restart").await;return;}
+                ok=&mut admitted=>break ok,
+                incoming=socket.next()=>{
+                    match handle_ws_incoming_message(&mut socket,&dp,incoming,&mut pending_queue,&mut queued_bytes,max_body_bytes,true,None).await{
+                        WsIngressAction::Closed=>return,
+                        WsIngressAction::InterruptActive=>break false,
+                        WsIngressAction::Continue=>{}
+                    }
+                }
+            }
+        };
+        if !ready {
+            if large.busy() {
+                if matches!(large_busy(&mut socket).await, WsIngressAction::Closed) {
+                    return;
+                }
+            } else if let Some(end) = WsTurnObserver::default().interrupt()
+                && socket.send(WsMessage::Text(end.into())).await.is_err()
+            {
+                return;
+            }
+            continue;
+        }
         let mut body_map = match decode_ws_response_create_frame(frame_bytes.as_bytes()) {
             Ok(m) => m,
             Err(err_val) => {
@@ -699,7 +740,12 @@ async fn run_responses_ws_session(
             }
         }
 
-        if !large.admit(frame_len.saturating_add(replay.expanded_size_hint(&body_map, kind))) {
+        let ceiling =
+            crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, max_body_bytes);
+        let estimate = frame_len
+            .saturating_add(replay.expanded_size_hint(&body_map, kind))
+            .min(ceiling);
+        if !large.admit(estimate, "ws_replay").await {
             if matches!(large_busy(&mut socket).await, WsIngressAction::Closed) {
                 return;
             }
@@ -789,32 +835,12 @@ async fn run_responses_ws_session(
             }
             continue;
         }
-        let normalized_bytes = match serde_json::to_vec(&body_map) {
-            Ok(b) => b,
-            Err(e) => {
-                let err_frame = ws_error_frame(
-                    400,
-                    "invalid_request_error",
-                    "invalid_request",
-                    e.to_string(),
-                    None,
-                    None,
-                    None,
-                );
-                if socket
-                    .send(WsMessage::Text(err_frame.into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                continue;
-            }
-        };
-
         let limit =
             crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, max_body_bytes);
-        if normalized_bytes.len() > limit {
+        // A JSON map of Values has no fallible fields. The only possible
+        // write error is the expanded size limit, checked before each write.
+        let Ok(normalized_bytes) = super::ws_codec::serialize_limited(&body_map, limit, estimate)
+        else {
             let frame = ws_error_frame(
                 413,
                 "invalid_request_error",
@@ -828,8 +854,8 @@ async fn run_responses_ws_session(
                 return;
             }
             continue;
-        }
-        if !large.admit(normalized_bytes.len()) {
+        };
+        if !large.admit(normalized_bytes.len(), "ws_normalized").await {
             if matches!(large_busy(&mut socket).await, WsIngressAction::Closed) {
                 return;
             }
@@ -1002,7 +1028,8 @@ async fn run_responses_ws_session(
             );
         }
         let ingress = gateway_upstream::UnifiedIngress::from(u_ctx)
-            .with_siwc_turn(&siwc_connection, replacement);
+            .with_siwc_turn(&siwc_connection, replacement)
+            .with_media_budget(large.media_budget());
         let mut exec_fut = Box::pin(dp.failover.execute_unified_with_replay(
             ingress,
             None,
@@ -1016,7 +1043,7 @@ async fn run_responses_ws_session(
         let exec_outcome = loop {
             tokio::select! {
                 biased;
-                maybe_in = socket.recv() => {
+                maybe_in = socket.next() => {
                     match handle_ws_incoming_message(
                         &mut socket,
                         &dp,
@@ -1064,6 +1091,7 @@ async fn run_responses_ws_session(
 
         match exec_res {
             Ok(UnifiedExecutionOutcome::Stream(mut stream_resp)) => {
+                large.committed();
                 let mut line_buf = Vec::new();
                 let mut observer = WsTurnObserver::default();
                 let mut stream_closed = false;
@@ -1077,7 +1105,7 @@ async fn run_responses_ws_session(
                 loop {
                     tokio::select! {
                         biased;
-                        maybe_in = socket.recv() => {
+                        maybe_in = socket.next() => {
                             let active_id = observer.response_id.clone();
                             match handle_ws_incoming_message(
                                 &mut socket,
@@ -1215,6 +1243,16 @@ async fn run_responses_ws_session(
                     .is_err()
                 {
                     break;
+                }
+            }
+            Err(GatewayError::Blocked {
+                http_status: 503,
+                code,
+                ..
+            }) if code == large_body::BUSY => {
+                drop(conc_permit);
+                if matches!(large_busy(&mut socket).await, WsIngressAction::Closed) {
+                    return;
                 }
             }
             Err(GatewayError::Schedule(sched_err)) => {

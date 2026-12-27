@@ -181,16 +181,24 @@ fn take_live(key: PoolKey, binding: Binding, wanted: Option<&str>) -> Result<Opt
 #[derive(Default, Clone)]
 struct Prefix {
     hash: Sha256,
+    uncertain: bool,
     len: usize,
 }
 impl Prefix {
     fn push(&mut self, v: &Value) {
-        self.hash.update(v.to_string());
+        // Preserve the exact compact JSON representation without allocating
+        // a second copy of each base64 image or tool result.
+        if serde_json::to_writer(&mut self.hash, v).is_err() {
+            self.uncertain = true;
+        }
         self.hash.update(b"\n");
         self.len += 1;
     }
     fn matches(&self, other: &Self) -> bool {
-        self.len == other.len && self.hash.clone().finalize() == other.hash.clone().finalize()
+        !self.uncertain
+            && !other.uncertain
+            && self.len == other.len
+            && self.hash.clone().finalize() == other.hash.clone().finalize()
     }
 }
 fn previous_missing() -> GatewayError {
@@ -719,8 +727,127 @@ fn http_body(res: reqwest::Response, idle: Duration, mapping: Mapping) -> CodexB
     CodexBodyStream::Channel(rx)
 }
 
+const CHUNK: usize = 32 * 1024;
+
+/// A single UTF-8 message. Continuations may cut through a codepoint. The
+/// client codec masks each frame and its retained send buffer stays bounded.
+async fn send_create<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    wire: Bytes,
+) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    for start in (0..wire.len()).step_by(CHUNK) {
+        let end = (start + CHUNK).min(wire.len());
+        let op = if start == 0 {
+            Data::Text
+        } else {
+            Data::Continue
+        };
+        socket
+            .feed(Message::Frame(Frame::message(
+                wire.slice(start..end),
+                OpCode::Data(op),
+                end == wire.len(),
+            )))
+            .await?;
+    }
+    socket.flush().await
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TurnDiagnostics(std::sync::Arc<std::sync::OnceLock<Value>>);
+
+impl TurnDiagnostics {
+    pub(crate) fn detail(&self) -> Option<&Value> {
+        self.0.get()
+    }
+    fn record(
+        &self,
+        stage: &'static str,
+        reason: &'static str,
+        started: Instant,
+        event_seen: bool,
+        close: Option<u16>,
+    ) -> GatewayError {
+        let _ = self.0.set(json!({"stage":stage,"reason":reason,"elapsed_ms":started.elapsed().as_millis() as u64,"business_event":event_seen,"close_code":close}));
+        unknown()
+    }
+}
+
+// Hash completed output items in their original wire form, before tool aliases
+// are restored. An out-of-order or ambiguous history cannot authorize omission.
+struct OutputHistory {
+    streamed: Prefix,
+    count: usize,
+    ordered: bool,
+}
+impl OutputHistory {
+    fn new(base: &Prefix) -> Self {
+        Self {
+            streamed: base.clone(),
+            count: 0,
+            ordered: true,
+        }
+    }
+    fn observe(&mut self, event: &Value) {
+        if let Some(item) = event.get("item").filter(|item| item.is_object()) {
+            self.ordered &= event["output_index"]
+                .as_u64()
+                .is_none_or(|i| i == self.count as u64);
+            self.count += 1;
+            self.streamed.push(item);
+        } else {
+            self.ordered = false;
+        }
+    }
+    fn finish(self, mut base: Prefix, event: &Value) -> Prefix {
+        let items = event["response"]["output"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if items.len() >= self.count && !items.is_empty() {
+            for item in items {
+                base.push(item)
+            }
+            base
+        } else {
+            let mut result = self.streamed;
+            result.uncertain |= !self.ordered;
+            result
+        }
+    }
+}
+
+fn normalize_terminal(event: &mut Value) {
+    if !matches!(
+        event["type"].as_str(),
+        Some("response.done" | "response.completed")
+    ) {
+        return;
+    }
+    let response = &event["response"];
+    let kind = if response["status"] == "failed" || !response["error"].is_null() {
+        "response.failed"
+    } else if matches!(
+        response["status"].as_str(),
+        Some("incomplete" | "cancelled" | "canceled")
+    ) || !response["incomplete_details"].is_null()
+    {
+        "response.incomplete"
+    } else {
+        "response.completed"
+    };
+    if event["type"] != kind {
+        event["type"] = json!(kind);
+    }
+}
+
 fn prepare_for_grant(
     env: &mut CodexKernelEnvelope,
+    retain_body: bool,
     record: &Value,
     expected: Option<&crate::codex_uds::PersistentProfile>,
     forced_tier: Option<&mut crate::unified::key_speed::Tier>,
@@ -734,7 +861,10 @@ fn prepare_for_grant(
         tier.apply_to(env, row.as_ref());
     }
     let mut body = prepare(
-        serde_json::to_value(&env.body).map_err(|_| unsupported())?,
+        match env.body.raw_passthrough.as_mut().filter(|_| !retain_body) {
+            Some(raw) => Value::Object(std::mem::take(raw)),
+            None => serde_json::to_value(&env.body).map_err(|_| unsupported())?,
+        },
         env.session.session_id.as_deref(),
     )?;
     if let Some(id) = &env.session.previous_response_id
@@ -789,6 +919,8 @@ pub(crate) async fn dispatch(
     first: Duration,
     idle: Duration,
     cancel: CancelToken,
+    retain_body: bool,
+    diagnostics: TurnDiagnostics,
 ) -> Result<CodexUpstreamResponse> {
     if !vm.proxy_ready || !vm.schedulable || matches!(vm.status.as_str(), "disabled" | "stopped") {
         return Err(network());
@@ -799,7 +931,7 @@ pub(crate) async fn dispatch(
     if record["enabled"] != true {
         return Err(error(409, "siwc_mode_changed"));
     }
-    let mut body = prepare_for_grant(env, &record, expected, forced_tier)?;
+    let mut body = prepare_for_grant(env, retain_body, &record, expected, forced_tier)?;
     let model = body["model"].as_str().ok_or_else(unsupported)?;
     let auth_key: [u8; 32] = Sha256::digest(
         json!([
@@ -904,6 +1036,7 @@ pub(crate) async fn dispatch(
         }
         None => None,
     };
+    let started = Instant::now();
     if live.is_none() && socket.is_none() {
         // Only a failed upgrade can fall back. Never repeat a submitted turn.
         inline_history(&mut body);
@@ -912,8 +1045,8 @@ pub(crate) async fn dispatch(
             .json(&body);
         let res = tokio::time::timeout(first, req.send())
             .await
-            .map_err(|_| unknown())?
-            .map_err(|_| unknown())?;
+            .map_err(|_| diagnostics.record("http_send", "timeout", started, false, None))?
+            .map_err(|_| diagnostics.record("http_send", "transport", started, false, None))?;
         let status = res.status();
         if status == 401 {
             let _ = slot.update(&record, &json!({"access_rejected":true}));
@@ -926,7 +1059,7 @@ pub(crate) async fn dispatch(
             body: http_body(res, idle, mapping),
         });
     }
-    let (mut history, omitted) = frame(&mut body, live.as_ref(), turn)?;
+    let (history, omitted) = frame(&mut body, live.as_ref(), turn)?;
     let mode = if omitted.is_some() {
         "verified_prefix"
     } else if has_parent {
@@ -941,12 +1074,14 @@ pub(crate) async fn dispatch(
         "SIWC dispatch"
     );
     let mut ws = cached.or(socket).ok_or_else(network)?;
-    let wire = Message::text(body.to_string());
+    let wire = Bytes::from(serde_json::to_vec(&body).map_err(|_| unsupported())?);
     let mut recovery = omitted.map(|prefix| (body, prefix));
-    tokio::time::timeout(first, ws.send(wire))
-        .await
-        .map_err(|_| unknown())?
-        .map_err(|_| unknown())?;
+    tokio::select! {
+        _=cancel.cancelled()=>return Err(error(499,"request_cancelled")),
+        written=tokio::time::timeout(first, send_create(&mut ws,wire))=>written
+            .map_err(|_| diagnostics.record("send","timeout",started,false,None))?
+            .map_err(|_| diagnostics.record("send","transport",started,false,None))?,
+    }
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     // Keep ownership through park(), including a late completion racing
     // downstream disconnect. The idle reader itself must not hold this guard.
@@ -955,7 +1090,9 @@ pub(crate) async fn dispatch(
         let _connection = connection;
         let mut timeout = first;
         let mut last_event = Instant::now();
-        loop {
+        let mut output = OutputHistory::new(&history);
+        let mut business = false;
+        let (stage, reason, close) = loop {
             let item = tokio::select! {
                 _=tx.closed()=>return,
                 _=cancel.cancelled()=>{let _=tokio::time::timeout(Duration::from_secs(1),ws.send(Message::text(r#"{"type":"response.cancel"}"#))).await;return},
@@ -966,15 +1103,39 @@ pub(crate) async fn dispatch(
                 Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
                     let budget = idle.saturating_mul(2).saturating_sub(last_event.elapsed());
                     if budget.is_zero() {
-                        break;
+                        break ("read", "control_only", None);
                     }
                     timeout = idle.min(budget);
                     continue;
                 }
-                _ => break,
+                Ok(Some(Ok(Message::Close(frame)))) => {
+                    break ("read", "close", frame.map(|f| u16::from(f.code)));
+                }
+                Ok(Some(Ok(Message::Binary(_)))) => break ("read", "unexpected_binary", None),
+                Ok(Some(Ok(_))) => break ("read", "unexpected_frame", None),
+                Ok(Some(Err(_))) => break ("read", "transport", None),
+                Ok(None) => break ("read", "eof", None),
+                Err(_) => {
+                    break (
+                        "read",
+                        if business {
+                            "idle_timeout"
+                        } else {
+                            "first_timeout"
+                        },
+                        None,
+                    );
+                }
             };
+            if text.trim().is_empty() {
+                timeout = idle.min(idle.saturating_mul(2).saturating_sub(last_event.elapsed()));
+                if timeout.is_zero() {
+                    break ("read", "control_only", None);
+                }
+                continue;
+            }
             let Ok(mut event) = serde_json::from_str::<Value>(&text) else {
-                break;
+                break ("decode", "invalid_json", None);
             };
             if recovery.is_some()
                 && let Some(full) = recover_rejected(&event, &mut recovery)
@@ -993,20 +1154,35 @@ pub(crate) async fn dispatch(
                     reason = "explicit_parent_rejection",
                     "SIWC full history retry"
                 );
-                let wire = Message::text(full.to_string());
+                let Ok(wire) = serde_json::to_vec(&full) else {
+                    break ("recover", "encode", None);
+                };
+                drop(full);
                 if cancel.is_cancelled() || tx.is_closed() {
                     return;
                 }
-                if !matches!(tokio::time::timeout(first, ws.send(wire)).await, Ok(Ok(()))) {
-                    break;
+                match tokio::select! {
+                    _=cancel.cancelled()=>return,
+                    _=tx.closed()=>return,
+                    result=tokio::time::timeout(first, send_create(&mut ws,wire.into()))=>result,
+                } {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break ("recover", "transport", None),
+                    Err(_) => break ("recover", "timeout", None),
                 }
+                last_event = Instant::now();
+                timeout = first;
                 continue;
             }
-            if event["type"] == "response.completed" {
-                for item in event["response"]["output"].as_array().into_iter().flatten() {
-                    history.push(item)
-                }
+            normalize_terminal(&mut event);
+            let control = is_control(&event);
+            if event["type"] == "response.output_item.done" {
+                output.observe(&event);
             }
+            let completed = (event["type"] == "response.completed").then(|| {
+                std::mem::replace(&mut output, OutputHistory::new(&history))
+                    .finish(history.clone(), &event)
+            });
             mapping.restore(&mut event);
             let kind = event["type"].as_str().unwrap_or_default();
             if matches!(kind, "response.failed" | "error") {
@@ -1027,10 +1203,10 @@ pub(crate) async fn dispatch(
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                 || kind.is_empty()
             {
-                break;
+                break ("decode", "invalid_event_type", None);
             }
             let sse = Bytes::from(format!("event: {kind}\ndata: {}\n\n", event));
-            if kind == "response.completed" {
+            if let Some(history) = completed {
                 let Some(id) = event["response"]["id"].as_str().filter(|s| !s.is_empty()) else {
                     let _ = tx.send(Ok(sse)).await;
                     return;
@@ -1044,9 +1220,23 @@ pub(crate) async fn dispatch(
             {
                 return;
             }
-            timeout = idle;
-            last_event = Instant::now();
-        }
+            if !control {
+                business = true;
+                last_event = Instant::now();
+            }
+            timeout = idle.min(idle.saturating_mul(2).saturating_sub(last_event.elapsed()));
+            if timeout.is_zero() {
+                break ("read", "control_only", None);
+            }
+        };
+        diagnostics.record(stage, reason, started, business, close);
+        tracing::warn!(
+            stage,
+            reason,
+            business,
+            close,
+            "SIWC stream ended without a terminal event"
+        );
         let _=tx.send(Ok(Bytes::from_static(b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"siwc_response_outcome_unknown\",\"message\":\"The upstream stream ended before a final response.\"}}}\n\n"))).await;
     });
     let mut headers = HeaderMap::new();
@@ -1080,10 +1270,10 @@ mod tests {
             "id":"gpt-6.3-astra","visible":true,"catalog":{"supported_in_api":true,
                 "service_tiers":[{"id":"priority"}]}}]});
         let mut tier = Tier::Fast;
-        let fresh = prepare_for_grant(&mut env, &grant, None, Some(&mut tier)).unwrap();
+        let fresh = prepare_for_grant(&mut env, true, &grant, None, Some(&mut tier)).unwrap();
         assert_eq!(fresh["service_tier"], "priority");
         grant["models_fetched_at"] = json!(now() - 600_000);
-        let sent = prepare_for_grant(&mut env, &grant, None, Some(&mut tier)).unwrap();
+        let sent = prepare_for_grant(&mut env, true, &grant, None, Some(&mut tier)).unwrap();
         assert_eq!(tier, Tier::Standard);
         assert!(sent.get("service_tier").is_none());
         assert_eq!(sent["previous_response_id"], "resp_parent");
@@ -1093,11 +1283,11 @@ mod tests {
         // Without key override the caller's explicit choice must still be checked.
         grant["models"][0]["catalog"]["service_tiers"] = json!([]);
         env.set_service_tier(Some("priority"));
-        assert!(matches!(prepare_for_grant(&mut env,&grant,None,None),
+        assert!(matches!(prepare_for_grant(&mut env,true,&grant,None,None),
             Err(GatewayError::Blocked {code, ..}) if code=="siwc_speed_unavailable"));
         grant["models"] = json!([]);
         assert!(
-            matches!(prepare_for_grant(&mut env,&grant,None,Some(&mut tier)),
+            matches!(prepare_for_grant(&mut env,true,&grant,None,Some(&mut tier)),
             Err(GatewayError::Blocked {code, ..}) if code=="siwc_model_unavailable")
         );
     }
@@ -1340,5 +1530,73 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
         assert!(take_live(key, binding, None).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn chunked_create_is_one_masked_text_message_even_across_utf8_boundaries() {
+        use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+        let (a, b) = tokio::io::duplex(8192);
+        let mut sender = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let config = WebSocketConfig::default().max_frame_size(Some(CHUNK));
+        let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, Some(config)).await;
+        for size in [1, CHUNK - 1, CHUNK, CHUNK * 7] {
+            let text = format!("{}测试", "x".repeat(size));
+            let (sent, received) = tokio::join!(
+                send_create(&mut sender, Bytes::from(text.clone())),
+                peer.next()
+            );
+            sent.unwrap();
+            assert_eq!(received.unwrap().unwrap(), Message::text(text));
+        }
+    }
+
+    #[test]
+    fn done_terminal_retains_usage_and_builds_only_verified_prefixes() {
+        let item = json!({"type":"function_call","call_id":"f","arguments":"{}","name":"read"});
+        let mut full = Prefix::default();
+        full.push(&item);
+        let mut expected = Sha256::new();
+        expected.update(item.to_string());
+        expected.update(b"\n");
+        assert_eq!(expected.finalize(), full.hash.clone().finalize());
+        for (status, kind) in [
+            ("completed", "response.completed"),
+            ("failed", "response.failed"),
+            ("incomplete", "response.incomplete"),
+            ("cancelled", "response.incomplete"),
+        ] {
+            let mut end = json!({"type":"response.done","response":{"status":status,"id":"r","output":[],"usage":{"input_tokens":42}}});
+            normalize_terminal(&mut end);
+            assert_eq!(end["type"], kind);
+            assert_eq!(end["response"]["usage"]["input_tokens"], 42);
+            for (index, ok) in [(0, true), (2, false)] {
+                let mut stream = OutputHistory::new(&Prefix::default());
+                stream.observe(&json!({"output_index":index,"item":item}));
+                assert_eq!(stream.finish(Prefix::default(), &end).matches(&full), ok);
+            }
+        }
+        let mut end = json!({"type":"response.completed","response":{"error":{"code":"failure"}}});
+        normalize_terminal(&mut end);
+        assert_eq!(end["type"], "response.failed");
+        let mut stream = OutputHistory::new(&Prefix::default());
+        stream.observe(&json!({"output_index":0,"item":item}));
+        assert!(
+            stream
+                .finish(Prefix::default(), &json!({"response":{"output":[item]}}))
+                .matches(&full)
+        );
+    }
+
+    #[test]
+    fn unknown_outcome_records_only_first_safe_transport_diagnostic() {
+        let diag = TurnDiagnostics::default();
+        let observer = diag.clone();
+        let _ = diag.record("read", "close", Instant::now(), true, Some(1001));
+        let _ = diag.record("read", "eof", Instant::now(), true, None);
+        let v = observer.detail().unwrap();
+        assert_eq!(v["reason"], "close");
+        assert_eq!(v["close_code"], 1001);
+        assert!(v["business_event"].as_bool().unwrap());
+        assert_eq!(v.as_object().unwrap().len(), 5);
     }
 }

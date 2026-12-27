@@ -19,8 +19,8 @@ use super::{
     continuation_binding_matches_inbound, derive_scoped_gemini_conversation_id_with_reset,
     gemini_attempt_is_zero_mode, has_compact_header, is_codex_compaction_request,
     is_compact_flat_request, is_google_ai_plan_model, isolate_trailing_branch_tool_call_ids,
-    lookup_session_last_message_id, materialize_remote_image_sources, populate_acp_extra_fields,
-    quota_reads, request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
+    lookup_session_last_message_id, populate_acp_extra_fields, quota_reads,
+    request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
     resolve_gemini_target_channel_plan, resolve_legacy_allowed_node_keys_for_request,
     resolve_slot_prompt_flags, resolve_stable_outbound_epoch_generation,
     restore_gemini_idless_continuation_call_ids, run_sanitizer_with_prefix_cache,
@@ -939,6 +939,7 @@ impl FailoverRunner {
         headers: &HeaderMap,
         previous_metadata: Option<&super::session_stores::ResponseMetadata>,
         materialize_images_cfg: bool,
+        media_budget: Option<&crate::media_materialize::MediaBudget>,
         deadline: Instant,
         eff_deadline_ms: u64,
         translation_scope: crate::prompt_translation::PromptTranslationScope<'_>,
@@ -1005,7 +1006,12 @@ impl FailoverRunner {
             };
             match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                materialize_remote_image_sources(&mut parsed, &http_client, &mat_opts),
+                crate::media_materialize::materialize_budgeted(
+                    &mut parsed,
+                    &http_client,
+                    &mat_opts,
+                    media_budget,
+                ),
             )
             .await
             {

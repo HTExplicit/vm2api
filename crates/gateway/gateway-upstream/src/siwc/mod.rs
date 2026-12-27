@@ -7,7 +7,7 @@ mod journal;
 mod responses;
 pub use bind::{cancel, finish, start};
 pub use responses::WsConnection;
-pub(crate) use responses::{WsTurn, dispatch};
+pub(crate) use responses::{TurnDiagnostics, WsTurn, dispatch};
 
 use crate::error::GatewayError;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};

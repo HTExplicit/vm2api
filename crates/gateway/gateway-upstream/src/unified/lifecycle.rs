@@ -378,6 +378,7 @@ pub struct UnifiedIngress {
     ctx: UnifiedRequestContext,
     parsed: Option<Result<Arc<ParsedInbound>, super::WireError>>,
     pub(super) siwc_turn: Option<crate::siwc::WsTurn>,
+    pub(super) media_budget: Option<Box<crate::media_materialize::MediaBudget>>,
 }
 
 impl From<UnifiedRequestContext> for UnifiedIngress {
@@ -386,11 +387,20 @@ impl From<UnifiedRequestContext> for UnifiedIngress {
             ctx,
             parsed: None,
             siwc_turn: None,
+            media_budget: None,
         }
     }
 }
 
 impl UnifiedIngress {
+    pub fn with_media_budget(
+        mut self,
+        check: impl Fn(usize) -> Result<(), crate::error::GatewayError> + Send + Sync + 'static,
+    ) -> Self {
+        self.media_budget = Some(Box::new(check));
+        self
+    }
+
     /// Only the downstream WebSocket handler can supply this connection identity.
     pub fn with_siwc_connection(self, connection: &Arc<crate::siwc::WsConnection>) -> Self {
         self.with_siwc_turn(connection, false)

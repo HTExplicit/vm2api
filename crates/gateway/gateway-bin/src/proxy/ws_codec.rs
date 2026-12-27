@@ -563,17 +563,17 @@ pub(crate) fn normalize_ws_responses_input(
 // Large tool results can exceed the WS cache budget long before the upstream
 // context limit. Keep a complete, bounded local copy when it compresses well.
 const MAX_SIWC_REPLAY_INPUT: usize = 256 * 1024 * 1024;
-// Only the newest oversized snapshot survives eviction. Cap spillover across
-// all connections, including old and new copies during replacement.
+// Only the newest oversized snapshot survives eviction. The shared history
+// budget covers both plain and compressed entries, including replacement overlap.
 const MAX_PACKED_SNAPSHOT: usize = 192 * 1024 * 1024;
-static EXTRA_REPLAY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(384 * 1024);
+use super::large_body::History;
 
 #[derive(Debug)]
 struct PackedInput {
     bytes: Box<[u8]>,
     expanded: usize,
     items: usize,
-    _extra: Option<tokio::sync::SemaphorePermit<'static>>,
+    _budget: History,
 }
 
 #[derive(Clone, Debug)]
@@ -582,9 +582,45 @@ enum ReplayInput {
     Packed(std::sync::Arc<PackedInput>),
 }
 
+struct PackedWriter {
+    bytes: Vec<u8>,
+    fixed: usize,
+    reservation: History,
+}
+impl std::io::Write for PackedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.bytes.len().saturating_add(buf.len());
+        if next > self.bytes.capacity() {
+            let cap = next.next_multiple_of(64 * 1024);
+            if !self.reservation.reserve(self.fixed.saturating_add(cap)) {
+                return Err(std::io::Error::other("snapshot budget"));
+            }
+            self.bytes.reserve_exact(cap - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Limited<W> {
     inner: W,
     remaining: usize,
+}
+
+pub(super) fn serialize_limited(
+    body: &serde_json::Map<String, serde_json::Value>,
+    limit: usize,
+    estimate: usize,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut out = Limited {
+        inner: Vec::with_capacity(estimate.min(limit)),
+        remaining: limit,
+    };
+    serde_json::to_writer(&mut out, body)?;
+    Ok(out.inner)
 }
 
 impl<W: std::io::Write> std::io::Write for Limited<W> {
@@ -612,7 +648,7 @@ impl ReplayInput {
             return None;
         }
         let ceiling = if budget == RESPONSES_WS_REPLAY_MAX_BYTES {
-            MAX_PACKED_SNAPSHOT.min(budget + EXTRA_REPLAY.available_permits() * 1024)
+            MAX_PACKED_SNAPSHOT
         } else {
             budget
         };
@@ -621,7 +657,11 @@ impl ReplayInput {
         // every turn or every decompression.
         let encoder = zstd::stream::write::Encoder::new(
             Limited {
-                inner: Vec::new(),
+                inner: PackedWriter {
+                    bytes: Vec::new(),
+                    fixed,
+                    reservation: History::new(),
+                },
                 remaining: limit,
             },
             1,
@@ -634,19 +674,13 @@ impl ReplayInput {
         serde_json::to_writer(&mut writer, input).ok()?;
         let expanded = MAX_SIWC_REPLAY_INPUT - writer.remaining;
         let compressed = writer.inner.into_inner().ok()?.finish().ok()?.inner;
-        let extra = (compressed.len() + fixed)
-            .saturating_sub(budget)
-            .div_ceil(1024);
-        let permit = if extra > 0 {
-            Some(EXTRA_REPLAY.try_acquire_many(extra.try_into().ok()?).ok()?)
-        } else {
-            None
-        };
+        let bytes = compressed.bytes.into_boxed_slice();
+        compressed.reservation.shrink(bytes.len() + fixed);
         Some(std::sync::Arc::new(PackedInput {
-            bytes: compressed.into_boxed_slice(),
+            bytes,
             expanded,
             items,
-            _extra: permit,
+            _budget: compressed.reservation,
         }))
     }
 
@@ -669,6 +703,7 @@ impl ReplayInput {
 pub(crate) struct WsReplaySnapshot {
     pub(crate) metadata: gateway_upstream::ResponseMetadata,
     input: ReplayInput,
+    _plain: Option<History>,
     pub(crate) output: Vec<serde_json::Value>,
     pub(crate) session_fields: Option<serde_json::Map<String, serde_json::Value>>,
     pub(crate) request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1097,6 +1132,15 @@ impl WsConnectionReplay {
         if kind == WsTurnKind::LocalCompaction {
             return 0;
         }
+        if !body.contains_key("previous_response_id")
+            && (kind == WsTurnKind::Warmup
+                || body
+                    .get("input")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|items| ws_input_contains_prior_assistant_turn(items)))
+        {
+            return 0;
+        }
         let snap = match body.get("previous_response_id") {
             Some(v) => v.as_str().and_then(|id| self.resolve_explicit(id).ok()),
             None => self.latest(),
@@ -1104,8 +1148,11 @@ impl WsConnectionReplay {
         match snap {
             Some(WsReplaySnapshot {
                 input: ReplayInput::Packed(p),
+                bytes,
                 ..
-            }) => p.expanded,
+            }) => p
+                .expanded
+                .saturating_add(bytes.saturating_sub(p.bytes.len())),
             Some(snap) => snap.bytes,
             None => 0,
         }
@@ -1214,8 +1261,19 @@ impl WsConnectionReplay {
                 "SIWC replay"
             );
         }
+        let plain = if matches!(input, ReplayInput::Plain(_)) {
+            let budget = History::new();
+            if !budget.reserve(entry_bytes) {
+                self.remember_global(id, metadata, session_fields, request_defaults, &output);
+                return;
+            }
+            Some(budget)
+        } else {
+            None
+        };
         let snap = WsReplaySnapshot {
             metadata,
+            _plain: plain,
             input,
             output,
             session_fields,
@@ -1401,12 +1459,14 @@ impl WsConnectionReplay {
                     restore_defaults(body, last_snap.request_defaults.as_ref(), true);
                     return Ok(last_snap.ws_chain_session_id.clone());
                 }
+                if ws_input_contains_prior_assistant_turn(&incoming_input) {
+                    return Ok(None);
+                }
                 let prev_input = last_snap.input.items()?;
-                let already_full = (!prev_input.is_empty()
+                let already_full = !prev_input.is_empty()
                     && incoming_input.len()
                         >= prev_input.len().saturating_add(last_snap.output.len())
-                    && incoming_input.starts_with(&prev_input))
-                    || ws_input_contains_prior_assistant_turn(&incoming_input);
+                    && incoming_input.starts_with(&prev_input);
                 if !already_full {
                     authorize(&last_snap.metadata)?;
                     let chain_sid = last_snap.ws_chain_session_id.clone();
@@ -1485,12 +1545,24 @@ fn siwc_packed_history_and_compaction_are_complete_and_bounded() {
         assert_eq!(body["input"], json!([summary, next]));
     }
     assert!(ReplayInput::pack(&original, 4, 0).is_none());
+    let mut full = json!({"input":[{"role":"assistant","content":"already here"},{"role":"user","content":"again"}]});
+    let before = full.clone();
+    assert_eq!(
+        replay.expanded_size_hint(full.as_object().unwrap(), WsTurnKind::Standard),
+        0
+    );
+    replay
+        .apply_to_turn(full.as_object_mut().unwrap(), WsTurnKind::Standard, |_| {
+            panic!("full resend must not read the previous turn")
+        })
+        .unwrap();
+    assert_eq!(full, before);
     assert!(
         ReplayInput::Packed(std::sync::Arc::new(PackedInput {
             bytes: vec![0; 5].into(),
             expanded: 5,
             items: 0,
-            _extra: None
+            _budget: History::new()
         }))
         .items()
         .is_err()
@@ -1572,6 +1644,7 @@ impl WsTurnObserver {
         // Fast path: skip high-frequency text/reasoning delta frames without full DOM parse.
         if !frame.contains("response.created")
             && !frame.contains("response.completed")
+            && !frame.contains("response.done")
             && !frame.contains("response.incomplete")
             && !frame.contains("response.failed")
             && !frame.contains("response.output_item.done")
@@ -1623,7 +1696,7 @@ impl WsTurnObserver {
         {
             if matches!(
                 ty,
-                "response.completed" | "response.incomplete" | "response.failed"
+                "response.completed" | "response.done" | "response.incomplete" | "response.failed"
             ) {
                 self.terminal_output = Some(out.clone());
             } else if !matches!(ty, "response.created" | "response.in_progress") && !out.is_empty()
@@ -1632,7 +1705,7 @@ impl WsTurnObserver {
             }
         }
         match ty {
-            "response.completed" => self.terminal = Some("completed"),
+            "response.completed" | "response.done" => self.terminal = Some("completed"),
             "response.failed" => self.terminal = Some("failed"),
             "response.incomplete" => {
                 self.terminal = Some("incomplete");

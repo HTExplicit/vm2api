@@ -2,6 +2,7 @@ use super::agent_sessions_billing::{
     AgentSessionBillingCtx, AgentSessionExtraBilling, agent_stream_initial_first_chunk_ms,
     build_agent_session_body_stream,
 };
+use super::large_body::LargeBody;
 use super::pool_busy_response;
 use super::{
     GatewayHttpState, IngressIdentity, acquire_key_and_user_conc_or_429,
@@ -9,7 +10,7 @@ use super::{
     extract_device_id, is_model_allowed_by_key, localized_error_response,
     rendered_to_axum_response, resolve_origin_pool_id,
 };
-use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
+use crate::decompress::DecompressError;
 use crate::handover::InflightGuard;
 use axum::body::Body;
 use axum::extract::Request;
@@ -68,40 +69,40 @@ async fn handle_agent_sessions_http_inner(
     let body_limit =
         crate::config::resolve_inbound_body_limit_bytes(&routing.raw, state.max_body_bytes);
     let (mut parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
+    let large = LargeBody::default();
+    let raw_bytes = match large.read(body, body_limit).await {
+        Err(_) if large.busy() => return LargeBody::response(proto),
         Ok(b) => b,
         Err(e) => {
             return body_read_error_response(proto, e, body_limit);
         }
     };
-    let plain_bytes =
-        match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
-            Ok(b) => b,
-            Err(DecompressError::PayloadTooLarge(max_bytes)) => {
-                return localized_error_response(
-                    proto,
-                    413,
-                    "payload_too_large",
-                    format!("decompressed request body exceeds {max_bytes} bytes"),
-                );
-            }
-            Err(DecompressError::UnsupportedEncoding(enc)) => {
-                return localized_error_response(
-                    proto,
-                    415,
-                    "unsupported_content_encoding",
-                    format!("unsupported Content-Encoding `{enc}`"),
-                );
-            }
-            Err(e) => {
-                return localized_error_response(
-                    proto,
-                    400,
-                    "invalid_compressed_body",
-                    e.to_string(),
-                );
-            }
-        };
+    let plain_bytes = match large
+        .decode(&mut parts.headers, raw_bytes, body_limit)
+        .await
+    {
+        Err(_) if large.busy() => return LargeBody::response(proto),
+        Ok(b) => b,
+        Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!("decompressed request body exceeds {max_bytes} bytes"),
+            );
+        }
+        Err(DecompressError::UnsupportedEncoding(enc)) => {
+            return localized_error_response(
+                proto,
+                415,
+                "unsupported_content_encoding",
+                format!("unsupported Content-Encoding `{enc}`"),
+            );
+        }
+        Err(e) => {
+            return localized_error_response(proto, 400, "invalid_compressed_body", e.to_string());
+        }
+    };
 
     // Routing opt-out check (`routing.agent_sessions.enabled === false`).
     if routing

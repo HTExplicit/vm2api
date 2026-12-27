@@ -749,6 +749,7 @@ impl AttemptCooldownScope {
 pub(super) struct AttemptDiagnostics {
     pub(super) raw_output_at: Option<Instant>,
     pub(super) codex_route: Option<crate::codex_uds::CodexRoute>,
+    pub(super) siwc: crate::siwc::TurnDiagnostics,
     pub(super) stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(super) retry_after: Option<u64>,
     pub(super) speed_trace: Option<Value>,
@@ -903,6 +904,11 @@ impl AttemptDiagnostics {
 
     pub(super) fn failure_details(&self, status: u16, code: &str, ty: Option<&str>) -> String {
         let mut details = self.error_details.clone();
+        if let Some(failure) = self.siwc.detail() {
+            let mut failure = failure.clone();
+            failure["output_started"] = Value::Bool(self.raw_output_at.is_some());
+            details.insert("siwc".into(), failure);
+        }
         if self
             .stale
             .as_ref()

@@ -16,6 +16,7 @@ use super::codex_media::{MediaCall, MediaOperation};
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::p2_routes::MediaBilling;
+use crate::proxy::large_body::LargeBody;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
     authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, authenticate_call_control,
@@ -329,7 +330,9 @@ pub async fn handle_openai_completions_http(
     }
     let req_id = resolve_request_id(req.headers());
     let (mut parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, state.max_body_bytes).await {
+    let large = LargeBody::default();
+    let raw_bytes = match large.read(body, state.max_body_bytes).await {
+        Err(_) if large.busy() => return LargeBody::response(WireProtocol::OpenAiChat),
         Ok(b) => b,
         Err(e) => {
             let resp = crate::proxy::body_read_error_response(
@@ -341,11 +344,11 @@ pub async fn handle_openai_completions_http(
                 .await;
         }
     };
-    let plain_bytes = match decompress_request_body_if_encoded(
-        &mut parts.headers,
-        raw_bytes,
-        state.max_body_bytes,
-    ) {
+    let plain_bytes = match large
+        .decode(&mut parts.headers, raw_bytes, state.max_body_bytes)
+        .await
+    {
+        Err(_) if large.busy() => return LargeBody::response(WireProtocol::OpenAiChat),
         Ok(b) => b,
         Err(DecompressError::PayloadTooLarge(max_bytes)) => {
             let resp = localized_error_response(
@@ -1630,7 +1633,11 @@ pub(super) async fn read_bounded_decompressed_body(
     deadline_ms: u64,
 ) -> Result<(http::request::Parts, Bytes), Response> {
     let (mut parts, body) = req.into_parts();
-    let raw = match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, max_bytes)).await {
+    let large = LargeBody::default();
+    let raw = match tokio::time::timeout_at(deadline, large.read(body, max_bytes)).await {
+        Ok(Err(_)) if large.busy() => {
+            return Err(LargeBody::response(WireProtocol::OpenAiResponses));
+        }
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
             return Err(crate::proxy::body_read_error_response(
@@ -1648,7 +1655,8 @@ pub(super) async fn read_bounded_decompressed_body(
             ));
         }
     };
-    let plain = match decompress_request_body_if_encoded(&mut parts.headers, raw, max_bytes) {
+    let plain = match large.decode(&mut parts.headers, raw, max_bytes).await {
+        Err(_) if large.busy() => return Err(LargeBody::response(WireProtocol::OpenAiResponses)),
         Ok(b) => b,
         Err(DecompressError::PayloadTooLarge(limit)) => {
             return Err(localized_error_response(
@@ -1675,7 +1683,7 @@ pub(super) async fn read_bounded_decompressed_body(
             ));
         }
     };
-    Ok((parts, plain))
+    Ok((parts, large.attach(plain)))
 }
 
 fn parse_codex_file_upload_payload(
