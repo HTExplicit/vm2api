@@ -617,10 +617,13 @@ pub(super) async fn record_usage_and_billing_impl(
                     .unwrap_or_else(|| code.clone())
             }),
             error_details_json: attempt_error_code.as_deref().map(|code| {
-                meta.diagnostics.failure_details(
+                // Both raw and decoded streams publish this same first-token
+                // clock on the attempt. Only raw streams populate raw_output_at.
+                meta.diagnostics.failure_details_with_output(
                     200,
                     code,
                     meta.diagnostics.upstream_type.as_deref().or(Some(code)),
+                    meta.first_token_ms.is_some(),
                 )
             }),
             error_code: attempt_error_code,

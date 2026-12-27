@@ -813,6 +813,30 @@ async fn send_create<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     socket.flush().await
 }
 
+// Do not format the underlying error: it can contain a peer-supplied
+// reason, request bytes or a private connection URL.
+fn transport_reason(err: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    match err {
+        Error::Io(err) => match err.kind() {
+            ErrorKind::UnexpectedEof => "eof",
+            ErrorKind::ConnectionReset => "connection_reset",
+            ErrorKind::ConnectionAborted => "connection_aborted",
+            ErrorKind::BrokenPipe => "broken_pipe",
+            ErrorKind::TimedOut => "io_timeout",
+            _ => "io",
+        },
+        Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "no_close_handshake",
+        Error::Protocol(_) => "protocol",
+        Error::Utf8(_) => "invalid_utf8",
+        Error::ConnectionClosed | Error::AlreadyClosed => "closed",
+        Error::Capacity(_) => "capacity",
+        Error::Tls(_) => "tls",
+        _ => "transport",
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TurnDiagnostics(std::sync::Arc<std::sync::OnceLock<Value>>);
 
@@ -820,7 +844,7 @@ impl TurnDiagnostics {
     pub(crate) fn detail(&self) -> Option<&Value> {
         self.0.get()
     }
-    fn record(
+    pub(crate) fn record(
         &self,
         stage: &'static str,
         reason: &'static str,
@@ -1136,7 +1160,7 @@ pub(crate) async fn dispatch(
         _=cancel.cancelled()=>return Err(error(499,"request_cancelled")),
         written=tokio::time::timeout(first, send_create(&mut ws,wire))=>written
             .map_err(|_| diagnostics.record("send","timeout",started,false,None))?
-            .map_err(|_| diagnostics.record("send","transport",started,false,None))?,
+            .map_err(|e| diagnostics.record("send",transport_reason(&e),started,false,None))?,
     }
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     // Keep ownership through park(), including a late completion racing
@@ -1169,7 +1193,7 @@ pub(crate) async fn dispatch(
                 }
                 Ok(Some(Ok(Message::Binary(_)))) => break ("read", "unexpected_binary", None),
                 Ok(Some(Ok(_))) => break ("read", "unexpected_frame", None),
-                Ok(Some(Err(_))) => break ("read", "transport", None),
+                Ok(Some(Err(err))) => break ("read", transport_reason(&err), None),
                 Ok(None) => break ("read", "eof", None),
                 Err(_) => {
                     break (
@@ -1223,7 +1247,7 @@ pub(crate) async fn dispatch(
                     result=tokio::time::timeout(first, send_create(&mut ws,wire.into()))=>result,
                 } {
                     Ok(Ok(())) => {}
-                    Ok(Err(_)) => break ("recover", "transport", None),
+                    Ok(Err(err)) => break ("recover", transport_reason(&err), None),
                     Err(_) => break ("recover", "timeout", None),
                 }
                 last_event = Instant::now();
@@ -1704,5 +1728,32 @@ mod tests {
         assert_eq!(v["close_code"], 1001);
         assert!(v["business_event"].as_bool().unwrap());
         assert_eq!(v.as_object().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn ws_transport_failures_are_distinct_and_never_include_peer_text() {
+        use std::io::{Error as Io, ErrorKind};
+        use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+        for (error, reason) in [
+            (
+                Error::Io(Io::new(ErrorKind::ConnectionReset, "private")),
+                "connection_reset",
+            ),
+            (
+                Error::Io(Io::new(ErrorKind::UnexpectedEof, "private")),
+                "eof",
+            ),
+            (
+                Error::Io(Io::new(ErrorKind::BrokenPipe, "private")),
+                "broken_pipe",
+            ),
+            (
+                Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                "no_close_handshake",
+            ),
+            (Error::Utf8("private".to_owned()), "invalid_utf8"),
+        ] {
+            assert_eq!(transport_reason(&error), reason);
+        }
     }
 }

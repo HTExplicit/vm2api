@@ -903,10 +903,20 @@ impl AttemptDiagnostics {
     }
 
     pub(super) fn failure_details(&self, status: u16, code: &str, ty: Option<&str>) -> String {
+        self.failure_details_with_output(status, code, ty, self.raw_output_at.is_some())
+    }
+
+    pub(super) fn failure_details_with_output(
+        &self,
+        status: u16,
+        code: &str,
+        ty: Option<&str>,
+        output_started: bool,
+    ) -> String {
         let mut details = self.error_details.clone();
         if let Some(failure) = self.siwc.detail() {
             let mut failure = failure.clone();
-            failure["output_started"] = Value::Bool(self.raw_output_at.is_some());
+            failure["output_started"] = Value::Bool(output_started);
             details.insert("siwc".into(), failure);
         }
         if self
@@ -1110,6 +1120,26 @@ fn raw_output(event: Option<&str>, data: &str) -> bool {
                         .is_some_and(|tools| !tools.is_empty())
             })
         }),
+    }
+}
+
+#[test]
+fn siwc_decoded_stream_reports_first_output_independently_of_raw_sse_clock() {
+    let diag = AttemptDiagnostics::default();
+    let _ = diag
+        .siwc
+        .record("read", "connection_reset", Instant::now(), true, None);
+    assert!(diag.raw_output_at.is_none());
+    for first_token_ms in [None, Some(0), Some(1234)] {
+        let json = diag.failure_details_with_output(
+            200,
+            "upstream_stream_error",
+            None,
+            first_token_ms.is_some(),
+        );
+        let details = serde_json::from_str::<Value>(&json).unwrap();
+        assert_eq!(details["siwc"]["output_started"], first_token_ms.is_some());
+        assert_eq!(details["siwc"]["business_event"], true);
     }
 }
 
