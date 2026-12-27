@@ -895,6 +895,7 @@ enum GeminiRefresh {
 #[derive(Clone, Debug, Default)]
 struct GeminiHostCache {
     refresh: GeminiRefresh,
+    deferred_post_mutation: u32,
     inventory: GeminiHostInventory,
     // Only remember whether this host served environments. Socket removal
     // still revokes every grant, and an authoritative empty list clears this.
@@ -1089,6 +1090,7 @@ trait TopologyDataPort: Send + Sync {
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot>;
     fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
+    fn set_gemini_models(&self, _models: HashMap<String, Arc<Vec<String>>>) {}
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
     async fn load_codex_daily_images_used(
         &self,
@@ -1114,6 +1116,10 @@ impl TopologyDataPort for StoreTopologyDataPort {
 
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>) {
         self.store.runtime_view.set_scope_accounts(accounts);
+    }
+
+    fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
+        self.store.runtime_view.set_gemini_models(models);
     }
 
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
@@ -1931,12 +1937,21 @@ impl RustTopologyController {
                 None => (cache.cached_view(), cache.pending_retry()),
             };
             if cache.refresh == GeminiRefresh::Requested {
-                // A newer mutation raced both reads. Its wake will fetch a coherent pair.
-                return Err(PgGatherError {
-                    failed_query: "gemini_host_list",
-                    error: "waiting for post-mutation inventory".into(),
-                    now_u64,
-                });
+                // A newer mutation raced both reads. Defer once for a coherent pair, then
+                // publish the valid fetched view while keeping Requested set so the follow-up
+                // wake still reconciles — prevents continuous mutations from starving callers
+                // with 503 snapshot_unavailable.
+                if resolved.0.is_none() || cache.deferred_post_mutation < 1 {
+                    cache.deferred_post_mutation = cache.deferred_post_mutation.saturating_add(1);
+                    return Err(PgGatherError {
+                        failed_query: "gemini_host_list",
+                        error: "waiting for post-mutation inventory".into(),
+                        now_u64,
+                    });
+                }
+                cache.deferred_post_mutation = 0;
+            } else {
+                cache.deferred_post_mutation = 0;
             }
             let unavailable =
                 resolved.0.is_none() && (resolved.1.is_some() || cache.had_environments);
@@ -2249,8 +2264,37 @@ impl RustTopologyController {
             .set_scope_accounts(slots.chain(envs).collect());
     }
 
+    /// Hand the probed models of every Google account to the model list. While the host cannot be
+    /// read the last answer stays, so the list does not shrink with it.
+    fn publish_gemini_models(&self, gathered: &GatheredTopology) {
+        if gathered.gemini_retry.is_some() {
+            return;
+        }
+        let models = gathered.input.gemini_envs.iter().filter_map(|env| {
+            let id = env.get("id")?.as_str()?;
+            if gathered
+                .input
+                .gemini_prefs
+                .get(id)
+                .and_then(|p| p.get("schedulable"))
+                == Some(&Value::Bool(false))
+            {
+                return None;
+            }
+            let models: Vec<String> = env
+                .get("models")?
+                .as_array()?
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect();
+            (!models.is_empty()).then(|| (format!("gemini_env:{id}"), Arc::new(models)))
+        });
+        self.inner.data_port.set_gemini_models(models.collect());
+    }
+
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> Option<usize> {
         self.publish_scope_accounts(gathered);
+        self.publish_gemini_models(gathered);
         let now_u64 = gathered.input.now_ms as u64;
         if diff {
             let current = self.inner.engine.config_snapshot();
@@ -2272,10 +2316,11 @@ impl RustTopologyController {
             omit_gemini_dynamic: gathered.gemini_retry.is_some(),
             pool: Some(pool_cfg),
         };
-        let proxy_view = (!gathered.proxy_rows.is_empty()).then_some(ProxyView {
+        // A successful empty PG read means the last exit was removed. Query errors abort gather.
+        let proxy_view = ProxyView {
             rows: &gathered.proxy_rows,
             ipv6_enabled: gathered.ipv6_enabled,
-        });
+        };
         let live_sources = self.inner.live_sources.get();
         let foreign_external = live_sources
             .and_then(|ls| (ls.foreign)())
@@ -2384,7 +2429,7 @@ impl RustTopologyController {
         };
         let batch_live = BatchLive {
             ipv6_enabled: gathered.ipv6_enabled,
-            proxy_pool: proxy_view.as_ref(),
+            proxy_pool: Some(&proxy_view),
             ctx: &live_ctx,
             omit_codex_dynamic: true,
             slot_live: &slot_live,
@@ -3408,6 +3453,8 @@ async fn flush_codex_runtime_batch(
     }
 }
 
+const CODEX_PER_SLOT_MAX_CACHED_SLOTS: usize = 2_048;
+
 pub(crate) struct CodexPerSlotRefresher {
     project_root: PathBuf,
     runtime_view: Arc<dyn FleetSnapshotStore>,
@@ -3416,6 +3463,7 @@ pub(crate) struct CodexPerSlotRefresher {
     token_url: String,
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     recent_rotations: DashMap<String, (String, u64)>,
+    refresh_backoff: Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff>,
 }
 
 impl CodexPerSlotRefresher {
@@ -3432,7 +3480,16 @@ impl CodexPerSlotRefresher {
             token_url: CODEX_OAUTH_TOKEN_URL.to_owned(),
             locks: DashMap::new(),
             recent_rotations: DashMap::new(),
+            refresh_backoff: Arc::new(
+                crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff::default(),
+            ),
         }
+    }
+
+    pub(crate) fn refresh_backoff(
+        &self,
+    ) -> Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff> {
+        Arc::clone(&self.refresh_backoff)
     }
 
     pub(crate) fn with_list_cache_invalidator(
@@ -3533,8 +3590,13 @@ impl CodexPerSlotRefresher {
     }
 
     pub(crate) fn slot_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = vm_id.trim();
+        if !self.locks.contains_key(key) && self.locks.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            // Only evict idle per-slot locks (no active holder or waiter outside the map).
+            self.locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         self.locks
-            .entry(vm_id.trim().to_owned())
+            .entry(key.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -3543,8 +3605,30 @@ impl CodexPerSlotRefresher {
         let vm_id = vm_id.trim();
         let access_token = access_token.trim();
         if !vm_id.is_empty() && !access_token.is_empty() {
+            self.refresh_backoff.clear(vm_id);
+            let now = Self::now_ms();
+            if !self.recent_rotations.contains_key(vm_id)
+                && self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS
+            {
+                self.prune_stale_rotations(now);
+            }
             self.recent_rotations
-                .insert(vm_id.to_owned(), (access_token.to_owned(), Self::now_ms()));
+                .insert(vm_id.to_owned(), (access_token.to_owned(), now));
+        }
+    }
+
+    fn prune_stale_rotations(&self, now_ms: u64) {
+        self.recent_rotations
+            .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= CODEX_PER_SLOT_ROTATION_COALESCE_MS);
+        if self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            if let Some(oldest_key) = self
+                .recent_rotations
+                .iter()
+                .min_by_key(|e| e.value().1)
+                .map(|e| e.key().clone())
+            {
+                self.recent_rotations.remove(&oldest_key);
+            }
         }
     }
 
@@ -3623,6 +3707,16 @@ impl CodexPerSlotRefresher {
             };
         }
 
+        if self
+            .refresh_backoff
+            .remaining_ms(vm_id, now_ms as i64)
+            .is_some()
+        {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("refresh_backoff"),
+            };
+        }
+
         // The scheduler snapshot can be absent and does not carry the slot's node binding.
         let vm = vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
             record,
@@ -3697,6 +3791,12 @@ impl CodexPerSlotRefresher {
             Ok(r) => r,
             Err(e) => {
                 warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh request failed");
+                self.refresh_backoff.record_transient_failure(
+                    vm_id,
+                    0,
+                    None,
+                    Self::now_ms() as i64,
+                );
                 return CodexAccessRefreshOutcome::Skipped {
                     reason: CompactString::const_new(if e.is_timeout() {
                         "refresh_timeout"
@@ -3708,6 +3808,12 @@ impl CodexPerSlotRefresher {
         };
 
         let status = resp.status().as_u16();
+        let retry_after_ms = crate::cp_routes::codex_cred_runtime::parse_retry_after_ms(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Self::now_ms() as i64,
+        );
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
@@ -3715,6 +3821,7 @@ impl CodexPerSlotRefresher {
             return stale();
         }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
+            self.refresh_backoff.clear(vm_id);
             let observed_at_ms = Self::now_ms();
             if let Some(ref store) = self.vm2_store {
                 let store = store.clone();
@@ -3736,6 +3843,12 @@ impl CodexPerSlotRefresher {
         }
 
         if status >= 400 {
+            self.refresh_backoff.record_transient_failure(
+                vm_id,
+                status,
+                retry_after_ms,
+                Self::now_ms() as i64,
+            );
             return CodexAccessRefreshOutcome::Skipped {
                 reason: CompactString::from(format!("refresh_http_{status}")),
             };
@@ -4745,13 +4858,15 @@ impl WiredGatewayRuntime {
     /// awaiting clean task exit up to `timeout` before aborting any stragglers.
     pub async fn stop_background_jobs_graceful(&mut self, timeout: Duration) {
         let _ = self.shutdown_tx.send(true);
-        self.vm2_risk_engine.shutdown();
         self.store.close_background_watchers();
 
-        let tasks = std::mem::take(&mut self.bg_tasks);
-        if tasks.is_empty() {
-            return;
-        }
+        let mut tasks = std::mem::take(&mut self.bg_tasks);
+        // Runs next to the other tasks, so a slow write does not use up their time.
+        let risk = Arc::clone(&self.vm2_risk_engine);
+        tasks.push((
+            "jev_usage_writer",
+            tokio::spawn(async move { risk.shutdown_graceful(timeout).await }),
+        ));
         let deadline = tokio::time::Instant::now() + timeout;
         for (name, mut handle) in tasks {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -7447,6 +7562,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn proxy_readiness_follows_the_slot_across_pool_changes() {
+        let tmp = std::env::temp_dir().join(format!("topology-exit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        std::fs::write(
+            tmp.join("vms/vm-test.json"),
+            serde_json::json!({
+                "id":"vm-test", "platform":"codex", "status":"running", "codex":{},
+                "proxy":{"id":"px-local", "host":"local", "scheme":"local"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(vec![], vec![], None)),
+        });
+        let (ctrl, _) = make_test_controller(&tmp, Arc::clone(&port), 20);
+        let local = serde_json::json!({"id":"px-local", "enabled":1, "status":"ok"});
+        let mut ready = Vec::new();
+        for rows in [
+            vec![local.clone()],
+            vec![serde_json::json!({"id":"px-local", "enabled":0, "status":"dead"})],
+            vec![serde_json::json!({"id":"px-other", "enabled":1, "bound_vm_id":"vm-test"})],
+            vec![],
+            vec![local],
+        ] {
+            port.state.lock().proxies_res = Ok(rows);
+            assert!(ctrl.sync_topology("resync_wake").await);
+            let pushed = ctrl.inner.pushed.lock().by_key["codex_vm:vm-test"].clone();
+            let update: NodeTelemetryUpdate = serde_json::from_str(&pushed).unwrap();
+            ready.push(update.proxy_ready.unwrap());
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+        assert_eq!(ready, [true, false, false, false, true]);
     }
 
     #[tokio::test]

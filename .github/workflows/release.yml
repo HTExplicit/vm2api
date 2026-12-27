@@ -55,7 +55,10 @@ jobs:
           cat > release-notes.md <<'NOTES'
           HTExplicit/vm2api 维护版。本次变更与升级说明见下方对应版本的 CHANGELOG.md。
 
-          本轮仅支持 linux/amd64。镜像内的 21 个固定载荷按 deploy/payload.json 和官方 payload-2026.12.26-codex-kernel-0.5.26、payload-2026.12.26-crag-6.0.47 核对，包括原版 CLI、出口程序和已签名 CRAG 归档。另附 build-provenance.json，共 22 个附件。修复 Codex 本地压缩后在同一 WebSocket 上反复拼接旧历史的问题。从 27404 升级无新增数据库迁移，先备份再重建控制面。
+          本轮支持 linux/amd64。按 deploy/payload.json 核验 21 个固定载荷，另附 build-provenance.json，共 22 个附件。
+          合入官方 v2.0.277，更新 Codex 内核至 0.5.28 和 Claude Code 至 2.1.354，保留逐槽代理、SIWC 续接和大请求内存保护。
+          新请求采用修正后的 GPT-6 与生图计费，报表按实扣统计，不追扣历史。普通成功请求默认不再新增会话快照。
+          从维护版 2.0.27407 升级前先备份。控制面会自动执行增量迁移 074 和 075。切换可能中断在途连接。
           控制面镜像：`ghcr.io/htexplicit/vm2api:TAG` 和 `ghcr.io/htexplicit/vm2api:TAG-amd64`。
 
           变更与升级说明：[CHANGELOG.md](https://github.com/HTExplicit/vm2api/blob/TAG/CHANGELOG.md)。许可证与上游归属保留。
@@ -119,6 +122,8 @@ jobs:
             test -x /opt/vm2api/image-bin/kin-gateway
             test -x /opt/vm2api/image-bin/kin-egress
             test -f /opt/vm2api/migrations/073_request_commit_order.sql
+            test -f /opt/vm2api/migrations/074_account_remediation.sql
+            test -f /opt/vm2api/migrations/075_pool_zero_inject_thinking_signature.sql
             /opt/vm2api/image-bin/kin-proxy --version
           '
       - name: install release verification dependencies

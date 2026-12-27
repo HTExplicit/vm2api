@@ -40,7 +40,9 @@ export type SlotId =
   | 'redaction-rules'
   | 'brand-rules'
   | 'waf-rules'
+  | 'foreign-session-pools'
   | 'thinking-signatures'
+  | 'thinking-signature-accounts'
   | 'probe-models'
   | 'cache-models'
   | 'usage-accounts'
@@ -691,6 +693,14 @@ function scheduler(v: VendorId): SettingPage {
 
 /* ---------- 会话 ---------- */
 
+export const FOREIGN_SESSION_PATH =
+  'vendors.anthropic.session.reject_foreign_session'
+export const FOREIGN_SESSION_MODES = [
+  ['off', '关闭'],
+  ['observe', '观察'],
+  ['enforce', '拒绝'],
+] as const
+
 function session(v: VendorId): SettingPage {
   const p = (key: string) => `vendors.${v}.session.${key}`
   const s = (key: string) => `vendors.${v}.scheduler.${key}`
@@ -722,7 +732,7 @@ function session(v: VendorId): SettingPage {
               [false, '剥离'],
             ],
             {
-              read: (raw) => (raw == null ? true : raw),
+              read: (raw) => raw === true,
               say: {
                 true: '正常请求保留历史思考签名。',
                 false: '正常请求剥离历史思考签名。',
@@ -756,6 +766,17 @@ function session(v: VendorId): SettingPage {
               read: (raw) => (Array.isArray(raw) ? raw : []),
               all: '还没有指纹',
               hint: '支持导入 JSON 文件或粘贴文本识别单个指纹块添加；一条对话包含多个签名时会分别随机替换。',
+            }
+          ),
+          X(
+            '生效账号',
+            'anthropic.thinking_signature_pool.account_ids',
+            'thinking-signature-accounts',
+            {
+              needs: 'anthropic.thinking_signature_pool.enabled',
+              read: (raw) => (Array.isArray(raw) ? raw : []),
+              all: '全部账号',
+              hint: '不选时对全部 Anthropic 账号生效；勾选后仅对指定账号执行思考签名随机替换。',
             }
           ),
           S('签名报错时自动修复', s('signature_repair'), {
@@ -840,29 +861,32 @@ function session(v: VendorId): SettingPage {
             }),
         ]),
       a &&
-        G(
-          '外来会话',
-          [
-            C(
-              '不是本平台开始的会话',
-              p('reject_foreign_session'),
-              [
-                ['off', '放行'],
-                ['observe', '只记录'],
-                ['enforce', '拒绝'],
-              ],
-              { hint: '拒绝后，用户需要新建会话。' }
-            ),
-            C('会话记录保留', p('foreign_session_retention_days'), [
+        G('外来会话', [
+          C('全局处理策略', FOREIGN_SESSION_PATH, FOREIGN_SESSION_MODES, {
+            say: {
+              off: '不检查、不登记，保留已有的信任记录。首次开启建议先观察。',
+              observe:
+                '放行并标记未验证的历史。查询失败时也放行，原因会单独记录。',
+              enforce:
+                '未验证的历史会被拒绝（400），用户需新建会话或执行 /clear。查询失败时返回 503，可稍后重试。',
+            },
+          }),
+          C(
+            '信任记录保留时间',
+            p('foreign_session_retention_days'),
+            [
               [7, '7 天'],
               [30, '30 天'],
               [90, '90 天'],
               [180, '180 天'],
               [0, '永久'],
-            ]),
-          ],
-          '自定义分组池优先使用池自身设置。'
-        ),
+            ],
+            {
+              hint: '所有分组池共用。从最近一次成功登记或续聊算起，缩短期限可能让旧会话立即过期。',
+            }
+          ),
+          X('分组池策略', '@foreign-session-pools', 'foreign-session-pools'),
+        ]),
       a &&
         G('实例', [
           N(
@@ -1128,7 +1152,7 @@ const ACCESS_OPENAI: SettingPage = {
       }),
       S('Sound', 'codex.media.sound', {
         ...byCodex,
-        hint: 'Sound 音频生成尚未接入，打开后暂无变化。',
+        hint: '生成和续写音频，只用付费账号，会消耗账号额度。关闭后不能再调用。',
       }),
       mediaPrice(
         '看视频单价',
@@ -1142,7 +1166,12 @@ const ACCESS_OPENAI: SettingPage = {
         'live',
         '每接通一次算一次，与通话时长无关。'
       ),
-      mediaPrice('Sound 生成单价', 'sound_generate', 'sound'),
+      mediaPrice(
+        'Sound 生成单价',
+        'sound_generate',
+        'sound',
+        '每成功一次算一次，与时长无关。查询结果不收费。'
+      ),
       mediaPrice('Sound 续写单价', 'sound_extend', 'sound'),
     ]),
   ],
@@ -1786,7 +1815,7 @@ const SYSTEM: readonly SettingPage[] = [
         [
           N('拒绝和认证事件保留', 'evidence.refusal_retain_days', '天', 1, 365),
           N('会话快照保留', 'evidence.snapshot_retain_days', '天', 1, 30, {
-            hint: '发生过拒绝的会话，快照按上一项的天数保留。',
+            hint: '默认不再新增快照，拒绝或认证事件之前的正常请求也不会留下会话快照。已有快照中，发生过拒绝的会话按上一项的天数保留。',
           }),
           N('总量上限', 'evidence.max_total_mb', 'MiB', 64, 1048576),
         ],

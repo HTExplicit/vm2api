@@ -26,7 +26,7 @@ git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share
 
 ## Codex 组件版本与历史资产
 
-Codex kernel `0.5.26` 是组件版本（对应 `payload-2026.12.26-codex-kernel-0.5.26`），不是应用版本；随完整应用清单、Release 和镜像交付。私有源码不进入公开 git；早期历史 `codex-kernel-v0.1.1` / `codex-kernel-v0.1.2`（见 [0.1.2 构建记录](releases/codex-kernel-v0.1.2.json)）资产保持不变，作为历史可校验记录，不作为完整应用升级替代方案。正常升级使用应用 `v*` Release；不要把只替换 `bin/kin-codex-kernel` 当作完整部署。VM Analytics 的槽内身份采集、开关和出口边界见 [OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
+Codex kernel `0.5.28` 是组件版本（对应 `payload-2026.12.27-codex-kernel-0.5.28`），不是应用版本；随完整应用清单、Release 和镜像交付。私有源码不进入公开 git；早期历史 `codex-kernel-v0.1.1` / `codex-kernel-v0.1.2`（见 [0.1.2 构建记录](releases/codex-kernel-v0.1.2.json)）资产保持不变，作为历史可校验记录，不作为完整应用升级替代方案。正常升级使用应用 `v*` Release；不要把只替换 `bin/kin-codex-kernel` 当作完整部署。VM Analytics 的槽内身份采集、开关和出口边界见 [OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
 
 ## 版本怎么记
 
@@ -53,7 +53,7 @@ git push origin "v$version"
 | 文件 | 角色 |
 |---|---|
 | `kin-kernel` | Claude Code 槽内核（payload，推理必带） |
-| `kin-codex-kernel` | Codex 槽内核（payload，`0.5.26`） |
+| `kin-codex-kernel` | Codex 槽内核（payload，`0.5.28`） |
 | `kin-oauth-auth` | OAuth / Setup Token 换票服务二进制（payload；源码不随部署上传） |
 | `kin-computer` | 槽位计算机身份生成二进制（payload） |
 | `kin-egress` | Rust 出口代理 `kin-proxy`，沿用旧文件名（amd64 走 payload；ARM64 控制面镜像里是源码编的同一份拷贝） |

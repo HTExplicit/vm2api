@@ -372,7 +372,11 @@ impl SchedulerEngine {
         }
 
         before_publish();
-        // Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed success.
+        // Record first-byte commit on the node without resetting `consecutive_failures`,
+        // `node_cooldown_step`, `sink_seq`, or `last_success_at_ms`; full healthy recovery is
+        // deferred until `release(ReleaseOutcome::Ok)` so half-dead nodes that emit a first byte
+        // and then drop mid-stream cannot stay stuck at step 0 forever. A half-open probe still
+        // releases its transient ban here.
         let mut cleared_cooldown = false;
         let stripe = self.health_tracker.lock_codex(&lease_snapshot.node_key);
         let current = self.accept_codex_feedback(&lease_snapshot, None, false);
@@ -400,9 +404,6 @@ impl SchedulerEngine {
         drop(stripe);
         if cleared_cooldown {
             self.try_handoff_for_node(&lease_snapshot.node_key);
-        }
-        if lease_snapshot.is_probe_one {
-            self.clear_pool_probe_timestamp(&lease_snapshot.resolved_pool_id);
         }
         health::mark_provider_healthy(&self.provider_last_healthy, lease_snapshot.provider, now);
 
@@ -898,8 +899,16 @@ impl SchedulerEngine {
                         .raw
                         .credential_health
                         .mode_for_node_type(lease.node_type);
-                    if mode != CredentialHealthMode::Off
-                        && !self.uses_gemini_model_test(&lease.node_key)
+                    if self.uses_gemini_model_test(&lease.node_key) {
+                        // Reset Gemini strike counters without validating an untested account.
+                        let _ = self.health_tracker.observe_inference_success(
+                            lease.node_type,
+                            &lease.node_key,
+                            &snap.raw,
+                            &self.delta_ring,
+                            now,
+                        );
+                    } else if mode != CredentialHealthMode::Off
                         && self
                             .health_tracker
                             .accepts(&lease.node_key, &lease.codex_grant)
@@ -951,8 +960,9 @@ impl SchedulerEngine {
             let node_fault = outcome == ReleaseOutcome::Error
                 && !stale_rotation_401
                 && failure.is_some_and(|f| {
-                    // A slot that is only parked keeps its sticky pins.
+                    // A slot that is only parked or in C-class soft backoff keeps its sticky pins.
                     !health::is_request_scoped_failure(lease.node_type, f)
+                        && !health::is_c_class_soft_backoff_failure(lease.node_type, f)
                         && !health::is_kernel_local_cooldown(lease.node_type, f)
                 });
             let is_post_commit_timeout = lease.committed
@@ -979,6 +989,7 @@ impl SchedulerEngine {
                         // (request faults and cross-node poison requests do not).
                         if matches!(verdict, FailureVerdict::Recorded)
                             && !stale_rotation_401
+                            && !health::is_c_class_soft_backoff_failure(lease.node_type, f)
                             && !health::is_kernel_local_cooldown(lease.node_type, f)
                             && !health::is_request_scoped_failure(lease.node_type, f)
                         {

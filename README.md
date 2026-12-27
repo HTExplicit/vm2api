@@ -43,7 +43,7 @@
 
 ## 本 fork 的发布来源
 
-本仓库为 [HTExplicit/vm2api](https://github.com/HTExplicit/vm2api)，主分支为 `main`，维护版 `v2.0.27401` 基于官方 [v2.0.274](https://github.com/dofastted/vm2api/releases/tag/v2.0.274)（`3739851`），版本与升级说明见[最新 Release](https://github.com/HTExplicit/vm2api/releases/latest)与 [CHANGELOG.md](CHANGELOG.md)。首版 `v1.4.2801` 基于 [dofastted/vm2api 的 1.4.028](https://github.com/dofastted/vm2api/tree/77b72613c90f2eda0f90165d524d7a247b9d1974)，改进健康检查、账单统计和面板升级；`v1.4.2802` 修正 GPT 槽位的升级收尾任务适用范围。后续按上游正式 Release 审阅合入，不自动跟随上游 `main` 部署；同一 028 基线使用 2801、2802 等修订号，合入 029 后从 2901 开始，合入 031 后从 3101 开始，合入 032 后从 3201 开始，合入 036 后从 3601 开始，合入 038 后从 3801 开始，合入 041 后从 4101 开始。
+本仓库为 [HTExplicit/vm2api](https://github.com/HTExplicit/vm2api)，主分支为 `main`，维护版 `v2.0.27701` 基于官方 [v2.0.277](https://github.com/dofastted/vm2api/releases/tag/v2.0.277)（`bf72ab2`），版本与升级说明见[最新 Release](https://github.com/HTExplicit/vm2api/releases/latest)与 [CHANGELOG.md](CHANGELOG.md)。首版 `v1.4.2801` 基于 [dofastted/vm2api 的 1.4.028](https://github.com/dofastted/vm2api/tree/77b72613c90f2eda0f90165d524d7a247b9d1974)，改进健康检查、账单统计和面板升级；`v1.4.2802` 修正 GPT 槽位的升级收尾任务适用范围。后续按上游正式 Release 审阅合入，不自动跟随上游 `main` 部署；同一 028 基线使用 2801、2802 等修订号，合入 029 后从 2901 开始，合入 031 后从 3101 开始，合入 032 后从 3201 开始，合入 036 后从 3601 开始，合入 038 后从 3801 开始，合入 041 后从 4101 开始。
 
 旧 `maint` 分支仅保留已发布版本的安装链接兼容；新开发、PR 和 CI 统一使用 `main`。
 
@@ -51,7 +51,7 @@
 
 控制面镜像默认使用 `ghcr.io/htexplicit/vm2api`，通过 `VM2API_IMAGE` 配置；`VM2API_GITHUB_REPO` 指定发布仓库，Compose 会传入控制面，面板更新默认检查本 fork 的公开 Release。槽位闭源二进制由 `deploy/payload.json` 固定上游来源、版本、大小和 SHA256；`kin-egress` 随官方固定载荷提供，客体系统镜像来源保持原配置。
 
-当前发布 **linux/amd64** 控制面镜像、21 个上游固定载荷和 `build-provenance.json`，共 22 个附件。按官方 `payload-2026.12.26-codex-kernel-0.5.26` 和 `payload-2026.12.26-crag-6.0.47` 核对原版 CLI、槽内核、换票助手、出口程序和已签名 CRAG 标准归档。来源清单记录提交、镜像 digest 和实际附件校验值。发布流程先准备草稿，再构建推送版本镜像并提取、校验、上传附件，核验 GHCR 匿名访问后才移动镜像 `latest` 并公开 Release。若新建包为私有，维护者需设为 Public；匿名访问检查失败时保留草稿，修正包权限后可重跑失败的 `publish` job。当前不提供 ARM64 控制面镜像。
+当前发布 **linux/amd64** 控制面镜像、21 个上游固定载荷和 `build-provenance.json`，共 22 个附件。按官方 `payload-2026.12.27-codex-kernel-0.5.28` 和 `payload-2026.12.26-crag-6.0.47` 核对原版 CLI、槽内核、换票助手、出口程序和已签名 CRAG 标准归档。来源清单记录提交、镜像 digest 和实际附件校验值。发布流程先准备草稿，再构建推送版本镜像并提取、校验、上传附件，核验 GHCR 匿名访问后才移动镜像 `latest` 并公开 Release。若新建包为私有，维护者需设为 Public；匿名访问检查失败时保留草稿，修正包权限后可重跑失败的 `publish` job。当前不提供 ARM64 控制面镜像。
 
 普通 CLI/Codex 集群槽不依赖可选 CRAG 包，cc-node 继续可选。镜像携带原签名 `v6.0.47` standard 工厂包；入口仅在工厂缺失时预装，已有工厂、自定义来源和下载选择保持，预装不选择或激活 CRAG。控制面升级不主动拉取最新 CRAG 或当前应用标签的 CLI，统一收尾按当前模板和已选缓存同步适用槽的差异，并核验服务。运行中的 Claude 槽有载荷差异时可能重启；停止槽不开机，人工调度关闭保持，内核重启不暂停调度。非空且全部为本地 Codex 时跳过 CRAG 与无适用目标 CLI 同步，启动恢复器在控制面替换后补起 Codex 内核。CRAG 下载与应用发布分仓，内核页通过固定载荷标签拉取和明确确认安装；已选下载缓存优先于工厂，同步不构成长期固定已装版本。
 
@@ -423,6 +423,12 @@ After deployment, access:
 - **API Endpoint**: `POST http://<YOUR_IP>:8787/v1/messages`
 
 ---
+
+## VM 账号用量
+
+网关在请求结算时计算一次费用。普通请求由 `PriceCatalog` 按模型、档位、缓存、工具和渠道计价，生图专用密钥按结算快照计价，Codex 媒体和 Sound 按操作配置计价。`usage_logs.total_cost` 是密钥倍率前的基础价，`usage_logs.actual_cost` 是本次实扣美元金额，与密钥额度增量相同。日志、统计和账号汇总按实扣相加，不再套倍率。面板统计按北京时间（`Asia/Shanghai`）切日。取消时已结算的用量照计，未扣费的失败请求不增加金额。手动重算基础价不会改变实扣。
+
+VM 页「总计」按当前账号累计本平台已记录的费用和 token（含缓存）。同一账号迁槽不会清零，日志清理会保留账号汇总，5H／7D 仍按原窗口统计。升级前只保存了基础价的账号汇总保留原值。已删除的明细、以及只记录了槽位而没有账号 ID 的历史用量（包括旧 OpenAI 记录），无法归属到具体账号，不并入总计。
 
 ## 开发验证与 CI
 

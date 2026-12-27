@@ -211,6 +211,7 @@ impl RoutingRuntime {
         self.log.lock().clone()
     }
 
+    #[cfg(test)]
     pub fn clear_apply_log(&self) {
         self.log.lock().clear();
     }
@@ -791,7 +792,7 @@ impl RoutingRuntime {
                 set(&mut nc, "preserve_pruned_tool_results", Value::Bool(v));
             }
             if cpm.contains_key("preserve_thinking_signatures") {
-                let v = not_false(nc.get("preserve_thinking_signatures"));
+                let v = is_true(nc.get("preserve_thinking_signatures"));
                 set(&mut nc, "preserve_thinking_signatures", Value::Bool(v));
             }
             if cpm.contains_key("preserve_thinking_signatures_on_switch") {
@@ -1400,7 +1401,7 @@ fn present_compatibility(compat: Js<'_>) -> Value {
     set(&mut out, "auto_compact_window", wv);
     let p = is_true(out.get("preserve_pruned_tool_results"));
     set(&mut out, "preserve_pruned_tool_results", Value::Bool(p));
-    let preserve_sigs = not_false(out.get("preserve_thinking_signatures"));
+    let preserve_sigs = is_true(out.get("preserve_thinking_signatures"));
     set(
         &mut out,
         "preserve_thinking_signatures",
@@ -1681,32 +1682,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vm_default_computer_os_round_trips_and_rejects_unknown_systems() {
+    async fn vm_default_computer_os_coerces_legacy_reads_and_rejects_non_linux_writes() {
         let path =
             std::env::temp_dir().join(format!("vm2-vm-computer-os-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // Legacy persisted routing.json with macos/win32/auto loads cleanly as "linux".
+        for legacy in ["macos", "darwin", "windows", "win32", "auto"] {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({"vm": {"default_computer_os": legacy}})).unwrap(),
+            )
+            .unwrap();
+            let loaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+            assert_eq!(
+                loaded.view().await["data"]["vm"]["default_computer_os"],
+                "linux",
+                "legacy persisted {legacy} must coerce to linux"
+            );
+        }
         let _ = std::fs::remove_file(&path);
         let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
         assert_eq!(
             rt.view().await["data"]["vm"]["default_computer_os"],
-            "macos"
+            "linux"
         );
-        for (sent, stored) in [
-            ("linux", "linux"),
-            ("win32", "windows"),
-            ("auto", "auto"),
-            ("darwin", "macos"),
-        ] {
-            rt.put(json!({"vm":{"default_computer_os":sent}}))
-                .await
-                .unwrap();
-            let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
-            assert_eq!(
-                reloaded.view().await["data"]["vm"]["default_computer_os"],
-                stored
-            );
-        }
+        rt.put(json!({"vm":{"default_computer_os":"linux"}}))
+            .await
+            .unwrap();
+        let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        assert_eq!(
+            reloaded.view().await["data"]["vm"]["default_computer_os"],
+            "linux"
+        );
         let before = std::fs::read(&path).unwrap();
-        for bad in [json!("freebsd"), json!(""), json!(1)] {
+        for bad in [
+            json!("macos"),
+            json!("darwin"),
+            json!("windows"),
+            json!("win32"),
+            json!("auto"),
+            json!("freebsd"),
+            json!(""),
+            json!(1),
+        ] {
             let err = rt
                 .put(json!({"vm":{"default_computer_os":bad}}))
                 .await
@@ -1716,7 +1734,7 @@ mod tests {
             assert!(
                 err.body["error"]["message"]
                     .as_str()
-                    .is_some_and(|m| m.contains("必须是 macos、linux、windows 或 auto"))
+                    .is_some_and(|m| m.contains("仅支持 linux"))
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
@@ -1888,23 +1906,23 @@ mod tests {
             present_compatibility(Some(&json!({})))["craggemini_custom_agent_profile"],
             json!("coding-agent")
         );
-        // Thinking signature defaults: inbound preserve = true, on-switch preserve = false.
+        // Thinking signature defaults: inbound preserve = false, on-switch preserve = false.
         let default_compat = present_compatibility(Some(&json!({})));
-        assert_eq!(default_compat["preserve_thinking_signatures"], json!(true));
+        assert_eq!(default_compat["preserve_thinking_signatures"], json!(false));
         assert_eq!(
             default_compat["preserve_thinking_signatures_on_switch"],
             json!(false)
         );
         assert_eq!(
             present_compatibility(Some(&json!({
-                "preserve_thinking_signatures": false,
+                "preserve_thinking_signatures": true,
                 "preserve_thinking_signatures_on_switch": true
             })))["preserve_thinking_signatures"],
-            json!(false)
+            json!(true)
         );
         assert_eq!(
             present_compatibility(Some(&json!({
-                "preserve_thinking_signatures": false,
+                "preserve_thinking_signatures": true,
                 "preserve_thinking_signatures_on_switch": true
             })))["preserve_thinking_signatures_on_switch"],
             json!(true)
@@ -1914,7 +1932,7 @@ mod tests {
         let initial_view = rt.view().await;
         assert_eq!(
             initial_view["data"]["compatibility"]["preserve_thinking_signatures"],
-            json!(true)
+            json!(false)
         );
         assert_eq!(
             initial_view["data"]["compatibility"]["preserve_thinking_signatures_on_switch"],
@@ -1935,12 +1953,12 @@ mod tests {
             }
         }
         let rec1 = rt
-            .put(json!({ "compatibility": { "preserve_thinking_signatures": false } }))
+            .put(json!({ "compatibility": { "preserve_thinking_signatures": true } }))
             .await
             .unwrap();
         assert_eq!(
             rec1["compatibility"]["preserve_thinking_signatures"],
-            json!(false)
+            json!(true)
         );
         assert_eq!(
             rec1["compatibility"]["preserve_thinking_signatures_on_switch"],
@@ -1952,7 +1970,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rec2["compatibility"]["preserve_thinking_signatures"],
-            json!(false)
+            json!(true)
         );
         assert_eq!(
             rec2["compatibility"]["preserve_thinking_signatures_on_switch"],
@@ -1960,7 +1978,7 @@ mod tests {
         );
         assert_eq!(
             rt.current()["compatibility"]["preserve_thinking_signatures"],
-            json!(false)
+            json!(true)
         );
         assert_eq!(
             rt.current()["compatibility"]["preserve_thinking_signatures_on_switch"],
@@ -2238,11 +2256,11 @@ mod tests {
             Arc::new(NoRoutingHooks),
         );
 
-        // Omitted on disk projects canonical default `{ enabled: false, signatures: [] }`.
+        // Omitted on disk projects canonical default `{ enabled: false, signatures: [], account_ids: [] }`.
         let initial = rt.view().await;
         assert_eq!(
             initial["data"]["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": false, "signatures": [] })
+            json!({ "enabled": false, "signatures": [], "account_ids": [] })
         );
 
         // Reject invalid payloads with 400.
@@ -2254,13 +2272,19 @@ mod tests {
             json!({ "anthropic": { "thinking_signature_pool": { "signatures": ["   "] } } }),
             json!({ "anthropic": { "thinking_signature_pool": { "signatures": ["has space"] } } }),
             json!({ "anthropic": { "thinking_signature_pool": { "signatures": ["has\nnewline"] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": "cf-1" } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": [123] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": ["   "] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": ["cf 1"] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": ["cf\n1"] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": ["a".repeat(129)] } } }),
             json!({ "anthropic": { "thinking_signature_pool": { "unknown_key": true } } }),
         ] {
             let rej = rt.put(bad_patch.clone()).await.unwrap_err();
             assert_eq!(rej.status, 400, "expected 400 for {bad_patch}");
         }
 
-        // Partial PUT for signatures trims & deduplicates while keeping enabled=false.
+        // Partial PUT for signatures trims & deduplicates while keeping enabled=false and account_ids=[].
         let rec1 = rt
             .put(json!({
                 "anthropic": {
@@ -2273,10 +2297,30 @@ mod tests {
             .unwrap();
         assert_eq!(
             rec1["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": false, "signatures": ["sig_a_123", "sig_b_456"] })
+            json!({ "enabled": false, "signatures": ["sig_a_123", "sig_b_456"], "account_ids": [] })
         );
 
-        // Partial PUT toggling enabled preserves existing signatures.
+        // Partial PUT for account_ids trims & deduplicates while preserving signatures & enabled.
+        let rec1b = rt
+            .put(json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "account_ids": ["  cf-pro-1  ", "cf-pro-2", "cf-pro-1"]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec1b["anthropic"]["thinking_signature_pool"],
+            json!({
+                "enabled": false,
+                "signatures": ["sig_a_123", "sig_b_456"],
+                "account_ids": ["cf-pro-1", "cf-pro-2"]
+            })
+        );
+
+        // Partial PUT toggling enabled preserves existing signatures and account_ids.
         let rec2 = rt
             .put(json!({
                 "anthropic": { "thinking_signature_pool": { "enabled": true } }
@@ -2285,7 +2329,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             rec2["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": true, "signatures": ["sig_a_123", "sig_b_456"] })
+            json!({
+                "enabled": true,
+                "signatures": ["sig_a_123", "sig_b_456"],
+                "account_ids": ["cf-pro-1", "cf-pro-2"]
+            })
         );
 
         // Unrelated brand_sanitizer patch preserves thinking_signature_pool intact.
@@ -2297,7 +2345,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             rec3["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": true, "signatures": ["sig_a_123", "sig_b_456"] })
+            json!({
+                "enabled": true,
+                "signatures": ["sig_a_123", "sig_b_456"],
+                "account_ids": ["cf-pro-1", "cf-pro-2"]
+            })
         );
         assert_eq!(
             rec3["anthropic"]["brand_sanitizer"]["enabled"],
@@ -2318,7 +2370,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             cap_rec["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": true, "signatures": ["sig_a_123", "sig_b_456"] })
+            json!({
+                "enabled": true,
+                "signatures": ["sig_a_123", "sig_b_456"],
+                "account_ids": ["cf-pro-1", "cf-pro-2"]
+            })
         );
         assert_eq!(
             cap_rec["anthropic"]["brand_sanitizer"]["enabled"],
@@ -2346,7 +2402,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             unrelated["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": true, "signatures": ["sig_disk_only"] })
+            json!({ "enabled": true, "signatures": ["sig_disk_only"], "account_ids": [] })
         );
         assert!(
             unrelated["anthropic"]["brand_sanitizer"].is_object(),
