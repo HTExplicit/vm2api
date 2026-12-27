@@ -455,21 +455,32 @@ pub async fn materialize_remote_image_sources(
     client: &reqwest::Client,
     opts: &RemoteImageMaterializeOptions,
 ) -> Result<usize, GatewayError> {
+    materialize_budgeted(req, client, opts, None).await
+}
+
+pub(crate) type MediaBudget = dyn Fn(usize) -> Result<(), GatewayError> + Send + Sync;
+
+pub(crate) async fn materialize_budgeted(
+    req: &mut NormalizedFlatRequest,
+    client: &reqwest::Client,
+    opts: &RemoteImageMaterializeOptions,
+    budget: Option<&MediaBudget>,
+) -> Result<usize, GatewayError> {
     if !req.facts.has_remote_images {
         return Ok(0);
     }
-
+    let mut expanded = 0usize;
     let mut count = 0usize;
     for item in &mut req.items {
         match &mut item.block {
             FlatBlock::Media(media) => {
-                if materialize_one_media(media, client, opts).await? {
+                if materialize_one_media(media, client, opts, budget, &mut expanded).await? {
                     count += 1;
                 }
             }
             FlatBlock::ToolResult { attachments, .. } => {
                 for media in attachments {
-                    if materialize_one_media(media, client, opts).await? {
+                    if materialize_one_media(media, client, opts, budget, &mut expanded).await? {
                         count += 1;
                     }
                 }
@@ -669,6 +680,8 @@ async fn materialize_one_media(
     media: &mut FlatMedia,
     _client: &reqwest::Client,
     opts: &RemoteImageMaterializeOptions,
+    budget: Option<&MediaBudget>,
+    expanded: &mut usize,
 ) -> Result<bool, GatewayError> {
     if media.kind != MediaKind::Image {
         return Ok(false);
@@ -679,7 +692,13 @@ async fn materialize_one_media(
         }
         _ => return Ok(false),
     };
+    // Reserve room for this fetch before allocating its body. Only charge
+    // actual encoded bytes from prior attachments on subsequent fetches.
+    if let Some(reserve) = budget {
+        reserve(expanded.saturating_add(opts.max_bytes.div_ceil(3).saturating_mul(4)))?;
+    }
     let (media_type, b64) = fetch_remote_image_base64(&initial_url, opts).await?;
+    *expanded = expanded.saturating_add(b64.len());
     media.media_type = CompactString::const_new(media_type);
     media.source = MediaSource::Base64 { data: b64 };
     Ok(true)
@@ -967,6 +986,27 @@ mod tests {
             is_system_context: false,
             readonly_protected: true,
         });
+        let blocked = materialize_budgeted(
+            &mut req,
+            &reqwest::Client::new(),
+            &RemoteImageMaterializeOptions::default(),
+            Some(&|size| {
+                assert_eq!(size, DEFAULT_MAX_REMOTE_IMAGE_BYTES.div_ceil(3) * 4);
+                Err(GatewayError::Blocked {
+                    http_status: 503,
+                    code: "large_request_busy".into(),
+                    message: "busy".to_owned(),
+                })
+            }),
+        )
+        .await;
+        assert!(matches!(
+            blocked,
+            Err(GatewayError::Blocked {
+                http_status: 503,
+                ..
+            })
+        ));
         let err = materialize_remote_image_sources(
             &mut req,
             &reqwest::Client::new(),

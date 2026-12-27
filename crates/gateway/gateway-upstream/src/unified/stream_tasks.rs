@@ -2073,7 +2073,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     if record_prev {
         if let Some(collected) = collected_opt {
             let mut full_items = base_items;
-            append_collected_blocks_to_items(&mut full_items, &collected.blocks);
+            if history_complete {
+                append_collected_blocks_to_items(&mut full_items, &collected.blocks);
+            }
             let full_custom_ids = collect_response_custom_call_ids(
                 &base_custom_call_ids,
                 &stream_custom_tool_names,

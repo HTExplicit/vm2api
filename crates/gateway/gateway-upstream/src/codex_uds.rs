@@ -1863,6 +1863,8 @@ impl CodexUdsClient {
         file: Option<&CodexFileOwnership>,
         scope: &str,
         siwc_turn: Option<&crate::siwc::WsTurn>,
+        capture_outbound: bool,
+        siwc_diagnostics: crate::siwc::TurnDiagnostics,
         settings: &crate::codex_persistent::Settings,
         expected: Option<&PersistentProfile>,
         forced_tier: Option<&mut crate::unified::key_speed::Tier>,
@@ -1895,6 +1897,8 @@ impl CodexUdsClient {
                 first,
                 idle,
                 cancel,
+                capture_outbound,
+                siwc_diagnostics,
             )
             .await;
         }

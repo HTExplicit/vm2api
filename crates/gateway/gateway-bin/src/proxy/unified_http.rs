@@ -453,7 +453,10 @@ async fn handle_unified_http_inner(
     };
 
     tracing::debug!(target: "gateway_dispatch::body_read", request_id = %req_id);
-    let plain_bytes = match large.decode(&mut parts.headers, raw_bytes, body_limit) {
+    let plain_bytes = match large
+        .decode(&mut parts.headers, raw_bytes, body_limit)
+        .await
+    {
         Ok(b) => b,
         Err(_) if large.busy() => return LargeBody::response(proto),
         Err(DecompressError::PayloadTooLarge(max_bytes)) => {
@@ -523,7 +526,8 @@ async fn handle_unified_http_inner(
         api_key,
         client_ip: extract_client_ip(&parts.headers),
         device_id: extract_device_id(&parts.headers, None),
-    });
+    })
+    .with_media_budget(large.media_budget());
     let routing_snap = match ingress.routing_vendor(dp.fleet_store.as_ref()) {
         Some(vendor) => dp.fleet_store.routing_for_vendor(routing_snap, vendor),
         None => routing_snap,
@@ -685,12 +689,12 @@ async fn handle_unified_http_inner(
     tracing::debug!(target: "gateway_dispatch::context_start", request_id = %req_id);
 
     let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
-        Arc::new((Arc::clone(&inflight), large));
+        Arc::new((Arc::clone(&inflight), large.clone()));
     let failover = Arc::clone(&dp.failover);
     let pre_commit_keepalive = keepalive_plan.as_ref().map(|plan| plan.committed.clone());
     let quota_hint_clear = conc_permit.quota_hint_clear();
     let exec = async move {
-        failover
+        let result = failover
             .execute_unified_admitted(
                 ingress,
                 Some(ingress_started_at),
@@ -700,7 +704,11 @@ async fn handle_unified_http_inner(
                 None,
                 quota_hint_clear,
             )
-            .await
+            .await;
+        if matches!(result, Ok(UnifiedExecutionOutcome::Stream(_))) {
+            large.committed();
+        }
+        result
     };
     // Scope the execution future itself so the keepalive task also passes
     // admission ownership to its board grants, even on an early disconnect.
@@ -807,16 +815,19 @@ fn unified_error_canonical(
             http_status,
             code,
             message,
-        } => (
-            CanonicalStreamError {
-                code,
-                message,
-                status: http_status,
-                retryable: false,
-                is_context_length_exceeded: false,
-            },
-            None,
-        ),
+        } => {
+            let retry = (http_status == 503 && code == super::large_body::BUSY).then_some(2);
+            (
+                CanonicalStreamError {
+                    code,
+                    message,
+                    status: http_status,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                },
+                retry,
+            )
+        }
         GatewayError::Schedule(sched_err) => {
             // Panel diagnostics keep the raw scheduler error. A strict Google AI Plan pool keeps
             // its configuration hint below.

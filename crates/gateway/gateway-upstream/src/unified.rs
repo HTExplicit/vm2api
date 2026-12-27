@@ -150,7 +150,7 @@ use crate::log_fields::{
     resolve_anthropic_logged_reasoning_effort, resolve_codex_logged_reasoning_effort,
     resolve_gemini_logged_reasoning_effort, session_id_for_log,
 };
-use crate::media_materialize::{RemoteImageMaterializeOptions, materialize_remote_image_sources};
+use crate::media_materialize::RemoteImageMaterializeOptions;
 use crate::output_limiter::ClientOutputLimiter;
 use crate::pricing::{
     AdvisorIterationUsage, ImageUsageInput, PriceCatalog, PricingChannelContext,
@@ -648,6 +648,7 @@ impl FailoverRunner {
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let inbound_proto = ingress.context().endpoint_kind.wire_protocol();
         let siwc_turn = ingress.siwc_turn.take();
+        let media_budget = ingress.media_budget.take();
         let (ctx, parsed) = ingress.into_parts();
         tracing::debug!(target: "gateway_dispatch::unified", request_id = %ctx.request_id);
 
@@ -2127,6 +2128,7 @@ impl FailoverRunner {
                         &ctx.headers,
                         previous_metadata.as_ref(),
                         materialize_images_cfg,
+                        media_budget.as_deref(),
                         deadline,
                         eff_deadline_ms,
                         translation_scope,
@@ -2310,7 +2312,10 @@ impl FailoverRunner {
                         m.attempt_count = total_hops as u32;
                     });
                 }
-                let mut diagnostics = selection.clone();
+                let mut diagnostics = AttemptDiagnostics {
+                    siwc: Default::default(),
+                    ..selection.clone()
+                };
                 if hop_in_slot > 1 && node.node_type == NodeType::CodexVm {
                     diagnostics.stale = self.engine().renew_codex_attempt(&acquired.lease_id);
                 }
@@ -6402,23 +6407,42 @@ impl FailoverRunner {
                         && !is_gemini_compact
                         && !is_ephemeral_probe
                         && stream_base_gemini_conv_id.is_some();
-                    let (base_dirs, base_items, base_tools, base_custom_call_ids) = if record_prev {
-                        (
-                            response_history_directives(&shared_flat),
-                            shared_flat.items.clone(),
-                            shared_flat.tools.clone(),
-                            shared_flat.passthrough.custom_tool_call_ids.clone(),
-                        )
-                    } else if record_gemini_lineage {
-                        (
-                            Vec::new(),
-                            shared_flat.items.clone(),
-                            Vec::new(),
-                            BTreeSet::new(),
-                        )
-                    } else {
-                        (Vec::new(), Vec::new(), Vec::new(), BTreeSet::new())
-                    };
+                    let (base_dirs, base_items, base_tools, base_custom_call_ids, history_complete) =
+                        if record_prev {
+                            let dirs = response_history_directives(&shared_flat);
+                            // Preserve ownership even if the global cache cannot store the
+                            // transcript. Never pin a known oversize clone for the whole stream.
+                            if raw_previous.is_none()
+                                && session_stores::estimate_turn_bytes(
+                                    &dirs,
+                                    &shared_flat.items,
+                                    &shared_flat.tools,
+                                    &shared_flat.passthrough.custom_tool_call_ids,
+                                    &BTreeSet::new(),
+                                    &BTreeMap::new(),
+                                ) <= session_stores::MAX_PREV_RESPONSE_ENTRY_BYTES
+                            {
+                                (
+                                    dirs,
+                                    shared_flat.items.clone(),
+                                    shared_flat.tools.clone(),
+                                    shared_flat.passthrough.custom_tool_call_ids.clone(),
+                                    true,
+                                )
+                            } else {
+                                (Vec::new(), Vec::new(), Vec::new(), BTreeSet::new(), false)
+                            }
+                        } else if record_gemini_lineage {
+                            (
+                                Vec::new(),
+                                shared_flat.items.clone(),
+                                Vec::new(),
+                                BTreeSet::new(),
+                                false,
+                            )
+                        } else {
+                            (Vec::new(), Vec::new(), Vec::new(), BTreeSet::new(), false)
+                        };
                     let auth_store = Arc::clone(cancel_state.billing_store(self.auth_store()));
                     let log_sink = Arc::clone(self.log_sink());
                     let pre_dispatch = Arc::clone(self.pre_dispatch());
@@ -6582,7 +6606,7 @@ impl FailoverRunner {
                             stream_namespaced_tools,
                             prev_store,
                             response_metadata: response_metadata(target_channel),
-                            history_complete: raw_previous.is_none(),
+                            history_complete,
                             base_dirs,
                             base_tools,
                             risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),

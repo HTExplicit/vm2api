@@ -12,6 +12,7 @@ use std::io::Read;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DecompressError {
+    Busy,
     UnsupportedEncoding(String),
     PayloadTooLarge(usize),
     CorruptPayload {
@@ -23,6 +24,7 @@ pub enum DecompressError {
 impl fmt::Display for DecompressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Busy => f.write_str("request memory is busy"),
             Self::UnsupportedEncoding(enc) => write!(f, "unsupported Content-Encoding `{enc}`"),
             Self::PayloadTooLarge(limit) => {
                 write!(
@@ -42,6 +44,7 @@ impl std::error::Error for DecompressError {}
 impl DecompressError {
     pub fn status_code(&self) -> http::StatusCode {
         match self {
+            Self::Busy => http::StatusCode::SERVICE_UNAVAILABLE,
             Self::UnsupportedEncoding(_) => http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::PayloadTooLarge(_) => http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::CorruptPayload { .. } => http::StatusCode::BAD_REQUEST,
@@ -59,6 +62,15 @@ pub fn decompress_request_body_if_encoded(
     headers: &mut HeaderMap,
     raw: Bytes,
     max_uncompressed_bytes: usize,
+) -> Result<Bytes, DecompressError> {
+    decompress_with_budget(headers, raw, max_uncompressed_bytes, |_| true)
+}
+
+pub(crate) fn decompress_with_budget(
+    headers: &mut HeaderMap,
+    raw: Bytes,
+    max_uncompressed_bytes: usize,
+    admit: impl Fn(usize) -> bool,
 ) -> Result<Bytes, DecompressError> {
     if !headers.contains_key(CONTENT_ENCODING) {
         return Ok(raw);
@@ -90,7 +102,7 @@ pub fn decompress_request_body_if_encoded(
     let mut current = raw;
     // RFC 9110 §8.4: multiple Content-Encoding layers are decoded in reverse order of application.
     for enc in encodings.iter().rev() {
-        current = decode_single_layer(enc, &current, max_uncompressed_bytes)?;
+        current = decode_single_layer(enc, &current, max_uncompressed_bytes, &admit)?;
     }
 
     headers.remove(CONTENT_ENCODING);
@@ -107,6 +119,7 @@ fn decode_single_layer(
     enc: &str,
     input: &[u8],
     max_bytes: usize,
+    admit: &dyn Fn(usize) -> bool,
 ) -> Result<Bytes, DecompressError> {
     match enc {
         "zstd" | "x-zstd" => {
@@ -116,29 +129,30 @@ fn decode_single_layer(
                     detail: e.to_string(),
                 }
             })?;
-            read_bounded(decoder, "zstd", max_bytes)
+            read_bounded(decoder, "zstd", max_bytes, admit)
         }
         "gzip" | "x-gzip" => {
             let decoder = flate2::read::MultiGzDecoder::new(input);
-            read_bounded(decoder, "gzip", max_bytes)
+            read_bounded(decoder, "gzip", max_bytes, admit)
         }
         "deflate" => {
             let decoder = flate2::read::ZlibDecoder::new(input);
-            match read_bounded(decoder, "deflate", max_bytes) {
+            match read_bounded(decoder, "deflate", max_bytes, admit) {
                 Ok(out) => Ok(out),
+                Err(DecompressError::Busy) => Err(DecompressError::Busy),
                 Err(DecompressError::PayloadTooLarge(lim)) => {
                     Err(DecompressError::PayloadTooLarge(lim))
                 }
                 Err(_) => {
                     // Fallback to raw RFC 1951 deflate stream when zlib header is absent.
                     let raw_def = flate2::read::DeflateDecoder::new(input);
-                    read_bounded(raw_def, "deflate", max_bytes)
+                    read_bounded(raw_def, "deflate", max_bytes, admit)
                 }
             }
         }
         "br" => {
             let decoder = brotli::Decompressor::new(input, 16 * 1024);
-            read_bounded(decoder, "br", max_bytes)
+            read_bounded(decoder, "br", max_bytes, admit)
         }
         other => Err(DecompressError::UnsupportedEncoding(other.to_owned())),
     }
@@ -148,18 +162,30 @@ fn read_bounded<R: Read>(
     reader: R,
     encoding_name: &'static str,
     max_bytes: usize,
+    admit: &dyn Fn(usize) -> bool,
 ) -> Result<Bytes, DecompressError> {
     let cap = max_bytes.saturating_add(1);
     let mut limited = reader.take(cap as u64);
     let mut out = Vec::with_capacity(max_bytes.min(64 * 1024));
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| DecompressError::CorruptPayload {
-            encoding: encoding_name,
-            detail: e.to_string(),
-        })?;
-    if out.len() > max_bytes {
-        return Err(DecompressError::PayloadTooLarge(max_bytes));
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let n = limited
+            .read(&mut buffer)
+            .map_err(|e| DecompressError::CorruptPayload {
+                encoding: encoding_name,
+                detail: e.to_string(),
+            })?;
+        if n == 0 {
+            break;
+        }
+        let size = out.len().saturating_add(n);
+        if size > max_bytes {
+            return Err(DecompressError::PayloadTooLarge(max_bytes));
+        }
+        if !admit(size) {
+            return Err(DecompressError::Busy);
+        }
+        out.extend_from_slice(&buffer[..n]);
     }
     Ok(Bytes::from(out))
 }

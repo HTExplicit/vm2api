@@ -76,6 +76,7 @@ pub struct ResponsesUpstreamEventDecoder {
     reasoning_slots: Vec<ReasoningItemState>,
     text_by_key: HashMap<String, usize>,
     text_slots: Vec<TextItemState>,
+    anonymous_text: Option<usize>,
     images_sent: HashSet<String>,
     compactions_sent: HashSet<u64>,
     callback_by_key: HashMap<String, u32>,
@@ -193,6 +194,51 @@ impl ResponsesUpstreamEventDecoder {
             }
         }
         slot_idx
+    }
+
+    // A provider can omit both output_index and item_id on a delta and
+    // supply the first real index on output_item.done. Keep consecutive
+    // anonymous pieces together. Only promote an anonymous slot if its
+    // entire emitted prefix agrees and the keys are not already bound.
+    fn text_delta_slot(&mut self, keys: &[Option<String>]) -> usize {
+        if keys.iter().any(Option::is_some) {
+            self.anonymous_text = None;
+            return self.bind_text_slot(keys);
+        }
+        if let Some(slot) = self.anonymous_text {
+            return slot;
+        }
+        let slot = self.bind_text_slot(keys);
+        self.anonymous_text = Some(slot);
+        slot
+    }
+
+    fn finished_text_slot(
+        &mut self,
+        keys: &[Option<String>],
+        text: &str,
+        final_item: bool,
+    ) -> usize {
+        if let Some(idx) = self.anonymous_text {
+            let keyed = keys.iter().any(Option::is_some);
+            if final_item || keyed {
+                self.anonymous_text = None;
+            }
+            let prior = &self.text_slots[idx].streamed_text;
+            if !prior.is_empty()
+                && text.starts_with(prior)
+                && keys
+                    .iter()
+                    .flatten()
+                    .all(|key| !self.text_by_key.contains_key(key))
+            {
+                for key in keys.iter().flatten() {
+                    self.text_by_key.insert(key.clone(), idx);
+                }
+                return idx;
+            }
+        }
+        self.bind_text_slot(keys)
     }
 
     fn bind_text_slot(&mut self, keys: &[Option<String>]) -> usize {
@@ -662,7 +708,14 @@ impl ResponsesUpstreamEventDecoder {
                 }
             }
             "message" => {
-                let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                let keys = [idx_key, id_key];
+                let full_text = is_done.then(|| extract_message_output_text(item));
+                let t_idx = if let Some(text) = full_text.as_deref() {
+                    self.finished_text_slot(&keys, text, true)
+                } else {
+                    self.anonymous_text = None;
+                    self.bind_text_slot(&keys)
+                };
                 if let Some(p) = item
                     .get("phase")
                     .and_then(Value::as_str)
@@ -671,8 +724,7 @@ impl ResponsesUpstreamEventDecoder {
                 {
                     self.text_slots[t_idx].phase = Some(CompactString::from(p));
                 }
-                if is_done {
-                    let full_text = extract_message_output_text(item);
+                if let Some(full_text) = full_text {
                     let mut emitted = false;
                     if !full_text.is_empty() {
                         let already = self.text_slots[t_idx].streamed_text.clone();
@@ -986,7 +1038,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                                 self.flush_waiting_tools(false, out);
                             }
                             self.ensure_message_started(out);
-                            let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                            let t_idx = self.text_delta_slot(&[idx_key, id_key]);
                             let slot = &mut self.text_slots[t_idx];
                             slot.streamed_text.push_str(&delta);
                             if slot.phase.is_some() {
@@ -1196,7 +1248,7 @@ impl ResponsesUpstreamEventDecoder {
                         self.flush_waiting_tools(false, out);
                     }
                     self.ensure_message_started(out);
-                    let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                    let t_idx = self.text_delta_slot(&[idx_key, id_key]);
                     let slot = &mut self.text_slots[t_idx];
                     slot.streamed_text.push_str(delta);
                     if slot.phase.is_some() {
@@ -1215,7 +1267,7 @@ impl ResponsesUpstreamEventDecoder {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                    let t_idx = self.finished_text_slot(&[idx_key, id_key], full_text, false);
                     let already = self.text_slots[t_idx].streamed_text.clone();
                     if let Some(rem) = full_text.strip_prefix(&already) {
                         if !rem.is_empty() {

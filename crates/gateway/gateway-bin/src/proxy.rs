@@ -29,6 +29,7 @@ mod internal_meta;
 pub(crate) mod large_body;
 mod unified_http;
 mod ws_codec;
+mod ws_io;
 mod ws_session;
 
 use agent_sessions::handle_agent_sessions_http;

@@ -129,6 +129,7 @@ pub(crate) async fn read_decompressed_request_parts(
     };
     let plain_bytes = large
         .decode(&mut parts.headers, raw_bytes, body_limit)
+        .await
         .map_err(|e| {
             if large.busy() {
                 LargeBody::response(WireProtocol::OpenAiResponses)

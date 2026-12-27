@@ -655,6 +655,7 @@ impl CodexOAuthBuilder {
         target_scope: &str,
         force_compatible_tools: bool,
         responses_lite_header: bool,
+        raw: Option<Value>,
     ) -> Option<CodexOAuthPayload> {
         if draft.facts().inbound_proto != WireProtocol::OpenAiResponses
             || draft.passthrough().responses_prev_expanded
@@ -682,8 +683,7 @@ impl CodexOAuthBuilder {
         {
             return None;
         }
-        let raw_val = self.envelope_config.raw_inbound_body.as_ref()?;
-        let mut obj = unwrap_native_responses_object(raw_val)?;
+        let mut obj = unwrap_native_responses_object(raw?)?;
         gateway_proto::wire::openai_responses::reconcile_mcp_snapshots(&mut obj);
         let is_native_responses_shape = obj.contains_key("input")
             || obj.contains_key("previous_response_id")
@@ -905,18 +905,24 @@ impl CodexOAuthBuilder {
     }
 }
 
-impl PlatformBuilder for CodexOAuthBuilder {
-    type NativePayload = CodexOAuthPayload;
-
-    fn builder_name(&self) -> &'static str {
-        "codex_oauth_responses"
+impl CodexOAuthBuilder {
+    /// Dispatch already owns a typed envelope. Avoid constructing a second JSON
+    /// envelope and cloning its entire prompt just to take the payload back out.
+    pub fn take_dispatch_payload(
+        &mut self,
+        draft: &AttemptDraft,
+        ctx: &SlotContext,
+    ) -> Result<CodexOAuthPayload, BuildError> {
+        let raw = self.envelope_config.raw_inbound_body.take();
+        self.assemble(draft, ctx, raw).map(|envelope| envelope.body)
     }
 
-    fn fill(
+    fn assemble(
         &self,
         draft: &AttemptDraft,
         ctx: &SlotContext,
-    ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
+        raw: Option<Value>,
+    ) -> Result<CodexKernelEnvelope, BuildError> {
         let raw_model = ctx
             .model_override
             .as_deref()
@@ -958,6 +964,7 @@ impl PlatformBuilder for CodexOAuthBuilder {
             target_scope,
             force_compatible_tools,
             responses_lite,
+            raw,
         ) {
             native_payload
         } else {
@@ -1031,6 +1038,23 @@ impl PlatformBuilder for CodexOAuthBuilder {
         };
 
         let envelope = self.build_kernel_envelope(draft, ctx, payload);
+        Ok(envelope)
+    }
+}
+
+impl PlatformBuilder for CodexOAuthBuilder {
+    type NativePayload = CodexOAuthPayload;
+
+    fn builder_name(&self) -> &'static str {
+        "codex_oauth_responses"
+    }
+
+    fn fill(
+        &self,
+        draft: &AttemptDraft,
+        ctx: &SlotContext,
+    ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
+        let envelope = self.assemble(draft, ctx, self.envelope_config.raw_inbound_body.clone())?;
         let payload = envelope.body.clone();
         let wire_headers = btree_headers_to_header_map(&envelope.headers);
         let endpoint_path = if self.envelope_config.use_packed {
@@ -1744,21 +1768,23 @@ fn codex_message_has_inline_text_content(obj: &Map<String, Value>) -> bool {
         }
 }
 
-fn unwrap_native_responses_object(raw: &Value) -> Option<Map<String, Value>> {
-    let obj = raw.as_object()?;
+fn unwrap_native_responses_object(raw: Value) -> Option<Map<String, Value>> {
+    let Value::Object(mut obj) = raw else {
+        return None;
+    };
     if obj
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("response.create"))
     {
-        if let Some(inner) = obj.get("response").and_then(Value::as_object) {
-            return Some(inner.clone());
+        if obj.get("response").is_some_and(Value::is_object)
+            && let Some(Value::Object(inner)) = obj.remove("response")
+        {
+            return Some(inner);
         }
-        let mut unwrapped = obj.clone();
-        unwrapped.remove("type");
-        return Some(unwrapped);
+        obj.remove("type");
     }
-    Some(obj.clone())
+    Some(obj)
 }
 
 static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {

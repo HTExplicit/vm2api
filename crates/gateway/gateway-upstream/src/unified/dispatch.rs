@@ -827,7 +827,7 @@ impl FailoverRunner {
                 if let (Some(s), Some(body)) = (key_scope, raw_codex_inbound_body.as_mut()) {
                     s.body(body);
                 }
-                let builder = CodexOAuthBuilder::new()
+                let mut builder = CodexOAuthBuilder::new()
                     .with_instructions_kept(instructions_kept)
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
                     .with_envelope_config(CodexKernelEnvelopeConfig {
@@ -841,9 +841,13 @@ impl FailoverRunner {
                         raw_inbound_body: raw_codex_inbound_body,
                         ..CodexKernelEnvelopeConfig::default()
                     });
-                let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {
-                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(e.to_string()))
-                })?;
+                let mut payload = builder
+                    .take_dispatch_payload(draft, slot_ctx)
+                    .map_err(|e| {
+                        GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                            e.to_string(),
+                        ))
+                    })?;
                 // Align Node `applyCodexRebuildBody` (`handle-codex.mjs:292`): ensure Codex always
                 // sends a slot-isolated `prompt_cache_key` under `rebuild`, after slot failover, or
                 // when upstream relays (e.g. `new-api` Chat->Responses) stripped `prompt_cache_key`.
@@ -851,30 +855,27 @@ impl FailoverRunner {
                     || slot_ctx.slot_switched
                     || slot_ctx.session_purified;
                 if force_rebuild_pck
-                    || outbound
-                        .payload
+                    || payload
                         .prompt_cache_key
                         .as_deref()
                         .is_none_or(|s| s.trim().is_empty())
                 {
-                    outbound
-                        .payload
-                        .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
+                    payload.set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
                 if forced_tier.is_some()
-                    && let Some(model) = outbound.payload.model.strip_suffix("-ultrafast")
+                    && let Some(model) = payload.model.strip_suffix("-ultrafast")
                 {
                     let model = model.to_owned();
-                    if let Some(raw) = outbound.payload.raw_passthrough.as_mut() {
+                    if let Some(raw) = payload.raw_passthrough.as_mut() {
                         raw.insert("model".into(), Value::String(model.clone()));
                     }
-                    outbound.payload.model = model;
+                    payload.model = model;
                 }
-                let upstream_model = outbound.payload.model.clone();
+                let upstream_model = payload.model.clone();
                 if !image_rewrites.is_empty() {
-                    outbound.payload.map_image_tools(image_rewrites);
+                    payload.map_image_tools(image_rewrites);
                 }
-                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, payload);
                 *hop_request_id = envelope.request_id.as_deref().and_then(correlation_id);
                 let outbound_session_id = session_id_for_log(
                     envelope
@@ -962,6 +963,8 @@ impl FailoverRunner {
                         codex_file_owner.as_ref(),
                         ctx.api_key.id.as_str(),
                         siwc_turn,
+                        capture_outbound,
+                        diagnostics.siwc.clone(),
                         persistent_settings,
                         expected_profile,
                         forced_tier.as_mut(),

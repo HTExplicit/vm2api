@@ -31,7 +31,7 @@ impl std::io::Write for CountingWriter {
     }
 }
 
-fn estimate_turn_bytes(
+pub(super) fn estimate_turn_bytes(
     directives: &[SystemDirective],
     items: &[FlatItem],
     tools: &[FlatToolDef],

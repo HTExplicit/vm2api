@@ -20,8 +20,9 @@
 
 mod prompt_mask;
 
-use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
+use crate::decompress::DecompressError;
 use crate::handover::InflightGuard;
+use crate::proxy::large_body::LargeBody;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, IngressIdentity, acquire_key_and_user_conc_or_429,
     authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, current_time_ms,
@@ -667,51 +668,54 @@ async fn handle_native_interactions_inner(
         state.max_body_bytes.max(100 * 1024 * 1024),
     );
     let (mut parts, body) = req.into_parts();
-    let raw_bytes =
-        match tokio::time::timeout_at(req_deadline, axum::body::to_bytes(body, body_limit)).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => {
-                return crate::proxy::body_read_error_response(WireProtocol::Gemini, e, body_limit);
-            }
-            Err(_) => {
-                return localized_error_response(
-                    WireProtocol::Gemini,
-                    504,
-                    "gateway_timeout",
-                    format!(
-                        "Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"
-                    ),
-                );
-            }
-        };
-    let plain_bytes =
-        match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
-            Ok(b) => b,
-            Err(DecompressError::PayloadTooLarge(max_bytes)) => {
-                return localized_error_response(
-                    WireProtocol::Gemini,
-                    413,
-                    "payload_too_large",
-                    format!("decompressed body exceeds {max_bytes} bytes"),
-                );
-            }
-            Err(DecompressError::UnsupportedEncoding(enc)) => {
-                return localized_error_response(
-                    WireProtocol::Gemini,
-                    415,
-                    "unsupported_content_encoding",
-                    format!("unsupported Content-Encoding `{enc}`"),
-                );
-            }
-            Err(e) => {
-                return localized_error_response(
-                    WireProtocol::Gemini,
-                    400,
-                    "invalid_compressed_body",
-                    e.to_string(),
-                );
-            }
-        };
+    let large = LargeBody::default();
+    let raw_bytes = match tokio::time::timeout_at(req_deadline, large.read(body, body_limit)).await
+    {
+        Ok(Err(_)) if large.busy() => return LargeBody::response(WireProtocol::Gemini),
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            return crate::proxy::body_read_error_response(WireProtocol::Gemini, e, body_limit);
+        }
+        Err(_) => {
+            return localized_error_response(
+                WireProtocol::Gemini,
+                504,
+                "gateway_timeout",
+                format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+            );
+        }
+    };
+    let plain_bytes = match large
+        .decode(&mut parts.headers, raw_bytes, body_limit)
+        .await
+    {
+        Err(_) if large.busy() => return LargeBody::response(WireProtocol::Gemini),
+        Ok(b) => b,
+        Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+            return localized_error_response(
+                WireProtocol::Gemini,
+                413,
+                "payload_too_large",
+                format!("decompressed body exceeds {max_bytes} bytes"),
+            );
+        }
+        Err(DecompressError::UnsupportedEncoding(enc)) => {
+            return localized_error_response(
+                WireProtocol::Gemini,
+                415,
+                "unsupported_content_encoding",
+                format!("unsupported Content-Encoding `{enc}`"),
+            );
+        }
+        Err(e) => {
+            return localized_error_response(
+                WireProtocol::Gemini,
+                400,
+                "invalid_compressed_body",
+                e.to_string(),
+            );
+        }
+    };
 
     let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
