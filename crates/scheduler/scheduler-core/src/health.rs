@@ -2942,6 +2942,7 @@ mod tests {
         let node_key = CompactString::const_new("codex_vm:auth_loop_1");
         let lease = ActiveLease {
             lifecycle: Default::default(),
+            feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
