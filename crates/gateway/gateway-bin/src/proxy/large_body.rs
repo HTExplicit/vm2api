@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(response.headers()[http::header::RETRY_AFTER], "2");
         let over = LargeBody::default();
         let err = over.read(Body::from("1234"), 3).await.unwrap_err();
-        assert!(crate::proxy::is_body_length_limit_error(&err));
+        assert!(crate::proxy::unified_http::is_body_length_limit_error(&err));
         assert!(!over.busy());
     }
 }
