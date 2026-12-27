@@ -274,8 +274,9 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         now: u64,
     ) -> FailureVerdict {
+        // Acquire and release already hold the credential stripe across feedback
+        // validation and failure attribution. Gemini uses the same non-reentrant lock.
         if self.health_tracker.uses_gemini_model_test(&lease.node_key) {
-            let _guard = self.health_tracker.lock_codex(&lease.node_key);
             let eff_class = health::infer_error_class(failure);
             let (legacy_sched, legacy_reason) = self
                 .nodes

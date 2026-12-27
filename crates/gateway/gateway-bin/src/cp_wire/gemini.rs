@@ -1748,7 +1748,8 @@ fn is_official_release(project_root: &Path, version: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
     formal
         && std::fs::read_to_string(project_root.join("OFFICIAL_RELEASE")).is_ok_and(|built| {
-            built.trim() == format!("{}@v{version}", vm2_panel::handlers::release::GITHUB_REPO)
+            // The panel follows this fork, but the host updater only accepts upstream tags.
+            built.trim() == format!("dofastted/vm2api@v{version}")
         })
 }
 
@@ -3930,6 +3931,7 @@ mod tests {
         for (built, version) in [
             ("\n", "2.0.274"),
             ("someone/vm2api@v2.0.274\n", "2.0.274"),
+            ("HTExplicit/vm2api@v2.0.27701\n", "2.0.27701"),
             ("dofastted/vm2api@v2.0.273\n", "2.0.274"),
             ("dofastted/vm2api@v2.0.274-rc.1\n", "2.0.274-rc.1"),
         ] {
