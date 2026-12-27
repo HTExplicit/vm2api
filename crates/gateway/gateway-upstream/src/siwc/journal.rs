@@ -8,6 +8,7 @@ use aes_gcm::{
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::DirBuilderExt;
+use std::time::Instant;
 
 fn fingerprint(r: &Value) -> String {
     hex::encode(Sha256::digest(
@@ -91,11 +92,108 @@ pub(super) fn token_fields(v: &Value, r: &Value) -> Result<Value> {
     )
 }
 fn unknown() -> Value {
-    json!({"state":"refresh_outcome_unknown","retry_at":null,"last_refresh_error":{"at":now(),"stage":"token_exchange","outcome_unknown":true}})
+    json!({"state":"refresh_outcome_unknown","retry_at":null,"last_refresh_error":{"at":now(),"stage":"interrupted","outcome_unknown":true}})
 }
-async fn exchange(r: &Value, client: &reqwest::Client) -> Value {
+
+fn retry(r: &Value) -> Value {
+    let failures = r["refresh_failures"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_add(1)
+        .min(5);
+    json!({"state":"ready","retry_at":now()+(30_000i64<<(failures-1)).min(300_000),"refresh_failures":failures})
+}
+
+fn rejected(code: &str) -> Value {
+    let mut patch = json!({"state":"reauth_required","access_token":null,"refresh_token":null,"id_token":null,
+        "retry_at":null,"refresh_failures":0});
+    if code == "invalid_client" {
+        patch["client_id"] = Value::Null;
+    }
+    patch
+}
+
+fn failure(
+    mut patch: Value,
+    start: Instant,
+    stage: &str,
+    code: &str,
+    status: Option<u16>,
+) -> Value {
+    patch["last_refresh_error"] = json!({"at":now(),"stage":stage,"code":code,
+        "http_status":status,"duration_ms":start.elapsed().as_millis(),
+        "outcome_unknown":patch["state"]=="refresh_outcome_unknown"});
+    patch
+}
+
+pub(super) fn public_error(f: &Value) -> Option<Value> {
+    if !f.is_object() {
+        return None;
+    }
+    let stage = f["stage"].as_str().filter(|s| {
+        matches!(
+            *s,
+            "proxy_selection"
+                | "proxy_connect"
+                | "connect"
+                | "tls_handshake"
+                | "persistence"
+                | "token_exchange"
+                | "token_response"
+                | "interrupted"
+        )
+    });
+    let code = f["code"].as_str().filter(|s| {
+        matches!(
+            *s,
+            "jwks_unavailable"
+                | "connect_failed"
+                | "request_failed"
+                | "request_timeout"
+                | "invalid_response"
+                | "http_error"
+                | "siwc_plan_scope_missing"
+                | "siwc_grant_incomplete"
+                | "siwc_id_token_invalid"
+                | "siwc_account_mismatch"
+        ) || auth::grant_rejected(s)
+    });
+    Some(
+        json!({"at":f["at"].as_i64(),"stage":stage,"code":code,"http_status":f["http_status"].as_u64(),
+        "duration_ms":f["duration_ms"].as_u64(),"outcome_unknown":f["outcome_unknown"].as_bool()}),
+    )
+}
+
+fn refreshed_identity(
+    r: &Value,
+    id: &Value,
+    keys: &auth::Keys,
+) -> std::result::Result<String, &'static str> {
+    let invalid = "siwc_id_token_invalid";
+    let identity = keys
+        .verify(
+            id.as_str().ok_or(invalid)?,
+            r["client_id"].as_str().ok_or(invalid)?,
+            None,
+            now() / 1000,
+        )
+        .map_err(|_| invalid)?;
+    // Older bindings can predate the separate SIWC subject field.
+    let previous = claims(&r["id_token"]);
+    let subject = r["siwc_subject"]
+        .as_str()
+        .or_else(|| previous["sub"].as_str())
+        .or_else(|| r["owner"]["subject"].as_str());
+    if subject != Some(&identity.sub) || !identity.matches_workspace(&r["owner"]) {
+        return Err("siwc_account_mismatch");
+    }
+    Ok(identity.sub)
+}
+
+async fn exchange(url: &str, r: &Value, client: &reqwest::Client, keys: &auth::Keys) -> Value {
+    let start = Instant::now();
     let res = client
-        .post(format!("{ISSUER}/api/accounts/oauth/token"))
+        .post(url)
         .timeout(Duration::from_secs(20))
         .form(&[
             ("grant_type", "refresh_token"),
@@ -111,53 +209,55 @@ async fn exchange(r: &Value, client: &reqwest::Client) -> Value {
     let res = match res {
         Ok(v) => v,
         Err(e) if e.is_connect() => {
-            let failures = r["refresh_failures"]
-                .as_u64()
-                .unwrap_or_default()
-                .saturating_add(1)
-                .min(5);
-            return json!({"state":"ready","retry_at":now()+(30_000i64<<(failures-1)).min(300_000),"refresh_failures":failures});
+            return failure(retry(r), start, "connect", "connect_failed", None);
         }
-        Err(_) => return unknown(),
+        Err(e) => {
+            return failure(
+                unknown(),
+                start,
+                "token_exchange",
+                if e.is_timeout() {
+                    "request_timeout"
+                } else {
+                    "request_failed"
+                },
+                None,
+            );
+        }
     };
     let status = res.status().as_u16();
-    let Ok(payload) = res.json::<Value>().await else {
-        return unknown();
+    let fail = |patch, code: &str| failure(patch, start, "token_response", code, Some(status));
+    let Ok(payload) = auth::read_body(res).await.and_then(|body| {
+        serde_json::from_slice::<Value>(&body).map_err(|_| auth::Failure::Unavailable)
+    }) else {
+        return fail(unknown(), "invalid_response");
     };
-    let proof = payload["error"]
-        .as_str()
-        .or_else(|| payload["error"]["code"].as_str());
-    let rejected = matches!(status, 400 | 401)
-        && matches!(
-            proof,
-            Some(
-                "invalid_grant"
-                    | "invalid_refresh_token"
-                    | "token_expired"
-                    | "refresh_token_expired"
-                    | "refresh_token_invalidated"
-                    | "refresh_token_reused"
-                    | "invalid_client"
-            )
-        );
-    if !rejected && !(200..300).contains(&status) {
-        return unknown();
+    if !(200..300).contains(&status) {
+        if matches!(status, 400 | 401)
+            && let Some(code) = auth::oauth_error(&payload)
+            && auth::grant_rejected(code)
+        {
+            return fail(rejected(code), code);
+        }
+        return fail(unknown(), "http_error");
     }
-    if !rejected {
-        match token_fields(&payload, r) {
-            Ok(mut patch) => {
-                patch["last_refresh_success_at"] = json!(now());
-                return patch;
+    let mut patch = match token_fields(&payload, r) {
+        Ok(fields) => fields,
+        Err(GatewayError::Blocked { code, .. }) if code == "siwc_plan_scope_missing" => {
+            return fail(rejected(&code), &code);
+        }
+        _ => return fail(unknown(), "siwc_grant_incomplete"),
+    };
+    if !payload["id_token"].is_null() {
+        match refreshed_identity(r, &payload["id_token"], keys) {
+            Ok(subject) => {
+                patch["siwc_subject"] = json!(subject);
+                patch["id_token"] = payload["id_token"].clone();
             }
-            Err(GatewayError::Blocked { code, .. }) if code == "siwc_plan_scope_missing" => {}
-            _ => return unknown(),
+            Err(code) => return fail(rejected(code), code),
         }
     }
-    let mut patch = json!({"state":"reauth_required","access_token":null,"refresh_token":null,"id_token":null,"retry_at":null,
-        "refresh_failures":0,"last_refresh_error":{"at":now(),"stage":"token_response","outcome_unknown":false}});
-    if proof == Some("invalid_client") {
-        patch["client_id"] = Value::Null;
-    }
+    patch["last_refresh_success_at"] = json!(now());
     patch
 }
 pub(super) async fn renew(slot: &Slot, old: &Value, client: &reqwest::Client) -> Result<Value> {
@@ -184,39 +284,51 @@ pub(super) async fn renew(slot: &Slot, old: &Value, client: &reqwest::Client) ->
             return Err(storage());
         }
         let path = dir.join(format!("{hash}.json"));
+        let entry = read(&path)?;
+        if entry
+            .as_ref()
+            .is_some_and(|e| e["version"] != 1 || !e["at"].is_number())
+        {
+            return Err(storage());
+        }
+        match entry.as_ref().and_then(|e| e["state"].as_str()) {
+            Some("complete") => {
+                let patch = recover(&current, &slot.id, &entry.ok_or_else(storage)?["data"])?;
+                current = slot.update(&current, &patch)?;
+                if !can_renew(&current) || fingerprint(&current) == hash {
+                    return Ok(current);
+                }
+                continue;
+            }
+            Some("pending") => return slot.update(&current, &unknown()),
+            Some("deferred") => {
+                let retry = entry.as_ref().ok_or_else(storage)?["retry_at"]
+                    .as_i64()
+                    .ok_or_else(storage)?;
+                if retry > now() {
+                    return slot.update(&current, &json!({"retry_at":retry}));
+                }
+            }
+            None if entry.is_none() => {}
+            _ => return Err(storage()),
+        }
+        if seen.len() > 1 || !can_renew(&current) || refresh_at(&current) > now() {
+            return Ok(current);
+        }
+        // Completed receipts never require network access. Fetch keys before claiming
+        // a new exchange so an unavailable JWKS cannot strand a rotating token.
+        let start = Instant::now();
+        let Ok(keys) = slot.keys(client).await else {
+            return slot.update(
+                &current,
+                &failure(retry(&current), start, "connect", "jwks_unavailable", None),
+            );
+        };
         let claim = {
             let lock = fs::File::open(&dir).map_err(|_| storage())?;
             lock.try_lock().map_err(|_| error(409, "siwc_busy"))?;
-            let entry = read(&path)?;
-            if entry
-                .as_ref()
-                .is_some_and(|e| e["version"] != 1 || !e["at"].is_number())
-            {
-                return Err(storage());
-            }
-            match entry.as_ref().and_then(|e| e["state"].as_str()) {
-                Some("complete") => {
-                    let patch = recover(&current, &slot.id, &entry.ok_or_else(storage)?["data"])?;
-                    current = slot.update(&current, &patch)?;
-                    if !can_renew(&current) || fingerprint(&current) == hash {
-                        return Ok(current);
-                    }
-                    continue;
-                }
-                Some("pending") => return slot.update(&current, &unknown()),
-                Some("deferred") => {
-                    let retry = entry.ok_or_else(storage)?["retry_at"]
-                        .as_i64()
-                        .ok_or_else(storage)?;
-                    if retry > now() {
-                        return slot.update(&current, &json!({"retry_at":retry}));
-                    }
-                }
-                None if entry.is_none() => {}
-                _ => return Err(storage()),
-            }
-            if seen.len() > 1 || !can_renew(&current) || refresh_at(&current) > now() {
-                return Ok(current);
+            if read(&path)? != entry {
+                return Err(error(409, "siwc_busy"));
             }
             let _slot = slot.lock()?;
             if slot.record()?.as_ref() != Some(&current) {
@@ -227,7 +339,13 @@ pub(super) async fn renew(slot: &Slot, old: &Value, client: &reqwest::Client) ->
             save(&path, &marker)?;
             marker
         };
-        let patch = exchange(&current, client).await;
+        let patch = exchange(
+            &format!("{}/api/accounts/oauth/token", slot.issuer()),
+            &current,
+            client,
+            &keys,
+        )
+        .await;
         let result = if patch["retry_at"].is_number() {
             json!({"version":1,"state":"deferred","at":now(),"retry_at":patch["retry_at"]})
         } else {

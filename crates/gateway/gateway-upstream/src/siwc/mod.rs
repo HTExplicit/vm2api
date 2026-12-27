@@ -1,10 +1,13 @@
 //! Sign in with ChatGPT grants. Keep the existing per-slot JSON format. A grant
 //! never follows a VM ID across a change of the underlying OAuth account.
+pub mod auth;
 mod bind;
 mod catalog;
 mod collaboration;
 mod journal;
 mod responses;
+#[cfg(test)]
+mod tests;
 pub use bind::{cancel, finish, start};
 pub use responses::WsConnection;
 pub(crate) use responses::{TurnDiagnostics, WsTurn, dispatch};
@@ -21,7 +24,7 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, GatewayError>;
 const RESOURCE: &str = "https://api.openai.com/v1";
-const ISSUER: &str = "https://auth.openai.com";
+pub const ISSUER: &str = "https://auth.openai.com";
 const PLAN: &str = "chatgpt.tokens.use.direct";
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -91,7 +94,10 @@ fn claims(token: &Value) -> Value {
         .unwrap_or_default()
 }
 
+#[derive(Clone)]
 pub struct Slot {
+    #[cfg(test)]
+    test_issuer: Option<String>,
     dir: PathBuf,
     id: String,
 }
@@ -110,6 +116,8 @@ impl Slot {
             return Err(storage());
         }
         Ok(Self {
+            #[cfg(test)]
+            test_issuer: None,
             dir,
             id: id.to_owned(),
         })
@@ -120,6 +128,43 @@ impl Slot {
     pub fn record(&self) -> Result<Option<Value>> {
         read(&self.path())
     }
+    /// Only an explicit, empty unbind marker can coexist with a standalone login.
+    pub fn has_binding(&self) -> Result<bool> {
+        let Some(r) = self.record()? else {
+            return Ok(false);
+        };
+        let empty = r["state"] == "unbound"
+            && r["enabled"] == false
+            && nonempty(&r["host_id"])
+            && r.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "enabled" | "state" | "host_id" | "revision"))
+            });
+        Ok(!empty)
+    }
+
+    fn unbound(host_id: &Value) -> Value {
+        json!({"enabled":false,"host_id":host_id,"state":"unbound","revision":Uuid::new_v4().to_string()})
+    }
+
+    fn issuer(&self) -> &str {
+        #[cfg(test)]
+        if let Some(url) = &self.test_issuer {
+            return url;
+        }
+        ISSUER
+    }
+
+    async fn keys(&self, http: &reqwest::Client) -> Result<auth::Keys> {
+        auth::Keys::fetch(
+            http.get(format!("{}/.well-known/jwks.json", self.issuer()))
+                .timeout(Duration::from_secs(15)),
+        )
+        .await
+        .map_err(|_| network())
+    }
+
     fn account(&self) -> Result<Value> {
         Ok(
             read(&self.dir.join("codex-credentials.json"))?.ok_or_else(reauth)?["accounts"][0]
@@ -255,7 +300,6 @@ impl Slot {
         } else {
             r["state"].as_str().unwrap_or("unbound")
         };
-        let failure = &r["last_refresh_error"];
         let models =
             r["models"].as_array().filter(|_| bound).map(|items| {
                 items.iter().map(|m|json!({
@@ -269,7 +313,7 @@ impl Slot {
             "has_token":access || renewable,"has_refresh":renewable,"renewal_verified":bound && r["last_refresh_success_at"].is_number(),
             "last_refresh_success_at":r["last_refresh_success_at"],"models":models,"models_fetched_at":r["models_fetched_at"],
             "recovery_state":if r["state"]=="refresh_outcome_unknown"{"refresh_outcome_unknown"}else{status},
-            "last_refresh_error":failure.is_object().then(||json!({"at":failure["at"],"stage":failure["stage"],"outcome_unknown":failure["outcome_unknown"]}))}),
+            "last_refresh_error":journal::public_error(&r["last_refresh_error"])}),
         )
     }
     pub fn set_enabled(&self, enabled: bool) -> Result<Value> {
@@ -288,10 +332,7 @@ impl Slot {
     pub fn unbind(&self) -> Result<Value> {
         let _lock = self.lock()?;
         if let Some(r) = self.record()? {
-            save(
-                &self.path(),
-                &json!({"enabled":false,"host_id":r["host_id"],"state":"unbound"}),
-            )?;
+            save(&self.path(), &Self::unbound(&r["host_id"]))?;
         }
         cancel(self, None);
         self.view()
@@ -317,14 +358,21 @@ impl Slot {
                     gate
                 })
             };
-            let _guard = gate.lock().await;
+            let guard = gate.lock_owned().await;
             let latest = self.record()?.ok_or_else(reauth)?;
             self.ensure_owner(&latest)?;
             if latest["revision"] != r["revision"] || latest["owner"] != r["owner"] {
                 return Err(error(409, "siwc_account_changed"));
             }
             r = if can_renew(&latest) && refresh_at(&latest) <= now() {
-                journal::renew(self, &latest, client).await?
+                let (slot, client) = (self.clone(), client.clone());
+                // Keep the gate until the rotated grant is durable, even on caller disconnect.
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    journal::renew(&slot, &latest, &client).await
+                })
+                .await
+                .map_err(|_| storage())??
             } else {
                 latest
             };

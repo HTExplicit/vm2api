@@ -7,7 +7,7 @@ codex-proxy-rs
 - 来源：https://github.com/zyycn/codex-proxy-rs，目录 backend/crates/providers/openai/src/credential/siwc/
 - 版本：提交 2bc2aab4c 引入，取自移除它的提交 f287348ed 的上一个版本
 - 许可证：Apache License 2.0（全文见下）
-- 用在：crates/gateway/gateway-bin/src/cp_routes/codex_siwc.rs（用 ChatGPT 登录的授权、换票和刷新协议）
+- 用在：crates/gateway/gateway-bin/src/cp_routes/codex_siwc.rs 和 crates/gateway/gateway-upstream/src/siwc/auth.rs（用 ChatGPT 登录的授权、换票和刷新协议）
 - 修改：已由 vm2api 修改。验签改用 ring；凭证按槽位存成单个文件；请求经槽位出口发出；去掉推理转发
 
 原仓库没有 NOTICE 文件。
