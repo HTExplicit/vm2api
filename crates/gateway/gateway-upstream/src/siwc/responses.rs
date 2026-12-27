@@ -184,11 +184,56 @@ struct Prefix {
     uncertain: bool,
     len: usize,
 }
+// Normalize only the two lossless forms emitted by our Responses
+// renderer. IDs, phases, annotations, tools and all unknown fields still
+// require exact JSON. The original items remain intact for recovery.
+fn plain_message(v: &Value) -> Option<(&str, &str)> {
+    let role = v["role"].as_str()?;
+    if v["type"] != "message"
+        || !matches!(role, "user" | "assistant")
+        || !v.as_object()?.keys().all(|k| {
+            matches!(k.as_str(), "role" | "type" | "content")
+                || (k == "status" && role == "assistant" && v[k] == "completed")
+        })
+    {
+        return None;
+    }
+    let text = match &v["content"] {
+        Value::String(s) if role == "user" => s.as_str(),
+        Value::Array(parts) if parts.len() == 1 => {
+            let part = &parts[0];
+            let kind = if role == "user" {
+                "input_text"
+            } else {
+                "output_text"
+            };
+            if part["type"] != kind
+                || !part.as_object()?.keys().all(|k| {
+                    matches!(k.as_str(), "type" | "text")
+                        || (k == "annotations"
+                            && role == "assistant"
+                            && part[k].as_array().is_some_and(Vec::is_empty))
+                })
+            {
+                return None;
+            }
+            part["text"].as_str()?
+        }
+        _ => return None,
+    };
+    Some((role, text))
+}
 impl Prefix {
     fn push(&mut self, v: &Value) {
         // Preserve the exact compact JSON representation without allocating
         // a second copy of each base64 image or tool result.
-        if serde_json::to_writer(&mut self.hash, v).is_err() {
+        if let Some((role, text)) = plain_message(v) {
+            // A NUL cannot begin a serialized JSON value.
+            self.hash.update([0]);
+            self.hash.update(role.as_bytes());
+            self.hash.update((text.len() as u64).to_be_bytes());
+            self.hash.update(text.as_bytes());
+        } else if serde_json::to_writer(&mut self.hash, v).is_err() {
             self.uncertain = true;
         }
         self.hash.update(b"\n");
@@ -1585,6 +1630,34 @@ mod tests {
                 .finish(Prefix::default(), &json!({"response":{"output":[item]}}))
                 .matches(&full)
         );
+    }
+
+    #[test]
+    fn prefix_covers_only_lossless_message_rewrites() {
+        let prefix = |item: &Value| {
+            let mut p = Prefix::default();
+            p.push(item);
+            p
+        };
+        let raw = json!({"type":"message","role":"user","content":"same"});
+        let normalized =
+            json!({"role":"user","type":"message","content":[{"type":"input_text","text":"same"}]});
+        assert!(prefix(&raw).matches(&prefix(&normalized)));
+        let reply = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"same"}]});
+        let rendered = json!({"type":"message","content":[{"type":"output_text","text":"same","annotations":[]}],"role":"assistant","status":"completed"});
+        assert!(prefix(&reply).matches(&prefix(&rendered)));
+        assert!(!prefix(&raw).matches(&prefix(&reply)));
+        for key in ["id", "phase", "extra", "status"] {
+            let mut other = rendered.clone();
+            other[key] = json!("changed");
+            assert!(!prefix(&other).matches(&prefix(&reply)));
+        }
+        let mut other = rendered.clone();
+        other["content"][0]["annotations"] = json!([{"type":"file_citation"}]);
+        assert!(!prefix(&other).matches(&prefix(&reply)));
+        let mut changed = raw.clone();
+        changed["content"] = json!("same ");
+        assert!(!prefix(&raw).matches(&prefix(&changed)));
     }
 
     #[test]

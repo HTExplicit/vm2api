@@ -3773,3 +3773,39 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
         clean_text
     );
 }
+
+#[test]
+fn unindexed_text_deltas_reconcile_once_without_merging_distinct_items() {
+    for fast in [false, true] {
+        let mut decoder = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        let item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply"}]});
+        for frame in [
+            json!({"type":"response.output_text.delta","delta":"re"}),
+            json!({"type":"response.output_text.delta","delta":"ply"}),
+            json!({"type":"response.output_item.done","item":item,"output_index":0}),
+            json!({"type":"response.output_item.done","item":item,"output_index":1}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[item,item]}}),
+        ] {
+            let event = if fast {
+                frame["type"].as_str()
+            } else {
+                Some("response")
+            };
+            decoder
+                .decode_chunk(event, &frame.to_string(), &mut events)
+                .unwrap();
+        }
+        let text: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                FlatStreamEvent::TextDelta { index, text, .. } => Some((*index, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text.len(), 3);
+        assert_eq!(text[0].0, text[1].0);
+        assert_ne!(text[0].0, text[2].0);
+        assert_eq!(text[2].1, "reply");
+    }
+}
