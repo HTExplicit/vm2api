@@ -1813,6 +1813,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reloaded_positive_credits_trigger_recheck_without_opening_a_spent_plan() {
+        let mut vm = codex_vm_with_account("account-a");
+        let owner = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
+        vm["codex"]["extra"] = json!({"codex_quota_account": owner});
+        vm["codex"]["credits"] = json!({
+            "has_credits": true, "unlimited": false, "balance": "10",
+            "fetched_at": iso(CLOCK_T0 - scheduler_proto::CODEX_CREDITS_TTL_MS - 1)
+        });
+        let (engine, clock) = boot_codex_engine_from_records(&vm, None);
+        push_passive_reading(
+            &engine,
+            100.,
+            100.,
+            Some(CLOCK_T0 + 3_600_000),
+            Some(CLOCK_T0 + 86_400_000),
+        );
+        let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+        assert!(gate_reached(&engine));
+        assert!(engine.codex_credit_check_pending(NODE_KEY, &grant));
+        control_plane_tick(&engine, &vm, None);
+        assert!(gate_reached(&engine));
+        assert!(engine.codex_credit_check_pending(NODE_KEY, &grant));
+        let mut switched = vm.clone();
+        switched["codex"]["chatgpt_account_id"] = json!("account-b");
+        let (other, _) = boot_codex_engine_from_records(&switched, None);
+        let other_grant = other.config_snapshot().codex_grant(NODE_KEY).unwrap();
+        assert!(!engine.codex_credit_check_pending(NODE_KEY, &other_grant));
+        assert!(
+            other
+                .config_snapshot()
+                .get_node(NODE_KEY)
+                .unwrap()
+                .codex_credits_expires_at_ms
+                .is_none()
+        );
+        clock.advance_ms(1);
+        vm["codex"]["credits"] =
+            json!({"has_credits":false,"balance":"0","fetched_at":iso(engine.now_ms())});
+        control_plane_tick(&engine, &vm, None);
+        assert!(gate_reached(&engine));
+        assert!(!engine.codex_credit_check_pending(NODE_KEY, &grant));
+    }
+
+    #[tokio::test]
+    async fn fresh_credits_allow_new_continuing_and_pinned_codex_turns_at_both_limits() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let (usage, credits) = refreshed_usage(engine.now_ms(), 100., 100.);
+        assert!(push_persisted_quota_reading(
+            &engine,
+            "vm-test",
+            &usage,
+            Some(&credits),
+            engine.now_ms() as i64
+        ));
+        let mut req = credit_request("new");
+        req.session_id = "credit-session".into();
+        assert!(engine.explain(req.clone()).await.unwrap().ok);
+        req.is_admin_diagnostic = true;
+        req.pin_node_key = Some(NODE_KEY.into());
+        assert_eq!(
+            engine.acquire(req).await.unwrap().selected_node.node_key,
+            NODE_KEY
+        );
+        let mut next = credit_request("next");
+        next.session_id = "credit-session".into();
+        assert!(engine.explain(next.clone()).await.unwrap().ok);
+        clock.advance_ms(scheduler_proto::CODEX_CREDITS_TTL_MS + 1);
+        assert!(!engine.explain(next).await.unwrap().ok);
+    }
+
     #[tokio::test]
     async fn stale_weekly_credits_share_one_read_and_reselect() {
         let (engine, clock) = boot_codex_engine_with_clock();

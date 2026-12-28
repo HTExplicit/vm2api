@@ -44,7 +44,7 @@ impl SchedulerEngine {
             && st.node_cooldown_until_ms <= now
             && !admission::is_node_state_hard_unavailable(&st, Some(node), now)
             && admission::temp_park_until_live(&st, Some(node), now).is_none()
-            && admission::codex_credit_expiry(node, Some(&st)).is_some_and(|exp| exp < now)
+            && admission::codex_credits_need_recheck(node, Some(&st), now)
             && admission::quota_soft_exhausted_with_state(
                 node,
                 Some(&st),

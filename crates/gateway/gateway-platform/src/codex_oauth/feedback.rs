@@ -67,15 +67,19 @@ impl CodexSignal {
                 .any(|f| f.trim().eq_ignore_ascii_case(s))
         };
         let find = |codes: &'static [&'static str]| codes.iter().copied().find(|c| has(c));
+        // SIWC wraps its application limit in invalid_request_error, including
+        // inside HTTP 200 response.failed events. A generic validation error
+        // without this structured code must still stay request-scoped.
+        const SHARING_LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
         if find(&[
             "runtime_queue_full",
             "slot_busy",
             "pool_overloaded",
             "no_capacity",
-            "invalid_request_error",
             "request_cancelled",
         ])
         .is_some()
+            || (has("invalid_request_error") && !has(SHARING_LIMIT))
             || matches!(status, 403 | 408 | 499 | 504)
         {
             return None;
@@ -94,10 +98,7 @@ impl CodexSignal {
                 "credit_balance_exhausted",
             ]) {
                 (Account, code, 429)
-            } else if let Some(code) = find(&[
-                "subscription_sharing_usage_limit_exceeded",
-                "rate_limit_exceeded",
-            ]) {
+            } else if let Some(code) = find(&[SHARING_LIMIT, "rate_limit_exceeded"]) {
                 (RateLimit, code, 429)
             } else if matches!(status, 200 | 429 | 500 | 502 | 503 | 529)
                 && let Some(code) = find(&[

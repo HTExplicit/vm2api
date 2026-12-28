@@ -1470,8 +1470,10 @@ pub fn extract_codex_credits_status(vm: &Value, now: f64) -> Option<CodexCredits
         Some(fetched) => {
             let exp = (fetched + CODEX_CREDITS_TTL_MS).floor().max(0.0) as u64;
             let fresh = now - fetched <= CODEX_CREDITS_TTL_MS;
-            let spendable = fresh && (unlimited || has_credits);
-            (spendable, spendable.then_some(exp))
+            // Preserve a positive sample's original expiry across boot and telemetry
+            // reloads. Once expired it may trigger a recheck, never an admission.
+            let positive = unlimited || has_credits;
+            (fresh && positive, positive.then_some(exp))
         }
         None => (false, None),
     };
@@ -2073,6 +2075,13 @@ mod codex_credits_tests {
         )
         .expect("stale credits");
         assert!(!stale.has_spendable_credits);
+        assert_eq!(stale.expires_at_ms, Some(now as u64 - 1_000));
+        let empty = extract_codex_credits_status(
+            &json!({"codex_credits":{"has_credits":false,"balance":"10","fetched_at": now - CODEX_CREDITS_TTL_MS - 1_000.0}}),
+            now,
+        ).unwrap();
+        assert!(!empty.has_spendable_credits);
+        assert_eq!(empty.expires_at_ms, None);
     }
 
     #[test]
@@ -2257,21 +2266,31 @@ mod codex_credits_tests {
             default_subagents: None,
         };
         let fetched = now - 30_000.0;
-        for (has, ms) in [
-            (false, json!(iso_millis(fetched).unwrap())),
-            (true, json!(fetched)),
+        let stale = now - CODEX_CREDITS_TTL_MS - 1.0;
+        for (has, ms, sampled) in [
+            (false, json!(iso_millis(fetched).unwrap()), fetched),
+            (true, json!(fetched), fetched),
+            (true, json!(iso_millis(stale).unwrap()), stale),
         ] {
             let vm = json!({"id": "cx-cr", "platform": "openai", "codex_kernel": true,
                 "codex": {"credits": {"has_credits": has, "unlimited": false, "fetched_at": ms}}});
             let upd =
                 codex_telemetry_update(&vm, None, None, now, true, false, 0.0, true, &ctx, None)
                     .unwrap();
-            assert_eq!(upd["has_spendable_credits"], json!(has));
-            assert_eq!(
-                upd["codex_credits_sampled_at_ms"],
-                json!(fetched as u64),
-                "has_credits={has}"
-            );
+            let node = build_codex_node(&vm, None, 0, None, None, &ctx)
+                .unwrap()
+                .node;
+            for sample in [&node, &upd] {
+                assert_eq!(
+                    sample["has_spendable_credits"],
+                    has && sampled + CODEX_CREDITS_TTL_MS >= now
+                );
+                assert_eq!(
+                    sample["codex_credits_expires_at_ms"].as_u64(),
+                    has.then_some((sampled + CODEX_CREDITS_TTL_MS) as u64)
+                );
+            }
+            assert_eq!(upd["codex_credits_sampled_at_ms"], json!(sampled as u64));
         }
     }
 

@@ -7,6 +7,7 @@ import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { describeCodexCredits } from './openai-credits'
 import { SlotBrowserDialog } from './slot-browser-dialog'
 
 type Attempt = { session_id: string; auth_url: string; expires_at: number }
@@ -32,6 +33,7 @@ export function CodexSiwcPanel({
   const path = '/api/panel/vms/' + encodeURIComponent(vm.id) + '/siwc'
   const state = vm.codex_siwc
   const now = useNow()
+  const credits = describeCodexCredits(vm, now)
   const nextRefresh = state?.next_refresh_at
   const failure = state?.last_refresh_error
   const [attempt, setAttempt] = useState<Attempt | null>(null)
@@ -112,8 +114,25 @@ export function CodexSiwcPanel({
           {failure.at != null && ` · 记录于 ${fmtExpiresAt(failure.at)}`}
         </p>
       ) : null}
+      {state?.bound && (
+        <p className='flex flex-wrap items-baseline gap-x-2 text-xs'>
+          <span className='text-muted-foreground'>GPT 账号点数</span>
+          <span className='font-medium tabular-nums'>
+            {credits.balanceText}
+          </span>
+          {credits.statusKey !== 'unknown' && (
+            <span className='text-muted-foreground'>
+              {credits.statusKey === 'spendable'
+                ? '有可用点数'
+                : credits.statusText}
+            </span>
+          )}
+        </p>
+      )}
       <p className='text-xs text-muted-foreground'>
-        使用当前槽位的 ChatGPT 计划调用模型。
+        套餐额度用完后，ChatGPT
+        可自动扣点。个人账号需允许应用使用点数，并将本应用的用量上限设为
+        100%。工作区按管理员授权执行。
         <a
           className='ms-1 underline underline-offset-2'
           href='https://chatgpt.com/settings/usage'
