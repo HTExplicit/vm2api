@@ -309,6 +309,7 @@ impl ResponsesUpstreamEventDecoder {
             item_id: emit_id,
             revised_prompt: None,
             has_output_logprobs: emit_logprobs,
+            encrypted_function_args: None,
         });
     }
 
@@ -415,6 +416,7 @@ impl ResponsesUpstreamEventDecoder {
                 item_id: Some(item_id),
                 revised_prompt: None,
                 has_output_logprobs: false,
+                encrypted_function_args: None,
             });
         }
         out.push(FlatStreamEvent::ToolCallStart {
@@ -757,6 +759,24 @@ impl ResponsesUpstreamEventDecoder {
                     Some(is_custom),
                 );
 
+                if !is_custom
+                    && !self.tool_slots[slot_idx].closed_on_stream
+                    && let Some(fields) = item
+                        .get("encrypted_function_args")
+                        .and_then(Value::as_array)
+                    && let Some(names) = fields
+                        .iter()
+                        .map(|name| name.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                {
+                    out.push(FlatStreamEvent::ItemMeta {
+                        index: self.tool_slots[slot_idx].flat_index,
+                        item_id: None,
+                        revised_prompt: None,
+                        has_output_logprobs: false,
+                        encrypted_function_args: Some(names),
+                    });
+                }
                 if is_done {
                     let item_args = if is_custom {
                         item.get("input").and_then(Value::as_str)
@@ -1014,6 +1034,7 @@ impl ResponsesUpstreamEventDecoder {
                         item_id: item_id.map(str::to_owned),
                         revised_prompt,
                         has_output_logprobs: false,
+                        encrypted_function_args: None,
                     });
                 }
                 out.push(FlatStreamEvent::MediaOutput {
@@ -1484,7 +1505,16 @@ impl ResponsesUpstreamEventDecoder {
                 } else {
                     val.get("arguments").and_then(Value::as_str)
                 };
-                self.reconcile_tool_done_args(slot_idx, full_args, true, out);
+                // Codex needs the delivery marker on output_item.done. It normally
+                // arrives after arguments.done, so keep streaming until the item closes.
+                let close = is_custom
+                    || !matches!(
+                        self.tool_slots[slot_idx].name.as_str(),
+                        "collaboration__spawn_agent"
+                            | "collaboration__send_message"
+                            | "collaboration__followup_task"
+                    );
+                self.reconcile_tool_done_args(slot_idx, full_args, close, out);
             }
             "response.failed" | "error" => {
                 if let Some(open_idx) = self.open_tool_slot {

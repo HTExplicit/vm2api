@@ -110,7 +110,7 @@ vm2api 先选模型的上下文价格档，再将订阅倍率应用于输入、�
 
 别名路径（无 `/v1` 前缀）与上表相同处理函数。
 
-通过 SIWC 使用 Codex V2 本地子代理时，`collaboration` 下的 `spawn_agent`、`send_message` 和 `followup_task` 以明文参数传递任务正文。客户端继续使用原工具名。续接父会话或子会话时，网关按原顺序回放 `agent_message.content`，将标记为 `encrypted_content` 的字符串原样放入 `input_text`。若发送方保存的是真实密文，接收方看到的是密文字符串，需要原文时可从发送方补充。
+通过 SIWC 使用 Codex V2 本地子代理时，网关保留 `collaboration` 下 `spawn_agent`、`send_message`、`followup_task` 的工具名和参数标记。支持明文的调用以 `encrypted_function_args: []` 标明。SIWC 不接收原生 `agent_message`，网关将它转换为普通用户消息，按顺序保留可读内容。受保护的片段只在对应位置显示正文不可用的提示。若任务仅有受保护的正文，子代理无法据此执行任务。网关不会为此改走普通 Codex OAuth。
 
 普通 API 密钥（`category: api`）的 `all / anthropic / openai` 只按端点协议范围调度，不要求绑定 VM；官方 API 端点自动公开相应协议目录。
 

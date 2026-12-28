@@ -218,11 +218,6 @@ fn responses_video_tool_outputs_replay_as_user_items() {
 
 #[test]
 fn responses_compaction_survives_stream_and_terminal_replay() {
-    use gateway_proto::wire::openai_responses::{
-        OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
-    };
-    use gateway_proto::wire::{ClientResponseRenderer, ClientStreamEncoder};
-
     let item = json!({"type":"compaction","id":"cmp_test","encrypted_content":"sealed-test"});
     let response = json!({"id":"resp_c","status":"completed","output":[item]});
     for mode in ["json", "done_and_terminal", "done_only", "terminal_only"] {
@@ -248,40 +243,114 @@ fn responses_compaction_survives_stream_and_terminal_replay() {
             }
             decoder.finish(&mut events).unwrap();
         }
-        let mut collector = FlatResultCollector::new();
-        let mut sse = OpenAiResponsesStreamEncoder::new_sse();
-        let mut ws = OpenAiResponsesStreamEncoder::new_websocket();
-        let mut sse_bytes = bytes::BytesMut::new();
-        let mut ws_frames = Vec::<Value>::new();
-        for event in events {
-            collector.push(event.clone());
-            sse.encode(event.clone(), &mut sse_bytes).unwrap();
-            for frame in ws.encode_ws_frames(event).unwrap() {
-                ws_frames.push(serde_json::from_str(&frame).unwrap());
+        assert_responses_output(events, &response["output"], mode);
+    }
+}
+
+#[test]
+fn collaboration_argument_markers_follow_each_call_across_transports() {
+    let mut output = vec![];
+    for (index, name) in ["spawn_agent", "send_message", "followup_task"]
+        .iter()
+        .enumerate()
+    {
+        let mut item = json!({"type":"function_call","namespace":"collaboration","name":name,
+            "id":format!("fc_{index}"),"call_id":format!("call_{index}"),"status":"completed",
+            "arguments":json!({"message":format!("fixture-{index}")}).to_string()});
+        match index {
+            0 => item["encrypted_function_args"] = json!([]),
+            1 => item["encrypted_function_args"] = json!(["message"]),
+            _ => {}
+        }
+        output.push(item);
+    }
+    let response = json!({"id":"resp_calls","status":"completed","output":output});
+    for mode in ["json", "stream", "terminal_only", "done_only"] {
+        let mut decoder = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        if mode == "json" {
+            decoder.decode_json_events(&response, &mut events).unwrap();
+        } else {
+            for (index, item) in output.iter().enumerate() {
+                let mut added = item.clone();
+                added["status"] = json!("in_progress");
+                added["arguments"] = json!("");
+                added
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("encrypted_function_args");
+                for frame in [
+                    json!({"type":"response.output_item.added","output_index":index,"item":added}),
+                    json!({"type":"response.function_call_arguments.delta","output_index":index,"item_id":item["id"],"delta":item["arguments"]}),
+                    json!({"type":"response.function_call_arguments.done","output_index":index,"item_id":item["id"],"name":item["name"],"arguments":item["arguments"]}),
+                ] {
+                    decoder
+                        .decode_chunk(None, &frame.to_string(), &mut events)
+                        .unwrap();
+                }
+                if mode != "terminal_only" {
+                    let done = json!({"type":"response.output_item.done","output_index":index,"item":item});
+                    decoder
+                        .decode_chunk(None, &done.to_string(), &mut events)
+                        .unwrap();
+                }
             }
+            let mut terminal = response.clone();
+            if mode == "done_only" {
+                terminal["output"] = json!([]);
+            }
+            decoder
+                .decode_chunk(
+                    None,
+                    &json!({"type":"response.completed","response":terminal}).to_string(),
+                    &mut events,
+                )
+                .unwrap();
+            decoder.finish(&mut events).unwrap();
         }
-        let rendered = OpenAiResponsesResponseRenderer
-            .render(&collector.finish().unwrap())
-            .unwrap();
-        let aggregate: Value = serde_json::from_slice(&rendered.body).unwrap();
-        assert_eq!(aggregate["output"], response["output"], "{mode}");
-        let sse_frames: Vec<Value> = std::str::from_utf8(&sse_bytes)
-            .unwrap()
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .map(|data| serde_json::from_str(data).unwrap())
+        assert_responses_output(events, &response["output"], mode);
+    }
+}
+
+fn assert_responses_output(events: Vec<FlatStreamEvent>, expected: &Value, mode: &str) {
+    use gateway_proto::wire::openai_responses::{
+        OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+    };
+    use gateway_proto::wire::{ClientResponseRenderer, ClientStreamEncoder};
+
+    let mut collector = FlatResultCollector::new();
+    let mut sse = OpenAiResponsesStreamEncoder::new_sse();
+    let mut ws = OpenAiResponsesStreamEncoder::new_websocket();
+    let mut sse_bytes = bytes::BytesMut::new();
+    let mut ws_frames = Vec::<Value>::new();
+    for event in events {
+        collector.push(event.clone());
+        sse.encode(event.clone(), &mut sse_bytes).unwrap();
+        for frame in ws.encode_ws_frames(event).unwrap() {
+            ws_frames.push(serde_json::from_str(&frame).unwrap());
+        }
+    }
+    let rendered = OpenAiResponsesResponseRenderer
+        .render(&collector.finish().unwrap())
+        .unwrap();
+    let aggregate: Value = serde_json::from_slice(&rendered.body).unwrap();
+    assert_eq!(aggregate["output"], *expected, "{mode}");
+    let sse_frames: Vec<Value> = std::str::from_utf8(&sse_bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    for frames in [&sse_frames, &ws_frames] {
+        let emitted: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "response.output_item.done")
+            .map(|frame| frame["item"].clone())
             .collect();
-        for frames in [&sse_frames, &ws_frames] {
-            let emitted: Vec<_> = frames
-                .iter()
-                .filter(|frame| frame["type"] == "response.output_item.done")
-                .collect();
-            assert_eq!(emitted.len(), 1, "{mode}");
-            assert_eq!(emitted[0]["item"], item, "{mode}");
-            let terminal = frames.last().unwrap();
-            assert_eq!(terminal["type"], "response.completed", "{mode}");
-            assert_eq!(terminal["response"]["output"], response["output"], "{mode}");
-        }
+        assert_eq!(Value::Array(emitted), *expected, "{mode}");
+        let terminal = frames.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed", "{mode}");
+        assert_eq!(terminal["response"]["output"], *expected, "{mode}");
     }
 }
 
