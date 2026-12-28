@@ -213,6 +213,9 @@ pub enum FlatStreamEvent {
         revised_prompt: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         has_output_logprobs: bool,
+        /// Responses function argument names. An explicit empty list differs from omission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_function_args: Option<Vec<String>>,
     },
 }
 
@@ -329,6 +332,9 @@ pub struct CollectedFlatResponse {
     /// Upstream OpenAI Responses tool namespaces keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_namespaces: BTreeMap<usize, CompactString>,
+    /// Responses function argument metadata by collected tool block.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub encrypted_function_args: BTreeMap<usize, Vec<String>>,
     /// Upstream OpenAI Responses item IDs (`msg_...`, `fc_...`, `ctc_...`, `ig_...`) keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub item_ids: BTreeMap<usize, String>,
@@ -392,6 +398,7 @@ pub struct FlatResultCollector {
     role: FlatRole,
     slots: BTreeMap<u32, BlockAccumulator>,
     item_meta_ids: BTreeMap<u32, String>,
+    encrypted_function_args: BTreeMap<u32, Vec<String>>,
     item_revised_prompts: BTreeMap<u32, String>,
     item_text_logprobs: BTreeSet<u32>,
     search_results: Vec<(Option<String>, Value)>,
@@ -535,7 +542,11 @@ impl FlatResultCollector {
                 item_id,
                 revised_prompt,
                 has_output_logprobs,
+                encrypted_function_args,
             } => {
+                if let Some(fields) = encrypted_function_args {
+                    self.encrypted_function_args.insert(index, fields);
+                }
                 if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
                     self.item_meta_ids.entry(index).or_insert(id);
                 }
@@ -659,6 +670,7 @@ impl FlatResultCollector {
         let mut reasoning_item_ids = BTreeMap::new();
         let mut custom_tool_blocks = BTreeSet::new();
         let mut tool_namespaces = BTreeMap::new();
+        let mut encrypted_function_args = BTreeMap::new();
         let mut item_ids = BTreeMap::new();
         let mut image_revised_prompts = BTreeMap::new();
         let mut text_logprobs_blocks = BTreeSet::new();
@@ -738,6 +750,9 @@ impl FlatResultCollector {
                     if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
                         tool_namespaces.insert(pos, ns);
                     }
+                    if let Some(fields) = self.encrypted_function_args.get(&idx) {
+                        encrypted_function_args.insert(pos, fields.clone());
+                    }
                     if let Some(id) = self.item_meta_ids.get(&idx) {
                         item_ids.insert(pos, id.clone());
                     }
@@ -780,6 +795,7 @@ impl FlatResultCollector {
             reasoning_item_ids,
             custom_tool_blocks,
             tool_namespaces,
+            encrypted_function_args,
             item_ids,
             image_revised_prompts,
             text_logprobs_blocks,

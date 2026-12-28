@@ -357,11 +357,25 @@ fn prepare(mut v: Value, session: Option<&str>) -> Result<Value> {
                 return Err(unsupported());
             }
             if item["type"] == "agent_message" {
+                // Accept the same direct text forms as the Responses input parser.
+                if let Some(text) = item
+                    .get("content")
+                    .or_else(|| item.get("text"))
+                    .or_else(|| item.get("message"))
+                    .and_then(Value::as_str)
+                {
+                    *item = json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]});
+                    continue;
+                }
                 let mut parts = vec![];
                 for c in item["content"].as_array().ok_or_else(unsupported)? {
                     let text = match c["type"].as_str() {
                         Some("input_text") => c["text"].as_str(),
-                        Some("encrypted_content") => c["encrypted_content"].as_str(),
+                        // SIWC accepts ordinary messages, but cannot consume protected
+                        // agent parts. Keep the envelope and the position of each gap.
+                        Some("encrypted_content") => {
+                            Some("[Protected agent message unavailable on SIWC.]")
+                        }
                         _ => None,
                     }
                     .ok_or_else(unsupported)?;
@@ -1418,6 +1432,49 @@ mod tests {
             let mut delta = json!({"previous_response_id":id, "input":[{"type":"message"}]});
             assert_eq!(frame(&mut delta, Some(&parent), None).unwrap().0.len, 1);
             assert!(take_live(key, binding, Some(id)).is_err());
+        }
+    }
+
+    #[test]
+    fn siwc_agent_history_keeps_readable_parts_without_promoting_protected_payloads() {
+        let mut body = prepare(json!({"model":"gpt-test","multi_agent":{},"input":[
+            {"type":"agent_message","content":[
+                {"type":"input_text","text":"Task name: /root/check\nPayload:\n"},
+                {"type":"encrypted_content","encrypted_content":"opaque-task"},
+                {"type":"input_text","text":"visible context"}
+            ]},
+            {"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"opaque-only"}]},
+            {"type":"agent_message","content":[{"type":"input_text","text":"follow up"}]},
+            {"type":"reasoning","encrypted_content":"reasoning-test"},
+            {"type":"compaction","encrypted_content":"summary-test"},
+            {"type":"agent_message","text":"follow up"},
+            {"type":"agent_message","message":"follow up"},
+            {"type":"agent_message","content":"follow up"}
+        ]}),None).unwrap();
+        assert!(body.get("multi_agent").is_none());
+        assert!(!body.to_string().contains("opaque-"));
+        assert!(!body.to_string().contains("agent_message"));
+        let mut ws = body.clone();
+        frame(&mut ws, None, None).unwrap();
+        inline_history(&mut body);
+        assert_eq!(ws["input"], body["input"]);
+        let items = &body["input"];
+        assert_eq!(items[0]["role"], "user");
+        assert_eq!(
+            items[0]["content"][0]["text"],
+            "Task name: /root/check\nPayload:\n"
+        );
+        assert_eq!(items[0]["content"][1]["type"], "input_text");
+        assert_eq!(items[0]["content"][2]["text"], "visible context");
+        assert!(nonempty(&items[1]["content"][0]["text"]));
+        assert_eq!(
+            items[2],
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"follow up"}]})
+        );
+        assert_eq!(items[3]["encrypted_content"], "reasoning-test");
+        assert_eq!(items[4]["encrypted_content"], "summary-test");
+        for direct in &items.as_array().unwrap()[5..] {
+            assert_eq!(direct, &items[2]);
         }
     }
 

@@ -2658,6 +2658,7 @@ pub struct OpenAiResponsesStreamEncoder {
     namespaced_tools: BTreeMap<String, (CompactString, String)>,
     pending_reasoning_item_ids: HashMap<u32, String>,
     pending_item_ids: HashMap<u32, String>,
+    encrypted_function_args: HashMap<u32, Vec<String>>,
     pending_revised_prompts: HashMap<u32, String>,
     pending_text_logprobs: HashSet<u32>,
     response_id: String,
@@ -3055,6 +3056,9 @@ impl OpenAiResponsesStreamEncoder {
         if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
             completed_obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
         }
+        if let Some(fields) = self.encrypted_function_args.remove(&upstream_index) {
+            completed_obj.insert("encrypted_function_args".into(), json!(fields));
+        }
         completed_obj.insert("arguments".to_owned(), Value::String(args));
         completed_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
         let completed_item = Value::Object(completed_obj);
@@ -3137,7 +3141,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 item_id,
                 revised_prompt,
                 has_output_logprobs,
+                encrypted_function_args,
             } => {
+                if let Some(fields) = encrypted_function_args {
+                    self.encrypted_function_args.insert(index, fields);
+                }
                 if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
                     self.pending_item_ids.insert(index, id);
                 }
@@ -3708,6 +3716,9 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     added_obj.insert("name".to_owned(), Value::String(wire_name.clone()));
                     if let Some(ref ns) = wire_namespace {
                         added_obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+                    }
+                    if let Some(fields) = self.encrypted_function_args.get(&index) {
+                        added_obj.insert("encrypted_function_args".into(), json!(fields));
                     }
                     added_obj.insert("arguments".to_owned(), Value::String(String::new()));
                     added_obj.insert("status".to_owned(), Value::String("in_progress".to_owned()));
@@ -4314,6 +4325,9 @@ impl OpenAiResponsesResponseRenderer {
                         fc_obj.insert("name".to_owned(), Value::String(wire_name));
                         if let Some(ns) = wire_namespace {
                             fc_obj.insert("namespace".to_owned(), Value::String(ns.to_string()));
+                        }
+                        if let Some(fields) = response.encrypted_function_args.get(&idx) {
+                            fc_obj.insert("encrypted_function_args".into(), json!(fields));
                         }
                         fc_obj.insert("arguments".to_owned(), Value::String(args.to_owned()));
                         fc_obj.insert("status".to_owned(), Value::String("completed".to_owned()));

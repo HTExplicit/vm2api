@@ -35,11 +35,16 @@ impl Mapping {
             }
             for t in ns["tools"].as_array().into_iter().flatten() {
                 let props = &t["parameters"]["properties"];
+                // Translation renames the entire namespace. A protected definition
+                // must also supersede any plain mapping inherited from a parent.
+                if props
+                    .as_object()
+                    .is_some_and(|p| p.values().any(|arg| arg["encrypted"] == true))
+                {
+                    return Self::default();
+                }
                 if t["type"] == "function"
                     && props["message"]["type"] == "string"
-                    && props
-                        .as_object()
-                        .is_some_and(|p| p.values().all(|arg| arg["encrypted"] != true))
                     && let Some(n @ ("spawn_agent" | "send_message" | "followup_task")) =
                         t["name"].as_str()
                 {
@@ -160,4 +165,39 @@ fn plain_namespace_round_trip() {
     map.restore(&mut e);
     assert_eq!(e["item"]["namespace"], "collaboration");
     assert_eq!(e["item"]["arguments"], "{}");
+    assert_eq!(e["item"]["encrypted_function_args"], json!([]));
+}
+
+#[test]
+fn additional_tools_restore_only_plain_messages_across_turns() {
+    for name in ["spawn_agent", "send_message", "followup_task"] {
+        let mut request = json!({"input":[{"type":"additional_tools","tools":[
+            {"type":"namespace","name":"collaboration","tools":[
+                {"type":"function","name":name,"parameters":{"properties":{"message":{"type":"string"}}}}
+            ]}
+        ]}]});
+        let mut protected = request.clone();
+        protected["input"][0]["tools"][0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"] =
+            json!(true);
+        let map = Mapping::from_request(&mut request, None);
+        let alias = &request["input"][0]["tools"][0]["name"];
+        assert_ne!(alias, "collaboration");
+        let delta = Mapping::from_request(&mut json!({"input":[]}), Some(&map));
+        let item = json!({"type":"function_call","namespace":alias,"name":name,
+            "call_id":"c","arguments":r#"{"message":"check status"}"#});
+        let mut event = json!({"type":"response.completed","response":{"output":[item]}});
+        delta.restore(&mut event);
+        let out = &event["response"]["output"][0];
+        assert_eq!(out["namespace"], "collaboration");
+        assert_eq!(out["name"], name);
+        assert_eq!(out["encrypted_function_args"], json!([]));
+        assert_eq!(out["arguments"], item["arguments"]);
+        let mut event = json!({"type":"response.output_item.done","item":item});
+        event["item"]["encrypted_function_args"] = json!(["message"]);
+        map.restore(&mut event);
+        assert_eq!(event["item"]["encrypted_function_args"], json!(["message"]));
+        let original = protected.clone();
+        assert!(!Mapping::from_request(&mut protected, Some(&map)).active());
+        assert_eq!(protected, original);
+    }
 }
