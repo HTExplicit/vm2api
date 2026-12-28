@@ -1816,15 +1816,19 @@ mod tests {
     #[test]
     fn reloaded_positive_credits_trigger_recheck_without_opening_a_spent_plan() {
         let mut vm = codex_vm_with_account("account-a");
-        vm["codex"]["credits"] = json!({"has_credits":true,"unlimited":false,"balance":"10",
-            "fetched_at":iso(CLOCK_T0-scheduler_proto::CODEX_CREDITS_TTL_MS-1)});
+        let owner = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
+        vm["codex"]["extra"] = json!({"codex_quota_account": owner});
+        vm["codex"]["credits"] = json!({
+            "has_credits": true, "unlimited": false, "balance": "10",
+            "fetched_at": iso(CLOCK_T0 - scheduler_proto::CODEX_CREDITS_TTL_MS - 1)
+        });
         let (engine, clock) = boot_codex_engine_from_records(&vm, None);
         push_passive_reading(
             &engine,
             100.,
             100.,
-            Some(CLOCK_T0 + 3600000),
-            Some(CLOCK_T0 + 86400000),
+            Some(CLOCK_T0 + 3_600_000),
+            Some(CLOCK_T0 + 86_400_000),
         );
         let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
         assert!(gate_reached(&engine));
@@ -1832,9 +1836,19 @@ mod tests {
         control_plane_tick(&engine, &vm, None);
         assert!(gate_reached(&engine));
         assert!(engine.codex_credit_check_pending(NODE_KEY, &grant));
-        let mut other = grant.clone();
-        other.account_key = "other-account".into();
-        assert!(!engine.codex_credit_check_pending(NODE_KEY, &other));
+        let mut switched = vm.clone();
+        switched["codex"]["chatgpt_account_id"] = json!("account-b");
+        let (other, _) = boot_codex_engine_from_records(&switched, None);
+        let other_grant = other.config_snapshot().codex_grant(NODE_KEY).unwrap();
+        assert!(!engine.codex_credit_check_pending(NODE_KEY, &other_grant));
+        assert!(
+            other
+                .config_snapshot()
+                .get_node(NODE_KEY)
+                .unwrap()
+                .codex_credits_expires_at_ms
+                .is_none()
+        );
         clock.advance_ms(1);
         vm["codex"]["credits"] =
             json!({"has_credits":false,"balance":"0","fetched_at":iso(engine.now_ms())});

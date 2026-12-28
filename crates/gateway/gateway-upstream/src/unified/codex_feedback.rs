@@ -247,7 +247,10 @@ mod tests {
                 decoder
                     .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
                     .unwrap();
-                assert!(events.iter().any(|e|matches!(e,gateway_ir::FlatStreamEvent::Error(s) if s.status==429 && s.retryable && s.code==code)));
+                assert!(events.iter().any(|e| matches!(e,
+                    gateway_ir::FlatStreamEvent::Error(s)
+                        if s.status == 429 && s.retryable && s.code == code
+                )));
                 let signal = signal(TargetChannel::CodexOAuth, &decoder).unwrap();
                 apply(&mut pending, signal, &mut diag, "gpt-5.4", 1000);
             } else {
