@@ -1740,7 +1740,7 @@ pub fn classify_node_with_state(
                     && cls.dispatchable_now
                     && !cls.ban_probe
                     && metrics.has_free_slot()
-                    && codex_credit_expiry(node, st_opt).is_some_and(|exp| exp < now_ms);
+                    && codex_credits_need_recheck(node, st_opt, now_ms);
                 if park_reason == Some("all_api_keys_cooling") {
                     cls.push_restrict(RestrictReason::RateLimited429);
                 } else {
@@ -3165,24 +3165,31 @@ pub(crate) fn codex_has_spendable_credits(
     st: Option<&NodeMutable>,
     now_ms: u64,
 ) -> bool {
-    is_codex_node(node) && codex_credit_expiry(node, st).is_some_and(|exp| now_ms <= exp)
+    let (spendable, expiry) = codex_credit_sample(node, st);
+    is_codex_node(node) && spendable && expiry.is_some_and(|exp| now_ms <= exp)
 }
 
-pub(crate) fn codex_credit_expiry(
+/// Both live and reloaded positive readings carry their original deadline.
+/// A newer empty reading has no deadline and supersedes the static sample.
+pub(crate) fn codex_credits_need_recheck(
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
-) -> Option<u64> {
-    let (spendable, expires_at_ms) = match st {
-        Some(s) if s.has_spendable_credits_live.is_some() => (
-            s.has_spendable_credits_live == Some(true),
-            s.codex_credits_expires_at_ms,
-        ),
-        _ => (
-            node.has_spendable_credits == Some(true),
-            node.codex_credits_expires_at_ms,
-        ),
-    };
-    expires_at_ms.filter(|&exp| spendable && exp > 0)
+    now_ms: u64,
+) -> bool {
+    let (_, expiry) = codex_credit_sample(node, st);
+    expiry.is_some_and(|exp| exp < now_ms)
+}
+
+fn codex_credit_sample(node: &BackendNodeConfig, st: Option<&NodeMutable>) -> (bool, Option<u64>) {
+    if let Some(s) = st
+        && let Some(spendable) = s.has_spendable_credits_live
+    {
+        return (spendable, s.codex_credits_expires_at_ms);
+    }
+    (
+        node.has_spendable_credits == Some(true),
+        node.codex_credits_expires_at_ms.filter(|&exp| exp > 0),
+    )
 }
 
 pub(crate) fn codex_probe_blocked(

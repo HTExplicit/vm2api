@@ -210,6 +210,69 @@ mod tests {
     }
 
     #[test]
+    fn siwc_app_limit_inside_invalid_request_uses_429_without_spending_or_clearing_credits() {
+        let code = "subscription_sharing_usage_limit_exceeded";
+        let error = json!({"type":"invalid_request_error","code":code});
+        for (frame, http, seconds) in [
+            (json!({"error":error}), 429, 60),
+            (
+                json!({"error":error,"headers":{"Retry-After":"42"}}),
+                400,
+                42,
+            ),
+            (json!({"type":"error","error":error}), 200, 60),
+            (
+                json!({"type":"response.failed","response":{"error":error},"resets_in_seconds":90}),
+                200,
+                90,
+            ),
+        ] {
+            let mut decoder = AnyUpstreamDecoder::Responses(
+                gateway_platform::codex_oauth::ResponsesUpstreamEventDecoder::for_codex("test"),
+            );
+            let mut pending = PendingAttemptFailure::from_canonical(
+                gateway_ir::CanonicalStreamError {
+                    code: code.into(),
+                    status: http,
+                    message: String::new(),
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                },
+                None,
+                true,
+            );
+            let mut diag = AttemptDiagnostics::default();
+            if http == 200 {
+                let mut events = Vec::new();
+                decoder
+                    .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
+                    .unwrap();
+                assert!(events.iter().any(|e|matches!(e,gateway_ir::FlatStreamEvent::Error(s) if s.status==429 && s.retryable && s.code==code)));
+                let signal = signal(TargetChannel::CodexOAuth, &decoder).unwrap();
+                apply(&mut pending, signal, &mut diag, "gpt-5.4", 1000);
+            } else {
+                let signal = CodexSignal::parse(&frame, http).unwrap();
+                apply_http(&mut pending, &signal, &mut diag, "gpt-5.4", 1000, true);
+            }
+            let report = pending.to_failure_report(None);
+            assert_eq!(report.http_status, 429);
+            assert_eq!(report.error_class, ErrorClass::RateLimit429);
+            assert_eq!(report.error_signature.as_deref(), Some(code));
+            assert_eq!(report.cooldown_scope.as_deref(), Some("gpt-5.4"));
+            assert_eq!(report.retry_after_sec, Some(seconds));
+            assert_eq!(report.quota_exhausted_confirmed, Some(false));
+            assert!(!pending.retry_same_account);
+        }
+        let invalid = json!({"error":{"type":"invalid_request_error","code":"validation_error","message":code}});
+        assert!(CodexSignal::parse(&invalid, 400).is_none());
+        let exhausted = json!({"error":{"code":"credit_balance_exhausted"}});
+        assert_eq!(
+            CodexSignal::parse(&exhausted, 429).unwrap().kind,
+            CodexSignalKind::Account
+        );
+    }
+
+    #[test]
     fn only_native_pre_output_overload_preserves_an_allowed_same_slot_retry() {
         let v = json!({"error":{"code":"server_is_overloaded"}});
         let signal = CodexSignal::parse(&v, 503).unwrap();

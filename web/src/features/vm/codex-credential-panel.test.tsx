@@ -47,6 +47,26 @@ describe('OpenAI credential entry points', () => {
     expect(admin).toContain('切回普通 Codex')
     expect(admin).toContain('本地解绑')
     expect(admin).toContain('GPT 5.4')
+    expect(admin).toContain('GPT 账号点数')
+    expect(admin).toContain('未查询')
+    expect(admin).toContain('允许应用使用点数')
+    expect(admin).toContain('100%')
+    expect(admin).toContain('https://chatgpt.com/settings/usage')
+    const withCredits = (age: number) =>
+      render('admin', {
+        ...connected,
+        codex_credits: {
+          has_credits: true,
+          balance: '1200.50',
+          fetched_at: Date.now() - age,
+        },
+      })
+    const fresh = withCredits(0)
+    expect(fresh).toContain('1,200.50 积分')
+    expect(fresh).toContain('有可用点数')
+    const stale = withCredits(11 * 60_000)
+    expect(stale).toContain('余额待刷新')
+    expect(stale).not.toContain('有可用点数')
     expect(render('user', connected)).not.toContain('Sign in with ChatGPT')
     expect(render('admin')).not.toContain('Sign in with ChatGPT')
   })
