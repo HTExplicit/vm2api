@@ -348,13 +348,28 @@ fn prepare(mut v: Value, session: Option<&str>) -> Result<Value> {
             ) || item["tools"]
                 .as_array()
                 .is_some_and(|tools| tools.iter().any(unsupported_tool))
-                || ["content", "output"]
-                    .iter()
-                    .filter_map(|k| item[*k].as_array())
-                    .flatten()
-                    .any(|c| c["type"] == "input_audio")
+                || item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|c| c["type"] == "input_audio"))
             {
                 return Err(unsupported());
+            }
+            // Codex replays tool results on later turns. An audio preview that
+            // SIWC cannot hear must not invalidate the call or the rest of the history.
+            let tool_result = matches!(
+                item["type"].as_str(),
+                Some("function_call_output" | "custom_tool_call_output")
+            );
+            if let Some(parts) = item.get_mut("output").and_then(Value::as_array_mut) {
+                for part in parts
+                    .iter_mut()
+                    .filter(|part| part["type"] == "input_audio")
+                {
+                    if !tool_result {
+                        return Err(unsupported());
+                    }
+                    *part = json!({"type":"input_text","text":"[Tool audio omitted. SIWC does not support audio input.]"});
+                }
             }
             if item["type"] == "agent_message" {
                 // Accept the same direct text forms as the Responses input parser.
@@ -1475,6 +1490,62 @@ mod tests {
         assert_eq!(items[4]["encrypted_content"], "summary-test");
         for direct in &items.as_array().unwrap()[5..] {
             assert_eq!(direct, &items[2]);
+        }
+    }
+
+    #[test]
+    fn siwc_tool_audio_preserves_outputs_on_continuation_and_replay() {
+        let call = json!({"type":"function_call","call_id":"c","name":"wait","arguments":"{}"});
+        let text = json!({"type":"input_text","text":"result"});
+        let audio = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="});
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"});
+        let next = json!({"type":"message","role":"user","content":"continue"});
+        let mut body = prepare(json!({"model":"gpt-test","input":[
+            call, {"type":"function_call_output","call_id":"c","output":[text,audio,image]}, next
+        ]}),None).unwrap();
+        let out = &body["input"][1]["output"];
+        assert_eq!(out[0], text);
+        assert_eq!(out[1]["type"], "input_text");
+        assert!(out[1]["text"].as_str().unwrap().contains("audio"));
+        assert_eq!(out[2], image);
+        assert!(!body.to_string().contains("audio_url"));
+        let mut parent = Live {
+            binding: [0; 32],
+            socket: None,
+            at: Instant::now(),
+            response_id: "parent".into(),
+            history: Prefix::default(),
+            mapping: Mapping::default(),
+        };
+        parent.history.push(&call);
+        let mut http = body.clone();
+        inline_history(&mut http);
+        let (_, prefix) = frame(&mut body, Some(&parent), None).unwrap();
+        assert_eq!(body["previous_response_id"], "parent");
+        assert_eq!(body["input"][0]["call_id"], "c");
+        assert_eq!(body["input"][1], next);
+        assert_eq!(
+            restore_full(body, prefix.unwrap()).unwrap()["input"],
+            http["input"]
+        );
+    }
+
+    #[test]
+    fn siwc_tool_audio_only_keeps_a_result_and_does_not_drop_user_audio() {
+        let audio = json!({"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}});
+        let result = json!({"type":"custom_tool_call_output","call_id":"c","output":[audio]});
+        let body = prepare(json!({"model":"gpt-test","input":[result]}), None).unwrap();
+        assert_eq!(body["input"][0]["call_id"], "c");
+        assert_eq!(body["input"][0]["output"][0]["type"], "input_text");
+        assert!(!body.to_string().contains("AA=="));
+        for item in [
+            audio.clone(),
+            json!({"type":"message","role":"user","content":[audio]}),
+        ] {
+            assert!(
+                matches!(prepare(json!({"model":"gpt-test","input":[result,item]}),None),
+                Err(GatewayError::Blocked {http_status:400,code,..}) if code=="siwc_unsupported_request")
+            );
         }
     }
 
