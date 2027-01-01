@@ -24,9 +24,16 @@ use std::sync::{Arc, Mutex};
 use tokio::net::UnixListener;
 use tower::ServiceExt;
 
-pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_billing_and_guards_e2e()
- {
-    let dir = temp_test_dir("audio-tx");
+struct MediaGateway {
+    app: axum::Router,
+    captured: Arc<Mutex<Vec<Value>>>,
+    reply: Arc<Mutex<String>>,
+    log_sink: Arc<TestLogSink>,
+    dir: std::path::PathBuf,
+}
+
+fn media_gateway(tag: &str, protocol: Value) -> MediaGateway {
+    let dir = temp_test_dir(tag);
     let data_dir = dir.join("data");
     let fleet = FileBackedTestFleet::new(
         data_dir.join("routing.json"),
@@ -34,10 +41,10 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     );
     let auth_store = TestAuthStore::new();
     let log_sink = Arc::new(TestLogSink::default());
-    let engine = bootstrap_gemini_engine(&["env-audio"]);
+    let engine = bootstrap_gemini_engine(&["env-audio", "env-spare"]);
 
-    // CRAGGemini mock: records each envelope; `reply` picks the model output.
-    let sock = dir.join("craggemini-audio.sock");
+    let sock = dir.join("media.sock");
+    let health = Bytes::from(json!({"protocol_capabilities":protocol}).to_string());
     let listener = UnixListener::bind(&sock).unwrap();
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let reply = Arc::new(Mutex::new(String::new()));
@@ -45,10 +52,15 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (cap, reply) = (Arc::clone(&cap_srv), Arc::clone(&reply_srv));
+            let health = health.clone();
             tokio::spawn(async move {
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let (cap, reply) = (Arc::clone(&cap), Arc::clone(&reply));
+                    let health = health.clone();
                     async move {
+                        if req.uri().path() == "/internal/health" {
+                            return Ok(axum::http::Response::new(Full::new(health)));
+                        }
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         cap.lock()
                             .unwrap()
@@ -112,6 +124,303 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         Some(dataplane.clone()),
     ));
 
+    MediaGateway {
+        app,
+        captured,
+        reply,
+        log_sink,
+        dir,
+    }
+}
+
+fn office_docx_fixture() -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    let entries = [
+        (
+            "[Content_Types].xml",
+            br#"<Types><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.as_slice(),
+        ),
+        ("word/document.xml", "办公数据 日本語 😀".as_bytes()),
+    ];
+    let mut zip = Vec::new();
+    let mut central = Vec::new();
+    for (name, body) in entries {
+        let name = name.as_bytes();
+        let crc = crc32(body);
+        let offset = zip.len() as u32;
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x0800u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(body);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let central_offset = zip.len() as u32;
+    zip.extend_from_slice(&central);
+    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    zip.extend_from_slice(&central_offset.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip
+}
+
+#[tokio::test]
+async fn native_office_worker_gate_is_explicit_and_non_retryable() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let bytes = office_docx_fixture();
+    let encoded = STANDARD.encode(&bytes);
+    let resource = json!({"type":"resource","resource":{
+        "mimeType":"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "uri":"file:///资料/报告-日本語😀.docx","filename":"报告-日本語😀.docx","blob":encoded
+    }});
+    let post = |app: axum::Router, body: Value| async move {
+        let request = Request::post("/v1beta/models/gemini-3.8-flash:generateContent")
+            .header("authorization", "Bearer sk-user-all")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let no_retry = response
+            .headers()
+            .get("x-should-retry")
+            .is_some_and(|v| v == "false");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, no_retry, String::from_utf8(body.to_vec()).unwrap())
+    };
+    let request_body = |part: Value| {
+        json!({"contents":[{"role":"user","parts":[
+            {"text":"read office"}, part
+        ]}]})
+    };
+
+    for (tag, caps) in [
+        ("oa", json!({"acp_admission_v1": true})),
+        ("od", json!({"native_office_documents_v1": false})),
+        ("oo", json!({"supports_office_documents": false})),
+        ("uv", json!({"native_office_documents_v1": true})),
+    ] {
+        let mock = media_gateway(tag, caps);
+        let (status, no_retry, body) = post(mock.app, request_body(resource.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tag} {body}");
+        assert!(
+            no_retry && body.contains("unsupported_media_type") && body.contains("native_office"),
+            "{tag} {body}"
+        );
+        assert!(mock.captured.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(mock.dir).unwrap();
+    }
+
+    let mock = media_gateway(
+        "or",
+        json!({
+            "native_office_documents_v1": true,
+            "native_office_documents_runtime_ready": true
+        }),
+    );
+    *mock.reply.lock().unwrap() = r#"[{"text":"Office reply"}]"#.to_owned();
+    let (status, no_retry, body) = post(mock.app.clone(), request_body(resource)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!no_retry);
+    assert!(body.contains("Office reply"));
+    let captured = mock.captured.lock().unwrap();
+    let part = captured[0]["body"]["contents"][0]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|part| part.get("inlineData"))
+        .unwrap();
+    assert_eq!(
+        part["mimeType"],
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+    assert_eq!(
+        STANDARD.decode(part["data"].as_str().unwrap()).unwrap(),
+        bytes
+    );
+    std::fs::remove_dir_all(mock.dir).unwrap();
+}
+
+#[tokio::test]
+async fn native_pdf_worker_gate_bytes_and_usage() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+
+    let pages = b"%PDF-1.7\n1 0 obj <</Type /Pages /Count 2 /Kids [2 0 R 3 0 R]>> endobj\n2 0 obj <</Type /Page>> stream\nBT (ORCHID-5197) Tj ET\nendstream endobj\n3 0 obj <</Type /Page>> stream\nBT (RAVEN-422) Tj ET\nendstream endobj\ntrailer <</EncryptMetadata false>>\n%%EOF\n";
+    let scan = b"%PDF-1.5\n4 0 obj <</Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 4>>\nstream\n\x00\xff\x18\xa1\nendstream\nendobj\n%%EOF";
+    let inline = |data: &str| json!({"inlineData":{"mimeType":"application/pdf","data":data}});
+    let resource = json!({"type":"resource","resource":{
+        "mimeType":"application/pdf","uri":"file:///document.pdf","blob":STANDARD.encode(scan)
+    }});
+    let post = |app: axum::Router, path: &str, body: Value| {
+        let request = Request::post(path)
+            .header("authorization", "Bearer sk-user-all")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let no_retry = response
+                .headers()
+                .get("x-should-retry")
+                .is_some_and(|v| v == "false");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, no_retry, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+    let path = "/v1beta/models/gemini-3.8-flash:generateContent";
+    let one =
+        |part: Value| json!({"contents":[{"role":"user","parts":[{"text":"read file"},part]}]});
+    for (tag, caps) in [
+        ("legacy", json!({"acp_admission_v1":true})),
+        ("disabled", json!({"native_pdf_v1":false})),
+        ("old-agy", json!({"supports_pdf":true})),
+    ] {
+        let mock = media_gateway(tag, caps);
+        let (status, no_retry, body) = post(mock.app, path, one(resource.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tag} {body}");
+        assert!(
+            no_retry && body.contains("unsupported_media_type") && body.contains("CRAGGemini"),
+            "{tag} {body}"
+        );
+        assert!(mock.captured.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(mock.dir).unwrap();
+    }
+    let unsupported = media_gateway("unsupported-model", json!({"native_pdf_v1":true}));
+    let (status, no_retry, body) = post(
+        unsupported.app,
+        "/v1beta/models/gemini-nano-banana-3:generateContent",
+        one(resource.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        no_retry && body.contains("unsupported_media_type"),
+        "{body}"
+    );
+    assert!(unsupported.captured.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(unsupported.dir).unwrap();
+    let mock = media_gateway(
+        "pdf",
+        json!({"native_pdf_v1":true,"native_pdf_runtime_ready":true}),
+    );
+    *mock.reply.lock().unwrap() = r#"[{"text":"PDF reply"}]"#.to_owned();
+    let raw = STANDARD.encode(pages);
+    let gemini = json!({"contents":[
+        {"role":"user","parts":[{"text":"Compare reports"},inline(&raw)]},
+        {"role":"model","parts":[{"functionCall":{"name":"scan","id":"call_a","args":{}}}]},
+        {"role":"user","parts":[{"functionResponse":{"name":"scan","id":"call_a","response":{"ok":true},
+            "parts":[inline(&STANDARD.encode(scan))]}}]}
+    ]});
+    let chat = json!({"model":"gemini-3.8-flash","stream":true,"messages":[
+        {"role":"user","content":[{"type":"text","text":"Compare reports"},
+            {"type":"file","file":{"filename":"report.pdf","file_data":format!("data:application/pdf;base64,{raw}")}}]},
+        {"role":"assistant","tool_calls":[{"type":"function","id":"call_a","function":{"name":"scan","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"call_a","content":[resource]}
+    ]});
+    for (idx, (route, payload)) in [(path, gemini), ("/v1/chat/completions", chat)]
+        .into_iter()
+        .enumerate()
+    {
+        let (status, _, body) = post(mock.app.clone(), route, payload).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("PDF reply"));
+        assert_eq!(body.contains("data: "), idx == 1);
+        let captured = mock.captured.lock().unwrap();
+        assert_eq!(captured.len(), idx + 1);
+        let request = &captured[idx]["body"];
+        assert!(!request.to_string().contains("file:///"));
+        let parts = request["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|turn| turn["parts"].as_array().unwrap())
+            .collect::<Vec<_>>();
+        let top = parts.iter().find_map(|p| p.get("inlineData")).unwrap();
+        let tool = parts
+            .iter()
+            .find_map(|p| p.get("functionResponse"))
+            .unwrap();
+        for (data, original) in [
+            (top, pages.as_slice()),
+            (&tool["parts"][0]["inlineData"], scan.as_slice()),
+        ] {
+            assert_eq!(data["mimeType"], "application/pdf");
+            let decoded = STANDARD.decode(data["data"].as_str().unwrap()).unwrap();
+            assert_eq!(Sha256::digest(&decoded), Sha256::digest(original));
+        }
+        let logs = mock.log_sink.usage.lock().unwrap();
+        let row = logs.last().unwrap();
+        assert_eq!((row.input_tokens, row.output_tokens), (40, 6));
+    }
+    for payload in [
+        inline("%%%"),
+        inline(&STANDARD.encode(b"%PDF-1.7\n/Encrypt 3 0 R\n%%EOF")),
+        json!({"type":"resource","resource":{"uri":"file:///test.pdf","mimeType":"application/pdf"}}),
+        json!({"type":"resource_link","uri":"file:///test.pdf"}),
+        json!({"fileData":{"mimeType":"application/pdf","fileUri":"file:///test.pdf"}}),
+        json!({"fileData":{"mimeType":"application/pdf","fileUri":"https://example.org/test.pdf"}}),
+    ] {
+        let (status, no_retry, body) = post(mock.app.clone(), path, one(payload)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            no_retry && body.contains("unsupported_media_type"),
+            "{body}"
+        );
+    }
+    assert_eq!(mock.captured.lock().unwrap().len(), 2);
+    std::fs::remove_dir_all(mock.dir).unwrap();
+}
+
+pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_billing_and_guards_e2e()
+ {
+    let MediaGateway {
+        app,
+        captured,
+        reply,
+        log_sink,
+        dir,
+    } = media_gateway("audio-tx", json!({}));
     let mut wav = Vec::new();
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36u32 + 32_000).to_le_bytes());
@@ -166,8 +475,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     let json_of = |s: &str| serde_json::from_str::<Value>(s).unwrap();
     let wav_fields = [("model", "whisper-1"), ("language", "en")];
 
-    // 1. No API key -> OpenAI-shaped 401 before the upload is inspected (a bogus file would
-    //    otherwise be a 400); nothing reaches upstream.
     let (st, _, body) = post(
         app.clone(),
         None,
@@ -179,7 +486,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     assert!(json_of(&body)["error"]["type"].is_string());
     assert!(captured.lock().unwrap().is_empty());
 
-    // 2. whisper-1 -> Gemini Flash with the audio as inlineData; thought parts are dropped.
     *reply.lock().unwrap() =
         r#"[{"thought":true,"text":"Listening"},{"text":"Hello from the meeting."}]"#.to_owned();
     let (st, ct, body) = post(
@@ -198,7 +504,7 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         let caps = captured.lock().unwrap();
         assert_eq!(caps.len(), 1);
         let env = caps[0].to_string();
-        assert!(env.contains("gemini-3.8-flash"), "{env}");
+        assert!(env.contains("gemini-3-flash"), "{env}");
         assert!(env.contains("audio/wav"), "{env}");
         assert!(env.contains(&gateway_bin::encode_base64_std(&wav[..300])[..200]));
     }
@@ -210,7 +516,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         assert_eq!(row.status, Some(200));
     }
 
-    // 3. Alias path + srt: one cue spanning the exact WAV length (1 s).
     let (st, ct, body) = post(
         app.clone(),
         Some("sk-user-all"),
@@ -229,7 +534,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         "1\n00:00:00,000 --> 00:00:01,000\nHello from the meeting.\n\n"
     );
 
-    // 4. A renamed non-audio payload is refused before dispatch.
     let before = captured.lock().unwrap().len();
     let (st, _, body) = post(
         app.clone(),
@@ -242,7 +546,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     assert_eq!(json_of(&body)["error"]["code"], "invalid_audio_file");
     assert_eq!(captured.lock().unwrap().len(), before);
 
-    // 5. Key scope: a key limited to another model cannot reach the transcription model.
     let (st, _, body) = post(
         app.clone(),
         Some("sk-user-hydrogen-only"),
@@ -254,7 +557,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     assert_eq!(json_of(&body)["error"]["code"], "model_not_allowed");
     assert_eq!(captured.lock().unwrap().len(), before);
 
-    // 6. A short "please provide the audio" reply is a refusal, not a transcript.
     *reply.lock().unwrap() =
         r#"[{"text":"Please provide the audio file you would like me to transcribe."}]"#.to_owned();
     let (st, _, body) = post(

@@ -1,12 +1,13 @@
 import { useState } from 'react'
 
-/** 顺序始终包含全部列；隐藏列只过滤渲染，不改顺序。 */
 export const COL_ORDER_STORAGE_KEY = 'kin.vm.col-order'
 export const DEFAULT_COL_ORDER: readonly string[] = [
   'account',
   'sched',
   '5h',
   '7d',
+  'credits',
+  'resetCredits',
   'health',
   'exit',
   'fable',
@@ -21,16 +22,13 @@ export const DEFAULT_COL_ORDER: readonly string[] = [
   'expiry',
   'supplier',
 ]
-/**
- * OpenAI 的警告和原因都写在「模型降级」列，所以有 OpenAI 槽的两个范围把它提到调度列旁边，
- * 不用横向滚动就能看到。
- */
 export function defaultColOrder(scope: string): readonly string[] {
   return scope === 'gpt' || scope === 'all'
     ? moveCol([...DEFAULT_COL_ORDER], 'fable', 'sched', 'after')
-    : DEFAULT_COL_ORDER
+    : DEFAULT_COL_ORDER.filter(
+        (id) => id !== 'credits' && id !== 'resetCredits'
+      )
 }
-/** 默认不显示的列，要在「列设置」里勾上。 */
 export const OPTIONAL_COLS: readonly string[] = [
   'account',
   'cache',
@@ -38,14 +36,18 @@ export const OPTIONAL_COLS: readonly string[] = [
   'supplier',
 ]
 
-/** 只读视图不出现的列：出口、订阅到期和供应商都是运维信息。 */
-const OPERATOR_COLS: readonly string[] = ['exit', 'expiry', 'supplier']
+const OPERATOR_COLS: readonly string[] = [
+  'exit',
+  'expiry',
+  'supplier',
+  'credits',
+  'resetCredits',
+]
 
 export function colAllowed(id: string, readOnly: boolean): boolean {
   return !readOnly || !OPERATOR_COLS.includes(id)
 }
 
-/** 丢弃未知项和重复项；新列按默认相对顺序补尾，兼容旧布局。 */
 export function sanitizeColOrder(
   raw: unknown,
   fallback: readonly string[] = DEFAULT_COL_ORDER
@@ -53,7 +55,7 @@ export function sanitizeColOrder(
   if (!Array.isArray(raw)) return [...fallback]
   const order: string[] = []
   for (const id of raw) {
-    if (DEFAULT_COL_ORDER.includes(id) && !order.includes(id)) order.push(id)
+    if (fallback.includes(id) && !order.includes(id)) order.push(id)
   }
   return [...order, ...fallback.filter((id) => !order.includes(id))]
 }
@@ -68,7 +70,6 @@ export function isDefaultColOrder(
   )
 }
 
-/** 平台专属列的表头跟着平台走。 */
 const PLATFORM_COL_LABEL: Record<string, string> = {
   all: 'Fable / 降级 / 模型',
   claude: 'Fable 剩余',
@@ -82,6 +83,8 @@ const COL_LABELS: Readonly<Record<string, string>> = {
   health: '健康 · 24h',
   '5h': '5H 剩余',
   '7d': '7D 剩余',
+  credits: 'Codex 积分',
+  resetCredits: '可用重置券',
   today: '今日请求',
   seats: '会话占位',
   queue: '排队',
@@ -99,7 +102,6 @@ export function colLabel(id: string, scope: string): string {
     : (COL_LABELS[id] ?? id)
 }
 
-/** 只访问列顺序键，不读写首列或数据列宽度。 */
 export function readColOrder(
   storage: Pick<Storage, 'getItem'> | undefined = typeof localStorage !==
   'undefined'
@@ -116,7 +118,6 @@ export function readColOrder(
   }
 }
 
-/** 默认顺序不落盘；隐私模式失败只影响下次读取。 */
 export function writeColOrder(
   order: readonly string[],
   storage:
@@ -133,22 +134,18 @@ export function writeColOrder(
       storage.removeItem(COL_ORDER_STORAGE_KEY)
     else storage.setItem(COL_ORDER_STORAGE_KEY, JSON.stringify(sanitized))
   } catch {
-    /* 隐私模式下写不进去，仅在当前会话内生效 */
+    // ignore
   }
 }
 
 export const COL_HIDDEN_STORAGE_KEY = 'kin.vm.col-hidden'
 
-/**
- * 存的是和默认不同的部分：普通列写 `id` 表示隐藏，可选列写 `+id` 表示显示。
- * 旧偏好里没有带 `+` 的项，读出来就是可选列保持隐藏。
- */
 export function readHiddenCols(storage: Pick<Storage, 'getItem'>): string[] {
   let raw: unknown = null
   try {
     raw = JSON.parse(storage.getItem(COL_HIDDEN_STORAGE_KEY) || '[]')
   } catch {
-    // 读不懂或不让读，都按默认显示。
+    // ignore
   }
   const saved: unknown[] = Array.isArray(raw) ? raw : []
   return DEFAULT_COL_ORDER.filter((id) =>
@@ -169,7 +166,7 @@ export function writeHiddenCols(
       storage.setItem(COL_HIDDEN_STORAGE_KEY, JSON.stringify(changed))
     else storage.removeItem(COL_HIDDEN_STORAGE_KEY)
   } catch {
-    /* 隐私模式下写不进去，仅在当前会话内生效 */
+    // ignore
   }
 }
 
@@ -180,11 +177,6 @@ export function isDefaultHiddenCols(hidden: readonly string[]): boolean {
   )
 }
 
-/**
- * 列偏好按范围（全部 / 三个平台）各存一份：键名后面加 `.范围`。
- * 没存过时读不带后缀的旧键，旧偏好因此成为各范围的初始值，但旧键不再写入。
- * 恢复默认写空串而不是删键，否则下次又会读回旧偏好。
- */
 export function scopedColStorage(
   scope: string
 ): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
@@ -197,7 +189,6 @@ export function scopedColStorage(
   }
 }
 
-/** 按目标左右插入；无效移动保留原数组引用。 */
 export function moveCol(
   order: string[],
   fromId: string,
@@ -212,19 +203,15 @@ export function moveCol(
   return next
 }
 
-// ---------- 列宽 ----------
-
 export const FIRST_COL_STORAGE_KEY = 'kin.vm.first-col-width'
 export const FIRST_COL_MIN_WIDTH = 200
 export const FIRST_COL_MAX_WIDTH = 960
 export const FIRST_COL_STEP = 16
 export const FIRST_COL_DEFAULT_MIN = 240
 
-/** 勾选列和行尾操作列的宽度。 */
 const SELECTION_COL_WIDTH = 40
 const OPS_COL_WIDTH = 76
 
-/** 列宽按列 id 存，和首列的 `kin.vm.first-col-width` 互不读写。 */
 export const DATA_COL_WIDTHS_STORAGE_KEY = 'kin.vm.col-widths'
 export const DATA_COL_MIN_WIDTH = 28
 export const DATA_COL_MAX_WIDTH = 960
@@ -282,7 +269,7 @@ export function writeDataColWidths(
       storage.removeItem(DATA_COL_WIDTHS_STORAGE_KEY)
     }
   } catch {
-    /* 隐私模式下写不进去，仅在当前会话内生效 */
+    // ignore
   }
 }
 
@@ -362,7 +349,7 @@ export function writeFirstColWidth(
       storage.setItem(FIRST_COL_STORAGE_KEY, String(clampFirstColWidth(width)))
     }
   } catch {
-    /* 隐私模式下写不进去，仅在当前会话内生效 */
+    // ignore
   }
 }
 
@@ -380,10 +367,6 @@ export function nextFirstColWidthForKey(
   )
 }
 
-/**
- * 表头和所有行共用的网格轨道。首列默认完整展示账号，拖过之后改用固定宽度；
- * 其余列按内容定宽，屏幕有富余时平均分给没拖过的列。
- */
 const COL_TRACK_DEFAULTS: Readonly<Record<string, string>> = {
   account: 'minmax(140px,auto)',
   exit: 'minmax(142px,auto)',
@@ -391,6 +374,8 @@ const COL_TRACK_DEFAULTS: Readonly<Record<string, string>> = {
   health: 'minmax(178px,auto)',
   '5h': 'minmax(130px,auto)',
   '7d': 'minmax(130px,auto)',
+  credits: 'minmax(128px,auto)',
+  resetCredits: 'minmax(96px,auto)',
   fable: 'minmax(130px,auto)',
   today: 'minmax(80px,auto)',
   seats: 'minmax(80px,auto)',
@@ -411,7 +396,6 @@ function colTrack(id: string, colWidths: Readonly<Record<string, number>>) {
     : COL_TRACK_DEFAULTS[id]
 }
 
-/** `order` 只含要显示的列。 */
 export function buildVmTableGridTemplate(
   selection: boolean,
   firstColWidth: number | null,
@@ -428,8 +412,6 @@ export function buildVmTableGridTemplate(
   ].join(' ')
 }
 
-// ---------- 列偏好 ----------
-
 function readLayout(scope: string) {
   const storage = scopedColStorage(scope)
   return {
@@ -442,7 +424,6 @@ function readLayout(scope: string) {
   }
 }
 
-/** 一个范围的列顺序、显隐和宽度。工具栏的「列设置」和表格共用这一份。 */
 export function useTableColumns(scope: string) {
   const [saved, setSaved] = useState(() => readLayout(scope))
   let layout = saved
@@ -478,7 +459,6 @@ export function useTableColumns(scope: string) {
     setOrder,
     setHidden,
     setFirstWidth,
-    /** 传 null 恢复这一列的默认宽度。 */
     setWidth: (id: string, next: number | null) => {
       const out = { ...widths }
       if (next == null) delete out[id]

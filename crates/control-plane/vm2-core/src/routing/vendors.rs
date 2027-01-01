@@ -1,5 +1,4 @@
-//! One schema for migration, partial panel updates and the runtime adapters. Legacy
-//! fields are retained on disk for rollback, never as overrides of a vendor policy.
+//! Legacy fields stay on disk for rollback, never as overrides of a vendor policy.
 use super::capacity::session_limit_max;
 use super::normalize::{canonical_strategy_token, max_accounts_per_request, normalize_redaction};
 use serde_json::{Value, json};
@@ -37,8 +36,6 @@ pub fn project_probe(hp: &mut Value, name: &str) {
     }
 }
 
-// Wire adapters for existing kernel, scheduler and host readers. Each tuple is
-// (legacy section, vendor section, fields with identical spelling).
 const SECTIONS: &[(&str, &str, &[&str])] = &[
     (
         "pool",
@@ -265,8 +262,6 @@ pub fn hide_legacy(doc: &mut Value) {
     copy_legacy(None, doc);
 }
 
-/// Materialize once per snapshot. Existing readers see a complete, immutable
-/// request-specific policy without cloning the routing document per request.
 pub fn project(doc: &Value, name: &str) -> Value {
     let mut out = doc.clone();
     let policy = &doc["vendors"][name];
@@ -365,11 +360,10 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
     let machine = sticky["machine_enabled"].as_bool().unwrap_or(enabled);
     let session_ttl = number(&sticky["session_ttl_seconds"])
         .or_else(|| number(&sticky["ttl_seconds"]))
-        .unwrap_or(86400)
+        .unwrap_or(if vendor == "openai" { 3600 } else { 86400 })
         .clamp(60, 604800);
     let positive = |key: &str, default| number(&fail[key]).filter(|&n| n > 0).unwrap_or(default);
     let deadline = positive("total_retry_deadline_ms", 120000);
-    // The Codex FIFO accepted JSON numbers only, unlike failover's numeric strings.
     let session_deadline = if vendor == "openai" {
         fail["total_retry_deadline_ms"]
             .as_f64()
@@ -400,7 +394,6 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         "total_retry_deadline_ms":deadline,
         "max_same_account_retries":number(&fail["max_same_account_retries"]).unwrap_or(1),
         "same_account_retry_delay_ms":number(&fail["same_account_retry_delay_ms"]).unwrap_or(500),
-        // Prior to migration zero was ignored, so preserve the old effective limit once.
         "same_account_retry_max_hop_ms":positive("same_account_retry_max_hop_ms",10000),
         "first_byte_timeout_ms":positive("first_byte_timeout_ms",if google {180000} else {600000}).clamp(100,3600000),
         "stream_idle_timeout_ms":stream_idle,
@@ -519,8 +512,15 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
 
 pub fn migrate(doc: &mut Value) -> Result<bool, String> {
     if doc.get("vendors").is_some() {
-        // Earlier previews copied this pool setting into each policy.
         let mut changed = false;
+        if let Some(session) = doc
+            .pointer_mut("/vendors/openai/session")
+            .and_then(Value::as_object_mut)
+            && !session.contains_key("session_ttl_seconds")
+        {
+            session.insert("session_ttl_seconds".into(), json!(3600));
+            changed = true;
+        }
         for path in [
             "/vendors/anthropic/scheduler",
             "/vendors/openai/scheduler",
@@ -645,7 +645,16 @@ pub fn merge(current: &Value, patch: &Value) -> Result<Value, String> {
                 if block != "redaction" && !valid_field(vendor, key, value) {
                     return Err(format!("invalid {path}.{key}"));
                 }
-                target[key] = value.clone();
+                // Partial PATCH of one detector must not reset siblings; retain explicit null/empty-object reset.
+                if block == "redaction"
+                    && key == "kinds"
+                    && let Some(changes) = value.as_object().filter(|m| !m.is_empty())
+                    && let Some(kinds) = target[key].as_object_mut()
+                {
+                    kinds.extend(changes.clone());
+                } else {
+                    target[key] = value.clone();
+                }
             }
             if block == "redaction" {
                 *target = normalize_redaction(Some(target)).map_err(|e| format!("{path}: {e}"))?;
@@ -659,4 +668,50 @@ pub fn merge(current: &Value, patch: &Value) -> Result<Value, String> {
         }
     }
     Ok(next)
+}
+
+#[test]
+fn redaction_patch_isolates_vendor_and_detector() {
+    let mut doc = json!({});
+    migrate(&mut doc).unwrap();
+    for vendor in NAMES {
+        let mut policies = doc["vendors"].clone();
+        let baseline = policies.clone();
+        for on in [true, false, true] {
+            policies = merge(
+                &policies,
+                &json!({(vendor): {"redaction": {
+                    "enabled": on, "kinds": {"ssn": false, "ip": on}
+                }}}),
+            )
+            .unwrap();
+            policies = merge(
+                &policies,
+                &json!({(vendor): {"redaction": {
+                    "kinds": {"home": on}
+                }}}),
+            )
+            .unwrap();
+            let snapshot = json!({"vendors": policies});
+            for other in NAMES {
+                let projected = project(&snapshot, other);
+                if other == vendor {
+                    assert_eq!(projected["redaction"]["enabled"], on);
+                    assert_eq!(
+                        projected["redaction"]["kinds"],
+                        json!({"ssn":false,"ip":on,"home":on})
+                    );
+                } else {
+                    assert_eq!(projected["redaction"], baseline[other]["redaction"]);
+                }
+            }
+        }
+        assert!(
+            merge(
+                &policies,
+                &json!({(vendor): {"redaction": {"kinds": {"ip": 1}}}})
+            )
+            .is_err()
+        );
+    }
 }

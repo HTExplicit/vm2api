@@ -1,54 +1,3 @@
-//! The field values of `run/kernel.json` and `run/worker.json` (plan §6.2
-//! item 2): every resolver `writeKernelConfig` / `writeWorkerFiles` consult,
-//! and the two writers themselves.
-//!
-//! [`crate::runfiles`] already guarantees "same resolved values → same bytes";
-//! this module computes those values the way Node 2.0.148.2 does, so a slot
-//! managed by vm2d gets a kernel.json identical to the one Node would write.
-//! Any field that differs makes CRAG restart into the new config at its next
-//! idle reload — the reason every resolver here is golden-tested end to end
-//! (`tests/golden_s6_kernel.rs`: Node writes the files for synthetic slots of
-//! every production shape, Rust writes them from the same inputs, bytes equal).
-//!
-//! Ported (file:line in the 2.0.148.2 tree):
-//! * `writeKernelConfig` — transport/rust-kernel-supervisor.mjs:1460-1823
-//!   (`normalizeAutoCompactWindow` :105, `modelEffortTable` :112,
-//!   `wrapSlotCount` :160, `requestedCragSessionSlots` :203);
-//! * `writeWorkerFiles` — vm/vm-runtime.mjs:1109-1209;
-//! * vm/slot-engine.mjs: `supportsModeBAdaptiveBuildersKernel` :75,
-//!   `supportsSlotMachineProfileKernel` :97, `resolveManifestClaudePath` :159,
-//!   `cragClaudePathForHost` :197, `activeCragManifestForSlot` :218,
-//!   `resolveActiveCragClaude` :282, `normalizeModeBBuilderProfile` :342,
-//!   `normalizeModeBMaxBuilders` :363, `normalizeSessionIdleTtlSeconds` :386,
-//!   `resolveSlotClaude` :629, `resolveSlotPersonaPreset` :756,
-//!   `resolveCliSystemLayout` :772;
-//! * identity: `parsePersonaPreset` (persona-template.mjs:440),
-//!   `personaPresetFromLegacyMode` (:514), `resolveGlobalUnifiedPreset`
-//!   (system-prompt-spec.mjs:79), `profileForPreset` (official-profiles.mjs:100),
-//!   `ccEntrypointFromRouting` (crs-persona.mjs:463), `resolveWorkstationProfile`
-//!   (workstation-profile.mjs:98), `distroVersionFromPretty` (telemetry-env.mjs:130);
-//! * protocol: `normalizeCacheTtl`/`cacheTtlFromRouting` (cache-ttl.mjs:12/30),
-//!   `thinkingDisplayMode` (thinking.mjs:29), `isTelemetryEnabled` /
-//!   `defaultSeedPolicy` (seed-policy.mjs:19/153);
-//! * core/config.mjs: `streamIdleTimeoutMs` :30, `maxRequestBytes` :79,
-//!   `routingConfigFile` :95;
-//! * vm/native-telemetry.mjs: `telemetryAuditRetentionDays` :17,
-//!   `telemetryUploadInterval` :24, `buildNativeTelemetry` :84;
-//! * vm/custom-os-runtime.mjs: `sharedClaudeGuestPath` :322,
-//!   `sharedProfilesGuestDir` :330, `resolveHostSharedStoreDir` :297;
-//! * side effects of the CRAG v2 branch: `ensureHostPrivateDir`
-//!   (vm/private-dir.mjs:11) and `syncSlotClaudeProfileJson`
-//!   (oauth/oauth-credentials.mjs:890).
-//!
-//! Inputs that live elsewhere in vm2d come in through [`KernelCtx`]: the
-//! routing file (only read when the caller has no routing), the model policy's
-//! `models` map (`getModelPolicy()`), the host CPU architecture, the
-//! `/dev/kvm` + `/dev/vhost-vsock` probes, and the CRAG fallback CLI version
-//! (`CLAUDE_CODE_SPEC_VERSION`). `repairClaudeConfigFromBackup` runs before
-//! the plan for local slots ([`crate::claude_config_repair`]). Not ported: the
-//! cluster/native host variants (`slotHost(...).slotPaths`, `bakedKernel`),
-//! which take [`HostShape`] from the cluster package.
-
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -82,15 +31,10 @@ use crate::runfiles::{
 };
 use crate::util::{Clock, random_hex};
 
-// ---------------------------------------------------------------------------
-// Constants
-
 pub const DEFAULT_CACHE_TTL: &str = "1h";
 pub const DEFAULT_PERSONA_PRESET: &str = "official_full";
 pub const OFFICIAL_303_PRESET: &str = "official_303";
-/// `OFFICIAL_PROFILES['2.1.303'].cliVersion` (= bound official Claude Code `2.1.354`).
 pub const OFFICIAL_PROFILE_CLI_VERSION: &str = "2.1.354";
-/// `OFFICIAL_PROFILES['2.1.296'].cliVersion`.
 pub const LEGACY_PROFILE_CLI_VERSION: &str = "2.1.296";
 pub const DEFAULT_STREAM_IDLE_MS: f64 = 180_000.0;
 pub const STREAM_IDLE_TIMEOUT_MIN_MS: f64 = 30_000.0;
@@ -101,18 +45,12 @@ pub const TELEMETRY_UPLOAD_INTERVAL_DEFAULT: f64 = 600.0;
 pub const DEFAULT_KVM_VSOCK_PORT: f64 = 7070.0;
 pub const CUSTOM_OS_STORE_GUEST_DIR: &str = "/opt/kin/store";
 pub const REMOTE_LIVE_DIR: &str = "/opt/kin-live";
-/// `CONTAINER_CLI_NODE_BIN` / `CONTAINER_CC_NODE_BIN` (LOCAL_HOST.bins).
 pub const CONTAINER_CLI_NODE_BIN: &str = "/home/kincli/.kin/cli-node";
 pub const CONTAINER_CC_NODE_BIN: &str = "/home/kincli/.kin/cc-node";
-/// `routing.json` under the project when `KIN_ROUTING_FILE` is unset.
 pub const ROUTING_FILE_REL: &str = "config/routing.json";
-/// Legacy `routing.json` fallback path for older mounts / checkouts.
 pub const LEGACY_ROUTING_FILE_REL: &str = "src/config/routing.json";
 const PANEL_EFFORTS: [&str; 6] = ["off", "low", "medium", "high", "xhigh", "max"];
 const MODE_B_BUILDER_PROFILES: [&str; 4] = ["auto", "eco", "balanced", "performance"];
-
-// ---------------------------------------------------------------------------
-// Small JS helpers
 
 fn get<'a>(v: Option<&'a JsValue>, key: &str) -> Option<&'a JsValue> {
     v.and_then(|v| v.get(key))
@@ -126,7 +64,6 @@ fn is_false(v: Option<&JsValue>) -> bool {
     v == Some(&JsValue::Bool(false))
 }
 
-/// `a || b || …` over JSON values: the first truthy one.
 fn first_truthy<'a>(vals: impl IntoIterator<Item = Option<&'a JsValue>>) -> Option<&'a JsValue> {
     vals.into_iter().flatten().find(|v| v.truthy())
 }
@@ -149,10 +86,6 @@ fn is_int_number(v: Option<&JsValue>) -> Option<f64> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Routing-derived values
-
-/// `normalizeCacheTtl(value)` (fallback `1h`).
 pub fn normalize_cache_ttl(value: Option<&JsValue>) -> &'static str {
     match lower_trim(value).as_str() {
         "1h" | "1hr" | "60m" | "3600" | "hour" | "1hour" | "default" => "1h",
@@ -161,12 +94,10 @@ pub fn normalize_cache_ttl(value: Option<&JsValue>) -> &'static str {
     }
 }
 
-/// `cacheTtlFromRouting(routing)`.
 pub fn cache_ttl_from_routing(routing: &JsValue) -> &'static str {
     normalize_cache_ttl(get(routing.get("compatibility"), "cache_ttl"))
 }
 
-/// `thinkingDisplayMode(routing)`.
 pub fn thinking_display_mode(routing: &JsValue) -> &'static str {
     if lower_trim(get(routing.get("compatibility"), "thinking_display")) == "passthrough" {
         "passthrough"
@@ -175,7 +106,6 @@ pub fn thinking_display_mode(routing: &JsValue) -> &'static str {
     }
 }
 
-/// `ccEntrypointFromRouting(routing)`.
 pub fn cc_entrypoint_from_routing(routing: &JsValue) -> &'static str {
     if get(routing.get("compatibility"), "cc_entrypoint").and_then(JsValue::as_str)
         == Some("sdk-cli")
@@ -190,8 +120,6 @@ pub fn prewarm_enabled(routing: &JsValue) -> bool {
     is_true(get(routing.get("inference"), "prewarm_enabled"))
 }
 
-/// `streamIdleTimeoutMs(routing)` with the default fallback
-/// `Number(process.env.KIN_STREAM_IDLE_TIMEOUT) || 180_000`.
 pub fn stream_idle_timeout_ms(routing: Option<&JsValue>, env: &SlotEnv) -> f64 {
     let env_ms = match env.get("KIN_STREAM_IDLE_TIMEOUT") {
         Some(s) => jsjson::js_string_to_number(s),
@@ -209,14 +137,11 @@ pub fn stream_idle_timeout_ms(routing: Option<&JsValue>, env: &SlotEnv) -> f64 {
     STREAM_IDLE_TIMEOUT_MAX_MS.min(STREAM_IDLE_TIMEOUT_MIN_MS.max(js_round(ms)))
 }
 
-/// `maxRequestBytes(routing)`.
 pub fn max_request_bytes(routing: Option<&JsValue>) -> f64 {
     let mib = js_number(get(routing, "failover").and_then(|f| f.get("max_request_mib")));
     vm2_core::config::request_bytes_from_mib(mib, DEFAULT_MAX_REQUEST_BYTES)
 }
 
-/// `inboundBodyLimit(routing, KIN_MAX_BODY)`: caps `failover.max_request_mib` by `KIN_MAX_BODY`
-/// (defaulting to 128 MiB when unset/invalid), matching `gateway-bin`.
 pub fn max_request_bytes_with_env(routing: Option<&JsValue>, env: &SlotEnv) -> f64 {
     const DEFAULT_CEILING: f64 = 128.0 * 1024.0 * 1024.0;
     let ceiling = env
@@ -229,7 +154,6 @@ pub fn max_request_bytes_with_env(routing: Option<&JsValue>, env: &SlotEnv) -> f
     ceiling.min(max_request_bytes(routing))
 }
 
-/// `normalizeSessionIdleTtlSeconds(value)` (fallback 600).
 pub fn normalize_session_idle_ttl_seconds(value: Option<&JsValue>) -> f64 {
     match value {
         None | Some(JsValue::Null) => SESSION_IDLE_TTL_DEFAULT,
@@ -241,7 +165,6 @@ pub fn normalize_session_idle_ttl_seconds(value: Option<&JsValue>) -> f64 {
     }
 }
 
-/// `normalizeModeBBuilderProfile(value)` (fallback `auto`).
 pub fn normalize_mode_b_builder_profile(value: Option<&JsValue>) -> &'static str {
     match value {
         None | Some(JsValue::Null) => "auto",
@@ -257,7 +180,6 @@ pub fn normalize_mode_b_builder_profile(value: Option<&JsValue>) -> &'static str
     }
 }
 
-/// `normalizeModeBMaxBuilders(value)`.
 pub fn normalize_mode_b_max_builders(value: Option<&JsValue>) -> Option<f64> {
     match value {
         None | Some(JsValue::Null) => None,
@@ -269,7 +191,6 @@ pub fn normalize_mode_b_max_builders(value: Option<&JsValue>) -> Option<f64> {
     }
 }
 
-/// `modelEffortTable(routing, previous)`; `models` = `getModelPolicy().models`.
 pub fn model_effort_table(
     routing: Option<&JsValue>,
     previous: Option<&JsValue>,
@@ -296,10 +217,6 @@ pub fn model_effort_table(
     JsValue::Object(out)
 }
 
-// ---------------------------------------------------------------------------
-// Persona preset
-
-/// `parsePersonaPreset(value, { fallback, allowCustom })`; `fallback = None` is JS `null`.
 pub fn parse_persona_preset(
     value: Option<&JsValue>,
     fallback: Option<&'static str>,
@@ -319,7 +236,6 @@ pub fn parse_persona_preset(
     }
 }
 
-/// `personaPresetFromLegacyMode(mode)`.
 pub fn persona_preset_from_legacy_mode(mode: &str) -> &'static str {
     match js_trim(mode).to_lowercase().as_str() {
         "" => DEFAULT_PERSONA_PRESET,
@@ -338,12 +254,9 @@ fn unified(raw: &str) -> &'static str {
     .unwrap_or(DEFAULT_PERSONA_PRESET)
 }
 
-/// `resolveGlobalUnifiedPreset(routing)`.
 pub fn resolve_global_unified_preset(routing: &JsValue) -> &'static str {
     let compat = plain_object(routing.get("compatibility"));
     let field = |k: &str| js_trim(&str_nullish(compat.and_then(|c| c.get(k)))).to_string();
-    // canonicalPersonaCompat maps official_303 / 303 / official-303 to official_full;
-    // parsePersonaPreset gives the same answer for those, so no separate step.
     let persona = field("persona_preset");
     if !persona.is_empty() {
         return unified(&persona);
@@ -359,7 +272,6 @@ pub fn resolve_global_unified_preset(routing: &JsValue) -> &'static str {
     DEFAULT_PERSONA_PRESET
 }
 
-/// `resolveSlotPersonaPreset(vm, routing)`.
 pub fn resolve_slot_persona_preset(vm: &JsValue, routing: &JsValue) -> &'static str {
     match parse_persona_preset(vm.get("persona_preset"), Some(""), false) {
         Some(p) if !p.is_empty() => p,
@@ -374,7 +286,6 @@ fn truthy_env(v: Option<&str>) -> bool {
     )
 }
 
-/// `resolveCliSystemLayout(vm, routing)`.
 pub fn resolve_cli_system_layout(vm: &JsValue, routing: &JsValue, env: &SlotEnv) -> &'static str {
     let preset = resolve_slot_persona_preset(vm, routing);
     if truthy_env(env.get("KIN_WRAP_CLI_LEGACY_LAYOUT")) {
@@ -383,7 +294,6 @@ pub fn resolve_cli_system_layout(vm: &JsValue, routing: &JsValue, env: &SlotEnv)
     preset
 }
 
-/// `profileForPreset(preset).cliVersion`.
 pub fn profile_cli_version(preset: &str) -> &'static str {
     match js_trim(preset).to_lowercase().as_str() {
         "official" | "official_full" | OFFICIAL_303_PRESET | "303" | "official-303" | "zero" => {
@@ -393,10 +303,6 @@ pub fn profile_cli_version(preset: &str) -> &'static str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Telemetry
-
-/// `telemetryUploadInterval(routing)`.
 pub fn telemetry_upload_interval(routing: Option<&JsValue>) -> f64 {
     match is_int_number(get(get(routing, "telemetry"), "upload_interval_seconds")) {
         Some(n) if n % 60.0 == 0.0 && (60.0..=86_400.0).contains(&n) => n,
@@ -404,8 +310,6 @@ pub fn telemetry_upload_interval(routing: Option<&JsValue>) -> f64 {
     }
 }
 
-/// `telemetryAuditRetentionDays(routing, projectRoot)` with the routing already
-/// chosen (`routing ?? routingFile`).
 pub fn telemetry_audit_retention_days(routing: Option<&JsValue>) -> f64 {
     match get(get(routing, "telemetry"), "audit_retention_days") {
         Some(JsValue::Number(n)) if [1.0, 7.0, 30.0].contains(n) => *n,
@@ -413,7 +317,6 @@ pub fn telemetry_audit_retention_days(routing: Option<&JsValue>) -> f64 {
     }
 }
 
-/// `buildNativeTelemetry(vm, projectRoot, routing)` with the routing already chosen.
 pub fn build_native_telemetry(vm: &JsValue, routing: Option<&JsValue>) -> JsObject {
     let proxy_id = match first_truthy([get(vm.get("proxy"), "id")]) {
         Some(v) => js_trim(&v.to_js_string()).to_string(),
@@ -437,7 +340,6 @@ pub fn build_native_telemetry(vm: &JsValue, routing: Option<&JsValue>) -> JsObje
     t
 }
 
-/// `isTelemetryEnabled(defaultSeedPolicy(vm.seed_policy || {}))`.
 pub fn slot_telemetry_enabled(vm: &JsValue) -> bool {
     is_false(get(
         vm.get("seed_policy").filter(|v| v.truthy()),
@@ -445,7 +347,6 @@ pub fn slot_telemetry_enabled(vm: &JsValue) -> bool {
     ))
 }
 
-/// `distroVersionFromPretty(pretty)`.
 pub fn distro_version_from_pretty(pretty: &str) -> String {
     let b = pretty.as_bytes();
     let Some(start) = b.iter().position(u8::is_ascii_digit) else {
@@ -483,7 +384,6 @@ fn workstation_slot_index(vm: &JsValue) -> f64 {
     }
     let trimmed = raw.trim_start_matches('0');
     if raw.bytes().all(|b| b.is_ascii_digit()) && !raw.is_empty() {
-        // /^0*(\d+)$/ — at least one digit stays in the group.
         let group = if trimmed.is_empty() { "0" } else { trimmed };
         return digits(group).unwrap_or(0.0);
     }
@@ -504,7 +404,6 @@ fn workstation_family(vm: &JsValue) -> &'static str {
     "ubuntu"
 }
 
-/// The six fields of `resolveWorkstationProfile(vm)` the CRAG telemetry identity copies.
 pub fn workstation_identity(vm: &JsValue) -> JsObject {
     let family = workstation_family(vm);
     let kernels: &[&str] = match family {
@@ -554,9 +453,6 @@ pub fn workstation_identity(vm: &JsValue) -> JsObject {
     o
 }
 
-// ---------------------------------------------------------------------------
-// CRAG manifest and the Claude CLI path
-
 fn caps_include(caps: Option<&JsValue>, want: &str) -> bool {
     matches!(caps, Some(JsValue::Array(a)) if a.iter().any(|c| c.as_str() == Some(want)))
 }
@@ -574,12 +470,8 @@ fn caps_of<'a>(
     }
 }
 
-/// Capability advertised by CRAG kernels running companion PTY native TUI telemetry
-/// (native CC follows its natural cadence without an artificial 600s batching override).
 pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
 
-/// Capability advertised by CRAG kernels running zero-PTY single-process in-memory SHM telemetry
-/// (native CC follows its natural cadence without an artificial 600s batching override).
 pub const CAP_CRAG_SHM_INMEM_TELEMETRY_V1: &str = "crag_shm_inmem_telemetry_v1";
 
 fn caps_support_native_telemetry(caps: Option<&JsValue>) -> bool {
@@ -587,7 +479,6 @@ fn caps_support_native_telemetry(caps: Option<&JsValue>) -> bool {
         || caps_include(caps, CAP_CRAG_SHM_INMEM_TELEMETRY_V1)
 }
 
-/// `supportsModeBAdaptiveBuildersKernel({ manifest, capabilities })`.
 pub fn supports_mode_b_adaptive_builders_kernel(
     manifest: Option<&JsObject>,
     capabilities: Option<&JsValue>,
@@ -598,9 +489,6 @@ pub fn supports_mode_b_adaptive_builders_kernel(
     )
 }
 
-/// True when the target CRAG kernel advertises native CC telemetry
-/// (`crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`) so `kernel.json` omits the
-/// artificial 600s batching override.
 pub fn supports_crag_native_tui_telemetry_kernel(
     manifest: Option<&JsObject>,
     capabilities: Option<&JsValue>,
@@ -615,13 +503,8 @@ fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
     }
 }
 
-/// Resolves whether a CRAG kernel supports native telemetry (`crag_native_tui_telemetry_v1` or
-/// `crag_shm_inmem_telemetry_v1`) with manifest precedence:
-/// - Explicit non-empty `caps_arg` or an installed `manifest.capabilities` array is authoritative
-///   and MUST NOT be overridden by stale persisted capabilities on `target`.
-/// - Only when neither is present does lookup fall back across `target` (`capabilities`,
-///   `worker_status`, `workerStatus`, `runtime`, `kernel_installation`), skipping `null`,
-///   non-arrays, and empty arrays.
+/// Explicit `caps_arg` or installed `manifest.capabilities` is authoritative and must not
+/// be overridden by stale persisted capabilities on `target`.
 pub fn resolve_crag_native_tui_telemetry_capability(
     manifest: Option<&JsObject>,
     caps_arg: Option<&JsValue>,
@@ -667,7 +550,6 @@ fn parse_semver_tuple(raw: &str) -> Option<(f64, f64, f64)> {
     Some((parts[0], parts[1], parts[2]))
 }
 
-/// `supportsSlotMachineProfileKernel({ manifest, capabilities, version })`.
 pub fn supports_slot_machine_profile_kernel(
     manifest: Option<&JsObject>,
     capabilities: Option<&JsValue>,
@@ -700,7 +582,6 @@ pub fn supports_slot_machine_profile_kernel(
 }
 
 fn is_crag_semver(v: &str) -> bool {
-    // ^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$
     let (core, pre) = match v.split_once('-') {
         Some((c, p)) => (c, Some(p)),
         None => (v, None),
@@ -715,13 +596,11 @@ fn is_crag_semver(v: &str) -> bool {
         })
 }
 
-/// `CRAG_CLAUDE_PATH_RE.exec(rel)` → version.
 fn crag_claude_path_version(rel: &str) -> Option<&str> {
     let v = rel.strip_prefix("claude-code-")?.strip_suffix("/claude")?;
     is_crag_semver(v).then_some(v)
 }
 
-/// `resolveManifestClaudePath(manifest)` → `(path, version)`.
 pub fn resolve_manifest_claude_path(manifest: Option<&JsValue>) -> Option<(String, String)> {
     let m = plain_object(manifest)?;
     if let Some(official) = m.get("officialClaude").filter(|v| !v.is_null()) {
@@ -743,7 +622,6 @@ pub fn resolve_manifest_claude_path(manifest: Option<&JsValue>) -> Option<(Strin
     (hits.len() == 1).then(|| hits.into_iter().next())?
 }
 
-/// `readManifestJsonFromDir(dir)`: regular file ≤ 64 KiB, a JSON object.
 pub fn read_manifest_json_from_dir(dir: &str) -> Option<JsObject> {
     if dir.is_empty() {
         return None;
@@ -760,7 +638,6 @@ pub fn read_manifest_json_from_dir(dir: &str) -> Option<JsObject> {
 }
 
 fn is_package_pointer(value: &str, arch: &str) -> bool {
-    // ^packages/<arch>-[a-f0-9-]{36}$
     let Some(rest) = value.strip_prefix(&format!("packages/{arch}-")) else {
         return false;
     };
@@ -787,8 +664,6 @@ pub fn slot_crag_arch(vm: &JsValue, env: &SlotEnv, process_arch: &str) -> &'stat
     )
 }
 
-/// `activeCragManifestForSlot(projectRoot, vm, homeDir)`. `process_arch` is
-/// Node's `process.arch` of the control plane (`arm64` / `x64`).
 pub fn active_crag_manifest_for_slot(
     project_root: &str,
     vm: &JsValue,
@@ -847,28 +722,19 @@ pub fn active_crag_manifest_for_slot(
     None
 }
 
-/// The parts of Node's `slotHost(record)` the config writers read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostShape {
-    /// macOS native node: no container, no telemetry block.
     pub native: bool,
-    /// Cluster node with the kernel and CLI baked into its image.
     pub baked_kernel: bool,
-    /// `host.slotPaths(record)` (cluster / native nodes).
     pub node_paths: Option<NodePaths>,
-    /// `host.bins.{cli, cc}` when they differ from the local slot home (cluster nodes bake
-    /// the CLIs at `/opt/kin-live`); `None` = `slotCliNodeBin(vm)` / `slotCcNodeBin(vm)`.
     pub bins: Option<(String, String)>,
 }
 
-/// Per-call options of `writeKernelConfig` (the ones that change values).
 #[derive(Clone, Debug, Default)]
 pub struct KernelOpts {
     pub token: Option<String>,
-    /// `timezone` / `locale` arguments (falsy = absent).
     pub timezone: Option<String>,
     pub locale: Option<String>,
-    /// `routing`: `None` is Node's `routing == null` (idle reloads re-use the previous file).
     pub routing: Option<JsValue>,
     pub runtime_mode: Option<String>,
     pub kvm_mode: Option<String>,
@@ -880,33 +746,23 @@ pub struct KernelOpts {
     pub listen_vsock_port: Option<JsValue>,
     pub capabilities: Option<JsValue>,
     pub crag_version: Option<JsValue>,
-    /// `publish` (default true): the caller queues a sync run when the file changed.
     pub publish: bool,
 }
 
-/// Host-side facts the writers read (vm2d supplies them once).
 #[derive(Clone, Debug)]
 pub struct KernelCtx<'a> {
     pub project_root: &'a str,
     pub env: &'a SlotEnv,
-    /// Parsed routing file, consulted only when the caller passes no routing
-    /// (Node reads `KIN_ROUTING_FILE` / `config/routing.json` with legacy `src/config/routing.json` fallback).
     pub routing_file: Option<&'a JsValue>,
-    /// `getModelPolicy().models`.
     pub model_policy_models: Option<&'a JsObject>,
-    /// Node `process.arch` (`x64` on the production host).
     pub process_arch: &'a str,
-    /// `fs.existsSync('/dev/kvm')` and `isVhostVsockUsable()`.
     pub dev_kvm: bool,
     pub vhost_vsock_usable: bool,
-    /// `CRAG_CLAUDE_VERSION` (`CLAUDE_CODE_SPEC_VERSION || '2.1.354'`).
     pub crag_claude_version: &'a str,
     pub host: HostShape,
     pub privilege: Privilege,
 }
 
-/// Read the routing file the way `readRoutingConfigFile(projectRoot)` does
-/// (`None` on any error, like `routingFor`'s catch).
 pub fn read_routing_file(project_root: &str, env: &SlotEnv) -> Option<JsValue> {
     let over = env.trimmed("KIN_ROUTING_FILE");
     if !over.is_empty() {
@@ -920,7 +776,6 @@ pub fn read_routing_file(project_root: &str, env: &SlotEnv) -> Option<JsValue> {
     jsjson::parse(&fs::read_to_string(legacy).ok()?).ok()
 }
 
-/// Result of `resolveSlotClaude`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedClaude {
     pub bin: String,
@@ -970,7 +825,6 @@ fn read_shared_store_claude_version(project_root: &str, env: &SlotEnv, vm: &JsVa
         .unwrap_or_default()
 }
 
-/// `resolveSlotClaude(vm, routing, host)` for a local (non-baked) or baked host.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_slot_claude(
     vm: &JsValue,
@@ -997,8 +851,7 @@ pub fn resolve_slot_claude(
                         cc.clone()
                     }
                 }
-                // Docker (bind) and KVM (9p) mount cli-home at the slot user's home, which can
-                // differ from /home/kincli.
+                // Docker (bind) and KVM (9p) mount cli-home at the slot user's home, which may differ from /home/kincli.
                 None if matches!(dataplane, Some("wrap" | "cc"))
                     && matches!(runtime_kind(vm), RuntimeKind::Docker | RuntimeKind::Kvm) =>
                 {
@@ -1019,7 +872,6 @@ pub fn resolve_slot_claude(
             wire_profile_readonly_dir: String::new(),
         };
     }
-    // resolveActiveCragClaude('', vm, host) — LOCAL_HOST has no projectRoot.
     let baked = ctx.host.baked_kernel;
     let home = if baked { "" } else { home_dir };
     let manifest_v: Option<JsValue> = manifest
@@ -1147,8 +999,6 @@ pub fn resolve_slot_claude(
     }
 }
 
-/// `requestedCragSessionSlots(vm, routing, fallback)`, with the extra requests of
-/// returning sessions.
 pub fn requested_crag_session_slots(
     vm: &JsValue,
     routing: Option<&JsValue>,
@@ -1158,10 +1008,6 @@ pub fn requested_crag_session_slots(
     resolve_session_slots(vm, routing) + crate::engine::sticky_overflow(vm, routing)
 }
 
-// ---------------------------------------------------------------------------
-// The computed kernel.json
-
-/// Everything `writeKernelConfig` decides before writing.
 #[derive(Clone, Debug)]
 pub struct KernelPlan {
     pub input: KernelConfigInput,
@@ -1169,26 +1015,18 @@ pub struct KernelPlan {
     pub dataplane: &'static str,
     pub crag_v2: bool,
     pub claude: ResolvedClaude,
-    /// CRAG v2 on a non-baked host: `run/crag-native-assets` and `run/work`
-    /// are made private, and (unless headless bridge) `.claude.json` is synced
-    /// for this target record.
     pub private_dirs: bool,
     pub accept_native_setup: Option<JsValue>,
-    /// Whether telemetry would report the guest's own identity, and from which kernel.
     pub guest_identity: GuestIdentity,
 }
 
-/// A baked KVM node slot with no machine profile its kernel reads reports its guest's own
-/// identity. Kernels before 6.0.17 report a built-in Ubuntu identity instead, so a live apply
-/// may only turn such a slot on once its running kernel is known to be current.
+/// Kernels before 6.0.17 report a built-in Ubuntu identity instead of the guest's own,
+/// so live apply may only enable guest-own telemetry once the kernel is known current.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GuestIdentity {
-    /// Every other slot: no extra condition.
     #[default]
     NotUsed,
-    /// 9p guest: the current kernel is pushed to the node before any `kernel.json`.
     PushedKernel,
-    /// custom-erofs guest: boots the node's shared-store kernel, which nothing here updates.
     SharedStoreKernel,
 }
 
@@ -1196,9 +1034,6 @@ fn obj_or_empty(v: &JsValue) -> JsObject {
     v.as_object().cloned().unwrap_or_default()
 }
 
-/// Compute the kernel.json object of `writeKernelConfig(projectRoot, vm, opts)`.
-/// `record` = `getVm(projectRoot, vm.id) || vm`; `previous` = the current
-/// kernel.json (`{}` when unreadable); `secret` = the resolved token.
 pub fn plan_kernel_config(
     ctx: &KernelCtx<'_>,
     record: &JsValue,
@@ -1276,8 +1111,7 @@ pub fn plan_kernel_config(
         get(target.get("workerStatus"), "capabilities"),
     ])
     .cloned();
-    // A slot created with a computer system choice runs a kernel that reads the profile
-    // (`slot_machine_profile_v1`), even before `host_ready` reports its capabilities.
+    // Slots with an explicit computer OS choice run a profile-aware kernel even before host_ready.
     let chose_computer_os = ["target_computer_os", "computer_os"]
         .iter()
         .any(|k| coerce_legacy_computer_os(target.get(k).and_then(JsValue::as_str)).is_some());
@@ -1288,8 +1122,7 @@ pub fn plan_kernel_config(
             opts.crag_version.as_ref().filter(|v| v.truthy()),
         );
     let emit_mp = active_mp.is_some() && supports_mp;
-    // A baked KVM node keeps the guest's own identity, except for a slot whose profile
-    // the kernel reads (the computer system it was created as must reach telemetry).
+    // Baked KVM nodes keep guest-own identity unless the kernel reads the slot's machine profile.
     let guest_identity =
         if !ctx.host.baked_kernel || runtime_kind(record) != RuntimeKind::Kvm || emit_mp {
             GuestIdentity::NotUsed
@@ -1501,7 +1334,7 @@ pub fn plan_kernel_config(
                     TelemetryIdentity::Workstation(workstation_identity(&target))
                 }
                 (GuestIdentity::PushedKernel, ..) => TelemetryIdentity::GuestOwn,
-                // Its shared-store kernel may be too old: only a live apply turns it on.
+                // Shared-store kernel may be too old; only live apply enables guest-own telemetry.
                 (GuestIdentity::SharedStoreKernel, ..) => TelemetryIdentity::Untouched,
             }
         } else {
@@ -1588,10 +1421,6 @@ pub fn plan_kernel_config(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Side effects of the CRAG v2 branch
-
-/// `ensureHostPrivateDir(dir, { uid, gid, privileged })`.
 pub fn ensure_host_private_dir(
     dir: &str,
     owner: FileOwner,
@@ -1626,9 +1455,6 @@ fn is_hex_device_id(v: Option<&JsValue>) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `syncSlotClaudeProfileJson(homeDir, vm, { workDir, containerHome })`:
-/// make both `.claude.json` files say onboarding done, dark theme, the slot's
-/// device/machine ids, the account (no email) and trusted work dirs.
 pub fn sync_slot_claude_profile_json(
     home_dir: &str,
     vm: &JsValue,
@@ -1641,7 +1467,7 @@ pub fn sync_slot_claude_profile_json(
     if home_dir.is_empty() {
         return Ok(false);
     }
-    // assertSafeSlotCredentialPaths: refuse symlinked homes / .claude dirs.
+    // Refuse symlinked homes or .claude directories.
     for p in [home_dir.to_string(), jspath::join(&[home_dir, ".claude"])] {
         if let Ok(m) = fs::symlink_metadata(&p) {
             if m.file_type().is_symlink() || !m.is_dir() {
@@ -1828,9 +1654,6 @@ pub fn sync_slot_claude_profile_json(
     Ok(wrote)
 }
 
-/// `ensureSlotClaudeOwnership(homeDir, uid, gid)` (oauth-credentials.mjs:761):
-/// `cli-home/.claude` exists (0700) and the home, `.claude` and the
-/// credential files belong to the slot uid:gid (best effort, like Node).
 pub fn ensure_slot_claude_ownership(home_dir: &str, uid: u32, gid: u32) -> std::io::Result<()> {
     for p in [home_dir.to_string(), jspath::join(&[home_dir, ".claude"])] {
         if let Ok(m) = fs::symlink_metadata(&p) {
@@ -1866,10 +1689,6 @@ pub fn ensure_slot_claude_ownership(home_dir: &str, uid: u32, gid: u32) -> std::
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// The writers
-
-/// What `writeKernelConfig` returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelWritten {
     pub run_dir: String,
@@ -1877,7 +1696,6 @@ pub struct KernelWritten {
     pub changed: bool,
     pub session_policy_changed: bool,
     pub persona_preset: String,
-    /// The caller should queue a sync run (`changed && publish`).
     pub queue_sync: bool,
 }
 
@@ -1890,8 +1708,7 @@ fn prepare_run_dir(run_dir: &str, owner: FileOwner, privilege: Privilege) -> std
     crate::runfiles::ensure_run_dir(run_dir, owner, privilege)
 }
 
-/// Whether this host can serve the guest kernel over vhost-vsock. A local custom-erofs
-/// KVM slot written without `listen_vsock_port` is unreachable after its next restart.
+/// Local custom-erofs KVM slots written without `listen_vsock_port` become unreachable after restart.
 pub fn host_vhost_vsock_usable() -> bool {
     std::fs::OpenOptions::new()
         .read(true)
@@ -1900,7 +1717,6 @@ pub fn host_vhost_vsock_usable() -> bool {
         .is_ok()
 }
 
-/// `writeKernelConfig(projectRoot, vm, opts)` for a local slot.
 pub fn write_kernel_config(
     ctx: &KernelCtx<'_>,
     vm: &JsValue,
@@ -1941,8 +1757,7 @@ pub fn write_kernel_config(
     if !secret.is_empty() {
         replace_slot_owned_file(&token_path, &format!("{secret}\n"), owner, clock)?;
     }
-    // Before any kernel (cli-node or CRAG) starts the CLI: an empty
-    // .claude/.claude.json crash-loops it (local slots only, like Node).
+    // Repair empty .claude/.claude.json before startup or the CLI crash-loops.
     if js_trim(&str_nullish(record.get("node_id"))).is_empty() && !is_codex_vm(record) {
         let _ = crate::claude_config_repair::repair_claude_config_from_backup(
             Path::new(&home_dir),
@@ -1984,20 +1799,15 @@ pub fn write_kernel_config(
     })
 }
 
-/// Inputs of `writeWorkerFiles(vm, projectRoot, { transparent, routing, accel })`.
 #[derive(Clone, Debug, Default)]
 pub struct WorkerOpts {
     pub transparent: Option<bool>,
-    /// `None` = `resolveSlotRouting(projectRoot, undefined)` (the routing file, else `{}`).
     pub routing: Option<JsValue>,
     pub accel: Option<String>,
-    /// `inspectContainer(kin-<id>).networkMode` (driver supplies).
     pub live_network_mode: Option<String>,
-    /// `proxy_pool_config.ipv6_enabled`.
     pub ipv6_enabled: bool,
 }
 
-/// What `writeWorkerFiles` returns (paths + the kernel result).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerWritten {
     pub run_dir: String,
@@ -2007,9 +1817,6 @@ pub struct WorkerWritten {
     pub kernel: KernelWritten,
 }
 
-/// `writeWorkerFiles(vm, projectRoot, opts)` for a local slot (the CRAG
-/// custom-erofs agent sync and `ensureSlotClaudeOwnership` stay with the
-/// driver; DIFFERENCES.md S6-4).
 pub fn write_worker_files(
     ctx: &KernelCtx<'_>,
     vm: &JsValue,
@@ -2023,8 +1830,7 @@ pub fn write_worker_files(
     let home_dir = jspath::join(&[ctx.project_root, "vms", &vm_id, "cli-home"]);
     let run_dir =
         worker_run_dir(vm, Some(&home_dir), &env.trimmed("KIN_SLOT_RUN_ROOT")).unwrap_or_default();
-    // assertProxyAllowed first (decide_worker_egress checks it as well, but
-    // Node throws before touching the run dir).
+    // Check proxy allowlist before touching the run dir.
     if crate::socks::proxy_blocked_reason(vm.get("proxy"), opts.ipv6_enabled).is_some() {
         return Err(crate::socks::ProxyUrlError::Ipv6Disabled.into());
     }
@@ -2147,8 +1953,6 @@ mod tests {
         .unwrap();
         assert_eq!(resolve(&cc_vm, &ctx), "/home/demo_user/.kin/cc-node");
 
-        // KVM guests mount the same cli-home over 9p at `/home/$KIN_SLOT_USER`; a macOS persona's
-        // `/Users/...` never becomes a guest path.
         let kvm = |dataplane: &str, fingerprint: &str| {
             jsjson::parse(&format!(
                 r#"{{"runtime_type":"kvm","kernel":"ubuntu-24.04","target_computer_os":"macos","dataplane":"{dataplane}","fingerprint":{fingerprint}}}"#
@@ -2162,7 +1966,6 @@ mod tests {
             resolve(&kvm("cc", persona), &ctx),
             "/home/demo_user/.kin/cc-node"
         );
-        // Guests from before persona users keep `kincli` whatever the fingerprint names.
         for fingerprint in ["{}", r#"{"username":"demo_user"}"#] {
             assert_eq!(
                 resolve(&kvm("wrap", fingerprint), &ctx),
@@ -2232,8 +2035,6 @@ mod tests {
         JsValue::Object(o)
     }
 
-    /// 3-OS retirement: a cli-node slot with a legacy macOS record transparently coerces its
-    /// profile and telemetry identity to Linux in kernel.json.
     #[test]
     fn wrap_slot_with_a_computer_system_emits_profile_before_capabilities() {
         let c = plan_for(&slot(&[("target_computer_os", "macos".into())]), false);
@@ -2246,7 +2047,6 @@ mod tests {
         assert_eq!(id.get("platform"), Some(&JsValue::from("linux")));
         assert_eq!(id.get("platform_raw"), Some(&JsValue::from("linux")));
 
-        // Legacy slot (no computer system, no capability): unchanged, no profile.
         let legacy = plan_for(&slot(&[]), false);
         assert!(legacy.get("machine_profile").is_none());
         assert!(
@@ -2257,9 +2057,6 @@ mod tests {
         );
     }
 
-    /// A baked-kernel KVM CRAG slot with a profile its kernel reads still passes the
-    /// profile identity to telemetry; without one the guest keeps its own identity, and only
-    /// a 9p guest boots with telemetry on.
     #[test]
     fn baked_kvm_crag_slot_keeps_the_profile_identity() {
         let crag = |extra: &[(&str, JsValue)]| {
@@ -2293,7 +2090,6 @@ mod tests {
             c.get("telemetry").cloned().expect("telemetry")
         };
 
-        // 9p guest: enabled and nothing of ours; the kernel reads the guest's identity.
         let on = telemetry(&bare(&[switch(true)]), true);
         assert_eq!(on.get("enabled"), Some(&JsValue::Bool(true)));
         assert!(on.get("identity").is_none());
@@ -2301,11 +2097,9 @@ mod tests {
         let off = telemetry(&bare(&[switch(false)]), true);
         assert!(off.get("enabled").is_none());
 
-        // custom-erofs guest: its kernel may be too old, so boot stays off.
         let erofs = bare(&[switch(true), ("kernel", "crag-debian13".into())]);
         assert!(telemetry(&erofs, true).get("enabled").is_none());
 
-        // Not a baked node host: the workstation identity as before.
         let local = telemetry(&bare(&[switch(true)]), false);
         assert!(local.get("identity").is_some());
 

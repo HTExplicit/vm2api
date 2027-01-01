@@ -12,30 +12,36 @@ use super::{
     InboundGateOutcome, Instant, ModelFamily, NativeRedactor, NodeKey, NodeType,
     OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId,
     PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, ProviderScope,
-    RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
-    UnifiedRequestContext, UsageLogRow, Value, WireProtocol, blocked_client_for,
-    build_health_probe_target, build_redactor_from_routing, classify_model_family_and_virtual_pool,
-    classify_model_family_for_request, claude_code_only_from_routing,
-    continuation_binding_matches_inbound, decide_health_probe_intercept,
-    derive_gemini_prefix_seed_from_json, derive_gemini_stateless_session_id,
-    derive_scoped_gemini_conversation_id, detect_warmup_intercept,
-    effective_pre_commit_deadline_ms, effective_target_model_family, estimate_anthropic_large_cold,
-    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
-    extract_device_id_from_body, extract_inbound_parent_session_id,
-    extract_trailing_tool_result_call_ids, flatten_headers_lowercase, format_warmup_sse,
-    has_compact_header, is_count_tokens_enabled, is_gemini_scope_model, is_google_ai_plan_model,
-    is_panel_diagnostics_request, is_valid_previous_response_id, json,
-    keep_pin_on_model_gate_enabled, pool_chain_supports_model_family, quota_group_for_model,
-    quota_reads, render_anthropic_count_tokens, render_gemini_count_tokens,
-    render_openai_chat_count_tokens, render_responses_input_tokens, render_wire_error_response,
+    RenderedClientResponse, ResolvedRequestLog, StatusCode, ToolContinuationBlockReason,
+    UnifiedExecutionOutcome, UnifiedRequestContext, UsageLogRow, Value, WireProtocol,
+    blocked_client_for, build_health_probe_target, build_redactor_from_routing,
+    classify_model_family_and_virtual_pool, classify_model_family_for_request,
+    claude_code_only_from_routing, continuation_binding_matches_inbound,
+    decide_health_probe_intercept, derive_gemini_prefix_seed_from_json,
+    derive_gemini_stateless_session_id, derive_scoped_gemini_conversation_id,
+    detect_warmup_intercept, effective_pre_commit_deadline_ms, effective_target_model_family,
+    estimate_anthropic_large_cold, evaluate_inbound_gates_from_parts, extract_device_id_from_body,
+    extract_inbound_parent_session_id, extract_trailing_tool_result_call_ids,
+    flatten_headers_lowercase, format_warmup_sse, has_compact_header, is_count_tokens_enabled,
+    is_gemini_scope_model, is_google_ai_plan_model, is_panel_diagnostics_request,
+    is_valid_previous_response_id, json, keep_pin_on_model_gate_enabled,
+    pool_chain_supports_model_family, quota_group_for_model, quota_reads,
+    render_anthropic_count_tokens, render_gemini_count_tokens, render_openai_chat_count_tokens,
+    render_responses_input_tokens, render_wire_error_response,
     request_prep::AnthropicPromptRisk,
     request_prep::{api_endpoint_matches_request, pool_chain_gemini_backends},
     resolve_codex_inbound_model_mapping, resolve_gemini_model_group,
     resolve_gemini_transport_override, resolve_google_ai_plan_model,
     resolve_legacy_allowed_node_keys_for_request, resolve_pinned_node_key, resolve_request_log,
-    resolve_unified_scheduler_identity, session_affinity_first_enabled, warmup_mock_message,
+    resolve_unified_scheduler_identity, session_affinity_first_enabled,
+    tool_continuation_session_scope, trailing_turn_has_new_user_content, warmup_mock_message,
     with_no_retry_header, write_error_as,
 };
+use scheduler_core::admission::tenant_owner_mismatch;
+
+pub use crate::context_limit::DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS;
+#[cfg(test)]
+use crate::context_limit::{estimate_request_context_tokens, resolve_anthropic_max_context_tokens};
 
 pub(super) struct PreDispatchIngressState {
     pub(super) parsed_inbound: Arc<ParsedInbound>,
@@ -68,6 +74,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_scheduler_session: bool,
     pub(super) continuation_call_ids: Vec<String>,
+    pub(super) claude_trailing_tool_ids: Vec<String>,
     pub(super) trailing_tool_result_count: usize,
     pub(super) has_trailing_tool_results: bool,
     pub(super) direct_continuation_binding: Option<GeminiToolContinuationEntry>,
@@ -77,6 +84,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) gemini_ban_model: String,
     pub(super) gemini_ban_session_id: Option<CompactString>,
     pub(super) gemini_system_prefix_key: Option<(CompactString, CompactString)>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
 }
 
 pub(super) enum PreDispatchIngressOutcome {
@@ -958,7 +966,13 @@ impl FailoverRunner {
                                 error_code: Some(code.to_string()),
                                 error_message: Some(message),
                                 error_details: relay_reject
-                                    .map(|r| json!({ "relay_reject": r }).to_string()),
+                                    .map(|r| json!({ "relay_reject": r }).to_string())
+                                    .or_else(|| {
+                                        (code == "client_version_outdated")
+                                            .then(|| body.pointer("/error/details"))
+                                            .flatten()
+                                            .map(Value::to_string)
+                                    }),
                                 ..UsageLogRow::default()
                             },
                         );
@@ -1436,17 +1450,181 @@ impl FailoverRunner {
         let is_pre_gemini_compact = ctx.endpoint_kind
             == InboundEndpointKind::OpenAiResponsesCompact
             || has_compact_header(&ctx.headers);
-        let (continuation_call_ids, trailing_tool_result_count) =
+        let (continuation_call_ids, claude_trailing_tool_ids, trailing_tool_result_count) =
             if model_family == ModelFamily::Gemini && !is_pre_gemini_compact {
-                extract_trailing_tool_result_call_ids(inbound_proto, inbound_body_json)
-            } else if model_family == ModelFamily::Claude {
-                let (_, count) =
+                let (ids, count) =
                     extract_trailing_tool_result_call_ids(inbound_proto, inbound_body_json);
-                (Vec::new(), count)
+                (ids, Vec::new(), count)
+            } else if model_family == ModelFamily::Claude {
+                let (ids, count) =
+                    extract_trailing_tool_result_call_ids(inbound_proto, inbound_body_json);
+                (Vec::new(), ids, count)
             } else {
-                (Vec::new(), 0)
+                (Vec::new(), Vec::new(), 0)
             };
         let has_trailing_tool_results = trailing_tool_result_count > 0;
+
+        // Local pre-dispatch per-model context-window guard across all protocols & model families.
+        // Runs BEFORE scheduling/slot acquisition/billing so oversized prompts never acquire a
+        // slot, trigger retries/failover/cooldowns/session bans, or burn upstream quota.
+        let mut pending_context_baseline = None;
+        if !panel_diagnostics && !ctx.endpoint_kind.is_count_tokens() {
+            let ctx_session_id = effective_pre_session_id
+                .as_deref()
+                .or(effective_client_session_id.as_deref())
+                .or(facts.session_key.as_deref());
+            let effective_ctx_model = codex_mapped_model
+                .as_deref()
+                .unwrap_or(facts.requested_model.as_str());
+            match crate::context_limit::evaluate_pre_dispatch_context_limit(
+                crate::context_limit::ContextLimitEvalInput {
+                    endpoint_kind: &ctx.endpoint_kind,
+                    family: model_family,
+                    raw_model: effective_ctx_model,
+                    headers: &ctx.headers,
+                    raw_body_len: ctx.raw_body.len(),
+                    body: eff_body,
+                    api_key_id: ctx.api_key.id.as_str(),
+                    session_id: ctx_session_id,
+                    previous_response_id: previous_id,
+                    track_response_id: inbound_proto == WireProtocol::OpenAiResponses,
+                    live_resolver: self.model_context_window.get().map(Arc::as_ref),
+                    routing_raw: &routing_snap.raw,
+                    usage_store: self.session_context_usage(),
+                    calibration_store: self.context_calibration(),
+                },
+            ) {
+                crate::context_limit::ContextLimitDecision::Allow { pending_baseline } => {
+                    pending_context_baseline = pending_baseline;
+                }
+                crate::context_limit::ContextLimitDecision::Reject(rej) => {
+                    let user_agent = ctx
+                        .headers
+                        .get(http::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    let (rendered, message) = crate::context_limit::render_context_limit_error(
+                        &ctx.endpoint_kind,
+                        facts.stream,
+                        user_agent,
+                        &rej,
+                    );
+                    let details_json = crate::context_limit::build_context_limit_error_details_json(
+                        &rej,
+                        ctx.raw_body.len(),
+                    );
+                    tracing::info!(
+                        request_id = %ctx.request_id,
+                        protocol = ctx.endpoint_kind.log_protocol(),
+                        model = %rej.canonical_model,
+                        decision_method = rej.decision_method,
+                        estimated_tokens = rej.reported_tokens,
+                        raw_estimated_tokens = rej.raw_estimated_tokens,
+                        calibrated_tokens = rej.calibrated_tokens,
+                        threshold_tokens = rej.threshold_tokens,
+                        max_context_tokens = rej.max_context_tokens,
+                        calibration_ready = rej.calibration_ready,
+                        calibration_factor = rej.calibration_factor,
+                        calibration_samples = rej.calibration_samples,
+                        calibration_small_samples = rej.calibration_small_samples,
+                        calibration_scope = rej.calibration_scope,
+                        calibration_min_raw_tokens = rej.calibration_min_raw_tokens,
+                        limit_source = rej.limit_source,
+                        "local pre-dispatch context limit guard rejected oversized request"
+                    );
+                    self.record_inbound_gate_log(
+                        ctx,
+                        &facts,
+                        log_cfg,
+                        effective_device_id.as_deref(),
+                        started_at,
+                        inbound_body_json,
+                        &rendered,
+                        UsageLogRow {
+                            via: Some("local_context_guard".to_owned()),
+                            final_state: Some("context_length_exceeded".to_owned()),
+                            error_code: Some("context_length_exceeded".to_owned()),
+                            error_message: Some(message),
+                            attempt_count: Some(0),
+                            error_details: Some(details_json),
+                            ..UsageLogRow::default()
+                        },
+                    );
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                        UnifiedExecutionOutcome::Immediate(rendered),
+                    ));
+                }
+            }
+        }
+
+        // Local circuit-breaker for non-authorized Claude tool continuations (stops client retry
+        // storms after a refusal or `"provider stop did not authorize tool continuation"` 400 before
+        // spamming CRAG / Anthropic; any turn carrying new user content passes).
+        if model_family == ModelFamily::Claude
+            && !panel_diagnostics
+            && !ctx.endpoint_kind.is_count_tokens()
+            && has_trailing_tool_results
+            && !trailing_turn_has_new_user_content(inbound_proto, inbound_body_json)
+        {
+            let cont_scope = tool_continuation_session_scope(
+                ctx.api_key.id.as_str(),
+                effective_pre_session_id.as_deref(),
+                facts.session_key.as_deref(),
+            );
+            if let Some(block_reason) = self.non_resumable_tool_continuations().check_blocked(
+                ctx.api_key.id.as_str(),
+                cont_scope.as_deref(),
+                &claude_trailing_tool_ids,
+            ) {
+                let (message, details) = match &block_reason {
+                    ToolContinuationBlockReason::NonResumableToolId { tool_use_id } => (
+                        format!(
+                            "tool continuation blocked: previous provider stop did not authorize tool continuation for `{tool_use_id}`; start a new user turn instead of retrying tool_result"
+                        ),
+                        json!({
+                            "reason": "non_resumable_tool_use_id",
+                            "tool_use_id": tool_use_id,
+                        }),
+                    ),
+                    ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec } => (
+                        format!(
+                            "tool continuation blocked: repeated unauthorized tool continuation attempts in this session; start a new user turn or retry after {retry_after_sec}s"
+                        ),
+                        json!({
+                            "reason": "session_tool_continuation_circuit_open",
+                            "retry_after_sec": retry_after_sec,
+                        }),
+                    ),
+                };
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("tool_continuation_not_authorized"),
+                    message: message.clone(),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                let rendered = with_no_retry_header(write_error_as(inbound_proto, &err));
+                self.record_inbound_gate_log(
+                    ctx,
+                    &facts,
+                    log_cfg,
+                    effective_device_id.as_deref(),
+                    started_at,
+                    inbound_body_json,
+                    &rendered,
+                    UsageLogRow {
+                        final_state: Some("tool_continuation_blocked".to_owned()),
+                        error_code: Some("tool_continuation_not_authorized".to_owned()),
+                        error_message: Some(message),
+                        error_details: Some(details.to_string()),
+                        ..UsageLogRow::default()
+                    },
+                );
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(rendered),
+                ));
+            }
+        }
         let raw_direct_continuation = if !continuation_call_ids.is_empty() {
             self.gemini_tool_continuations()
                 .resolve_by_call_ids(&continuation_call_ids)
@@ -1490,7 +1668,12 @@ impl FailoverRunner {
             && matches!(
                 effective_session_id_source.as_deref(),
                 Some("derived_first_turn" | "derived_multi_turn")
-            ) {
+            )
+            // A shared prompt does not identify a returning session. In balanced
+            // pools leave the caller's own v1 fallback intact for sticky migration.
+            && self.engine().config_snapshot().get_vendor_pool(&origin_pool_id, model_family)
+                .is_some_and(|pool| pool.intra_tier_strategy.canonical() != scheduler_proto::IntraTierStrategy::Balanced)
+        {
             gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
                 |sys_fp| {
                     let canon_model = gateway_proto::session_identity::canonical_model_for_session(
@@ -1601,6 +1784,7 @@ impl FailoverRunner {
                 is_ephemeral_probe,
                 has_stable_scheduler_session,
                 continuation_call_ids,
+                claude_trailing_tool_ids,
                 trailing_tool_result_count,
                 has_trailing_tool_results,
                 direct_continuation_binding,
@@ -1610,6 +1794,7 @@ impl FailoverRunner {
                 gemini_ban_model,
                 gemini_ban_session_id,
                 gemini_system_prefix_key,
+                pending_context_baseline,
             },
         )))
     }
@@ -1658,6 +1843,31 @@ impl FailoverRunner {
                 resource_nodes.iter().any(|k| !is_account(k) && serves(k)),
             );
         }
+        self.pool_backends(
+            ctx,
+            inbound_proto,
+            model_family,
+            model,
+            origin_pool_id,
+            panel_diagnostics,
+            &serves,
+        )
+    }
+
+    /// [`pool_chain_gemini_backends`] with the pools and nodes the acquire request would allow.
+    #[allow(clippy::too_many_arguments)]
+    fn pool_backends(
+        &self,
+        ctx: &UnifiedRequestContext,
+        inbound_proto: WireProtocol,
+        model_family: ModelFamily,
+        model: &str,
+        origin_pool_id: &PoolId,
+        panel_diagnostics: bool,
+        serves: &dyn Fn(&NodeKey) -> bool,
+    ) -> (bool, bool) {
+        let fleet = self.fleet_store().as_ref();
+        let snap = self.engine().config_snapshot();
         let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
             ctx.api_key.resolve_scheduler_pool_scope(origin_pool_id);
         // Same rule as the acquire request: a pool-bound key is authorized by its pool alone.
@@ -1682,7 +1892,112 @@ impl FailoverRunner {
             allowed_pool_ids,
             ..Default::default()
         };
-        pool_chain_gemini_backends(&snap, origin_pool_id, &scope, &allowed, &serves)
+        pool_chain_gemini_backends(&snap, origin_pool_id, &scope, &allowed, serves)
+    }
+
+    /// Whether the scheduler could give `node` to this key at all, limits and cooldowns aside.
+    fn key_reaches_node(&self, input: &UnifiedLoopPolicyInput<'_>, node: &NodeKey) -> bool {
+        let key = &input.ctx.api_key;
+        let snap = self.engine().config_snapshot();
+        let (owner, strict) = key.resolve_scheduler_owner_scope(false);
+        let may_serve = |candidate: &NodeKey| {
+            candidate == node
+                && snap.get_node(node).is_some_and(|cfg| {
+                    let node_owner = cfg.owner_id.as_deref();
+                    cfg.enabled && !tenant_owner_mismatch(owner.as_deref(), strict, node_owner)
+                })
+        };
+        let overlay = self.fleet_store().key_scope(key, &snap.raw);
+        if overlay.is_some_and(|scope| !scope.nodes.contains(node)) {
+            return false;
+        }
+        if key.has_resource_scope() {
+            let requested = input.ctx.headers.get("x-vm2api-pool");
+            let requested = requested.and_then(|pool| pool.to_str().ok());
+            let family = Some(input.model_family);
+            let routes = key.resource_routes(&snap.raw, requested, family, false);
+            return routes.iter().flat_map(|r| &r.node_keys).any(may_serve);
+        }
+        self.pool_backends(
+            input.ctx,
+            input.inbound_proto,
+            input.model_family,
+            input.facts.requested_model.as_str(),
+            input.origin_pool_id,
+            false,
+            &may_serve,
+        )
+        .1
+    }
+
+    /// The node for a history whose ciphertext only one account can read. The account comes from
+    /// the gateway's own records, never from the client, and only among the nodes this key reaches;
+    /// the scheduler still applies every limit and cooldown to it. `None`: any node will do.
+    /// `Some(None)`: there is no such node now, so the builder has to refuse a foreign one.
+    fn codex_ciphertext_node(
+        &self,
+        input: &UnifiedLoopPolicyInput<'_>,
+        session_id: &CompactString,
+        scope: &str,
+    ) -> Option<Option<NodeKey>> {
+        if input.panel_diagnostics
+            || input.inbound_proto != WireProtocol::OpenAiResponses
+            || !matches!(input.model_family, ModelFamily::Openai | ModelFamily::Other)
+        {
+            return None;
+        }
+        let engine = self.engine();
+        // Same account IDs as the attempt's `SlotContext`.
+        let account_nodes = || {
+            let vms = self.fleet_store().list_vms().into_iter();
+            let slots = vms.filter(|vm| vm.node_key.starts_with("codex_vm:"));
+            let slots = slots.map(|vm| {
+                let account = vm.account_id.as_ref().unwrap_or(&vm.vm_id);
+                (vm.node_key.clone(), CompactString::from(account.trim()))
+            });
+            let endpoints = self.fleet_store().list_api_endpoints().into_iter();
+            slots.chain(endpoints.map(|ep| {
+                let node = Some(ep.node_key.clone()).filter(|node| !node.is_empty());
+                let node = node.unwrap_or_else(|| format!("api_endpoint:{}", ep.id).into());
+                (node, ep.id.clone())
+            }))
+        };
+        // Bindings carry no key: one session ID on two nodes tells nothing.
+        let session_node = || {
+            let query = scheduler_proto::StickyQuery {
+                scope_kind: Some(scheduler_proto::StickyScopeKind::Session),
+                model_family: Some(input.model_family),
+                session_id: Some(session_id.clone()),
+                ..Default::default()
+            };
+            let mut bound = engine.query_sticky(&query).bindings.into_iter();
+            let first = bound.next().filter(|b| !b.stood_in)?;
+            let same = bound.all(|b| b.node_key == first.node_key && !b.stood_in);
+            (same && self.key_reaches_node(input, &first.node_key)).then_some(first.node_key)
+        };
+        let (body, _) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(input.inbound_body_json);
+        let account = gateway_platform::codex_oauth::codex_ciphertext_account(body, scope, || {
+            let home = session_node()?;
+            account_nodes().find_map(|(node, account)| (node == home).then_some(account))
+        })?;
+        let mut nodes: Vec<NodeKey> = account_nodes()
+            .filter(|(_, holder)| account.as_ref() == Some(holder))
+            .map(|(node, _)| node)
+            .filter(|node| {
+                engine.is_node_effectively_schedulable(node) && self.key_reaches_node(input, node)
+            })
+            .collect();
+        if nodes.len() > 1 {
+            // Members of one workspace share its account ID.
+            let home = session_node();
+            let model = input.effective_routing_model;
+            nodes.sort_by_cached_key(|node| {
+                let cooling = engine.attempt_cooldown_until(node, model, None, None);
+                (cooling, Some(node) != home.as_ref(), node.clone())
+            });
+        }
+        Some(nodes.into_iter().next())
     }
 
     pub(super) fn render_local_count_tokens(
@@ -1701,9 +2016,37 @@ impl FailoverRunner {
             }
         };
         self.previous_responses().expand_and_finalize(&mut parsed);
-        let is_gemini_ct = model_family == ModelFamily::Gemini
-            || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. });
-        let tokens = estimate_calibrated_flat_input_tokens(&parsed, is_gemini_ct);
+        let est_family = if model_family == ModelFamily::Gemini
+            || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. })
+        {
+            gateway_proto::TokenEstimatorFamily::Gemini
+        } else if model_family == ModelFamily::Openai {
+            gateway_proto::TokenEstimatorFamily::OpenAi
+        } else {
+            gateway_proto::TokenEstimatorFamily::Claude
+        };
+        let raw_tokens =
+            gateway_proto::estimate_calibrated_flat_input_tokens_for_family(&parsed, est_family);
+        let routing_snap = self.fleet_store().routing();
+        let (canonical, large_min_raw) =
+            crate::context_limit::resolve_count_tokens_calibration_params(
+                model_family,
+                parsed.facts.requested_model.as_str(),
+                &ctx.headers,
+                self.model_context_window.get().map(Arc::as_ref),
+                &routing_snap.raw,
+            );
+        let cal = self.context_calibration().lookup_for_count_tokens(
+            canonical.as_str(),
+            ctx.api_key.id.as_str(),
+            raw_tokens,
+            large_min_raw,
+        );
+        let tokens = if cal.ready {
+            ((raw_tokens as f64) * cal.factor).round().max(1.0) as u64
+        } else {
+            raw_tokens
+        };
         let rendered = match ctx.endpoint_kind {
             InboundEndpointKind::AnthropicCountTokens => render_anthropic_count_tokens(tokens),
             InboundEndpointKind::OpenAiResponsesInputTokens => {
@@ -1838,7 +2181,8 @@ impl FailoverRunner {
         // rather than silent HTTP headers, so they must not hit the 55s silent HTTP proxy cap.
         let has_live_keepalive =
             pre_commit_keepalive || ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesWs;
-        let eff_deadline_ms = if has_live_keepalive && facts.stream && !panel_diagnostics {
+        let keepalive_stream = has_live_keepalive && facts.stream && !panel_diagnostics;
+        let eff_deadline_ms = if keepalive_stream {
             super::lifecycle::keepalive_deadline_for_family(
                 &eff_cfg,
                 &routing_snap.raw,
@@ -1901,6 +2245,7 @@ impl FailoverRunner {
             eff_cfg,
             account_cap,
             max_switches,
+            keepalive_stream,
             eff_deadline_ms,
             local_deadline,
             deadline,
@@ -2045,6 +2390,20 @@ impl FailoverRunner {
         &self,
         input: UnifiedLoopPolicyInput<'a>,
     ) -> Result<UnifiedLoopPolicy<'a>, UnifiedExecutionOutcome> {
+        let session_id = input
+            .effective_pre_session_id
+            .cloned()
+            .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
+        // A generated ID never comes back.
+        let ciphertext_scope = if input.has_stable_scheduler_session {
+            gateway_proto::wire::openai_responses::codex_ciphertext_scope(
+                &input.ctx.api_key.id,
+                &session_id,
+            )
+        } else {
+            CompactString::default()
+        };
+        let ciphertext_node = self.codex_ciphertext_node(&input, &session_id, &ciphertext_scope);
         let UnifiedLoopPolicyInput {
             ctx,
             previous_metadata,
@@ -2057,13 +2416,13 @@ impl FailoverRunner {
             gemini_transport_override,
             origin_pool_id,
             effective_routing_model,
-            effective_pre_session_id,
+            effective_pre_session_id: _,
             effective_session_id_source,
             inbound_body_json,
             panel_diagnostics,
             is_ephemeral_probe,
             has_stable_scheduler_session,
-            has_direct_continuation_binding,
+            direct_continuation_conversation_id,
             account_cap,
             max_switches,
             eff_cfg,
@@ -2095,10 +2454,6 @@ impl FailoverRunner {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let session_id = effective_pre_session_id
-            .cloned()
-            .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
-
         let codex_file_pin = self
             .resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)
             .await?;
@@ -2123,15 +2478,19 @@ impl FailoverRunner {
         }
         let codex_slot_pin =
             codex_file_pin.or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
-        let effective_node_cap = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
-            1
-        } else {
-            account_cap.min(max_switches.saturating_add(1))
-        };
         let max_attempts = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {
             eff_cfg.max_total_attempts.max(1)
+        };
+        // Another account would only refuse such a history and hide what its own one answered.
+        // Resending to the same one stays possible.
+        let one_node = codex_slot_pin.is_some() || ciphertext_node.is_some();
+        let codex_slot_pin = codex_slot_pin.or(ciphertext_node.flatten());
+        let effective_node_cap = if pinned_node_key.is_some() || one_node {
+            1
+        } else {
+            account_cap.min(max_switches.saturating_add(1))
         };
         let codex_skip_session_gate = model_family == ModelFamily::Openai
             && routing_snap
@@ -2251,29 +2610,53 @@ impl FailoverRunner {
         } else {
             ctx.request_id.clone()
         };
-        let turn_session = (model_family == ModelFamily::Gemini
-            && has_stable_scheduler_session
+        // Scope Gemini turn serialization keys with `account_id = ""` so cross-account
+        // failover keeps the exact same lock identity. When derived sessions skip SessionGate,
+        // lock only the resolved direct continuation `conversation_id` so parallel branches
+        // sharing a derived `scheduler_session_id` run concurrently while the same branch still
+        // serializes. Explicit/gated sessions keep `session_id` AND also lock any resolved
+        // `conversation_id` so mixed derived/explicit continuations share a common lock key.
+        let direct_conv_id = direct_continuation_conversation_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let turn_sessions = if model_family == ModelFamily::Gemini
             && !is_ephemeral_probe
-            && (!derived_skip_session_gate || has_direct_continuation_binding))
-            .then(|| {
-                let owner = ctx
-                    .api_key
-                    .owner_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
-                    .map(|id| format!("user:{id}"));
+            && (has_stable_scheduler_session || direct_conv_id.is_some())
+        {
+            let owner = ctx
+                .api_key
+                .owner_id
+                .as_deref()
+                .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
+                .map(|id| format!("user:{id}"));
+            let api_key = if ctx.api_key.id.is_empty() {
+                "anon"
+            } else {
+                ctx.api_key.id.as_str()
+            };
+            let scope = |seed: &str| {
                 derive_scoped_gemini_conversation_id(
                     owner.as_deref(),
                     Some(origin_pool_id.as_str()),
-                    Some(if ctx.api_key.id.is_empty() {
-                        "anon"
-                    } else {
-                        ctx.api_key.id.as_str()
-                    }),
+                    Some(api_key),
                     "",
-                    session_id.as_str(),
+                    seed,
                 )
-            });
+            };
+            let mut keys = Vec::with_capacity(2);
+            if has_stable_scheduler_session && !derived_skip_session_gate {
+                keys.push(scope(session_id.as_str()));
+            }
+            if let Some(conv_id) = direct_conv_id {
+                let conv_key = scope(conv_id);
+                if !keys.contains(&conv_key) {
+                    keys.push(conv_key);
+                }
+            }
+            keys
+        } else {
+            Vec::new()
+        };
 
         Ok(UnifiedLoopPolicy {
             redaction_enabled,
@@ -2283,6 +2666,7 @@ impl FailoverRunner {
             global_persona_preset,
             materialize_images_cfg,
             session_id,
+            ciphertext_scope,
             codex_slot_pin,
             pinned_node_key,
             effective_node_cap,
@@ -2298,7 +2682,7 @@ impl FailoverRunner {
             gap_canonical_model,
             sched_model,
             scheduler_request_id,
-            turn_session,
+            turn_sessions,
         })
     }
 }
@@ -2467,6 +2851,8 @@ pub(super) struct PreDispatchGateReady<'a> {
     pub(super) eff_cfg: FailoverConfig,
     pub(super) account_cap: usize,
     pub(super) max_switches: usize,
+    /// The client gets heartbeats before the first byte, so the long pre-commit deadline applies.
+    pub(super) keepalive_stream: bool,
     pub(super) eff_deadline_ms: u64,
     pub(super) local_deadline: Instant,
     pub(super) deadline: Instant,
@@ -2511,7 +2897,7 @@ pub(super) struct UnifiedLoopPolicyInput<'a> {
     pub(super) panel_diagnostics: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_scheduler_session: bool,
-    pub(super) has_direct_continuation_binding: bool,
+    pub(super) direct_continuation_conversation_id: Option<&'a str>,
     pub(super) account_cap: usize,
     pub(super) max_switches: usize,
     pub(super) eff_cfg: &'a FailoverConfig,
@@ -2525,6 +2911,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) global_persona_preset: Option<String>,
     pub(super) materialize_images_cfg: bool,
     pub(super) session_id: CompactString,
+    pub(super) ciphertext_scope: CompactString,
     pub(super) codex_slot_pin: Option<NodeKey>,
     pub(super) pinned_node_key: Option<NodeKey>,
     pub(super) effective_node_cap: usize,
@@ -2540,7 +2927,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) gap_canonical_model: Option<&'static str>,
     pub(super) sched_model: std::borrow::Cow<'a, str>,
     pub(super) scheduler_request_id: CompactString,
-    pub(super) turn_session: Option<String>,
+    pub(super) turn_sessions: Vec<String>,
 }
 
 const REFUSAL_LOOP_WINDOW_MS: i64 = 10 * 60 * 1000;
@@ -2622,6 +3009,128 @@ mod tests {
                 .get("x-should-retry")
                 .and_then(|v| v.to_str().ok()),
             Some("false")
+        );
+    }
+
+    #[test]
+    fn anthropic_context_length_estimator_rejects_over_1m_and_preserves_valid_large_requests() {
+        assert_eq!(
+            resolve_anthropic_max_context_tokens(&json!({})),
+            DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS
+        );
+        assert_eq!(
+            resolve_anthropic_max_context_tokens(
+                &json!({ "anthropic": { "max_context_tokens": 0 } })
+            ),
+            0
+        );
+        assert_eq!(
+            resolve_anthropic_max_context_tokens(
+                &json!({ "anthropic": { "max_context_tokens": 500_000 } })
+            ),
+            500_000
+        );
+
+        let limit = DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS;
+        let est =
+            |body: &Value| estimate_request_context_tokens(body, ModelFamily::Claude).raw_tokens;
+
+        let ok_200k = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{ "role": "user", "content": "hello world ".repeat(100_000) }]
+        });
+        assert!(est(&ok_200k) <= limit);
+
+        let ok_900k = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{ "role": "user", "content": "The quick brown fox jumps over the lazy dog. ".repeat(85_000) }]
+        });
+        let est_900k = est(&ok_900k);
+        assert!(
+            est_900k <= limit && est_900k > 650_000,
+            "~900k English prompt should estimate near real count below limit, got {est_900k}"
+        );
+
+        let over_1m_ascii = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{ "role": "user", "content": "alpha beta gamma delta 12345 ".repeat(200_000) }]
+        });
+        assert!(est(&over_1m_ascii) > limit);
+
+        let over_1m_cjk = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{ "role": "user", "content": "中文测试".repeat(250_000) }]
+        });
+        assert!(est(&over_1m_cjk) > limit);
+
+        let huge_base64 = "QUFB".repeat(2_000_000);
+        let huge_sig = "S".repeat(5_000_000);
+        let media_and_thinking = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Describe these files." },
+                        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": huge_base64 } },
+                        { "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": huge_base64 } }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": huge_sig, "signature": huge_sig },
+                        { "type": "redacted_thinking", "data": huge_sig },
+                        { "type": "text", "text": "Done." }
+                    ]
+                }
+            ]
+        });
+        assert!(est(&media_and_thinking) < 10_000);
+
+        let large_tool_desc = "tool param spec 12345 ".repeat(140_000);
+        let large_tool_result = "result line ok 67890 ".repeat(140_000);
+        let over_1m_tools = json!({
+            "model": "claude-sonnet-5-5",
+            "tools": [{
+                "name": "huge_tool",
+                "description": large_tool_desc,
+                "input_schema": { "type": "object", "properties": {} }
+            }],
+            "messages": [
+                { "role": "user", "content": "run" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_1", "name": "huge_tool", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": large_tool_result }] }
+            ]
+        });
+        assert!(est(&over_1m_tools) > limit);
+
+        let minified_over_1m = json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "a1b2c3d4e5f6g7h8".repeat(120_000),
+            "messages": [{ "role": "user", "content": "ok" }]
+        });
+        assert!(est(&minified_over_1m) > limit);
+        let mime_wrapped_b64 = format!("{}\r\n", "QUFB".repeat(19)).repeat(80_000);
+        let data_uri_media = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_img",
+                    "content": [{
+                        "type": "custom_blob",
+                        "url": format!("data:image/png;base64,{}", "QUFB".repeat(1_500_000)),
+                        "b64_json": "QUFB".repeat(1_500_000),
+                        "data": mime_wrapped_b64
+                    }]
+                }]
+            }]
+        });
+        assert!(
+            est(&data_uri_media) < 10_000,
+            "data URI, b64_json, and MIME-wrapped base64 must be capped as fixed media tokens"
         );
     }
 

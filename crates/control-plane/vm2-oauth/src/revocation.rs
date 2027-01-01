@@ -1,15 +1,3 @@
-//! Refresh outcome classification and the vm.json verdict for dead grants.
-//!
-//! Ports oauth-credentials.mjs `classifyCredentialRefresh` (:1633), `refreshErrorCodeOf` (:1660),
-//! `markVmRefreshError` (:1705), `clearUpgradeRequired` (:1679); server.mjs `publicCredentialRefreshResult`
-//! (:1355); transport/go-worker-client.mjs `credentialSummary`; transport/kernel-router.mjs
-//! `credentialEnsureFailure` verdict (:215); and the parts of pool/schedule-state.mjs (`applyUnschedulable`,
-//! `deriveScheduleFields`, `migrateScheduleRecord`) and vm/dead-slot-reaper.mjs (`sanitizeAutoStop`,
-//! `applyAutoStopPending`, `normalizeDeathReason`, ...) that the verdict writes.
-//!
-//! The transforms work on the parsed vm.json (`serde_json::Value`); the slot actor (vm2-slot) owns the file
-//! write, exactly once per command. A fatal verdict parks the slot `unschedulable` and arms `auto_stop`.
-
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -22,7 +10,6 @@ use crate::mode;
 pub const REFRESH_SKEW_MS: f64 = 5.0 * 60.0 * 1000.0;
 pub const PROACTIVE_REFRESH_SKEW_MS: f64 = 15.0 * 60.0 * 1000.0;
 
-/// `needsRefresh(expiresAt, now, skewMs)`.
 pub fn needs_refresh(expires_at: Option<&Value>, now_ms: f64, skew_ms: f64) -> bool {
     let ms = crate::credfile::expires_at_to_ms(expires_at);
     if ms == 0.0 {
@@ -59,7 +46,6 @@ fn unguarded_transport_failure(result: &Value) -> bool {
         && WORKER_TRANSPORT_CODES.is_match(&error_code(result))
 }
 
-/// Refresh outcome class: `refreshed` | `already_fresh` | `fatal` | `retryable` | `failed`.
 pub fn classify_credential_refresh(result: &Value) -> &'static str {
     if truthy(result.get("ok")) {
         return if truthy(result.get("refreshed")) {
@@ -85,7 +71,10 @@ pub fn classify_credential_refresh(result: &Value) -> &'static str {
     }
     if status == 429.0
         || status >= 500.0
-        || matches!(code.as_str(), "credential_required" | "proxy_required")
+        || matches!(
+            code.as_str(),
+            "credential_required" | "proxy_required" | "oauth_duplicate_refresh_token"
+        )
         || WORKER_TRANSPORT_CODES.is_match(&code)
         || RETRYABLE.is_match(&blob)
     {
@@ -106,7 +95,6 @@ static RE_REVOKED: LazyLock<Regex> = LazyLock::new(|| {
         .expect("regex")
 });
 
-/// `refreshErrorCodeOf`: the code persisted as `vm.claude.refresh_error`.
 pub fn refresh_error_code_of(result: &Value) -> String {
     if unguarded_transport_failure(result) {
         return "worker_upgrade_required".into();
@@ -136,7 +124,6 @@ pub fn refresh_error_code_of(result: &Value) -> String {
     }
 }
 
-/// `credentialSummary(credential, now)` (go-worker-client.mjs).
 pub fn credential_summary(credential: &Value, now_ms: f64) -> Value {
     let expires_at = match credential.get("expires_at") {
         None => Value::Null,
@@ -185,7 +172,6 @@ pub fn credential_summary(credential: &Value, now_ms: f64) -> Value {
     })
 }
 
-/// `publicCredentialRefreshResult(vmId, result, { force })` (server.mjs:1355): what the panel and the monitor see.
 pub fn public_credential_refresh_result(vm_id: &str, result: &Value, force: bool) -> Value {
     let refresh_class = classify_credential_refresh(result);
     let empty = json!({});
@@ -243,9 +229,6 @@ pub fn public_credential_refresh_result(vm_id: &str, result: &Value, force: bool
     }
     out
 }
-
-// ---------------------------------------------------------------------------------------------------------
-// schedule-state.mjs (subset): the two unschedulable reasons a refresh verdict writes, plus legacy migration.
 
 const UNSCHEDULABLE_REASONS: &[&str] = &[
     "no_credential",
@@ -317,7 +300,6 @@ fn reason_of(v: Option<&Value>) -> Option<Value> {
     js::get(v, "reason").filter(|r| truthy(Some(r))).cloned()
 }
 
-/// `deriveScheduleFields(vm, { preserveStatus })`.
 pub fn derive_schedule_fields(vm: &mut Value, preserve_status: bool) {
     let off = vm.get("schedule_off") == Some(&json!(true));
     let bad = reason_of(vm.get("unschedulable"));
@@ -342,7 +324,6 @@ pub fn derive_schedule_fields(vm: &mut Value, preserve_status: bool) {
     }
 }
 
-/// `applyUnschedulable(vm, reason, detail)`.
 pub fn apply_unschedulable(
     vm: &mut Value,
     reason: &str,
@@ -362,7 +343,6 @@ pub fn apply_unschedulable(
     Ok(())
 }
 
-/// `applyClearUnschedulable(vm, { by })` for the two system callers here (`credential_import`, `credential_present`).
 pub fn apply_clear_unschedulable(vm: &mut Value, by: &str, now_ms: i64) {
     let Some(un) = vm.get("unschedulable").filter(|v| truthy(Some(v))) else {
         return;
@@ -385,7 +365,6 @@ fn slice(s: &str, n: usize) -> String {
     js::slice_utf16(s, n)
 }
 
-/// `migrateScheduleRecord(vm)`: one-shot, idempotent upgrade of pre-four-state records.
 pub fn migrate_schedule_record(vm: &mut Value) -> bool {
     if !vm.is_object() {
         return false;
@@ -444,7 +423,6 @@ pub fn migrate_schedule_record(vm: &mut Value) -> bool {
             json!({ "reason": HOLD_PROXY, "detail": { "tag": proxy_id, "message": reason }, "at": at }),
         );
     } else if LEGACY_DROP.is_match(&reason) {
-        // Quota parks live on temp_unschedulable_* and are re-derived live.
     } else if LEGACY_START_FAILED.is_match(&reason) {
         m.insert(
             "unschedulable".into(),
@@ -459,9 +437,6 @@ pub fn migrate_schedule_record(vm: &mut Value) -> bool {
     derive_schedule_fields(vm, true);
     true
 }
-
-// ---------------------------------------------------------------------------------------------------------
-// dead-slot-reaper.mjs (subset)
 
 const DEFAULT_DELAY_SEC: f64 = 3600.0;
 const DEFAULT_SCAN_SEC: f64 = 30.0;
@@ -517,7 +492,6 @@ const EXCLUDED_NON_TERMINAL: [&str; 34] = [
     "oauth_cleared",
 ];
 
-/// `routing.dead_slot_reap`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeadSlotReapConfig {
     pub enabled: bool,
@@ -560,7 +534,6 @@ fn clamp_seconds(v: Option<&Value>, min: f64, max: f64, fallback: f64) -> f64 {
     }
 }
 
-/// `normalizeDeadSlotReapConfig`.
 pub fn normalize_dead_slot_reap_config(raw: Option<&Value>) -> DeadSlotReapConfig {
     let src = raw.filter(|v| v.is_object());
     DeadSlotReapConfig {
@@ -580,7 +553,6 @@ pub fn normalize_dead_slot_reap_config(raw: Option<&Value>) -> DeadSlotReapConfi
     }
 }
 
-/// `normalizeDeathReason` for `anthropic` / `openai` / `gemini`.
 pub fn normalize_death_reason(provider: &str, reason: &str) -> String {
     let raw = reason.trim().to_lowercase();
     if raw.is_empty() || EXCLUDED_NON_TERMINAL.contains(&raw.as_str()) {
@@ -653,7 +625,6 @@ fn gemini_terminal_reasons_are_provider_specific() {
     );
 }
 
-/// `deathLifecycleStatusOf`: `banned` | `revoked` for terminal reasons.
 pub fn death_lifecycle_status_of(provider: &str, reason: &str) -> Option<&'static str> {
     if !is_terminal_account_death_reason(provider, reason) {
         return None;
@@ -705,7 +676,6 @@ fn clean_detail(v: Option<&Value>) -> Option<String> {
     (!s.is_empty()).then(|| js::slice_utf16(&s, 300))
 }
 
-/// `sanitizeAutoStop`.
 pub fn sanitize_auto_stop(raw: Option<&Value>) -> Option<Value> {
     let Some(Value::Object(r)) = raw else {
         return None;
@@ -779,7 +749,6 @@ pub fn sanitize_auto_stop(raw: Option<&Value>) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-/// `applyAutoStopPending(existing, { reason, detail, delaySec, unschedulableAt })` (never extends a pending one).
 pub fn apply_auto_stop_pending(
     existing: Option<&Value>,
     reason: &str,
@@ -843,7 +812,6 @@ fn provider_of(vm: &Value) -> &'static str {
     }
 }
 
-/// What `markVmRefreshError` decided.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RefreshErrorMark {
     pub refresh_error: String,
@@ -853,10 +821,6 @@ pub struct RefreshErrorMark {
     pub lifecycle: Vec<TrackerCall>,
 }
 
-/// `markUnschedulable(project, id, reason, detail, { deadSlotReapConfig, actor })` (vm-registry.mjs:848) on the
-/// parsed record → `(changed, lifecycle calls)`: the four-state migration, `applyUnschedulable` unless the same
-/// reason without detail is already set, and for terminal account deaths the pending `auto_stop` plus
-/// `onCredentialEnded` / `auto_close_scheduled`.
 pub fn mark_unschedulable_record(
     vm: &mut Value,
     id_fallback: &str,
@@ -960,9 +924,6 @@ pub fn mark_unschedulable_record(
     (changed, calls)
 }
 
-/// `markVmRefreshError(vmPath, result, { deadSlotReapConfig })` on the parsed vm.json. Dead tickets leave the
-/// pool even if 调度 was manually on: `unschedulable: oauth_revoked | oauth_invalid_grant`, running → paused,
-/// and a pending `auto_stop` for terminal reasons.
 pub fn mark_vm_refresh_error(
     vm: &mut Value,
     vm_id_fallback: &str,
@@ -1013,6 +974,51 @@ pub fn mark_vm_refresh_error(
         detail.insert("refresh_error".into(), json!(code));
         if truthy(result.get("grant_rejected")) {
             detail.insert("grant_rejected".into(), Value::Bool(true));
+        }
+        let upstream_error = result
+            .get("upstream_error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(ue) = upstream_error {
+            detail.insert("upstream_error".into(), json!(ue));
+        }
+        let cred_source = vm
+            .pointer("/claude/source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                result
+                    .get("credential_source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
+        if let Some(src) = &cred_source {
+            detail.insert("credential_source".into(), json!(src));
+        }
+        let is_external_export_source = cred_source.as_deref().is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "sub2api-account-export" | "afo-second-link"
+            )
+        });
+        let external_dual_refresh_suspected = truthy(result.get("grant_rejected"))
+            && (is_external_export_source
+                || matches!(
+                    upstream_error,
+                    Some("invalid_grant" | "invalid_refresh_token")
+                ));
+        if external_dual_refresh_suspected {
+            detail.insert("external_dual_refresh_suspected".into(), Value::Bool(true));
+            tracing::warn!(
+                vm_id = %vm_id_fallback,
+                credential_source = cred_source.as_deref().unwrap_or("unknown"),
+                upstream_error = upstream_error.unwrap_or("unknown"),
+                "OAuth grant rejected on refresh; external dual-write refresh collision suspected"
+            );
         }
         if let Some(m) = &detail_msg {
             detail.insert("message".into(), json!(m));
@@ -1110,7 +1116,6 @@ pub fn mark_vm_refresh_error(
     }
 }
 
-/// `clearUpgradeRequired`: drop exactly `worker_upgrade_required` once the worker has the journal.
 pub fn clear_upgrade_required(vm: &mut Value, now_ms: i64) -> bool {
     if js::get(vm.get("claude"), "refresh_error") != Some(&json!("worker_upgrade_required")) {
         return false;

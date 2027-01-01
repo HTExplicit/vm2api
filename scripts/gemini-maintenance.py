@@ -68,11 +68,13 @@ from gemini_agy_patch import (
     AGY_PATCHED_SHA256,
     AGY_UNPATCHED_SHA256,
     agy_version_ge,
+    agy_version_satisfies_policy,
     classify_agy,
     file_sha256,
     inspect_agy_patch,
     patch_agy,
     parse_agy_semver,
+    resolve_payload_agy_policy,
 )
 from gemini_host_apparmor import (
     APPARMOR_MARKER,
@@ -172,6 +174,8 @@ SANDBOX_ERROR_CODES = frozenset(
     {
         "gemini_sandbox_apparmor_restricted",
         "gemini_sandbox_unavailable",
+        "gemini_crag_host_dir_permission_denied",
+        "gemini_crag_host_dir_missing",
     }
 )
 SYSTEM_ENV = {
@@ -1134,9 +1138,13 @@ class Maintenance:
 
     def resolve_release(self, release_id):
         if release_id is None:
-            if self.release is None:
-                raise fail("local_payload_source_required", 409)
-            return {**self.release, "pinned": True}
+            if self.release is not None:
+                return {**self.release, "pinned": True}
+            if self.crag_bundle:
+                # No release is bundled: the newest one this host's subscription may
+                # download, known only once it was fetched and verified.
+                return {"id": None, "version": None, "cli_version": None, "pinned": False}
+            raise fail("local_payload_source_required", 409)
         if self.release is not None and release_id == self.release["id"]:
             return {**self.release, "pinned": True}
         if self.crag_bundle:
@@ -1702,15 +1710,17 @@ class Maintenance:
             )
         check("agy_patch", agy_patch[0], agy_patch[1])
         agy = self.assess_agy_version()
-        min_agy = self.payload_min_agy_version() if exists(self.current) else None
+        agy_policy = self.payload_agy_policy() if exists(self.current) else None
         if not exists(self.current):
             check("agy_version", "warning", "gemini_payload_not_installed")
         elif agy["issue"] in {"missing", "not_executable"}:
             check("agy_version", "fail", "gemini_maintenance_agy_missing")
         elif agy["issue"] == "unsupported" or (
-            min_agy is not None
+            agy_policy is not None
             and agy["version"] is not None
-            and agy_version_ge(agy["version"], min_agy) is False
+            and not agy_version_satisfies_policy(
+                agy["version"], agy_policy, strict_target=False
+            )
         ):
             check("agy_version", "warning", "gemini_maintenance_agy_unsupported")
         else:
@@ -2717,7 +2727,7 @@ class Maintenance:
             self.agy_version_cache = (stat_key, classification)
         return classification
 
-    def payload_min_agy_version(self, payload_dir=None):
+    def payload_agy_policy(self, payload_dir=None):
         directory = self.current if payload_dir is None else payload_dir
         try:
             manifest = parse_json(read_root(directory / "manifest.json", 65536))
@@ -2725,18 +2735,21 @@ class Maintenance:
             return None
         if not isinstance(manifest, dict) or manifest.get("family") != "crag":
             return None
-        proto_caps = manifest.get("protocol_capabilities")
-        if not isinstance(proto_caps, dict):
-            proto_caps = {}
-        for raw in (manifest.get("min_agy_version"), proto_caps.get("min_agy_version")):
-            if isinstance(raw, str) and parse_agy_semver(raw) is not None:
-                return raw.strip()
-        return None
+        try:
+            return resolve_payload_agy_policy(manifest)
+        except ValueError:
+            return None
+
+    def payload_min_agy_version(self, payload_dir=None):
+        policy = self.payload_agy_policy(payload_dir)
+        return policy["min_version"] if policy is not None else None
 
     def agy_needs_payload_sync(self, payload_dir=None):
         directory = self.current if payload_dir is None else payload_dir
-        min_agy = self.payload_min_agy_version(directory)
-        if min_agy is None:
+        policy = self.payload_agy_policy(directory)
+        if policy is None:
+            return False
+        if policy["min_version"] is None and not policy["require_target"] and policy["max_version"] is None:
             return False
         agy = (
             self.assess_agy_version()
@@ -2745,7 +2758,9 @@ class Maintenance:
         )
         if not agy["supported"]:
             return True
-        return agy_version_ge(agy["version"], min_agy) is False
+        return not agy_version_satisfies_policy(
+            agy["version"], policy, strict_target=True
+        )
 
     def assess_agy_patch(self):
         agy_path = self.current / "agy"
@@ -2797,7 +2812,9 @@ class Maintenance:
             manifest_path = payload_dir / "manifest.json"
             require_root(manifest_path, stat.S_ISREG)
             agy_path = payload_dir / "agy"
-            require_root(agy_path, stat.S_ISREG)
+            has_agy = exists(agy_path)
+            if has_agy:
+                require_root(agy_path, stat.S_ISREG)
         except (OSError, ValueError):
             raise fail("fetch_failed") from None
         argv = [
@@ -2807,8 +2824,7 @@ class Maintenance:
             "--agy-only",
             "--payload-manifest",
             str(manifest_path),
-            "--reuse-agy",
-            str(agy_path),
+            *(["--reuse-agy", str(agy_path)] if has_agy else []),
             "--dest",
             str(agy_path),
         ]
@@ -3023,8 +3039,8 @@ class Maintenance:
             str(self.descriptor),
             "--dest",
             str(source),
-            "--tag",
-            target["id"],
+            # Without a tag the fetcher takes the newest release of the subscription.
+            *(["--tag", target["id"]] if target["id"] is not None else []),
             "--subscription-dir",
             str(self.subscription_directory()),
         ]
@@ -3041,7 +3057,8 @@ class Maintenance:
             raise fail("payload_pin_mismatch")
         key = source / "crag-license-public.pem"
         candidate = self.transaction / "payload"
-        if self.verify(source, key, self.bundle, dest=candidate) != target["version"]:
+        version = self.verify(source, key, self.bundle, dest=candidate)
+        if target["version"] is not None and version != target["version"]:
             raise fail("release_payload_mismatch")
         manifest_raw = read_root(candidate / "manifest.json", 65536)
         digest = hashlib.sha256(manifest_raw).hexdigest()
@@ -3306,6 +3323,9 @@ class Maintenance:
             if current is None:
                 raise fail("update_requires_valid_payload", 409)
             target = self.resolve_release(release_id)
+            if target["version"] is None:
+                # An update names its release; only a first install or a repair may not.
+                raise fail("local_payload_source_required", 409)
             if not self.can_update(
                 current["version"],
                 current["cli_version"],
@@ -3380,7 +3400,8 @@ class Maintenance:
                 materialized = True
             if not materialized:
                 target = self.resolve_release(release_id)
-                pinned_digest = self.pins["manifest.json"]["sha256"]
+                # Without a bundled release no manifest is pinned.
+                pinned_digest = self.pins.get("manifest.json", {}).get("sha256")
                 configured_key = (
                     Path(options["--public-key"]) if before is not None else None
                 )

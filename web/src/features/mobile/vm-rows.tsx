@@ -14,6 +14,7 @@ import {
   weekTimeLeft,
 } from '@/features/vm/vm-brief-model'
 import {
+  CodexCreditSummary,
   KernelTag,
   LeftTrack,
   StateMark,
@@ -22,7 +23,6 @@ import {
 import { VirtualRows } from '@/features/vm/vm-brief-virtual'
 import { VM_STATES, vmListState } from '@/features/vm/vm-rack-model'
 
-/** 状态原因。OpenAI 的降级只写「模型降级」和检测依据。 */
 function rowReason(vm: Vm, now: number): string | null {
   const reason = slotReason(vm, now)
   if (degradationOnly(vm) && !vm.warmup) {
@@ -75,7 +75,6 @@ type RowProps = {
   open: boolean
   selected: boolean
   onOpen: (vm: Vm) => void
-  /** 传了就是批量勾选状态，点一行是勾选。 */
   onToggle?: VmBatchSelection['onToggle']
   measure: (el: Element | null) => void
 }
@@ -128,6 +127,7 @@ const Row = memo(function Row({
           <KernelTag vm={vm} />
         </span>
         <RowQuota vm={vm} now={now} />
+        <CodexCreditSummary vm={vm} now={now} />
         <span className='l2'>
           <VmGptRoute vm={vm} compact />
           {reason ? (
@@ -145,7 +145,6 @@ const Row = memo(function Row({
   )
 })
 
-/** 手机上的虚拟机列表，一行一台：先是哪台、什么状态、还剩多少额度，原因和账号在下面。 */
 export function MobileVmRows({
   vms,
   showCode,

@@ -57,14 +57,12 @@ import { BottomSheet } from './bottom-sheet'
 import { HeaderActions } from './header-slot'
 import { SlotStage } from './slot-stage'
 
-/** 一行文字的高度，跟着日志自己的字号走；和 mobile.css 的 --log-line 对应。 */
 const LINE: Record<LogsAppearancePrefs['fontSize'], number> = {
   xs: 19,
   sm: 20,
   md: 22,
   lg: 24,
 }
-/** 上下留白、行间距和底边线。 */
 const ROW_CHROME = 29
 const OPEN_EXTRA = 124
 
@@ -75,7 +73,6 @@ function cost(row: UsageLogRow): string {
   return formatCurrency(row.actualCostUsd, 6)
 }
 
-/** 日志里的 Gemini 编号带前缀，虚拟机清单里不带。 */
 const slotIdOf = (row: UsageLogRow) =>
   String(resolveLiveMeta(row).vmId || row.vmId || '').replace(
     /^gemini:(?=gemini-)/i,
@@ -186,10 +183,8 @@ function LogRow({
   )
 }
 
-/** 在日志上面直接打开那台机器。点了才取虚拟机清单。 */
 function LogSlot({ id, onClose }: { id: string; onClose: () => void }) {
   const [opened, setOpened] = useState<{ id: string } | null>({ id })
-  // 面板关掉后不再按 5 秒一次刷新。
   const data = useVmSlots({ live: opened != null })
   const dialogs = useVmListDialogs()
   const missing = data.loaded && !data.slots.some((vm) => vm.id === id)
@@ -211,7 +206,6 @@ function LogSlot({ id, onClose }: { id: string; onClose: () => void }) {
   ) : null
 }
 
-/** 手机版日志。数据、实时更新和各个弹窗都在 `LogsPage`，这里只管排版。 */
 export function MobileLogs({
   filters,
   filterCount,
@@ -239,7 +233,6 @@ export function MobileLogs({
   updating: boolean
   onUpdatingChange: (updating: boolean) => void
   liveBadge: ReactNode
-  /** 退出全屏后焦点回到这个按钮。 */
   menuRef: Ref<HTMLButtonElement>
   appearance: LogsAppearancePrefs
   sessions: ReactNode
@@ -255,7 +248,6 @@ export function MobileLogs({
   onApply: (filters: LogsFilterState) => void
   onReset: () => void
   onOpenDetail: OpenDetail
-  /** 没有导出权限时不传。 */
   onExport?: () => void
   onFullscreen: () => void
   onRefresh: () => void
@@ -269,7 +261,6 @@ export function MobileLogs({
   useEffect(() => {
     document.title = '日志 · vm2api'
   }, [])
-  // 在面板里点了会话、错误类或虚拟机，筛选就变了：收起面板，露出结果。
   const [seen, setSeen] = useState(filters)
   if (filters !== seen) {
     setSeen(filters)
@@ -308,7 +299,6 @@ export function MobileLogs({
     if (failedOnly !== (filters.failedOnly || undefined))
       onApply({ ...filters, failedOnly })
   }
-  // 「只看失败」已经在上面那排显示了，不重复算。
   const extra = activeFilterCount({ ...filters, failedOnly: undefined })
   const act = (run: () => void) => () => {
     setPanel(false)

@@ -96,8 +96,6 @@ pub(crate) fn ws_error_frame(
     ws_error_frame_value(status, err_type, code, message, param, details, request_id).to_string()
 }
 
-// The WS upgrade has already committed HTTP headers. Forward only a bounded
-// integer Retry-After delay inside the error event for 429/503 responses.
 pub(super) fn ws_retry_after(frame: &mut serde_json::Value, seconds: Option<u64>) {
     if !matches!(frame["status"].as_u64(), Some(429 | 503)) {
         return;
@@ -546,8 +544,6 @@ pub(super) fn ws_extract_request_defaults(
     (!out.is_empty()).then_some(out)
 }
 
-// Continuation probes usually inspect a full transcript. Borrow array items
-// until replay expansion actually needs to materialize an owned Vec.
 pub(crate) fn normalize_ws_responses_input(
     input: Option<&serde_json::Value>,
 ) -> Cow<'_, [serde_json::Value]> {
@@ -1069,12 +1065,34 @@ struct GlobalParent {
     interrupted: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CodexWindow {
+    thread: uuid::Uuid,
+    number: u64,
+}
+
+impl CodexWindow {
+    pub(super) fn from_frame(body: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        let meta = body.get("client_metadata")?;
+        let (thread, number) = meta.get("x-codex-window-id")?.as_str()?.rsplit_once(':')?;
+        if meta.get("thread_id")?.as_str()? != thread || !number.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            thread: thread.parse().ok()?,
+            number: number.parse().ok()?,
+        })
+    }
+}
+
 pub(crate) struct WsConnectionReplay {
     max_items: usize,
     max_bytes: usize,
     items: HashMap<String, WsReplaySnapshot>,
     order: VecDeque<String>,
     latest_global: Option<GlobalParent>,
+    pub(super) last_codex_window: Option<CodexWindow>,
     total_bytes: usize,
 }
 
@@ -1086,6 +1104,7 @@ impl WsConnectionReplay {
             items: HashMap::new(),
             order: VecDeque::new(),
             latest_global: None,
+            last_codex_window: None,
             total_bytes: 0,
         }
     }
@@ -1168,8 +1187,7 @@ impl WsConnectionReplay {
     }
 
     fn evict(&mut self) {
-        // Keep at least the latest snapshot so a single large turn cannot evict itself and
-        // immediately break the next `previous_response_id` turn on the same connection.
+        // Keep at least the latest snapshot so one large turn cannot evict itself and break previous_response_id.
         while self.order.len() > 1
             && (self.order.len() > self.max_items || self.total_bytes > self.max_bytes)
         {
@@ -1386,6 +1404,36 @@ impl WsConnectionReplay {
         Ok(true)
     }
 
+    /// Codex may summarize on another socket; a window change alone must not drop tool results or deltas.
+    pub(super) fn is_codex_replacement(
+        &self,
+        body: &serde_json::Map<String, serde_json::Value>,
+    ) -> bool {
+        let Some(previous) = self.last_codex_window else {
+            return false;
+        };
+        let Some(current) = CodexWindow::from_frame(body) else {
+            return false;
+        };
+        if current.thread != previous.thread || current.number <= previous.number {
+            return false;
+        }
+        let Some(items) = body.get("input").and_then(serde_json::Value::as_array) else {
+            return false;
+        };
+        let mut developer = false;
+        let mut user = false;
+        for item in items {
+            match (item["type"].as_str(), item["role"].as_str()) {
+                (Some("additional_tools"), Some("developer")) => {}
+                (Some("message"), Some("developer")) => developer = true,
+                (Some("message"), Some("user")) => user = true,
+                _ => return false,
+            }
+        }
+        developer && user
+    }
+
     pub(super) fn implicit_global(
         &self,
         body: &serde_json::Map<String, serde_json::Value>,
@@ -1470,7 +1518,9 @@ impl WsConnectionReplay {
                 if !already_full {
                     authorize(&last_snap.metadata)?;
                     let chain_sid = last_snap.ws_chain_session_id.clone();
-                    expand_ws_previous_response(body, last_snap, prev_input, true)?;
+                    if !self.is_codex_replacement(body) {
+                        expand_ws_previous_response(body, last_snap, prev_input, true)?;
+                    }
                     return Ok(chain_sid);
                 }
             }
@@ -1641,7 +1691,6 @@ pub(super) struct WsTurnObserver {
 
 impl WsTurnObserver {
     pub(super) fn observe_frame_str(&mut self, frame: &str) {
-        // Fast path: skip high-frequency text/reasoning delta frames without full DOM parse.
         if !frame.contains("response.created")
             && !frame.contains("response.completed")
             && !frame.contains("response.done")
@@ -1797,8 +1846,6 @@ struct WsControlFramePeek<'a> {
     kind: Option<std::borrow::Cow<'a, str>>,
 }
 
-/// Inspect only the top-level `"type"` field of an incoming Responses WS frame without
-/// materializing a `serde_json::Value` DOM for large request bodies.
 pub(crate) fn peek_ws_control_frame_kind(frame_bytes: &[u8]) -> Option<String> {
     let peek: WsControlFramePeek<'_> = serde_json::from_slice(frame_bytes).ok()?;
     match peek.kind.as_deref() {

@@ -2,13 +2,16 @@ use super::lua::{
     accumulate_key_usage_script, ack_key_usage_script, claim_key_usage_script,
     encode_redis_op_payload, parse_redis_hash_ops, reclaim_key_usage_script,
 };
-use super::pg::{AppliedBillingBatch, BillingCheckout, commit_billing_ops_pg, refresh_api_keys_pg};
+use super::pg::{
+    AppliedBillingBatch, BillingCheckout, CommitError, Committed, commit_billing_ops_pg,
+    journal_billing_ops_pg, refresh_api_keys_pg_with_schema, valid_operation,
+};
 use super::quota::is_record_quota_capped;
 use super::{
     APIKEY_AUTH_PREFIX, APIKEY_DOMAIN_PREFIX, AccumulatedBillingDelta, BILLING_DELTA_HASH_PREFIX,
     BILLING_DIRTY_SET_KEY, BILLING_INFLIGHT_PREFIX, BILLING_INFLIGHT_ZSET_KEY, BillingFlushReport,
-    ClaimedBillingBatch, GatewayAuthStore, WINDOW_1D_MS, WINDOW_5H_MS, WINDOW_7D_MS,
-    current_time_ms, is_synthetic_auth_key_id, ms_to_iso, roll_spend_window,
+    ClaimedBillingBatch, GatewayAuthStore, SettlementOutcome, WINDOW_1D_MS, WINDOW_5H_MS,
+    WINDOW_7D_MS, current_time_ms, is_synthetic_auth_key_id, ms_to_iso, roll_spend_window,
     sort_billing_entries_by_key_id,
 };
 use crate::db::StoreDatabase;
@@ -18,7 +21,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub(super) struct InFlightFlushGuard {
@@ -66,6 +69,15 @@ impl LocalOpsRestoreGuard {
         self.ops = None;
     }
 
+    fn restore_only(&mut self, failed: &[(String, AccumulatedBillingDelta)]) {
+        let failed: std::collections::HashSet<&str> =
+            failed.iter().map(|(op, _)| op.as_str()).collect();
+        if let Some(ops) = &mut self.ops {
+            ops.retain(|(op, _)| failed.contains(op.as_str()));
+        }
+        self.restore_now();
+    }
+
     fn restore_now(&mut self) {
         if let Some(ops) = self.ops.take() {
             restore_local_dirty_ops_to_map(&self.queue, &self.dirty_seq, &ops);
@@ -103,7 +115,218 @@ fn restore_local_dirty_ops_to_map(
 pub(super) struct StagedOverlayOp {
     pub(super) delta: AccumulatedBillingDelta,
     pub(super) handed_off: bool,
-    flushed: Option<tokio::sync::watch::Sender<bool>>,
+    outcome: Option<Receipt>,
+    settled: bool,
+}
+
+impl StagedOverlayOp {
+    fn in_backlog(&self) -> bool {
+        self.outcome.is_some() && !self.settled
+    }
+}
+
+const MAX_BATCH_OPS: usize = 512;
+pub(super) const BATCH_GAP: Duration = Duration::from_millis(25);
+pub(super) const MAX_BACKLOG: usize = 16_384;
+pub(super) const MAX_KEY_BACKLOG: usize = 2_048;
+const MAX_SPLITS: usize = 64;
+const EQUAL_ERRORS: usize = 3;
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+const REFRESH_KEYS: usize = 16;
+const ISOLATED_RETRIES: usize = 8;
+
+type Receipt = tokio::sync::watch::Sender<SettlementOutcome>;
+type BillingOps = Vec<(String, AccumulatedBillingDelta)>;
+type OpsByKey = BTreeMap<String, BillingOps>;
+type RedisClaim = (BillingOps, Vec<(String, String)>);
+type Turn<'a> = tokio::sync::MutexGuard<'a, Option<tokio::time::Instant>>;
+
+pub(super) enum BillingCommit {
+    Local { strong: bool },
+    Recovery,
+}
+
+pub(super) struct SettlementKeys<'a> {
+    settlements: &'a Settlements,
+    keys: Vec<String>,
+    released: Arc<tokio::sync::Notify>,
+}
+
+impl SettlementKeys<'_> {
+    pub(super) fn claim(&mut self, key: &str) -> Result<(), tokio::sync::futures::OwnedNotified> {
+        let mut active = self.settlements.active.lock();
+        if let Some(owner) = active.get(key) {
+            // Subscribe under the same lock as removal, before a possible wakeup.
+            return Err(owner.clone().notified_owned());
+        }
+        active.insert(key.to_owned(), self.released.clone());
+        self.keys.push(key.to_owned());
+        Ok(())
+    }
+}
+
+impl Drop for SettlementKeys<'_> {
+    fn drop(&mut self) {
+        let mut active = self.settlements.active.lock();
+        for key in &self.keys {
+            active.remove(key);
+        }
+        drop(active);
+        self.released.notify_waiters();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Settlements {
+    active: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Start of last batch; never wait for `turn` while holding a PG client.
+    pub(super) turn: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    pass: parking_lot::Mutex<Vec<String>>,
+    pub(super) isolated: parking_lot::Mutex<HashMap<String, (u32, std::time::Instant)>>,
+    refresh: parking_lot::Mutex<Refresh>,
+    /// Reported for review; holds are kept as evidence so stop must not refund them.
+    pub(super) for_review: parking_lot::Mutex<Vec<String>>,
+    pub(super) backlog: AtomicUsize,
+    refused: AtomicU64,
+    refused_by_key: AtomicU64,
+    pub(super) refunds: parking_lot::Mutex<std::collections::VecDeque<(String, String)>>,
+    pub(super) stopping: AtomicBool,
+}
+
+#[derive(Default)]
+pub(super) struct Refresh {
+    pass: OpsByKey,
+    pub(super) pending: OpsByKey,
+    running: bool,
+}
+
+impl Refresh {
+    pub(super) fn next_keys(&mut self) -> Option<(Vec<String>, BillingOps)> {
+        if self.pass.is_empty() {
+            self.pass = std::mem::take(&mut self.pending);
+        }
+        next_refresh(&mut self.pass)
+    }
+}
+
+#[derive(Default)]
+struct Settled {
+    done: BillingOps,
+    failed: BillingOps,
+    error: Option<StoreError>,
+}
+
+impl Settled {
+    fn has_failed(&self, key: &str) -> bool {
+        self.failed.iter().any(|(_, delta)| delta.key_id == key)
+    }
+}
+
+impl Settlements {
+    pub(super) fn keys(&self) -> SettlementKeys<'_> {
+        SettlementKeys {
+            settlements: self,
+            keys: Vec::new(),
+            released: Arc::default(),
+        }
+    }
+
+    fn is_isolated(&self, key: &str) -> bool {
+        self.isolated.lock().contains_key(key)
+    }
+
+    fn isolate(&self, ops: &[(String, AccumulatedBillingDelta)]) {
+        let now = std::time::Instant::now();
+        let mut isolated = self.isolated.lock();
+        for (_, delta) in ops {
+            isolated.entry(delta.key_id.clone()).or_insert((0, now));
+        }
+    }
+
+    fn postpone(&self, ops: &[(String, AccumulatedBillingDelta)]) {
+        let now = std::time::Instant::now();
+        let mut isolated = self.isolated.lock();
+        let keys: std::collections::BTreeSet<_> = ops.iter().map(|(_, d)| &d.key_id).collect();
+        for key in keys {
+            let entry = isolated.entry(key.clone()).or_insert((0, now));
+            entry.1 = now + Duration::from_millis(250_u64 << entry.0.min(6));
+            entry.0 += 1;
+        }
+    }
+
+    fn reinstate(&self, settled: &Settled) {
+        let mut isolated = self.isolated.lock();
+        if isolated.is_empty() {
+            return;
+        }
+        for (_, delta) in &settled.done {
+            if !settled.has_failed(&delta.key_id) {
+                isolated.remove(&delta.key_id);
+            }
+        }
+    }
+
+    fn isolated_keys(&self, urgent: bool) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let isolated = self.isolated.lock();
+        isolated
+            .iter()
+            .filter(|(_, (_, retry_at))| urgent || *retry_at <= now)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+}
+
+async fn pace(last: &Option<tokio::time::Instant>) {
+    let next = last.map(|started| started + BATCH_GAP);
+    if let Some(next) = next.filter(|next| *next > tokio::time::Instant::now()) {
+        tokio::time::sleep_until(next).await;
+    }
+}
+
+fn advance(receipt: &Receipt, outcome: SettlementOutcome) {
+    receipt.send_if_modified(|current| {
+        let newer = outcome > *current;
+        if newer {
+            *current = outcome;
+        }
+        newer
+    });
+}
+
+fn outcome_result(outcome: SettlementOutcome, error: Option<StoreError>) -> Result<(), StoreError> {
+    match outcome {
+        SettlementOutcome::Applied => Ok(()),
+        SettlementOutcome::Unresolved => Err(StoreError::Database(
+            "request hold missing or in conflict, charge needs review".into(),
+        )),
+        SettlementOutcome::Pending | SettlementOutcome::Journaled => {
+            Err(error.unwrap_or_else(|| StoreError::Database("request is not charged yet".into())))
+        }
+    }
+}
+
+fn ops_by_key(ops: Vec<(String, AccumulatedBillingDelta)>) -> OpsByKey {
+    let mut by_key = OpsByKey::new();
+    for (op, delta) in ops {
+        by_key
+            .entry(delta.key_id.clone())
+            .or_default()
+            .push((op, delta));
+    }
+    by_key
+}
+
+fn next_refresh(pending: &mut OpsByKey) -> Option<(Vec<String>, BillingOps)> {
+    let mut keys = Vec::new();
+    let mut ops = Vec::new();
+    while keys.len() < REFRESH_KEYS
+        && let Some((key, mut queued)) = pending.pop_first()
+    {
+        keys.push(key);
+        ops.append(&mut queued);
+    }
+    (!keys.is_empty()).then_some((keys, ops))
 }
 
 impl GatewayAuthStore {
@@ -116,12 +339,18 @@ impl GatewayAuthStore {
         self.local_dirty_queue.len()
     }
 
-    /// Number of API keys with pending unflushed billing deltas in this process.
     pub fn pending_billing_count(&self) -> usize {
         self.local_dirty_queue.len().max(self.pending_overlay.len())
     }
 
-    /// Spawn a background billing flusher task that exits cleanly when `shutdown` becomes `true`.
+    pub fn uncharged_request_count(&self) -> usize {
+        self.settlements.backlog.load(Ordering::Acquire)
+    }
+
+    pub fn staged_bill_count(&self) -> usize {
+        self.pending_overlay.iter().map(|ops| ops.len()).sum()
+    }
+
     pub fn spawn_billing_flusher_with_shutdown(
         self: &Arc<Self>,
         interval: Duration,
@@ -129,6 +358,7 @@ impl GatewayAuthStore {
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
         let store = Arc::clone(self);
+        store.settlements.stopping.store(false, Ordering::Release);
         let tick = interval.max(Duration::from_millis(50));
         let batch = batch_size.max(1);
         tokio::spawn(async move {
@@ -136,14 +366,19 @@ impl GatewayAuthStore {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut recovery = tokio::time::interval(Duration::from_secs(5));
             recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut recovering: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 tokio::select! {
                     _ = recovery.tick() => {
                         if *shutdown.borrow() { break; }
-                        match tokio::time::timeout(Duration::from_secs(2),store.recover_requests()).await {
-                            Ok(Ok(_)) => (),
-                            Ok(Err(err)) => tracing::warn!(%err,"request recovery failed"),
-                            Err(_) => tracing::warn!("request recovery timed out"),
+                        if recovering.as_ref().is_none_or(|task| task.is_finished()) {
+                            let store = Arc::clone(&store);
+                            recovering = Some(tokio::spawn(async move {
+                                if let Err(err) = store.recover_requests().await {
+                                    tracing::warn!(%err,"request recovery failed");
+                                }
+                                store.retry_refunds(None).await;
+                            }));
                         }
                     }
                     _ = ticker.tick() => {
@@ -161,6 +396,7 @@ impl GatewayAuthStore {
                     }
                 }
             }
+            store.settlements.stopping.store(true, Ordering::Release);
         })
     }
 
@@ -396,29 +632,18 @@ impl GatewayAuthStore {
         reclaimed
     }
 
-    /// Claim up to `batch_size` dirty billing deltas using F05 lease-generation Redis Lua
-    /// (`RECLAIM` expired 30s ZSET leases -> `SRANDMEMBER` -> `CLAIM` with `_lease_gen`) plus local fallback.
-    /// Does NOT delete Redis `inflight` keys until the caller explicitly invokes
-    /// [`ack_claimed_billing_entries`] after PG18 persistence succeeds (or [`reclaim_claimed_billing_entries`] on failure).
     pub async fn claim_dirty_billing_entries(&self, batch_size: usize) -> ClaimedBillingBatch {
         let (batch, _, _) = self.claim_dirty_billing_ops_internal(batch_size).await;
         batch
     }
 
-    pub(super) async fn claim_dirty_billing_ops_internal(
+    async fn claim_redis_billing_ops(
         &self,
-        batch_size: usize,
-    ) -> (
-        ClaimedBillingBatch,
-        Vec<(String, AccumulatedBillingDelta)>,
-        Vec<(String, AccumulatedBillingDelta)>,
-    ) {
-        let limit = batch_size.clamp(1, 5_000);
+        limit: usize,
+    ) -> (ClaimedBillingBatch, Vec<(String, AccumulatedBillingDelta)>) {
         let mut merged: BTreeMap<String, AccumulatedBillingDelta> = BTreeMap::new();
         let mut redis_claims: Vec<(String, String)> = Vec::new();
-        let mut local_entries: Vec<AccumulatedBillingDelta> = Vec::new();
         let mut redis_ops: Vec<(String, AccumulatedBillingDelta)> = Vec::new();
-        let mut local_ops: Vec<(String, AccumulatedBillingDelta)> = Vec::new();
         let mut reclaimed_count = 0usize;
 
         if let Some(mut conn) = self.cache.state_redis_connection() {
@@ -426,7 +651,6 @@ impl GatewayAuthStore {
             let zset_key = self.cache.redis_key(BILLING_INFLIGHT_ZSET_KEY);
             let now_ms = current_time_ms();
 
-            // Step A: Reclaim pending recovery keys (with lease_gen) + lease-expired inflight keys.
             let mut to_reclaim: BTreeMap<String, Option<String>> = {
                 let guard = self.pending_recover_keys.lock();
                 guard.iter().map(|(k, g)| (k.clone(), g.clone())).collect()
@@ -457,7 +681,6 @@ impl GatewayAuthStore {
                 reclaimed_count += self.reclaim_redis_inflight_items(&items, now_ms).await;
             }
 
-            // Step B: Peek candidate dirty keyIds via SRANDMEMBER and move them to inflight under a unique `_lease_gen`.
             if !self.cache.is_state_redis_circuit_open() {
                 let picked: Option<Vec<String>> = self
                     .cache
@@ -552,7 +775,33 @@ impl GatewayAuthStore {
             }
         }
 
-        // Step C: Drain locally buffered dirty entries (no-Redis mode or transient fallback).
+        let batch = ClaimedBillingBatch {
+            entries: merged.into_values().collect(),
+            redis_claims,
+            local_entries: Vec::new(),
+            reclaimed: reclaimed_count,
+        };
+        (batch, redis_ops)
+    }
+
+    pub(super) async fn claim_dirty_billing_ops_internal(
+        &self,
+        batch_size: usize,
+    ) -> (
+        ClaimedBillingBatch,
+        Vec<(String, AccumulatedBillingDelta)>,
+        Vec<(String, AccumulatedBillingDelta)>,
+    ) {
+        let limit = batch_size.clamp(1, 5_000);
+        let (mut batch, redis_ops) = self.claim_redis_billing_ops(limit).await;
+        let mut merged: BTreeMap<String, AccumulatedBillingDelta> = batch
+            .entries
+            .into_iter()
+            .map(|entry| (entry.key_id.clone(), entry))
+            .collect();
+        let mut local_entries: Vec<AccumulatedBillingDelta> = Vec::new();
+        let mut local_ops: Vec<(String, AccumulatedBillingDelta)> = Vec::new();
+
         if !self.local_dirty_queue.is_empty() && merged.len() < limit {
             let candidate_keys: Vec<String> = self
                 .local_dirty_queue
@@ -587,20 +836,12 @@ impl GatewayAuthStore {
             }
         }
 
-        // BTreeMap guarantees deterministic key_id ascending order; also run explicit helper.
-        let mut entries: Vec<AccumulatedBillingDelta> = merged.into_values().collect();
-        sort_billing_entries_by_key_id(&mut entries);
-        let batch = ClaimedBillingBatch {
-            entries,
-            redis_claims,
-            local_entries,
-            reclaimed: reclaimed_count,
-        };
+        batch.entries = merged.into_values().collect();
+        sort_billing_entries_by_key_id(&mut batch.entries);
+        batch.local_entries = local_entries;
         (batch, redis_ops, local_ops)
     }
 
-    /// Post-commit ACK of claimed Redis `inflight` hashes guarded by `_lease_gen` (`ACK_KEY_USAGE_LUA`).
-    /// Stale callers with an outdated `lease_gen` return `0` without deleting another worker's lease.
     pub async fn ack_claimed_billing_entries(&self, claims: &[(String, String)]) -> usize {
         if claims.is_empty() {
             return 0;
@@ -657,9 +898,6 @@ impl GatewayAuthStore {
         acked
     }
 
-    /// Reclaim unacknowledged Redis `inflight` deltas back into live `delta` + `dirty` on DB failure,
-    /// guarded by `_lease_gen` (`RECLAIM_KEY_USAGE_LUA`). Queues `(key_id, Some(lease_gen))` for
-    /// next-pass recovery if Redis itself is transiently unreachable.
     pub async fn reclaim_claimed_billing_entries(&self, claims: &[(String, String)]) -> usize {
         if claims.is_empty() {
             return 0;
@@ -675,6 +913,50 @@ impl GatewayAuthStore {
             .map(|(k, g)| (k.clone(), Some(g.clone())))
             .collect();
         self.reclaim_redis_inflight_items(&items, 0).await
+    }
+
+    pub(super) fn admit(&self, key_id: &str) -> Result<(), StoreError> {
+        let of_key = self.pending_overlay.get(key_id).map_or(0, |ops| {
+            if ops.len() < MAX_KEY_BACKLOG {
+                return 0;
+            }
+            ops.values().filter(|op| op.in_backlog()).count()
+        });
+        let backlog = self.settlements.backlog.load(Ordering::Acquire);
+        let (scope, refused) = if of_key >= MAX_KEY_BACKLOG {
+            ("key", &self.settlements.refused_by_key)
+        } else if backlog >= MAX_BACKLOG {
+            ("gateway", &self.settlements.refused)
+        } else {
+            return Ok(());
+        };
+        let refused = refused.fetch_add(1, Ordering::Relaxed) + 1;
+        if refused % 1000 == 1 {
+            tracing::error!(
+                scope,
+                key_id,
+                of_key,
+                backlog,
+                refused,
+                "settlement backlog full, refusing requests"
+            );
+        }
+        Err(StoreError::Database("settlement backlog full".into()))
+    }
+
+    fn leave_backlog(&self, ops: &[(String, AccumulatedBillingDelta)]) {
+        let mut settled = 0;
+        for (op_id, delta) in ops {
+            if let Some(mut map) = self.pending_overlay.get_mut(&delta.key_id)
+                && let Some(op) = map.get_mut(op_id)
+            {
+                settled += usize::from(op.in_backlog());
+                op.settled = true;
+            }
+        }
+        self.settlements
+            .backlog
+            .fetch_sub(settled, Ordering::AcqRel);
     }
 
     pub(super) fn retire_local_overlay_ops_locked(
@@ -694,13 +976,18 @@ impl GatewayAuthStore {
         self.overlay_retire_seq.fetch_add(1, Ordering::AcqRel);
         for (key_id, op_ids) in by_key {
             let mut has_remaining_handed_off = false;
+            let mut settled = 0;
             self.pending_overlay.remove_if_mut(key_id, |_, map| {
                 for op_id in &op_ids {
-                    map.remove(*op_id);
+                    let removed = map.remove(*op_id);
+                    settled += usize::from(removed.is_some_and(|op| op.in_backlog()));
                 }
                 has_remaining_handed_off = map.values().any(|entry| entry.handed_off);
                 map.is_empty()
             });
+            self.settlements
+                .backlog
+                .fetch_sub(settled, Ordering::AcqRel);
             if !has_remaining_handed_off {
                 self.handed_off_keys.remove(key_id);
             }
@@ -717,8 +1004,7 @@ impl GatewayAuthStore {
         self.retire_local_overlay_ops_locked(ops);
     }
 
-    /// Mark staged overlay operations as in-flight before PG commit or Redis handoff so any
-    /// concurrent `authenticate_api_key` enters MVCC reconciliation and never double-counts them.
+    /// Mark ops in-flight before PG commit/Redis handoff so auth enters MVCC reconciliation.
     pub(super) fn mark_ops_in_flight_for_commit(&self, ops: &[(String, AccumulatedBillingDelta)]) {
         if ops.is_empty() {
             return;
@@ -817,57 +1103,103 @@ impl GatewayAuthStore {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn commit_billing_ops_to_db(
         &self,
         ops: &[(String, AccumulatedBillingDelta)],
         now_iso_str: &str,
         strong_commit: bool,
     ) -> Result<Vec<String>, StoreError> {
-        self.commit_billing_with_checkout(ops, now_iso_str, strong_commit, None)
-            .await
+        let mut checkout = BillingCheckout::get(self.db.pool(), None).await?;
+        let committed = self
+            .commit_billing_with_checkout(
+                ops,
+                now_iso_str,
+                BillingCommit::Local {
+                    strong: strong_commit,
+                },
+                &mut checkout,
+            )
+            .await?;
+        Ok(committed.keys)
     }
 
     async fn commit_billing_with_checkout(
         &self,
         ops: &[(String, AccumulatedBillingDelta)],
         now_iso_str: &str,
-        strong_commit: bool,
-        checkout: Option<&mut BillingCheckout>,
-    ) -> Result<Vec<String>, StoreError> {
+        mode: BillingCommit,
+        checkout: &mut BillingCheckout,
+    ) -> Result<Committed, CommitError> {
         if ops.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Committed::default());
         }
-        // Snapshot exact local waiters before PG. Pubsub can retire the
-        // overlay before the committing task gets scheduled again.
-        let receipts: Vec<_> = ops
-            .iter()
+        // Snapshot local waiters before PG; pubsub can retire the overlay first.
+        let receipts = self.receipts(ops);
+        let strong_commit = match mode {
+            BillingCommit::Local { strong } => {
+                let journaled = journal_billing_ops_pg(ops, checkout).await?;
+                for (op, receipt) in &receipts {
+                    if journaled.contains(op) {
+                        advance(receipt, SettlementOutcome::Journaled);
+                    }
+                }
+                strong
+            }
+            BillingCommit::Recovery => true,
+        };
+        let committed = commit_billing_ops_pg(
+            self.db.pool(),
+            ops,
+            now_iso_str,
+            strong_commit,
+            &self.billing_ops_table_ready,
+            Some(checkout),
+        )
+        .await?;
+        self.leave_backlog(ops);
+        // Reserved ops always use synchronous_commit; never finalize on rollback or unknown COMMIT.
+        for (op, receipt) in &receipts {
+            if !committed.unresolved.contains(op) {
+                advance(receipt, SettlementOutcome::Applied);
+            }
+        }
+        self.report_unresolved(&committed.unresolved, &receipts);
+        Ok(committed)
+    }
+
+    fn receipts(&self, ops: &[(String, AccumulatedBillingDelta)]) -> Vec<(String, Receipt)> {
+        ops.iter()
             .filter_map(|(op, d)| {
-                self.pending_overlay
+                let receipt = self
+                    .pending_overlay
                     .get(&d.key_id)?
                     .get(op)?
-                    .flushed
-                    .clone()
+                    .outcome
+                    .clone()?;
+                Some((op.clone(), receipt))
             })
-            .collect();
-        let committed = match &self.db {
-            StoreDatabase::Postgres(pool) => {
-                commit_billing_ops_pg(
-                    pool,
-                    ops,
-                    now_iso_str,
-                    strong_commit,
-                    &self.billing_ops_table_ready,
-                    checkout,
-                )
-                .await
-            }
-        }?;
-        // Reserved operations always use synchronous_commit, including
-        // background flushes. No notification on rollback or unknown COMMIT.
-        for receipt in receipts {
-            receipt.send_replace(true);
+            .collect()
+    }
+
+    fn report_unresolved(&self, ops: &[String], receipts: &[(String, Receipt)]) {
+        if ops.is_empty() {
+            return;
         }
-        Ok(committed)
+        self.settlements
+            .for_review
+            .lock()
+            .extend(ops.iter().filter(|op| op.starts_with("req:")).cloned());
+        for (op, receipt) in receipts {
+            if ops.contains(op) {
+                advance(receipt, SettlementOutcome::Unresolved);
+            }
+        }
+        tracing::error!(
+            count = ops.len(),
+            ?ops,
+            "billing operations need review, not charged by this batch"
+        );
     }
 
     async fn refresh_api_keys_by_ids(&self, key_ids: &[String]) -> AppliedBillingBatch {
@@ -878,7 +1210,10 @@ impl GatewayAuthStore {
             };
         }
         match &self.db {
-            StoreDatabase::Postgres(pool) => refresh_api_keys_pg(pool, key_ids).await,
+            StoreDatabase::Postgres(pool) => {
+                refresh_api_keys_pg_with_schema(pool, key_ids, Some(&self.key_read_full_schema))
+                    .await
+            }
         }
     }
 
@@ -900,8 +1235,7 @@ impl GatewayAuthStore {
         now_ms: u64,
         mut checkout: Option<BillingCheckout>,
     ) -> AppliedBillingBatch {
-        // The lock owner may itself need the pool. Never wait for it while
-        // holding a client, or enough settlements could starve that owner.
+        // Never wait for `post_commit_cache_lock` while holding a PG client (pool starvation).
         let _cache_guard = match self.post_commit_cache_lock.try_lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -911,14 +1245,20 @@ impl GatewayAuthStore {
                 self.post_commit_cache_lock.lock().await
             }
         };
-        // Bump read sequence BEFORE touching L1/L2 so any concurrent `authenticate_api_key`
-        // straddling commit->cache->retire discards stale baselines and never backfills L1/L2.
+        // Bump `auth_read_seq` before touching L1/L2 so straddling reads never backfill stale baselines.
         self.auth_read_seq.fetch_add(1, Ordering::AcqRel);
 
-        // The read stays under the lock: an older row must never overwrite a
-        // newer snapshot. The client is handed on before any Redis round trip.
+        // Keep PG read under lock so older rows never overwrite newer snapshots; drop client before Redis.
         let applied = match checkout {
-            Some(checkout) => checkout.refresh(self.db.pool(), committed_key_ids).await,
+            Some(checkout) => {
+                checkout
+                    .refresh_with_schema(
+                        self.db.pool(),
+                        committed_key_ids,
+                        Some(&self.key_read_full_schema),
+                    )
+                    .await
+            }
             None => self.refresh_api_keys_by_ids(committed_key_ids).await,
         };
         let mut invalidated_cache_keys = Vec::new();
@@ -937,7 +1277,6 @@ impl GatewayAuthStore {
                     .insert(row.id.to_string(), Some(row.key_hash.to_string()));
             }
             let cache_key = format!("{}{}", APIKEY_AUTH_PREFIX, row.key_hash);
-            // Always invalidate L1 and L2 on commit (never overwrite cache with potentially older baseline).
             let l2_ok = self
                 .cache
                 .invalidate_key_checked(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
@@ -950,7 +1289,6 @@ impl GatewayAuthStore {
             invalidated_cache_keys.push(cache_key);
         }
 
-        // Also handle committed key IDs whose post-commit refresh failed (or returned no row).
         for failed_id in &applied.refresh_failed_ids {
             if let Some(hash) = self
                 .key_snapshots
@@ -973,7 +1311,6 @@ impl GatewayAuthStore {
                 need_prefix_fallback = true;
             }
         }
-        // Also cover any requested key_id missing from both refreshed and failed lists.
         for key_id in committed_key_ids {
             if !refreshed_ids.contains(key_id.as_str())
                 && !applied.refresh_failed_ids.contains(key_id)
@@ -1049,10 +1386,9 @@ impl GatewayAuthStore {
                 .await;
         }
 
-        // Step 2 (AFTER L1/L2 invalidation): retire committed op_ids under seqlock.
+        // Retire committed op_ids strictly after L1/L2 invalidation.
         self.retire_local_overlay_ops(committed_ops).await;
 
-        // Step 3: refresh local snapshots with remaining un-retired overlay ops.
         for failed_id in &applied.refresh_failed_ids {
             self.key_snapshots.remove(failed_id.as_str());
         }
@@ -1063,14 +1399,24 @@ impl GatewayAuthStore {
         applied
     }
 
-    /// Flush up to `batch_size` dirty billing deltas to PG18 (sorted `UNNEST`) inside an
-    /// uncancellable background task so caller timeouts/aborts never lose claimed local deltas.
+    /// Runs in an uncancellable task so caller timeouts never lose claimed local deltas.
     pub async fn flush_pending_billing(
         &self,
         batch_size: usize,
     ) -> Result<BillingFlushReport, StoreError> {
+        self.flush_detached(batch_size, false).await
+    }
+
+    async fn flush_detached(
+        &self,
+        batch_size: usize,
+        urgent: bool,
+    ) -> Result<BillingFlushReport, StoreError> {
         let store = self.clone_handle();
-        let jh = tokio::spawn(async move { store.flush_pending_billing_inner(batch_size).await });
+        let jh =
+            tokio::spawn(
+                async move { store.flush_pending_billing_inner(batch_size, urgent).await },
+            );
         jh.await
             .map_err(|e| StoreError::Database(format!("billing flush task failed: {e}")))?
     }
@@ -1078,94 +1424,440 @@ impl GatewayAuthStore {
     async fn flush_pending_billing_inner(
         &self,
         batch_size: usize,
+        urgent: bool,
     ) -> Result<BillingFlushReport, StoreError> {
         let _inflight_guard =
             InFlightFlushGuard::acquire(&self.in_flight_flushes, &self.flush_notify);
-        let (batch, redis_ops, local_ops) = self.claim_dirty_billing_ops_internal(batch_size).await;
-        if redis_ops.is_empty() && local_ops.is_empty() {
-            return Ok(BillingFlushReport {
-                flushed: 0,
+        let (batch, redis_ops) = self
+            .claim_redis_billing_ops(batch_size.clamp(1, 5_000))
+            .await;
+        let mut flushed = std::collections::BTreeSet::new();
+        let mut error = None;
+        if !redis_ops.is_empty() || !self.local_dirty_queue.is_empty() {
+            let turn = self.settlements.turn.lock().await;
+            pace(&turn).await;
+            let room = MAX_BATCH_OPS.saturating_sub(redis_ops.len());
+            let mut keys = self.settlements.keys();
+            let locals = self.take_local_ops(None, None, true, room, &mut keys);
+            if !redis_ops.is_empty() || !locals.is_empty() {
+                let settled = self
+                    .settle_claimed(
+                        (redis_ops, batch.redis_claims),
+                        locals,
+                        false,
+                        current_time_ms(),
+                        Some(turn),
+                        &mut None,
+                    )
+                    .await;
+                drop(keys);
+                self.finish_flush(settled, urgent, &mut flushed, &mut error)
+                    .await;
+            }
+        }
+        let mut retries = if urgent { usize::MAX } else { ISOLATED_RETRIES };
+        for key in self.settlements.isolated_keys(urgent) {
+            let mut keys = self.settlements.keys();
+            if keys.claim(&key).is_err() {
+                continue;
+            }
+            let locals = self.take_local_ops(Some(&key), None, false, MAX_BATCH_OPS, &mut keys);
+            if locals.is_empty() {
+                continue;
+            }
+            let settled = self
+                .settle_claimed(
+                    RedisClaim::default(),
+                    locals,
+                    false,
+                    current_time_ms(),
+                    None,
+                    &mut None,
+                )
+                .await;
+            drop(keys);
+            self.finish_flush(settled, urgent, &mut flushed, &mut error)
+                .await;
+            retries -= 1;
+            if retries == 0 {
+                break;
+            }
+        }
+        match error {
+            Some(err) => Err(err),
+            None => Ok(BillingFlushReport {
+                flushed: flushed.len(),
                 failed: 0,
                 reclaimed: batch.reclaimed,
-            });
+            }),
         }
-        let mut restore_guard =
-            LocalOpsRestoreGuard::arm(&self.local_dirty_queue, &self.dirty_seq, local_ops);
-        let mut all_ops = redis_ops;
-        if let Some(ref locals) = restore_guard.ops {
-            all_ops.extend(locals.iter().cloned());
-        }
+    }
 
-        self.mark_ops_in_flight_for_commit(&all_ops);
-        let now_ms = current_time_ms();
-        let now_iso_str = ms_to_iso(now_ms);
-        match self
-            .commit_billing_ops_to_db(&all_ops, &now_iso_str, false)
-            .await
-        {
-            Ok(committed_key_ids) => {
-                // PG commit succeeded — disarm restore guard BEFORE ACK or post-commit refresh.
-                restore_guard.disarm();
-                if !batch.redis_claims.is_empty() {
-                    let _ = self.ack_claimed_billing_entries(&batch.redis_claims).await;
+    async fn finish_flush(
+        &self,
+        settled: Settled,
+        urgent: bool,
+        flushed: &mut std::collections::BTreeSet<String>,
+        error: &mut Option<StoreError>,
+    ) {
+        flushed.extend(settled.done.iter().map(|(_, delta)| delta.key_id.clone()));
+        if urgent {
+            self.refresh_later(settled.done);
+        } else {
+            let mut by_key = ops_by_key(settled.done);
+            while let Some((keys, ops)) = next_refresh(&mut by_key) {
+                self.apply_after_commit(&keys, &ops, current_time_ms(), None)
+                    .await;
+            }
+        }
+        if settled.error.is_some() {
+            *error = settled.error;
+        }
+    }
+
+    pub(super) fn take_local_ops(
+        &self,
+        key: Option<&str>,
+        own_op: Option<&str>,
+        shared: bool,
+        limit: usize,
+        keys: &mut SettlementKeys<'_>,
+    ) -> Vec<(String, AccumulatedBillingDelta)> {
+        let mut ops = Vec::new();
+        let mut take = |id: &str, first: Option<&str>| {
+            self.local_dirty_queue.remove_if_mut(id, |_, queued| {
+                if Some(id) != key && keys.claim(id).is_err() {
+                    return false;
                 }
-                let mut affected_set = std::collections::BTreeSet::new();
-                for id in committed_key_ids {
-                    affected_set.insert(id);
+                if let Some(op) = first
+                    && let Some(delta) = queued.remove(op)
+                {
+                    ops.push((op.to_owned(), delta));
                 }
-                for (_, delta) in &all_ops {
-                    if !delta.key_id.is_empty() {
-                        affected_set.insert(delta.key_id.clone());
+                while ops.len() < limit
+                    && let Some((op, delta)) = queued.pop_first()
+                {
+                    if !delta.is_empty() {
+                        ops.push((op, delta));
                     }
                 }
-                let refresh_ids: Vec<String> = affected_set.into_iter().collect();
-                let _ = self
-                    .apply_cache_and_retire_after_commit(&refresh_ids, &all_ops, now_ms, false)
-                    .await;
-
-                Ok(BillingFlushReport {
-                    flushed: batch.entries.len(),
-                    failed: 0,
-                    reclaimed: batch.reclaimed,
-                })
-            }
-            Err(err) => {
-                if !batch.redis_claims.is_empty() {
-                    let _ = self
-                        .reclaim_claimed_billing_entries(&batch.redis_claims)
-                        .await;
+                queued.is_empty()
+            });
+            ops.len() < limit
+        };
+        let mut room = limit > 0;
+        if let Some(key) = key {
+            room = take(key, own_op);
+        }
+        if shared && room {
+            let mut pass = self.settlements.pass.lock();
+            let mut refilled = false;
+            loop {
+                let Some(other) = pass.pop() else {
+                    if refilled {
+                        break;
+                    }
+                    refilled = true;
+                    pass.extend(self.local_dirty_queue.iter().map(|e| e.key().clone()));
+                    continue;
+                };
+                if Some(other.as_str()) != key
+                    && !self.settlements.is_isolated(&other)
+                    && !take(&other, None)
+                {
+                    break;
                 }
-                restore_guard.restore_now();
-                Err(err)
+            }
+        }
+        ops
+    }
+
+    async fn settle_claimed(
+        &self,
+        (mut ops, redis_claims): RedisClaim,
+        locals: BillingOps,
+        strong_commit: bool,
+        now_ms: u64,
+        turn: Option<Turn<'_>>,
+        checkout: &mut Option<BillingCheckout>,
+    ) -> Settled {
+        ops.extend(locals.iter().cloned());
+        let mut restore_guard =
+            LocalOpsRestoreGuard::arm(&self.local_dirty_queue, &self.dirty_seq, locals);
+        self.mark_ops_in_flight_for_commit(&ops);
+        let settled = self
+            .settle(ops, strong_commit, now_ms, turn, checkout)
+            .await;
+        restore_guard.restore_only(&settled.failed);
+        if !redis_claims.is_empty() {
+            // Never hold a PG client while waiting for Redis.
+            *checkout = None;
+            let (retry, done): (Vec<_>, Vec<_>) = redis_claims
+                .into_iter()
+                .partition(|(key, _)| settled.has_failed(key));
+            let _ = self.ack_claimed_billing_entries(&done).await;
+            let _ = self.reclaim_claimed_billing_entries(&retry).await;
+        }
+        settled
+    }
+
+    async fn settle(
+        &self,
+        ops: BillingOps,
+        strong_commit: bool,
+        now_ms: u64,
+        mut turn: Option<Turn<'_>>,
+        checkout: &mut Option<BillingCheckout>,
+    ) -> Settled {
+        let mut settled = Settled::default();
+        let (mut ops, bad): (BillingOps, BillingOps) =
+            ops.into_iter().partition(|(op, d)| valid_operation(op, d));
+        self.set_aside(bad, &mut settled);
+        ops.sort_by(|(a, x), (b, y)| (&x.key_id, a).cmp(&(&y.key_id, b)));
+        let mut parts: Vec<BillingOps> = ops.chunks(MAX_BATCH_OPS).map(<[_]>::to_vec).collect();
+        let now_iso_str = ms_to_iso(now_ms);
+        let mut attempts = 0;
+        let mut reported = (String::new(), 0);
+        while let Some(mut part) = parts.pop() {
+            if let Some(turn) = &mut turn {
+                pace(turn).await;
+                **turn = Some(tokio::time::Instant::now());
+            }
+            attempts += 1;
+            tracing::debug!(target:"gateway_dispatch::settlement_batch", size=part.len(), attempts);
+            let result = self
+                .commit_part(
+                    &part,
+                    &now_iso_str,
+                    BillingCommit::Local {
+                        strong: strong_commit,
+                    },
+                    checkout,
+                )
+                .await;
+            if let Err(CommitError::Reported(code, err)) = &result {
+                turn = None;
+                if reported.0 != *code {
+                    reported = (code.clone(), 0);
+                }
+                reported.1 += 1;
+                if reported.1 < EQUAL_ERRORS && attempts < MAX_SPLITS {
+                    tracing::warn!(%err, code, size=part.len(), "billing failed, trying again");
+                    parts.push(part);
+                    tokio::time::sleep(BATCH_GAP).await;
+                    continue;
+                }
+            }
+            if matches!(
+                result,
+                Err(CommitError::Refused(_) | CommitError::Reported(..) | CommitError::Busy(_))
+            ) {
+                self.settlements.isolate(&part);
+                turn = None;
+            }
+            let (err, busy) = match result {
+                Ok(_) => {
+                    settled.done.append(&mut part);
+                    continue;
+                }
+                Err(CommitError::Invalid(bad)) => {
+                    let (bad, rest): (BillingOps, BillingOps) =
+                        part.into_iter().partition(|(op, _)| bad.contains(op));
+                    self.set_aside(bad, &mut settled);
+                    if !rest.is_empty() {
+                        parts.push(rest);
+                    }
+                    continue;
+                }
+                Err(CommitError::Retry(err)) => {
+                    settled.failed.append(&mut part);
+                    settled.failed.extend(parts.drain(..).flatten());
+                    settled.error = Some(err);
+                    continue;
+                }
+                Err(CommitError::Refused(err) | CommitError::Reported(_, err)) => (err, false),
+                Err(CommitError::Busy(err)) => (err, true),
+            };
+            let one_key = part[0].1.key_id == part[part.len() - 1].1.key_id;
+            if part.len() > 1 && attempts < MAX_SPLITS && !(busy && one_key) {
+                let half = part.split_off(part.len() / 2);
+                parts.push(half);
+                parts.push(part);
+                continue;
+            }
+            tracing::warn!(%err, op_id=%part[0].0, key_id=%part[0].1.key_id, size=part.len(),
+                "billing refused, retrying apart from other keys");
+            self.settlements.postpone(&part);
+            settled.failed.append(&mut part);
+            settled.error = Some(err);
+        }
+        self.settlements.reinstate(&settled);
+        settled
+    }
+
+    pub(super) async fn commit_part(
+        &self,
+        part: &[(String, AccumulatedBillingDelta)],
+        now_iso_str: &str,
+        mode: BillingCommit,
+        slot: &mut Option<BillingCheckout>,
+    ) -> Result<Committed, CommitError> {
+        let checkout = match slot {
+            Some(checkout) => checkout,
+            None => slot.insert(
+                BillingCheckout::get(self.db.pool(), None)
+                    .await
+                    .map_err(CommitError::Retry)?,
+            ),
+        };
+        let commit = self.commit_billing_with_checkout(part, now_iso_str, mode, checkout);
+        let finished = tokio::time::timeout(SETTLE_TIMEOUT, commit).await;
+        match finished {
+            Ok(result) => {
+                if result.is_err() {
+                    *slot = None;
+                }
+                result
+            }
+            Err(_) => {
+                if let Some(checkout) = slot.take() {
+                    checkout.discard();
+                }
+                Err(CommitError::Retry(StoreError::Timeout(
+                    "billing settlement outcome unknown".into(),
+                )))
             }
         }
     }
 
-    /// Flush all pending dirty billing entries (e.g. during graceful shutdown / handover).
+    fn set_aside(&self, mut bad: BillingOps, settled: &mut Settled) {
+        for op in &bad {
+            tracing::error!(?op, "malformed billing operation");
+        }
+        self.leave_backlog(&bad);
+        let ids: Vec<String> = bad.iter().map(|(op, _)| op.clone()).collect();
+        self.report_unresolved(&ids, &self.receipts(&bad));
+        settled.done.append(&mut bad);
+    }
+
+    fn refresh_later(&self, ops: Vec<(String, AccumulatedBillingDelta)>) {
+        if ops.is_empty() {
+            return;
+        }
+        {
+            let mut refresh = self.settlements.refresh.lock();
+            for (op, delta) in ops {
+                let queued = refresh.pending.entry(delta.key_id.clone()).or_default();
+                queued.push((op, delta));
+            }
+            if std::mem::replace(&mut refresh.running, true) {
+                return;
+            }
+        }
+        let store = self.clone_handle();
+        let guard = InFlightFlushGuard::acquire(&self.in_flight_flushes, &self.flush_notify);
+        tokio::spawn(async move {
+            let _guard = guard;
+            loop {
+                let next = {
+                    let mut refresh = store.settlements.refresh.lock();
+                    let next = refresh.next_keys();
+                    refresh.running = next.is_some();
+                    next
+                };
+                let Some((keys, ops)) = next else {
+                    return;
+                };
+                // Separate task so a panic cannot leave `running` set.
+                let part = store.clone_handle();
+                let _ = tokio::spawn(async move {
+                    part.apply_after_commit(&keys, &ops, current_time_ms(), None)
+                        .await;
+                })
+                .await;
+            }
+        });
+    }
+
+    async fn look_up_outcome(
+        &self,
+        op: &str,
+        key_id: &str,
+    ) -> Result<SettlementOutcome, StoreError> {
+        let error = |e: &dyn std::fmt::Display| StoreError::Database(e.to_string());
+        let client = self.db.pool().get().await.map_err(|e| error(&e))?;
+        let mut client = crate::db::InUse::new(client);
+        let read = async {
+            let tx = client.transaction().await?;
+            tx.batch_execute(crate::db::LIMIT_STATEMENT_SQL).await?;
+            let row = tx
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM billing_applied_ops WHERE op_id=$1 AND api_key_id=$2),
+                     EXISTS(SELECT 1 FROM request_quota_holds
+                            WHERE op_id=$1 AND api_key_id=$2 AND terminal_delta IS NOT NULL)",
+                    &[&op, &key_id],
+                )
+                .await?;
+            tx.commit().await?;
+            Ok::<_, tokio_postgres::Error>(row)
+        };
+        let result = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read)
+            .await
+            .map_err(|_| StoreError::Timeout("settlement receipt lookup timed out".into()))?;
+        drop(client.release());
+        let row = result.map_err(|e| error(&e))?;
+        Ok(match (row.get(0), row.get(1)) {
+            (true, _) => SettlementOutcome::Applied,
+            (false, true) => SettlementOutcome::Journaled,
+            (false, false) => SettlementOutcome::Unresolved,
+        })
+    }
+
     pub async fn drain_billing(&self) -> Result<usize, StoreError> {
         self.drain_billing_with_timeout(Duration::from_secs(15))
             .await
     }
 
-    /// Flush all pending dirty billing entries within `timeout` (graceful handover / shutdown).
-    /// Retries transient DB errors and waits for in-flight flushes/handoffs until `timeout` expires.
+    fn drain_expired(&self, last_err: Option<StoreError>) -> StoreError {
+        let staged = self.pending_overlay.iter();
+        let staged: usize = staged
+            .map(|ops| ops.values().filter(|op| !op.settled).count())
+            .sum();
+        let queued: usize = self.local_dirty_queue.iter().map(|ops| ops.len()).sum();
+        let uncharged = staged.max(queued);
+        StoreError::Timeout(if uncharged == 0 {
+            "no bill is left to charge, only the cache refresh is not finished".into()
+        } else {
+            let cause = last_err.map_or_else(String::new, |err| format!(", last error: {err}"));
+            format!("{uncharged} bills are NOT confirmed as charged{cause}")
+        })
+    }
+
     pub async fn drain_billing_with_timeout(&self, timeout: Duration) -> Result<usize, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        // Separate task so cancelling it cannot spoil a pooled connection.
+        let store = self.clone_handle();
+        let refunding = tokio::spawn(async move { store.retry_refunds(Some(deadline)).await });
+        let drained = self.drain_bills(deadline).await;
+        let _ = tokio::time::timeout_at(deadline, refunding).await;
+        let left = self.settlements.refunds.lock().len();
+        if left > 0 {
+            tracing::error!(left, "request holds are still not released");
+        }
+        drained
+    }
+
+    async fn drain_bills(&self, deadline: tokio::time::Instant) -> Result<usize, StoreError> {
         let mut total = 0usize;
         let mut last_err: Option<StoreError> = None;
 
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                if let Some(err) = last_err {
-                    return Err(err);
-                }
-                return Err(StoreError::Timeout(
-                    "drain_billing_with_timeout exceeded deadline".to_string(),
-                ));
+                return Err(self.drain_expired(last_err));
             }
             let seq_before = self.dirty_seq.load(Ordering::Acquire);
-            match tokio::time::timeout(left, self.flush_pending_billing(200)).await {
+            match tokio::time::timeout(left, self.flush_detached(MAX_BATCH_OPS, true)).await {
                 Ok(Ok(report)) => {
                     last_err = None;
                     total += report.flushed;
@@ -1177,23 +1869,18 @@ impl GatewayAuthStore {
                             let notified = self.flush_notify.notified();
                             tokio::pin!(notified);
                             notified.as_mut().enable();
-                            if self.in_flight_flushes.load(Ordering::Acquire) == 0 {
+                            if self.in_flight_flushes.load(Ordering::Acquire) == 0
+                                || !self.local_dirty_queue.is_empty()
+                            {
                                 break;
                             }
                             let wait_left =
                                 deadline.saturating_duration_since(tokio::time::Instant::now());
                             if wait_left.is_zero() {
-                                return Err(StoreError::Timeout(
-                                    "drain_billing_with_timeout timed out waiting for in-flight flush"
-                                        .to_string(),
-                                ));
+                                return Err(self.drain_expired(None));
                             }
-                            if tokio::time::timeout(wait_left, notified).await.is_err() {
-                                return Err(StoreError::Timeout(
-                                    "drain_billing_with_timeout timed out waiting for in-flight flush"
-                                        .to_string(),
-                                ));
-                            }
+                            let wait = wait_left.min(Duration::from_millis(50));
+                            let _ = tokio::time::timeout(wait, notified).await;
                         }
                         continue;
                     }
@@ -1208,15 +1895,10 @@ impl GatewayAuthStore {
                     last_err = Some(err);
                     let wait = Duration::from_millis(50)
                         .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-                    if wait.is_zero() {
-                        return Err(last_err.unwrap());
-                    }
                     tokio::time::sleep(wait).await;
                 }
                 Err(_) => {
-                    return Err(StoreError::Timeout(
-                        "drain_billing_with_timeout timed out during batch flush".to_string(),
-                    ));
+                    return Err(self.drain_expired(last_err));
                 }
             }
         }
@@ -1227,20 +1909,17 @@ impl GatewayAuthStore {
         &self,
         key_id: &str,
         now_ms: u64,
-        now_iso_str: &str,
-    ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
-        // clone_handle deliberately drops the request hold. Pass only the
-        // completion signal for this exact staged operation to the task.
-        let flushed = self
+    ) -> Result<(), StoreError> {
+        // `clone_handle` drops `request_hold`; pass only this op's completion receipt.
+        let own = self
             .request_hold
             .as_ref()
-            .map(|h| (h.op_id.clone(), h.flushed.subscribe()));
+            .map(|h| (h.op_id.clone(), h.outcome.clone()));
         let store = self.clone_handle();
         let key_owned = key_id.to_string();
-        let iso_owned = now_iso_str.to_string();
         let jh = tokio::spawn(async move {
             store
-                .flush_single_key_immediately_inner(&key_owned, now_ms, &iso_owned, flushed)
+                .flush_single_key_immediately_inner(&key_owned, now_ms, own)
                 .await
         });
         jh.await
@@ -1251,146 +1930,111 @@ impl GatewayAuthStore {
         &self,
         key_id: &str,
         now_ms: u64,
-        now_iso_str: &str,
-        mut flushed: Option<(String, tokio::sync::watch::Receiver<bool>)>,
-    ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+        own: Option<(String, Receipt)>,
+    ) -> Result<(), StoreError> {
         let _inflight_guard =
             InFlightFlushGuard::acquire(&self.in_flight_flushes, &self.flush_notify);
-
-        // Serialize same-key synchronous flushers before taking any ops or
-        // borrowing PG. Arrivals behind one commit share the next journal.
-        let lane = self.reservation_lanes.lane(key_id);
         let wait_started = std::time::Instant::now();
-        let settlement = if let Some(lane) = &lane {
-            if let Some((_, signal)) = &mut flushed {
+        let lane = self.reservation_lanes.lane(key_id);
+        let ready = async {
+            let settlement = match &lane {
+                Some(lane) => Some(lane.settlement.lock().await),
+                None => None,
+            };
+            // Never hold `turn` or a PG client while claiming from Redis.
+            let redis_claim = if own.is_none() {
+                self.claim_single_key_ops_from_redis(key_id, now_ms).await
+            } else {
+                None
+            };
+            let mut keys = self.settlements.keys();
+            let turn = loop {
+                let mut turn = None;
+                if !self.settlements.is_isolated(key_id) {
+                    let guard = self.settlements.turn.lock().await;
+                    let work = own.is_some()
+                        || redis_claim.is_some()
+                        || self.local_dirty_queue.contains_key(key_id);
+                    if work && !self.settlements.is_isolated(key_id) {
+                        pace(&guard).await;
+                        turn = Some(guard);
+                    }
+                }
+                match keys.claim(key_id) {
+                    Ok(()) => break turn,
+                    Err(released) => {
+                        drop(turn);
+                        released.await;
+                    }
+                }
+            };
+            let checkout = if own.is_some() {
+                Some(BillingCheckout::get(self.db.pool(), lane.clone()).await?)
+            } else {
+                None
+            };
+            Ok::<_, StoreError>((settlement, redis_claim, turn, checkout, keys))
+        };
+        let (settlement, redis_claim, turn, mut checkout, mut keys) = match &own {
+            Some((_, receipt)) => {
+                let mut signal = receipt.subscribe();
+                let settled = async { signal.wait_for(|o| o.is_final()).await.map(|o| *o) };
                 tokio::select! {
                     biased;
-                    done = signal.wait_for(|v| *v) => {
-                        done.map_err(|_| StoreError::Database("settlement receipt closed".into()))?;
+                    outcome = settled => {
+                        let outcome = outcome
+                            .map_err(|_| StoreError::Database("settlement receipt closed".into()))?;
                         tracing::debug!(target:"gateway_dispatch::settlement_joined", wait_us=wait_started.elapsed().as_micros() as u64);
-                        return Ok(None);
+                        return outcome_result(outcome, None);
                     }
-                    lock = lane.settlement.lock() => Some(lock),
+                    ready = ready => ready?,
                 }
-            } else {
-                Some(lane.settlement.lock().await)
             }
-        } else {
-            None
+            None => ready.await?,
         };
-        let wait_us = wait_started.elapsed().as_micros() as u64;
-        // A prior writer may already have flushed our op. Do not claim a
-        // newer batch on its behalf. An empty queue alone proves nothing.
-        if flushed.as_ref().is_some_and(|(_, signal)| *signal.borrow()) {
-            tracing::debug!(target:"gateway_dispatch::settlement_joined",wait_us);
-            return Ok(None);
+        // A prior writer may have flushed our op; an empty queue alone does not prove it.
+        let known = own.as_ref().map(|(_, receipt)| *receipt.borrow());
+        if let Some(outcome) = known.filter(|outcome| outcome.is_final()) {
+            tracing::debug!(target:"gateway_dispatch::settlement_joined", wait_us=wait_started.elapsed().as_micros() as u64);
+            return outcome_result(outcome, None);
         }
-        // Keep the journal open while the sole reserved-key flusher waits for PG.
-        // Other completions can join this commit without a timer. A background
-        // flush can win during checkout; only its exact receipt cancels the wait.
-        // Never hold a PG client while claiming a legacy Redis journal.
-        let mut checkout = if let Some((_, signal)) = &mut flushed {
-            tokio::select! {
-                biased;
-                done = signal.wait_for(|v| *v) => {
-                    done.map_err(|_| StoreError::Database("settlement receipt closed".into()))?;
-                    tracing::debug!(target:"gateway_dispatch::settlement_joined", wait_us=wait_started.elapsed().as_micros() as u64);
-                    return Ok(None);
-                }
-                result = BillingCheckout::get(self.db.pool(), lane.clone()) => Some(result?),
-            }
-        } else {
-            None
+        let claimed: RedisClaim = match redis_claim {
+            Some((ops, lease_gen)) => (ops, vec![(key_id.to_string(), lease_gen)]),
+            None => Default::default(),
         };
-        // Claim local ops FIRST under restore guard, then Redis ops, so any abort/panic/DB failure
-        // restores local ops losslessly and duplicate op_ids deduplicate cleanly at PG commit.
-        let mut local_ops: Vec<(String, AccumulatedBillingDelta)> = Vec::new();
-        if let Some((_, op_map)) = self.local_dirty_queue.remove(key_id) {
-            for (op_id, d) in op_map {
-                if !d.is_empty() {
-                    local_ops.push((op_id, d));
-                }
-            }
-        }
-        let mut restore_guard =
-            LocalOpsRestoreGuard::arm(&self.local_dirty_queue, &self.dirty_seq, local_ops);
-        // Reserved local ops already have a PG journal owner. A background
-        // drain may have claimed this exact op. Keep its original payload
-        // and id for PG arbitration instead of accepting an empty claim.
-        let redis_claim = if flushed.is_none() {
-            self.claim_single_key_ops_from_redis(key_id, now_ms).await
+        let own_op = own.as_ref().map(|(op, _)| op.as_str());
+        let room = MAX_BATCH_OPS.saturating_sub(claimed.0.len());
+        let locals = self.take_local_ops(Some(key_id), own_op, turn.is_some(), room, &mut keys);
+        let settled = if claimed.0.is_empty() && locals.is_empty() {
+            drop(turn);
+            Settled::default()
         } else {
-            None
+            self.settle_claimed(claimed, locals, true, now_ms, turn, &mut checkout)
+                .await
         };
 
-        let mut all_ops: Vec<(String, AccumulatedBillingDelta)> = Vec::new();
-        if let Some((ref rops, _)) = redis_claim {
-            all_ops.extend(rops.iter().cloned());
-        }
-        if let Some(ref locals) = restore_guard.ops {
-            all_ops.extend(locals.iter().cloned());
-        }
-        if let Some((op, signal)) = &flushed
-            && !*signal.borrow()
-            && !all_ops.iter().any(|(id, _)| id == op)
-            && let Some(delta) = self
-                .pending_overlay
-                .get(key_id)
-                .and_then(|m| m.get(op).map(|r| r.delta.clone()))
-        {
-            all_ops.push((op.clone(), delta));
-        }
-        if all_ops.is_empty() {
-            restore_guard.disarm();
-            return Ok(None);
-        }
-
-        self.mark_ops_in_flight_for_commit(&all_ops);
-        tracing::debug!(target:"gateway_dispatch::settlement_batch",wait_us,size=all_ops.len());
-        // Cap-hit / `force_sync_flush` enforces strong durability (`SET LOCAL synchronous_commit = on`).
-        let committed_key_ids = match self
-            .commit_billing_with_checkout(&all_ops, now_iso_str, true, checkout.as_mut())
-            .await
-        {
-            Ok(ids) => ids,
-            Err(err) => {
-                if let Some((_, lease_gen)) = redis_claim {
-                    let _ = self
-                        .reclaim_claimed_billing_entries(&[(key_id.to_string(), lease_gen)])
-                        .await;
-                }
-                restore_guard.restore_now();
-                return Err(err);
-            }
-        };
-
-        // Bound pressure on the serialized post-commit cache refresh too.
-        // A reserved settlement keeps its client for the key refresh only. It
-        // has no Redis claim, so no Redis wait holds that client. A failed
-        // commit above restores the journal without any completion signal.
-        restore_guard.disarm();
-        if let Some((_, lease_gen)) = redis_claim {
-            let _ = self
-                .ack_claimed_billing_entries(&[(key_id.to_string(), lease_gen)])
+        drop(keys);
+        let (own_ops, others): (Vec<_>, Vec<_>) = settled
+            .done
+            .into_iter()
+            .partition(|(_, delta)| delta.key_id == key_id);
+        self.refresh_later(others);
+        if !own_ops.is_empty() {
+            self.apply_after_commit(&[key_id.to_string()], &own_ops, now_ms, checkout.take())
                 .await;
         }
+        drop((settlement, checkout));
 
-        let mut affected_set = std::collections::BTreeSet::new();
-        for id in committed_key_ids {
-            affected_set.insert(id);
+        let Some((op, receipt)) = own else {
+            let failed = settled.failed.iter().any(|(_, d)| d.key_id == key_id);
+            return settled.error.filter(|_| failed).map_or(Ok(()), Err);
+        };
+        let mut outcome = *receipt.borrow();
+        if !outcome.is_final() && !settled.failed.iter().any(|(id, _)| *id == op) {
+            outcome = self.look_up_outcome(&op, key_id).await?;
+            advance(&receipt, outcome);
         }
-        affected_set.insert(key_id.to_string());
-        let target_ids: Vec<String> = affected_set.into_iter().collect();
-        let applied = self
-            .apply_after_commit(&target_ids, &all_ops, now_ms, checkout)
-            .await;
-        drop(settlement);
-
-        if let Some(rec) = applied.refreshed.into_iter().next() {
-            let merged = self.apply_overlay_to_record(rec, now_ms);
-            return Ok(Some(merged));
-        }
-        Ok(None)
+        outcome_result(outcome, settled.error)
     }
 
     pub(super) fn stage_billing_overlay_impl(&self, delta: &BillingDelta) -> bool {
@@ -1417,6 +2061,9 @@ impl GatewayAuthStore {
             self.next_billing_op_id()
         };
 
+        if self.request_hold.is_some() {
+            self.settlements.backlog.fetch_add(1, Ordering::AcqRel);
+        }
         self.pending_overlay
             .entry(delta.api_key_id.to_string())
             .or_default()
@@ -1425,12 +2072,11 @@ impl GatewayAuthStore {
                 StagedOverlayOp {
                     delta: acc.clone(),
                     handed_off: false,
-                    flushed: self.request_hold.as_ref().map(|h| h.flushed.clone()),
+                    outcome: self.request_hold.as_ref().map(|h| h.outcome.clone()),
+                    settled: false,
                 },
             );
-        // Synchronously enqueue into the in-process queue before HTTP response returns so
-        // shutdown `drain_billing_with_timeout` never loses the delta even if `wait_inflight_drain`
-        // times out while `record_billing_delta_with_stage` is still blocked in cold DB lookup.
+        // Enqueue locally before HTTP returns so shutdown drain never loses the delta.
         self.accumulate_local_dirty_with_op(&op_id, &acc);
 
         if let Some(mut snap_entry) = self.key_snapshots.get_mut(delta.api_key_id.as_str()) {
@@ -1456,19 +2102,18 @@ impl GatewayAuthStore {
         } else {
             current_time_ms()
         };
-        let now_iso_str = ms_to_iso(now_ms);
 
-        // A reserved request always journals synchronously. A cold snapshot
-        // cannot change this decision and would compete for the same pool.
-        if self.request_hold.is_some() {
-            self.flush_single_key_immediately(&delta.api_key_id, now_ms, &now_iso_str)
-                .await?;
-            return Ok(());
+        if let Some(hold) = &self.request_hold {
+            if !hold.is_claimed() {
+                tracing::error!(op_id=%hold.op_id, key_id=%delta.api_key_id, requests=delta.requests,
+                    "billing delta does not match its hold");
+                return Err(StoreError::Database("delta does not match its hold".into()));
+            }
+            return self
+                .flush_single_key_immediately(&delta.api_key_id, now_ms)
+                .await;
         }
 
-        // Inspect latest snapshot (or load DB baseline + apply pending_overlay) to detect cap hits.
-        // `stage_billing_overlay` already updated `pending_overlay`, `local_dirty_queue`, and
-        // `key_snapshots` (if present), so never merge/enqueue `delta` a second time.
         let effective_rec = match self.key_snapshots.get(delta.api_key_id.as_str()) {
             Some(r) => Some(r.clone()),
             None => match self.load_key_by_id_from_db(delta.api_key_id.as_str()).await {
@@ -1480,7 +2125,6 @@ impl GatewayAuthStore {
                 }
                 Ok(None) => None,
                 Err(err) => {
-                    // `stage_billing_overlay` already placed the delta in `local_dirty_queue`.
                     return Err(err);
                 }
             },
@@ -1494,14 +2138,12 @@ impl GatewayAuthStore {
         }
 
         if hit_cap {
-            self.flush_single_key_immediately(delta.api_key_id.as_str(), now_ms, &now_iso_str)
-                .await?;
-            return Ok(());
+            return self
+                .flush_single_key_immediately(delta.api_key_id.as_str(), now_ms)
+                .await;
         }
 
-        // If state-Redis write-behind is configured, move locally staged ops to Redis inside an
-        // uncancellable task preserving identical `op_id`s; if a flush/drain already claimed them,
-        // do nothing so we never double-charge.
+        // Preserve op_ids on Redis handoff; skip if flush/drain already claimed them.
         if self.cache.state_redis_connection().is_some() {
             let store = self.clone_handle();
             let key_owned = delta.api_key_id.to_string();
@@ -1516,11 +2158,15 @@ impl GatewayAuthStore {
     async fn handoff_local_ops_to_redis_inner(&self, key_id: &str) {
         let _inflight_guard =
             InFlightFlushGuard::acquire(&self.in_flight_flushes, &self.flush_notify);
-        let Some((_, op_map)) = self.local_dirty_queue.remove(key_id) else {
-            return;
-        };
-        let ops: Vec<(String, AccumulatedBillingDelta)> =
-            op_map.into_iter().filter(|(_, d)| !d.is_empty()).collect();
+        let mut ops = BillingOps::new();
+        self.local_dirty_queue.remove_if_mut(key_id, |_, queued| {
+            ops.extend(
+                queued
+                    .extract_if(.., |op, _| !op.starts_with("req:"))
+                    .filter(|(_, d)| !d.is_empty()),
+            );
+            queued.is_empty()
+        });
         if ops.is_empty() {
             return;
         }

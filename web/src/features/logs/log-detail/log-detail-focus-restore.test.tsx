@@ -93,9 +93,6 @@ vi.mock('react', async (importOriginal) => {
   }
 })
 
-// Mirror Radix DialogContentModal (dist/index.mjs:194-197):
-// if consumer does not call preventDefault(), Radix prevents default and calls triggerRef.current?.focus(),
-// which is null when LogDetailDialog is rendered without Dialog.Trigger.
 vi.mock('@radix-ui/react-dialog', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@radix-ui/react-dialog')>()
   return {
@@ -457,7 +454,6 @@ describe('resolveRestoreFocusOnDetailClose & pickConnectedFocusTarget', () => {
       },
     })
 
-    // Held-mouse + non-modifier keydown + mouse click: pointer event wins.
     expect(
       resolveRestoreFocusOnDetailClose({
         event: { detail: 1, pointerType: 'mouse' },
@@ -480,7 +476,6 @@ describe('resolveRestoreFocusOnDetailClose & pickConnectedFocusTarget', () => {
       })
     ).toBe(false)
 
-    // Keyboard activation (detail: 0, pointerType: '') restores even when :focus-visible returns false or throws.
     expect(
       resolveRestoreFocusOnDetailClose({
         event: { detail: 0, pointerType: '' },
@@ -496,7 +491,6 @@ describe('resolveRestoreFocusOnDetailClose & pickConnectedFocusTarget', () => {
       })
     ).toBe(true)
 
-    // Synthetic click (detail: 0) on a :focus-visible element restores even after stale pointer modality.
     expect(
       resolveRestoreFocusOnDetailClose({
         event: { detail: 0, pointerType: '' },
@@ -512,7 +506,6 @@ describe('resolveRestoreFocusOnDetailClose & pickConnectedFocusTarget', () => {
       })
     ).toBe(false)
 
-    // After blur clears modality to null, synthetic click fails open when :focus-visible throws.
     expect(
       resolveRestoreFocusOnDetailClose({
         event: { detail: 0, pointerType: '' },
@@ -615,7 +608,6 @@ describe('LogsPage openDetail wiring across normal and fullscreen views', () => 
     vi.stubGlobal('document', fakeDoc)
     vi.stubGlobal('window', fakeWin)
 
-    // Verify capture phase runs before bubble phase in fake target.
     const order: string[] = []
     const onCapture = (event: unknown) => {
       order.push('capture')
@@ -638,7 +630,6 @@ describe('LogsPage openDetail wiring across normal and fullscreen views', () => 
     expect(fakeDoc.listenerCount('pointerdown', true)).toBe(1)
     expect(fakeDoc.listenerCount('mousedown', true)).toBe(1)
     expect(fakeDoc.listenerCount('touchstart', true)).toBe(1)
-    // One from useLiveUsageLogs, one from LogsPage input modality reset.
     expect(fakeDoc.listenerCount('visibilitychange', false)).toBe(2)
     expect(fakeWin.listenerCount('blur', false)).toBe(1)
 
@@ -656,7 +647,6 @@ describe('LogsPage openDetail wiring across normal and fullscreen views', () => 
     ) => void
     expect(onOpenDetail).toBeTypeOf('function')
 
-    // Normal view keyboard open with :focus-visible throwing -> restores trigger.
     fakeDoc.dispatch('keydown', { key: 'Enter' })
     onOpenDetail(makeRow(), {
       event: { detail: 0, pointerType: '' },
@@ -676,13 +666,11 @@ describe('LogsPage openDetail wiring across normal and fullscreen views', () => 
     expect(throwingTrigger.focus).toHaveBeenCalledTimes(1)
     expect(throwingTrigger.focus).toHaveBeenCalledWith({ preventScroll: true })
 
-    // If normal row button unmounts, focus falls back to normalAnchor.
     throwingTrigger.isConnected = false
     closeAndRunAutoFocus(normalState)
     expect(normalAnchor.focus).toHaveBeenCalledTimes(1)
     expect(normalAnchor.focus).toHaveBeenCalledWith({ preventScroll: true })
 
-    // Fullscreen view: opening from fullscreen trigger captures fullscreen anchor.
     const fsTrigger = makeFocusable({
       isConnected: true,
       anchor: fullscreenAnchor,
@@ -743,7 +731,6 @@ describe('LogsPage openDetail wiring across normal and fullscreen views', () => 
       }
     ) => void
 
-    // Held mouse + non-modifier keydown + real mouse click -> pointer wins (no focus restore).
     fakeDoc.dispatch('pointerdown')
     fakeDoc.dispatch('keydown', { key: 'a' })
     onOpenDetail(makeRow({ id: 'log_mouse' }), {
@@ -761,7 +748,6 @@ describe('LogsPage openDetail wiring across normal and fullscreen views', () => 
     closeAndRunAutoFocus(mouseState)
     expect(trigger.focus).not.toHaveBeenCalled()
 
-    // Stale pointer modality is cleared on window blur, so a later synthetic click restores focus.
     fakeDoc.dispatch('pointerdown')
     fakeWin.dispatch('blur')
     onOpenDetail(makeRow({ id: 'log_synth' }), {

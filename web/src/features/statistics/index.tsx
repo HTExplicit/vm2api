@@ -153,7 +153,7 @@ function StatisticsDashboard({
               className='min-h-[120px]'
               comparisons={vsYesterday(
                 overview?.todayActualCost,
-                overview?.yesterdayCost
+                overview?.yesterdayActualCost
               )}
             />
             <BentoMetricCard
@@ -163,7 +163,6 @@ function StatisticsDashboard({
               icon={Clock}
               accentColor='purple'
               className='min-h-[120px]'
-              // 响应时间变短是好事：保留下降箭头，只把颜色反过来。
               comparisons={vsYesterday(
                 overview?.todayAvgDurationMs,
                 overview?.yesterdayAvgDurationMs

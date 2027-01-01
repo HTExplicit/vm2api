@@ -121,6 +121,7 @@ impl SpeedPlan {
         request: AcquireRequest,
         mut previous: Option<(LeaseGuard, FailureReport)>,
         deadline: tokio::time::Instant,
+        turn: Option<scheduler_core::engine::CodexTurn>,
     ) -> Result<(AcquireResponse, LeaseGuard), ScheduleError> {
         let mut pass = |req: AcquireRequest| {
             let switch = previous.take();
@@ -129,7 +130,7 @@ impl SpeedPlan {
                     guard.switch_to_before(failure, req, deadline).await
                 } else {
                     engine
-                        .acquire_with_deadline(req, Some(deadline))
+                        .acquire_with_codex_turn(req, deadline, turn)
                         .await
                         .map(|acq| {
                             let guard = LeaseGuard::with_node(

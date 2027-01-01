@@ -10,9 +10,6 @@ use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Compiled read-optimized view of `ConfigSnapshot` stored inside `ArcSwap`.
-/// Pre-resolves `NodeRuntimeState` pointers and reverse `node_pools`
-/// so the acquire & release hot paths never touch `DashMap::entry()`.
 #[derive(Debug, Default)]
 pub struct IndexedSnapshot {
     vendor_pools: HashMap<PoolId, HashMap<scheduler_proto::ModelFamily, PoolConfig>>,
@@ -22,6 +19,7 @@ pub struct IndexedSnapshot {
     node_generations: Vec<u64>,
     node_rts: Vec<Option<Arc<NodeRuntimeState>>>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
+    exclusive_pool_nodes: HashMap<NodeKey, PoolId>,
     trusted_downgrade_pools: HashSet<PoolId>,
     overlay_reenabled_nodes: HashSet<NodeKey>,
     overlay_added_models: HashMap<NodeKey, Vec<CompactString>>,
@@ -29,7 +27,6 @@ pub struct IndexedSnapshot {
 }
 
 impl IndexedSnapshot {
-    /// Time zone whose midnight resets the daily gates.
     pub(crate) fn daily_reset_timezone(&self) -> &str {
         self.raw.anthropic_quota.as_ref().map_or("UTC", |q| {
             q.quota.daily_session_gate.reset_timezone.as_str()
@@ -85,19 +82,26 @@ impl IndexedSnapshot {
 
         let mut node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>> =
             HashMap::with_capacity(raw.nodes.len());
+        let mut exclusive_pool_nodes: HashMap<NodeKey, PoolId> = HashMap::new();
         for pool in &raw.pools {
+            let is_exclusive_custom = pool.enabled
+                && pool.exclusive_members
+                && !Self::is_builtin_virtual_pool_id(&pool.id);
             for member in &pool.members {
                 if member.enabled {
                     let pools_list = node_pools.entry(member.node_key.clone()).or_default();
                     if !pools_list.contains(&pool.id) {
                         pools_list.push(pool.id.clone());
                     }
+                    if is_exclusive_custom {
+                        exclusive_pool_nodes
+                            .entry(member.node_key.clone())
+                            .or_insert_with(|| pool.id.clone());
+                    }
                 }
             }
         }
 
-        // Preserve identity, authorization, membership and prompt policy of the
-        // mixed pool. Only admission and scheduling depend on the request vendor.
         use scheduler_proto::ModelFamily;
         let mut vendor_pools = HashMap::new();
         for mixed in raw
@@ -146,6 +150,7 @@ impl IndexedSnapshot {
             nodes_by_key,
             node_rts,
             node_pools,
+            exclusive_pool_nodes,
             trusted_downgrade_pools,
             overlay_reenabled_nodes,
             overlay_added_models,
@@ -161,7 +166,6 @@ impl IndexedSnapshot {
         self.vendor_pool(pool, Self::settings_family(req))
     }
 
-    /// The vendor whose settings a request follows inside a mixed pool.
     pub(crate) fn settings_family(
         req: &scheduler_proto::AcquireRequest,
     ) -> scheduler_proto::ModelFamily {
@@ -185,8 +189,7 @@ impl IndexedSnapshot {
             .unwrap_or(pool)
     }
 
-    /// `get_pool` with the settings of `family` when the pool is mixed.
-    pub(crate) fn get_vendor_pool(
+    pub fn get_vendor_pool(
         &self,
         pool_id: &str,
         family: scheduler_proto::ModelFamily,
@@ -225,8 +228,7 @@ impl IndexedSnapshot {
             .and_then(|&idx| self.raw.pools.get(idx))
     }
 
-    // A replan may skip several snapshots. A name that disappeared and
-    // returned must not inherit an unbound permit from the previous node.
+    // A node that vanished and returned across skipped snapshots must not inherit an old unbound permit.
     pub(crate) fn inherit_node_generations(&mut self, previous: &Self) {
         for (i, node) in self.raw.nodes.iter().enumerate() {
             let key = node.node_key.as_str();
@@ -292,12 +294,7 @@ impl IndexedSnapshot {
             .unwrap_or(&[])
     }
 
-    /// Built-in default virtual pools synthesized by `SchedulerRuntime.buildConfigSnapshot`.
-    /// Unlike explicit user-configured pools, these pools always exist in the snapshot even
-    /// while a backend daemon (e.g. `vm2api-gemini`) is still warming up or temporarily has
-    /// zero enabled members. Treating an empty built-in virtual pool as `PoolExhausted` (503)
-    /// rather than `PoolUnavailable` (403) avoids emitting non-retryable 403s during cold
-    /// startup / standby cutover / daemon restart windows.
+    /// Empty built-in virtual pools must return 503 `PoolExhausted` (not 403) during cold start / restart.
     pub fn is_builtin_virtual_pool_id(pool_id: &str) -> bool {
         matches!(
             pool_id,
@@ -309,7 +306,22 @@ impl IndexedSnapshot {
         )
     }
 
-    /// Fail-Closed pool authorization and liveness validation.
+    #[inline]
+    pub fn excluded_from_virtual_by_exclusive_pool(
+        &self,
+        pool_id: &str,
+        node_key: &NodeKey,
+        req: &scheduler_proto::AcquireRequest,
+    ) -> Option<&PoolId> {
+        if !Self::is_builtin_virtual_pool_id(pool_id)
+            || req.is_admin_diagnostic
+            || req.pin_node_key.as_ref() == Some(node_key)
+        {
+            return None;
+        }
+        self.exclusive_pool_nodes.get(node_key)
+    }
+
     pub fn resolve_authorized_pool(
         &self,
         pool_id: &str,
@@ -359,9 +371,6 @@ impl IndexedSnapshot {
         Ok(pool)
     }
 
-    /// Second-stage verification for server-side trusted `jev_downgrade_pool_id`.
-    /// Exempts `allowed_pool_ids` whitelist while preserving pool enabled/trusted checks
-    /// (tenant/model/health boundaries remain strictly enforced in Stage 0).
     pub fn resolve_trusted_downgrade_pool(
         &self,
         dp_id: &str,
@@ -392,8 +401,6 @@ impl IndexedSnapshot {
         Ok(pool)
     }
 
-    /// Resolve effective SystemPromptPolicy for `(pool, node)`.
-    /// Google accounts inherit their own response mask independently of prompt passthrough.
     pub fn resolve_prompt_policy(
         &self,
         pool: &PoolConfig,
@@ -416,8 +423,6 @@ impl IndexedSnapshot {
                 && node.provider == scheduler_proto::Provider::Google
                 && pool.provider_scope != ProviderScope::Openai
             {
-                // Only mixed pools can opt Google accounts into explicit operator text.
-                // Google-only pools lock template selection to passthrough in the panel.
                 if pool.provider_scope == ProviderScope::Mixed
                     && matches!(
                         pool.system_prompt_mode,
@@ -435,8 +440,7 @@ impl IndexedSnapshot {
                         PromptPolicySource::Pool,
                     );
                 }
-                // Google-only pools have historically persisted a forced `off` alongside
-                // passthrough. It conveys no operator choice. Mixed pools have a real switch.
+                // Google-only pools historically persisted a forced `off` with passthrough (no operator choice).
                 let pool_mask = match (
                     pool.provider_scope,
                     pool.system_prompt_mode,
@@ -494,7 +498,6 @@ impl IndexedSnapshot {
         )
     }
 
-    /// Check Anthropic cross-prompt fallback guard between `from` and `to`.
     pub fn fallback_prompt_allowed(&self, from: &PoolConfig, to: &PoolConfig) -> bool {
         if from.allow_cross_prompt_fallback {
             return true;
@@ -713,7 +716,6 @@ mod tests {
             codex_credits_balance: None,
         };
 
-        // Pool mask On + member override None -> On.
         let pool_on = PoolConfig {
             id: CompactString::const_new("p-mask-on"),
             provider_scope: ProviderScope::Anthropic,
@@ -737,13 +739,11 @@ mod tests {
         assert_eq!(resolved_on.source, PromptPolicySource::Pool);
         assert_eq!(resolved_on.prompt_mask_mode, PromptMaskMode::On);
 
-        // Member override Off overrides pool On.
         let mut pool_member_off = pool_on.clone();
         pool_member_off.members[0].prompt_mask_override = Some(PromptMaskMode::Off);
         let resolved_member_off = snap.resolve_prompt_policy(&pool_member_off, &anth_node);
         assert_eq!(resolved_member_off.prompt_mask_mode, PromptMaskMode::Off);
 
-        // InheritGlobal system prompt mode still inherits/carries resolved prompt_mask_mode.
         let pool_inherit_global = PoolConfig {
             id: CompactString::const_new("p-inherit"),
             provider_scope: ProviderScope::Anthropic,
@@ -797,7 +797,6 @@ mod tests {
             PromptMaskMode::Off
         );
 
-        // OpenAI is always exempt.
         let pool_openai = PoolConfig {
             id: CompactString::const_new("p-openai"),
             provider_scope: ProviderScope::Openai,
@@ -873,8 +872,6 @@ mod tests {
             assert_eq!(resolved.thinking_signature_replace_mode, mode);
         }
 
-        // Non-zero_inject pools (including inherit_global even when global mode is zero_inject)
-        // must always resolve thinking_signature_replace_mode to Inherit.
         for prompt_mode in [
             SystemPromptMode::Official,
             SystemPromptMode::Override,
@@ -897,7 +894,6 @@ mod tests {
             );
         }
 
-        // Prompt-locked providers (OpenAI / Google) always stay Inherit.
         let openai_pool = PoolConfig {
             id: CompactString::const_new("p-openai"),
             provider_scope: ProviderScope::Openai,

@@ -5,7 +5,10 @@ import type {
 } from '@/types/panel-plugins'
 import { fmtAgo, fmtIn } from '@/lib/format'
 import { Button } from '@/components/ui/button'
-import { RESTRICTED_CLEARED_TEXT } from '@/features/vm/openai-degradation-state'
+import {
+  RESTRICTED_CLEARED_TEXT,
+  activeRecoveryWarmup,
+} from '@/features/vm/openai-degradation-state'
 import type { ProbeText } from './probe-text'
 
 const TRANSPORT: Record<string, string> = {
@@ -111,6 +114,7 @@ export default function SlotDetail({
   const { state } = labels
   const next = slot.next_scheduled_probe_at
   const { restricted } = slot
+  const warmup = activeRecoveryWarmup(slot, now)
   const at = (value: string) => `${clock(value)}，${fmtAgo(value, now)}`
   const raws: Fact[] = [
     ['探测', slot.last_probe_detail],
@@ -155,6 +159,15 @@ export default function SlotDetail({
               </span>
             </Row>
           ) : null}
+          {warmup ? (
+            <Row label='恢复预热'>
+              并发上限 {warmup.maxConcurrency}，剩余 {warmup.remainingLabel}
+              <span className='block text-muted-foreground'>
+                至 {clock(warmup.until)}
+                ，不改写槽位并发配置；到期自动恢复，期间再次降智将清除窗口
+              </span>
+            </Row>
+          ) : null}
           <Row label='怎样恢复'>
             {probe.login
               ? '先重新授权，再点「立即测试」'
@@ -167,7 +180,7 @@ export default function SlotDetail({
               ? state
                 ? `账号${state}，不参加定时检测`
                 : '正常账号不参加定时检测'
-              : enabled && next
+              : enabled && (config.scheduled_probe_enabled ?? true) && next
                 ? `${clock(next)}，${fmtIn(next, now)}`
                 : '定时检测已停用'}
           </Row>

@@ -1,7 +1,7 @@
 //! Usage/billing recording, terminal/gate/stop-loss logging, health-probe short-circuiting, and refusal accounting.
 
 use super::{
-    AdvisorIterationUsage, Arc, AttemptDiagnostics, BTreeMap, BillingDelta, CONTENT_TYPE,
+    AdvisorIterationUsage, Arc, AttemptDiagnostics, BillingDelta, CONTENT_TYPE,
     CancelledUsageBilling, CanonicalStreamError, CodexOverload, CompactString,
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, Duration, FailoverRunner,
     FlatStreamEvent, FlatUsage, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
@@ -79,6 +79,26 @@ pub(super) fn enrich_intercept_stop_category(
     }
 }
 
+pub(super) fn with_openai_cache(intercept: Option<String>, usage: &FlatUsage) -> Option<String> {
+    let Some(w) = usage.openai_write else {
+        return intercept;
+    };
+    let mut obj = match intercept.as_deref() {
+        None => serde_json::Map::new(),
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(o)) => o,
+            _ => return intercept,
+        },
+    };
+    let total = usage.cache_creation_input_tokens.unwrap_or(0);
+    usage.write_openai_cache(&mut obj);
+    let (_, _, unsplit) = w.split(total);
+    if unsplit > 0 {
+        obj.insert("cache_write_unsplit_tokens".into(), unsplit.into());
+    }
+    Some(Value::Object(obj).to_string())
+}
+
 impl ExtraBillingUsage {
     pub(super) fn has_billable(&self) -> bool {
         self.web_search_requests > 0 || !self.advisor_usage.is_empty() || self.image.is_some()
@@ -151,8 +171,40 @@ impl ExtraBillingUsage {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            self.image_usage_json = serde_json::to_string(ig).ok();
-            self.image = Some(ImageUsageInput::from_usage_json(ig, ig_model, false));
+            let image = ImageUsageInput::from_usage_json(ig, ig_model, false);
+            let verified = image.checked_inputs().is_some();
+            self.image_usage_json = if !verified || ImageUsageInput::cache_count_omitted(ig) {
+                let mut evidence = ig.as_object().cloned().unwrap_or_default();
+                evidence.insert("image_usage_incomplete".into(), Value::Bool(true));
+                Some(Value::Object(evidence).to_string())
+            } else {
+                serde_json::to_string(ig).ok()
+            };
+            if verified {
+                self.image = Some(image);
+            } else {
+                // A missing tool split must not erase independently measured base-model
+                // charges. Preserve the evidence and only price verified image output.
+                self.image = None;
+                if let Some(out) = ig
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                    && ig.get("output_tokens_details").is_none_or(|d| {
+                        d["image_tokens"].as_u64() == Some(out)
+                            && d.get("text_tokens").is_none_or(|v| v.as_u64() == Some(0))
+                    })
+                {
+                    self.image = Some(ImageUsageInput {
+                        model: image.model,
+                        output_tokens: out,
+                        text_input_tokens: Some(0),
+                        image_input_tokens: Some(0),
+                        cached_input_tokens: Some(0),
+                        ..Default::default()
+                    });
+                }
+            }
         }
     }
 }
@@ -192,6 +244,7 @@ pub(super) fn target_channel_via(ch: TargetChannel) -> &'static str {
         TargetChannel::CcNativeCrag => "crag-uds",
         TargetChannel::CcNativeShm => "shm",
         TargetChannel::CodexOAuth => "codex-uds",
+        TargetChannel::Siwc => "siwc",
         TargetChannel::GeminiCrag => "craggemini",
         TargetChannel::GoogleAiPlan => "google-ai-plan",
         TargetChannel::ApiDirect(_) => "api-direct",
@@ -203,6 +256,7 @@ pub(super) fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static s
         TargetChannel::GeminiCrag
         | TargetChannel::GoogleAiPlan
         | TargetChannel::CodexOAuth
+        | TargetChannel::Siwc
         | TargetChannel::CcNativeCrag
         | TargetChannel::CcNativeShm => Some("oauth"),
         TargetChannel::ApiDirect(_) => Some("apikey"),
@@ -224,7 +278,7 @@ pub(super) fn canonical_logged_usage_account_id(
 ) -> String {
     if matches!(ch, TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan) {
         gateway_store::canonical_gemini_usage_account_id(slot_id, account_id)
-    } else if matches!(ch, TargetChannel::CodexOAuth) {
+    } else if matches!(ch, TargetChannel::CodexOAuth | TargetChannel::Siwc) {
         gateway_store::canonical_openai_usage_account_id(slot_id, account_id)
     } else {
         account_id.trim().to_owned()
@@ -251,13 +305,15 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
             .filter(|t| !t.trim().is_empty())
             .or(Some(sent));
     }
-    if matches!(target_channel, TargetChannel::CodexOAuth)
-        && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+    if matches!(
+        target_channel,
+        TargetChannel::CodexOAuth | TargetChannel::Siwc
+    ) && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+        .1
+        .is_some()
+        || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
             .1
-            .is_some()
-            || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
-                .1
-                .is_some())
+            .is_some())
     {
         return Some("priority");
     }
@@ -281,6 +337,23 @@ fn key_fallback_is_not_overridden_by_a_fast_alias() {
     assert_eq!(tier(Some(&trace), None), Some("default"));
     assert_eq!(tier(Some(&trace), Some("priority")), Some("priority"));
     assert_eq!(tier(None, None), Some("priority"));
+}
+
+/// Resolve the cache TTL used by pricing from the final outbound request.
+///
+/// Anthropic's unsplit `cache_creation_input_tokens` does not identify its write
+/// TTL. The dispatch path records the TTL from the final outbound payload or
+/// envelope. When upstream already split the usage, its two token fields are the
+/// source of truth and this fallback must stay unused.
+pub(super) fn cache_ttl_for_pricing(
+    effective_outbound_ttl: Option<ProtoCacheTtl>,
+    cache_5m: u64,
+    cache_1h: u64,
+) -> Option<ProtoCacheTtl> {
+    if cache_5m > 0 || cache_1h > 0 {
+        return None;
+    }
+    effective_outbound_ttl
 }
 
 pub(super) struct DispatchedAttemptMeta {
@@ -344,6 +417,17 @@ pub(super) fn committed_stream_log_outcome(
         "upstream_stream_error"
     };
     ("incomplete", Some(code.to_owned()))
+}
+
+fn siwc_stream_upstream_status(target_channel: TargetChannel, error_code: Option<&str>) -> u16 {
+    if target_channel != TargetChannel::Siwc {
+        return 200;
+    }
+    match error_code {
+        Some("subscription_sharing_usage_limit_exceeded") => 429,
+        Some("subscription_sharing_usage_unavailable") => 503,
+        _ => 200,
+    }
 }
 
 pub(super) fn observe_stream_events_for_log(
@@ -461,10 +545,12 @@ fn merge_notable_gemini_lineage_telemetry(
     existing: Option<String>,
     diagnostics: &AttemptDiagnostics,
 ) -> Option<String> {
-    let Some(tel) = diagnostics.error_details.get("gemini_lineage_telemetry") else {
-        return existing;
-    };
-    if !is_notable_gemini_lineage_telemetry(tel) {
+    let gem_tel = diagnostics
+        .error_details
+        .get("gemini_lineage_telemetry")
+        .filter(|tel| is_notable_gemini_lineage_telemetry(tel));
+    let ctx_obs = diagnostics.error_details.get("context_limit_observe");
+    if gem_tel.is_none() && ctx_obs.is_none() {
         return existing;
     }
     let mut obj = existing
@@ -472,7 +558,12 @@ fn merge_notable_gemini_lineage_telemetry(
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    obj.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    if let Some(tel) = gem_tel {
+        obj.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    }
+    if let Some(obs) = ctx_obs {
+        obj.insert("context_limit_observe".to_owned(), obs.clone());
+    }
     serde_json::to_string(&Value::Object(obj)).ok()
 }
 
@@ -509,6 +600,7 @@ pub(super) async fn record_usage_and_billing_impl(
     let cache_total = usage
         .cache_creation_input_tokens
         .unwrap_or(cache_5m + cache_1h);
+    let pricing_cache_ttl = cache_ttl_for_pricing(cache_ttl, cache_5m, cache_1h);
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -542,7 +634,7 @@ pub(super) async fn record_usage_and_billing_impl(
         cache_creation_tokens: cache_total,
         cache_creation_5m_tokens: cache_5m,
         cache_creation_1h_tokens: cache_1h,
-        cache_ttl,
+        cache_ttl: pricing_cache_ttl,
         web_search_requests: extra_billing.web_search_requests,
         speed: fast_mode.then(|| "fast".to_owned()),
         service_tier: effective_service_tier.map(str::to_owned),
@@ -552,6 +644,7 @@ pub(super) async fn record_usage_and_billing_impl(
             via: Some(via_str.to_owned()),
             auth_method: target_channel_auth_method(target_channel).map(str::to_owned),
         },
+        openai_write: usage.openai_write,
     };
     let mut cost = price_catalog.calculate_cost(
         up_model,
@@ -603,6 +696,8 @@ pub(super) async fn record_usage_and_billing_impl(
             meta.final_state
         };
         let attempt_error_code = meta.error_code.clone();
+        let upstream_status =
+            siwc_stream_upstream_status(target_channel, attempt_error_code.as_deref());
         let attempt_row = RequestAttemptRow {
             request_id: ctx.request_id.to_string(),
             attempt_no: meta.attempt_no.max(meta.attempt_count).max(1),
@@ -615,7 +710,7 @@ pub(super) async fn record_usage_and_billing_impl(
                     .unwrap_or_else(|| now_ms.saturating_sub(duration_ms.max(0) as u64)),
             )),
             completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
-            upstream_status: Some(200),
+            upstream_status: Some(i32::from(upstream_status)),
             error_scope: attempt_error_code.is_some().then(|| "stream".to_owned()),
             action: Some(
                 if attempt_error_code.is_some() {
@@ -646,7 +741,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 // Both raw and decoded streams publish this same first-token
                 // clock on the attempt. Only raw streams populate raw_output_at.
                 meta.diagnostics.failure_details_with_output(
-                    200,
+                    upstream_status,
                     code,
                     meta.diagnostics.upstream_type.as_deref().or(Some(code)),
                     meta.first_token_ms.is_some(),
@@ -687,7 +782,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 stream: Some(i32::from(stream)),
                 has_tools: Some(i32::from(meta.has_tools)),
                 status: Some(200),
-                upstream_status: Some(200),
+                upstream_status: Some(i32::from(upstream_status)),
                 duration_ms: Some(duration_ms),
                 first_byte_ms: meta.first_byte_ms,
                 first_token_ms: meta.first_token_ms,
@@ -714,11 +809,21 @@ pub(super) async fn record_usage_and_billing_impl(
                 upstream_type: None,
                 final_state: Some(final_state.to_owned()),
                 error_code: meta.error_code,
+                upstream_400_message: meta
+                    .error_message
+                    .clone()
+                    .filter(|_| meta.diagnostics.refusal_details.is_some()),
                 error_message: meta.error_message,
                 error_details: merge_notable_gemini_lineage_telemetry(
                     meta.codex_degradation
                         .as_ref()
-                        .and_then(|obs| obs.merge_into_error_details_json(None)),
+                        .and_then(|obs| obs.merge_into_error_details_json(None))
+                        .or_else(|| {
+                            meta.diagnostics
+                                .refusal_details
+                                .as_ref()
+                                .map(Value::to_string)
+                        }),
                     &meta.diagnostics,
                 ),
                 input_tokens: in_tok as i64,
@@ -780,7 +885,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 user_agent,
                 jev_state: jev_state.map(str::to_owned),
                 intercept: enrich_intercept_stop_category(
-                    meta.intercept,
+                    with_openai_cache(meta.intercept, usage),
                     extra_billing.stop_details_category.as_deref(),
                 ),
                 ..UsageLogRow::default()
@@ -1775,20 +1880,20 @@ impl FailoverRunner {
             None,
         );
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
+impl super::refusal::Upstream400Guard {
     pub(super) async fn record_upstream_refusal_bounded(
         &self,
-        principal: RiskPrincipal,
         request_id: String,
         http_status: u16,
         error_code: Option<String>,
         err_text: String,
-        stop_reason: Option<&'static str>,
         deadline: Instant,
-        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> BoundedRefusalRecordOutcome {
-        let pre_dispatch = Arc::clone(self.pre_dispatch());
+        let pre_dispatch = Arc::clone(&self.gate);
+        let principal = self.principal.clone();
+        let inflight_token = self.inflight.clone();
         let req_id_log = request_id.clone();
         let mut risk_task = tokio::spawn(async move {
             let _inflight = inflight_token;
@@ -1799,7 +1904,7 @@ impl FailoverRunner {
                     http_status,
                     error_code.as_deref(),
                     err_text.as_str(),
-                    stop_reason,
+                    None,
                 )
                 .await
         });
@@ -1851,62 +1956,59 @@ impl FailoverRunner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn remember_vm2_upstream_refusal_bounded(
         &self,
-        inbound_json: Value,
-        headers: BTreeMap<String, String>,
-        request_id: String,
+        ctx: &UnifiedRequestContext,
         http_status: u16,
-        error_code: Option<String>,
-        error_message: String,
-        stop_reason: Option<&'static str>,
+        code: &str,
+        message: &str,
         device_trusted: bool,
-        platform: &'static str,
-        principal_id: String,
         deadline: Instant,
-        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
-        if !self.pre_dispatch().has_vm2_engine() {
-            // Without `vm2_engine`, `remember_upstream_refusal_body` only performs synchronous
-            // T+0 auto-backfill ingestion (`ArcSwap` + bounded `try_send(256)`), so execute
-            // inline without spawning an extra `inflight_token`-retaining task.
-            let _ = self
-                .pre_dispatch()
+        let pre_dispatch = Arc::clone(&self.gate);
+        let has_engine = pre_dispatch.has_vm2_engine();
+        let inbound_json = self.inbound_json.clone();
+        let headers = super::flatten_headers_lowercase(&ctx.headers);
+        let request_id = ctx.request_id.clone();
+        let error_code = code.to_owned();
+        let error_message = message.to_owned();
+        let platform = self.platform;
+        let principal_id = gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+            &ctx.api_key,
+            None,
+            None,
+            None,
+        ))
+        .to_string();
+        let remember = async move {
+            if let Err(err) = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
-                    inbound_json: &inbound_json,
+                    inbound_json: inbound_json.as_deref().unwrap_or(&Value::Null),
                     headers: &headers,
                     request_id: request_id.as_str(),
                     http_status,
-                    error_code: error_code.as_deref(),
-                    error_message: error_message.as_str(),
-                    stop_reason,
+                    error_code: Some(&error_code),
+                    error_message: &error_message,
+                    stop_reason: None,
                     device_trusted,
                     is_auto_mode_classifier: false,
                     platform,
                     principal_id: (!principal_id.is_empty()).then_some(principal_id.as_str()),
                 })
-                .await;
+                .await
+            {
+                tracing::warn!(%request_id, error = %err, "failed remembering upstream refusal body");
+            }
+        };
+        // Without vm2 the gate only enqueues a bounded in-memory backfill.
+        if !has_engine {
+            remember.await;
             return;
         }
-        let pre_dispatch = Arc::clone(self.pre_dispatch());
+        let inflight_token = self.inflight.clone();
         let mut task = tokio::spawn(async move {
             let _inflight = inflight_token;
-            let _ = pre_dispatch
-                .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
-                    inbound_json: &inbound_json,
-                    headers: &headers,
-                    request_id: request_id.as_str(),
-                    http_status,
-                    error_code: error_code.as_deref(),
-                    error_message: error_message.as_str(),
-                    stop_reason,
-                    device_trusted,
-                    is_auto_mode_classifier: false,
-                    platform,
-                    principal_id: (!principal_id.is_empty()).then_some(principal_id.as_str()),
-                })
-                .await;
+            remember.await;
         });
         const MAX_VM2_REFUSAL_WAIT_MS: u64 = 500;
         let wait_until = std::cmp::min(
@@ -1917,7 +2019,9 @@ impl FailoverRunner {
             let _ = tokio::time::timeout_at(wait_until, &mut task).await;
         }
     }
+}
 
+impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_and_render_gemini_429_stop_loss(
         &self,
@@ -2194,7 +2298,47 @@ impl FailoverRunner {
 
 #[cfg(test)]
 mod stop_category_tests {
-    use super::enrich_intercept_stop_category;
+    use super::{
+        ProtoCacheTtl, cache_ttl_for_pricing, enrich_intercept_stop_category,
+        target_channel_auth_method, target_channel_via,
+    };
+    use gateway_ir::{TargetChannel, WireProtocol};
+
+    #[test]
+    fn split_cache_pricing_ignores_fallback_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::OneHour), 10, 0),
+            None,
+            "explicit upstream 5m/1h split makes the fallback TTL irrelevant"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_filled_outbound_one_hour_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::OneHour), 0, 0),
+            Some(ProtoCacheTtl::OneHour),
+            "the outbound payload was filled to 1h, even though the inbound body omitted ttl"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_capped_outbound_five_minute_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::FiveMin), 0, 0),
+            Some(ProtoCacheTtl::FiveMin),
+            "the outbound payload was capped to 5m, even though the inbound body requested 1h"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_upstream_default_for_preserved_caller_body() {
+        assert_eq!(
+            cache_ttl_for_pricing(None, 0, 0),
+            None,
+            "preserve-caller-body leaves the breakpoint at the upstream default 5m"
+        );
+    }
 
     #[test]
     fn enriches_existing_and_missing_intercept_with_stop_category() {
@@ -2221,5 +2365,19 @@ mod stop_category_tests {
         let fresh = enrich_intercept_stop_category(None, Some("cyber")).unwrap();
         let parsed_fresh: serde_json::Value = serde_json::from_str(&fresh).unwrap();
         assert_eq!(parsed_fresh["stop_category"], "cyber");
+    }
+
+    #[test]
+    fn siwc_billing_is_distinct_while_using_the_openai_oauth_pricing_lane() {
+        assert_eq!(target_channel_via(TargetChannel::Siwc), "siwc");
+        assert_eq!(
+            target_channel_auth_method(TargetChannel::Siwc),
+            Some("oauth")
+        );
+        assert_eq!(target_channel_via(TargetChannel::CodexOAuth), "codex-uds");
+        assert_eq!(
+            target_channel_auth_method(TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)),
+            Some("apikey")
+        );
     }
 }

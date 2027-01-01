@@ -529,6 +529,7 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         norm_toggle(g("client_features"), false),
     );
     out.insert("analytics".into(), norm_toggle(g("analytics"), false));
+    out.insert("siwc".into(), norm_toggle(g("siwc"), true));
     out.insert(
         "media".into(),
         vm2_core::routing::CodexMedia::of(raw.unwrap_or(&Value::Null)).to_json(),
@@ -553,9 +554,9 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
     out.insert("pool".into(), json!({ "strategy": strategy }));
     out.insert("quota".into(), quota);
     out.insert("model_mappings".into(), model_mappings);
-    if let Some(ws) = ws_limits {
-        out.insert("ws_limits".into(), Value::Object(ws));
-    }
+    let mut ws = ws_limits.unwrap_or_default();
+    ws.insert("warm_target".into(), json!(0));
+    out.insert("ws_limits".into(), Value::Object(ws));
     if let Some(ing) = ingress_limits {
         out.insert("ingress_limits".into(), Value::Object(ing));
     }
@@ -575,6 +576,7 @@ pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             "websocket"
                 | "client_features"
                 | "analytics"
+                | "siwc"
                 | "media"
                 | "workspace_privacy"
                 | "media_prices"
@@ -872,30 +874,46 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
     for (k, v) in pm.iter() {
         set(&mut next, k, v.clone());
     }
-    let bs = if pm.contains_key("brand_sanitizer") {
+    let patch_bs_scrub = pm
+        .get("brand_sanitizer")
+        .and_then(|v| plain_object(Some(v)))
+        .and_then(|pp| pp.get("scrub_third_party_agent_headers"))
+        .and_then(Value::as_bool);
+    let patch_top_scrub = pm
+        .get("third_party_system_prompt_scrub")
+        .and_then(Value::as_bool);
+    let bs = if pm.contains_key("brand_sanitizer") || patch_top_scrub.is_some() {
         let b = core::normalize_anthropic_brand_sanitizer_config(base.get("brand_sanitizer"));
-        match plain_object(pm.get("brand_sanitizer")) {
-            None => b,
-            Some(pp) => {
-                let mut m = b.as_object().cloned().unwrap_or_default();
-                for k in [
-                    "enabled",
-                    "replacement_mode",
-                    "clean_competitor_brands",
-                    "clean_open_source_models",
-                    "sanitize_tools_description",
-                    "custom_rules",
-                ] {
-                    if let Some(v) = pp.get(k) {
-                        set(&mut m, k, v.clone());
-                    }
+        let mut m = b.as_object().cloned().unwrap_or_default();
+        if let Some(pp) = plain_object(pm.get("brand_sanitizer")) {
+            for k in [
+                "enabled",
+                "scrub_third_party_agent_headers",
+                "replacement_mode",
+                "clean_competitor_brands",
+                "clean_open_source_models",
+                "sanitize_tools_description",
+                "custom_rules",
+            ] {
+                if let Some(v) = pp.get(k) {
+                    set(&mut m, k, v.clone());
                 }
-                core::normalize_anthropic_brand_sanitizer_config(Some(&Value::Object(m)))
             }
         }
+        if let (Some(top), None) = (patch_top_scrub, patch_bs_scrub) {
+            set(&mut m, "scrub_third_party_agent_headers", Value::Bool(top));
+        }
+        core::normalize_anthropic_brand_sanitizer_config(Some(&Value::Object(m)))
     } else {
         base.get("brand_sanitizer").cloned().unwrap_or(Value::Null)
     };
+    if let (None, Some(scrub)) = (patch_top_scrub, patch_bs_scrub) {
+        set(
+            &mut next,
+            "third_party_system_prompt_scrub",
+            Value::Bool(scrub),
+        );
+    }
     set(&mut next, "brand_sanitizer", bs);
     let tsp = if pm.contains_key("thinking_signature_pool") {
         let base_pool =
@@ -904,7 +922,13 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             None => base_pool,
             Some(pp) => {
                 let mut m = base_pool.as_object().cloned().unwrap_or_default();
-                for k in ["enabled", "signatures", "account_ids"] {
+                for k in [
+                    "enabled",
+                    "mode",
+                    "zero_inject_only",
+                    "signatures",
+                    "account_ids",
+                ] {
                     if let Some(v) = pp.get(k) {
                         set(&mut m, k, v.clone());
                     }
@@ -919,6 +943,20 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
     };
     set(&mut next, "thinking_signature_pool", tsp);
     core::normalize_anthropic_routing(Some(&Value::Object(next)))
+}
+
+pub fn merge_context_limit_routing(prev: Js<'_>, legacy_anthropic: Js<'_>, patch: Js<'_>) -> Value {
+    let base = core::normalize_context_limit_config(prev, legacy_anthropic);
+    let Some(pm) = plain_object(patch) else {
+        return base;
+    };
+    let mut next = spread(Some(&base));
+    for k in ["action", "threshold_tokens"] {
+        if let Some(v) = pm.get(k) {
+            set(&mut next, k, v.clone());
+        }
+    }
+    core::normalize_context_limit_config(Some(&Value::Object(next)), legacy_anthropic)
 }
 
 // ------------------------------------------------------------------------------ health probe
@@ -1043,6 +1081,7 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         "exhaustion_guard",
         "exhaustion_guard_new_session",
         "exhaustion_guard_stop",
+        "gate_overshoot",
     ] {
         data["quota"][field] = anthropic["quota"][field].clone();
     }
@@ -1075,20 +1114,37 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
     let ant_sig_cfg =
         gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json(routing);
-    if !data.get("anthropic").is_some_and(Value::is_object)
-        || !data["anthropic"]
-            .get("brand_sanitizer")
-            .is_some_and(Value::is_object)
+    data["anthropic"] =
+        vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
+    data["context_limit"] = vm2_core::routing::normalize::normalize_context_limit_config(
+        routing.get("context_limit"),
+        routing.get("anthropic"),
+    );
+    let mut tsp_proj = serde_json::Map::new();
+    tsp_proj.insert(
+        "enabled".to_owned(),
+        Value::Bool(ant_sig_cfg.thinking_signature_pool.enabled),
+    );
+    if ant_sig_cfg.thinking_signature_pool.mode
+        == gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Compat
     {
-        data["anthropic"] =
-            vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
+        tsp_proj.insert("mode".to_owned(), Value::String("compat".to_owned()));
     }
-    data["anthropic"]["thinking_signature_pool"] = json!({
-        "enabled": ant_sig_cfg.thinking_signature_pool.enabled,
-        "signatures": ant_sig_cfg.thinking_signature_pool.signatures.as_ref(),
-        "account_ids": ant_sig_cfg.thinking_signature_pool.account_ids.as_ref(),
-    });
+    if ant_sig_cfg.thinking_signature_pool.zero_inject_only {
+        tsp_proj.insert("zero_inject_only".to_owned(), Value::Bool(true));
+    }
+    tsp_proj.insert(
+        "signatures".to_owned(),
+        json!(ant_sig_cfg.thinking_signature_pool.signatures.as_ref()),
+    );
+    tsp_proj.insert(
+        "account_ids".to_owned(),
+        json!(ant_sig_cfg.thinking_signature_pool.account_ids.as_ref()),
+    );
+    data["anthropic"]["thinking_signature_pool"] = Value::Object(tsp_proj);
     let compat = &mut data["compatibility"];
+    compat["home_path_unify"] =
+        json!(gateway_sanitize::home_path_unify::home_path_unify_from_routing(routing));
     compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
     compat["preserve_thinking_signatures_on_switch"] =
         json!(ant_sig_cfg.preserve_thinking_signatures_on_switch);
@@ -1104,6 +1160,7 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     for client in &vm2_admission::blocked::BLOCKABLE_CLIENTS {
         compat["blocked_clients"][client.id] = json!(admission.blocked_clients.contains(&client));
     }
+    compat["client_version_gate"] = vm2_admission::client_version_gate_from_routing(Some(routing));
 }
 
 pub fn min_max_tokens(raw: Option<&Value>) -> Value {
@@ -1211,12 +1268,31 @@ pub fn load_vendor_routing(path: &std::path::Path) -> Result<Value, String> {
     let mut doc: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let mut changed = vm2_core::routing::vendors::migrate(&mut doc)?;
+    // Persist the compatibility sentinel on upgrade. A later rollback to a reload-only
+    // controller must not restore the retired shared pool or its implicit default.
+    if (doc["codex"].is_null() || doc["codex"].is_object())
+        && (doc["codex"]["ws_limits"].is_null() || doc["codex"]["ws_limits"].is_object())
+        && doc["codex"]["ws_limits"]["warm_target"] != 0
+    {
+        doc["codex"]["ws_limits"]["warm_target"] = json!(0);
+        changed = true;
+    }
     let limits = min_max_tokens(doc.pointer("/compatibility/min_max_tokens"));
     if doc["compatibility"]["min_max_tokens"] != limits {
         if !doc["compatibility"].is_null() && !doc["compatibility"].is_object() {
             return Err("invalid compatibility".into());
         }
         doc["compatibility"]["min_max_tokens"] = limits;
+        changed = true;
+    }
+    if doc["compatibility"]
+        .get("home_path_unify")
+        .is_none_or(Value::is_null)
+    {
+        if !doc["compatibility"].is_null() && !doc["compatibility"].is_object() {
+            return Err("invalid compatibility".into());
+        }
+        doc["compatibility"]["home_path_unify"] = Value::Bool(true);
         changed = true;
     }
     let hp = normalize_health_probe(doc.get("health_probe"));

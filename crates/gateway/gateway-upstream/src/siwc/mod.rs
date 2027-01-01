@@ -1,5 +1,6 @@
 //! Sign in with ChatGPT grants. Keep the existing per-slot JSON format. A grant
 //! never follows a VM ID across a change of the underlying OAuth account.
+pub use crate::standalone_siwc::*;
 pub mod auth;
 mod bind;
 mod catalog;

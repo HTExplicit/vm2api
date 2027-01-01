@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { describeCodexCredits } from './openai-credits'
+import { SiwcTermsGate } from './siwc-terms-gate'
 import { SlotBrowserDialog } from './slot-browser-dialog'
 
 type Attempt = { session_id: string; auth_url: string; expires_at: number }
@@ -149,6 +150,7 @@ export function CodexSiwcPanel({
         </p>
       ) : null}
       <div className='flex flex-wrap gap-2'>
+        <SiwcTermsGate compact>
         <Button
           type='button'
           size='sm'
@@ -166,6 +168,7 @@ export function CodexSiwcPanel({
         >
           手动授权
         </Button>
+        </SiwcTermsGate>
         {state?.bound || state?.enabled ? (
           <>
             <Button

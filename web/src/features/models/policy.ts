@@ -67,7 +67,6 @@ export type ModelBetas = {
   pass_context_1m?: boolean
 }
 
-/** Upstream Codex catalog facts saved by “同步 GPT”; absent until a sync carries them. */
 export type CatalogMeta = {
   description?: string
   priority?: number
@@ -133,13 +132,11 @@ export type PolicyPayload = {
   presets?: ModelPolicy['models']
   models?: ModelEntry[]
   effective?: { id: string }[]
-  /** Google：当前账号探测到的模型 id（含已关闭的）；没有探测数据时不返回。 */
   available?: string[]
   image_tools?: ImageToolModel[]
   synced?: number
 }
 
-/** Extended pricing map entry carrying optional OAuth multiplier from billing-models. */
 export type ExtendedPolicyPrice = {
   id: string
   source: import('@/types/panel-pricing').PriceSource
@@ -147,7 +144,6 @@ export type ExtendedPolicyPrice = {
   oauth_multiplier?: number | null
 }
 
-/** API channel model row from `GET /api/panel/api-endpoints?view=models`. */
 export type ApiModelPricing = {
   id: string
   platform: string
@@ -167,7 +163,6 @@ export type ApiChannelView = {
   protocol?: string
   prefix?: string
   disabled?: boolean
-  /** Returned by `?view=models`: enabled + at least one usable non-cooling key. */
   available?: boolean
   models?: ApiModelViewEntry[]
 }
@@ -236,7 +231,6 @@ export function flattenApiModels(
   return out
 }
 
-/** Use backend `available` directly; do not infer availability when absent. */
 export function apiModelStatus(row: FlattenedApiModel): {
   label: string
   live: boolean
@@ -284,7 +278,6 @@ export function hydratePolicy(raw: unknown): ModelPolicy {
     if (!rec || typeof rec !== 'object') continue
     rec.params = rec.params || {}
     rec.betas = rec.betas || {}
-    // 不把未设置的 pass_context_1m 坍缩成 boolean。
   }
   if (!pol.catalog_mode) pol.catalog_mode = 'worker_intersect_policy'
   return pol
@@ -495,7 +488,6 @@ export type CatalogFacts = {
   syncedAt: string
 }
 
-/** OpenAI page facts from the synced catalog only; never from seed constants. */
 export function catalogFacts(m: ModelEntry): CatalogFacts {
   const c = m.catalog
   if (!c) {

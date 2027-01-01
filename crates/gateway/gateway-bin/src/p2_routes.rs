@@ -1,14 +1,7 @@
-//! P2 Native Public Routes & Parity Helpers:
-//! - RFC-4648 Base64URL cursor & IANA TZif v1/v2/v3 midnight math (`GET /v1/me/usage`)
-//! - Self-service `GET /v1/me/quota` & `GET /v1/me/usage`
-//! - Model catalog `GET /v1/models`, `GET /models`, `GET /v1beta/models`, and single-model `GET`
-//! - Account quota peek `GET /v1/usage`
-//! - RFC-2046 `multipart/form-data` normalizer for `POST /v1/images/edits`
-//! - Native action routes (`POST /v1/alpha/search`, `POST /v1/images/*`, and image-model bridge)
-
 mod action_common;
 mod codex_ops;
 mod image_bridge;
+pub(crate) mod image_keepalive;
 mod image_only;
 pub(crate) use image_only::ImageRequest;
 mod image_params;
@@ -26,7 +19,7 @@ pub(crate) use action_common::{
     schedule_error_to_response,
 };
 use action_common::{
-    ActionRisk, MAX_ACTION_RESPONSE_BYTES, acquire_action_conc_and_recheck_quota,
+    ActionRisk, MAX_ACTION_RESPONSE_BYTES, QueueBudget, acquire_action_conc_and_recheck_quota,
     action_failure_report, build_sanitized_codex_op_headers, classify_action_failed_node,
     codex_vm_is_free_plan, codex_workspace_privacy_enabled, desensitize_action_terminal_outcome,
     header_trimmed, is_failoverable_action_status, is_failoverable_gemini_image_response,

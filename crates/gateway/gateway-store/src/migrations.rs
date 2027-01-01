@@ -11,7 +11,6 @@ pub const MIGRATION_043_FILE: &str = "043_client_policy_and_device_cooldowns.sql
 pub const MIGRATION_043_SHA256: &str =
     "a73c0ff8055cd590a2841cf4e26c8876a22c3a22780abec37515ccd9b13197a1";
 
-/// Registered PG18 migration checksums (`(version, filename, lf_canonical_sha256)`).
 pub const KNOWN_PG_MIGRATION_CHECKSUMS: &[(&str, &str, &str)] = &[(
     MIGRATION_043_VERSION,
     MIGRATION_043_FILE,
@@ -24,8 +23,6 @@ pub struct MigrationChecksums {
     pub variants: HashSet<String>,
 }
 
-/// Compute LF-canonical SHA-256 plus raw and CRLF variants, matching
-/// `src/lib/db/database.mjs` and `src/lib/db/pg/migrations-runner.mjs`.
 pub fn migration_checksums(sql: &str) -> MigrationChecksums {
     let lf = sql.replace("\r\n", "\n");
     let crlf = lf.replace('\n', "\r\n");
@@ -73,8 +70,6 @@ fn collect_migration_files(dir: &Path) -> Result<Vec<(String, String)>, StoreErr
     Ok(entries)
 }
 
-/// Verify `schema_migrations` checksums in PostgreSQL against `migrations_dir`
-/// using LF-canonical SHA-256 (matching `src/lib/db/pg/migrations-runner.mjs`).
 pub async fn verify_pg_schema_migrations(
     client: &tokio_postgres::Client,
     migrations_dir: &Path,

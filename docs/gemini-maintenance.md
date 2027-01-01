@@ -6,7 +6,7 @@
 
 ## 首次启用
 
-升级到包含维护组件的 vm2api 版本后，安装器会准备独立的 `vm2api-gemini-maintenance.service`。已有部署可在宿主执行当前版本的 `sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api --gemini-payload-source DIR`；请替换成实际已有安装目录。服务缺失时，非 root 的面板不能凭空取得 root 权限，页面会明确显示 bootstrap 前置条件和宿主命令，不会报告假安装任务。
+一键安装会准备独立的 `vm2api-gemini-maintenance.service` 和待命的 `vm2api-gemini.service`，CRAGGemini 内核在订阅后从本页下载安装。已有部署可在宿主执行当前版本的 `sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api`；请替换成实际已有安装目录，使用本地签名载荷时另加 `--gemini-payload-source DIR`。服务缺失时，非 root 的面板不能凭空取得 root 权限，页面会明确显示 bootstrap 前置条件和宿主命令，不会报告假安装任务。
 
 Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-maintenance` 只读挂载到控制面；只读目录挂载仍允许连接其中的 Unix socket。不用 Docker 直接运行的控制面进程需具备 `vm2api` 组权限。宿主无 systemd、平台非 Linux amd64 或发行包缺少维护组件时，按错误提示处理，不回退为任意 root 执行。
 
@@ -17,7 +17,7 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 ## 页面操作
 
 - **诊断宿主**：读取服务、签名载荷、激活和运行前置条件，显示逐项结果。
-- **安装运行环境**：通过已初始化的维护服务执行固定安装动作，不接收浏览器提供的命令或目录。
+- **安装运行环境**：通过已初始化的维护服务执行固定安装动作，不接收浏览器提供的命令或目录。发行包没有捆绑 CRAGGemini 版本时，页面列出订阅可下载的版本，默认选最新的兼容版本；没有有效订阅时返回 `gemini_purchase_required`，宿主保持不变。
 - **修复安装 / 恢复推理环境**：修复可验证的宿主输入并启动 Gemini 服务；apt 宿主缺少运行工具时，只安装固定的 python3/iproute2/nftables/util-linux/bubblewrap/curl/kbd 包。非 apt 宿主需先按诊断补齐工具。不重启控制面、不换绑代理、不修改 Google 资格或全局转发策略。完成后选择已有环境，在下方拉取模型并显式发送一次短文本试聊。
 - **仅更新 CLI**：只允许与所选签名清单及已安装原生组件相容的 CLI。不能任意执行 `agy update` 或把最新官方 CLI 直接覆盖到受信路径。
 - **Antigravity CLI（agy）版本**由宿主已验证的本地载荷决定。当前仓库协议规格的标定与最低版本均为 1.6.0。维护诊断会提示低于最低版本或无法识别的 CLI。切换前校验来源、签名、文件摘要及既有授权兼容性。仅升级控制面会保留原有 CLI。
@@ -86,7 +86,7 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 ## 管理 API
 
 - `GET /api/panel/gemini/maintenance`：维护服务可用性、安装目录、当前 CLI/原生版本、兼容目录、诊断结果及最近任务。维护服务连不上（`gemini_maintenance_unavailable`）时另带 `host_installed`：`true` 装过 Google 宿主，`false` 没装过，`null` 读取安装目录出错。面板升级结果据此决定是否提示更新宿主。
-- `POST /api/panel/gemini/maintenance/jobs`：`{action, release_id?}`。版本更新使用页面列出的精确 release_id；其他操作不提交目录或命令。`{action: "sync_host"}` 立即同步宿主组件，不接受其他字段。
+- `POST /api/panel/gemini/maintenance/jobs`：`{action, release_id?}`。版本更新使用页面列出的精确 release_id；`install` 可以不带，此时安装发行包捆绑的版本，没有捆绑版本则安装订阅可下载的最新版本。其他操作不提交目录或命令。`{action: "sync_host"}` 立即同步宿主组件，不接受其他字段。
 
 两个接口的 `data.host_sync` 是宿主组件的同步状态：`state` 为 `current`、`syncing`、`pending`、`waiting_idle`、`failed` 或 `manual`，`reason` 是失败或需要手动同步的原因，`gave_up` 表示已停止自动重试，`queued_update` 表示有一次 CRAGGemini 更新在等同步完成，`queue_error` 是它没有执行的原因。同步会重启维护服务，这段时间连不上时另带 `host_syncing: true`。
 

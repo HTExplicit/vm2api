@@ -24,8 +24,6 @@ fn queued_root(session_id: CompactString, count: u32) -> LiveSessionEntry {
 }
 
 impl SchedulerEngine {
-    /// A periodic candidate may have recovered, changed owner or entered cooldown while
-    /// earlier reads ran. Only query an expired positive balance on the same live slot.
     pub fn codex_credit_check_pending(
         &self,
         key: &str,
@@ -54,15 +52,11 @@ impl SchedulerEngine {
             )
     }
 
-    /// `GET /internal/v1/live`: Strictly read-only two-state SSOT snapshot of live node metrics,
-    /// active sessions, queue depths, dry-run pool rankings (restricted sunk to bottom with valid
-    /// 0-based `rank: Some(idx)`), and `main_pools` (`anthropic | openai | google`) summaries.
     pub fn live_snapshot(&self) -> LiveSnapshotResponse {
         self.live_snapshot_with_credit_checks(None)
     }
 
-    /// Collect stale positives under the same node locks as the cooldown scan. The caller
-    /// starts the checks after the snapshot has released all locks.
+    /// Collect stale positives under the cooldown-scan locks; caller starts network checks after locks drop.
     pub fn live_snapshot_with_credit_checks(
         &self,
         mut stale: Option<&mut Vec<(CompactString, scheduler_proto::CodexGrant)>>,
@@ -89,8 +83,6 @@ impl SchedulerEngine {
         let snap = self.config.load();
         let dummy_pool = PoolConfig::default();
 
-        // The gate is keyed by the waiting session, even when the holder is
-        // serving on a stand-in, in a fallback pool, or without a sticky row.
         let waiters = self.session_gates.queued_sessions();
         let mut holders = HashMap::new();
         if !waiters.is_empty() {
@@ -132,16 +124,12 @@ impl SchedulerEngine {
                 *queued.entry(root).or_default() += 1;
             }
         }
-        // Until a VM claims a joint wait, display the child once on the first
-        // verified parent in pool ID order. An unverified pool cannot consume it.
         let mut seen_tickets = std::collections::HashSet::new();
-        // The only VM that may take a queued request, `None` when there are several.
         let mut sole_takers = HashMap::<u64, Option<NodeKey>>::new();
         let mut waiting_pools = self.pool_queues.waiting_pool_ids();
         waiting_pools.sort_unstable();
         for pool_id in waiting_pools {
-            // Queue entries outlive topology changes. Leave the shared ticket
-            // for another pool if this one has no row in the current snapshot.
+            // Queue entries outlive topology changes; leave shared ticket for another pool if absent here.
             let Some(pool) = snap.get_pool(&pool_id).filter(|pool| {
                 pool.members
                     .iter()
@@ -163,7 +151,7 @@ impl SchedulerEngine {
                     for member in &pool.members {
                         if !snap
                             .get_node(&member.node_key)
-                            .is_some_and(|node| ticket.accepts(pool, member, node))
+                            .is_some_and(|node| ticket.accepts(&snap, pool, member, node))
                         {
                             continue;
                         }
@@ -216,9 +204,13 @@ impl SchedulerEngine {
                 .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
-                    let weight_tier = cfg
-                        .effective_base_weight_tier_at(st.quota_reset_7d_at_ms, now)
-                        .clamp(1, 10);
+                    let codex = cfg.node_type == NodeType::CodexVm;
+                    let reset = if codex {
+                        st.codex_weight_reset_ms()
+                    } else {
+                        st.quota_reset_7d_at_ms
+                    };
+                    let weight_tier = cfg.effective_base_weight_tier_at(reset, now);
                     let (cls, _) = admission::classify_node_with_state(
                         &snap,
                         &dummy_pool,
@@ -302,7 +294,6 @@ impl SchedulerEngine {
                             }
                         }
                     }
-                    // A holder can exit between the gate and node snapshots.
                     for (parent, count) in children {
                         sessions.push(queued_root(parent.session_id, count));
                     }
@@ -364,7 +355,6 @@ impl SchedulerEngine {
                         held_sessions: Some(
                             occupied_sessions_count.saturating_sub(st.online_root_count()),
                         ),
-                        // Idle sessions count only against a Codex conversation window.
                         active_sessions: if cap.max_sessions > 0 {
                             occupied_sessions_count
                         } else {
@@ -378,6 +368,7 @@ impl SchedulerEngine {
                         session_queue_depth,
                         recent_rpm: st.recent_rpm_at(now),
                         weight_tier,
+                        openai_degraded: codex.then(|| st.codex_degraded()),
                         sub_weight,
                         quota_util_5h_pct: st.effective_quota_5h_pct(now),
                         quota_util_7d_pct: st.effective_quota_7d_pct(now),
@@ -449,6 +440,7 @@ impl SchedulerEngine {
                         session_queue_depth,
                         recent_rpm: 0,
                         weight_tier,
+                        openai_degraded: None,
                         sub_weight,
                         quota_util_5h_pct: 0.0,
                         quota_util_7d_pct: 0.0,
@@ -477,8 +469,7 @@ impl SchedulerEngine {
             })
             .collect();
         nodes.sort_by(|a, b| a.node_key.cmp(&b.node_key));
-        // A ticket can outlast its parent's visible seat. Attribute it once to the
-        // serving VM without adding an online or held seat to admission counters.
+        // Attribute tickets that outlasted their parent's visible seat without inflating admission seat counters.
         for (key, count) in queued {
             let serving = self.session_sticks.get(&key).map(|stick| {
                 stick
@@ -574,8 +565,6 @@ impl SchedulerEngine {
             let mut unrestricted_count = 0usize;
             let mut restricted_count = 0usize;
 
-            // ALL `available` nodes (unrestricted FIRST, then restricted automatically sunk to bottom)
-            // receive a valid 0-based `rank: Some(idx)` and NEVER `exclude_reason: Some("full")`.
             for (idx, cand) in ranked.iter().enumerate() {
                 let m = &cand.metrics;
                 if cand.restricted {
@@ -636,7 +625,6 @@ impl SchedulerEngine {
                 });
             }
 
-            // Populate `main_pools` preferring canonical virtual pools (`__virtual_*__`).
             if let Some(kind) = pool_main {
                 let is_canonical_virtual = pool.id.as_str() == kind.virtual_pool_id();
                 let should_insert = is_canonical_virtual || !main_pools.contains_key(&kind);

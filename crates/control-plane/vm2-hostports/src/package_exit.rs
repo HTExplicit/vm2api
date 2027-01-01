@@ -1,21 +1,7 @@
-//! vm2-slot's [`PackageExit`] over the process's one exit controller (vm2-panel
-//! `ProxyService`): `attachProxy` of a package commit (vm-package.mjs:2105-2205).
-//!
-//! A package commit is an operator command on the slot it writes (import creates the slot, a
-//! write-back (PUT) replaces its package). Every exit change goes through the controller's
-//! write door with an audit (`explicit_*` kinds, actor `package`), never as a silent rebind:
-//! * the record is written with `ExitChange::Explicit` (an import of an existing slot with
-//!   another exit) or `AssignWhenUnbound` (a brand-new record);
-//! * a failed create rolls back: the slot leaves every row and a row this commit created is
-//!   removed (Node `revertEnsuredProxy` + `unbindVm`).
-//!
-//! Pool changes are saved like the proxy routes do (`ProxyPersistence::save`); the egress of a
-//! bound row is ensured by the slot's next boot (`bringUpImportedVm` → start), as in Node.
-
 use parking_lot::Mutex;
 use std::sync::Arc;
 use vm2_panel::handlers::proxies::{ProxyService, SharedSlots};
-use vm2_slot::exit::{ExitChange, apply_bind_vm_proxy};
+use vm2_slot::exit::{BindError, ExitChange, apply_bind_vm_proxy};
 use vm2_slot::exit_control::{EXIT_RELEASED_PREFIX, ExitAudit, ExitController, with_auth};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::package_import::PackageExit;
@@ -23,9 +9,7 @@ use vm2_slot::schedule_state::apply_unschedulable;
 
 pub struct ControllerPackageExit {
     pub svc: Arc<ProxyService>,
-    /// `afoBackendModeStore.getConfig().allow_platform_proxy_fallback` (admin import).
     pub allow_platform_fallback: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// Audits of the last commit (tests / the panel's lifecycle sink).
     pub audits: Mutex<Vec<ExitAudit>>,
 }
 
@@ -36,12 +20,12 @@ fn fail(code: &str, message: &str) -> Fail {
     (code.to_owned(), message.to_owned())
 }
 
-fn bind_message(code: &str) -> &'static str {
-    if code == "proxy_bind_limit" {
-        "代理绑定数量已满"
-    } else {
-        "绑定代理失败"
-    }
+fn bind_failure(error: BindError) -> Fail {
+    let message = match error {
+        BindError::BindLimit { max } => format!("SOCKS5 最多绑定 {max} 台虚拟机"),
+        _ => "绑定代理失败".to_owned(),
+    };
+    (error.to_string(), message)
 }
 
 impl ControllerPackageExit {
@@ -56,10 +40,8 @@ impl ControllerPackageExit {
         }
     }
 
-    /// Run `f` on the controller (the trait is synchronous; the lifecycle runs on the
-    /// multi-thread runtime, same pattern as vm2d's `ProxyExit`) and persist a pool change.
     fn with<R>(&self, f: impl FnOnce(&mut Ctl) -> R) -> R {
-        // Lock order (SLOTRISK): controller, then record lock.
+        // Lock order: controller, then record lock.
         debug_assert!(
             !vm2_slot::vm_file::record_lock_held(),
             "exit controller taken while holding a vm.json record lock"
@@ -84,7 +66,6 @@ impl ControllerPackageExit {
         tokio::task::block_in_place(run)
     }
 
-    /// `bindVmProxy(projectRoot, id, getProxyByIdWithAuth(row))` through the controller's door.
     fn write_bound(
         ctl: &mut Ctl,
         vm_id: &str,
@@ -195,7 +176,6 @@ impl PackageExit for ControllerPackageExit {
                         fail(e.code_str(), &format!("{kind} 无法写入"))
                     })?;
             let id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
-            // domain_forward / dns_disable_svcb_https flags of a new or unbound row.
             let mut flag_patch = JsObject::new();
             let mut prev = JsObject::new();
             for k in ["domain_forward", "dns_disable_svcb_https"] {
@@ -221,8 +201,7 @@ impl PackageExit for ControllerPackageExit {
                 Ok(b) => b,
                 Err(e) => {
                     revert(c);
-                    let code = e.to_string();
-                    return Err(fail(&code, bind_message(&code)));
+                    return Err(bind_failure(e));
                 }
             };
             match Self::write_bound(c, vm_id, Some(&bound), "explicit_import_bind") {
@@ -259,10 +238,11 @@ impl PackageExit for ControllerPackageExit {
             if c.pool.pool.row(proxy_id).is_none() {
                 return Err(fail("proxy_not_found", "指定的代理不存在"));
             }
-            let bound = c.pool.pool.bind(proxy_id, vm_id, false).map_err(|e| {
-                let code = e.to_string();
-                fail(&code, bind_message(&code))
-            })?;
+            let bound = c
+                .pool
+                .pool
+                .bind(proxy_id, vm_id, false)
+                .map_err(bind_failure)?;
             let id = bound
                 .get("id")
                 .map(JsValue::to_js_string)

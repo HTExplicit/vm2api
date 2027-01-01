@@ -69,7 +69,7 @@ export type MemberRole = 'active' | 'standby'
 
 export type PoolBindingMode = 'strict_pool' | 'legacy_scope'
 
-export type WeightTierMode = 'manual' | 'auto_7d_reset' | 'auto'
+export type WeightTierMode = 'manual' | 'auto_7d_reset' | 'auto' | 'fixed'
 
 export type SchedulerPoolMember = {
   pool_id?: string
@@ -83,7 +83,6 @@ export type SchedulerPoolMember = {
   member_order: number
   created_at?: string
   updated_at?: string
-  // Live node metadata / telemetry (populated by backend aggregation or client join)
   name?: string | null
   email?: string | null
   provider?: string | null
@@ -198,7 +197,6 @@ export type SchedulerPool = {
   members?: SchedulerPoolMember[]
   metrics?: SchedulerPoolMetrics
   bound_keys?: PoolBoundKeySummary[]
-  // Flat summary aliases (tolerant of backend variations)
   total_members?: number
   healthy_members?: number
   inflight?: number

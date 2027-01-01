@@ -1,9 +1,16 @@
 export type LoginAuthProvider = 'claude' | 'gemini'
 
+export function isGeminiOfficialLogin(
+  officialLogin: boolean | undefined,
+  provider: LoginAuthProvider
+): boolean {
+  return officialLogin === true && provider === 'gemini'
+}
+
 const AUTH_URL =
   /https:\/\/(?:claude\.com\/cai|claude\.ai|platform\.claude\.com)\/oauth\/authorize\?[^\s\p{Cc}<>"']+/gu
 const GEMINI_AUTH_URL =
-  /https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?[^\s\p{Cc}<>"']+/gu
+  /https:\/\/accounts\.google\.com\/o\/oauth2(?:\/v2)?\/auth\?[^\s\p{Cc}<>"']+/gu
 // eslint-disable-next-line no-control-regex
 const OSC8_LINK = /\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]+)(?:\x07|\x1b\\)/g
 // eslint-disable-next-line no-control-regex
@@ -15,6 +22,29 @@ const CALLBACK_ORIGINS: Record<string, true> = {
 }
 const CODE_PART = /^[A-Za-z0-9._~+/%=-]+$/
 const URL_TAIL = 4096
+export const OFFICIAL_LOGIN_MIN_ROWS = 200
+export const GEMINI_AUTH_LINK_TIMEOUT_MS = 30_000
+
+export function loginTerminalRows(
+  rows: number,
+  officialLogin: boolean | undefined,
+  provider: LoginAuthProvider = 'claude'
+): number {
+  return isGeminiOfficialLogin(officialLogin, provider)
+    ? Math.max(rows, OFFICIAL_LOGIN_MIN_ROWS)
+    : rows
+}
+
+export function geminiAuthWaitMessage(
+  connected: boolean,
+  timedOut: boolean
+): string {
+  if (!connected) return '正在连接 agy CLI 授权终端…'
+  if (timedOut) {
+    return `agy CLI 已连接，但 ${GEMINI_AUTH_LINK_TIMEOUT_MS / 1000} 秒内没有输出 Google 授权链接。请点击“重启终端”生成新链接。`
+  }
+  return '正在等待 agy CLI 终端输出 Google 授权链接…'
+}
 
 function isAllowedAuthOriginPath(
   parsed: URL,
@@ -24,7 +54,8 @@ function isAllowedAuthOriginPath(
   if (provider === 'gemini') {
     return (
       parsed.origin === 'https://accounts.google.com' &&
-      parsed.pathname === '/o/oauth2/auth'
+      (parsed.pathname === '/o/oauth2/auth' ||
+        parsed.pathname === '/o/oauth2/v2/auth')
     )
   }
   if (
@@ -67,7 +98,6 @@ function isValidAuthUrl(
   return !firstToken.includes('=') && SHORT_AUTH_TOKEN.test(firstToken)
 }
 
-/** The manual authorize URL Claude or Gemini CLI prints or copies. */
 export function loginAuthUrl(
   raw = '',
   complete = true,
@@ -87,7 +117,6 @@ export function loginAuthUrl(
   const pattern = provider === 'gemini' ? GEMINI_AUTH_URL : AUTH_URL
   let url = ''
   for (const match of plain.matchAll(pattern)) {
-    // A WebSocket boundary is not a URL boundary. Wait for the next chunk.
     if (!complete && (match.index ?? 0) + match[0].length === plain.length)
       continue
     const candidate = match[0].replace(/[)\]}>.,]+$/, '')
@@ -97,7 +126,6 @@ export function loginAuthUrl(
   return url
 }
 
-/** Normalize an authorization code or callback URL for Claude (`code#state`) or Gemini (`code`). */
 export function loginAuthCode(
   raw = '',
   provider: LoginAuthProvider = 'claude'
@@ -173,7 +201,34 @@ export function loginAuthCode(
     : ''
 }
 
-/** Bound the amount of output held while waiting for a partial authorize URL. */
+export function loginTerminalInput(raw = ''): string {
+  const value = raw.replace(/[\r\n]+$/, '')
+  return value ? `${value}\r` : ''
+}
+
+export type TerminalPastePlan =
+  | { kind: 'gemini-frame'; input: string }
+  | { kind: 'xterm-paste'; text: string; submit: '\r'; focus: boolean }
+
+export function terminalPastePlan(
+  raw: string,
+  officialLogin: boolean | undefined,
+  provider: LoginAuthProvider
+): TerminalPastePlan | null {
+  const value = String(raw || '')
+  if (!value) return null
+  if (isGeminiOfficialLogin(officialLogin, provider)) {
+    const input = loginTerminalInput(value)
+    return input ? { kind: 'gemini-frame', input } : null
+  }
+  return {
+    kind: 'xterm-paste',
+    text: value.replace(/[\r\n]+$/, ''),
+    submit: '\r',
+    focus: !officialLogin,
+  }
+}
+
 export function captureLoginAuthUrl(
   previous = '',
   chunk = '',
@@ -197,7 +252,6 @@ type TerminalFrame =
   | { t: 'error'; message: string }
   | { t: 'login'; result: LoginCommit }
 
-/** Only an explicit successful login frame confirms a committed credential. */
 export function parseTerminalFrame(raw: string): TerminalFrame | null {
   let value: unknown
   try {
@@ -264,7 +318,6 @@ export function parseTerminalFrame(raw: string): TerminalFrame | null {
   }
 }
 
-/** Format WebSocket close diagnostics without exposing raw protocol internals. */
 export function formatTerminalCloseNote(
   event: { code?: number; reason?: string; wasClean?: boolean },
   officialLogin = false
@@ -305,10 +358,6 @@ const WS_OPEN = 1
 const WS_CLOSING = 2
 const WS_RECONNECT_CLOSE_TIMEOUT_MS = 1500
 
-/**
- * Close an active/connecting terminal WebSocket and wait for its `close` event
- * (with a bounded timeout fallback) before advancing the terminal session.
- */
 export function reconnectTerminalSocket({
   socket,
   isMounted,

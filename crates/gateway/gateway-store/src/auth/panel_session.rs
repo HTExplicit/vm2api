@@ -13,15 +13,12 @@ pub const MASTER_API_KEY_ID: &str = "__master__";
 pub const PANEL_SESSION_KEY_PREFIX: &str = "__panel:";
 pub const PANEL_TOKEN_PREFIX: &str = "kin-panel-";
 
-/// Returns `true` for synthetic non-DB authentication records (Master Key or Panel sessions)
-/// that must never write billing deltas into the `api_keys` table.
 pub fn is_synthetic_auth_key_id(key_id: &str) -> bool {
     key_id == MASTER_API_KEY_ID || key_id.starts_with(PANEL_SESSION_KEY_PREFIX)
 }
 
 const PANEL_SESSION_REDIS_KEY_PREFIX: &str = "session:panel:";
 
-/// Resolve the Master API Key matching `src/lib/core/config.mjs` (`VM2API_API_KEY` / `KIN_API_KEY`).
 pub fn resolve_master_api_key(explicit: Option<&str>) -> Option<String> {
     if let Some(s) = explicit {
         let trimmed = s.trim();
@@ -100,9 +97,7 @@ enum PanelSessionLookup {
     Miss,
 }
 
-/// Fail-closed validation matching `src/lib/core/security.mjs` (`resolveActivePanelSessionSubject`).
-/// Rejects deleted/disabled DB users and username delete+recreate `user_id` mismatches.
-/// Permits `user_row == None` only for a live configured env-admin session with no bound user id.
+/// Fail-closed: rejects deleted/disabled users and user_id mismatches; allows None only for unbound env-admin.
 pub(super) fn resolve_active_panel_session_subject(
     entry: &PanelSessionEntry,
     user_row: Option<&PanelUserRow>,
@@ -200,7 +195,6 @@ pub(super) struct PanelSessionsCache {
     entries: HashMap<String, PanelSessionEntry>,
 }
 
-/// Resolve the HMAC-SHA256 API key hash secret matching `src/lib/admin/api-keys.mjs`.
 pub fn resolve_api_key_hash_secret(explicit: Option<&str>) -> String {
     if let Some(s) = explicit.filter(|s| !s.is_empty()) {
         return s.to_string();
@@ -295,7 +289,6 @@ impl GatewayAuthStore {
         token_hash: &str,
         now_ms: u64,
     ) -> PanelSessionLookup {
-        // Strictly routed to `redis-state` (aliases primary only in single-Redis mode).
         let Some(mut conn) = self.cache.state_redis_connection() else {
             return PanelSessionLookup::Miss;
         };
@@ -333,29 +326,43 @@ impl GatewayAuthStore {
         token_hash: &str,
         now_ms: u64,
     ) -> PanelSessionLookup {
-        let client = match self.db.pool().get().await {
-            Ok(c) => c,
-            Err(err) => {
+        let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        let client = match tokio::time::timeout_at(deadline, self.db.pool().get()).await {
+            Ok(Ok(c)) => crate::db::InUse::new(c),
+            Ok(Err(err)) => {
                 tracing::warn!(error = %err, "panel session PG fallback pool error");
                 return PanelSessionLookup::Miss;
             }
+            Err(_) => {
+                tracing::warn!("panel session PG fallback pool checkout timed out");
+                return PanelSessionLookup::Miss;
+            }
         };
-        let row = match client
-            .query_opt(
+        let row = match tokio::time::timeout_at(
+            deadline,
+            client.query_opt(
                 "SELECT username, role, user_id, buyer_json, \
                         ROUND(EXTRACT(EPOCH FROM expires_at) * 1000)::BIGINT AS exp_ms, \
                         (expires_at > NOW()) AS active \
                  FROM panel_sessions \
                  WHERE token_hash = $1",
                 &[&token_hash],
-            )
-            .await
+            ),
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(err) => {
+            Ok(Ok(r)) => {
+                drop(client.release());
+                r
+            }
+            Ok(Err(err)) => {
                 if err.code().map(|c| c.code()) != Some("42P01") {
                     tracing::warn!(error = %err, "panel session PG fallback query failed");
                 }
+                return PanelSessionLookup::Miss;
+            }
+            Err(_) => {
+                tracing::warn!("panel session PG fallback query timed out");
                 return PanelSessionLookup::Miss;
             }
         };
@@ -394,22 +401,26 @@ impl GatewayAuthStore {
         &self,
         username: &str,
     ) -> Result<Option<PanelUserRow>, StoreError> {
-        let client = self
-            .db
-            .pool()
-            .get()
+        let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        let client = tokio::time::timeout_at(deadline, self.db.pool().get())
             .await
+            .map_err(|_| StoreError::Timeout("panel user PG checkout timed out".into()))?
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        let row = client
-            .query_opt(
+        let client = crate::db::InUse::new(client);
+        let row = tokio::time::timeout_at(
+            deadline,
+            client.query_opt(
                 "SELECT id, role, status \
                  FROM users \
                  WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL \
                  LIMIT 1",
                 &[&username],
-            )
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+            ),
+        )
+        .await
+        .map_err(|_| StoreError::Timeout("panel user PG query timed out".into()))?
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client.release());
         Ok(row.map(|r| PanelUserRow {
             id: r.get(0),
             role: r.get(1),
@@ -453,7 +464,6 @@ impl GatewayAuthStore {
         if user_trimmed.is_empty() {
             return None;
         }
-        // Fail-closed active user verification (F01 parity with `server.mjs` `requireAuthAsync`).
         let user_row = match self.load_panel_user_from_pg(user_trimmed).await {
             Ok(row) => row,
             Err(err) => {

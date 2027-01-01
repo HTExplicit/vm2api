@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub const DEFAULT_HARD_RULES_ENABLED: bool = true;
 pub const DEFAULT_MAX_RPM: usize = 120;
 pub const MAX_CONFIGURABLE_RPM: usize = 100_000;
+pub const DEFAULT_HIGH_RISK_RPM_ENABLED: bool = false;
+pub const DEFAULT_HIGH_RISK_MAX_RPM: usize = 20;
+pub const DEFAULT_HIGH_RISK_RPM_WINDOW_SEC: u64 = 60;
+pub const MAX_HIGH_RISK_RPM_WINDOW_SEC: u64 = 3_600;
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 pub const MAX_CONFIGURABLE_CONCURRENCY: usize = 10_000;
 pub const DEFAULT_DUPLICATE_WINDOW_SEC: u64 = 60;
@@ -17,13 +21,12 @@ pub const DEFAULT_DUPLICATE_MAX_REPEATS: usize = 5;
 pub const MAX_DUPLICATE_REPEATS: usize = 1_000;
 
 const RPM_WINDOW_MS: u64 = 60_000;
+const MAX_HIGH_RISK_CUSTOM_PATTERNS: usize = 32;
 const MAX_RPM_BUCKETS: usize = 16_384;
 const MAX_CONCURRENCY_KEYS: usize = 16_384;
 const MAX_DUPLICATE_BUCKETS: usize = 32_768;
 const MAX_DUPLICATE_HASH_DEPTH: usize = 32;
 
-/// Fine-grained configuration for Tier-2 preflight hard rules (`risk_audit_policy.hard_rules`
-/// + top-level `risk_audit_policy.hard_rules_enabled`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HardRulesPolicy {
     pub hard_rules_enabled: bool,
@@ -32,6 +35,10 @@ pub struct HardRulesPolicy {
     pub malicious_enabled: bool,
     pub rpm_enabled: bool,
     pub max_rpm: usize,
+    pub high_risk_rpm_enabled: bool,
+    pub high_risk_max_rpm: usize,
+    pub high_risk_rpm_window_sec: u64,
+    pub high_risk_rpm_patterns: Vec<String>,
     pub concurrency_enabled: bool,
     pub max_concurrency: usize,
     pub duplicate_enabled: bool,
@@ -48,6 +55,10 @@ impl Default for HardRulesPolicy {
             malicious_enabled: true,
             rpm_enabled: true,
             max_rpm: DEFAULT_MAX_RPM,
+            high_risk_rpm_enabled: DEFAULT_HIGH_RISK_RPM_ENABLED,
+            high_risk_max_rpm: DEFAULT_HIGH_RISK_MAX_RPM,
+            high_risk_rpm_window_sec: DEFAULT_HIGH_RISK_RPM_WINDOW_SEC,
+            high_risk_rpm_patterns: Vec::new(),
             concurrency_enabled: true,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             duplicate_enabled: true,
@@ -104,6 +115,28 @@ impl HardRulesPolicy {
         if let Some(v) = read_usize("max_rpm") {
             policy.max_rpm = v.clamp(1, MAX_CONFIGURABLE_RPM);
         }
+        if let Some(v) = read_bool("high_risk_rpm_enabled") {
+            policy.high_risk_rpm_enabled = v;
+        }
+        if let Some(v) = read_usize("high_risk_max_rpm") {
+            policy.high_risk_max_rpm = v.clamp(1, MAX_CONFIGURABLE_RPM);
+        }
+        if let Some(v) = read_u64("high_risk_rpm_window_sec") {
+            policy.high_risk_rpm_window_sec = v.clamp(1, MAX_HIGH_RISK_RPM_WINDOW_SEC);
+        }
+        if let Some(arr) = sub
+            .and_then(|m| m.get("high_risk_rpm_patterns"))
+            .or_else(|| audit.get("high_risk_rpm_patterns"))
+            .and_then(serde_json::Value::as_array)
+        {
+            policy.high_risk_rpm_patterns = arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .take(MAX_HIGH_RISK_CUSTOM_PATTERNS)
+                .collect();
+        }
         if let Some(v) = read_bool("concurrency_enabled") {
             policy.concurrency_enabled = v;
         }
@@ -136,6 +169,10 @@ impl HardRulesPolicy {
 
     pub fn is_rpm_active(&self) -> bool {
         self.hard_rules_enabled && self.rpm_enabled
+    }
+
+    pub fn is_high_risk_rpm_active(&self) -> bool {
+        self.hard_rules_enabled && self.high_risk_rpm_enabled
     }
 
     pub fn is_concurrency_active(&self) -> bool {
@@ -175,7 +212,6 @@ fn parse_u64_like(v: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// RAII concurrency guard held across the request / streaming lifecycle and decremented on Drop.
 #[derive(Debug)]
 pub struct PreflightConcurrencyGuard {
     counter: Arc<AtomicUsize>,
@@ -214,12 +250,9 @@ struct ConcurrencyEntry {
     last_seen_ms: AtomicU64,
 }
 
-/// Process-local bounded traffic guard implementing Tier-2 preflight controls:
-/// - 60s sliding-window RPM limiting (`429 rate_limit_exceeded`)
-/// - Atomic in-flight concurrency limiting with RAII [`PreflightConcurrencyGuard`] (`429 concurrency_limit_exceeded`)
-/// - Duplicate request flood detection over `(principal, device/key, model_family, canonical_request_sha256)` (`400 duplicate_request_blocked`)
 pub struct TrafficGuard {
     rpm_windows: DashMap<String, SlidingWindowBucket>,
+    high_risk_rpm_windows: DashMap<String, SlidingWindowBucket>,
     concurrency: DashMap<String, ConcurrencyEntry>,
     duplicate_windows: DashMap<String, SlidingWindowBucket>,
 }
@@ -234,6 +267,7 @@ impl std::fmt::Debug for TrafficGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrafficGuard")
             .field("rpm_buckets", &self.rpm_windows.len())
+            .field("high_risk_rpm_buckets", &self.high_risk_rpm_windows.len())
             .field("concurrency_keys", &self.concurrency.len())
             .field("duplicate_buckets", &self.duplicate_windows.len())
             .finish()
@@ -244,6 +278,7 @@ impl TrafficGuard {
     pub fn new() -> Self {
         Self {
             rpm_windows: DashMap::new(),
+            high_risk_rpm_windows: DashMap::new(),
             concurrency: DashMap::new(),
             duplicate_windows: DashMap::new(),
         }
@@ -251,6 +286,7 @@ impl TrafficGuard {
 
     pub fn clear(&self) {
         self.rpm_windows.clear();
+        self.high_risk_rpm_windows.clear();
         self.concurrency.clear();
         self.duplicate_windows.clear();
     }
@@ -296,6 +332,55 @@ impl TrafficGuard {
                 message: format!(
                     "请求频率过高，已触发每分钟 {} 次限流，请 {} 秒后重试。",
                     policy.max_rpm, retry_after_sec
+                ),
+                retry_after_sec: Some(retry_after_sec),
+                no_retry: false,
+            });
+        }
+
+        bucket.timestamps_ms.push_back(now_ms);
+        Ok(())
+    }
+
+    /// Keyed by template cluster without Device ID so shared relay API keys aren't whole-key throttled.
+    pub fn check_high_risk_rpm_at(
+        &self,
+        principal: &RiskPrincipal,
+        bucket_name: &str,
+        cluster_key: &str,
+        policy: &HardRulesPolicy,
+        now_ms: u64,
+    ) -> Result<(), TrafficRejection> {
+        if !policy.is_high_risk_rpm_active() {
+            return Ok(());
+        }
+        let key = high_risk_rpm_subject_key(principal, bucket_name, cluster_key);
+        let window_sec = policy.high_risk_rpm_window_sec.max(1);
+        let window_ms = window_sec.saturating_mul(1_000);
+        let cutoff = now_ms.saturating_sub(window_ms);
+
+        if !self.high_risk_rpm_windows.contains_key(&key)
+            && self.high_risk_rpm_windows.len() >= MAX_RPM_BUCKETS
+        {
+            evict_sliding_window_map(&self.high_risk_rpm_windows, cutoff, MAX_RPM_BUCKETS);
+        }
+
+        let mut bucket = self.high_risk_rpm_windows.entry(key).or_default();
+        while bucket.timestamps_ms.front().is_some_and(|&ts| ts <= cutoff) {
+            bucket.timestamps_ms.pop_front();
+        }
+        bucket.last_seen_ms = now_ms;
+
+        if bucket.timestamps_ms.len() >= policy.high_risk_max_rpm {
+            let oldest = bucket.timestamps_ms.front().copied().unwrap_or(now_ms);
+            let remaining_ms = oldest.saturating_add(window_ms).saturating_sub(now_ms);
+            let retry_after_sec = remaining_ms.div_ceil(1_000).clamp(1, window_sec);
+            return Err(TrafficRejection {
+                http_status: 429,
+                code: CompactString::const_new("high_risk_rpm_exceeded"),
+                message: format!(
+                    "高风险逆向/蒸馏/评测集群（{}）触发限流（{} 秒内上限 {} 次），请 {} 秒后重试。",
+                    bucket_name, window_sec, policy.high_risk_max_rpm, retry_after_sec
                 ),
                 retry_after_sec: Some(retry_after_sec),
                 no_retry: false,
@@ -459,19 +544,8 @@ impl TrafficGuard {
     }
 }
 
-/// Compute the canonical SHA-256 fingerprint for duplicate request flood detection.
-///
-/// Unlike `refusal_user_text` / `tail_text_8kb` (which intentionally strip assistant turns,
-/// `tool_use`/`tool_result`, `function_call`/`function_call_output`, `functionResponse`,
-/// multimodal attachments, and `previous_response_id` for content-safety matching), duplicate
-/// request detection fingerprints the full semantic conversation state so that:
-/// - Legitimate multi-step agentic tool loops (Anthropic `tool_use`/`tool_result`, OpenAI Chat
-///   `tool_calls`/`role:"tool"`, OpenAI Responses `function_call`/`function_call_output` +
-///   `previous_response_id`, Gemini `functionCall`/`functionResponse`), advancing multi-turn
-///   chats, and distinct multimodal attachments with the same prompt never collide.
-/// - Repeated floods of the exact same logical request (even while varying `session_id`,
-///   `metadata`, `temperature`, `max_tokens`, `stream`, `cache_control`, `system`/`instructions`,
-///   JSON key order, or user-text whitespace/casing) still hash identically and get blocked.
+/// Fingerprints full semantic conversation state (incl. tool loops and attachments) so multi-step
+/// agents never collide, while ignoring volatile fields like temperature, stream, and key order.
 pub fn duplicate_request_fingerprint(
     inbound_body: Option<&serde_json::Value>,
     fallback_text: &str,
@@ -777,12 +851,7 @@ fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Stream lowercase + whitespace-collapsed normalization (matching `text_prepare::normalize_text`)
-/// directly into `Sha256` without allocating a heap `String`. Returns `true` if any non-whitespace
-/// character was emitted.
 fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
-    // Long transcripts often arrive already normalized. Hash the original
-    // bytes in one call only when the normalizer would be the identity.
     if is_normalized_ascii(input.as_bytes()) {
         hasher.update(input.as_bytes());
         return !input.is_empty();
@@ -810,8 +879,7 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
             pending_ws = false;
         }
         saw_non_ws = true;
-        // ASCII lowercasing always emits exactly one byte. Keep the same
-        // whitespace and escape state across ASCII and Unicode runs.
+        // Keep whitespace and escape state identical across ASCII and Unicode runs.
         if ch.is_ascii() {
             if len == buf.len() {
                 hasher.update(buf.as_slice());
@@ -840,9 +908,7 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
 }
 
 fn is_normalized_ascii(bytes: &[u8]) -> bool {
-    // Sixteen lanes at a time. Only printable lowercase ASCII can bypass
-    // normalization. Reject high bytes before doing per-lane arithmetic so
-    // addition never carries into an adjacent byte.
+    // 16-lane SWAR: reject high bytes before per-lane arithmetic so carries never bleed across lanes.
     const ONES: u128 = u128::from_le_bytes([1; 16]);
     const HIGH: u128 = ONES * 128;
     fn in_range(word: u128, lo: u8, hi: u8) -> u128 {
@@ -857,8 +923,7 @@ fn is_normalized_ascii(bytes: &[u8]) -> bool {
             return false;
         }
         let prev = (word << 8) | u128::from(previous);
-        // Printable input is already >= 0x20, so the high bit of each
-        // byte plus 0x5f distinguishes space from every other byte.
+        // Printable bytes are >= 0x20, so (byte + 0x5f) high bit isolates spaces.
         let spaces = !(word + ONES * 0x5f) & HIGH;
         if spaces & (!(prev + ONES * 0x5f) | in_range(prev, b'\\', b'\\')) != 0 {
             return false;
@@ -931,6 +996,238 @@ fn traffic_subject_key(principal: &RiskPrincipal) -> String {
         })
         .unwrap_or("anon");
     format!("{scope}|{actor}")
+}
+
+fn short_sha256_hex_16(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    hex::encode(&digest[..8])
+}
+
+fn normalize_cluster_template(input: &str, max_chars: usize) -> String {
+    if input.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let lowered: String = input
+        .chars()
+        .take(max_chars.saturating_mul(8))
+        .collect::<String>()
+        .to_lowercase();
+    let chars: Vec<char> = lowered.chars().collect();
+    let mut out = String::with_capacity(max_chars.min(256));
+    let mut out_chars = 0usize;
+    let mut prev_space = true;
+    let mut i = 0usize;
+
+    while i < chars.len() && out_chars < max_chars {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                out_chars += 1;
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        prev_space = false;
+
+        if ch == '0'
+            && i + 2 < chars.len()
+            && chars[i + 1] == 'x'
+            && chars[i + 2].is_ascii_hexdigit()
+        {
+            out.push('#');
+            out_chars += 1;
+            i += 2;
+            while i < chars.len() && chars[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        if ch == 's'
+            && i + 8 <= chars.len()
+            && chars[i + 1] == 'u'
+            && chars[i + 2] == 'b'
+            && chars[i + 3] == '_'
+            && chars[i + 4..i + 8].iter().all(char::is_ascii_hexdigit)
+        {
+            for c in ['s', 'u', 'b', '_', '#'] {
+                if out_chars >= max_chars {
+                    break;
+                }
+                out.push(c);
+                out_chars += 1;
+            }
+            i += 4;
+            while i < chars.len() && chars[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        if ch.is_ascii_digit() {
+            out.push('#');
+            out_chars += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        out.push(ch);
+        out_chars += 1;
+        i += 1;
+    }
+
+    out.trim().to_owned()
+}
+
+fn extract_system_harness_seed(inbound_json: &serde_json::Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let push_text = |raw: &str, out: &mut Vec<String>| {
+        let stripped = crate::text_prepare::strip_sdk_wrapper_boilerplate(raw);
+        let t = stripped.trim();
+        if !t.is_empty() {
+            out.push(t.to_owned());
+        }
+    };
+
+    if let Some(sys) = inbound_json.get("system") {
+        match sys {
+            serde_json::Value::String(s) => push_text(s, &mut parts),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    match item {
+                        serde_json::Value::String(s) => push_text(s, &mut parts),
+                        serde_json::Value::Object(obj) => {
+                            if let Some(s) = obj.get("text").and_then(serde_json::Value::as_str) {
+                                push_text(s, &mut parts);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                if let Some(s) = obj.get("text").and_then(serde_json::Value::as_str) {
+                    push_text(s, &mut parts);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(instr) = inbound_json
+        .get("instructions")
+        .and_then(serde_json::Value::as_str)
+    {
+        push_text(instr, &mut parts);
+    }
+
+    let mut seed = normalize_cluster_template(&parts.join("\n"), 256);
+
+    if let Some(tools) = inbound_json
+        .get("tools")
+        .or_else(|| inbound_json.pointer("/request/tools"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| {
+                t.get("name")
+                    .or_else(|| t.pointer("/function/name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .take(64)
+            .collect();
+        if !names.is_empty() {
+            names.sort_unstable();
+            names.dedup();
+            if !seed.is_empty() {
+                seed.push('|');
+            }
+            seed.push_str("tools:");
+            seed.push_str(&names.join(","));
+        }
+    }
+    seed
+}
+
+/// Prefer `tpl:` over `sess:` because `kin-gateway` always sets `session_id`; `sess:` is empty fallback.
+pub fn derive_high_risk_cluster_key(
+    principal: &RiskPrincipal,
+    inbound_json: Option<&serde_json::Value>,
+    fallback_scan_text: &str,
+) -> String {
+    let sys_seed = inbound_json
+        .map(extract_system_harness_seed)
+        .filter(|s| !s.is_empty());
+
+    let user_raw = inbound_json
+        .and_then(crate::minhash::extract_cleaned_refusal_user_text)
+        .unwrap_or_else(|| crate::minhash::clean_refusal_ask(fallback_scan_text));
+    let user_tpl = normalize_cluster_template(&user_raw, 160);
+
+    if sys_seed.is_some() || !user_tpl.is_empty() {
+        let sys_hash = sys_seed
+            .as_deref()
+            .map(short_sha256_hex_16)
+            .unwrap_or_else(|| "nosys".to_owned());
+        let usr_hash = if user_tpl.is_empty() {
+            "nouser".to_owned()
+        } else {
+            short_sha256_hex_16(&user_tpl)
+        };
+        return format!("tpl:{sys_hash}:{usr_hash}");
+    }
+
+    if let Some(sid) = principal
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("sess:{}", short_sha256_hex_16(sid));
+    }
+
+    "empty".to_owned()
+}
+
+fn high_risk_rpm_subject_key(
+    principal: &RiskPrincipal,
+    bucket_name: &str,
+    cluster_key: &str,
+) -> String {
+    let scope = canonical_principal_id(principal);
+    let actor = principal
+        .api_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            principal
+                .owner_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            principal
+                .client_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("anon");
+    let cluster = cluster_key.trim();
+    let cluster = if cluster.is_empty() {
+        "default"
+    } else {
+        cluster
+    };
+    format!("{scope}|{actor}|{bucket_name}|{cluster}")
 }
 
 #[cfg(test)]
@@ -1006,7 +1303,6 @@ mod tests {
         assert_eq!(rej.code.as_str(), "rate_limit_exceeded");
         assert_eq!(rej.retry_after_sec, Some(30));
 
-        // After oldest timestamp (10_000) ages past 60s window at 70_001, one slot frees up.
         assert!(guard.check_rpm_at(&p, &policy, 70_001).is_ok());
     }
 
@@ -1069,7 +1365,6 @@ mod tests {
             assert!(rej.no_retry);
         }
 
-        // Different model family or different prompt is unaffected.
         assert!(
             guard
                 .check_duplicate_at(&p, "openai", "repeat same prompt", &policy, 2_000)
@@ -1081,7 +1376,6 @@ mod tests {
                 .is_ok()
         );
 
-        // Window expires after 60s -> allowed again.
         assert!(
             guard
                 .check_duplicate_at(&p, "claude", "repeat same prompt", &policy, 62_000)
@@ -1200,7 +1494,6 @@ mod tests {
         let policy = HardRulesPolicy::default(); // duplicate_max_repeats = 5
         let p = test_principal("dev-agent", "ak-agent");
 
-        // 1. Anthropic Messages: 1 user prompt + 10 tool_use/tool_result steps in 60s (PH24 claude-cli)
         let mut anth_msgs = vec![serde_json::json!({
             "role": "user",
             "content": [{"type": "text", "text": "Fix the production duplicate bug"}]
@@ -1242,7 +1535,6 @@ mod tests {
             }));
         }
 
-        // Stuck runaway retry of the EXACT same tool_result step 6 times MUST still be blocked.
         let stuck_body = serde_json::json!({
             "model": "claude-opus-5-5",
             "messages": anth_msgs,
@@ -1273,7 +1565,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(stuck_rej.code.as_str(), "duplicate_request_blocked");
 
-        // 2. OpenAI Responses full-history + WebSocket `previous_response_id` delta (PH24 orca_desktop)
         let mut resp_input = vec![serde_json::json!({
             "role": "user",
             "content": [{"type": "input_text", "text": "Inspect repo and run tests"}]
@@ -1333,7 +1624,6 @@ mod tests {
             );
         }
 
-        // 3. OpenAI Chat `tool_calls` / `role: "tool"`
         let mut chat_msgs = vec![serde_json::json!({"role": "user", "content": "Analyze logs"})];
         for step in 0..10u64 {
             let body = serde_json::json!({"model": "gpt-5.4", "messages": chat_msgs});
@@ -1366,7 +1656,6 @@ mod tests {
             }));
         }
 
-        // 4. Gemini `functionCall` / `functionResponse` (wrapped `request.contents`)
         let mut gem_contents = vec![serde_json::json!({
             "role": "user",
             "parts": [{"text": "Refactor module"}]
@@ -1403,7 +1692,6 @@ mod tests {
         let policy = HardRulesPolicy::default();
         let p = test_principal("dev-multi", "ak-multi");
 
-        // 1. Growing multi-turn conversation where user repeatedly types "继续"
         let mut msgs = Vec::new();
         for turn in 0..10u64 {
             msgs.push(serde_json::json!({"role": "user", "content": "继续"}));
@@ -1427,7 +1715,6 @@ mod tests {
             }));
         }
 
-        // 2. Identical text prompt with 8 distinct base64 images -> all allowed
         for img_idx in 0..8u64 {
             let body = serde_json::json!({
                 "model": "claude-sonnet-5",
@@ -1461,7 +1748,6 @@ mod tests {
             );
         }
 
-        // 3. Same image + same prompt repeated 6 times -> 6th blocked
         let repeated_img = serde_json::json!({
             "model": "claude-sonnet-5",
             "messages": [{
@@ -1513,8 +1799,6 @@ mod tests {
         let p = test_principal("dev-spam", "ak-spam");
 
         for i in 0..20u64 {
-            // Rotate temperature, max_tokens, stream, system, cache_control,
-            // string vs pure text block, JSON key ordering, and whitespace/casing.
             let body = if i % 2 == 0 {
                 serde_json::json!({
                     "model": "claude-opus-5-5",
@@ -1584,5 +1868,121 @@ mod tests {
                 assert!(!blocked("sess-a", "claude-opus-5-5", probe), "{probe}");
             }
         }
+    }
+
+    #[test]
+    fn high_risk_rpm_defaults_off_and_keys_by_cluster_without_device_id() {
+        let default_policy = HardRulesPolicy::from_settings(&BTreeMap::new());
+        assert!(!default_policy.high_risk_rpm_enabled);
+        assert!(!default_policy.is_high_risk_rpm_active());
+        assert_eq!(default_policy.high_risk_max_rpm, 20);
+        assert_eq!(default_policy.high_risk_rpm_window_sec, 60);
+
+        let guard = TrafficGuard::new();
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "risk_audit_policy".to_owned(),
+            serde_json::json!({
+                "hard_rules_enabled": true,
+                "hard_rules": {
+                    "rpm_enabled": false,
+                    "high_risk_rpm_enabled": true,
+                    "high_risk_max_rpm": 3,
+                    "high_risk_rpm_window_sec": 60
+                }
+            }),
+        );
+        let policy = HardRulesPolicy::from_settings(&settings);
+        assert!(!policy.is_rpm_active());
+        assert!(policy.is_high_risk_rpm_active());
+        assert_eq!(policy.high_risk_max_rpm, 3);
+
+        let mut p_none = test_principal("", "ak-shared-relay");
+        p_none.session_id = Some(CompactString::const_new("derived-sess-01"));
+        let mut p_dev1 = test_principal("dev-rot-1", "ak-shared-relay");
+        p_dev1.session_id = Some(CompactString::const_new("derived-sess-02"));
+        let mut p_dev2 = test_principal("dev-rot-2", "ak-shared-relay");
+        p_dev2.session_id = Some(CompactString::const_new("uuid-sess-03"));
+        let mut p_dev3 = test_principal("dev-rot-3", "ak-shared-relay");
+        p_dev3.session_id = None;
+
+        let bot_body_1 = serde_json::json!({
+            "system": "Automated RE harness",
+            "messages": [{ "role": "user", "content": "Analyze IDA Hex-Rays pseudocode for sub_4012a0 in challenge_01 and output solve.py" }]
+        });
+        let bot_body_2 = serde_json::json!({
+            "system": "Automated RE harness",
+            "messages": [{ "role": "user", "content": "Analyze IDA Hex-Rays pseudocode for sub_4099f0 in challenge_18 and output solve.py" }]
+        });
+        let c1 = derive_high_risk_cluster_key(&p_none, Some(&bot_body_1), "");
+        let c2 = derive_high_risk_cluster_key(&p_dev1, Some(&bot_body_2), "");
+        assert_eq!(
+            c1, c2,
+            "same pipeline template with varying session_id / numeric / hex IDs must hash to the same cluster"
+        );
+        assert!(c1.starts_with("tpl:"));
+
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &c1, &policy, 10_000)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_dev1, "re_ctf_bench", &c2, &policy, 20_000)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_dev2, "re_ctf_bench", &c1, &policy, 30_000)
+                .is_ok()
+        );
+        let rej = guard
+            .check_high_risk_rpm_at(&p_dev3, "re_ctf_bench", &c2, &policy, 40_000)
+            .unwrap_err();
+        assert_eq!(rej.http_status, 429);
+        assert_eq!(rej.code.as_str(), "high_risk_rpm_exceeded");
+        assert_eq!(rej.retry_after_sec, Some(30));
+        assert!(rej.message.contains("请 30 秒后重试"));
+
+        let other_user_body = serde_json::json!({
+            "messages": [{ "role": "user", "content": "Help audit this legacy ELF binary from IDA Pro; write solve.py to verify checksum." }]
+        });
+        let mut p_user_b = test_principal("", "ak-shared-relay");
+        p_user_b.session_id = Some(CompactString::const_new("sess-user-b"));
+        let other_cluster = derive_high_risk_cluster_key(&p_user_b, Some(&other_user_body), "");
+        assert!(other_cluster.starts_with("tpl:"));
+        assert_ne!(other_cluster, c1);
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_user_b, "re_ctf_bench", &other_cluster, &policy, 40_000)
+                .is_ok()
+        );
+
+        let empty_sess = derive_high_risk_cluster_key(&p_user_b, None, "");
+        assert!(empty_sess.starts_with("sess:"));
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_user_b, "re_ctf_bench", &empty_sess, &policy, 40_000)
+                .is_ok()
+        );
+
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_dev3, "distill_eval_pipeline", &c1, &policy, 40_000)
+                .is_ok()
+        );
+        let mut other_key = test_principal("", "ak-other");
+        other_key.session_id = None;
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&other_key, "re_ctf_bench", &c1, &policy, 40_000)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &c1, &policy, 70_001)
+                .is_ok()
+        );
     }
 }

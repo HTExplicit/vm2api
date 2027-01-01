@@ -1,6 +1,3 @@
-//! `CodexUdsClient` — Persistent HTTP/1.1 Unix Domain Socket (and optional HTTP mock bridge)
-//! client for `kin-codex-kernel` (`/internal/v1/codex/responses`, `/files`, `/realtime/calls`).
-
 use crate::api_direct::{ApiDirectBodyStream, ApiDirectClient, UpstreamTlsMode};
 use crate::cluster_direct::{
     ClusterDirectDialer, DirectSlotDialOutcome, GATE_DIAL_TIMEOUT_MS, GateDialError, GateSocketKind,
@@ -19,7 +16,7 @@ use gateway_platform::codex_oauth::{
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, GatewayCache, VmRuntimeRecord};
 use http::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, SEC_WEBSOCKET_KEY,
-    SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+    SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, TE, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -56,6 +53,7 @@ impl CodexRoute {
         }
     }
 }
+const HEADER_KIN_STREAM_ERROR: &str = "x-kin-stream-error";
 
 pub struct CodexUpstreamResponse {
     pub status: StatusCode,
@@ -108,13 +106,18 @@ impl CodexBodyStream {
                         }
                     };
                     match next {
-                        Some(Ok(frame)) => {
-                            if let Ok(data) = frame.into_data() {
-                                if !data.is_empty() {
-                                    return Some(Ok(data));
+                        Some(Ok(frame)) => match frame.into_data() {
+                            Ok(data) if data.is_empty() => {}
+                            Ok(data) => return Some(Ok(data)),
+                            Err(frame) => {
+                                if let Some(err) =
+                                    frame.trailers_ref().and_then(kernel_stream_error)
+                                {
+                                    *finished = true;
+                                    return Some(Err(err));
                                 }
                             }
-                        }
+                        },
                         Some(Err(err)) => {
                             *finished = true;
                             return Some(Err(UpstreamStreamError::new(
@@ -163,28 +166,20 @@ pub const CODEX_CAP_FILES_UPLOAD: &str = "files_upload";
 pub const CODEX_CAP_REALTIME_CALLS: &str = "realtime_calls";
 pub const CODEX_CAP_VIDEO_FILES: &str = "video_files_v1";
 pub const CODEX_CAP_VIDEO_MCP: &str = "video_mcp_v1";
-/// Covers both `sound_mcp` and `sound_create`.
 pub const CODEX_CAP_SOUND_MCP: &str = "sound_mcp_v1";
 pub const CODEX_KERNEL_REALTIME_CALLS_PATH: &str = "/internal/v1/codex/realtime/calls";
 pub const CODEX_KERNEL_INTERRUPT_PATH: &str = "/internal/v1/interrupt";
 pub const CODEX_KERNEL_CANCEL_PATH: &str = "/internal/v1/cancel";
 pub const HEADER_KIN_REALTIME_CALL_ID: &str = "x-kin-realtime-call-id";
 
-/// Outcome of a graceful turn interrupt (`POST /internal/v1/interrupt`) sent to `kin-codex-kernel`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodexInterruptOutcome {
-    /// Kernel accepted and forwarded `response.interrupt` upstream (`204 No Content`).
     Accepted,
-    /// Turn was not interruptible, mismatched, or already finished (`409 Conflict`).
     Conflict,
-    /// Legacy kernel does not expose `/internal/v1/interrupt` (`404`/`405`/`501`).
     Unsupported,
-    /// Transport error, timeout, or unexpected HTTP status.
     Failed,
 }
 
-/// Structured error returned by Codex kernel feature endpoints (`/files`, `/realtime/*`)
-/// so callers map capability gaps cleanly to 501 and unreachable kernels to 503.
 #[derive(Debug, thiserror::Error)]
 pub enum CodexKernelFeatureError {
     #[error("codex kernel does not advertise capability '{capability}': {detail}")]
@@ -200,7 +195,6 @@ pub enum CodexKernelFeatureError {
     Transport(#[from] GatewayError),
 }
 
-/// Validates a Codex account reference before interpolating it into `/internal/v1/accounts/{ref}/...`.
 pub fn is_valid_codex_account_ref(account_ref: &str) -> bool {
     !account_ref.is_empty()
         && account_ref.len() <= 64
@@ -211,7 +205,6 @@ pub fn is_valid_codex_account_ref(account_ref: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Validates a Realtime `call_id` (matching `kin-codex-kernel` `valid_call_id`).
 pub fn is_valid_realtime_call_id(call_id: &str) -> bool {
     !call_id.is_empty()
         && call_id.len() <= 128
@@ -234,7 +227,6 @@ fn is_realtime_call_id_segment(segment: &str) -> bool {
         })
 }
 
-/// Parses `call_id` (`rtc_*` or UUID) from a Realtime `Location` header.
 pub fn parse_realtime_call_id_from_location(location: &str) -> Option<String> {
     location
         .trim()
@@ -245,7 +237,6 @@ pub fn parse_realtime_call_id_from_location(location: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Normalizes an OpenAI / Codex file ID by trimming whitespace and stripping `sediment://`.
 pub fn normalize_codex_file_id(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     let id = if gateway_ir::is_sediment_uri_str(trimmed) {
@@ -259,8 +250,7 @@ pub fn normalize_codex_file_id(raw: &str) -> Option<&str> {
     Some(id)
 }
 
-/// Collects every `file_id`, `file_ids` and `sediment://` reference below `value`, wherever it
-/// is nested, so a new content shape cannot slip past the ownership check.
+/// Walk recursively for `file_id`/`file_ids`/`sediment://` so new content shapes cannot bypass ownership checks.
 fn collect_file_ids(
     key: &str,
     value: &serde_json::Value,
@@ -269,7 +259,7 @@ fn collect_file_ids(
 ) {
     match value {
         serde_json::Value::String(raw) if scope.references_file(key, raw) => {
-            // An ID that cannot be normalized is kept: it is unknown, not absent.
+            // Keep unnormalizable IDs as unknown rather than dropping them.
             let id = normalize_codex_file_id(raw).unwrap_or(raw.trim());
             if !out.iter().any(|seen| seen == id) {
                 out.push(id.to_owned());
@@ -308,12 +298,10 @@ fn body_file_ids(body: &serde_json::Map<String, serde_json::Value>) -> Vec<Strin
     out
 }
 
-/// Files referenced by a Responses, Chat, Messages or account operation body.
 pub fn extract_referenced_file_ids(body: &serde_json::Value) -> Vec<String> {
     body.as_object().map(body_file_ids).unwrap_or_default()
 }
 
-/// Files referenced by the Responses body about to be sent to a Codex account.
 pub(crate) fn outbound_file_ids(payload: &CodexOAuthPayload) -> Vec<String> {
     if let Some(raw) = &payload.raw_passthrough {
         return body_file_ids(raw);
@@ -325,53 +313,41 @@ pub(crate) fn outbound_file_ids(payload: &CodexOAuthPayload) -> Vec<String> {
     out
 }
 
-/// Ownership record for a Codex uploaded `file_id`, enforcing same-tenant access and
-/// same-account scheduling stickiness.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodexFileOwnership {
     pub api_key_id: CompactString,
     pub node_key: NodeKey,
     pub node_id: CompactString,
     pub account_ref: CompactString,
-    /// Upstream ChatGPT account, so a slot re-bound to another login cannot reuse the file.
     pub account_id: Option<CompactString>,
     pub env_generation: u64,
-    /// Kernel login binding at upload time, without which the file is unusable. Unlike
-    /// `env_generation` it only changes when the slot switches accounts, and the kernel sees
-    /// that before the fleet snapshot does.
+    /// Kernel login binding at upload time; changes only on account swap (seen by kernel before fleet snapshot).
     pub binding_generation: Option<u64>,
-    /// Present only for files created through the direct video and Sound upload route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<CodexVideoFile>,
-    /// Present only when the record stands for a Sound task instead of a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound_task: Option<CodexSoundTask>,
 }
 
-/// Which tools a directly uploaded file is for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexMediaKind {
-    /// Also every record written before Sound existed.
     #[default]
     Video,
     Sound,
 }
 
-/// Direct upload state. The signed URLs and the file itself are never stored.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodexVideoFile {
     #[serde(default)]
     pub kind: CodexMediaKind,
     pub model: CompactString,
-    /// SHA-256 of the confirmed `download_url`; `None` until the upload is confirmed.
     pub download_hash: Option<String>,
 }
 
-/// A generate or extend task the key may poll or retry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodexSoundTask {
-    /// The key has paid for this task, so a retry that returns it again is free.
+    /// Key already paid for this task, so a retry returning it is free.
     pub charged: bool,
 }
 
@@ -391,15 +367,10 @@ struct StoredFileOwnership {
 const DEFAULT_FILE_OWNERSHIP_TTL: Duration = Duration::from_secs(24 * 3600);
 const DEFAULT_FILE_OWNERSHIP_MAX_ENTRIES: usize = 16_384;
 
-/// The shared ownership store cannot answer. Callers must reject the request: guessing would
-/// either leak another tenant's file or send it to an account that does not hold it.
+/// Ownership store unavailable; callers must fail closed rather than risk cross-tenant file leaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodexFileRegistryUnavailable;
 
-/// TTL registry mapping `file_id -> (api_key_id, node_key/account_ref)`.
-///
-/// Uses state Redis when it is configured, so records survive a restart and are shared by all
-/// gateway instances. Without Redis it falls back to a bounded in-memory table.
 pub struct CodexFileOwnershipRegistry {
     ttl: Duration,
     max_entries: usize,
@@ -437,7 +408,6 @@ impl CodexFileOwnershipRegistry {
             .filter(|cache| cache.is_state_redis_configured())
     }
 
-    /// Insert or replace a record and restart its TTL.
     pub async fn record(
         &self,
         file_id: &str,
@@ -475,7 +445,6 @@ impl CodexFileOwnershipRegistry {
         Ok(())
     }
 
-    /// Resolve a record for the calling key. A hit by its owner restarts the TTL.
     pub async fn lookup_checked(
         &self,
         file_id: &str,
@@ -523,10 +492,7 @@ impl CodexFileOwnershipRegistry {
         Ok(CodexFileLookupResult::Owned(entry.record.clone()))
     }
 
-    /// Finds the account holding all `file_ids`, or the reason they cannot be used together.
-    ///
-    /// Several keys share an upstream account, so an unknown ID may be another key's file whose
-    /// record was lost. Only pass `allow_unknown` while the request may still go elsewhere.
+    /// Multiple keys share an account; pass `allow_unknown` only while the request may still route elsewhere.
     pub async fn resolve_owner(
         &self,
         file_ids: &[String],
@@ -579,7 +545,6 @@ impl CodexFileOwnershipRegistry {
     }
 }
 
-/// Ownership and routing binding for an active Codex Realtime `call_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexRealtimeCallBinding {
     pub grant: scheduler_proto::CodexGrant,
@@ -605,12 +570,9 @@ struct StoredRealtimeCall {
     expires_at: Instant,
 }
 
-/// Matches `kin-codex-kernel` `CALL_TTL` (1 hour).
 pub const DEFAULT_REALTIME_CALL_TTL: Duration = Duration::from_secs(3600);
 const DEFAULT_REALTIME_CALL_MAX_ENTRIES: usize = 4_096;
 
-/// Bounded 1-hour TTL in-memory registry mapping
-/// `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`.
 #[derive(Debug)]
 pub struct CodexRealtimeCallRegistry {
     ttl: Duration,
@@ -705,8 +667,7 @@ impl CodexRealtimeCallRegistry {
         CodexRealtimeLookupResult::Owned(entry.binding.clone())
     }
 
-    /// Removes the call entry only if its `registration_seq` matches, preventing a stale
-    /// hangup or sideband 404/410 from clearing a newly registered call with the same ID.
+    /// Remove only if `registration_seq` matches so a stale hangup/404 cannot wipe a re-registered call.
     pub fn remove_if_seq(&self, call_id: &str, expected_seq: u64) -> bool {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if map
@@ -719,7 +680,6 @@ impl CodexRealtimeCallRegistry {
         false
     }
 
-    /// Refreshes the TTL for an active call when a sideband disconnects cleanly (reconnection support).
     pub fn touch_if_seq(&self, call_id: &str, expected_seq: u64) {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(call_id) {
@@ -741,8 +701,6 @@ impl CodexRealtimeCallRegistry {
     }
 }
 
-/// Sideband WebSocket style forwarded to `kin-codex-kernel`
-/// (`GET /internal/v1/codex/realtime/calls/{call_id}/sideband?style=...`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CodexSidebandStyle {
     #[default]
@@ -770,7 +728,6 @@ impl CodexSidebandStyle {
     }
 }
 
-/// Payload format for [`CodexUdsClient::dispatch_file_upload`].
 #[derive(Clone, Debug)]
 pub enum CodexFileUploadPayload {
     Raw {
@@ -866,9 +823,6 @@ pub fn is_codex_per_slot_mode() -> bool {
         .unwrap_or(false)
 }
 
-/// Response from an internal JSON control/admin call against `kin-codex-kernel` over UDS
-/// (used by `CodexKernelSupervisor` for `/internal/health`, `/internal/v1/describe`,
-/// `/internal/v1/accounts*`, credential push, and refresh ops).
 #[derive(Clone, Debug)]
 pub struct CodexUdsJsonResponse {
     pub status: u16,
@@ -895,8 +849,6 @@ impl CodexUdsJsonResponse {
         Self::transport_err(format!("{UDS_NOT_LISTENING_PREFIX} {msg}"))
     }
 
-    /// True only when `UnixStream::connect` failed with `ENOENT` / `ECONNREFUSED` / non-socket
-    /// file, proving no live process is listening on the socket path.
     pub fn is_not_listening(&self) -> bool {
         self.status == 0
             && self
@@ -906,8 +858,6 @@ impl CodexUdsJsonResponse {
     }
 }
 
-/// Read an internal bearer/token file (`internal.token` / `codex-shared-kernel.token`),
-/// returning the trimmed non-empty token string.
 pub fn read_codex_token_file(path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
@@ -918,9 +868,6 @@ pub fn read_codex_token_file(path: &Path) -> Option<String> {
     }
 }
 
-/// Perform a bounded JSON HTTP/1.1 request over a `kin-codex-kernel` Unix Domain Socket.
-/// Reuses the exact header contract (`x-kin-internal-token` + `x-internal-token`) and
-/// bounded body collection of `CodexUdsClient`.
 pub async fn codex_uds_json_request(
     sock_path: &Path,
     method: Method,
@@ -1097,11 +1044,22 @@ fn body_has_account_error(body: &[u8], codes: &[&str]) -> bool {
     code.is_some_and(|code| codes.contains(&code))
 }
 
+pub(crate) fn installation_id_mismatch(headers: &HeaderMap, error: &serde_json::Value) -> bool {
+    header_upstream_sent_is_zero(headers)
+        && error["code"] == "account_generation_mismatch"
+        && error["message"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("account "))
+            .and_then(|s| {
+                s.strip_suffix(": request installation_id differs from the registered account")
+            })
+            .is_some_and(|account| !account.is_empty() && !account.contains(char::is_whitespace))
+}
+
 fn body_is_account_generation_mismatch(body: &[u8]) -> bool {
     body_has_account_error(body, &["account_generation_mismatch"])
 }
 
-/// The slot now holds another login than the pinned `binding_generation`.
 pub fn body_is_account_binding_changed(body: &[u8]) -> bool {
     body_has_account_error(body, &["account_binding_changed"])
 }
@@ -1128,7 +1086,6 @@ fn stale_file_owner() -> GatewayError {
     }
 }
 
-/// Reports a slot that moved to another node mid-request like one that never was shared.
 fn slot_left_shared_kernel(capability: &'static str, err: GatewayError) -> CodexKernelFeatureError {
     if !err.is_blocked() {
         return err.into();
@@ -1150,6 +1107,32 @@ fn json_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers
+}
+
+fn responses_headers() -> HeaderMap {
+    let mut headers = json_headers();
+    headers.insert(TE, HeaderValue::from_static("trailers"));
+    headers.insert(HEADER_KIN_STREAM_ERROR, HeaderValue::from_static("v1"));
+    headers
+}
+
+/// Kernel reports mid-stream errors via trailer on a cleanly ended body; missing it looks like normal EOF.
+fn kernel_stream_error(trailers: &HeaderMap) -> Option<UpstreamStreamError> {
+    let code = trailers.get(HEADER_KIN_STREAM_ERROR)?.as_bytes();
+    if code.is_empty() {
+        return None;
+    }
+    let kind = match code {
+        b"ws_read_idle_timeout" | b"http_read_idle_timeout" => UpstreamTransportKind::IdleTimeout,
+        _ => UpstreamTransportKind::StreamReset,
+    };
+    Some(UpstreamStreamError::new(
+        kind,
+        format!(
+            "codex-kernel stream error: {}",
+            String::from_utf8_lossy(code)
+        ),
+    ))
 }
 
 struct PooledUdsSender {
@@ -1209,6 +1192,18 @@ pub(crate) fn profile(row: &serde_json::Value, model: &str) -> Option<Persistent
     })
 }
 
+#[async_trait::async_trait]
+pub trait CodexIdentitySync: Send + Sync {
+    async fn sync_identity(&self, vm_id: &str, generation: u64) -> Option<u64>;
+}
+
+fn identity_sync_pending() -> GatewayError {
+    GatewayError::from(UpstreamStreamError::new(
+        UpstreamTransportKind::Connect,
+        "shared codex kernel identity sync pending (pre-send)",
+    ))
+}
+
 pub struct CodexUdsClient {
     shared_run_dir: Option<PathBuf>,
     project_root: PathBuf,
@@ -1221,6 +1216,7 @@ pub struct CodexUdsClient {
     shared_account_gen_inflight: DashMap<PathBuf, Arc<tokio::sync::Notify>>,
     kernel_capabilities: DashMap<String, (HashSet<String>, Instant)>,
     shared_takeover: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    identity_sync: parking_lot::RwLock<Option<Arc<dyn CodexIdentitySync>>>,
     connect_timeout: Duration,
     idle_ttl: Duration,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
@@ -1344,6 +1340,7 @@ impl CodexUdsClient {
             shared_account_gen_inflight: DashMap::new(),
             kernel_capabilities: DashMap::new(),
             shared_takeover: None,
+            identity_sync: Default::default(),
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
@@ -1355,6 +1352,10 @@ impl CodexUdsClient {
         self
     }
 
+    pub fn set_identity_sync(&self, sync: Arc<dyn CodexIdentitySync>) {
+        *self.identity_sync.write() = Some(sync);
+    }
+
     pub fn with_shared_takeover_check(
         mut self,
         pending: impl Fn() -> bool + Send + Sync + 'static,
@@ -1363,8 +1364,7 @@ impl CodexUdsClient {
         self
     }
 
-    // Retry only the local connect syscall. No handshake, request bytes, or
-    // upgrade have been sent. Both HTTP and WS retain one outer connect budget.
+    // Retry only the local connect syscall before any bytes are sent.
     async fn connect_local(&self, sock_path: &Path) -> std::io::Result<UnixStream> {
         loop {
             match UnixStream::connect(sock_path).await {
@@ -1424,8 +1424,6 @@ impl CodexUdsClient {
             })
     }
 
-    /// Resolve shared ABI 2 daemon paths (`<project_root>/vms/run/codex-shared-kernel.{json,sock,token}`)
-    /// matching `sharedCodexKernelPaths` in `src/lib/transport/codex-kernel-supervisor.mjs`.
     fn resolve_shared_daemon_info(&self) -> (PathBuf, Option<Arc<str>>) {
         let run_dir = self
             .shared_run_dir
@@ -1477,8 +1475,7 @@ impl CodexUdsClient {
         (sock_path, token)
     }
 
-    /// Returns `true` when this Codex VM routes through the ABI 2 shared kernel daemon
-    /// (sole credential writer — host-side OAuth refresh MUST NOT run on this target).
+    /// True when routed via ABI2 shared daemon (sole credential writer; host-side OAuth refresh must not run).
     pub fn is_shared_target(&self, vm: &VmRuntimeRecord) -> bool {
         self.resolve_codex_target(vm).is_shared
     }
@@ -1501,7 +1498,6 @@ impl CodexUdsClient {
                 .join("codex-kernel.sock")
         };
 
-        // Remote cluster slots are dialed via TLS 1.3 direct gate (never via local shared daemon).
         if self
             .direct_dialer
             .as_ref()
@@ -1522,7 +1518,7 @@ impl CodexUdsClient {
         };
 
         if let Some(ref explicit_sock) = vm.kernel_socket {
-            // A persisted shared socket can still point at the previous color during drain.
+            // Persisted shared socket may still point at the previous color during drain.
             if allow_shared
                 && (*explicit_sock == shared_sock
                     || (self.shared_run_dir.is_some()
@@ -1611,8 +1607,7 @@ impl CodexUdsClient {
             }
         }
 
-        // Singleflight per shared daemon socket: deduplicate concurrent `/internal/v1/accounts`
-        // refreshes so bursts (>=20 RPM) issue only 1 UDS round-trip instead of N stampedes.
+        // Singleflight per daemon socket to avoid stampeding `/internal/v1/accounts` under bursts.
         let waiter = {
             use dashmap::mapref::entry::Entry;
             match self.shared_account_gen_inflight.entry(sock_key.clone()) {
@@ -1654,7 +1649,6 @@ impl CodexUdsClient {
             key: sock_key,
         };
 
-        // Re-check cache after winning singleflight slot in case a prior leader just updated it.
         if !force_refresh {
             if let Some(entry) = self.shared_account_gens.get(&cache_key) {
                 let (env_gen, binding_gen, fetched_at) = *entry.value();
@@ -1769,9 +1763,6 @@ impl CodexUdsClient {
         .await
     }
 
-    /// Graceful turn interrupt (`POST /internal/v1/interrupt`) on `kin-codex-kernel` UDS /
-    /// cluster-direct so the upstream WS turn stops generating and still delivers its terminal
-    /// frame and real usage before closing.
     pub async fn interrupt_request(
         &self,
         vm: &VmRuntimeRecord,
@@ -1824,8 +1815,6 @@ impl CodexUdsClient {
         }
     }
 
-    /// Best-effort hard cancel (`POST /internal/v1/cancel`) on `kin-codex-kernel` UDS /
-    /// cluster-direct when a graceful interrupt times out or cannot be delivered.
     pub async fn cancel_request(&self, vm: &VmRuntimeRecord, request_id: &str) {
         let req_id = request_id.trim();
         if req_id.is_empty() {
@@ -2027,9 +2016,6 @@ impl CodexUdsClient {
         Ok(())
     }
 
-    /// A file only exists on the account that received it, so its slot must still hold that login.
-    /// `binding` is what the kernel will enforce. Dedicated kernels have none: they only expose
-    /// the workspace, which two logins can share.
     fn verify_file_owner(
         &self,
         vm: &VmRuntimeRecord,
@@ -2073,8 +2059,7 @@ impl CodexUdsClient {
             .join("vms")
             .join(&vm.vm_id)
             .join("codex-credentials.json");
-        // Remote slots can keep credentials exclusively on the node. Where a local
-        // copy exists, bypass the fleet cache: its watcher can lag a credential swap.
+        // Bypass fleet cache when local credentials file exists; its watcher can lag a credential swap.
         let bytes = match tokio::fs::read(path).await {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2082,7 +2067,6 @@ impl CodexUdsClient {
         };
         let mut file: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| stale_response_owner())?;
-        // Match the dedicated kernel's first usable account and workspace precedence.
         let account = file["accounts"]
             .as_array_mut()
             .ok_or_else(stale_response_owner)?
@@ -2114,7 +2098,6 @@ impl CodexUdsClient {
         Ok(Some((id.ok_or_else(stale_response_owner)?, token)))
     }
 
-    /// Keep the actual account generation visible to the caller, including after a safe retry.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch_responses_in_place(
         &self,
@@ -2134,14 +2117,10 @@ impl CodexUdsClient {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| vm.vm_id.trim())
             .to_owned();
-        // Resolve once for this attempt, before either direct HTTP/WS or kernel dispatch.
         if let Some(identity) = resolve_codex_slot_identity(&self.project_root, &account_ref) {
             inject_codex_identity_options(prepared_envelope, &identity);
         }
 
-        // Optional direct/mock WS+HTTP bridge (e.g. `cli-replay serve` or direct Codex endpoint):
-        // uses WS-first with 800ms fast-path budget, pre-send HTTP SSE fallback, 5m cooldown, and
-        // `CancelToken` propagation.
         if let Some(mock_base) = self.resolve_http_mock_url(vm) {
             self.verify_response_owner(vm, owner, None)?;
             self.verify_file_owner(vm, file, None)?;
@@ -2213,9 +2192,9 @@ impl CodexUdsClient {
             };
         }
         let mut retried = false;
+        let mut identity_synced = false;
         loop {
-            // Never rebase a continuation onto a newly discovered generation. Verify both
-            // the live fleet workspace and ABI2 binding after the asynchronous lookup.
+            // Never rebase a continuation onto a newly discovered generation; re-verify owner & binding after async lookup.
             let payload = serde_json::to_vec(prepared_envelope)
                 .map_err(|e| GatewayError::Upstream(format!("serialize codex envelope: {e}")))?;
             let binding = prepared_envelope
@@ -2247,8 +2226,7 @@ impl CodexUdsClient {
             if dedicated.is_some() && self.dedicated_credential_workspace(vm).await? != credential {
                 return Err(stale_response_owner());
             }
-            // A gate handshake or pooled sender checkout can outlive the slot binding.
-            // Keep the original target/token and leave no await before send_request.
+            // Handshake/checkout can outlive slot binding; leave no `.await` between these checks and `send_request`.
             self.verify_response_owner(vm, owner, prepared_envelope.account.as_ref())?;
             self.verify_file_owner(vm, file, binding)?;
             let mut resp = self
@@ -2257,7 +2235,7 @@ impl CodexUdsClient {
                     &target,
                     Method::POST,
                     path,
-                    json_headers(),
+                    responses_headers(),
                     Bytes::from(payload),
                     first_byte_timeout,
                     stream_idle_timeout,
@@ -2274,8 +2252,6 @@ impl CodexUdsClient {
                 .collect_bounded(MAX_MISMATCH_BODY_BYTES)
                 .await
                 .unwrap_or_default();
-            // A kernel rejection invalidates the pinned generation even if the fleet
-            // snapshot has not yet observed the account swap.
             if owner.is_some()
                 && resp.status == StatusCode::CONFLICT
                 && body_has_account_error(
@@ -2293,11 +2269,83 @@ impl CodexUdsClient {
             }
             let mismatch = resp.status == StatusCode::CONFLICT
                 && body_is_account_generation_mismatch(&err_bytes);
+            let installation_mismatch = mismatch
+                && serde_json::from_slice::<serde_json::Value>(&err_bytes)
+                    .is_ok_and(|body| installation_id_mismatch(&resp.headers, &body["error"]));
             let unregistered = resp.status == StatusCode::NOT_FOUND
                 && body_is_shared_account_unregistered(&err_bytes);
             resp.body = CodexBodyStream::Buffered(Some(err_bytes));
             if !mismatch && !unregistered {
                 return Ok(resp);
+            }
+            if installation_mismatch {
+                if account_ref != vm.vm_id.as_str() {
+                    return Err(identity_sync_pending());
+                }
+                let current = prepared_envelope
+                    .account
+                    .as_ref()
+                    .ok_or_else(identity_sync_pending)?;
+                let mut next = lookup_account(true)
+                    .await
+                    .ok_or_else(identity_sync_pending)?;
+                if next.binding_generation != binding {
+                    return Err(if file.is_some() {
+                        stale_file_owner()
+                    } else {
+                        identity_sync_pending()
+                    });
+                }
+                if retried {
+                    let sent = prepared_envelope
+                        .options
+                        .as_ref()
+                        .and_then(|opts| opts.installation_id.as_deref());
+                    let local = resolve_codex_slot_identity(&self.project_root, &account_ref)
+                        .and_then(|id| id.device_id);
+                    if identity_synced
+                        && next == *current
+                        && sent.is_some()
+                        && local.as_deref() == sent
+                    {
+                        return Ok(resp);
+                    }
+                    return Err(identity_sync_pending());
+                }
+                if current.env_generation == next.env_generation {
+                    let sync = self
+                        .identity_sync
+                        .read()
+                        .clone()
+                        .ok_or_else(identity_sync_pending)?;
+                    let generation = tokio::time::timeout(
+                        first_byte_timeout.min(self.connect_timeout),
+                        sync.sync_identity(&account_ref, current.env_generation),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(identity_sync_pending)?;
+                    next = lookup_account(true)
+                        .await
+                        .ok_or_else(identity_sync_pending)?;
+                    if next.binding_generation != binding || next.env_generation != generation {
+                        return Err(identity_sync_pending());
+                    }
+                    identity_synced = true;
+                }
+                let identity = resolve_codex_slot_identity(&self.project_root, &account_ref)
+                    .filter(|id| id.device_id.is_some())
+                    .ok_or_else(identity_sync_pending)?;
+                identity_synced &= prepared_envelope
+                    .options
+                    .as_ref()
+                    .and_then(|opts| opts.installation_id.as_ref())
+                    == identity.device_id.as_ref();
+                inject_codex_identity_options(prepared_envelope, &identity);
+                prepared_envelope.account = Some(next);
+                retried = true;
+                continue;
             }
             if unregistered {
                 if retried {
@@ -2332,9 +2380,6 @@ impl CodexUdsClient {
         Err(shared_account_unregistered(&account_ref))
     }
 
-    /// Dispatch a Codex shared account operation (`POST /internal/v1/accounts/<ref>/ops/<op>`,
-    /// e.g. `search`, `images_generate`, `images_edit`) matching `callCodexAccountOp` in
-    /// `src/lib/transport/codex-kernel-client.mjs`.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_account_op(
         &self,
@@ -2381,8 +2426,7 @@ impl CodexUdsClient {
         Ok(resp)
     }
 
-    /// `binding_generation` survives the `env_generation` retries below, so the kernel refuses
-    /// the operation once the slot holds another login.
+    /// `binding_generation` survives `env_generation` retries so the kernel refuses once the slot swaps logins.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_bound_account_op(
         &self,
@@ -2549,8 +2593,6 @@ impl CodexUdsClient {
         };
         let mut resp = send(envelope_bytes).await?;
 
-        // Parity with `dispatch_responses`: strictly retry once when shared ABI2 returns
-        // 409 `account_generation_mismatch` with `x-kin-upstream-sent: 0`.
         if target.is_shared
             && resp.status == StatusCode::CONFLICT
             && header_upstream_sent_is_zero(&resp.headers)
@@ -2595,7 +2637,6 @@ impl CodexUdsClient {
             });
         }
 
-        // Parity with `dispatch_responses` for shared ABI2 startup / partial-reconcile race.
         if target.is_shared
             && resp.status == StatusCode::NOT_FOUND
             && header_upstream_sent_is_zero(&resp.headers)
@@ -2790,9 +2831,6 @@ impl CodexUdsClient {
         }
     }
 
-    /// [`Self::dispatch_account_op`] for the video and Sound operations, which older kernels lack.
-    /// Runs on the login `binding_generation` names, or on the slot's current one, and returns
-    /// the binding it used.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_video_op(
         &self,
@@ -2810,7 +2848,6 @@ impl CodexUdsClient {
         let target = self.resolve_codex_target(vm);
         self.ensure_capability(vm, &target, capability, first_byte_timeout)
             .await?;
-        // Dedicated kernels have neither account operations nor binding generations.
         if !target.is_shared {
             return Err(CodexKernelFeatureError::UnsupportedCapability {
                 capability,
@@ -2850,8 +2887,6 @@ impl CodexUdsClient {
         Ok((resp, binding))
     }
 
-    /// Forward a Codex 3-stage file upload to `POST /internal/v1/accounts/{ref}/files`, checking
-    /// the kernel `files_upload` capability before dispatch.
     pub async fn dispatch_file_upload(
         &self,
         vm: &VmRuntimeRecord,
@@ -2860,8 +2895,7 @@ impl CodexUdsClient {
         stream_idle_timeout: Duration,
     ) -> Result<CodexFileUploadOutcome, CodexKernelFeatureError> {
         let target = self.resolve_codex_target(vm);
-        // A dedicated kernel cannot tell which login received the file, so nothing could safely
-        // reference it afterwards.
+        // Dedicated kernels lack login binding, so uploaded files cannot be safely isolated.
         if !target.is_shared {
             return Err(CodexKernelFeatureError::UnsupportedCapability {
                 capability: CODEX_CAP_FILES_UPLOAD,
@@ -3072,9 +3106,6 @@ impl CodexUdsClient {
         })
     }
 
-    /// Forward WebRTC SDP offer call creation to `POST /internal/v1/codex/realtime/calls` (ABI 1)
-    /// or `POST /internal/v1/accounts/{ref}/realtime/calls` (ABI 2), checking the kernel
-    /// `realtime_calls` capability before dispatch.
     pub async fn dispatch_realtime_create_call(
         &self,
         vm: &VmRuntimeRecord,
@@ -3292,9 +3323,6 @@ impl CodexUdsClient {
         })
     }
 
-    /// Establish an HTTP/1.1 WebSocket upgrade over UDS (or direct-gate) to
-    /// `GET /internal/v1/codex/realtime/calls/{call_id}/sideband?style=...`, checking the kernel
-    /// `realtime_calls` capability before dialing.
     pub async fn connect_realtime_sideband(
         &self,
         vm: &VmRuntimeRecord,
@@ -3455,8 +3483,6 @@ impl CodexUdsClient {
         ))
     }
 
-    /// Forward a Realtime call hangup to `POST /internal/v1/codex/realtime/calls/{call_id}/hangup`,
-    /// checking the kernel `realtime_calls` capability before dispatch.
     pub async fn dispatch_realtime_hangup(
         &self,
         vm: &VmRuntimeRecord,
@@ -3671,8 +3697,6 @@ impl CodexUdsClient {
         })
     }
 
-    /// Dial a dedicated HTTP/1.1 connection with `.with_upgrades()` enabled (for WebSocket
-    /// upgrades such as Realtime sideband) over either the remote TLS direct gate or local UDS.
     async fn dial_upgrade_connection(
         &self,
         vm: &VmRuntimeRecord,
@@ -3772,8 +3796,6 @@ impl CodexUdsClient {
                     node_id,
                     mut stream,
                 } => {
-                    // ABI 1 health only reports an account count. The node reads the
-                    // kernel's credentials after connecting, on this very tunnel.
                     if let Some(workspace) = remote_workspace {
                         use sha2::{Digest, Sha256};
                         use tokio::io::AsyncReadExt;
@@ -3813,9 +3835,7 @@ impl CodexUdsClient {
         self.checkout_or_dial(sock_path).await.map(|s| (s, false))
     }
 
-    /// Connection for a request carrying a file, which must stay on this machine's shared kernel.
-    /// The slot can move to another node while the request waits, so it is checked again last:
-    /// callers must not await anything between this and sending.
+    /// Re-checks shared-kernel placement last; callers must not `.await` between this and sending.
     async fn checkout_shared_kernel(
         &self,
         vm: &VmRuntimeRecord,

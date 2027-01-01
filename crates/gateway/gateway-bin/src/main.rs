@@ -1,3 +1,4 @@
+use gateway_bin::shutdown::{RUNTIME_STOP, StopSignals, graceful_shutdown};
 use gateway_bin::{
     ControlPlaneRuntime, DATAPLANE_MODE, DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState,
     GatewayRateLimiter, GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector,
@@ -34,8 +35,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
 
-    // There is no Node to fall back to: refuse before any port is bound, rather than serve
-    // something other than what the operator asked for.
     if let Some(message) = gateway_bin::cli_ops::node_preflight::startup_refusal(std::env::vars()) {
         eprintln!("{message}");
         std::process::exit(gateway_bin::cli_ops::node_preflight::BLOCKED);
@@ -55,29 +54,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let cfg = GatewayConfig::from_env()?;
-    // Refuse to start on a mistyped ownership setting or a route Rust cannot serve, before any
-    // port is bound.
     let route_ownership = Arc::new(RouteOwnership::from_env().map_err(std::io::Error::other)?);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
-        // Large prompt scans can make a single poll expensive. Check the
-        // I/O driver between small groups of polls even with a busy run queue.
+        // Keep I/O wakeups responsive even when synchronous prompt scans saturate a worker.
         .event_interval(2)
-        // An I/O wakeup from outside this worker must not queue behind a
-        // long local chain of synchronous prompt scans.
         .global_queue_interval(3)
         .thread_stack_size(8 * 1024 * 1024)
         .thread_name("kin-gw-worker")
         .build()?;
 
-    runtime.block_on(run_gateway(cfg, route_ownership))
+    let result = runtime.block_on(run_gateway(cfg, route_ownership));
+    // Plain drop waits indefinitely for blocking tasks.
+    runtime.shutdown_timeout(RUNTIME_STOP);
+    result
 }
 
-/// `applyPgMigrations` on boot for both roles, like Node's `openDatabaseAsync`: a leader and a
-/// blue-green standby (or a Node process) serialise on the same `pg_try_advisory_lock` key, so the
-/// one that gets it second finds nothing pending; a standby promoted later never runs on a schema
-/// missing its migrations. Checksum / registry failures refuse to start.
 async fn run_schema_migrations(cfg: &GatewayConfig) -> Result<(), Box<dyn std::error::Error>> {
     let store_cfg = cfg.to_store_config();
     if store_cfg
@@ -138,7 +131,6 @@ async fn run_gateway(
 
     run_schema_migrations(&cfg).await?;
 
-    // 1. Wire concrete `gateway-{store,risk,proto,upstream}` runtime and background supervisors.
     let mut wired = match WiredGatewayRuntime::open_with_handover(
         &cfg,
         Arc::clone(&engine),
@@ -178,12 +170,10 @@ async fn run_gateway(
 
     let restoring_flag = Arc::new(AtomicBool::new(false));
 
-    // Activation can arrive as soon as standby reports readiness. Buffer only SIGUSR2:
-    // a delayed SIGUSR1 could demote the leader after rollback, and shutdown must stay immediate.
+    // Buffer only SIGUSR2; delayed SIGUSR1 could demote after rollback, and stop must stay immediate.
     #[cfg(unix)]
     let mut sigusr2 = signal(SignalKind::user_defined2())?;
 
-    // 2. Publish the internal token and start the lease reaper before the HTTP listener binds.
     #[cfg(unix)]
     let lease_reaper = {
         write_secret_file(&cfg.scheduler_token_file, &cfg.internal_token)
@@ -195,7 +185,6 @@ async fn run_gateway(
         spawn_lease_reaper(Arc::clone(&engine), cfg.scheduler_reap_interval_ms)
     };
 
-    // 3b. Mount the in-process control plane.
     let control_plane = if let Some(w) = wired.as_ref() {
         Some(
             ControlPlaneRuntime::start(
@@ -216,8 +205,6 @@ async fn run_gateway(
     let runtime_meta = GatewayRuntimeMeta::from_config(&cfg);
     let public_base_url = runtime_meta.base_url.clone();
 
-    // 4a. Bounded cluster SSH readiness wait (`KIN_CLUSTER_READY_WAIT_MS`) before binding the
-    //     public port (leader only; standby never delays its port).
     if !cfg.standby_start {
         let wait_ms = cluster_ready::cluster_ready_wait_ms_from_process();
         if wait_ms > 0 {
@@ -230,7 +217,6 @@ async fn run_gateway(
         }
     }
 
-    // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
     let mut http_state = GatewayHttpState::new(Arc::clone(&handover), dataplane)
         .with_rate_limiter(GatewayRateLimiter::new(
             cfg.rate_capacity,
@@ -314,13 +300,11 @@ async fn run_gateway(
         }
     });
 
-    // 5. PID 1 Blue-Green signal loop (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGTERM`, `SIGINT`).
+    let mut stop = StopSignals::listen()?;
     #[cfg(unix)]
     {
         let mut sigusr1 = signal(SignalKind::user_defined1())?;
         let mut sighup = signal(SignalKind::hangup())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigint = signal(SignalKind::interrupt())?;
 
         loop {
             tokio::select! {
@@ -446,90 +430,24 @@ async fn run_gateway(
                         )
                         .await;
                 }
-                _ = sigterm.recv() => {
-                    let _ = http_shutdown_tx.send(());
-                    handover.set_shutting_down(true);
-                    let drained = handover
-                        .wait_inflight_drain(handover.shutdown_drain_timeout())
-                        .await;
-                    info!(
-                        drained,
-                        remaining = handover.in_flight_count(),
-                        "gateway in-flight drain complete"
-                    );
-                    if let Some(cp) = control_plane.as_ref() {
-                        cp.shutdown().await;
-                    }
-                    if let Some(w) = wired.as_mut() {
-                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
-                    }
-                    handover
-                        .finalize_sigterm_with_persistence(
-                            log_sink.as_ref(),
-                            billing_auth.as_ref(),
-                            Some(&engine),
-                            scheduler_store.as_ref(),
-                            observability.as_ref(),
-                        )
-                        .await;
-                    break;
-                }
-                _ = sigint.recv() => {
-                    let _ = http_shutdown_tx.send(());
-                    handover.set_shutting_down(true);
-                    let drained = handover
-                        .wait_inflight_drain(handover.shutdown_drain_timeout())
-                        .await;
-                    info!(
-                        drained,
-                        remaining = handover.in_flight_count(),
-                        "gateway in-flight drain complete"
-                    );
-                    if let Some(cp) = control_plane.as_ref() {
-                        cp.shutdown().await;
-                    }
-                    if let Some(w) = wired.as_mut() {
-                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
-                    }
-                    handover
-                        .finalize_sigterm_with_persistence(
-                            log_sink.as_ref(),
-                            billing_auth.as_ref(),
-                            Some(&engine),
-                            scheduler_store.as_ref(),
-                            observability.as_ref(),
-                        )
-                        .await;
-                    break;
-                }
+                () = stop.recv() => break,
             }
         }
-        lease_reaper.abort();
     }
-
     #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = http_shutdown_tx.send(());
-        handover.set_shutting_down(true);
-        let _ = handover
-            .wait_inflight_drain(handover.shutdown_drain_timeout())
-            .await;
-        if let Some(w) = wired.as_mut() {
-            w.stop_background_jobs_graceful(Duration::from_secs(3))
-                .await;
-        }
-        handover
-            .finalize_sigterm_with_persistence(
-                log_sink.as_ref(),
-                billing_auth.as_ref(),
-                Some(&engine),
-                scheduler_store.as_ref(),
-                observability.as_ref(),
-            )
-            .await;
-    }
+    stop.recv().await;
 
-    let _ = server_handle.await;
+    graceful_shutdown(
+        &handover,
+        &engine,
+        control_plane.as_ref(),
+        wired.as_mut(),
+        http_shutdown_tx,
+        server_handle,
+        &mut stop,
+    )
+    .await;
+    #[cfg(unix)]
+    lease_reaper.abort();
     Ok(())
 }

@@ -56,9 +56,9 @@ jobs:
           HTExplicit/vm2api 维护版。本次变更与升级说明见下方对应版本的 CHANGELOG.md。
 
           本轮支持 linux/amd64。按 deploy/payload.json 核验 21 个固定载荷，另附 build-provenance.json，共 22 个附件。
-          合入官方 v2.0.277，更新 Codex 内核至 0.5.28 和 Claude Code 至 2.1.354，保留逐槽代理、SIWC 续接和大请求内存保护。
-          新请求采用修正后的 GPT-6 与生图计费，报表按实扣统计，不追扣历史。普通成功请求默认不再新增会话快照。
-          从维护版 2.0.27407 升级前先备份。控制面会自动执行增量迁移 074 和 075。切换可能中断在途连接。
+          合入官方 v2.0.294，更新 Codex 内核至 0.5.34。保留逐槽代理、维护版 SIWC 续接和大请求内存保护。独立 SIWC 仅保活。
+          采用新版生图、缓存和中断结算，保留自定义价格，不追扣历史。
+          从维护版 2.0.27705 升级前先备份。控制面自动执行增量迁移 076 和 077。切换可能中断在途连接。
           控制面镜像：`ghcr.io/htexplicit/vm2api:TAG` 和 `ghcr.io/htexplicit/vm2api:TAG-amd64`。
 
           变更与升级说明：[CHANGELOG.md](https://github.com/HTExplicit/vm2api/blob/TAG/CHANGELOG.md)。许可证与上游归属保留。
@@ -124,6 +124,8 @@ jobs:
             test -f /opt/vm2api/migrations/073_request_commit_order.sql
             test -f /opt/vm2api/migrations/074_account_remediation.sql
             test -f /opt/vm2api/migrations/075_pool_zero_inject_thinking_signature.sql
+            test -f /opt/vm2api/migrations/076_credential_window_summaries.sql
+            test -f /opt/vm2api/migrations/077_request_quota_reconciliation.sql
             /opt/vm2api/image-bin/kin-proxy --version
           '
       - name: install release verification dependencies

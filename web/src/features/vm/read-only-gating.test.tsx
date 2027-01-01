@@ -32,7 +32,6 @@ afterEach(() => vi.mocked(api).mockClear())
 const SLOTS: Vm[] = [
   { id: 'vm-01', has_token: true, schedulable: true },
   { id: 'vm-02', has_token: true, schedulable: false },
-  // 这台可写时会出现「解除受限」。
   {
     id: 'vm-03',
     has_token: true,
@@ -68,7 +67,6 @@ function mutatingCalls() {
     .map(([url]) => String(url))
 }
 
-/** 新界面的三处：详细表（可选列全开）、简明列表、抽屉。 */
 function Table({ vms, scope = 'all' }: { vms: Vm[]; scope?: string }) {
   const columns = useTableColumns(scope)
   return (
@@ -105,7 +103,6 @@ const LAYOUTS = {
 } as const
 
 describe('VM page read-only gating follows panel capabilities', () => {
-  // 主干不认识的角色（含缺失）一律 fail closed：没有行菜单、调度开关和详情入口。
   for (const role of [undefined, '', 'guest']) {
     for (const [name, layout] of Object.entries(LAYOUTS)) {
       it(`role ${JSON.stringify(role)} · ${name}: no write entry points`, () => {
@@ -152,6 +149,28 @@ describe('VM page read-only gating follows panel capabilities', () => {
   it('a tenant keeps the scheduling switch', () => {
     expect(page('user', LAYOUTS.table())).toContain('role="switch"')
     expect(page('user', LAYOUTS.brief())).toContain('role="switch"')
+  })
+
+  it('only shows Codex snapshots where the drawer allows them, without mounting quota actions', () => {
+    const vm: Vm = {
+      id: 'vm-01',
+      platform: 'openai',
+      codex_credits: { balance: '1234' },
+      reset_credits: { available_count: 3 },
+    }
+    for (const List of [Table, Brief]) {
+      for (const role of ['admin', 'user']) {
+        const markup = page(role, <List vms={[vm]} />)
+        expect(markup).toContain('1,234 积分')
+        expect(markup).toContain('3 张')
+        expect(markup).not.toMatch(/使用重置券|刷新额度和积分/)
+      }
+      expect(page('guest', <List vms={[vm]} />)).not.toMatch(/1,234 积分|3 张/)
+      expect(page('admin', <List vms={[{ ...vm, siwc: {} }]} />)).not.toMatch(
+        /1,234 积分|3 张/
+      )
+    }
+    expect(mutatingCalls()).toEqual([])
   })
 })
 

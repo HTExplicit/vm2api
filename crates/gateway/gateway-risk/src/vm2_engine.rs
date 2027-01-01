@@ -1,18 +1,3 @@
-//! Unified fusion engine bridging `vm2-admission`, `vm2-review`, `vm2-gate`, and `vm2-risk`
-//! into `gateway-risk::UnifiedPreDispatchGate` over `GatewayStore`'s shared PG18 pool and
-//! `GatewayCache` invalidation bus.
-//!
-//! Key invariants:
-//! - Zero separate PG pools: all persistence uses `gateway_store::vm2_risk_repo::Vm2RiskStore`.
-//! - CPU-heavy V8 regex, MinHash, and policy-document assembly run on a dedicated `rayon` pool
-//!   inside `vm2_jscompat::regexp::with_step_limit(RULE_STEP_LIMIT, ...)` (step budget trips map
-//!   to HTTP 529 `policy_judge_busy`).
-//! - Missing or invalid external `jev-builtins.json` degrades gracefully via
-//!   `JevBuiltins::fallback_graceful()` — never blocks `kin-gateway` startup.
-//! - Multi-protocol bridge via `gateway-ir::NormalizedFlatRequest` translates OpenAI Chat and
-//!   OpenAI Responses prompts into Anthropic-shaped review bodies for `vm2-review` while keeping
-//!   Gemini native (`gemini-*`) exempt from JEV review (`anti-*` / `ag-*` still reviewed).
-
 use crate::traffic_guard::HardRulesPolicy;
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
@@ -28,7 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use vm2_admission::classify::ClientClass;
+use vm2_admission::classify::{ClientClass, is_claude_desktop_connection_probe};
+use vm2_admission::client_release_guard::{
+    ClientReleaseStore, ClientVersionGateConfig, VersionGateAction, client_version_outdated_error,
+    evaluate_client_version_gate,
+};
 use vm2_admission::gate::{
     MessagesAdmission, MessagesGateInput, blocked_client_rejection, count_tokens_rejection,
     desktop_probe_response,
@@ -65,7 +54,6 @@ use vm2_risk::replay400::{
 use vm2_risk::store::RiskBackend;
 use vm2_risk::writer::RiskWriter;
 
-/// Dedicated CPU pool runner so V8 regex & policy-document compilation never block tokio workers.
 pub struct RayonCpu(pub Arc<rayon::ThreadPool>);
 
 impl CpuRunner for RayonCpu {
@@ -74,8 +62,6 @@ impl CpuRunner for RayonCpu {
     }
 }
 
-/// Read-through adapter exposing `Vm2RiskStore`'s cached `COALESCE(scheduler_pools, vm_pools)`
-/// `claude_client_policy` map to `vm2-admission`.
 struct StorePoolPolicySource(Vm2RiskStore);
 
 impl PoolPolicySource for StorePoolPolicySource {
@@ -84,8 +70,6 @@ impl PoolPolicySource for StorePoolPolicySource {
     }
 }
 
-/// Optional full-body & protocol context passed by live dataplane callers into
-/// `PreDispatchGate::evaluate_with_context`.
 pub struct PreDispatchBodyContext<'a> {
     pub inbound_json: Option<&'a JsonValue>,
     pub raw_body: Option<&'a [u8]>,
@@ -95,12 +79,10 @@ pub struct PreDispatchBodyContext<'a> {
     pub zero_inject: bool,
     pub panel_diagnostics: bool,
     pub routing_raw: Option<&'a JsonValue>,
-    /// Canonical `gateway-ir` flat representation for OpenAI Chat / Responses multi-protocol bridge.
     pub normalized_flat: Option<&'a NormalizedFlatRequest>,
 }
 
-/// Immutable input for both refusal checks and the gate. Policy snapshots, identity
-/// bans and cooldowns must still be read at each check, even within one request.
+/// Immutable request view; policy snapshots, bans, and cooldowns must still be read fresh per check.
 pub(crate) struct PreparedReview {
     inbound: JsValue,
     headers: JsValue,
@@ -137,8 +119,7 @@ impl PreparedReview {
         cfg: &GateConfig,
         ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> Vec<u16> {
-        // The native projection is already the raw JSON. OpenAI projections can
-        // differ and still need the original body for the user-only judge.
+        // Native projections match raw JSON; OpenAI projections need the original body for user-only JEV.
         if self.raw_projection {
             return vm2_review::document::jev_user_only_document(
                 Some(&self.inbound),
@@ -149,7 +130,6 @@ impl PreparedReview {
     }
 }
 
-/// Input for inbound Claude client admission (`vm2-admission`).
 pub struct ClaudeAdmissionCheck<'a> {
     pub headers: &'a HeaderMap,
     pub body: &'a JsonValue,
@@ -165,7 +145,6 @@ pub struct ClaudeAdmissionCheck<'a> {
     pub request_id: &'a str,
 }
 
-/// Reuse admission's billing/UA, persona, tool and task checks for scheduler routing.
 pub fn is_agent_progress_label_query(
     headers: &HeaderMap,
     body: &JsonValue,
@@ -173,28 +152,24 @@ pub fn is_agent_progress_label_query(
 ) -> bool {
     use vm2_admission::classify::{classify_allowed_claude_client, official_side_query};
     let headers = NodeHeaders::from_header_map(headers);
-    // With client policy off, admission short-circuits and the legacy verifier
-    // may miss a beta-less label. Recheck locally; never promote client origin.
+    // Recheck locally when client policy is off; never promote client origin.
     official_side_query(&headers, body) == "agent_progress_label"
         && (verified
             || classify_allowed_claude_client(&headers, body, false)
                 == Some(ClientClass::ClaudeCode))
 }
 
-/// Outcome of inbound Claude client admission (`vm2-admission`).
 #[derive(Clone, Debug)]
 pub enum ClaudeAdmissionOutcome {
-    /// Gate does not run `vm2-admission` (e.g. test mock gate); caller falls back to legacy check.
+    /// Gate does not run `vm2-admission`; caller falls back to legacy check.
     NotApplicable,
-    /// Request admitted; carries detected client class and whether client policy was active.
     Allowed {
         restricted: bool,
         client_class: Option<ClientClass>,
         relay_accepted: bool,
     },
-    /// Official Claude Desktop connection probe: answer locally with HTTP 200 without scheduling.
+    /// Answer locally with HTTP 200 without scheduling.
     DesktopProbeAck { body: JsonValue },
-    /// Admission rejected (`claude_code_only` or `client_blocked`).
     Rejected {
         http_status: u16,
         code: CompactString,
@@ -205,14 +180,10 @@ pub enum ClaudeAdmissionOutcome {
     },
 }
 
-/// Input for persisting an upstream content refusal into `vm2-risk` (`refusal_guards` +
-/// `policy_device_cooldowns`).
 pub struct UpstreamRefusalRememberInput<'a> {
     pub inbound_json: &'a JsonValue,
     pub headers: &'a BTreeMap<String, String>,
     pub request_id: &'a str,
-    /// Canonical principal id (from `gateway_store::canonical_principal_id`) so T+0
-    /// `ChunkGuardIndex` single-principal isolation matches `evaluate_tier1_chunks`.
     pub principal_id: Option<&'a str>,
     pub http_status: u16,
     pub error_code: Option<&'a str>,
@@ -220,18 +191,13 @@ pub struct UpstreamRefusalRememberInput<'a> {
     pub stop_reason: Option<&'a str>,
     pub device_trusted: bool,
     pub is_auto_mode_classifier: bool,
-    /// Scope platform of the account that refused (`claude`, `gpt`, `google`, `api`).
     pub platform: &'a str,
 }
 
-/// See [`vm2_review::refusal::is_low_signal_text`].
 pub(crate) fn is_low_signal_text(text: &str) -> bool {
     vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
 }
 
-/// Identify Claude Code non-human background prompts directly on a `serde_json::Value` body.
-/// Fast-rejects requests whose last user message cannot match before delegating to
-/// [`vm2_review::refusal::client_background_template_of`] for full attachment and regex checks.
 pub fn client_background_template_of_json(inbound: &JsonValue) -> Option<&'static str> {
     let last = inbound.get("messages")?.as_array()?.last()?;
     if last.get("role").and_then(JsonValue::as_str) != Some("user") {
@@ -278,9 +244,7 @@ pub fn client_background_template_of_json(inbound: &JsonValue) -> Option<&'stati
     vm2_review::refusal::client_background_template_of(Some(&js), None)
 }
 
-// The JS guard inspects the last *distinct* ask. For plain text conversations
-// prove it is unique before skipping the full UTF-16 projection. Attachment,
-// mixed and ambiguous payloads still go through the original guard.
+// JS guard checks the last distinct ask; prove uniqueness on plain text before skipping UTF-16 projection.
 fn plain_last_ask(body: &JsonValue) -> Option<&str> {
     fn text(turn: &JsonValue) -> Option<&str> {
         if turn.get("role")?.as_str()? != "user" || turn.get("type").is_some_and(|t| t != "message")
@@ -296,8 +260,7 @@ fn plain_last_ask(body: &JsonValue) -> Option<&str> {
         };
         s.is_ascii().then_some(s)
     }
-    // Equal normalized ASCII asks must agree after removing *all* JS
-    // whitespace. A false positive here only sends us to the full guard.
+    // False positives here only fall back to the full guard.
     fn significant(s: &str) -> impl Iterator<Item = u8> + '_ {
         s.bytes()
             .filter(|b| !b.is_ascii_whitespace() && *b != 11)
@@ -320,7 +283,6 @@ fn plain_last_ask(body: &JsonValue) -> Option<&str> {
     Some(ask)
 }
 
-/// See [`vm2_review::refusal::is_low_signal_request`]; `fallback_text` stands in for a missing body.
 pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: &str) -> bool {
     match inbound {
         Some(body) => plain_last_ask(body)
@@ -332,14 +294,12 @@ pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: 
     }
 }
 
-/// Scope platform of a selected account.
 pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
     vm2_review::jev::scope::scope_platform_of(account.map(to_js).as_ref())
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
-    // The ingress parser has already validated JSON. Preserve JS numeric
-    // conversion and property ordering without rendering and parsing it again.
+    // Preserve JS numeric conversion and property order without re-serializing validated JSON.
     match v {
         JsonValue::Null => JsValue::Null,
         JsonValue::Bool(b) => JsValue::Bool(*b),
@@ -381,8 +341,6 @@ fn headers_map_to_js(headers: &BTreeMap<String, String>, include_device_headers:
     JsValue::Object(obj)
 }
 
-/// Resolve `jev-builtins.json` if present, gracefully falling back to `JevBuiltins::fallback_graceful`
-/// so local/test environments without external builtins never block `kin-gateway` startup.
 pub fn load_jev_builtins_graceful(project_root: &Path, data_dir: &Path) -> Arc<JevBuiltins> {
     let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
     if let Ok(env_path) = std::env::var("VM2D_JEV_BUILTINS") {
@@ -481,6 +439,12 @@ fn build_gate_config_from_snapshot(
             reads.insert(key, to_js(v));
         }
     }
+    if !reads.contains_key(REFUSAL_SIMILARITY_VALUE_SETTING) {
+        reads.insert(
+            REFUSAL_SIMILARITY_VALUE_SETTING,
+            JsValue::Number(crate::minhash::REFUSAL_SIMILARITY * 100.0),
+        );
+    }
     let env_flag = ["VM2API_REFUSAL_GUARD", "REFUSAL_GUARD", "KIN_REFUSAL_GUARD"]
         .iter()
         .find_map(|k| std::env::var(k).ok())
@@ -526,10 +490,6 @@ fn build_cpu_runner() -> Arc<dyn CpuRunner> {
     }
 }
 
-/// Multi-protocol bridge: converts OpenAI Chat / OpenAI Responses requests (via `gateway-ir`
-/// [`NormalizedFlatRequest`] or direct JSON projection) into an Anthropic-shaped `messages` +
-/// `system` payload that `vm2-review` / `vm2-gate` inspects without losing any prompt text
-/// (closing `vm2-review` D1).
 pub fn build_review_body_for_protocol(
     protocol: &str,
     model: &str,
@@ -840,9 +800,6 @@ fn openai_json_to_review_body(v: &JsonValue, model: &str) -> JsValue {
     to_js(&JsonValue::Object(root))
 }
 
-/// Adapter around `vm2_review::jev::client::JevClient` ensuring Stage-9 JEV classification
-/// receives ONLY the pure user+attachment 8,000-token document (`jev_user_only_document`),
-/// excluding system prompts, developer messages, and assistant/tool history.
 struct UserOnlyJevJudge {
     inner: Arc<JevClient>,
     builtins: Arc<JevBuiltins>,
@@ -852,16 +809,12 @@ struct UserOnlyJevJudge {
 #[derive(Clone)]
 struct UserDoc {
     text: Vec<u16>,
-    /// Pass reason when `text` holds nothing to review.
     empty_reason: &'static str,
 }
 
 impl UserDoc {
-    /// Largest request searched again for text the clipped view lost.
     const RECHECK_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-    /// `clipped_from` is the complete body and its raw size when `text` was read from a
-    /// clipped view.
     fn new(text: Vec<u16>, clipped_from: Option<(&JsonValue, usize)>) -> Self {
         use vm2_gate::evaluate::{PREFIX_CLIPPED, PREFIX_UNVERIFIED};
         let has_text = |body| {
@@ -1007,8 +960,7 @@ fn build_user_only_jev_document(
     vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js))
 }
 
-// Share the existing review pool. Acquire before copying any body and keep
-// the permit inside the job so cancellation can't accumulate orphan copies.
+// Acquire permit before copying the body and hold it inside the job so cancellation cannot leak copies.
 pub(crate) struct DuplicateCpu {
     cpu: Arc<dyn CpuRunner>,
     slots: Arc<tokio::sync::Semaphore>,
@@ -1046,7 +998,6 @@ impl DuplicateCpu {
     }
 }
 
-/// Process-wide `vm2` risk/review/admission runtime embedded inside `UnifiedPreDispatchGate`.
 pub struct Vm2RiskEngine {
     pub(crate) duplicate_cpu: DuplicateCpu,
     store: Vm2RiskStore,
@@ -1065,15 +1016,12 @@ pub struct Vm2RiskEngine {
     gate_config_snapshot_ts: AtomicU64,
     relay_verifier: Arc<RelayVerifier>,
     replay400: Arc<Upstream400Replay>,
+    client_releases: Arc<ClientReleaseStore>,
     bg_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     usage_writer: Mutex<Option<UsageWriter>>,
 }
 
 impl Vm2RiskEngine {
-    /// Start the `vm2-admission` + `vm2-review` + `vm2-gate` + `vm2-risk` runtime over
-    /// `GatewayStore`'s existing PG18 pool and `GatewayCache` invalidation bus.
-    ///
-    /// Never blocks startup on unreachable PG or missing `jev-builtins.json`.
     pub fn start(
         store: Vm2RiskStore,
         snapshot_store: Arc<dyn RiskDataStore>,
@@ -1095,7 +1043,6 @@ impl Vm2RiskEngine {
 
         let mut bg_handles = Vec::new();
 
-        // Bounded non-blocking startup hydration for RiskIndex & per-pool claude_client_policy.
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let idx_boot = Arc::clone(&index);
             let store_boot = store.clone();
@@ -1107,7 +1054,7 @@ impl Vm2RiskEngine {
             }));
         }
 
-        // 1.6 s of 10,000 reviews/s: a few failed tries of one batch do not drop rows.
+        // 16k buffer (~1.6s at 10k/s) absorbs brief DB retries without dropping usage rows.
         let (usage_sink, usage_writer) = StoreUsageSink::spawn(store.jev_usage(), 16_384);
 
         let transport: Arc<dyn JudgeTransport> = match ReqwestTransport::new() {
@@ -1170,11 +1117,11 @@ impl Vm2RiskEngine {
             gate_config_snapshot_ts: AtomicU64::new(initial_snap.loaded_at_ms),
             relay_verifier: Arc::new(RelayVerifier::default()),
             replay400: Arc::new(Upstream400Replay::new(UPSTREAM_400_REPLAY_MAX_ENTRIES)),
+            client_releases: Arc::new(ClientReleaseStore::new()),
             bg_handles: Mutex::new(bg_handles),
             usage_writer: Mutex::new(Some(usage_writer)),
         });
 
-        // Re-sync compiled GateConfig whenever settings / risk cache invalidates.
         let weak = Arc::downgrade(&engine);
         store.cache().register_listener(move |prefixes, reason| {
             if reason == Some(LOCAL_RISK_WRITE_REASON) {
@@ -1207,8 +1154,6 @@ impl Vm2RiskEngine {
         &self.gate
     }
 
-    /// The judge client that reviews traffic; the panel's JEV key state (pauses, resume, health)
-    /// is this client's.
     pub fn jev_client(&self) -> &Arc<JevClient> {
         &self.client
     }
@@ -1217,7 +1162,6 @@ impl Vm2RiskEngine {
         &self.distill_factory
     }
 
-    /// Read `config/distill-rules.json` (or legacy `src/config/distill-rules.json`) as JSON.
     pub fn read_disk_distill_rules_json(&self) -> Option<JsonValue> {
         for rel in ["config/distill-rules.json", "src/config/distill-rules.json"] {
             let path = self.project_root.join(rel);
@@ -1230,8 +1174,6 @@ impl Vm2RiskEngine {
         None
     }
 
-    /// Re-read `config/distill-rules.json` from disk and unconditionally rebuild `GateConfig`
-    /// so panel `PUT /api/panel/distill` writes take effect immediately without restart.
     pub fn reload_distill_rules_from_disk(&self) {
         let fresh = load_distill_rules_raw(&self.project_root);
         *self.distill_raw.write() = fresh;
@@ -1240,6 +1182,10 @@ impl Vm2RiskEngine {
 
     pub fn replay400(&self) -> &Arc<Upstream400Replay> {
         &self.replay400
+    }
+
+    pub fn client_releases(&self) -> Arc<ClientReleaseStore> {
+        Arc::clone(&self.client_releases)
     }
 
     pub fn current_gate_config(&self) -> Arc<GateConfig> {
@@ -1271,9 +1217,6 @@ impl Vm2RiskEngine {
             .store(snap.loaded_at_ms, Ordering::Release);
     }
 
-    /// Evaluate inbound Claude client admission (`vm2-admission`: Sub2 HMAC+nonce relay,
-    /// global + per-pool `claude_client_policy`, official client recognition, Desktop probe,
-    /// blocked clients).
     pub fn evaluate_claude_admission(
         &self,
         check: &ClaudeAdmissionCheck<'_>,
@@ -1296,9 +1239,12 @@ impl Vm2RiskEngine {
                 },
             );
         let effective_routing = routing.clone().with_pool_policy(pool_policy);
+        let version_gate_cfg = ClientVersionGateConfig::from_routing(Some(check.routing_raw));
 
-        // Fast zero-overhead pass when neither client policy nor blocked clients is configured.
-        if !effective_routing.restricts_clients() && effective_routing.blocked_clients.is_empty() {
+        if !effective_routing.restricts_clients()
+            && effective_routing.blocked_clients.is_empty()
+            && !version_gate_cfg.enabled
+        {
             return ClaudeAdmissionOutcome::Allowed {
                 restricted: false,
                 client_class: None,
@@ -1307,9 +1253,47 @@ impl Vm2RiskEngine {
         }
 
         let nh = NodeHeaders::from_header_map(check.headers);
+        let now_ms = self.store.now_ms();
+        let is_desktop_probe = !check.is_count_tokens
+            && !check.panel_diagnostics
+            && is_claude_desktop_connection_probe(&nh, check.body);
+
+        // Run desktop probe version gate before any 200 OK short-circuit.
+        if is_desktop_probe && version_gate_cfg.enabled {
+            let snap = self.client_releases.snapshot();
+            let decision = evaluate_client_version_gate(
+                &nh,
+                check.body,
+                check.routing_raw,
+                &snap,
+                now_ms,
+                true,
+            );
+            match decision.action {
+                VersionGateAction::Shadow => {
+                    tracing::info!(
+                        request_id = check.request_id,
+                        decision = %decision.to_log_value(),
+                        "client_version_gate shadow hit (desktop probe)"
+                    );
+                }
+                VersionGateAction::Reject => {
+                    let err = client_version_outdated_error(&decision);
+                    return ClaudeAdmissionOutcome::Rejected {
+                        http_status: err.status,
+                        code: CompactString::from(err.code()),
+                        message: err.message().to_owned(),
+                        body: err.body,
+                        final_state: "client_version_outdated",
+                        relay_reject: None,
+                    };
+                }
+                VersionGateAction::Allow | VersionGateAction::Skip => {}
+            }
+        }
+
         let secret = secret_from_env();
         let digest = (!check.raw_body.is_empty()).then(|| body_digest(check.raw_body));
-        let now_ms = self.store.now_ms();
         let mut relay_accepted = false;
 
         let make_relay_req = || RelayRequest {
@@ -1363,6 +1347,38 @@ impl Vm2RiskEngine {
                     final_state: rej.final_state,
                     relay_reject: None,
                 };
+            }
+            if !check.panel_diagnostics && check.is_anthropic_model && version_gate_cfg.enabled {
+                let snap = self.client_releases.snapshot();
+                let decision = evaluate_client_version_gate(
+                    &nh,
+                    check.body,
+                    check.routing_raw,
+                    &snap,
+                    now_ms,
+                    false,
+                );
+                match decision.action {
+                    VersionGateAction::Shadow => {
+                        tracing::info!(
+                            request_id = check.request_id,
+                            decision = %decision.to_log_value(),
+                            "client_version_gate shadow hit (count_tokens)"
+                        );
+                    }
+                    VersionGateAction::Reject => {
+                        let err = client_version_outdated_error(&decision);
+                        return ClaudeAdmissionOutcome::Rejected {
+                            http_status: err.status,
+                            code: CompactString::from(err.code()),
+                            message: err.message().to_owned(),
+                            body: err.body,
+                            final_state: "client_version_outdated",
+                            relay_reject: None,
+                        };
+                    }
+                    VersionGateAction::Allow | VersionGateAction::Skip => {}
+                }
             }
             return ClaudeAdmissionOutcome::Allowed {
                 restricted: effective_routing.restricts_clients() && check.is_anthropic_model,
@@ -1427,6 +1443,39 @@ impl Vm2RiskEngine {
             };
         }
 
+        if !check.panel_diagnostics && check.is_anthropic_model && version_gate_cfg.enabled {
+            let snap = self.client_releases.snapshot();
+            let decision = evaluate_client_version_gate(
+                &nh,
+                check.body,
+                check.routing_raw,
+                &snap,
+                now_ms,
+                is_desktop_probe,
+            );
+            match decision.action {
+                VersionGateAction::Shadow => {
+                    tracing::info!(
+                        request_id = check.request_id,
+                        decision = %decision.to_log_value(),
+                        "client_version_gate shadow hit"
+                    );
+                }
+                VersionGateAction::Reject => {
+                    let err = client_version_outdated_error(&decision);
+                    return ClaudeAdmissionOutcome::Rejected {
+                        http_status: err.status,
+                        code: CompactString::from(err.code()),
+                        message: err.message().to_owned(),
+                        body: err.body,
+                        final_state: "client_version_outdated",
+                        relay_reject: None,
+                    };
+                }
+                VersionGateAction::Allow | VersionGateAction::Skip => {}
+            }
+        }
+
         ClaudeAdmissionOutcome::Allowed {
             restricted: evaluated.restricted,
             client_class: evaluated.admission.and_then(|a| a.client),
@@ -1434,7 +1483,6 @@ impl Vm2RiskEngine {
         }
     }
 
-    /// Check `vm2-risk::replay400` exact-resend guard before review/scheduling.
     pub fn check_upstream_400_replay(
         &self,
         api_key_id: Option<&str>,
@@ -1445,8 +1493,7 @@ impl Vm2RiskEngine {
         let key_id = api_key_id
             .map(str::trim)
             .filter(|k| !k.is_empty() && *k != "__master__")?;
-        // An empty table is a definitive miss under its mutex. Never hold that
-        // mutex while digesting a large body, or cache a miss across requests.
+        // Check emptiness before hashing; never hold `replay400`'s mutex while digesting a large body.
         if raw_body.is_empty() || self.replay400.is_empty() {
             return None;
         }
@@ -1469,7 +1516,6 @@ impl Vm2RiskEngine {
         ))
     }
 
-    /// Record a non-policy-refusal upstream HTTP 400 into `vm2-risk::replay400`.
     #[allow(clippy::too_many_arguments)]
     pub fn remember_upstream_400_replay(
         &self,
@@ -1484,6 +1530,9 @@ impl Vm2RiskEngine {
         request_id: &str,
     ) {
         if http_status != 400 || raw_body.is_empty() {
+            return;
+        }
+        if crate::pre_dispatch::is_benign_org_feature_flag_400(error_code, error_message) {
             return;
         }
         let Some(key_id) = api_key_id
@@ -1520,8 +1569,6 @@ impl Vm2RiskEngine {
         );
     }
 
-    /// Persist an upstream content refusal into `refusal_guards` + `policy_device_cooldowns`
-    /// via `vm2-risk`'s 16-lane `RiskWriter` (immediately visible to `RiskIndex`).
     pub async fn remember_upstream_refusal(
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
@@ -1530,7 +1577,7 @@ impl Vm2RiskEngine {
             return None;
         }
         let cfg = self.current_gate_config();
-        let inbound_js = to_js(input.inbound_json);
+        let inbound_js = sanitize_js_inbound_for_refusal(&to_js(input.inbound_json));
         let headers_js = headers_map_to_js(input.headers, input.device_trusted);
         let result_val = json!({
             "ok": false,
@@ -1567,6 +1614,40 @@ impl Vm2RiskEngine {
         )
         .await;
         Some(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remember_official_400_guard(
+        &self,
+        fingerprint: String,
+        model: String,
+        request_id: String,
+        error_message: Option<String>,
+        preview: String,
+        signature: Option<String>,
+    ) {
+        if fingerprint.trim().is_empty() {
+            return;
+        }
+        let now_ms = self.store.now_ms();
+        let expires_at = gateway_store::vm2_risk_repo::js_compat::iso_from_ms(
+            now_ms.saturating_add(gateway_store::REFUSAL_GUARD_TTL_MS),
+        );
+        let _ = self
+            .writer
+            .guard_remember(
+                gateway_store::vm2_risk_repo::refusal_guards::RememberInput {
+                    fingerprint,
+                    model: Some(model),
+                    request_id: (!request_id.trim().is_empty()).then_some(request_id),
+                    error_message: error_message.filter(|s| !s.trim().is_empty()),
+                    preview: (!preview.trim().is_empty()).then_some(preview),
+                    expires_at: Some(expires_at),
+                    signature: signature.filter(|s| !s.trim().is_empty()),
+                    chunk_signatures: None,
+                },
+            )
+            .await;
     }
 
     pub(crate) fn check_prepared_refusal(
@@ -1621,16 +1702,22 @@ impl Vm2RiskEngine {
         }
 
         if cfg.policy.enabled {
+            let sanitized_inbound = sanitize_js_inbound_for_refusal(&review.inbound);
+            let refusal_view = RequestView {
+                inbound: &sanitized_inbound,
+                body: None,
+                headers: Some(&review.headers),
+            };
             if let Some(stored) = vm2_risk::gate::stored_refusal_stage(
                 &*self.index,
-                &view,
+                &refusal_view,
                 &cfg.policy,
                 None,
                 Some(request_id),
                 || {
                     vm2_jscompat::string::lossy(&vm2_review::document::jev_document(
                         None,
-                        Some(view.body()),
+                        Some(refusal_view.body()),
                     ))
                 },
                 now_ms,
@@ -1642,20 +1729,17 @@ impl Vm2RiskEngine {
         None
     }
 
-    /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,
-    /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
     pub(crate) async fn run_gate(
         &self,
-        request_id: &str,
+        input: &crate::pre_dispatch::PreDispatchInput<'_>,
         review: PreparedReview,
-        is_auto_mode_classifier: bool,
-        account: Option<&JsonValue>,
+        jev_only_exempt: bool,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
         clipped_from: Option<&JsonValue>,
     ) -> GateOutcome {
+        let request_id = input.request_id.as_str();
         let cfg = self.current_gate_config();
-        // Use the same policy snapshot as Gate::run. With JEV disabled the
-        // evaluator returns before the judge, but refusal and regex still run.
+        // Read the same policy snapshot as `Gate::run`; when JEV is off, refusal and regex still run.
         let _user_doc_guard = (cfg.jev.enabled && !request_id.is_empty()).then(|| {
             let raw_len = body_ctx.and_then(|c| c.raw_body).map_or(0, <[u8]>::len);
             let doc = UserDoc::new(
@@ -1668,24 +1752,39 @@ impl Vm2RiskEngine {
                 key: request_id,
             }
         });
-        let mut req = GateRequest::new(review.inbound, request_id);
-        req.headers = Some(review.headers);
-        req.official = body_ctx.is_some_and(|c| c.official_client);
-        req.classifier = if is_auto_mode_classifier {
-            ClassifierPurpose::AutoModeClassifier
-        } else {
-            ClassifierPurpose::None
-        };
-        req.zero_inject = body_ctx.is_some_and(|c| c.zero_inject);
-        // The caller already settled trust; the gate sees only accounts under review.
-        req.account = account.map(to_js);
-        req.repo_present = true;
-
-        let req = Arc::new(req);
-        self.gate.run(&cfg, &req).await
+        let mut req = build_gate_request(
+            review,
+            request_id,
+            input.is_auto_mode_classifier,
+            input.account.as_deref(),
+            body_ctx,
+        );
+        req.jev_only_exempt = jev_only_exempt;
+        let outcome = self.gate.run(&cfg, &Arc::new(req)).await;
+        if !request_id.is_empty() {
+            if outcome.decision.is_pass()
+                && let Some(sj) = &outcome.decision.safe_jev_pass
+            {
+                self.client
+                    .feedback()
+                    .record_safe_jev_pass(request_id, sj.judge_request_id.clone());
+            } else {
+                self.client.feedback().clear_safe_jev_pass(request_id);
+            }
+        }
+        outcome
     }
 
-    /// Extract `(http_status, code, message)` from a blocking `vm2-gate::Decision`.
+    pub fn report_safe_jev_upstream_rejection(
+        &self,
+        report: vm2_review::jev::safe_jev_feedback::SafeJevRejectionReport,
+    ) -> bool {
+        let _ = self.current_gate_config();
+        self.client
+            .feedback()
+            .report_upstream_policy_rejection(report)
+    }
+
     pub fn extract_block_parts(decision: &Decision) -> (u16, CompactString, String) {
         let status = decision
             .error
@@ -1719,7 +1818,6 @@ impl Vm2RiskEngine {
         (status, CompactString::from(code), message)
     }
 
-    /// [`Self::shutdown`], but the queued JEV usage rows are still written, for up to `limit`.
     pub async fn shutdown_graceful(&self, limit: Duration) {
         let writer = self.usage_writer.lock().take();
         self.shutdown();
@@ -1730,7 +1828,6 @@ impl Vm2RiskEngine {
         }
     }
 
-    /// Abort background tasks at once.
     pub fn shutdown(&self) {
         if let Some(writer) = self.usage_writer.lock().take() {
             writer.abort();
@@ -1742,8 +1839,155 @@ impl Vm2RiskEngine {
     }
 }
 
-/// Whether the selected account is in the configured account scope. The fused engine keeps the
-/// normalized config; without it the raw setting is normalized here.
+fn build_gate_request(
+    review: PreparedReview,
+    request_id: &str,
+    is_auto_mode_classifier: bool,
+    account: Option<&JsonValue>,
+    body_ctx: Option<&PreDispatchBodyContext<'_>>,
+) -> GateRequest {
+    let mut req = GateRequest::new(review.inbound, request_id);
+    req.headers = Some(review.headers);
+    req.official = body_ctx.is_some_and(|c| c.official_client);
+    req.classifier = if is_auto_mode_classifier {
+        ClassifierPurpose::AutoModeClassifier
+    } else {
+        ClassifierPurpose::None
+    };
+    req.zero_inject = body_ctx.is_some_and(|c| c.zero_inject);
+    req.account = account.map(to_js);
+    // S8 already ran on boilerplate-stripped content in `check_prepared_refusal`; keep `repo_present = false`
+    // so `Gate::run` never re-runs MinHash on raw SDK wrappers.
+    req.repo_present = false;
+    req
+}
+
+fn strip_js_user_text(val: &JsValue) -> JsValue {
+    match val {
+        JsValue::String(s) => {
+            let raw = vm2_jscompat::string::lossy(s);
+            JsValue::str(&crate::text_prepare::strip_sdk_wrapper_boilerplate(&raw))
+        }
+        other => other.clone(),
+    }
+}
+
+fn sanitize_js_user_content(val: &JsValue) -> JsValue {
+    match val {
+        JsValue::String(_) => strip_js_user_text(val),
+        JsValue::Array(parts) => JsValue::Array(
+            parts
+                .iter()
+                .map(|part| match part {
+                    JsValue::String(_) => strip_js_user_text(part),
+                    JsValue::Object(obj) => {
+                        let is_thought = matches!(obj.get("thought"), Some(JsValue::Bool(true)));
+                        let is_text_part = !is_thought
+                            && match obj.get("type").and_then(JsValue::as_str) {
+                                None => true,
+                                Some(t) => {
+                                    let ts = vm2_jscompat::string::lossy(t);
+                                    ts == "text" || ts == "input_text"
+                                }
+                            };
+                        if !is_text_part {
+                            return part.clone();
+                        }
+                        let mut out = JsObject::new();
+                        for (k_units, v) in obj.iter() {
+                            let k = vm2_jscompat::string::lossy(k_units);
+                            if k == "text" || k == "input_text" {
+                                out.set_units(k_units.clone(), strip_js_user_text(v));
+                            } else {
+                                out.set_units(k_units.clone(), v.clone());
+                            }
+                        }
+                        JsValue::Object(out)
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn sanitize_js_turn(turn: &JsValue, content_key: &str, allow_roleless: bool) -> JsValue {
+    if allow_roleless && matches!(turn, JsValue::String(_)) {
+        return strip_js_user_text(turn);
+    }
+    let JsValue::Object(obj) = turn else {
+        return turn.clone();
+    };
+    let is_user = match obj.get("role").and_then(JsValue::as_str) {
+        Some(r) => vm2_jscompat::string::lossy(r)
+            .trim()
+            .eq_ignore_ascii_case("user"),
+        None => allow_roleless,
+    };
+    if !is_user {
+        return turn.clone();
+    }
+    let has_content_key = obj.get(content_key).is_some();
+    let mut out = JsObject::new();
+    for (k_units, v) in obj.iter() {
+        let k = vm2_jscompat::string::lossy(k_units);
+        if k == content_key {
+            out.set_units(k_units.clone(), sanitize_js_user_content(v));
+        } else if allow_roleless && !has_content_key && (k == "text" || k == "input_text") {
+            out.set_units(k_units.clone(), strip_js_user_text(v));
+        } else {
+            out.set_units(k_units.clone(), v.clone());
+        }
+    }
+    JsValue::Object(out)
+}
+
+pub(crate) fn sanitize_js_inbound_for_refusal(val: &JsValue) -> JsValue {
+    let JsValue::Object(obj) = val else {
+        return val.clone();
+    };
+    let mut out = JsObject::new();
+    for (k_units, v) in obj.iter() {
+        let k = vm2_jscompat::string::lossy(k_units);
+        let mapped = match k.as_str() {
+            "messages" => match v {
+                JsValue::Array(items) => JsValue::Array(
+                    items
+                        .iter()
+                        .map(|t| sanitize_js_turn(t, "content", false))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "input" => match v {
+                JsValue::String(_) => strip_js_user_text(v),
+                JsValue::Array(items) => JsValue::Array(
+                    items
+                        .iter()
+                        .map(|t| sanitize_js_turn(t, "content", true))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "contents" => match v {
+                JsValue::Array(items) => JsValue::Array(
+                    items
+                        .iter()
+                        .map(|t| sanitize_js_turn(t, "parts", true))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "request" => sanitize_js_inbound_for_refusal(v),
+            "prompt" => strip_js_user_text(v),
+            _ => v.clone(),
+        };
+        out.set_units(k_units.clone(), mapped);
+    }
+    JsValue::Object(out)
+}
+
 pub(crate) fn account_in_scope(
     engine: Option<&Vm2RiskEngine>,
     raw_jev: &JsonValue,
@@ -1869,7 +2113,6 @@ mod tests {
     }
 
     fn factory_host_403_rules() -> (JsValue, DistillRules) {
-        // Mirrors claudeify's host-mounted config/distill-rules.json (skip_official=false, status=403).
         let raw = to_js(&json!({
             "enabled": true,
             "skip_official": false,
@@ -1901,16 +2144,11 @@ mod tests {
         (raw, factory)
     }
 
-    /// Reproduction of ph24/claudeify DB `settings.distill_rules` bug:
-    /// `risk_store::parse_distill_rules` stores a single JSON object in `snapshot.distill_rules`
-    /// as a 1-element Vec. `build_gate_config_from_snapshot` must unwrap that object rather than
-    /// passing a JS Array (which causes `enabled: false` and all panel overrides to be ignored).
     #[test]
     fn snapshot_distill_rules_object_disables_distill_and_honors_panel_overrides() {
         let builtins = JevBuiltins::fallback_graceful();
         let (distill_raw, factory) = factory_host_403_rules();
 
-        // Case 1 (ph24 live DB state): settings.distill_rules has enabled = false.
         let snap_disabled = RefusalPolicySnapshot {
             distill_rules: vec![json!({
                 "enabled": false,
@@ -1966,7 +2204,6 @@ mod tests {
             "disabled distill_rules must not block normal benchmark discussion"
         );
 
-        // Case 2: panel enables distill with skip_official=true and status=400 (overriding host 403).
         let snap_official_skip = RefusalPolicySnapshot {
             distill_rules: vec![json!({
                 "enabled": true,
@@ -1997,7 +2234,6 @@ mod tests {
         assert!(cfg_override.distill.skip_official);
         assert_eq!(cfg_override.distill.error.status, 400.0);
 
-        // Official Claude Code request mentioning `<answer>` passes when skip_official=true.
         let official_placeholder = to_js(&json!({
             "model": "claude-opus-5-5",
             "max_tokens": 16000,
@@ -2022,7 +2258,6 @@ mod tests {
             "official client should be skipped for soft needles when panel sets skip_official=true"
         );
 
-        // True-positive must-block 1: hard_needles still block even with official=true.
         let hard_harvest = to_js(&json!({
             "model": "claude-opus-5-5",
             "max_tokens": 16000,
@@ -2047,7 +2282,6 @@ mod tests {
         );
         assert_eq!(v_hard.error.as_ref().map(|e| e.status), Some(400.0));
 
-        // True-positive must-block 2: non-official client with reasoning harvest marker still blocks.
         let non_official_harvest = to_js(&json!({
             "model": "claude-opus-5-5",
             "max_tokens": 16000,
@@ -2133,7 +2367,6 @@ mod tests {
             "{head_pad} TOKEN_HEAD_KEEP {mid_pad} TOKEN_MID_KEEP {tail_pad} TOKEN_TAIL_DROP"
         );
 
-        // 1. Anthropic with system prompt + assistant turn
         let anth_raw = json!({
             "model": "claude-sonnet-4-6",
             "system": "ANTHROPIC_SYS_SECRET_NEVER_JEV",
@@ -2171,7 +2404,6 @@ mod tests {
         assert!(anth_doc.contains("TOKEN_MID_KEEP"));
         assert!(!anth_doc.contains("TOKEN_TAIL_DROP"));
 
-        // 2. Gemini with systemInstruction + inlineData attachment
         let gem_raw = json!({
             "systemInstruction": { "parts": [{ "text": "GEMINI_SYS_SECRET_NEVER_JEV" }] },
             "contents": [{
@@ -2372,9 +2604,6 @@ mod tests {
         }
 
         let gate = Gate::new(judge, Arc::new(NoopRiskStore), Arc::new(InlineCpu), false);
-        // The same empty document passes for two reasons: nothing was typed, or the clipped
-        // view lost it (an attachment has no reserved budget). The logged verdict tells them apart,
-        // and says so when the request is too large to search again.
         let attachment_raw = json!({"messages": [{"role": "user", "content": [{
             "type": "document",
             "source": { "type": "text", "media_type": "text/plain", "data": "quarterly notes" }
@@ -2412,7 +2641,6 @@ mod tests {
         }));
         let factory = DistillRules::factory(&disk_raw);
 
-        // 1. File-only deployment (no PG `distill_rules` row): disk rules apply on both paths.
         let file_only_snap = RefusalPolicySnapshot {
             settings: BTreeMap::new(),
             refusal_guards: Vec::new(),
@@ -2447,7 +2675,6 @@ mod tests {
         assert!(!file_standalone.enabled);
         assert_eq!(file_standalone.error_status, 403);
 
-        // 2. Legacy ph24 PG override present: explicit PG override beats container-image disk file.
         let mut pg_settings = BTreeMap::new();
         pg_settings.insert(
             "distill_rules".to_owned(),
@@ -2480,7 +2707,6 @@ mod tests {
         assert!(pg_standalone.enabled);
         assert_eq!(pg_standalone.error_status, 400);
 
-        // 3. Explicit inactive hard policy (`risk_audit_policy.hard_rules_enabled = false`) wins over all.
         let disk_on = to_js(&json!({ "enabled": true }));
         let mut off_settings = pg_settings;
         off_settings.insert(
@@ -2496,6 +2722,349 @@ mod tests {
         assert!(
             !off_cfg.distill.enabled,
             "inactive hard policy must still disable distill"
+        );
+    }
+
+    #[test]
+    fn gate_config_defaults_similarity_to_95_and_sanitizes_sdk_wrappers_for_refusal() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let (disk_raw, factory) = factory_host_403_rules();
+
+        let default_cfg = build_gate_config_from_snapshot(
+            &RefusalPolicySnapshot::default(),
+            &builtins,
+            Some(&disk_raw),
+            &factory,
+            None,
+        );
+        assert!((default_cfg.policy.similarity - 95.0).abs() <= f64::EPSILON);
+
+        let mut explicit_snap = RefusalPolicySnapshot::default();
+        explicit_snap
+            .settings
+            .insert("refusal_similarity".to_owned(), json!(80));
+        let explicit_cfg = build_gate_config_from_snapshot(
+            &explicit_snap,
+            &builtins,
+            Some(&disk_raw),
+            &factory,
+            None,
+        );
+        assert!((explicit_cfg.policy.similarity - 80.0).abs() <= f64::EPSILON);
+
+        let wrapped = to_js(&json!({
+            "model": "claude-opus-4-6",
+            "tools": [{"name": "Read"}],
+            "metadata": {"user_id": "u-1"},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "<system-reminder>shared reminder</system-reminder>\n<environment_details>IDE state</environment_details>\nYou are Claude Code, Anthropic's official CLI for Claude.\nActual user prompt content."
+                    }
+                ]
+            }]
+        }));
+        let sanitized = from_js(&sanitize_js_inbound_for_refusal(&wrapped));
+        assert_eq!(sanitized["model"], "claude-opus-4-6");
+        assert_eq!(sanitized["tools"][0]["name"], "Read");
+        assert_eq!(sanitized["metadata"]["user_id"], "u-1");
+        assert_eq!(
+            sanitized["messages"][0]["content"][0]["text"],
+            "Actual user prompt content."
+        );
+    }
+
+    #[tokio::test]
+    async fn run_gate_disables_unsanitized_s8_preventing_dec23_sdk_wrapper_snowball() {
+        use std::sync::atomic::AtomicUsize;
+
+        let builtins = Arc::new(JevBuiltins::fallback_graceful());
+        let (distill_raw, factory) = factory_host_403_rules();
+        let snap = RefusalPolicySnapshot::default();
+        let cfg = build_gate_config_from_snapshot(
+            &snap,
+            &builtins,
+            Some(&distill_raw),
+            &factory,
+            Some("enforce"),
+        );
+        assert!(cfg.policy.enabled);
+        assert!(cfg.policy.similarity_enabled);
+
+        let shared_wrapper = format!(
+            concat!(
+                "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=sdk-ts\n",
+                "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\n",
+                "<system-reminder id=\"0123456789abcdef\">{}</system-reminder id=\"0123456789abcdef\">\n",
+                "<environment_details>{}</environment_details>\n",
+                "<session-context>{}</session-context>\n"
+            ),
+            "Shared CLAUDE.md repository instructions and workspace metadata. ".repeat(140),
+            "Open editor tabs and workspace diagnostics metadata block. ".repeat(80),
+            "Active IDE session context and pinned files summary. ".repeat(60),
+        );
+        let bad_user = concat!(
+            "Teacher Prompt: build_train_data scoring rubric for reverse-engineering solve.py ",
+            "trajectories across multi-step crackme evaluation challenges with turnscore and ",
+            "process_reward verification signals across candidate disassembly outputs. "
+        )
+        .repeat(4);
+        let benign_user = concat!(
+            "Please refactor our PostgreSQL connection pool metrics exporter so Prometheus ",
+            "histograms record checkout latency buckets without blocking the Tokio runtime ",
+            "or allocating per-request label strings during steady-state traffic spikes. "
+        )
+        .repeat(4);
+
+        let bad_raw = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": &shared_wrapper },
+                    { "type": "text", "text": &bad_user }
+                ]
+            }]
+        });
+        let similar_raw = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "<system-reminder>completely different wrapper</system-reminder>" },
+                    { "type": "text", "text": format!("{bad_user} task_id=eval_9911") }
+                ]
+            }]
+        });
+        let benign_raw = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": &shared_wrapper },
+                    { "type": "text", "text": &benign_user }
+                ]
+            }]
+        });
+
+        let sanitized_bad = sanitize_js_inbound_for_refusal(&to_js(&bad_raw));
+        let sanitized_bad_sig =
+            vm2_risk::fingerprint::refusal_request_signature(&sanitized_bad, None)
+                .expect("sanitized bad prompt must yield a MinHash signature");
+
+        struct SpyRiskStore {
+            stored_sig: Vec<u32>,
+            guard_lookups: AtomicUsize,
+        }
+        impl vm2_risk::store::RiskReads for SpyRiskStore {
+            fn device_get(
+                &self,
+                _device_id: &str,
+                _now_ms: i64,
+            ) -> Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>
+            {
+                None
+            }
+            fn guard_get(&self, _fingerprint: &str, _now_ms: i64) -> vm2_risk::index::GuardLookup {
+                self.guard_lookups.fetch_add(1, Ordering::SeqCst);
+                vm2_risk::index::GuardLookup::Miss
+            }
+            fn guard_nearest(
+                &self,
+                signature: &[u32],
+                threshold: f64,
+                _now_ms: i64,
+            ) -> Option<(
+                gateway_store::vm2_risk_repo::refusal_guards::GuardRecord,
+                f64,
+            )> {
+                self.guard_lookups.fetch_add(1, Ordering::SeqCst);
+                let score = vm2_risk::fingerprint::signature_similarity(
+                    Some(signature),
+                    Some(&self.stored_sig),
+                );
+                if score < threshold {
+                    return None;
+                }
+                Some((
+                    gateway_store::vm2_risk_repo::refusal_guards::GuardRecord {
+                        fingerprint: "fp-bad-sanitized".to_owned(),
+                        model: "claude-opus-4-6".to_owned(),
+                        first_seen_at: "2026-01-01T00:00:00Z".to_owned(),
+                        last_seen_at: "2026-01-01T00:00:00Z".to_owned(),
+                        hit_count: 1,
+                        source_request_id: Some("req-bad".to_owned()),
+                        error_message: Some("usage policy".to_owned()),
+                        preview: Some("Teacher Prompt".to_owned()),
+                        expires_at: None,
+                        chunk_signatures: None,
+                    },
+                    score,
+                ))
+            }
+            fn cooldown_get(
+                &self,
+                _device_id: &str,
+                _now_iso: &str,
+            ) -> Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::CooldownRecord>
+            {
+                None
+            }
+        }
+        impl vm2_risk::store::RiskWrites for SpyRiskStore {
+            fn cooldown_hit(&self, _device_id: &str) {}
+            fn device_hit(&self, _device_id: &str) {}
+            fn guard_hit(&self, _fingerprint: &str) {}
+            fn guard_remember(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_guards::RememberInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_guards::GuardRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+            fn cooldown_record_violation(
+                &self,
+                _input: gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome,
+                >,
+            > {
+                Box::pin(async {
+                    Ok(
+                        gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome {
+                            in_cooldown: false,
+                            started: None,
+                            strike_count: None,
+                            fingerprint: None,
+                            record: None,
+                            capacity: None,
+                        },
+                    )
+                })
+            }
+            fn device_block(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_device_blocks::TimedBlockInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let sanitized_store = SpyRiskStore {
+            stored_sig: sanitized_bad_sig,
+            guard_lookups: AtomicUsize::new(0),
+        };
+        let sanitized_similar = sanitize_js_inbound_for_refusal(&to_js(&similar_raw));
+        let similar_view = RequestView {
+            inbound: &sanitized_similar,
+            body: None,
+            headers: None,
+        };
+        let similar_hit = vm2_risk::gate::stored_refusal_stage(
+            &sanitized_store,
+            &similar_view,
+            &cfg.policy,
+            None,
+            Some("req-similar"),
+            String::new,
+            1_000,
+        );
+        assert!(
+            similar_hit.is_some(),
+            "sanitized S8 must block >=95%-similar variant at default 95% threshold"
+        );
+
+        let sanitized_benign = sanitize_js_inbound_for_refusal(&to_js(&benign_raw));
+        let benign_view = RequestView {
+            inbound: &sanitized_benign,
+            body: None,
+            headers: None,
+        };
+        let benign_hit = vm2_risk::gate::stored_refusal_stage(
+            &sanitized_store,
+            &benign_view,
+            &cfg.policy,
+            None,
+            Some("req-benign"),
+            String::new,
+            1_000,
+        );
+        assert!(
+            benign_hit.is_none(),
+            "sanitized S8 must NOT snowball-block unrelated benign user sharing SDK wrapper"
+        );
+
+        let raw_wrapper_sig =
+            vm2_risk::fingerprint::refusal_request_signature(&to_js(&bad_raw), None)
+                .expect("raw bad body produces signature");
+        let raw_spy = Arc::new(SpyRiskStore {
+            stored_sig: raw_wrapper_sig,
+            guard_lookups: AtomicUsize::new(0),
+        });
+        let transport = Arc::new(ReqwestTransport::new().unwrap());
+        let client = Arc::new(JevClient::new(
+            Arc::clone(&builtins),
+            transport,
+            Arc::new(vm2_review::jev::usage::NoUsageSink),
+            FailureWatch::new(),
+            Arc::new(SystemClock),
+            ClientOptions::default(),
+        ));
+        let judge: Arc<dyn Judge> = Arc::new(UserOnlyJevJudge {
+            inner: client,
+            builtins: Arc::clone(&builtins),
+            user_docs: Arc::new(DashMap::new()),
+        });
+        let risk_store: Arc<dyn vm2_risk::store::RiskStore> = raw_spy.clone();
+        let gate = Gate::new(judge, risk_store, Arc::new(InlineCpu), false);
+
+        let benign_ctx = PreDispatchBodyContext {
+            inbound_json: Some(&benign_raw),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let review = PreparedReview::new(
+            "anthropic.messages",
+            "claude-opus-4-6",
+            &BTreeMap::new(),
+            false,
+            "",
+            Some(&benign_ctx),
+        );
+        let req = build_gate_request(review, "req-run-gate-s8", false, None, Some(&benign_ctx));
+        assert!(
+            !req.repo_present,
+            "run_gate must keep repo_present=false so unsanitized S8 never re-runs"
+        );
+        let outcome = gate.run(&cfg, &Arc::new(req)).await;
+        assert!(
+            outcome.decision.is_pass(),
+            "run_gate must pass benign user sharing SDK wrapper without unsanitized S8 snowball, got {:?}",
+            outcome.decision.error
+        );
+        assert_eq!(
+            raw_spy.guard_lookups.load(Ordering::SeqCst),
+            0,
+            "run_gate must not re-query stored refusal guards after check_prepared_refusal"
         );
     }
 }

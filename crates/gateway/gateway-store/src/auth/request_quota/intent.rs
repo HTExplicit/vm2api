@@ -1,13 +1,9 @@
-//! Only the live recipients of one committed reservation batch can join.
-//! Collect arrivals during SQL round trips without a batch timer.
 use super::{RequestHold, StoreError, db_error};
 use deadpool_postgres::Client;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-/// Microseconds on this process's monotonic clock. Only values logged by one
-/// process are comparable; they order events when the wall clock is stepped.
 pub(super) fn mono_us() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START
@@ -61,9 +57,7 @@ pub(in crate::auth) enum Outcome {
     Uncertain,
 }
 
-// A registration is not permission to dispatch. Only the ingress future
-// holds a strong reference. Recheck it *after* the prepare COMMIT and BEGIN
-// of the separate intent transaction, before taking the SQL snapshot.
+// Recheck strong ref after prepare COMMIT and intent BEGIN, before taking SQL snapshot.
 pub(super) struct Registration {
     pub scheduler: String,
     pub live: std::sync::Weak<()>,
@@ -149,7 +143,6 @@ impl Group {
             let group = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = group.write(db).await {
-                    // Close late joiners on every error, including a lost BEGIN.
                     group.collecting.lock().take();
                     tracing::warn!(target:"gateway_dispatch::intent","intent batch failed: {e}");
                 }
@@ -159,9 +152,6 @@ impl Group {
     }
 
     async fn write(&self, mut db: Client) -> Result<(), StoreError> {
-        // Only siblings of this one reservation can join.
-        // A delayed sibling arriving during UPDATE/COMMIT can reuse the
-        // same checkout. Never wait for absent callers or retry an intent.
         loop {
             let tx = db.transaction().await.map_err(db_error)?;
             let mut intents = {
@@ -176,7 +166,6 @@ impl Group {
             if !submitted {
                 drop(tx);
             } else if self.commit(tx, intents).await? {
-                // Do not submit additional SQL on a broken connection.
                 self.collecting.lock().take();
                 return Ok(());
             }
@@ -184,8 +173,7 @@ impl Group {
             if lock.as_ref().is_none_or(|b| b.intents.is_empty()) {
                 lock.take();
                 drop(lock);
-                // Never pass on a checkout with a queued rollback, a lost
-                // COMMIT or a sibling still waiting for its own intent.
+                // Never hand off a checkout with a queued rollback, lost COMMIT, or pending sibling.
                 if submitted && let Some(lane) = &self.handoff {
                     lane.offer_intent(db);
                 }
@@ -221,6 +209,19 @@ async fn commit(
     let setup =
         tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'");
     let update = async {
+        if let ([op], [scheduler]) = (ops, schedulers) {
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE request_quota_holds h SET prepare_until=NULL,
+                     dispatch_intent_at=clock_timestamp(), scheduler_request_id=$2
+                     WHERE h.op_id=$1 AND h.api_key_id=$3 AND h.owner_id=$4
+                     AND h.prepare_until>clock_timestamp() AND h.terminal_delta IS NULL
+                     AND h.scheduler_request_id IS NULL AND h.dispatch_intent_at IS NULL
+                     RETURNING h.op_id",
+                )
+                .await?;
+            return tx.query(&stmt, &[op, scheduler, &key, &owner]).await;
+        }
         let stmt = tx
             .prepare_cached(
                 "UPDATE request_quota_holds h SET prepare_until=NULL,

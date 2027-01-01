@@ -16,9 +16,6 @@ use scheduler_proto::{
 };
 use std::time::Instant;
 
-/// Whether an OpenAI (`codex_vm`) lease's `session_id_source` represents a real/sticky session
-/// that should remain visible in `codex_recent_sessions` during the configured idle window, rather
-/// than a synthetic one-shot request UUID (`generated_random`, `derived_ephemeral`, etc.).
 fn is_codex_recent_session_trackable(source: Option<&str>) -> bool {
     let Some(src) = source else {
         return true;
@@ -30,7 +27,6 @@ fn is_codex_recent_session_trackable(source: Option<&str>) -> bool {
 }
 
 impl SchedulerEngine {
-    /// Compute sticky generations upfront and insert `ActiveLease` into `self.leases` in a SINGLE write.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finalize_reserved_slot(
         &self,
@@ -48,8 +44,7 @@ impl SchedulerEngine {
         event_kind: SchedulerEventKind,
     ) -> AcquireResponse {
         let now = self.now_ms();
-        // A return to a previously used pool is still an account switch. Its local
-        // binding can predate the last turn and would reuse an old outbound epoch.
+        // Returning to a previously used pool is still an account switch; avoid reusing an old outbound epoch.
         let cross_pool_account = !req.api_key_scope.resource_routes.is_empty()
             && slot.node_type != NodeType::ApiEndpoint
             && !explain.is_downgraded;
@@ -116,8 +111,7 @@ impl SchedulerEngine {
             gate_guard.take().map(GateHoldGuard::disarm_into_parts)
         };
 
-        // Continuing a response on its issuing slot must not move the text pin,
-        // including when the remembered stand-in wins a queued reservation.
+        // Continuing a response on its issuing slot must not move the text pin, even via a queued stand-in.
         let keep_session_pin = keep_session_pin
             || (slot.node_type == NodeType::CodexVm
                 && req.is_tool_continuation
@@ -125,7 +119,7 @@ impl SchedulerEngine {
                     .as_ref()
                     .is_some_and(|prior| prior != slot.node_key));
         let lease = ActiveLease {
-            lifecycle: Default::default(),
+            lifecycle: std::sync::Arc::new(parking_lot::Mutex::new(slot.publication)),
             feedback: if slot.node_type == NodeType::CodexVm {
                 self.nodes
                     .get(&slot.node_key)
@@ -201,8 +195,7 @@ impl SchedulerEngine {
         let request_id = lease.request_id.clone();
 
         if !dry_run {
-            // Daily admission and joint queue arbitration can still roll back a raw slot.
-            // Only the winning reservation consumes a former independent idle seat.
+            // Consume a former independent idle seat only after daily admission and joint queue arbitration succeed.
             if lease.parent_session_key.is_some()
                 && !lease.is_ephemeral_probe
                 && let Some(mut stick) = self
@@ -280,7 +273,6 @@ impl SchedulerEngine {
         resp
     }
 
-    /// `/internal/v1/schedule/heartbeat`: Batch lease TTL renewal.
     pub fn heartbeat(&self, req: HeartbeatRequest) -> HeartbeatResponse {
         let now = self.now_ms();
         let new_exp = now.saturating_add(self.opts.lease_ttl_ms);
@@ -308,15 +300,10 @@ impl SchedulerEngine {
         }
     }
 
-    /// `/internal/v1/schedule/commit`: Idempotent first-byte / success commit writing sticky
-    /// bindings, committing daily session reservation, updating O(1) recent-session cache,
-    /// and clearing Sink/failures.
     pub fn commit(&self, req: CommitRequest) -> CommitResponse {
         self.commit_with_hook_and_images(req, None, || {})
     }
 
-    /// Commit a lease while explicitly specifying the actual generated image count
-    /// (`Some(0)` releases the pending image reservation without charging the daily budget).
     pub fn commit_with_images(
         &self,
         lease_id: scheduler_proto::LeaseId,
@@ -372,11 +359,6 @@ impl SchedulerEngine {
         }
 
         before_publish();
-        // Record first-byte commit on the node without resetting `consecutive_failures`,
-        // `node_cooldown_step`, `sink_seq`, or `last_success_at_ms`; full healthy recovery is
-        // deferred until `release(ReleaseOutcome::Ok)` so half-dead nodes that emit a first byte
-        // and then drop mid-stream cannot stay stuck at step 0 forever. A half-open probe still
-        // releases its transient ban here.
         let mut cleared_cooldown = false;
         let stripe = self.health_tracker.lock_codex(&lease_snapshot.node_key);
         let current = self.accept_codex_feedback(&lease_snapshot, None, false);
@@ -451,7 +433,10 @@ impl SchedulerEngine {
             );
         }
 
-        if !lease_snapshot.is_ephemeral_probe
+        if !matches!(
+            publication.as_deref(),
+            Some(SessionPublication::CodexBranch { .. })
+        ) && !lease_snapshot.is_ephemeral_probe
             && let Some(pool) = snap.get_vendor_pool(
                 &lease_snapshot.resolved_pool_id,
                 lease_snapshot.settings_family,
@@ -460,15 +445,12 @@ impl SchedulerEngine {
         {
             let sess_ttl_ms = pool.session_ttl_seconds.saturating_mul(1000);
             let mach_ttl_ms = pool.machine_ttl_seconds.saturating_mul(1000);
-            // Recheck under each binding shard. A competing topology eviction
-            // either sees this write or has already published the removal.
             let still_member = || {
                 self.config
                     .load()
                     .is_enabled_member(&pool.id, &lease_snapshot.node_key)
             };
 
-            // L1 session_sticks write + O(1) secondary, held-seat, and recent-session index updates
             let _reset = self.sticky_reset.read();
             if let Some(slot) = pool
                 .session_sticky_enabled
@@ -482,11 +464,9 @@ impl SchedulerEngine {
                     *state = SessionPublication::Sticky;
                 }
                 let s_key = lease_snapshot.session_key.clone();
-                // Serialize the binding, node indexes and delta with same-key removal.
                 let mut prev_pinned: Option<NodeKey> = None;
                 let mut entry = slot
                     .and_modify(|stick| {
-                        // Expiry may precede the next periodic reap.
                         if now > stick.expires_at_ms && stick.pinned_node == lease_snapshot.node_key
                         {
                             stick.generation = stick.generation.saturating_add(1);
@@ -523,7 +503,6 @@ impl SchedulerEngine {
                 let prev_stand_in = entry.stand_in_node.clone();
                 if !lease_snapshot.keep_session_pin {
                     if entry.pinned_node != lease_snapshot.node_key {
-                        // A concurrent repin can supersede the acquire-time target.
                         entry.generation = entry.generation.saturating_add(1);
                         prev_pinned = Some(entry.pinned_node.clone());
                         entry.pinned_node = lease_snapshot.node_key.clone();
@@ -538,8 +517,6 @@ impl SchedulerEngine {
                     entry.machine_id = lease_snapshot.machine_id.clone();
                     entry.stood_in = lease_snapshot.stood_in;
                 }
-                // A reset on an empty node after acquire still fences this
-                // in-flight lease, including a preserved home pin.
                 let floor = self.max_reset_watermark(
                     &s_key,
                     &pool.id,
@@ -568,13 +545,9 @@ impl SchedulerEngine {
                     }
                 }
                 if *pinned_node != lease_snapshot.node_key {
-                    // When a Codex session is temporarily served by a stand-in node, show the
-                    // occupied session only on the active serving node (no double-counting).
                     self.remove_node_held_seat(pinned_node, &s_key);
                     self.remove_node_codex_recent_session(pinned_node, &s_key);
                 }
-                // A running request already owns the online seat. Only successful release
-                // may start an idle interval, from the end of the stream.
                 self.remove_node_held_seat(&lease_snapshot.node_key, &s_key);
                 self.record_latest_session_stick(
                     s_key.model_family,
@@ -609,7 +582,6 @@ impl SchedulerEngine {
                 }
                 self.publish_session_link(&lease_snapshot, None, now.saturating_add(sess_ttl_ms));
             }
-            // L2 machine_sticks write ONLY when `!preserve_machine_home && !stood_in`!
             if pool.machine_sticky_enabled
                 && !lease_snapshot.preserve_machine_home
                 && !lease_snapshot.stood_in
@@ -624,9 +596,6 @@ impl SchedulerEngine {
                         lease_snapshot.model_family,
                         mid,
                     );
-                    // §12-3: a live L2 device binding is never moved to another node by a commit
-                    // (slot switch, ban, cooldown, spill all land here); it only ends at its own
-                    // `expires_at_ms` or when node removal / an invalid account clears it.
                     let held_elsewhere = self.machine_sticks.get(&m_key).is_some_and(|e| {
                         e.home_node != lease_snapshot.node_key && now <= e.expires_at_ms
                     });
@@ -673,7 +642,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// `/internal/v1/schedule/release`: Idempotent final release of VM slot + SessionGate.
     pub fn release(&self, req: ReleaseRequest) -> ReleaseResponse {
         let failure = if !matches!(req.outcome, ReleaseOutcome::Ok | ReleaseOutcome::Aborted)
             && (req.http_status.is_some()
@@ -702,7 +670,6 @@ impl SchedulerEngine {
                 if let Some(lease) = self.leases.get(&req.lease_id) {
                     let node_type = lease.node_type;
                     let node_key = lease.node_key.clone();
-                    // Codex headers and frames were applied under the request grant at ingress.
                     if node_type != NodeType::CodexVm
                         && !qh.skip_live_telemetry
                         && let Some(rt) = self.nodes.get(&node_key)
@@ -745,7 +712,6 @@ impl SchedulerEngine {
     fn take_lease(&self, lease_id: &str, expired_at: Option<u64>) -> Option<ActiveLease> {
         let lifecycle = self.leases.get(lease_id)?.lifecycle.clone();
         let _published = lifecycle.lock();
-        // Heartbeat writes under the same shard lock. Recheck expiry atomically with removal.
         self.leases
             .remove_if(lease_id, |_, lease| {
                 expired_at.is_none_or(|cutoff| lease.expires_at_ms <= cutoff)
@@ -760,17 +726,19 @@ impl SchedulerEngine {
     ) -> Option<ActiveLease> {
         let lifecycle = self.leases.get(lease_id)?.lifecycle.clone();
         let published = lifecycle.lock();
-        // Parent verification reads leases before held seats. Keep the lease visible
-        // through publication, without nesting a leases shard with the sticky shard.
         let lease = self.leases.get(lease_id)?.clone();
-        if !lease.is_ephemeral_probe {
+        if let SessionPublication::CodexBranch { holder, followup } = *published {
+            if lease.committed
+                && let Some(history) = followup
+            {
+                self.remember_codex_history(&lease.session_key, &lease, history, Some(holder));
+            }
+        } else if !lease.is_ephemeral_probe {
             self.publish_completed_turn(&lease, *published, self.now_ms(), before_publish);
         }
         self.leases.remove(lease_id).map(|(_, lease)| lease)
     }
 
-    /// Release ONLY the node concurrency/session slot while extracting the immutable
-    /// `(gate_key, gate_token)` back into a live `GateHoldGuard` for `/schedule/switch`.
     pub(super) fn release_node_slot_keeping_gate(
         &self,
         lease_id: &str,
@@ -790,8 +758,6 @@ impl SchedulerEngine {
             }
         }
 
-        // Record failed probe timestamp before clearing `probe_in_flight` so concurrent
-        // or immediate follow-up switches honor the 1000ms minimum probeOne interval.
         let failed_probe_ts = if lease.is_probe_one && !lease.committed {
             let ts = self.now_ms();
             self.record_pool_probe_timestamp(&lease.resolved_pool_id, ts);
@@ -800,7 +766,6 @@ impl SchedulerEngine {
             None
         };
 
-        // Release node slot (NodeMutable lock only, never nested with SessionGate!)
         if lease.committed && !lease.is_ephemeral_probe {
             self.clear_held_seat_if_last_turn(&lease.node_key, &lease.session_key, lease.node_type);
         }
@@ -814,13 +779,6 @@ impl SchedulerEngine {
         Ok((lease, gate_guard))
     }
 
-    /// Unified single exit point for normal release, abort, timeout reap, and epoch orphan reap.
-    ///
-    /// Strict lock sequence (never nested!):
-    /// 1. Roll back uncommitted daily session reservation (if any).
-    /// 2. Apply health/failure attribution (so newly triggered cooldown/sink is visible before handoff!).
-    /// 3. Decrement node slot -> trigger O(1) direct handoff to `PoolAdmissionQueue`.
-    /// 4. Release immutable SessionGate + FIFO handoff.
     pub(super) fn release_lease_internal(
         &self,
         lease_id: &str,
@@ -849,7 +807,68 @@ impl SchedulerEngine {
         let Some(lease) = lease else {
             return false;
         };
+        self.finish_release(lease, outcome, failure, ttft_ms, expired_at)
+    }
 
+    pub fn is_codex_branch(&self, lease_id: &str) -> bool {
+        let lifecycle = self
+            .leases
+            .get(lease_id)
+            .map(|lease| lease.lifecycle.clone());
+        lifecycle
+            .is_some_and(|state| matches!(*state.lock(), SessionPublication::CodexBranch { .. }))
+    }
+
+    fn remember_codex_history(
+        &self,
+        key: &ScopedSessionKey,
+        lease: &ActiveLease,
+        history: [u8; 32],
+        holder: Option<crate::GateToken>,
+    ) {
+        const LIMIT: usize = 4096;
+        let now = self.now_ms();
+        let mut turns = self.cancelled_turns.lock();
+        if turns.contains_key(key) && holder.is_some()
+            || turns.len() >= LIMIT && !turns.contains_key(key)
+        {
+            return;
+        }
+        turns.insert(
+            key.clone(),
+            super::CancelledTurn {
+                history,
+                expires_at_ms: now.saturating_add(10_000),
+                node: lease.node_key.clone(),
+                grant: lease.codex_grant.clone(),
+                holder,
+            },
+        );
+    }
+
+    pub fn cancel_codex_turn(&self, lease_id: &str, history: [u8; 32]) -> bool {
+        let Some(lease) = self.take_lease(lease_id, None) else {
+            return false;
+        };
+        if let Some((key, _)) = &lease.gate_hold
+            && lease.node_type == NodeType::CodexVm
+            && !lease.strict_session_overflow
+            && !key.api_key_id.is_empty()
+        {
+            self.remember_codex_history(key, &lease, history, None);
+        }
+        self.finish_release(lease, ReleaseOutcome::Aborted, None, None, None)
+    }
+
+    fn finish_release(
+        &self,
+        lease: ActiveLease,
+        outcome: ReleaseOutcome,
+        failure: Option<&FailureReport>,
+        ttft_ms: Option<u64>,
+        expired_at: Option<u64>,
+    ) -> bool {
+        let lease_id = &lease.lease_id;
         let now = self.now_ms();
         let failed_probe_ts =
             if lease.is_probe_one && !lease.committed && outcome != ReleaseOutcome::Ok {
@@ -859,7 +878,6 @@ impl SchedulerEngine {
                 None
             };
 
-        // Roll back uncommitted daily session reservation on abort/error/timeout.
         if !lease.committed {
             if let Some(acc_key) = lease.daily_account_key.as_deref() {
                 self.daily_ledger.rollback(acc_key, &lease.lease_id);
@@ -869,8 +887,6 @@ impl SchedulerEngine {
             }
         }
 
-        // Step 1: Health / sticky attribution BEFORE triggering handoff so any newly applied
-        // cooldown/429-sink is immediately respected by woken waiters!
         if outcome == ReleaseOutcome::Ok {
             let _guard = self.health_tracker.lock_codex(&lease.node_key);
             if self.accept_codex_feedback(&lease, None, true) {
@@ -952,15 +968,11 @@ impl SchedulerEngine {
                 }
             }
         } else {
-            // A 401 from a lease that began before the slot's latest OAuth rotation reports the
-            // token that rotation replaced (#4740). It is not a node fault: neither the sticky
-            // pins nor the node's quality may react to it.
             let stale_rotation_401 = failure
                 .is_some_and(|f| self.is_stale_rotation_credential_rejection(&lease, f, now));
             let node_fault = outcome == ReleaseOutcome::Error
                 && !stale_rotation_401
                 && failure.is_some_and(|f| {
-                    // A slot that is only parked or in C-class soft backoff keeps its sticky pins.
                     !health::is_request_scoped_failure(lease.node_type, f)
                         && !health::is_c_class_soft_backoff_failure(lease.node_type, f)
                         && !health::is_kernel_local_cooldown(lease.node_type, f)
@@ -1014,7 +1026,6 @@ impl SchedulerEngine {
             }
         }
 
-        // Step 2: Release the VM slot before handing off queued requests.
         if outcome != ReleaseOutcome::Ok
             && !lease.is_ephemeral_probe
             && lease.parent_session_key.is_none()
@@ -1022,14 +1033,11 @@ impl SchedulerEngine {
             self.clear_held_seat_if_last_turn(&lease.node_key, &lease.session_key, lease.node_type);
         }
         if expired_at.is_some() {
-            // Losing a heartbeat does not prove that upstream stopped executing.
-            // Drop without explicit release to quarantine the remote owner.
             self.execution_permits.remove(&lease.lease_id);
         }
         self.decrement_node_slot(&lease, failed_probe_ts);
         self.try_handoff_for_node(&lease.node_key);
 
-        // Step 3: Release immutable SessionGate + FIFO handoff (session_gates shard lock ONLY)
         if let Some((gate_key, gate_token)) = &lease.gate_hold {
             self.session_gates.release(gate_key, *gate_token);
         }
@@ -1068,11 +1076,7 @@ impl SchedulerEngine {
             else {
                 return;
             };
-            // A heartbeat can keep the stream alive past its commit-time TTL.
-            // Renew the intermediate from completion without reserving a seat.
             let expires = now.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
-            // A missing sticky record may have been explicitly deleted. Only
-            // link-only commits can renew without the original binding.
             if published == SessionPublication::LinkOnly {
                 let _reset = self.sticky_reset.read();
                 if self
@@ -1113,7 +1117,6 @@ impl SchedulerEngine {
         if key.session_id.is_empty() {
             return;
         }
-        // Keep the shard through delta publication, in the same order as delete.
         let stick = self.session_sticks.get_mut(key).filter(|s| {
             s.is_primary
                 && s.publisher
@@ -1125,8 +1128,6 @@ impl SchedulerEngine {
             return;
         };
         let mut st = rt.inner.lock();
-        // Sync publishes its snapshot before trimming under this lock. Either it
-        // observes our seat or we observe its new window, including zero.
         let snap = self.config.load();
         let pool = snap.get_vendor_pool(&lease.resolved_pool_id, lease.settings_family);
         let Some(pool) = pool
@@ -1148,7 +1149,6 @@ impl SchedulerEngine {
             return;
         }
         let Some(mut stick) = stick else { return };
-        // Only the Codex conversation window still counts idle sessions.
         let start = if lease.node_type == NodeType::CodexVm {
             st.upsert_held_seat(key.clone(), true, now, window);
             st.held_seats[key].last_seen_ms
@@ -1189,7 +1189,6 @@ impl SchedulerEngine {
         session_key: &ScopedSessionKey,
         node_type: NodeType,
     ) {
-        // The sticky shard comes before the node lock, as in `publish_completed_turn`.
         let stick = self.session_sticks.get_mut(session_key);
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
@@ -1226,14 +1225,9 @@ impl SchedulerEngine {
                 lease.account_key.as_ref(),
             );
         } else if let Some(key) = lease.account_key.as_ref() {
-            // Defensive: node runtime state gone, so the node slot cannot be rolled back, but
-            // the account reservation is engine-global and is released exactly once per lease.
             self.account_caps.release(key);
         }
-        // The last turn (including a child) can make a previously online root
-        // evictable for the first time since a capacity reduction.
         self.trim_idle_capacity(&lease.node_key, self.now_ms());
-        // Publish availability only after rolling back live local accounting.
         if let Some((_, permit)) = self.execution_permits.remove(&lease.lease_id) {
             permit.release();
         }

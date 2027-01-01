@@ -13,21 +13,75 @@ use super::{
     GeminiLineageInflightGuard, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiToolContinuationEntry, GeminiToolContinuationStore, GeminiTurnLogAction,
     GenericStreamMaskState, HeaderMap, InboundEndpointKind, Instant, KeepaliveTarget, LeaseGuard,
-    LogSink, PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog,
-    ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome, ResolvedRequestLog,
-    RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode, SseRedactionRestorer,
-    SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective, TargetChannel,
-    ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream, UnifiedRequestContext,
-    UnifiedUsageLogMeta, Utf8SseFrameDecoder, Value, VmRuntimeRecord, WireProtocol,
-    advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    LogSink, NonResumableToolContinuationStore, PersonaHideConfig, PersonaResponseMaskConfig,
+    PreviousResponseStore, PriceCatalog, ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry,
+    ReleaseOutcome, ResolvedRequestLog, SchedulerEngine, SidebandObservabilitySink, SseMode,
+    SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective,
+    TargetChannel, ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream,
+    UnifiedRequestContext, UnifiedUsageLogMeta, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
+    WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, classify_upstream_400_error, clear_gemini_continuation_ids,
     collect_response_custom_call_ids, collect_response_namespaced_tools,
     commit_gemini_tool_continuation, committed_stream_log_outcome, encode_stream_events,
     enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation, flush_stream_tail,
     is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
     prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log, valid_utf8_prefix_len,
+    record_usage_and_billing_standalone, refusal_recovery_grace, session_id_for_log,
+    stop_reason_denies_tool_continuation, tool_continuation_session_scope, valid_utf8_prefix_len,
 };
+
+fn restore_claude_client_tool_use_id(id_map: &AttemptIdMap, raw: &str) -> String {
+    let from_table = id_map.to_client_tool_id(raw);
+    if from_table != raw {
+        return from_table.to_owned();
+    }
+    if id_map.to_upstream_tool_id(raw) != raw {
+        return raw.to_owned();
+    }
+    if let Some(seed) = id_map.tool_id_seed() {
+        let unmapped = gateway_proto::tool_id::unmap_tool_use_id_from_account(seed, raw);
+        if unmapped != raw {
+            return unmapped;
+        }
+    }
+    raw.to_owned()
+}
+
+fn collect_claude_stream_tool_use_ids(
+    target_channel: TargetChannel,
+    events: &[FlatStreamEvent],
+    id_map: &AttemptIdMap,
+    out: &mut Vec<String>,
+    open_tool_indices: &mut BTreeSet<u32>,
+) {
+    if !matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag
+            | TargetChannel::CcNativeShm
+            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+    ) {
+        return;
+    }
+    for ev in events {
+        match ev {
+            FlatStreamEvent::ToolCallStart { index, call_id, .. } => {
+                open_tool_indices.insert(*index);
+                if out.len() >= 64 {
+                    continue;
+                }
+                let restored = restore_claude_client_tool_use_id(id_map, call_id);
+                let client_id = restored.trim();
+                if !client_id.is_empty() && !out.iter().any(|seen| seen == client_id) {
+                    out.push(client_id.to_owned());
+                }
+            }
+            FlatStreamEvent::ToolCallEnd { index, .. } => {
+                open_tool_indices.remove(index);
+            }
+            _ => {}
+        }
+    }
+}
 
 fn mark_gemini_stream_conv_conflicted(
     record_gemini_lineage: bool,
@@ -130,11 +184,12 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) delivery_mode: SseMode,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
     pub(super) raw_persona_hide: Option<PersonaHideConfig>,
-    /// Platform of the serving account when a refusal may be written back, else `None`.
+    pub(super) guard_400: Option<super::refusal::Upstream400Guard>,
+    pub(super) pre_dispatch_gate: Arc<dyn gateway_risk::PreDispatchGate>,
+    pub(super) inbound_proto: WireProtocol,
     pub(super) risk_platform: Option<&'static str>,
-    pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
-    pub(super) risk_principal: RiskPrincipal,
     pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) resume_session_key_clone: Option<String>,
     pub(super) slot_id_str: String,
@@ -149,9 +204,17 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) jev_state_clone: Option<String>,
     pub(super) intercept_clone: Option<String>,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
+    pub(super) non_resumable_tool_continuations: Arc<NonResumableToolContinuationStore>,
+    pub(super) raw_id_map: AttemptIdMap,
 }
 
-pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
+// Construct both stream futures inside synchronous spawn helpers. In debug builds
+// their temporaries otherwise occupy the dispatcher's poll frame even before commit.
+pub(super) fn spawn_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
+    tokio::spawn(run_raw_sse_stream_task(args));
+}
+
+async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     let RawSseStreamTaskArgs {
         history,
         stream_inflight,
@@ -197,10 +260,12 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         delivery_mode,
         quota_hdrs,
         pending_read,
+        pending_context_baseline,
         raw_persona_hide,
+        guard_400,
+        pre_dispatch_gate,
+        inbound_proto,
         risk_platform,
-        pre_dispatch,
-        risk_principal,
         inbound_json,
         resume_session_key_clone,
         slot_id_str,
@@ -215,6 +280,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         jev_state_clone,
         intercept_clone,
         codex_degraded_cell,
+        non_resumable_tool_continuations,
+        raw_id_map,
     } = args;
     let _stream_inflight = stream_inflight;
     let mut inflight_guard = inflight_guard;
@@ -255,6 +322,17 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 billing,
             )
         };
+    let guard_result = Arc::new(std::sync::OnceLock::new());
+    if let (Some(processor), Some(guard)) = (&mut processor_opt, guard_400) {
+        let result = Arc::clone(&guard_result);
+        let ctx = ctx_clone.clone();
+        processor.set_bad_request_mapper(move |error| async move {
+            let block = guard.evaluate(&ctx, &error, None, None).await?;
+            let client = block.client.clone();
+            result.get_or_init(|| block);
+            Some(client)
+        });
+    }
     let mut raw_finish_error_message: Option<String> = None;
     let mut transport_timed_out = false;
     let (outcome, truncated_resp_cap) = if let Some(done_outcome) = pre_commit_verified_outcome {
@@ -326,7 +404,12 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                     }
                     Ok(Some(Err(err))) => {
                         transport_timed_out = err.kind.as_error_class() == ErrorClass::Timeout;
-                        truncated = true;
+                        // Keep truncated settlement on delivery. A closed downstream
+                        // follows the existing protocol_error cancellation path.
+                        match processor.flush_truncated_public_prefix().await {
+                            Ok(()) => truncated = true,
+                            Err(error) => protocol_error = Some(error),
+                        }
                         break;
                     }
                     Ok(None) => break,
@@ -449,7 +532,6 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     let (
         mut usage,
         saw_refusal,
-        raw_stop_details_category,
         stream_err_class,
         stream_err_type,
         stream_err_message,
@@ -468,7 +550,6 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             out.stop_reason
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
-            out.stop_details_category.clone(),
             out.error_class,
             out.error_type.as_deref().map(str::to_owned),
             out.error_message.clone(),
@@ -481,28 +562,18 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 .observed_stop_reason
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
-            telemetry
-                .observed_extra_billing
-                .stop_details_category
-                .as_deref()
-                .map(CompactString::from),
             None,
             None,
             None,
             telemetry.observed_service_tier.clone(),
         )
     };
-    let mid_stream_verdict = stream_err_message
-        .as_deref()
-        .filter(|_| {
-            gateway_proto::sse_error_type_allows_policy_refusal(
-                stream_err_type.as_deref().unwrap_or(""),
-            )
-        })
-        .and_then(|msg| classify_upstream_400_error(400, stream_err_type.as_deref(), msg, None))
-        .filter(|v| v.is_policy_refusal);
-    let mid_stream_refusal =
-        stream_err_class == Some(ErrorClass::Refusal) || mid_stream_verdict.is_some();
+    let frame_status = outcome.as_ref().and_then(|out| out.error_status);
+    let mid_stream_refusal = frame_status == Some(400)
+        && (stream_err_class == Some(ErrorClass::Refusal)
+            || guard_result
+                .get()
+                .is_some_and(|b| b.client.code == "refusal_guard"));
     // A refused stream cut off without an error frame is still a refusal, not an account fault.
     let ended_as_refusal = mid_stream_refusal || (truncated && saw_refusal && !transport_timed_out);
     if !truncated
@@ -515,17 +586,6 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     if let Some(ref hide_cfg) = raw_persona_hide {
         apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
     }
-
-    // HTTP 200 SSE streams (including `stop_reason == "refusal"` and mid-stream `event: error`
-    // frames) never record session/device bans or poison `refusal_guards`: only genuine upstream
-    // HTTP 400 responses may ban a session. Keep `saw_refusal` / `mid_stream_refusal` strictly
-    // for `ended_as_refusal` lease accounting so accounts are not penalized as 502.
-    let _ = (
-        &pre_dispatch,
-        &risk_principal,
-        &risk_platform,
-        &raw_stop_details_category,
-    );
 
     if truncated || stream_err_class.is_some() {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
@@ -541,7 +601,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 ReleaseOutcome::Error
             },
             FailureReport {
-                http_status: if ended_as_refusal { 400 } else { 502 },
+                http_status: frame_status.unwrap_or(if ended_as_refusal { 400 } else { 502 }),
                 error_class: release_err_class,
                 error_message: stream_err_message
                     .clone()
@@ -567,10 +627,30 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         }
         // Report per-hop TTFT to scheduler quality stats so queue wait and earlier retries do not
         // penalize the node that served the stream.
+        let history_restored = history.as_ref().is_some_and(|ticket| ticket.restored);
         if outcome.as_ref().is_some_and(|o| o.terminal_verified)
             && let Some(ticket) = history
         {
             ticket.commit(raw_history_usage);
+        }
+        if outcome.as_ref().is_some_and(|o| o.terminal_verified)
+            && let Some(ctx_base) = pending_context_baseline
+        {
+            let has_multi_iter = outcome.as_ref().is_some_and(|o| {
+                o.web_search_requests > 0
+                    || o.usage_iterations.as_ref().is_some_and(|i| !i.is_empty())
+            }) || telemetry.observed_extra_billing.web_search_requests > 0
+                || !telemetry.observed_extra_billing.advisor_usage.is_empty();
+            if let Some(obs) = ctx_base.commit(
+                raw_history_usage,
+                outcome.as_ref().and_then(|o| o.message_id.as_deref()),
+                has_multi_iter,
+                history_restored,
+            ) {
+                stream_diagnostics
+                    .error_details
+                    .insert("context_limit_observe".into(), obs);
+            }
         }
         let _ = lease_guard.release_ok(
             stream_diagnostics
@@ -619,6 +699,54 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         .map(str::to_owned)
         .or(telemetry.observed_stop_reason)
         .or_else(|| mid_stream_refusal.then(|| "refusal".to_owned()));
+    if !mid_stream_refusal {
+        super::refusal::maybe_report_safe_jev_200_policy_stop(
+            pre_dispatch_gate.as_ref(),
+            &ctx_clone,
+            inbound_proto,
+            risk_platform,
+            target_channel,
+            inbound_json.as_ref(),
+            None,
+            stop_reason.as_deref(),
+            None,
+            extra_billing.stop_details_category.as_deref(),
+        );
+    }
+    if matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag
+            | TargetChannel::CcNativeShm
+            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+    ) && !telemetry.observed_tool_use_ids.is_empty()
+        && stop_reason_denies_tool_continuation(stop_reason.as_deref(), ended_as_refusal)
+    {
+        let mut blocked_ids = Vec::with_capacity(telemetry.observed_tool_use_ids.len());
+        for raw_id in &telemetry.observed_tool_use_ids {
+            let client_id = restore_claude_client_tool_use_id(&raw_id_map, raw_id);
+            if client_id != *raw_id {
+                blocked_ids.push(raw_id.clone());
+            }
+            blocked_ids.push(client_id);
+        }
+        let cont_scope = tool_continuation_session_scope(
+            ctx_clone.api_key.id.as_str(),
+            scheduler_session_clone.as_deref(),
+            resume_session_key_clone.as_deref(),
+        );
+        non_resumable_tool_continuations.record_non_resumable_tool_ids(
+            ctx_clone.api_key.id.as_str(),
+            cont_scope.as_deref(),
+            refusal_recovery_grace(
+                outcome
+                    .as_ref()
+                    .and_then(|o| o.stop_details_category.as_deref())
+                    .or(extra_billing.stop_details_category.as_deref()),
+                outcome.as_ref().is_some_and(|o| o.has_incomplete_tool_use),
+            ),
+            blocked_ids,
+        );
+    }
     let final_state = if ended_as_refusal {
         "refusal"
     } else if truncated || stream_err_class.is_some() {
@@ -626,7 +754,10 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     } else {
         "verified"
     };
-    let error_code = if ended_as_refusal {
+    let error_code = if let Some(block) = guard_result.get() {
+        stream_diagnostics.refusal_details = Some(block.details.clone());
+        Some(block.client.code.to_string())
+    } else if ended_as_refusal {
         stream_err_type.or_else(|| Some("refusal".to_owned()))
     } else if truncated || stream_err_class.is_some() {
         Some(
@@ -789,6 +920,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) framer: Utf8SseFrameDecoder,
     pub(super) utf8_rem: Vec<u8>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
     pub(super) base_items: Vec<FlatItem>,
     pub(super) base_custom_call_ids: BTreeSet<String>,
     pub(super) stream_custom_tool_names: BTreeSet<String>,
@@ -798,10 +930,10 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) history_complete: bool,
     pub(super) base_dirs: Vec<SystemDirective>,
     pub(super) base_tools: Vec<FlatToolDef>,
-    /// Platform of the serving account when a refusal may be written back, else `None`.
+    pub(super) guard_400: Option<super::refusal::Upstream400Guard>,
+    pub(super) pre_dispatch_gate: Arc<dyn gateway_risk::PreDispatchGate>,
+    pub(super) inbound_proto: WireProtocol,
     pub(super) risk_platform: Option<&'static str>,
-    pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
-    pub(super) risk_principal: RiskPrincipal,
     pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) resume_session_key_clone: Option<String>,
@@ -826,7 +958,14 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) stream_outbound_capture: Option<DebugOutboundCapture>,
     pub(super) client_cancel: Option<crate::codex_ws::CancelToken>,
     pub(super) codex_graceful_interrupt: Option<CodexGracefulInterrupt>,
+    /// Set when this turn ran over the upstream WebSocket: where to cool the slot if it breaks.
+    pub(super) codex_ws_recovery: Option<crate::codex_ws::CodexSessionTransportRecovery>,
+    /// Knows the stalls this request already counted before the commit.
+    pub(super) codex_http_fallback: super::codex_ws_fallback::CodexHttpFallback,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
+    pub(super) non_resumable_tool_continuations: Arc<NonResumableToolContinuationStore>,
+    pub(super) session_home_paths: Arc<super::SessionHomePathStore>,
+    pub(super) committed_home_path: Option<super::attempt_prep::PendingHomePathCommit>,
 }
 
 pub(super) enum CodexInterruptTransport {
@@ -1116,7 +1255,11 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
     }
 }
 
-pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
+pub(super) fn spawn_decoded_response_stream_task(args: DecodedStreamTaskArgs) {
+    tokio::spawn(run_decoded_stream_task(args));
+}
+
+async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let DecodedStreamTaskArgs {
         history,
         reply_injection,
@@ -1153,7 +1296,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         generic_persona_hide,
         record_prev,
         record_gemini_lineage,
-        initial_events,
+        mut initial_events,
         initial_extra_billing,
         mut decoder,
         mut encoder,
@@ -1177,6 +1320,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         mut framer,
         mut utf8_rem,
         pending_read,
+        pending_context_baseline,
         base_items,
         base_custom_call_ids,
         stream_custom_tool_names,
@@ -1186,9 +1330,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         history_complete,
         base_dirs,
         base_tools,
+        mut guard_400,
+        pre_dispatch_gate,
+        inbound_proto,
         risk_platform,
-        pre_dispatch,
-        risk_principal,
         inbound_json,
         quota_hdrs,
         resume_session_key_clone,
@@ -1213,7 +1358,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         stream_outbound_capture,
         client_cancel,
         mut codex_graceful_interrupt,
+        codex_ws_recovery,
+        mut codex_http_fallback,
         codex_degraded_cell,
+        non_resumable_tool_continuations,
+        session_home_paths,
+        committed_home_path,
     } = args;
     let _stream_inflight = stream_inflight;
     // The bilingual transcript's response side: created once per stream, so the per-request
@@ -1287,13 +1437,40 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut collector = (record_prev || record_gemini_lineage).then(FlatResultCollector::new);
     let mut truncated = false;
     let mut saw_error_event = false;
+    let mut guard_result = None;
+    let mut guard_events = async |events: &mut [FlatStreamEvent]| {
+        if guard_400.is_none() {
+            return;
+        }
+        for event in events {
+            if let FlatStreamEvent::Error(err) = event
+                && err.status == 400
+                && let Some(guard) = guard_400.take()
+            {
+                guard_result = guard.evaluate(&ctx_clone, err, None, None).await;
+                if let Some(block) = &guard_result {
+                    *err = block.client.clone();
+                }
+                break;
+            }
+        }
+    };
     let mut stream_error = None;
     let mut transport_error = None;
     let mut saw_refusal = false;
     let mut first_token_ms: Option<i64> = None;
     let mut hop_first_token_ms: Option<i64> = None;
     let mut observed_stop_reason: Option<String> = None;
+    let mut observed_claude_tool_use_ids: Vec<String> = Vec::new();
+    let mut open_claude_tool_indices: BTreeSet<u32> = BTreeSet::new();
 
+    collect_claude_stream_tool_use_ids(
+        target_channel,
+        &initial_events,
+        &id_map,
+        &mut observed_claude_tool_use_ids,
+        &mut open_claude_tool_indices,
+    );
     observe_stream_events_for_log(
         &initial_events,
         started_at,
@@ -1301,6 +1478,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         &mut observed_stop_reason,
         &mut stream_error,
     );
+    guard_events(&mut initial_events).await;
     if first_token_ms.is_some() {
         hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
         inflight_guard.update_phase(|m| m.ttft_ms = first_token_ms);
@@ -1367,7 +1545,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
         if tx.send(frozen).await.is_err() {
             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
-            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+            lease_guard.client_disconnected(
+                !limiter_triggered && !decoder.responses_has_emitted_stop() && !saw_error_event,
+            );
             if !stream_already_eof && !limiter_triggered {
                 drain_codex_on_cancel(
                     CodexCancelDrainCtx {
@@ -1447,6 +1627,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         let mut keepalive = StreamKeepalive::new(conv_keepalive_interval_ms);
 
         loop {
+            // A Codex turn can end in the initial batch or a later chunk. Waiting for
+            // transport EOF after its terminal event delays logging and lease release.
+            if matches!(
+                target_channel,
+                TargetChannel::CodexOAuth | TargetChannel::Siwc
+            ) && (decoder.responses_has_emitted_stop() || saw_error_event)
+            {
+                break;
+            }
             enum DecodedReadSignal<T> {
                 Chunk(T),
                 DownstreamClosed,
@@ -1482,7 +1671,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     let forward_to_downstream =
                         matches!(signal, DecodedReadSignal::ClientCancelled);
                     // The slot is free as soon as the client is gone. Only the final usage is still awaited.
-                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                    lease_guard.client_disconnected(true);
                     // The human is gone: no more reply translation work on this stream.
                     if let Some(stream) = reply_stream.as_ref() {
                         stream.cancel();
@@ -1614,6 +1803,13 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         }
                     }
                     let had_first_token = first_token_ms.is_some();
+                    collect_claude_stream_tool_use_ids(
+                        target_channel,
+                        &raw_evs,
+                        &id_map,
+                        &mut observed_claude_tool_use_ids,
+                        &mut open_claude_tool_indices,
+                    );
                     observe_stream_events_for_log(
                         &raw_evs,
                         started_at,
@@ -1621,6 +1817,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         &mut observed_stop_reason,
                         &mut stream_error,
                     );
+                    guard_events(&mut raw_evs).await;
                     if !had_first_token && first_token_ms.is_some() && hop_first_token_ms.is_none()
                     {
                         hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
@@ -1672,7 +1869,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         }
                         if tx.send(frozen).await.is_err() {
                             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
-                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                            lease_guard.client_disconnected(
+                                !truncated
+                                    && !limiter_triggered
+                                    && !decoder.responses_has_emitted_stop()
+                                    && !saw_error_event,
+                            );
                             if !truncated && !limiter_triggered {
                                 drain_codex_on_cancel(
                                     CodexCancelDrainCtx {
@@ -1877,6 +2079,13 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             }
         }
         // 末帧可能是唯一的正文或错误；在等待翻译前按上游原始事件记时、归因。
+        collect_claude_stream_tool_use_ids(
+            target_channel,
+            &tail_evs,
+            &id_map,
+            &mut observed_claude_tool_use_ids,
+            &mut open_claude_tool_indices,
+        );
         observe_stream_events_for_log(
             &tail_evs,
             started_at,
@@ -1891,6 +2100,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             encoder.as_mut(),
             log_engine.now_ms(),
         );
+        guard_events(&mut tail_evs).await;
         if flush_stream_tail(
             &tx,
             tail_evs,
@@ -1979,6 +2189,46 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     } else {
         None
     };
+    let history_restored = history.as_ref().is_some_and(|ticket| ticket.restored);
+    if !truncated
+        && !saw_error_event
+        && !limiter_triggered
+        && let Some(ctx_base) = pending_context_baseline
+    {
+        let resp_id = collected_opt
+            .as_ref()
+            .map(|c| c.message_id.as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(obs) = ctx_base.commit(
+            raw_history_usage,
+            resp_id,
+            extra_billing.web_search_requests > 0 || !extra_billing.advisor_usage.is_empty(),
+            history_restored,
+        ) {
+            stream_diagnostics
+                .error_details
+                .insert("context_limit_observe".into(), obs);
+        }
+    }
+    // Recorded before the client sees the error event: its own retry can arrive right after.
+    let mut codex_stall_cooldown_sec = None;
+    if target_channel == TargetChannel::CodexOAuth
+        && truncated
+        && !saw_error_event
+        && !saw_refusal
+        && first_token_ms.is_none()
+        && let Some(kind) = transport_error
+    {
+        if let Some(recovery) = codex_ws_recovery.as_ref() {
+            super::codex_ws_fallback::cool_slot_ws_at(recovery, &slot_id_str, Instant::now());
+        }
+        if kind == crate::error::UpstreamTransportKind::IdleTimeout
+            && let Some(nk) = lease_guard.node_key()
+        {
+            codex_stall_cooldown_sec =
+                Some(codex_http_fallback.count_stall(nk, log_engine.now_ms()));
+        }
+    }
     let mut terminal_send = None;
     let gemini_log_action = if truncated || saw_error_event {
         if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
@@ -2138,8 +2388,18 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
+            let wire_id =
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id);
+            if let Some(ref hp) = committed_home_path
+                && !wire_id.is_empty()
+            {
+                session_home_paths.record_shared(
+                    format!("{}{wire_id}", hp.resp_key_prefix),
+                    Arc::clone(&hp.state),
+                );
+            }
             prev_store.record_turn_with_metadata(
-                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
+                wire_id,
                 base_dirs,
                 full_items,
                 base_tools,
@@ -2160,21 +2420,28 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
     drop(stream_gemini_lineage_lease);
 
-    let mid_stream_verdict = stream_error
+    let mid_stream_refusal = stream_error
         .as_ref()
-        .filter(|err| {
-            // Decoders prefer `error.code` over `error.type`; an `invalid_request_error` type then
-            // only survives as status 400.
-            err.status == 400
-                || gateway_proto::sse_error_type_allows_policy_refusal(err.code.as_str())
-        })
         .and_then(|err| {
-            classify_upstream_400_error(400, Some(err.code.as_str()), &err.message, None)
+            classify_upstream_400_error(err.status, Some(&err.code), &err.message, None)
         })
-        .filter(|v| v.is_policy_refusal);
-    let mid_stream_refusal = mid_stream_verdict.is_some();
+        .is_some_and(|v| v.is_policy_refusal);
     // The Anthropic decoder holds `Stop` back until `message_stop`, which a truncated stream lacks.
     saw_refusal |= truncated && decoder.has_pending_refusal();
+    if !mid_stream_refusal {
+        super::refusal::maybe_report_safe_jev_200_policy_stop(
+            pre_dispatch_gate.as_ref(),
+            &ctx_clone,
+            inbound_proto,
+            risk_platform,
+            target_channel,
+            inbound_json.as_ref(),
+            saw_refusal.then_some(&super::FlatStopReason::Refusal),
+            observed_stop_reason.as_deref(),
+            decoder.gemini_raw_finish_reason(),
+            decoder.stop_details_category().as_deref(),
+        );
+    }
     // A refused stream cut off without an error frame is still a refusal, not an account fault.
     let ended_as_refusal = mid_stream_refusal
         || (truncated
@@ -2192,17 +2459,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .map(|error| error.message.trim())
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    // HTTP 200 SSE streams (including `stop_reason == "refusal"` and mid-stream `event: error`
-    // frames) never record session/device bans or poison `refusal_guards`: only genuine upstream
-    // HTTP 400 responses may ban a session. Keep `saw_refusal` / `mid_stream_refusal` strictly
-    // for `ended_as_refusal` lease accounting so accounts are not penalized as 502.
-    let _ = (
-        &pre_dispatch,
-        &risk_principal,
-        &risk_platform,
-        &stream_error_code,
-    );
-
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
         let failure = if ended_as_refusal {
@@ -2222,6 +2478,29 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 quota_hdrs,
                 exit_id,
             )
+        } else if target_channel == TargetChannel::Siwc
+            && let Some(error) = stream_error.as_ref()
+            && matches!(
+                error.code.as_str(),
+                "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_usage_unavailable"
+            )
+        {
+            let (http_status, error_class, retry_after_sec) =
+                if error.code == "subscription_sharing_usage_limit_exceeded" {
+                    (429, ErrorClass::QuotaExhausted, None)
+                } else {
+                    (503, ErrorClass::Server5xx, Some(1))
+                };
+            FailureReport {
+                http_status,
+                error_class,
+                error_message: Some(error.message.clone()),
+                retry_after_sec,
+                quota_headers: quota_hdrs,
+                exit_id,
+                ..FailureReport::default()
+            }
         } else if target_channel == TargetChannel::CodexOAuth
             && let Some(error) = stream_error.as_ref()
             && (matches!(error.status, 400 | 413 | 415 | 422)
@@ -2259,10 +2538,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                 target_channel,
                                 &ctx_clone.endpoint_kind,
                                 &ctx_clone.headers,
-                            ) || (target_channel == TargetChannel::CodexOAuth
-                                && stream_error_code.as_deref().is_some_and(|c| {
-                                    scheduler_core::health::codex_overload_code(c).is_some()
-                                })),
+                            ) || codex_stall_cooldown_sec.is_some()
+                                || (target_channel == TargetChannel::CodexOAuth
+                                    && stream_error_code.as_deref().is_some_and(|c| {
+                                        scheduler_core::health::codex_overload_code(c).is_some()
+                                    })),
                             lease_guard.node_key().map(|k| k.as_str()),
                             transport_error,
                             stream_error_code.as_deref(),
@@ -2271,6 +2551,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     },
                 )
             };
+            // A committed `Timeout` is never penalised, so the isolation reports `Transport`.
+            if let Some(sec) = codex_stall_cooldown_sec.filter(|&sec| sec > 0) {
+                report.error_class = ErrorClass::Transport;
+                report.retry_after_sec = Some(sec);
+                report.error_signature = Some(CODEX_ZERO_OUTPUT_STALL_SIGNATURE.to_owned());
+            }
             report.quota_headers = quota_hdrs;
             report.exit_id = exit_id;
             report
@@ -2284,6 +2570,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     } else {
         if let Some(nk) = lease_guard.node_key() {
             clear_codex_stream_drop_window(nk.as_str());
+            clear_codex_zero_output_stalls(nk.as_str());
         }
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),
@@ -2323,6 +2610,19 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 .map(str::to_owned)
                 .or_else(|| Some("refusal".to_owned())),
         )
+    } else if target_channel == TargetChannel::Siwc
+        && matches!(
+            stream_error_code.as_deref(),
+            Some(
+                "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_usage_unavailable"
+            )
+        )
+    {
+        (
+            "incomplete",
+            stream_error_code.as_deref().map(str::to_owned),
+        )
     } else {
         committed_stream_log_outcome(
             truncated || saw_error_event,
@@ -2330,8 +2630,40 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             stream_error_code.as_deref(),
         )
     };
+    let error_code = if let Some(block) = guard_result {
+        stream_diagnostics.refusal_details = Some(block.details);
+        Some(block.client.code.to_string())
+    } else {
+        error_code
+    };
     let observed_stop_reason =
         observed_stop_reason.or_else(|| ended_as_refusal.then(|| "refusal".to_owned()));
+    if matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag
+            | TargetChannel::CcNativeShm
+            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+    ) && !observed_claude_tool_use_ids.is_empty()
+        && stop_reason_denies_tool_continuation(observed_stop_reason.as_deref(), ended_as_refusal)
+    {
+        let cont_scope = tool_continuation_session_scope(
+            ctx_clone.api_key.id.as_str(),
+            scheduler_session_clone.as_deref(),
+            resume_session_key_clone.as_deref(),
+        );
+        non_resumable_tool_continuations.record_non_resumable_tool_ids(
+            ctx_clone.api_key.id.as_str(),
+            cont_scope.as_deref(),
+            refusal_recovery_grace(
+                decoder
+                    .stop_details_category()
+                    .as_deref()
+                    .or(extra_billing.stop_details_category.as_deref()),
+                !open_claude_tool_indices.is_empty(),
+            ),
+            observed_claude_tool_use_ids,
+        );
+    }
     if target_channel == TargetChannel::GeminiCrag
         && !stream_is_ephemeral_probe
         && !is_gemini_compact
@@ -2447,7 +2779,7 @@ fn is_codex_responses_stream(
     headers: &HeaderMap,
 ) -> bool {
     use super::InboundEndpointKind::{OpenAiResponsesHttp, OpenAiResponsesWs};
-    channel == TargetChannel::CodexOAuth
+    matches!(channel, TargetChannel::CodexOAuth | TargetChannel::Siwc)
         && matches!(endpoint, OpenAiResponsesHttp | OpenAiResponsesWs)
         && headers
             .get(http::header::USER_AGENT)
@@ -2541,12 +2873,12 @@ struct CodexStreamDropTracker {
 }
 
 impl CodexStreamDropTracker {
-    fn record_drop(&mut self, node_key: &str, now_ms: u64) -> usize {
+    fn record_drop(&mut self, node_key: &str, now_ms: u64, window_ms: u64) -> usize {
         let key = node_key.trim();
         if key.is_empty() {
             return 1;
         }
-        let cutoff = now_ms.saturating_sub(CODEX_STREAM_DROP_WINDOW_MS);
+        let cutoff = now_ms.saturating_sub(window_ms);
         if !self.hits.contains_key(key) && self.hits.len() >= CODEX_STREAM_DROP_MAX_NODES {
             self.hits.retain(|_, q| {
                 while q.front().is_some_and(|&ts| ts <= cutoff) {
@@ -2585,6 +2917,37 @@ fn clear_codex_stream_drop_window(node_key: &str) {
     CODEX_STREAM_DROP_TRACKER.lock().clear(node_key);
 }
 
+/// `response.created` arrived, then nothing until the idle timeout. Unlike a dropped connection
+/// this follows the account, so switching the transport does not help.
+pub(super) const CODEX_ZERO_OUTPUT_STALL_SIGNATURE: &str = "codex_repeated_zero_output_stall";
+/// Each hit already took a whole idle timeout, which can be set up to an hour. The window holds
+/// three of the longest ones in a row.
+const CODEX_ZERO_OUTPUT_STALL_WINDOW_MS: u64 = 3 * 60 * 60_000;
+const CODEX_ZERO_OUTPUT_STALL_THRESHOLD: usize = 3;
+/// Not above the scheduler's 60s persistence limit: the isolation stays in memory.
+const CODEX_ZERO_OUTPUT_STALL_COOLDOWN_SEC: u64 = 60;
+
+static CODEX_ZERO_OUTPUT_STALLS: std::sync::LazyLock<parking_lot::Mutex<CodexStreamDropTracker>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(CodexStreamDropTracker::default()));
+
+/// Count one stall. Returns the node cooldown in seconds, 0 below the threshold.
+pub(super) fn record_codex_zero_output_stall(node_key: &str, now_ms: u64) -> u64 {
+    let hits = CODEX_ZERO_OUTPUT_STALLS.lock().record_drop(
+        node_key,
+        now_ms,
+        CODEX_ZERO_OUTPUT_STALL_WINDOW_MS,
+    );
+    if hits >= CODEX_ZERO_OUTPUT_STALL_THRESHOLD {
+        CODEX_ZERO_OUTPUT_STALL_COOLDOWN_SEC
+    } else {
+        0
+    }
+}
+
+pub(super) fn clear_codex_zero_output_stalls(node_key: &str) {
+    CODEX_ZERO_OUTPUT_STALLS.lock().clear(node_key);
+}
+
 fn decoded_stream_failure_with_node_window(
     codex: bool,
     node_key: Option<&str>,
@@ -2601,7 +2964,10 @@ fn decoded_stream_failure_with_node_window(
         )
         && let Some(nk) = node_key.map(str::trim).filter(|s| !s.is_empty())
     {
-        let drop_count = CODEX_STREAM_DROP_TRACKER.lock().record_drop(nk, now_ms);
+        let drop_count =
+            CODEX_STREAM_DROP_TRACKER
+                .lock()
+                .record_drop(nk, now_ms, CODEX_STREAM_DROP_WINDOW_MS);
         if drop_count >= CODEX_STREAM_DROP_THRESHOLD {
             report.error_class = ErrorClass::Transport;
             report.retry_after_sec = Some(CODEX_STREAM_DROP_COOLDOWN_SEC);
@@ -2860,6 +3226,37 @@ mod decoded_failure_tests {
         assert_eq!(r_after.error_class, ErrorClass::RequestProtocol);
         assert_eq!(r_after.retry_after_sec, Some(0));
         clear_codex_stream_drop_window(nk);
+    }
+
+    #[test]
+    fn zero_output_stalls_isolate_only_when_repeated_within_the_window() {
+        let nk = "codex_vm:zero_output_stall_test_1";
+        let isolated = CODEX_ZERO_OUTPUT_STALL_COOLDOWN_SEC;
+        const {
+            assert!(
+                CODEX_ZERO_OUTPUT_STALL_COOLDOWN_SEC * 1_000
+                    <= scheduler_core::health::LONG_COOLDOWN_PERSIST_THRESHOLD_MS
+            );
+        }
+        assert_eq!(record_codex_zero_output_stall(nk, 1_000_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 1_180_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 1_360_000), isolated);
+
+        // A successful turn starts over.
+        clear_codex_zero_output_stalls(nk);
+        assert_eq!(record_codex_zero_output_stall(nk, 1_400_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 1_500_000), 0);
+
+        // Serial stalls of 1200s each still add up.
+        clear_codex_zero_output_stalls(nk);
+        assert_eq!(record_codex_zero_output_stall(nk, 2_000_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 3_230_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 4_460_000), isolated);
+
+        // Stalls outside the window do not add up.
+        let later = 4_460_000 + CODEX_ZERO_OUTPUT_STALL_WINDOW_MS;
+        assert_eq!(record_codex_zero_output_stall(nk, later), 0);
+        clear_codex_zero_output_stalls(nk);
     }
 
     #[test]

@@ -462,6 +462,10 @@ pub struct FailoverRunner {
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
     /// The panel's model policy. Unset (no control plane) = nothing is switched off.
     pub gemini_model_disabled: std::sync::OnceLock<Arc<GeminiModelDisabled>>,
+    /// Live per-model context-window resolver wired from `PolicyStore` + `GptPolicyCache`.
+    /// Unset (no control plane) falls back to embedded seed catalogs.
+    pub model_context_window:
+        std::sync::OnceLock<Arc<crate::context_limit::ModelContextWindowResolver>>,
     pub claude_auth_dead_hook: std::sync::OnceLock<ClaudeAuthDeadHook>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
@@ -483,10 +487,15 @@ pub struct FailoverRunner {
     conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
+    non_resumable_tool_continuations: Arc<crate::unified::NonResumableToolContinuationStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
     gemini_system_prefix_affinity: Arc<crate::unified::GeminiSystemPrefixAffinityStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
+    session_home_paths: Arc<crate::unified::SessionHomePathStore>,
+    session_brands: Arc<crate::unified::SessionBrandStore>,
+    session_context_usage: Arc<crate::context_limit::SessionContextUsageStore>,
+    context_calibration: Arc<crate::context_limit::ContextCalibrationStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
@@ -494,6 +503,7 @@ pub struct FailoverRunner {
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
     prompt_translator: Option<Arc<dyn crate::prompt_translation::PromptTranslator>>,
+    siwc_provider: Arc<parking_lot::RwLock<Option<Arc<dyn crate::siwc::SiwcCredentialProvider>>>>,
     config: FailoverConfig,
 }
 
@@ -678,6 +688,7 @@ impl FailoverRunner {
         Self {
             live_probe: std::sync::OnceLock::new(),
             gemini_model_disabled: std::sync::OnceLock::new(),
+            model_context_window: std::sync::OnceLock::new(),
             claude_auth_dead_hook: std::sync::OnceLock::new(),
             tool_history: Arc::default(),
             engine,
@@ -704,6 +715,9 @@ impl FailoverRunner {
             )),
             quota_reads: Arc::default(),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
+            non_resumable_tool_continuations: Arc::new(
+                crate::unified::NonResumableToolContinuationStore::new(),
+            ),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_conversation_lineage: Arc::new(
                 crate::unified::GeminiConversationLineageStore::new(),
@@ -712,6 +726,10 @@ impl FailoverRunner {
                 crate::unified::GeminiSystemPrefixAffinityStore::new(),
             ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
+            session_home_paths: Arc::new(crate::unified::SessionHomePathStore::new()),
+            session_brands: Arc::new(crate::unified::SessionBrandStore::new()),
+            session_context_usage: Arc::new(crate::context_limit::SessionContextUsageStore::new()),
+            context_calibration: Arc::new(crate::context_limit::ContextCalibrationStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
@@ -719,6 +737,7 @@ impl FailoverRunner {
             codex_per_slot_refresh_hook: None,
             codex_degraded_passive_hook: None,
             prompt_translator: None,
+            siwc_provider: Arc::new(parking_lot::RwLock::new(None)),
             config,
         }
     }
@@ -726,6 +745,22 @@ impl FailoverRunner {
     pub fn with_codex_client(mut self, codex_client: Arc<CodexUdsClient>) -> Self {
         self.codex_client = codex_client;
         self
+    }
+
+    pub fn with_siwc_provider(
+        self,
+        provider: Arc<dyn crate::siwc::SiwcCredentialProvider>,
+    ) -> Self {
+        *self.siwc_provider.write() = Some(provider);
+        self
+    }
+
+    pub fn set_siwc_provider(&self, provider: Arc<dyn crate::siwc::SiwcCredentialProvider>) {
+        *self.siwc_provider.write() = Some(provider);
+    }
+
+    pub(crate) fn siwc_provider(&self) -> Option<Arc<dyn crate::siwc::SiwcCredentialProvider>> {
+        self.siwc_provider.read().clone()
     }
 
     /// Share Codex file ownership through state Redis instead of process memory.
@@ -1177,6 +1212,12 @@ impl FailoverRunner {
         &self.gemini_tool_continuations
     }
 
+    pub fn non_resumable_tool_continuations(
+        &self,
+    ) -> &Arc<crate::unified::NonResumableToolContinuationStore> {
+        &self.non_resumable_tool_continuations
+    }
+
     pub fn gemini_conversation_lineage(
         &self,
     ) -> &Arc<crate::unified::GeminiConversationLineageStore> {
@@ -1187,6 +1228,24 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<crate::unified::GeminiSystemPrefixAffinityStore> {
         &self.gemini_system_prefix_affinity
+    }
+
+    pub fn session_home_paths(&self) -> &Arc<crate::unified::SessionHomePathStore> {
+        &self.session_home_paths
+    }
+
+    pub fn session_brands(&self) -> &Arc<crate::unified::SessionBrandStore> {
+        &self.session_brands
+    }
+
+    pub(crate) fn session_context_usage(
+        &self,
+    ) -> &Arc<crate::context_limit::SessionContextUsageStore> {
+        &self.session_context_usage
+    }
+
+    pub fn context_calibration(&self) -> &Arc<crate::context_limit::ContextCalibrationStore> {
+        &self.context_calibration
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
@@ -1514,9 +1573,11 @@ pub fn emit_sideband_observability(
                 error_class: error_class.map(str::to_owned),
                 summary_json,
                 inbound_body_json: if session_key.is_some_and(|s| s.starts_with("audio-probe-")) {
-                    crate::codex_degraded::redact_probe_audio(body)
+                    crate::debug_log::redact_pdf_payloads(
+                        &crate::codex_degraded::redact_probe_audio(body),
+                    )
                 } else {
-                    body.clone()
+                    crate::debug_log::redact_pdf_payloads(body)
                 },
                 created_at: row.created_at.clone(),
             });

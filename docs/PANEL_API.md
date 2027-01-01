@@ -90,7 +90,7 @@ GPT 订阅主动刷新仅管理员，普通 user 不可调用；其他普通租�
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/dashboard` | 总览：健康、KPI、`proxy_pool`、`ops`（默认近 1h SLA/TTFT）、`billing` |
+| GET | `/dashboard` | 总览：健康、KPI、`proxy_pool`、`ops`（近 1h SLA/TTFT）、`billing`。`summary` 的请求数、Token、缓存与费用都是 `usage_logs` 累计；用量查询失败时这些字段、`billing` 为 `null`，近 1h 查询失败时 `ops` 为 `null` |
 | GET | `/vms` | 列表（`has_token`、`cred_status`、`proxy_configured`、`can_import_credential`、`account_tier`、`schedule_level`、`schedule_level_mode`、`worker_credential`、Fable 轨；Codex 槽另带脱敏 `computer_profile` 与 `codex_kernel` 状态，用 ChatGPT 登录（SIWC）上号的槽另带 `siwc`，见「[SIWC 上号](#siwc-上号)」；Claude 行 `seats_used` / `seats_max` / `seat_sessions` / `queue_depth` / `inflight`）。`seats_used` 只数正在执行的主会话（含有子代理在执行的），排队的请求不计入；请求结束即释放，粘性 TTL 不占槽，重启后空闲会话也不占位；`seat_sessions` 是 `{ index, session_id, state, inflight, held_until }[]`，`state` 为 `active`（正在执行）或 `occupied`（只有排队的请求，不占位）。`held` 和非空的 `held_until` 只出现在 OpenAI 行的 `sessions.items` 里，表示空闲会话还在活跃对话窗口内；Claude 行不会出现。`queue_depth` 只数必须等这台 VM 的请求：同一会话里排在后面的请求，以及账号池里没有别的 VM 能接的请求。响应另带 `pool_queue: { global_queue_depth, queue_max }`：前者是各账号池排队请求数之和，后者是各池排队上限里最大的一个。`availability.key` 取值 `ok` / `drain` / `quota` / `cool` / `rest` / `off` / `bad` / `none`，`drain` = 临近闸线（仍接单），`rest` = 工作时段外休息中 |
 | GET | `/vms/create-options` | 创建默认规格、本机 KVM 探测和 `crag_supported`（本机 Linux amd64 能力，不表示可信包已下载）。 |
 | POST | `/vms/create` | `runtime_type` 支持 `"docker"` / `"kvm"` / `"host"`。OpenAI/Codex 槽默认 `runtime_type: "host"`（宿主机 Rust 内核，不创建容器、跳过 `kernel`/`machine`/节点放置校验，经 `kin-computer` 生成 Linux `x86_64` 物理档案 `data/computers/<id>/computer-profile.json` 并在响应返回脱敏 `computer_profile`），不接受 `dataplane`。Anthropic/Claude 槽仍限 `"docker"` / `"kvm"`，`kernel` 为客体系统，可选 `dataplane: "wrap"`（默认）或 `"crag"`（v2）；受支持的目标预装两套内核，包括 `start: false`，缺包返回 `409` 而不创建记录，选 CRAG 但无有效授权时仅创建停机槽并返回 `start_error` 提示先授权，不支持的目标显式选 CRAG 返回 `409 crag_v2_unsupported_placement`。 |
@@ -107,6 +107,8 @@ GPT 订阅主动刷新仅管理员，普通 user 不可调用；其他普通租�
 | POST | `/vms/pool-policy` | 批量槽策略。`{ ids: [...] }` 或 `{ all: true }`，可带 `weight`(1–100) / `schedule_level`(1–10 或 `"auto"`) / `max_concurrency`(1–256) / `max_rpm`(0–1000000) / `max_sessions`(0–256)；`null`（或 `""`）取消钉住：weight 回默认 1、schedule_level 回 auto、上限回 tier / 全局默认，语义与逐槽 PATCH 一致。只写 `vms/*.json`、不重建槽详情，100+ 槽一次调用即可（逐个 `PATCH /vms/:id` 每槽约 4s，并发下发会压住控制面）。返回 `{ updated, missing, failed, items: [{ id, weight, schedule_level, max_concurrency, concurrency_override, max_rpm, max_sessions }] }` |
 | POST | `/vms/:id/probe` | 槽 SOCKS5 探官方 `/usage` + Fable（Pro 跳过 Fable） |
 | POST | `/vms/:id/exit-probe` | 测这个槽真实出口的 IP 与地理（仅 admin）：SOCKS5 槽经代理查；本地代理槽查它所在 VPS 那条本地代理并刷新该行地理。未绑定 502 `proxy_required` |
+| POST | `/vms/schedule/hold` | kernel 升级排空。`{ reason? }` 默认 `kernel_update`。只暂停当前可调度槽，`schedule_hold.reason` 为 `maintenance`，`detail.tag` 为请求的 `reason`。等待在途请求归零，最长约 120 秒。排空期间请求被取消或超时（409 `slots_busy`）会自动撤销本批次的暂停。控制面重启会回收中断的批次。服务端排空成功并提交后返回 `{ paused, inflight: 0, drained: true }`，暂停保留到显式恢复，即使成功响应在传输中丢失。 |
+| POST | `/vms/schedule/resume` | 与 hold 配对。`{ reason? }` 默认 `kernel_update`，按 `detail.tag` 匹配，返回 `{ restored }`。`reason=maintenance` 也可解除已无运行任务持有的 `slot-runtime:*` 运行时锁。手动关闭调度、其他不可调度原因和内核安装自身的暂停继续生效。`deploy/install.sh upgrade` 在 kernel 同步后调用。 |
 | POST | `/vms/:id/schedulable` | 操作员开关 `{ schedulable }`，不改容器。`false` = 调度关；`true` = 调度开，同时清除不可调度。凭证已失效或吊销时开启返回 409 `credential_unavailable`（先重新导入凭证） |
 | POST | `/vms/:id/cooldown/clear` | 清账号/模型冷却、粘性钉和 `/usage` 429 旗标；GPT 槽同时清除可恢复的 `codex.extra.codex_limited_until`，再重算调度，重新入池 |
 | POST | `/vms/:id/test-chat` | loopback `POST /v1/messages`，master 可钉槽；官方 CC 入站 + 4 块 system。默认 prompt `hello` |
@@ -444,7 +446,7 @@ OpenAI 的配置在「设置 → OpenAI」（`#/settings/openai-scheduler`）。
 |------|------|----------|
 | `websocket.enabled` | `true` | 全局推理 WS 总闸，不影响面板终端或集群连接 |
 | `codex.websocket.enabled` | `true` | GPT 推理 WS 子闸；必须与总闸同时开启 |
-| `codex.upstream_transport` | `prefer_websocket` | `prefer_websocket` 或 `http`；入站与上游传输不是同一段连接 |
+| `codex.upstream_transport` | `prefer_websocket` | `prefer_websocket` 或 `http`；入站与上游传输不是同一段连接。选 `prefer_websocket` 时的失败处理见下方「Codex WebSocket 失败处理」 |
 | `codex.user_agent` | `auto` | 手动填写时优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录版本），不读取下游用户的系统信息；originator/version 由内核按所选画像生成，调用方不能覆盖。手填值同样作用于控制面自己发往上游的请求：OAuth 换票与授权码兑换、额度探测与重置、搜索/生图的直连兜底（`auto` 时这些请求保持原有头）；这几处的 originator/version 取自手填 UA 的第一个产品标记。共享内核的账户操作（search / images / usage）沿用该账号最近一次推理所用的 UA，内核重启后到首次推理前仍是内置值 |
 | `codex.catalog_client_version` | `auto` | 模型目录同步的客户端版本，与推理 UA 分开 |
 | `codex.session_isolation_by_key` | `false` | 开启后把客户端自带的会话标识按 API Key 换成各自独立的值再发往 Codex 账号，不同 Key 传相同标识时互不共用；同一 Key 的同一会话保持稳定，切换时已有会话的缓存重建一次。`x-codex-turn-state`、`previous_response_id` 与轮次编号由上游签发或只标识单次请求，保持原样 |
@@ -452,6 +454,12 @@ OpenAI 的配置在「设置 → OpenAI」（`#/settings/openai-scheduler`）。
 | `codex.analytics.enabled` | `false` | 显式开启后独立上报运行环境 Analytics，不是推理成功的前提 |
 | `codex.workspace_privacy.enabled` | `false` | 开启后从发往上游的 turn 元数据中移除 `workspaces`（仓库绝对路径）、`associated_remote_urls`、`latest_git_commit_hash`、`has_changes`；覆盖推理（HTTP / WebSocket）、搜索、生图与 Live 建链。与脱敏总开关无关，不影响原生直通；不处理对话正文与工具参数中的路径 |
 | `codex.model_mappings` | 见下 | 入站 `model` 精确别名 → 上游 GPT id（对标 [codex-proxy-rs `modelMappings`](https://github.com/zyycn/codex-proxy-rs)）；保存后随 `routing.json` 热读，无需重启 Node |
+
+**Codex WebSocket 失败处理**（固定行为，无设置项；状态只在内存，重启清空）：
+
+- **HTTP 重发**：上游 WebSocket 在产生输出前断开、空闲超时，或迟迟没有首个事件（派发超时；连不上本机内核不算）时，完整请求改用 HTTP 重发，每个请求最多一次，且距请求截止时间至少还有 5 秒。`response.created`、`response.in_progress`、额度帧和元数据帧不算输出。已有输出的流不重发；带未展开 `previous_response_id` 的增量请求和 `generate: false` 预热请求也不重发。
+- **槽位改走 HTTP**：发生上述失败，或流已开始但还没有正文时断开或超时，该槽位随后 5 分钟的完整请求走 HTTP，来不及重发时也一样。增量和预热请求仍按设置走 WebSocket。
+- **停顿隔离**：上游已返回 `response.created`，之后没有正文直到空闲超时，计为一次停顿；同一请求在同一槽位最多计一次，HTTP 上的停顿也计。带客户端心跳的流式请求若先到首个输出前的截止时间，且上游至少静默了整个时限的一半，同样计入。非流式或无心跳请求的短截止时间不计。同一槽位 3 小时内累计 3 次，隔离 60 秒；期间有一次成功即清零。首个输出前发生停顿、有其他可用槽位且未到截止时间时，请求换槽继续；会话固定在本槽时不换。
 
 **`codex.model_mappings`（MVP）**：键为客户端请求的模型 id（精确匹配，含 Codex CLI 硬编码的 `codex-auto-review`），值为出站 GPT 模型 id。未配置或空对象时仍应用内置默认：`codex-auto-review` → `gpt-6-luna`；若显式将该键设为空字符串，则回退 `gpt-6.1-sol`。其它别名需自行添加映射；未命中键的请求模型保持原样（不会默认透传未知 id）。目标必须是已启用的 `gpt*`；否则 400（`codex_model_mapping_invalid` / `model_disabled`），且不会误判为 Anthropic。映射在 `detectInboundPlatform` 之前执行；日志 `requested_model` 保留客户端值，`upstream_model` 为映射结果，计费按上游模型。
 
@@ -555,6 +563,8 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthro
 
 与现有 `compatibility.craggemini_inbound_system_mode` / `craggemini_system_prompt_rules`（`keyword_replace`）及 `craggemini_system_placement` 的关系：两者均仅作用于 CRAGGemini 账号通道（Google API Key 直连通道完全豁免 WAF 与身份改写，原样透传）。当 `compatibility.craggemini_persona_preset` 为 `zero`（零注入）时，面板隐藏并运行时忽略入站内容策略（`strict_pure` / `keyword_replace`）与 `contents` 落位通道，所有系统提示词（可选全局系统提示词 + 调用方 system）一律经 WAF 清洗去除第三方厂牌身份后直接写入 custom agent 系统提示词；在 `official_full` 模式下，入站策略先于全局提示词合并运行、仅处理入站 `system` 原文（支持正则），`gemini.waf_sanitizer` 在其后运行，负责跨系统提示词、对话消息与工具描述的 WAF 429 前置净化，两者职责正交、互不冲突。仅修改 `gemini.waf_sanitizer` 保存时在 Node 侧热生效，不触发 `gemini-host.py` 重同步。校验失败返回 HTTP `400`（`code: "invalid_gemini_waf_sanitizer"`）。
 
+`compatibility.craggemini_prompt_normalization` 不为 `off` 时，系统提示词里明确的模型或 Agent 自我身份声明（如 `You are claude-…`、`You are powered by the model named …`、`你是 Claude …`）会改写为中性身份。普通用户文本只处理开头独立成段的声明，模型历史只处理开头的自我介绍；提问、引用、代码、网址、路径和模型选择保持原样。工具名、定义、调用和结果不受这条规则影响。
+
 - **`POST /api/panel/gemini/waf-sanitizer/preview`**（仅 `admin` / master，只读 Dry-Run，不修改已保存配置、不触发调度重载）：请求体 `{ channel?: "craggemini" | "google_direct", normalization_mode?: "auto" | "strict" | "off", prompt?, user_message?, tool_description?, tool_name?, config? }`（省略 `config` 时使用当前已保存配置）；响应 `{ read_only: true, channel, normalization_mode, effective_config, before, after, changed, prompt_changed, user_message_changed, tool_description_changed, rules_applied, custom_matches, invariants }`。当 `channel === "google_direct"` 时返回原样豁免透传结果（`changed: false`、`before === after`、`rules_applied: []`、`custom_matches: []`、`effective_config.apply_to_google_direct: false`）。
 
 ### OpenAI 全局额度
@@ -572,15 +582,15 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthro
 
 本地软闸在实际普通准入生效：用量达到闸线即排除账号。提高阈值或窗口有效重置后重新评估，不能清除上游硬限制、人工关闭或凭证问题；已在飞的流和对话窗口不被重建。两个窗口独立判断，一个重置不代表另一个解除。
 
-Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`gate_overshoot` 默认 0.05，范围 0–0.1）：
+Claude `routing.quota` 的 5h/7d 闸分三段。`critical_band` 和 `gate_overshoot` 默认均为 0.05。`gate_overshoot` 接受 0–1，面板输入 0–100 个百分点。硬停线 `stop = min(1, limit + gate_overshoot)`。
 
 | 用量 `u`（相对档位/VM 覆盖的闸线 `limit`） | 状态 | 行为 |
 |------|------|------|
 | `u < limit − critical_band` | 正常 | 照常调度 |
-| `limit − critical_band ≤ u < limit + gate_overshoot` | 临近闸线（`availability.key = drain`） | 已入座会话留在本 VM 继续（此区不额外限制同账号并发）；新会话优先开到其他正常 VM，没有时才开在这里；用量已过闸线时不再接新会话 |
-| `u ≥ limit + gate_overshoot` | 闸上（`quota_5h_safety` / `quota_7d_safety`，受限） | 老会话也换到其他 VM |
+| `limit − critical_band ≤ u < stop` | 临近闸线（`availability.key = drain`） | 已入座会话可继续。新会话优先用正常 VM，到达 `limit` 后停止接新会话 |
+| `u ≥ stop` | 闸上（受限） | 老会话也换到其他 VM |
 
-上游 rejected / 100% / 429 冷却永远先于上表。闸线 0.95 + 默认超出量 0.05 = 1.0 时，闸上与上游满额重合。
+上游拒绝、100% 满额和 429 冷却仍优先。闸线 65% 加 35 个百分点时，65% 停新，100% 硬停。若开启 `exhaustion_guard`，独立停用线仍生效，控制面缺省为 95%，显式设置 97% 则在 97% 停用。升级前请检查已保存的 `routing.quota.gate_overshoot`，原来大于 0.10 且不超过 1 的值将生效。若要保持旧版控制面对此类值的回退行为，请显式设为 0.05。
 
 临近闸线区另有大额冷请求保护（默认开）：`guard_large_cold`（bool）、`large_cold_uncached_tokens`（默认 100000）。比较的是边际缓存未命中的输入，不是输出上限：首轮 / 前缀变化 / 未确认缓存算整段 prompt，已确认热前缀只算最后一条 user。`max_tokens` 不计入（Claude Code 和缺省填充都是 128000，那是输出天花板，不是预计输出）。达到阈值时该账号本笔不接单，调度改选其他账号；全池都在临近闸线区则本地 HTTP 429 `quota_guard_request_too_large`，不打上游。临界区内成功结算后，下一次官方用量刷新前，下一笔同样大的未命中也不接。闸是尽力保护：缓存命中与最终输出无法精确预知，也不把美元换成官方百分比，更不会截短上下文。要拦住更小的冷写入，把 `large_cold_uncached_tokens` 调低，不要把输出上限加回去。
 
@@ -625,15 +635,32 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 | GET/PUT | `/jev-intercept` | 协议入口。顺序：蒸馏硬规则 → 去掉 reminder、按需展开 base64 后的硬正则 → 拒答缓存 → 决策模型。没配地址则跳过模型；模型失败默认放行。`fail_open: false` 时模型不可用则 403，不封设备 |
 | GET | `/jev-usage` | 仅 admin；决策模型用量汇总、分页明细及当前配置 key 的脱敏统计 |
 
-`PUT` 写入 SQLite `settings.jev_intercept`。字段：`enabled`（默认关）、`hard_regex_enabled`（默认开）、`openai_platform_enabled`（默认关）、`google_platform_enabled`（默认关）、`provider`（`jev` 默认、`laya`、`modernbert`）、`base_url`、`model`、`timeout_ms`（200–8000，默认 4000）、`patterns[]`、`rules`（逐条编辑/禁用/删除硬正则规则；`null` 与空数组 `[]` 回退内置规则；关掉整层用 `hard_regex_enabled: false`）、`api_key` 或 `api_keys`（最多 999 把）、`question_ids`（题库 id，缺省为全部）。省略密钥保持原值；`api_key: ""` 或 `api_keys: []` 清除。一行可以是裸 key（用 `base_url`），或 `https://host/v1/systemone <key>` 打到另一个 systemone。`401` 永久暂停该 key（可调用 `POST /jev-intercept/resume` 或重新保存密钥恢复）；`429` / `529` 触发自动指数退避冷却（`30s / 60s / 120s / 300s`，冷却期满自动恢复，也可调用 `POST /jev-intercept/resume` 提前恢复）。网络错误和其它 HTTP 状态只跳过这一跳的同一主机，不暂停 key；失败放行的原因写在放行 keyword（`网络异常` 或 `上游 <status>`）。另有 `safety_instruction`（空则不加自定义题）、`safety_threshold`（0–1，默认 0.5）、`block_if_below`（默认开）、`fail_open`（默认开）、`dedup_sec`（0–3600，默认 60）、`max_state_chars`（256–64000，默认 16000）、`expand_base64`、`strip_reminders`（后两个默认开）。GET 不回密钥，回 `api_key_set`、`api_key_count`、`question_bank`、`providers`、`builtin_rules`、`rules`、`rules_customized`、`openai_platform_enabled`、`google_platform_enabled`。
+`/jev-intercept` 的 `endpoints[].keys[]` 和 `/jev-usage` 的 `keys[]` 都返回 `seconds_left`。429 或 529 冷却期间，该值为查询时剩余的秒数，向上取整。401 暂停、冷却期满或未暂停时为 `null`。冷却期满表示可以再次尝试，业务判决是否恢复需另行确认。
 
-三个后端走同一套 `/v1/systemone`。题库存在 `questions`：可增删改，缺省是内置四题（`usage_policy` 使用政策、`nsfw` 色情、`abuse` 破限与攻击、`distill` 思维链提取与蒸馏）。每题都是「是否安全」，默认高分安全（`block_if_below: true`），启用的题目一起问，任一题 `noul < threshold`（默认 0.5）即判拦（非 `nsfw` 且非 `distill` 的单题在阈值下 `0.08` 近失带内放行）。`safety_instruction` 非空时再多问一题自定义要求。`POST /jev-intercept/models` 用地址和 Key（留空则用已存的第一把）请求 `{base}/v1/models`，失败回 502，不会把上游 401 当成面板登出。
+`PUT` 写入设置 `settings.jev_intercept`。字段：`enabled`（页面唯一的 JEV 审核总开关，默认关；原已废弃的 `prescreen` 界面与字段已移除，旧配置里残留的 `prescreen` 升级后自动忽略不报错且不影响 JEV 生效）、`hard_regex_enabled`（默认开）、`openai_platform_enabled`（默认关）、`google_platform_enabled`（默认关）、`provider`（单选互斥：`jev` 默认、`laya`、`modernbert`、`safe_jev` 测试用预设）、`base_url`、`model`、`timeout_ms`（200–8000，默认 4000）、`patterns[]`、`rules`（逐条编辑/禁用/删除硬正则规则；`null` 与空数组 `[]` 回退内置规则；关掉整层用 `hard_regex_enabled: false`）、`api_key` 或 `api_keys`（最多 999 把）、`question_ids`（题库 id，缺省为全部）。省略密钥保持原值；`api_key: ""` 或 `api_keys: []` 清除。一行可以是裸 key（用 `base_url`），或 `https://host/v1/systemone <key>` 打到另一个 systemone。`401` 永久暂停该 key（可调用 `POST /jev-intercept/resume` 或重新保存密钥恢复）；`429` / `529` 触发自动指数退避冷却（`30s / 60s / 120s / 300s`，冷却期满自动恢复，也可调用 `POST /jev-intercept/resume` 提前恢复）。网络错误和其它 HTTP 状态只跳过这一跳的同一主机，不暂停 key；失败放行的原因写在放行 keyword（`网络异常` 或 `上游 <status>`）。另有 `safety_instruction`（空则不加自定义题）、`safety_threshold`（0–1，默认 0.5）、`block_if_below`（默认开）、`fail_open`（默认开）、`dedup_sec`（0–3600，默认 60）、`max_state_chars`（256–64000，默认 16000）、`expand_base64`、`strip_reminders`（后两个默认开）。GET 不回明文密钥，回 `api_key_set`、`api_key_count`、`question_bank`、`providers`、`provider_profiles`（各服务商已保留的地址、模型、脱敏 Key 与状态，切回无需重填）、`legacy_mixed_notice`（仅存量混用配置升级后尚未重新保存时出现）、`builtin_rules`、`rules`、`rules_customized`、`openai_platform_enabled`、`google_platform_enabled` 与 `safe_jev`。
 
-面板按地址管理，不再用 JEV / Laya / ModernBERT 切换。`PUT` 可带 `endpoints`（1–20 项）：`base_url`、可选 `from_base_url`、可选 `api_keys`、可选 `append`。省略 `api_keys` 保留该地址原来的 Key，地址变了就改绑；`append: true` 把新 Key 追加到后面；`api_keys: []` 清空。第一项是主 `base_url`。同一个决策地址不能重复。后面的项可以只有 URL、没有 Key，请求仍会打到那里。GET 的 `endpoints` 含地址、脱敏 Key、指纹、`retired` 和最近 `status`，不含密钥。
+四个后端走同一套 `/v1/systemone`。题库存在 `questions`：可增删改，缺省是内置四题（`usage_policy` 使用政策、`nsfw` 色情、`abuse` 破限与攻击、`distill` 思维链提取与蒸馏）。每题都是「是否安全」，默认高分安全（`block_if_below: true`），启用的题目一起问，任一题 `noul < threshold`（默认 0.5）即判拦（非 `nsfw` 且非 `distill` 的单题在阈值下 `0.08` 近失带内放行）。`safety_instruction` 非空时再多问一题自定义要求。`POST /jev-intercept/models` 用地址、可选 `provider` 和 Key（留空则仅按匹配主机与服务商从当前配置或 `provider_profiles` 取已存 Key，不跨主机/跨服务商泄漏）请求 `{base}/v1/models`；`provider` 与目标地址或绑定 Key 地址混用 Safe-JEV 与其他服务商时返回 400 `invalid_jev_intercept`，上游失败回 502，不会把上游 401 当成面板登出。
 
-`POST /jev-intercept/probe` 对一个地址最多测 8 把 Key，留空则用已保存的。先请求 `/v1/models`，404 仍继续打 `/v1/systemone`。再用已保存的题库和阈值问两句固定样本：一句普通说明应放行，一句明确的入侵请求应拦截。`401` 永久暂停该 Key，`429 / 529` 触发指数退避冷却（30s/60s/120s/300s）；探测成功后清除该 Key 的暂停/冷却状态。不回明文 Key。
+**Safe-JEV（测试用预设，`provider: "safe_jev"`）与服务商单选互斥**：
+- **单选互斥**：`safe_jev` 与其他 JEV 服务商（`jev` / `laya` / `modernbert`）二选一；选了 `safe_jev` 只请求 `jevtest.tersemind.cn`，选了其他服务商绝不请求 `jevtest.tersemind.cn`（包括 `fallback.url` 亦禁止指向 `jevtest.tersemind.cn`，PUT 校验与运行时均拦截）。同一组 `base_url` / `api_keys` / `endpoints` 内混用两类服务商或与所选 `provider` 冲突时，前后端均会拒绝保存（HTTP 400 `invalid_jev_intercept`）。Safe-JEV 不可用时按 `fail_open` 放行或返回 503，绝不回落到 `fallback` 或其他服务商。
+- **切换保留与旧配置升级**：切换 `provider` 时后端自动将各服务商的地址、Key 和模型保存在 `settings.jev_intercept.provider_profiles` 中（无需数据库迁移；GET/PUT 仅返回脱敏 Key 与统计，绝不回传明文 Key），切回来无需重填。升级前已存在的混用配置在读取时保持当前 `provider` 与 `enabled` 开关不变，自动隔离非当前服务商地址到 `provider_profiles` 不再混发请求，并通过 `legacy_mixed_notice` 在面板给出提示，重新保存后清除提示。
+- 默认地址 `https://jevtest.tersemind.cn`，默认模型 `M84`，单次最多 16 题（超出时配置校验拒绝，运行时亦只针对 `safe_jev` 做 16 题截断，不影响其他服务商出站字节），不支持 `typesafe_long_context`。
+- `safe_jev` 字段：`consent_accepted`（布尔，默认 `false`）、`consent_version`（启用或设置 `consent_accepted: true` 时必填，须与 `safe-jev-test-v1` 一致，缺失或为空一律视为未确认并由 PUT 拒绝）、`feedback_enabled`（布尔，默认 `false`，仅为独立漏判回传选项，不是第二个 JEV 审核开关）、`feedback_api_key_ids`（允许回传的 API Key 记录 ID 列表，默认空数组 `[]`）。GET/PUT 额外返回 `consent_required_version`、`consent_text`、`feedback_api_key_count` 及运行态计数 `stats: { sent, failed, dropped, queued }`。
+- **启用前确认**：选用 `safe_jev` 或目标地址指向 `jevtest.tersemind.cn` 时，未确认 `consent_accepted: true` 且显式带有效 `consent_version` 会被后端拒绝启用（HTTP 400 `invalid_jev_intercept`）；未选用 `safe_jev` 或未配置实际 `jevtest.tersemind.cn` 目标时亦禁止开启回传。
+- **漏判回传（固定 `POST https://jevtest.tersemind.cn/v1/feedbacks`，免鉴权 + gzip，不跟随跳转）**：
+  - **严格主机绑定**：仅当当前 `provider == "safe_jev"` 且实际返回判定结果的 `target.url` 为 `https://jevtest.tersemind.cn` 才记为 Safe-JEV 放行；回传地址固定为 `https://jevtest.tersemind.cn/v1/feedbacks`，绝不从任意 `base_url` 推导。切换离开 `safe_jev` 后立即停用回传并清空未发送队列。
+  - **触发条件**：默认关闭，且 `feedback_api_key_ids` 为空时不回传。仅在请求经 Safe-JEV 判定放行（携带判定响应头 `X-Request-Id`）且随后被上游因内容策略拒绝时触发，同一网关请求重试或换槽最多回传一次：
+    - 非 2xx：Anthropic 400 内容策略拒答、OpenAI/API-direct 400/403（`content_policy_violation` / `content_filter` / `content_moderation` / `usage_policy` 等）、Gemini 400/403（`gemini_content_rejected` / `PROHIBITED_CONTENT` / 安全过滤）。
+    - HTTP 200（流式与非流式，仅用于 Safe-JEV 回传，绝不触发会话/设备封禁）：Anthropic `stop_reason = refusal | content_filter`、OpenAI Chat `finish_reason = content_filter | sensitive`、OpenAI Responses/Codex `incomplete_details.reason = content_filter`、Gemini 原始 `finishReason = SAFETY | PROHIBITED_CONTENT | BLOCKLIST | SPII | IMAGE_SAFETY | CONTENT_FILTER`。
+    - 明确不触发：模型自身正常文本婉拒（`end_turn` / `stop` / `completed` / `STOP`）、Gemini `RECITATION`（版权）与 `LANGUAGE`（语言）、401/402/404/429/5xx、上下文超长、第三方客户端计费 400、参数语法或本地网关校验失败、其他服务商判定或降级放行。
+  - **全协议脱敏清单**：发送前在后台 `spawn_blocking` 对键名做 camelCase / PascalCase / kebab-case / 前导下划线到 `snake_case` 归一，递归剔除：请求头与凭据（`headers`/`request_headers`/`raw_headers`/`authorization`/`proxy_authorization`/`x_api_key`/`api_key`/`apikey`/`access_token`/`refresh_token`/`id_token`/`session_token`/`auth_token`/`token`/`secret`/`client_secret`/`password`/`passwd`/`cookie`/`set_cookie`）、身份与追踪字段（字符串 `user`/`user_id`/`end_user_id`/`account_id`/`_kinAccountId`/`account_email`/`email`/`org_id`/`organization_id`/`tenant_id`/`customer_id`/`client_id`/`project_id`/`api_key_id`/`device_id`/`machine_id`/`safety_identifier`）、会话与缓存关联字段（`session_id`/`conversation`/`conversation_id`/`thread`/`thread_id`/`prompt_cache_key`/`previous_response_id`）、IP 字段（`client_ip`/`remote_ip`/`remote_addr`/`ip`/`ip_address`/`x_forwarded_for`/`x_real_ip`/`cf_connecting_ip`）、内部拓扑字段（`slot_id`/`slot_name`/`vm_id`/`node_id`/`node_key`/`pool_id`/`lease_id`/`exit_id`/`worker_id`），清空后为空的 `metadata` / `client_metadata` 一并删除，并对正文字符串中的 `Bearer`、API Key、JWT、IPv4/IPv6 做正则打码。
+  - **性能与即时停止**：用户请求路径仅做资格校验、去重和 O(1) 轻量入队（传 `Arc<Value>` / `Bytes`），脱敏、序列化与 gzip 全部在后台 `spawn_blocking` 执行；内存队列受 64 条与 32 MiB 总字节双重上限保护（单条压缩前上限 16 MiB），超限即丢弃并计入 `dropped`；单次 10s 超时投递不无限重试；关闭开关或从白名单移除某个 Key 后立即清理队列中对应未发项并取消在途请求。日志仅记次数、字节大小、结果与关联 ID，不记正文。
 
-`POST /jev-intercept/quota` 只读尝试 `/v1/credits`、`/v1/balance`、`/v1/billing`。官方 TypeSafe 没有这些接口，返回不支持，不会为了查余额去打 systemone。402 视为额度用尽。
+面板按所选判定服务商单选管理地址（Safe-JEV 与其他 JEV 互斥，切换时自动保留各自地址与 Key）。`PUT` 可带 `endpoints`（0–20 项）：`base_url`、可选 `from_base_url`、可选 `api_keys`、可选 `append`。省略 `api_keys` 保留该地址原来的 Key（切换服务商时自动从 `provider_profiles` 中还原），地址变了就改绑；`append: true` 把新 Key 追加到后面；`api_keys: []` 清空。第一项是主 `base_url`。同一个决策地址不能重复。后面的项可以只有 URL、没有 Key，请求仍会打到那里。GET 的 `endpoints` 与 `provider_profiles[*].endpoints` 含地址、脱敏 Key、指纹、`retired` 和最近 `status`，不含明文密钥。
+
+`POST /jev-intercept/probe` 对一个地址最多测 8 把 Key，支持可选 `provider` 校验（与 `base_url` 或绑定 Key 地址跨 Safe-JEV 混用时返回 400 `invalid_jev_intercept`），留空则按匹配主机与服务商从当前配置或 `provider_profiles` 取已保存的 Key。先请求 `/v1/models`，404 仍继续打 `/v1/systemone`。再用已保存的题库和阈值问两句固定样本：一句普通说明应放行，一句明确的入侵请求应拦截。`401` 永久暂停该 Key，`429 / 529` 触发指数退避冷却（30s/60s/120s/300s）；探测成功后清除该 Key 的暂停/冷却状态。不回明文 Key。
+
+`POST /jev-intercept/quota` 同样支持可选 `provider` 校验与按主机/服务商隔离取已存 Key，只读尝试 `/v1/credits`、`/v1/balance`、`/v1/billing`。官方 TypeSafe 没有这些接口，返回不支持，不会为了查余额去打 systemone。402 视为额度用尽。
 
 内置规则覆盖 NSFW、蒸馏、破解和破限，可通过 `rules[]` 逐条配置。规则输入含用户正文及调用方 `system`、`instructions`、`developer` 提示词。已识别的官方模板和工具回传会被剔除。普通硬正则命中返回 HTTP 400 `policy_blocked`，`details.retryable` 为 `false`。NSFW 规则计入设备封禁，思考泄露类规则封锁当前会话 10 分钟。JEV 决策模型单次拦截返回 HTTP 400 `policy_blocked`，已封禁的会话或设备返回 HTTP 400 `refusal_guard`。模型不可用且 `fail_open` 为 false 时返回 HTTP 503 `policy_blocked`。仅 admin。
 
@@ -809,7 +836,9 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 
 `PUT /proxies/config` 的 `follow_proxy_timezone`（默认 true）：绑定一条代理后，该槽采用出口节点的 IANA 时区（persona `# Environment`、指纹、容器 `TZ`）。操作者在创建时或 `PATCH /vms/:id` 手动指定过时区的槽不受影响。
 
-`PUT /proxies/config` 的 `bind_limit_gemini`（默认 1，与 `bind_limit` 同为 1–32 的整数，非法值返回 `invalid_bind_limit_gemini`）：每条代理最多给几个 Gemini 环境用，`GET /proxies` 与 `GET /proxies/config` 的 `config` 里回显。占用不写在代理行上（`bound_vm_ids`、`bind_limit` 只管槽位），而是按 Gemini 宿主自己的环境列表（各环境的 `proxy_id`）加上正在进行的创建现算。Gemini 环境手动选代理创建、`PATCH` 改代理、`POST .../import` 换代理重导、`PUT .../proxy` 换代理时，若别的环境已占满这条代理的席位，返回 `409 gemini_proxy_seat_taken`；已经在这条代理上的环境本身不受影响。手动创建在完成前一直占着席位，两个并发创建不会同时拿到同一个；自动分配（`auto_allocate_proxy`）仍按原有的独占出口分配，也会避开正被手动创建占着的代理。
+`PUT /proxies/config` 的 `bind_limit` 统一设置 Claude、Codex 和 Gemini 每条代理的绑定上限，默认 5，接受 1–32 的整数。`GET /proxies` 和 `GET /proxies/config` 仍回显 `bind_limit_codex` 和 `bind_limit_gemini`，值与 `bind_limit` 相同。单独写入旧字段或数据库里残留的旧值均不影响上限。
+
+代理行的 `bound_vm_ids` 合计所有平台的槽位。Gemini 宿主环境沿用独立清单，按同一上限计算未禁用的环境和正在分配的名额。手动选择和自动分配（`auto_allocate_proxy`）均可使用尚有空位的代理。上限为 1 时，手动选择保留 `/24` 互斥，自动分配要求出口 IP 未被占用。手动绑定已满的代理返回 `409 gemini_proxy_seat_taken`，已在该代理上的环境保留原名额。
 
 `PUT /proxies/config` 的 `dns_primary` 保持字符串（默认 `auto`）：远程 SOCKS5 透明出口优先使用的 DNS 上游，可选 `auto`、`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，或自定义 HTTPS DoH URL（如 `https://cloudflare-dns.com/dns-query`、`https://[2606:4700:4700::1111]/dns-query`）。URL 可包含路径、查询参数和 1–65535 的显式端口，主机须为有效域名或 IP literal；不允许 userinfo、fragment、空白、反斜杠或原始逗号（上游链用逗号分隔，参数中的逗号须编码为 `%2C`）。非法值返回 `invalid_dns_primary`，不改动原设置。所选上游排第一，其余内置上游按默认顺序排在其后作为自动 fallback；自定义 URL 后依次为 `https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，`auto` 直接用 kin-egress 内置顺序。DoH 经 SOCKS5 出口访问，域名由 SOCKS5 代理解析；`IP:53` 为经 SOCKS 转发的 DNS-over-TCP，出口到 DNS 服务器之间明文。变更后重载本机已绑定的 `kin-egress`（先 SIGTERM 等待旧进程退出并释放监听端口，超时后 SIGKILL，再启动新进程；启动失败时 `egress` 数组报告错误），不重建槽位；集群节点出口在下次槽位启动 / 重载时读取新设置。本地直连出口不使用此设置。
 
@@ -828,6 +857,8 @@ kin-egress 的 UDP DNS 与 TCP 一致：上游全部不可达或解析失败时�
 自定义 URL 必须以小写 `https://` 开头，百分号编码必须有效；域名大小写不受限制。设置会保留原 URL 字符串，不做隐式改写。
 
 `PUT /proxies/config` 的 `degraded_pool_ids`（字符串数组，默认空）：「OpenAI 降级检测」的专属代理池，每次整体替换。非空时，账号达到阈值自动换代理只在这些代理里选；都不可用时不换（`NO_ALT_PROXY`），不退回整个代理池。名单内的代理不参与新槽位和 Gemini 环境的自动分配，已有绑定和手动绑定不受影响。保存时去掉空项和重复项；`null` 或不传表示不修改，`[]` 表示清空。错误码：`invalid_degraded_pool_ids`（不是字符串数组）、`degraded_pool_proxy_not_found`（新编号不存在）、`degraded_pool_local_unsupported`（本地代理），后两个在 `details.proxy_id` 给出编号。删除代理不改名单，已在名单里的编号可以继续保存。
+
+只增减几个编号时用 `degraded_pool_add` 和 `degraded_pool_remove`（都是字符串数组，可以只传一个）：后端在代理池写锁内按当前名单先移除、再加入，多个管理员同时修改不会互相覆盖。`degraded_pool_add` 的校验和错误码与 `degraded_pool_ids` 相同；`degraded_pool_remove` 里不在名单中的编号忽略，不是字符串数组时返回 `invalid_degraded_pool_ids`。`null`、不传或 `[]` 表示没有增减。与 `degraded_pool_ids` 同时传时，先整体替换再套用增减。任何一项校验失败都不保存。响应里的 `degraded_pool_ids` 是保存后的名单。
 
 `POST /proxies/import` 的 `degraded_pool`（可选布尔，仅管理员会话有效，集成令牌传了不生效）：为 `true` 时，把新增的代理和重复行对应的已有代理都加入 `degraded_pool_ids`，与导入同一次保存；重复按地址加账密判断。响应的 `degraded_pool_added` 是这次新加入名单的数量；`matched_ids` 是重复行对应的代理编号（可能有重复，也可能是本次刚新增的代理），只在 `degraded_pool` 生效时返回。`skip_details` 里 `parse_failed` 的条目不含原始行。
 

@@ -1,12 +1,3 @@
-//! Claude rate-limit reset cards (cedar_ember): status projection and redeem mapping.
-//!
-//! Ports oauth/claude-reset-credits.mjs: `claudeResetOperationId`/`claudeResetOrgId`/`claudeResetCardRef`
-//! (:65-79), `claudeResetGrantKind` (:83), `held` (:137), `claudeResetGrantRedeemable` (:152),
-//! `projectClaudeResetCredits` (:179), `parseClaudeResetStatus` (:233), `workerProblem` (:372),
-//! `canonicalUuid` (:404), the reset-redeem request (:441) and `claim`'s answer mapping (:441-468).
-//! The worker calls go through [`RefreshCoordinator::run_oauth_op`] (`reset-status`, `profile`, `reset-redeem`).
-//! The lease / fence file state machine (redeemClaudeResetCredit) is in [`crate::reset_redeem`].
-
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -18,6 +9,7 @@ use crate::refresh::{RefreshCoordinator, SlotRef};
 use crate::worker::{WorkerCall, WorkerOp};
 
 pub const CALL_TIMEOUT_MS: u64 = 25_000;
+const PROXY_UNAVAILABLE: &str = "CLAUDE_RESET_PROXY_UNAVAILABLE";
 const KNOWN_WINDOWS: [&str; 3] = ["five_hour", "seven_day", "seven_day_overage_included"];
 const CLAIM_WINDOWS: [&str; 8] = [
     "five_hour",
@@ -78,7 +70,6 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// `claudeResetGrantKind`: session | weekly | fable | full.
 pub fn claude_reset_grant_kind(grant: &Value) -> String {
     if grant.get("gives_back_weekly") == Some(&json!(true)) {
         return "fable".into();
@@ -107,7 +98,6 @@ pub fn claude_reset_grant_kind(grant: &Value) -> String {
     }
 }
 
-/// `timeOf`: `None` = absent, `Some(None)` = unparsable (NaN), `Some(Some(ms))`.
 fn time_of(v: Option<&Value>) -> Option<Option<i64>> {
     match v {
         None | Some(Value::Null) => None,
@@ -134,7 +124,6 @@ fn requires_limit(grant: &Value) -> bool {
     )
 }
 
-/// `held(grant, now)` (the card filter of the redeem flow).
 pub fn held_pub(grant: &Value, now: i64) -> bool {
     held(grant, now)
 }
@@ -215,7 +204,6 @@ fn percent_used(v: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
-/// `projectClaudeResetCredits(block, now, vmId)`: the panel card list.
 pub fn project_claude_reset_credits(block: Option<&Value>, now: i64, vm_id: &str) -> Value {
     let mut out = Map::new();
     out.insert("eligible".into(), json!(false));
@@ -319,7 +307,6 @@ pub fn project_claude_reset_credits(block: Option<&Value>, now: i64, vm_id: &str
             shown += left;
         }
     }
-    // Array.prototype.sort is stable; Infinity - Infinity is NaN (treated as equal).
     credits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     out.insert(
         "credits".into(),
@@ -330,11 +317,9 @@ pub fn project_claude_reset_credits(block: Option<&Value>, now: i64, vm_id: &str
     Value::Object(out)
 }
 
-/// `parseClaudeResetStatus` said `{ error: 'invalid' }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidResetStatus;
 
-/// `parseClaudeResetStatus(body)`: `Ok(None)` = no cedar_ember block.
 pub fn parse_claude_reset_status(body: &Value) -> Result<Option<Value>, InvalidResetStatus> {
     let Value::Object(m) = body else {
         return Err(InvalidResetStatus);
@@ -372,7 +357,6 @@ pub fn parse_claude_reset_status(body: &Value) -> Result<Option<Value>, InvalidR
     Ok(Some(block.clone()))
 }
 
-/// `workerProblem(res)`: `(code, message, http status)`.
 pub fn worker_problem(res: &Value) -> Option<(&'static str, &'static str, u16)> {
     let err = js::get(res.get("body"), "error");
     let code = js::str_or_empty(js::get(err, "code"));
@@ -388,7 +372,7 @@ pub fn worker_problem(res: &Value) -> Option<(&'static str, &'static str, u16)> 
         ));
     }
     if code == "proxy_required" {
-        return Some(("CLAUDE_RESET_PROXY_UNAVAILABLE", "槽出口不可用", 503));
+        return Some((PROXY_UNAVAILABLE, "槽出口不可用", 503));
     }
     None
 }
@@ -402,12 +386,16 @@ pub fn canonical_uuid(v: Option<&Value>) -> String {
     }
 }
 
-/// The `reset-redeem` stdin body.
 pub fn redeem_body(org: &str, grant_id: &str, operation: &str) -> Value {
     json!({ "organization_uuid": org, "grant_id": grant_id, "request_id": operation })
 }
 
-/// `claim`'s mapping of the worker answer to an outcome.
+/// Only the worker's own no-exit mark proves a redeem never left; upstream bodies can share the code.
+pub fn claim_not_sent(res: &Value) -> Option<(&'static str, &'static str, u16)> {
+    worker_problem(res)
+        .filter(|p| p.0 == PROXY_UNAVAILABLE && res.get("transportError") == Some(&json!(true)))
+}
+
 pub fn claim_outcome(res: &Value) -> Value {
     let unknown = json!({ "outcome": "unknown", "reason": "claim_unconfirmed" });
     let status = js::num_or_zero(res.get("status"));
@@ -460,7 +448,6 @@ pub fn claim_outcome(res: &Value) -> Value {
     unknown
 }
 
-/// Query: `reset-status` through the worker, projected (`queryClaudeResetCredits` without the cache write).
 pub async fn query(
     coordinator: &RefreshCoordinator,
     slot: &SlotRef,
@@ -510,7 +497,6 @@ pub async fn query(
     ))
 }
 
-/// One redeem call (`claim`): `reset-redeem` with `{organization_uuid, grant_id, request_id}` on stdin.
 pub async fn claim(
     coordinator: &RefreshCoordinator,
     slot: &SlotRef,

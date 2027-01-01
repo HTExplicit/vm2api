@@ -1,5 +1,3 @@
-//! Protocol conversion helpers: tools, server tool sanitization, thinking/output_config, and schema normalization.
-
 use super::headers::{BETA_ADVISOR_TOOL, detect_required_compact_beta, is_advisor_history_payload};
 use crate::BuildError;
 use gateway_ir::{
@@ -21,7 +19,9 @@ pub(super) fn serialize_inline_tool_op(
         InlineToolOp::ToolAddition { definition } => {
             let mut def = definition.clone();
             strip_rejected_tool_beta_fields_in_value(&mut def, rejected_betas, spec);
-            sanitize_anthropic_tool_value_allowlist(&mut def);
+            if !sanitize_inline_anthropic_tool_definition(&mut def) {
+                return None;
+            }
             let wrapped = if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
                 if let Some(obj) = def.as_object_mut() {
                     if obj
@@ -137,7 +137,7 @@ pub(super) fn build_cc_tools_array(
             if server_ty.starts_with("advisor_") && rejected_betas.contains(BETA_ADVISOR_TOOL) {
                 continue;
             }
-            append_sanitized_anthropic_server_tool(&mut out, tool, &rejected_tool_fields);
+            append_sanitized_anthropic_server_tool(&mut out, tool, &rejected_tool_fields)?;
             continue;
         }
 
@@ -208,10 +208,6 @@ fn strip_rejected_tool_beta_fields_in_value(
         strip_rejected_tool_beta_fields_in_value(nested, rejected_betas, spec);
     }
 }
-
-// ============================================================================
-// Parameter, Metadata & Envelope Helpers
-// ============================================================================
 
 pub(super) fn strip_1m_model_suffix(raw_model: &str) -> (String, bool) {
     if raw_model.len() > 4
@@ -287,9 +283,7 @@ pub(super) fn find_pasted_content_close(haystack: &str, open_id: &str) -> Option
     None
 }
 
-/// Strips leading `<pasted_content id="...">...</pasted_content...>` wrappers (#69 #11) so a pure
-/// pasted block at `messages[0].content[0]` never pollutes third-party `fp3` calculation!
-/// Returns `(non_pasted_remainder, first_pasted_inner_fallback)`.
+/// Strips leading `<pasted_content>` wrappers so pasted blocks never pollute third-party `fp3`.
 fn strip_leading_pasted_content_blocks(text: &str) -> (&str, Option<&str>) {
     let mut rest = text;
     let mut first_inner: Option<&str> = None;
@@ -370,9 +364,7 @@ pub(super) fn first_real_user_text_from_draft(draft: &AttemptDraft) -> Option<&s
 }
 
 pub(super) fn is_claude_5_plus(model_lower: &str) -> bool {
-    // Match Claude 5.x+ major versions (`claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-5.0`)
-    // without falsely matching `4-5` (`claude-haiku-4-5-20251001`, `claude-sonnet-4-5`, `claude-opus-4-5`)
-    // or `3-5` (`claude-3-5-sonnet`, `claude-3-5-haiku`).
+    // Match Claude 5.x+ major versions without falsely matching `4-5` or `3-5`.
     let mut prev_was_digit = false;
     for part in model_lower.split('-') {
         let starts_5_to_9 = part
@@ -403,9 +395,6 @@ pub(super) fn resolve_cc_max_tokens(
     _requested: Option<u32>,
     thinking: &ThinkingMode,
 ) -> u32 {
-    // Under Plan A CC native rebuild, enforce the official `2.1.337` model baseline (`128000`
-    // for Claude 5.x incl. `claude-fable-5-2` & `claude-haiku-5-5`, `32000` for `auto`) without
-    // letting small caller `max_tokens` or stale `64000`/`100000` policy caps truncate baselines.
     let model_upper = if model_lower == "auto" {
         32_000
     } else if is_claude_5_plus(model_lower)
@@ -439,6 +428,67 @@ pub(super) fn resolve_cc_max_tokens(
     chosen.max(1)
 }
 
+/// Anthropic rejects unsigned thinking blocks in open tool loops for both `enabled` and `adaptive` modes.
+pub(crate) fn has_unsigned_thinking_block_in_open_loop(draft: &AttemptDraft) -> bool {
+    let items = draft.items();
+    if items.is_empty() {
+        return false;
+    }
+    let mut cursor = items.len();
+    let mut open_start = 0usize;
+    let mut found = false;
+    while cursor > 0 {
+        let role = items[cursor - 1].role;
+        let mut seg_start = cursor - 1;
+        while seg_start > 0 && items[seg_start - 1].role == role {
+            seg_start -= 1;
+        }
+        if role == FlatRole::User {
+            let has_tr = items[seg_start..cursor]
+                .iter()
+                .any(|it| matches!(it.block, FlatBlock::ToolResult { .. }));
+            if !has_tr {
+                open_start = cursor;
+                found = true;
+                break;
+            }
+        }
+        cursor = seg_start;
+    }
+    if !found {
+        open_start = items
+            .iter()
+            .position(|it| it.role == FlatRole::Assistant)
+            .unwrap_or(items.len());
+    }
+    if open_start >= items.len() {
+        return false;
+    }
+    items[open_start..].iter().any(|it| {
+        it.role == FlatRole::Assistant
+            && match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(sig),
+                    ..
+                } => sig.proto != VendorProto::Anthropic || sig.raw_signature.trim().is_empty(),
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
+                    ..
+                } => false,
+                FlatBlock::Thinking {
+                    sealed:
+                        Some(SealedBlob::Opaque {
+                            proto: VendorProto::Anthropic,
+                            ..
+                        }),
+                    ..
+                } => false,
+                FlatBlock::Thinking { .. } => true,
+                _ => false,
+            }
+    })
+}
+
 pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
     draft: &AttemptDraft,
     ctx: &SlotContext,
@@ -447,7 +497,6 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
     if items.is_empty() {
         return false;
     }
-    // Find the start of the active open tool loop (after the last User segment without ToolResult).
     let mut cursor = items.len();
     let mut open_start = 0usize;
     let mut found = false;
@@ -479,8 +528,6 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
         return false;
     }
 
-    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking
-    // (or a native Anthropic opaque server block such as `compaction`, `server_tool_use`, `mcp_tool_use`).
     let mut pos = open_start;
     while pos < items.len() {
         let role = items[pos].role;
@@ -494,7 +541,7 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
                 FlatBlock::Thinking {
                     signature: Some(sig),
                     ..
-                } if sig.proto == VendorProto::Anthropic
+                } if sig.proto == VendorProto::Anthropic && !sig.raw_signature.trim().is_empty()
             ) || matches!(
                 &items[start].block,
                 FlatBlock::Thinking {
@@ -575,23 +622,30 @@ pub(crate) fn supports_adaptive_thinking_model(model_lower: &str) -> bool {
     supports_adaptive_thinking(model_lower)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OpenLoopThinkingState {
+    pub(super) unsigned_assistant: bool,
+    pub(super) unsigned_thinking_block: bool,
+}
+
 pub(super) fn build_cc_thinking_value(
     model_lower: &str,
     mode: &ThinkingMode,
     effort_hint: Option<&str>,
     max_tokens: u32,
     is_official_cc_inbound: bool,
-    has_unsigned_open_loop_assistant: bool,
+    open_loop: OpenLoopThinkingState,
     is_count_tokens: bool,
 ) -> Option<Value> {
-    if is_count_tokens || has_unsigned_open_loop_assistant {
+    if is_count_tokens || open_loop.unsigned_thinking_block {
         return None;
     }
     let legacy_haiku = is_legacy_haiku_model(model_lower);
-    match mode {
+    let adaptive_supported = supports_adaptive_thinking(model_lower);
+    let candidate = match mode {
         ThinkingMode::Disabled => None,
         ThinkingMode::Adaptive { display } => {
-            if !supports_adaptive_thinking(model_lower) {
+            if !adaptive_supported {
                 let budget = effort_hint
                     .and_then(gateway_ir::effort_to_budget_tokens)
                     .unwrap_or(8_192)
@@ -605,74 +659,74 @@ pub(super) fn build_cc_thinking_value(
                 } else if !legacy_haiku {
                     obj.insert("display".to_owned(), Value::String("updates".to_owned()));
                 }
-                return Some(Value::Object(obj));
+                Some(Value::Object(obj))
+            } else {
+                let disp = display.as_deref().unwrap_or("updates");
+                Some(json!({
+                    "type": "adaptive",
+                    "display": disp,
+                }))
             }
-            let disp = display.as_deref().unwrap_or("updates");
-            Some(json!({
-                "type": "adaptive",
-                "display": disp,
-            }))
         }
         ThinkingMode::BetweenTools {
             budget_tokens,
             display,
         } => {
-            // CC 2.1.337+ native wire traffic only accepts `adaptive` / `enabled` thinking
-            // (and pairs active thinking with `clear_thinking_20251015`, which Anthropic rejects
-            // alongside `between_tools`). Normalize `between_tools` to native `adaptive` on
-            // adaptive-capable models or `enabled` on older non-adaptive models.
-            if supports_adaptive_thinking(model_lower) {
+            // Anthropic rejects `clear_thinking_20251015` with `between_tools`; normalize to `adaptive` or `enabled`.
+            if adaptive_supported {
                 let disp = display.as_deref().unwrap_or("updates");
-                return Some(json!({
+                Some(json!({
                     "type": "adaptive",
                     "display": disp,
-                }));
+                }))
+            } else {
+                let budget = budget_tokens
+                    .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
+                    .unwrap_or(8_192)
+                    .max(1_024)
+                    .min(max_tokens.saturating_sub(1).max(1_024));
+                let mut obj = Map::new();
+                obj.insert("budget_tokens".to_owned(), Value::from(budget));
+                obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
+                if let Some(d) = display {
+                    obj.insert("display".to_owned(), Value::String(d.to_string()));
+                } else if !legacy_haiku {
+                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                }
+                Some(Value::Object(obj))
             }
-            let budget = budget_tokens
-                .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
-                .unwrap_or(8_192)
-                .max(1_024)
-                .min(max_tokens.saturating_sub(1).max(1_024));
-            let mut obj = Map::new();
-            obj.insert("budget_tokens".to_owned(), Value::from(budget));
-            obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
-            if let Some(d) = display {
-                obj.insert("display".to_owned(), Value::String(d.to_string()));
-            } else if !legacy_haiku {
-                obj.insert("display".to_owned(), Value::String("updates".to_owned()));
-            }
-            Some(Value::Object(obj))
         }
         ThinkingMode::Enabled {
             budget_tokens,
             display,
         } => {
-            if supports_adaptive_thinking(model_lower)
+            if adaptive_supported
                 && (budget_tokens.is_none() || gateway_proto::is_claude_56_model_id(model_lower))
             {
                 let disp = display.as_deref().unwrap_or("updates");
-                return Some(json!({
+                Some(json!({
                     "type": "adaptive",
                     "display": disp,
-                }));
+                }))
+            } else {
+                let budget = budget_tokens
+                    .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
+                    .unwrap_or(8_192)
+                    .max(1_024)
+                    .min(max_tokens.saturating_sub(1).max(1_024));
+                let mut obj = Map::new();
+                obj.insert("budget_tokens".to_owned(), Value::from(budget));
+                obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
+                if let Some(d) = display {
+                    obj.insert("display".to_owned(), Value::String(d.to_string()));
+                } else if !legacy_haiku {
+                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                }
+                Some(Value::Object(obj))
             }
-            let budget = budget_tokens
-                .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
-                .unwrap_or(8_192)
-                .max(1_024)
-                .min(max_tokens.saturating_sub(1).max(1_024));
-            let mut obj = Map::new();
-            obj.insert("budget_tokens".to_owned(), Value::from(budget));
-            obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
-            if let Some(d) = display {
-                obj.insert("display".to_owned(), Value::String(d.to_string()));
-            } else if !legacy_haiku {
-                obj.insert("display".to_owned(), Value::String("updates".to_owned()));
-            }
-            Some(Value::Object(obj))
         }
         ThinkingMode::Level { level } => {
-            if supports_adaptive_thinking(model_lower) {
+            if adaptive_supported {
                 Some(json!({
                     "type": "adaptive",
                     "display": "updates",
@@ -692,7 +746,7 @@ pub(super) fn build_cc_thinking_value(
             }
         }
         ThinkingMode::Unspecified => {
-            if !is_official_cc_inbound && supports_adaptive_thinking(model_lower) {
+            if !is_official_cc_inbound && adaptive_supported {
                 Some(json!({
                     "type": "adaptive",
                     "display": "updates",
@@ -711,7 +765,19 @@ pub(super) fn build_cc_thinking_value(
                 None
             }
         }
+    };
+    // Fixed-budget `enabled` requires signed thinking on every assistant turn in an open tool loop,
+    // whereas `adaptive` legitimately skips thinking on routine tool calls.
+    if open_loop.unsigned_assistant
+        && candidate
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            != Some("adaptive")
+    {
+        return None;
     }
+    candidate
 }
 
 pub(super) fn normalize_effort(raw: Option<&str>) -> Option<String> {
@@ -762,6 +828,18 @@ pub(super) fn build_top_level_output_config(
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
+const ANTHROPIC_ADVISOR_TOOL_KEEP: &[&str] = &[
+    "type",
+    "name",
+    "model",
+    "defer_loading",
+    "max_uses",
+    "max_tokens",
+    "caching",
+    "cache_control",
+    "allowed_callers",
+];
+
 const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
     "type",
     "name",
@@ -795,18 +873,7 @@ const ANTHROPIC_FUNCTION_TOOL_KEEP: &[&str] = &[
 ];
 
 fn anthropic_server_tool_allowlist(srv_ty: &str) -> &'static [&'static str] {
-    if srv_ty.starts_with("advisor_") {
-        &[
-            "type",
-            "name",
-            "model",
-            "max_uses",
-            "caching",
-            "cache_control",
-            "defer_loading",
-            "allowed_callers",
-        ]
-    } else if srv_ty.starts_with("web_fetch_") {
+    if srv_ty.starts_with("web_fetch_") {
         &[
             "type",
             "name",
@@ -865,47 +932,6 @@ fn anthropic_server_tool_allowlist(srv_ty: &str) -> &'static [&'static str] {
     }
 }
 
-fn is_valid_anthropic_advisor_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    !lower.is_empty() && !lower.contains('/') && lower.starts_with("claude-")
-}
-
-/// Strictly whitelist keys on inline `tool_addition` definitions so non-Anthropic extension
-/// fields (e.g. `tools[].model: "group/ds-km"`) never reach upstream.
-fn sanitize_anthropic_tool_value_allowlist(val: &mut Value) {
-    let Some(obj) = val.as_object_mut() else {
-        return;
-    };
-    if let Some(nested) = obj.get_mut("definition") {
-        sanitize_anthropic_tool_value_allowlist(nested);
-        return;
-    }
-    let ty = obj
-        .get("type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    if ty == "tool_reference" {
-        obj.retain(|k, _| ANTHROPIC_TOOL_REFERENCE_KEEP.contains(&k.as_str()));
-    } else if is_versioned_anthropic_server_tool_type(&ty) {
-        let allow = anthropic_server_tool_allowlist(&ty);
-        obj.retain(|k, _| allow.contains(&k.as_str()));
-        if ty.starts_with("advisor_") {
-            if let Some(adv_model) = obj.get("model").and_then(Value::as_str).map(str::to_owned) {
-                let normalized = gateway_proto::normalize_claude_dotted_model_alias(&adv_model);
-                if !is_valid_anthropic_advisor_model(normalized.as_ref()) {
-                    obj.remove("model");
-                } else if normalized.as_ref() != adv_model {
-                    obj.insert("model".to_owned(), Value::String(normalized.into_owned()));
-                }
-            }
-        }
-    } else {
-        obj.retain(|k, _| ANTHROPIC_FUNCTION_TOOL_KEEP.contains(&k.as_str()));
-    }
-}
-
 fn is_versioned_anthropic_server_tool_type(ty: &str) -> bool {
     let bytes = ty.as_bytes();
     bytes.len() > 9
@@ -924,26 +950,187 @@ fn is_output_web_search_tool(val: &Value) -> bool {
         .is_some_and(|t| t.starts_with("web_search"))
 }
 
-/// Sanitizes a `FlatToolDef` with `server_tool_type.is_some()` for Anthropic outbound payloads
-/// (`cc_native` and `api_direct` Anthropic Direct), aligned with `web-search.mjs:214-283` and
-/// `convert.mjs:82-92`:
-/// - Maps compatible search aliases (`web_search`, `web_search_preview`, `google_search`) to
-///   `web_search_20250305` (keeping only `WEB_SEARCH_KEEP` fields and deduplicating against native
-///   versioned `web_search_YYYYMMDD`).
-/// - Preserves versioned Anthropic server tools (`*_YYYYMMDD`) while stripping `SERVER_TOOL_DROP`
-///   client leftovers (`input_schema`, `description`, `parameters`, `function`, `strict`).
-/// - Drops foreign/unsupported OpenAI server tools (`image_generation`, `code_interpreter`,
-///   `file_search`, `mcp`, `local_shell`, `computer_use_preview`, etc.) instead of forwarding raw.
+fn is_output_advisor_tool(val: &Value) -> bool {
+    val.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with("advisor_"))
+}
+
+fn validate_and_normalize_advisor_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains('/')
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let normalized = gateway_proto::normalize_claude_dotted_model_alias(trimmed);
+    let norm_str = normalized.as_ref();
+    let lower = norm_str.to_ascii_lowercase();
+    if !lower.starts_with("claude-") {
+        return None;
+    }
+    if !norm_str
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(normalized.into_owned())
+}
+
+fn validate_and_sanitize_advisor_object(
+    srv_ty: &str,
+    fallback_name: &str,
+    raw: &Map<String, Value>,
+    rejected_tool_fields: &HashSet<&str>,
+) -> Result<Map<String, Value>, BuildError> {
+    let raw_name = raw
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.trim());
+    if !raw_name.is_empty() && raw_name != "advisor" {
+        return Err(BuildError::InvalidDraft(format!(
+            "invalid advisor tool name `{raw_name}`; Anthropic advisor tool name must be \"advisor\""
+        )));
+    }
+
+    let Some(raw_model) = raw.get("model").and_then(Value::as_str) else {
+        return Err(BuildError::InvalidDraft(format!(
+            "invalid advisor tool `{srv_ty}`: missing required string `model` field"
+        )));
+    };
+    let Some(norm_model) = validate_and_normalize_advisor_model(raw_model) else {
+        return Err(BuildError::InvalidDraft(format!(
+            "invalid advisor tool `{srv_ty}` model `{raw_model}`; expected a valid Anthropic Claude model ID"
+        )));
+    };
+
+    for int_field in ["max_uses", "max_tokens"] {
+        if let Some(val) = raw.get(int_field).filter(|v| !v.is_null())
+            && !val.as_u64().is_some_and(|n| n >= 1)
+        {
+            return Err(BuildError::InvalidDraft(format!(
+                "invalid advisor tool `{srv_ty}` field `{int_field}`: must be a positive integer"
+            )));
+        }
+    }
+    if let Some(caching) = raw.get("caching").filter(|v| !v.is_null()) {
+        let valid_caching = caching
+            .as_object()
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str)
+            == Some("ephemeral");
+        if !valid_caching {
+            return Err(BuildError::InvalidDraft(format!(
+                "invalid advisor tool `{srv_ty}` field `caching`: expected object with type \"ephemeral\""
+            )));
+        }
+    }
+
+    let mut obj = Map::new();
+    obj.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
+    obj.insert("name".to_owned(), Value::String("advisor".to_owned()));
+    obj.insert("model".to_owned(), Value::String(norm_model));
+    for &key in ANTHROPIC_ADVISOR_TOOL_KEEP {
+        if matches!(key, "type" | "name" | "model") || rejected_tool_fields.contains(key) {
+            continue;
+        }
+        if let Some(v) = raw.get(key).filter(|v| !v.is_null()) {
+            obj.insert(key.to_owned(), v.clone());
+        }
+    }
+    Ok(obj)
+}
+
+pub(crate) fn sanitize_inline_anthropic_tool_definition(def: &mut Value) -> bool {
+    if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
+        if let Some(obj) = def.as_object_mut() {
+            obj.retain(|k, _| ANTHROPIC_TOOL_REFERENCE_KEEP.contains(&k.as_str()));
+        }
+        return true;
+    }
+    let target = if def.get("definition").is_some_and(Value::is_object) {
+        def.get_mut("definition")
+    } else {
+        Some(def)
+    };
+    let Some(obj) = target.and_then(Value::as_object_mut) else {
+        return true;
+    };
+
+    let raw_ty = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if raw_ty == "tool_reference" {
+        obj.retain(|k, _| ANTHROPIC_TOOL_REFERENCE_KEEP.contains(&k.as_str()));
+        return true;
+    }
+    if raw_ty == "advisor" || raw_ty.starts_with("advisor_") {
+        if !is_versioned_anthropic_server_tool_type(&raw_ty) {
+            return false;
+        }
+        let empty_rejected: HashSet<&str> = HashSet::new();
+        let fallback_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("advisor")
+            .to_owned();
+        let Ok(clean) =
+            validate_and_sanitize_advisor_object(&raw_ty, &fallback_name, obj, &empty_rejected)
+        else {
+            return false;
+        };
+        *obj = clean;
+        return true;
+    }
+
+    obj.remove("model");
+
+    if is_versioned_anthropic_server_tool_type(&raw_ty) {
+        let allow = anthropic_server_tool_allowlist(&raw_ty);
+        obj.retain(|k, _| allow.contains(&k.as_str()));
+        return true;
+    }
+    if is_anthropic_compatible_web_search_type(&raw_ty) {
+        obj.retain(|k, _| ANTHROPIC_WEB_SEARCH_KEEP.contains(&k.as_str()));
+        return true;
+    }
+
+    obj.retain(|k, _| ANTHROPIC_FUNCTION_TOOL_KEEP.contains(&k.as_str()));
+    if let Some(schema) = obj.get("input_schema").cloned() {
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("inline_tool");
+        match crate::normalize_outbound_tool_input_schema(name, &schema) {
+            Ok(norm) => {
+                obj.insert("input_schema".to_owned(), norm);
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 pub(crate) fn append_sanitized_anthropic_server_tool(
     out: &mut Vec<Value>,
     tool: &gateway_ir::FlatToolDef,
     rejected_tool_fields: &HashSet<&str>,
-) {
+) -> Result<(), BuildError> {
     let Some(srv_ty) = tool.server_tool_type.as_deref().map(str::trim) else {
-        return;
+        return Ok(());
     };
     if srv_ty.is_empty() {
-        return;
+        return Ok(());
     }
 
     if is_anthropic_compatible_web_search_type(srv_ty) {
@@ -977,13 +1164,34 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
         } else {
             out.push(val);
         }
-        return;
+        return Ok(());
+    }
+
+    if srv_ty == "advisor" || srv_ty.starts_with("advisor_") {
+        if !is_versioned_anthropic_server_tool_type(srv_ty) {
+            return Err(BuildError::InvalidDraft(format!(
+                "invalid advisor tool type `{srv_ty}`; expected versioned Anthropic advisor type (e.g. \"advisor_20260301\")"
+            )));
+        }
+        if out.iter().any(is_output_advisor_tool) {
+            return Err(BuildError::InvalidDraft(
+                "duplicate advisor tool definition; Anthropic allows at most one advisor tool"
+                    .to_owned(),
+            ));
+        }
+        let Some(Value::Object(raw)) = &tool.raw_server_spec else {
+            return Err(BuildError::InvalidDraft(format!(
+                "invalid advisor tool `{srv_ty}`: missing required advisor specification with `model`"
+            )));
+        };
+        let obj =
+            validate_and_sanitize_advisor_object(srv_ty, &tool.name, raw, rejected_tool_fields)?;
+        out.push(Value::Object(obj));
+        return Ok(());
     }
 
     if !is_versioned_anthropic_server_tool_type(srv_ty) {
-        // Drop unsupported non-Anthropic server tools (e.g. OpenAI `image_generation`,
-        // `code_interpreter`, `file_search`, `mcp`, `local_shell`, `apply_patch`, etc.).
-        return;
+        return Ok(());
     }
 
     let allow = anthropic_server_tool_allowlist(srv_ty);
@@ -1015,17 +1223,8 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
     if !obj.contains_key("type") {
         obj.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
     }
-    if srv_ty.starts_with("advisor_") {
-        if let Some(adv_model) = obj.get("model").and_then(Value::as_str).map(str::to_owned) {
-            let normalized = gateway_proto::normalize_claude_dotted_model_alias(&adv_model);
-            if !is_valid_anthropic_advisor_model(normalized.as_ref()) {
-                obj.remove("model");
-            } else if normalized.as_ref() != adv_model {
-                obj.insert("model".to_owned(), Value::String(normalized.into_owned()));
-            }
-        }
-    }
     out.push(Value::Object(obj));
+    Ok(())
 }
 
 pub(crate) fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value> {
@@ -1044,8 +1243,7 @@ pub(crate) fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value>
         }));
     }
     if ty == "json_object" {
-        // Align with `sanitize.mjs:99`: NEVER attach `additionalProperties: false` to a bare
-        // `{"type": "object"}` lacking `properties` (doing so restricts output strictly to `{}`).
+        // Never attach `additionalProperties: false` to a bare `{"type": "object"}` without `properties` (restricts output to `{}`).
         return Some(json!({
             "type": "json_schema",
             "schema": { "type": "object" },

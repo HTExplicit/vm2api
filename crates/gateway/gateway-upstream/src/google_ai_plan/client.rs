@@ -1,15 +1,3 @@
-//! Pooled HTTP client for official Google AI Plan Interactions API (`:createPerUserQuota`).
-//!
-//! Features:
-//! - Pooled `reqwest::Client` per normalized proxy (`direct`, `socks5h://`, `http://`, `https://`).
-//! - Injects plain `Authorization: Bearer <access_token>` (NO `DPoP` header on model API calls),
-//!   configured `User-Agent`, `Accept: text/event-stream`, `Content-Type: application/json`, and
-//!   validated `custom_headers`.
-//! - Header-only timeout (`header_timeout_ms`) + body stream idle timeout (`stream_idle_timeout_ms`).
-//! - Single 401 force-refresh retry; marks account `reauth_required` if still 401 after refresh.
-//! - Supports both canonical `GoogleInteractionsPayload` (from `unified.rs`) and native `pi`
-//!   Interactions JSON pass-through/rewritten requests, plus proxy probe and test chat helpers.
-
 use crate::api_direct::ApiDirectBodyStream;
 use crate::codex_uds::CodexBodyStream;
 use crate::error::GatewayError;
@@ -33,13 +21,23 @@ use std::time::{Duration, Instant};
 
 const MAX_POOLED_CLIENTS: usize = 256;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GoogleAiPlanSubmission {
+    #[default]
+    NotSent,
+    InFlight,
+    Rejected,
+}
+
+pub const GOOGLE_AI_PLAN_UNCERTAIN: &str = "google_ai_plan_submission_uncertain";
+pub const GOOGLE_AI_PLAN_UNCERTAIN_MESSAGE: &str =
+    "请求可能已经在上游运行，无法确认已停止，请手动重试。";
+
 pub struct GoogleInteractionsHttpResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: CodexBodyStream,
     pub model: String,
-    /// Single-pass official `pi#12614` error classification populated on non-2xx responses
-    /// while `body` preserves the exact upstream Google bytes (including `google.rpc.*` details).
     pub classified_error: Option<ClassifiedGoogleInteractionsError>,
 }
 
@@ -98,7 +96,6 @@ impl GoogleAiPlanClient {
         &self.store
     }
 
-    /// Reads the live `GoogleAiPlanConfig` from `routing.json` (`FleetSnapshotStore::routing()`).
     pub fn current_config(&self) -> GoogleAiPlanConfig {
         let routing = self
             .fleet_store
@@ -106,7 +103,6 @@ impl GoogleAiPlanClient {
         GoogleAiPlanConfig::from_routing_json(&routing.raw)
     }
 
-    /// Returns a pooled `reqwest::Client` for the given optional proxy URL (`None` = direct).
     pub fn http_client_for_proxy(
         &self,
         proxy_url: Option<&str>,
@@ -145,7 +141,7 @@ impl GoogleAiPlanClient {
         Ok(client)
     }
 
-    /// Dispatches a canonical [`GoogleInteractionsPayload`] built by `GoogleInteractionsBuilder`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_interactions(
         &self,
         env_id: &str,
@@ -154,6 +150,7 @@ impl GoogleAiPlanClient {
         proxy_override: Option<&str>,
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
+        submission: &mut GoogleAiPlanSubmission,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
         let cfg = config_override
             .cloned()
@@ -171,12 +168,11 @@ impl GoogleAiPlanClient {
             proxy_override,
             first_byte_timeout,
             stream_idle_timeout,
+            submission,
         )
         .await
     }
 
-    /// Dispatches an already-validated and rewritten native Google Interactions JSON payload
-    /// with explicit first-byte/header deadline and body stream idle timeout overrides.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_prewritten_native_interactions_with_timeouts(
         &self,
@@ -187,6 +183,7 @@ impl GoogleAiPlanClient {
         proxy_override: Option<&str>,
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
+        submission: &mut GoogleAiPlanSubmission,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
         let cfg = config_override
             .cloned()
@@ -203,6 +200,7 @@ impl GoogleAiPlanClient {
             proxy_override,
             first_byte_timeout,
             stream_idle_timeout,
+            submission,
         )
         .await
     }
@@ -218,7 +216,9 @@ impl GoogleAiPlanClient {
         proxy_override: Option<&str>,
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
+        submission: &mut GoogleAiPlanSubmission,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
+        *submission = GoogleAiPlanSubmission::NotSent;
         let routing_raw = self
             .fleet_store
             .routing_for_vendor(self.fleet_store.routing(), "google");
@@ -317,16 +317,19 @@ impl GoogleAiPlanClient {
                 .map_err(|e| GatewayError::Upstream(format!("invalid bearer token header: {e}")))?;
             req_headers.insert(AUTHORIZATION, bearer);
 
-            // Header-only timeout: wait for response headers under shared `call_deadline`,
-            // while body chunks use `idle_timeout` independently (matching pi#12614).
+            // Header-only timeout under `call_deadline`; body chunks use `idle_timeout` independently.
             let send_fut = http_client
                 .post(&endpoint_url)
                 .headers(req_headers)
                 .body(body_bytes.clone())
                 .send();
+            *submission = GoogleAiPlanSubmission::InFlight;
             let resp = match tokio::time::timeout_at(call_deadline, send_fut).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
+                    if e.is_connect() || e.is_builder() {
+                        *submission = GoogleAiPlanSubmission::NotSent;
+                    }
                     return Err(if e.is_timeout() {
                         GatewayError::UpstreamTimeout(format!(
                             "Google Interactions HTTP request timed out: {e}"
@@ -348,7 +351,13 @@ impl GoogleAiPlanClient {
             let status = resp.status();
             let headers = copy_reqwest_headers(resp.headers());
 
-            // Single 401 force-refresh retry.
+            if status.is_client_error() || status.is_server_error() {
+                *submission = GoogleAiPlanSubmission::Rejected;
+            } else if !status.is_success() {
+                return Err(GatewayError::Upstream(format!(
+                    "Unexpected Google Interactions HTTP status {status}"
+                )));
+            }
             if status == StatusCode::UNAUTHORIZED && attempt == 0 {
                 force_refresh = true;
                 continue;
@@ -379,8 +388,7 @@ impl GoogleAiPlanClient {
                     )
                     .await;
                 }
-                // Preserve exact raw Google response body (including `google.rpc.*` details) so
-                // downstream classifiers and native `pi` clients never suffer double-wrapping.
+                // Preserve raw Google error bytes (`google.rpc.*`) so classifiers and native clients avoid double-wrapping.
                 return Ok(GoogleInteractionsHttpResponse {
                     status,
                     headers,
@@ -409,7 +417,6 @@ impl GoogleAiPlanClient {
         ))
     }
 
-    /// Probes proxy connectivity & TLS reachability to the configured Google AI Plan base URL.
     pub async fn probe_account_proxy(
         &self,
         env_id: &str,
@@ -484,7 +491,6 @@ impl GoogleAiPlanClient {
         }
     }
 
-    /// Executes an end-to-end test chat directly over the official Google AI Plan Interactions API.
     pub async fn run_test_chat(
         &self,
         env_id: &str,
@@ -560,7 +566,15 @@ impl GoogleAiPlanClient {
         };
 
         let mut resp = match self
-            .dispatch_interactions(env_id, &outbound, Some(&cfg), None, None, None)
+            .dispatch_interactions(
+                env_id,
+                &outbound,
+                Some(&cfg),
+                None,
+                None,
+                None,
+                &mut GoogleAiPlanSubmission::default(),
+            )
             .await
         {
             Ok(r) => r,
@@ -607,7 +621,6 @@ impl GoogleAiPlanClient {
             };
         }
 
-        // Parse SSE stream into collected text + thinking + usage.
         let mut decoder = GoogleInteractionsUpstreamEventDecoder::new(spec.id);
         let mut collector = gateway_ir::FlatResultCollector::new();
         let mut sse_buf = String::new();
@@ -787,7 +800,6 @@ mod tests {
         let api_calls = Arc::new(AtomicUsize::new(0));
         let api_calls_srv = Arc::clone(&api_calls);
 
-        // Single mock server serving both `/token` and `/v1beta/interactions:createPerUserQuota`.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -1047,6 +1059,7 @@ mod tests {
                 None,
                 Some(Duration::from_millis(120)),
                 Some(Duration::from_secs(10)),
+                &mut GoogleAiPlanSubmission::default(),
             )
             .await
         {

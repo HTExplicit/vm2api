@@ -28,7 +28,6 @@ import {
 import { RiskPolicyView } from './policy-view'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 
-// LogDetailDialog 含 3200+ 行详情视图，只在点开某条请求时按需加载（§4.6 ③）。
 const LazyLogDetailDialog = lazy(() =>
   import('@/features/logs/log-detail/log-detail-dialog').then((m) => ({
     default: m.LogDetailDialog,
@@ -274,7 +273,7 @@ function PipelineStrip({
           : undefined,
         refusal.isError
       ),
-      meta: '6 类硬规则',
+      meta: '7 类硬规则',
       active: activeView === 'policy',
       onClick: () => onNavigate('policy', 'tier2'),
     },

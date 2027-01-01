@@ -1,5 +1,281 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlanReply {
+    ConnectRefused,
+    Rejected,
+    ErrorFrame,
+    NoHeaders,
+    Truncated,
+}
+
+#[tokio::test]
+async fn google_plan_header_timeout_stops_fallback() {
+    check_plan_failover(PlanReply::NoHeaders, false, "auto_fallback").await;
+}
+
+#[tokio::test]
+async fn google_plan_header_timeout_stops_account_switch() {
+    check_plan_failover(PlanReply::NoHeaders, true, "google_ai_plan").await;
+}
+
+#[tokio::test]
+async fn google_plan_truncated_stream_stops_fallback() {
+    check_plan_failover(PlanReply::Truncated, true, "auto_fallback").await;
+}
+
+#[tokio::test]
+async fn google_plan_truncated_nonstream_stops_fallback() {
+    check_plan_failover(PlanReply::Truncated, false, "auto_fallback").await;
+}
+
+#[tokio::test]
+async fn google_plan_connect_failure_and_rejection_allow_fallback() {
+    for reply in [
+        PlanReply::ConnectRefused,
+        PlanReply::Rejected,
+        PlanReply::ErrorFrame,
+    ] {
+        check_plan_failover(reply, false, "auto_fallback").await;
+    }
+    check_plan_failover(PlanReply::Rejected, false, "google_ai_plan").await;
+}
+
+async fn check_plan_failover(reply: PlanReply, stream: bool, mode: &str) {
+    use serde_json::json;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let plan_addr = if reply == PlanReply::ConnectRefused {
+        TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    } else {
+        addr
+    };
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let seen = seen.clone();
+            let service = service_fn(move |req: Request<Incoming>| {
+                let seen = seen.clone();
+                async move {
+                    let path = req.uri().path().to_owned();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let (status, data) = if path.ends_with("/interactions:createPerUserQuota") {
+                        assert!(!body.is_empty());
+                        seen.lock().unwrap().push("plan");
+                        match reply {
+                            PlanReply::NoHeaders => std::future::pending().await,
+                            PlanReply::Truncated => (200, ": opening\n\n"),
+                            PlanReply::Rejected => {
+                                (503, r#"{"error":{"code":503,"status":"UNAVAILABLE"}}"#)
+                            }
+                            PlanReply::ErrorFrame => (
+                                200,
+                                "data: {\"event_type\":\"error\",\"error\":{\"code\":\"unavailable\",\"message\":\"Unavailable\"}}\n\n",
+                            ),
+                            PlanReply::ConnectRefused => unreachable!(),
+                        }
+                    } else if path == "/internal/health" {
+                        (200, "{}")
+                    } else {
+                        seen.lock().unwrap().push("crag");
+                        (
+                            200,
+                            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"RECOVERED\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                        )
+                    };
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(status)
+                            .header("content-type", "text/event-stream")
+                            .body(http_body_util::Full::new(Bytes::from_static(
+                                data.as_bytes(),
+                            )))
+                            .unwrap(),
+                    )
+                }
+            });
+            tokio::spawn(
+                hyper_http1::Builder::new().serve_connection(TokioIo::new(socket), service),
+            );
+        }
+    });
+
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
+    let now = crate::google_ai_plan::current_time_ms();
+    store
+        .save_credential(
+            "gem-a",
+            StoredGoogleAiPlanCredential {
+                access_token: "fixture".into(),
+                refresh_token: "fixture".into(),
+                expires_at_ms: now + 3_600_000,
+                dpop_key: generate_dpop_key().unwrap(),
+                dpop_nonce: None,
+                granted_scopes: vec![],
+                email: None,
+                sub: None,
+                reauth_required: false,
+                last_error: None,
+                updated_at_ms: now,
+            },
+        )
+        .await
+        .unwrap();
+    let mut fleet = MockFleetStore {
+        routing_raw: json!({
+            "gemini": {"official_forward": {"enabled":true, "base_url":format!("http://{plan_addr}/v1beta"), "default_transport": mode}},
+            "failover": {"first_byte_timeout_ms":400,"total_retry_deadline_ms":10_000}
+        }),
+        ..Default::default()
+    };
+    let mut pool = PoolConfig {
+        id: "__virtual_gemini__".into(),
+        ..Default::default()
+    };
+    let mut nodes = vec![];
+    for (id, tier) in [("gem-a", 10), ("gem-b", 5)] {
+        let key = CompactString::from(format!("gemini_env:{id}"));
+        nodes.push(
+            serde_json::from_value(json!({
+                "node_key":key, "node_id":id, "node_type":NodeType::GeminiEnv,
+                "provider":Provider::Google, "weight_tier":tier, "capacity":{"max_concurrency":4}
+            }))
+            .unwrap(),
+        );
+        pool.members.push(PoolMemberConfig {
+            node_key: key.clone(),
+            node_type: NodeType::GeminiEnv,
+            node_id: id.into(),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: Some(tier),
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        });
+        fleet.vms.insert(
+            id.into(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: id.into(),
+                node_key: key,
+                account_id: Some(id.into()),
+                dataplane: "http_mock".into(),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+    }
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "plan-test".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes,
+            pools: vec![pool],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::new(
+        engine.clone(),
+        Arc::new(MockAuthStore::default()),
+        fleet.clone(),
+        logs.clone(),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            dir.clone(),
+            fleet.clone(),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_google_ai_plan_client(GoogleAiPlanClient::new(store, fleet));
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "plan-test".into(),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                serde_json::to_vec(
+                    &json!({"model":"gemini-4-neon","max_tokens":64,"stream":stream,
+            "messages":[{"role":"user","content":"hello"}]}),
+                )
+                .unwrap(),
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: "plan-test".into(),
+                tier_policy: Some(json!({"group_type":"gemini"})),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+    let expected: &[&str] = match reply {
+        PlanReply::ConnectRefused => &["crag"],
+        PlanReply::Rejected | PlanReply::ErrorFrame => &["plan", "crag"],
+        _ => &["plan"],
+    };
+    assert_eq!(hits.lock().unwrap().as_slice(), expected, "{reply:?}");
+    let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+        panic!("expected immediate response")
+    };
+    wait_until_zero_leases(&engine, 3000).await;
+    let body = String::from_utf8_lossy(&resp.body);
+    if matches!(
+        reply,
+        PlanReply::ConnectRefused | PlanReply::Rejected | PlanReply::ErrorFrame
+    ) {
+        assert_eq!(resp.status, StatusCode::OK, "{body}");
+        assert!(body.contains("RECOVERED"), "{body}");
+        let account = if mode == "auto_fallback" {
+            "gem-a"
+        } else {
+            "gem-b"
+        };
+        assert_eq!(
+            logs.usage.lock().unwrap()[0].final_account_id.as_deref(),
+            Some(account)
+        );
+        return;
+    }
+    assert_eq!(resp.headers["x-should-retry"], "false");
+    assert_eq!(
+        resp.status,
+        if reply == PlanReply::NoHeaders {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::BAD_GATEWAY
+        }
+    );
+    assert!(
+        body.contains("可能已") && body.contains("手动重试"),
+        "{body}"
+    );
+    assert_eq!(
+        logs.usage.lock().unwrap()[0].error_code.as_deref(),
+        Some("google_ai_plan_submission_uncertain")
+    );
+}
+
 pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
     use gateway_risk::{GEMINI_429_BLOCK_MESSAGE, UnifiedPreDispatchGate};
     use gateway_store::{
@@ -51,7 +327,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         }
     }
 
-    // Mock HTTP server 1 (`genv-a`): returns Google 429 `RESOURCE_EXHAUSTED`
     let genv_a_hits = Arc::new(AtomicUsize::new(0));
     let genv_a_hits_srv = Arc::clone(&genv_a_hits);
     let genv_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -88,8 +363,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         }
     });
 
-    // Mock HTTP server 2 (`genv-b`): healthy in pool during `out1` (must have 0 hits on `out1`
-    // proving zero cross-account failover!), and returns 429 when `out3` lands on it.
     let genv_b_hits = Arc::new(AtomicUsize::new(0));
     let genv_b_hits_srv = Arc::clone(&genv_b_hits);
     let genv_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -126,7 +399,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         }
     });
 
-    // Mock HTTP server 3 (`cvm-a`): Claude slot returning 200 OK SSE
     let cvm_hits = Arc::new(AtomicUsize::new(0));
     let cvm_hits_srv = Arc::clone(&cvm_hits);
     let cvm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -365,8 +637,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
     fleet.routing_raw = serde_json::json!({ "logging": { "mode": "debug" } });
     let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
 
-    // 0) Default snapshot (`refusal_gemini_429_block_enabled` absent -> false):
-    //    Google 429 must NOT trigger 400 stop-loss or persist any 10m session ban!
     let default_risk_store = Arc::new(MemRiskStore {
         snap: Arc::new(RefusalPolicySnapshot::default()),
         persisted_session_bans: Mutex::new(Vec::new()),
@@ -427,7 +697,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             .is_empty(),
         "default-off must NOT persist any 10m Gemini 429 session ban"
     );
-    // Reset hit counters for the opt-in test below.
     genv_a_hits.store(0, Ordering::SeqCst);
     genv_b_hits.store(0, Ordering::SeqCst);
 
@@ -436,7 +705,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         "refusal_gemini_429_block_enabled".to_owned(),
         serde_json::json!(true),
     );
-    // Google accounts are outside the default scope, so the stop-loss needs both switches.
     opt_in_snap.jev_config = serde_json::json!({ "account_platform_plans": ["google:all"] });
     let risk_store = Arc::new(MemRiskStore {
         snap: Arc::new(opt_in_snap),
@@ -469,8 +737,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         ..ApiKeyAuthRecord::default()
     };
 
-    // 1) Stateless Google request (NO session header!) hits `genv-a` 429:
-    //    MUST stop immediately (0 hits on `genv-b`), persist `gemfp_<24hex>`, and return 400 + `x-should-retry: false`!
     let gem_stateless_body = Bytes::from_static(
         br#"{"contents":[{"role":"user","parts":[{"text":"stateless google waf probe"}]}]}"#,
     );
@@ -522,7 +788,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         );
     }
 
-    // 2) Second identical stateless Google request MUST be blocked at Stage 3 BEFORE hitting `genv-a`!
     let out2 = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req_gem_429_2"),
@@ -557,9 +822,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
     );
     assert_eq!(genv_b_hits.load(Ordering::SeqCst), 1);
 
-    // 3) Clear node cooldowns from step 1 so the new session can probe both accounts:
-    //    explicit session `sess_shared_cross` hits Google 429 across both accounts -> banned on Google,
-    //    while the EXACT SAME session calling Claude (`claude-sonnet-4-6`) returns 200 OK!
     engine.unrest(scheduler_proto::UnrestRequest {
         node_key: CompactString::const_new("gemini_env:genv-a"),
         model_scope: None,
@@ -598,7 +860,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
     };
     assert_eq!(resp3.status, StatusCode::BAD_REQUEST);
 
-    // Same `sess_shared_cross_12345` on Claude MUST succeed 200 OK (and preserve `service_tier` + 1h cache split + stream=0)!
     let out_claude = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req_claude_shared_2"),
@@ -908,7 +1169,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
         ..ApiKeyAuthRecord::default()
     };
 
-    // 1) Non-Gemini models MUST be rejected with 404 `unsupported_endpoint` even on a `gemini` key.
     for bad_model in ["claude-sonnet-4-6", "gpt-5.4"] {
         let out = runner
             .execute_unified(UnifiedRequestContext {
@@ -939,7 +1199,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
     }
     assert!(captured.lock().unwrap().is_empty());
 
-    // 2) Gemini model routes to `/internal/v1/accounts/genv-cmp/responses/compact` and emits `response.compaction`.
     let ok_out = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req_gem_cmp_ok"),
@@ -982,7 +1241,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
         assert!(cap[0].3.get("conversation_id").is_none());
     }
 
-    // 3) Legacy craggemini returning 404 on `/responses/compact` transparently falls back to `/messages`.
     return_404_on_compact.store(true, Ordering::SeqCst);
     let fb_out = runner
         .execute_unified(UnifiedRequestContext {
@@ -1092,10 +1350,8 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
     enum Expect {
         FailoverOk,
 
-        /// Opt-in Gemini 429 stop-loss after two distinct accounts (dev #3825).
         StopLoss,
 
-        /// Upstream metadata `failoverable: false` stops without a switch or ban (#3755).
         StopNoSwitch,
 
         ImageText,
@@ -1685,8 +1941,6 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
  {
     use serde_json::{Value, json};
 
-    // Mock CRAGGemini HTTP dataplane worker: `/internal/health` advertises 0.6.40 capability
-    // shape (custom agent only in `capabilities[]`); `/messages` captures the envelope.
     let health_hits = Arc::new(AtomicUsize::new(0));
     let envelopes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1886,7 +2140,6 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
         }
     };
 
-    // 1. `routing.json` with zero preset and NO hand-written ACP capability flags.
     let runner = make_runner(json!({
         "compatibility": { "craggemini_persona_preset": "zero" },
         "gemini": { "waf_sanitizer": { "enabled": true } }
@@ -1900,7 +2153,6 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
     };
     assert_eq!(resp.status, StatusCode::OK);
     assert!(String::from_utf8_lossy(&resp.body).contains("AUTO_OK"));
-    // Forged inbound capability `false` / profile must neither disable nor override negotiation.
     let _ = runner
         .execute_unified(make_ctx("req_auto_2", true))
         .await
@@ -1919,7 +2171,6 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
         }
     }
 
-    // 2. Explicit routing opt-out wins over the worker-declared capability.
     envelopes.lock().unwrap().clear();
     let runner_off = make_runner(json!({
         "compatibility": { "craggemini_persona_preset": "zero" },
@@ -1942,7 +2193,6 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
         );
     }
 
-    // 3. official_full attempts never probe the worker.
     let before = health_hits.load(Ordering::SeqCst);
     let runner_off_full = make_runner(json!({
         "compatibility": { "craggemini_persona_preset": "official_full" },
@@ -1957,12 +2207,309 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
     srv.abort();
 }
 
+pub(super) async fn gemini_media_options_negotiate_for_new_and_legacy_workers() {
+    use serde_json::{Value, json};
+
+    let health_mode = Arc::new(AtomicUsize::new(0));
+    let envelopes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mode_srv, env_srv) = (Arc::clone(&health_mode), Arc::clone(&envelopes));
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (mode, envs) = (Arc::clone(&mode_srv), Arc::clone(&env_srv));
+            tokio::spawn(async move {
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let (mode, envs) = (Arc::clone(&mode), Arc::clone(&envs));
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let raw = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|b| b.to_bytes())
+                                    .unwrap_or_default();
+                                let (status, content_type, body) = if path == "/internal/health" {
+                                    let health = match mode.load(Ordering::SeqCst) {
+                                        0 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {
+                                                "native_media_options_runtime_ready": true
+                                            }
+                                        }),
+                                        1 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {
+                                                "native_media_options_runtime_ready": false
+                                            }
+                                        }),
+                                        3 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {
+                                                "native_media_options_runtime_ready": null
+                                            }
+                                        }),
+                                        4 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {}
+                                        }),
+                                        _ => json!({"capabilities": ["streaming"]}),
+                                    };
+                                    (
+                                        StatusCode::OK,
+                                        "application/json",
+                                        Bytes::from(health.to_string()),
+                                    )
+                                } else {
+                                    let envelope =
+                                        serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                                    let unready = matches!(
+                                        mode.load(Ordering::SeqCst),
+                                        1 | 3 | 4
+                                    );
+                                    let has_unready_media_options = envelope
+                                        .pointer("/body/contents/0/parts/0")
+                                        .is_some_and(|part| {
+                                            part.get("audioMetadata").is_some()
+                                                || part.get("mediaProcessing").is_some()
+                                        });
+                                    envs.lock().unwrap().push(envelope);
+                                    if unready && has_unready_media_options {
+                                        (
+                                            StatusCode::BAD_REQUEST,
+                                            "application/json",
+                                            Bytes::from_static(
+                                                br#"{"error":"audio and processing media options require agy 1.6.1"}"#,
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            StatusCode::OK,
+                                            "text/event-stream",
+                                            Bytes::from_static(
+                                                b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"MEDIA_OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}}\n\n",
+                                            ),
+                                        )
+                                    }
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .header("content-type", content_type)
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move { Ok::<_, Infallible>(Frame::data(body)) },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let make_runner = || {
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-media-options"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-media-options"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-media-options"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:genv-media-options"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("genv-media-options"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: Some(10),
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        let mut fleet = MockFleetStore {
+            routing_raw: json!({
+                "compatibility": {"craggemini_persona_preset": "official_full"},
+                "gemini": {"waf_sanitizer": {"enabled": true}}
+            }),
+            ..MockFleetStore::default()
+        };
+        let token_path = PathBuf::from("/virtual/genv-media-options/token");
+        fleet
+            .tokens
+            .insert(token_path.clone(), Arc::from("tok-media-options"));
+        fleet.vms.insert(
+            "genv-media-options".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("genv-media-options"),
+                node_key: CompactString::const_new("gemini_env:genv-media-options"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("genv-media-options")),
+                proxy_url: Some(format!("http://{addr}")),
+                worker_token_file: Some(token_path),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        )
+    };
+
+    let key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_media_options"),
+        tier_policy: Some(json!({"group_type": "gemini"})),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+    let path = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse";
+    let make_body = |with_document: bool| {
+        let mut part = json!({
+            "inlineData": {"mimeType": "video/mp4", "data": "AQID"},
+            "videoMetadata": {"startOffset": "1s", "endOffset": "2s", "fps": 2.0, "contentLayers": ["AUDIO"]},
+            "audioMetadata": {"startOffset": "1s", "endOffset": "2s"},
+            "mediaResolution": {"level": "MEDIA_RESOLUTION_HIGH"},
+            "mediaProcessing": "STATIC"
+        });
+        if with_document {
+            part["documentMetadata"] = json!({"startPage": 2, "endPage": 3});
+        }
+        json!({"contents": [{"role": "user", "parts": [part]}]})
+    };
+    let send = |mode: usize, request_id: &'static str, body: Value| {
+        health_mode.store(mode, Ordering::SeqCst);
+        let runner = make_runner();
+        let path = path.to_owned();
+        let key = key.clone();
+        async move {
+            runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::const_new(request_id),
+                    endpoint_kind: InboundEndpointKind::Gemini {
+                        path_and_query: path.clone(),
+                    },
+                    method: "POST".to_owned(),
+                    path,
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                    api_key: key,
+                    client_ip: None,
+                    device_id: None,
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    let assert_success_fields = |expected_all_fields: bool| {
+        let envelopes = envelopes.lock().unwrap();
+        let part =
+            &envelopes.last().expect("captured worker envelope")["body"]["contents"][0]["parts"][0];
+        assert!(part.get("videoMetadata").is_some());
+        assert!(part.get("mediaResolution").is_some());
+        assert_eq!(part.get("audioMetadata").is_some(), expected_all_fields);
+        assert_eq!(part.get("mediaProcessing").is_some(), expected_all_fields);
+    };
+
+    for (mode, id, expected_all_fields) in [
+        (0, "media_new_ready", true),
+        (1, "media_new_runtime_off", false),
+        (2, "media_old", false),
+        (3, "media_new_runtime_null", false),
+        (4, "media_new_runtime_missing", false),
+    ] {
+        let before = envelopes.lock().unwrap().len();
+        let out = send(mode, id, make_body(false)).await;
+        let UnifiedExecutionOutcome::Stream(stream) = out else {
+            panic!("{id}: video-only media request must reach the worker");
+        };
+        let _ = collect_rx_bytes(stream.body_rx).await;
+        assert_eq!(envelopes.lock().unwrap().len(), before + 1, "{id}");
+        assert_success_fields(expected_all_fields);
+    }
+
+    for (mode, id) in [(1, "document_runtime_off"), (2, "document_old")] {
+        let before = envelopes.lock().unwrap().len();
+        let out = send(mode, id, make_body(true)).await;
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("{id}: documentMetadata must be rejected locally");
+        };
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{id}");
+        assert_eq!(
+            resp.headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        assert_eq!(
+            envelopes.lock().unwrap().len(),
+            before,
+            "{id}: no worker retry or account switch"
+        );
+    }
+
+    srv.abort();
+}
+
 pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes()
  {
     use serde_json::{Value, json};
 
-    // Mock CRAGGemini HTTP dataplane worker whose `/internal/health` changes over time:
-    // mode 0 = probe fails (503), 1 = 0.6.40 (custom agent), 2 = admission only.
     let health_mode = Arc::new(AtomicUsize::new(0));
     let health_hits = Arc::new(AtomicUsize::new(0));
     let envelopes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2152,8 +2699,6 @@ pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_
         ..ApiKeyAuthRecord::default()
     };
     let make_ctx = |req_id: &str, session: &str| {
-        // Multi-turn history so the turn is never classified as an ephemeral one-shot probe
-        // (probes are never frozen).
         let body = json!({
             "model": "gemini-4-neon",
             "max_tokens": 64,
@@ -2181,7 +2726,6 @@ pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_
             device_id: None,
         }
     };
-    // (`system_prompt_mode`, `custom_agent_profile`) of the last dispatched envelope.
     let last_env = || {
         let envs = envelopes.lock().unwrap();
         let env = envs.last().expect("captured envelope").clone();
@@ -2207,26 +2751,19 @@ pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_
         }
     };
 
-    // 1. Session A turn 1 while the worker probe fails -> legacy zero, no custom agent.
     send("req_a1", "sess-freeze-a").await;
     assert_eq!(last_env(), legacy_zero);
     assert_eq!(health_hits.load(Ordering::SeqCst), 1);
 
-    // 2. Worker recovers and advertises acp_custom_agent_v1 (fresh probe, cache dropped).
     health_mode.store(1, Ordering::SeqCst);
     runner.gemini_client().clear_worker_caps_cache();
-    // Session A keeps its turn-1 decision: no mid-session switch onto the custom agent,
-    // and the frozen session never re-probes the worker.
     send("req_a2", "sess-freeze-a").await;
     assert_eq!(last_env(), legacy_zero);
     assert_eq!(health_hits.load(Ordering::SeqCst), 1);
-    // A brand-new session B adopts the latest probe result.
     send("req_b1", "sess-freeze-b").await;
     assert_eq!(last_env(), custom_agent);
     assert_eq!(health_hits.load(Ordering::SeqCst), 2);
 
-    // 3. Worker drops the capability (admission only): session B stays on the custom agent,
-    //    session A stays legacy, session C (new) follows the worker (ACP, no profile).
     health_mode.store(2, Ordering::SeqCst);
     runner.gemini_client().clear_worker_caps_cache();
     send("req_b2", "sess-freeze-b").await;
@@ -2236,7 +2773,6 @@ pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_
     send("req_a3", "sess-freeze-a").await;
     assert_eq!(last_env(), legacy_zero);
 
-    // 4. Explicit `routing.json` opt-out keeps precedence over negotiated worker caps.
     health_mode.store(1, Ordering::SeqCst);
     envelopes.lock().unwrap().clear();
     let runner_off = make_runner(json!({

@@ -1,16 +1,3 @@
-//! `vm_cluster` Wave 4.1 remaining 4 routes (brings `vm_cluster` to 158/158 = 100% ported):
-//! - `POST /api/panel/vms/:id/openai-quota/refresh`
-//! - `POST /api/panel/vms/:id/openai-quota/reset`
-//! - `POST /api/panel/vms/:id/fingerprint/reset`
-//! - `POST /api/panel/vms/:id/migrate-host`
-//!
-//! 1:1 port of:
-//! - `src/lib/admin/panel-routes.mjs:7203-7214, 8174-8335`
-//! - `src/lib/admin/panel-api.mjs:1500-1545`
-//! - `src/lib/oauth/openai-quota.mjs`
-//! - `src/lib/vm/codex-slot.mjs` (`migrateCodexSlotToHost`, `persistCodexQuotaSnapshot`, `readCodexAccounts`)
-//! - `src/lib/identity/unified-identity.mjs` (`createUnifiedComputerIdentity`, `sanitizeComputerProfileForApi`)
-
 use super::CpRoutesState;
 use crate::codex_supervisor::{
     CODEX_KERNEL_BIN, CodexKernelMode, CodexKernelSelectionState, bundled_codex_kernel_path,
@@ -186,8 +173,6 @@ fn format_https_proxy(
     Some(format!("https://{auth}{endpoint}"))
 }
 
-/// Resolve and normalize the outbound proxy URL for a VM (`socks5://` -> `socks5h://`),
-/// returning `None` for unbound or local-egress VMs.
 pub fn host_proxy_url_for_vm(vm: &Value) -> Option<String> {
     let proxy = vm.get("proxy")?;
     if is_local_egress_proxy(Some(proxy)) {
@@ -294,8 +279,6 @@ pub fn read_codex_accounts(project_root: &Path, vm_id: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Summarize Codex credential presence `(has_token, has_refresh)` matching Node's
-/// `summarizeCodexSlot` (`codex-slot.mjs:680-711`).
 pub fn codex_credential_presence(project_root: &Path, vm: &Value) -> (bool, bool) {
     let vm_id = vm
         .get("id")
@@ -321,15 +304,11 @@ pub fn codex_credential_presence(project_root: &Path, vm: &Value) -> (bool, bool
     (has_access || has_refresh, has_refresh)
 }
 
-/// `vmHasSchedulableCredential` Codex branch (`vm-registry.mjs:758-770`):
-/// true when `codex-credentials.json` (`accounts[0]`) or `vm.codex` carries access or refresh token.
 pub fn has_codex_credential(project_root: &Path, vm: &Value) -> bool {
     let (has_token, has_refresh) = codex_credential_presence(project_root, vm);
     has_token || has_refresh
 }
 
-/// Atomically replace `codex-credentials.json` (0600). Only for slots whose credential file has
-/// no shared-kernel owner; in shared mode the kernel is the single writer.
 pub fn write_codex_accounts(
     project_root: &Path,
     vm_id: &str,
@@ -344,7 +323,6 @@ pub fn write_codex_accounts(
     vm2_core::routing::atomic_write(&path, &bytes, 0o600)
 }
 
-/// Extract `chatgpt_account_id` and `email` from an OpenAI JWT payload without signature check.
 pub fn decode_openai_jwt_claims(
     token: &str,
 ) -> (
@@ -394,9 +372,6 @@ pub fn decode_openai_jwt_claims(
     (account_id, email, plan_type, active_until)
 }
 
-/// `enrichCodexAccountIdentity(account)` (codex-slot.mjs:296): the id token's plan type and
-/// subscription end win; `email` / `chatgpt_account_id` are filled from the tokens (id token
-/// first, then access token) only when the account lacks them.
 pub fn enrich_codex_account_identity(account: &mut Map<String, Value>) {
     let tok = |a: &Map<String, Value>, k: &str| {
         a.get(k)
@@ -448,8 +423,7 @@ pub(super) fn bound_exit(vm: &Value) -> Option<String> {
 }
 impl LoadedCodexSlot {
     fn apply_refresh(&mut self, outcome: RefreshOutcome) {
-        // Follow only the identity returned by this refresh. Reloading the slot
-        // here could attribute the retry to a concurrent replacement.
+        // Follow only the identity from this refresh; reloading the slot could attribute retries to a replacement.
         let requested = refresh_grant(&self.vm);
         if scheduler_proto::codex_quota::quota_account(&requested.account_key).is_none()
             && let Some(account) = decode_openai_jwt_claims(&outcome.access_token)
@@ -678,13 +652,7 @@ async fn refresh_codex_access_token_at(
     })
 }
 
-/// Refresh a Codex slot's access token after an upstream 401 and return the new tokens.
-///
-/// ABI 2 shared mode: the host kernel is the single writer of `codex-credentials.json`
-/// (`isSharedCodexSingleWriter`, vm-test-chat.mjs:260): `ops/refresh` runs on the kernel and the
-/// tokens it committed are read back. There is no local refresh and no fallback to one — a
-/// kernel that cannot serve the slot fails the refresh, so the gateway never races the kernel
-/// for the refresh token. Per-slot mode refreshes at the token endpoint and persists the result.
+/// In shared mode only the kernel writes `codex-credentials.json`; never fall back to local refresh.
 pub async fn refresh_codex_slot_tokens(
     cp: &CpRoutesState,
     vm_id: &str,
@@ -718,10 +686,12 @@ pub async fn refresh_codex_slot_tokens(
             &grant,
         )
         .await?;
+        if let Ok(Some(record)) = cp.vm_store.read(vm_id) {
+            sync_changed_plan(cp, vm_id, vm, &to_serde(&JsValue::Object(record))).await;
+        }
         return Ok(outcome);
     }
-    // Share the data plane's per-slot refresh mutex so concurrent panel probes/catalog syncs
-    // and inference 401s cannot race on the same rotating refresh grant (#4635 P2-3).
+    // Share the data plane's per-slot refresh mutex so panel probes and 401s cannot race on rotating RTs.
     refresh_codex_slot_tokens_per_slot(
         &cp.project_root,
         &cp.vm_store,
@@ -792,8 +762,7 @@ async fn refresh_codex_slot_tokens_per_slot(
             Err(_) => None,
         };
         if let Some(outcome) = reused {
-            // An ABI 1 writer may have committed the credential file before
-            // the VM mirror. Finish the binding under the same slot lock.
+            // Finish the VM mirror under the same slot lock in case ABI 1 committed the file first.
             mirror_refreshed_codex_metadata_to(vm_store, vm2_store, vm_id, &outcome, &grant)
                 .await?;
             return Ok(outcome);
@@ -817,10 +786,6 @@ async fn refresh_codex_slot_tokens_per_slot(
     Ok(outcome)
 }
 
-/// The tokens the shared kernel committed to `codex-credentials.json` by `ops/refresh` (it
-/// writes the slot's `credential_path`; the ack carries no token), with the ack's `expires_at`
-/// (the access token's JWT `exp`). A missing access token is `refresh_failed`, never a stale
-/// token handed back as fresh.
 fn shared_refresh_outcome(
     project_root: &Path,
     vm_id: &str,
@@ -850,10 +815,6 @@ fn shared_refresh_outcome(
     })
 }
 
-/// The `(code, status)` of a failed shared-kernel refresh: `reauth_required` (401, grant dead)
-/// is `oauth_revoked` like the panel refresh (`refresh_via_shared_kernel`) and Node
-/// (`reauthRequired || grantDead`); every other kernel error keeps its code (502 when the kernel
-/// gave no status).
 fn shared_refresh_error(e: &crate::codex_supervisor::CodexKernelOpError) -> (String, u16) {
     if e.code == "reauth_required" {
         return ("oauth_revoked".into(), 502);
@@ -1001,8 +962,7 @@ pub(crate) async fn mirror_identity_for_test(
     to_serde(&JsValue::Object(store.read(id).unwrap().unwrap()))
 }
 
-/// The reader prefers nonempty extra over usage. Copy the existing reading before
-/// stamping its owner so that an owner-only extra cannot hide usage-only windows.
+/// Copy existing usage before stamping owner on extra so an owner-only extra never hides usage-only windows.
 pub(super) fn bind_disk_quota(
     rec: &JsObject,
     codex: &mut JsObject,
@@ -1028,8 +988,6 @@ pub(super) fn bind_disk_quota(
     }
 }
 
-/// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
-/// file stays the source of truth; the record is what the panel reads.
 async fn mirror_refreshed_codex_metadata_to(
     vm_store: &vm2_slot::vm_file::VmStore,
     vm2_store: Option<&vm2_store::Store>,
@@ -1227,8 +1185,7 @@ pub(crate) fn build_extra_and_usage(
     let updated_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
     extra.insert("codex_usage_updated_at".into(), json!(updated_iso));
 
-    // Resolve roles only once. A custom duration (e.g. 24h) must not be
-    // persisted as a weekly snapshot or reappear under the other role.
+    // Resolve roles once so a custom duration never persists as weekly or reappears under the other role.
     for (role, raw) in [("primary", primary), ("secondary", secondary)] {
         let (used, after, minutes, reset) = raw.unwrap_or_default();
         extra.insert(format!("codex_{role}_used_percent"), json!(used));
@@ -1260,8 +1217,6 @@ pub(crate) fn build_extra_and_usage(
     (extra, usage)
 }
 
-/// Check the original WHAM roles before normalization folds malformed or missing fields
-/// into nulls. A weekly secondary alone can be a partial dual-window answer.
 fn weekly_only_probe(payload: &Value, rate: &Value, extra: &Map<String, Value>, at: i64) -> bool {
     let primary = match (rate.get("primary_window"), rate.get("primaryWindow")) {
         (Some(w), None) | (None, Some(w)) => w,
@@ -1284,8 +1239,6 @@ fn weekly_only_probe(payload: &Value, rate: &Value, extra: &Map<String, Value>, 
     }
     match (rate.get("secondary_window"), rate.get("secondaryWindow")) {
         (Some(Value::Null), None) | (None, Some(Value::Null)) => true,
-        // Some responses omit the optional role. Require the plan and both status flags
-        // from this answer as corroboration, never the slot's cached plan.
         (None, None) => {
             let plan = payload
                 .get("plan_type")
@@ -1429,7 +1382,6 @@ fn normalize_codex_credits(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
     }))
 }
 
-/// What one `openai-quota/refresh` reading writes into the slot's vm.json `codex` block.
 struct QuotaRecordPatch<'a> {
     grant: &'a scheduler_proto::CodexGrant,
     extra: &'a Map<String, Value>,
@@ -1439,16 +1391,9 @@ struct QuotaRecordPatch<'a> {
     plan_type: Option<&'a str>,
     email: Option<&'a str>,
     sampled_at_ms: i64,
-    /// Read only after the locked record is available, including on a contended patch.
     wall_now_ms: &'a dyn Fn() -> i64,
 }
 
-/// Write a probe reading into vm.json under the one merge rule
-/// ([`vm2_schedcfg::codex_quota_record::merge_codex_reading`], #4649 review round 4): 5h, 7d and
-/// credits each land only when sampled after the value on disk (an answer without one of
-/// them keeps it), a value of another ChatGPT account is dropped first, and the sample time is
-/// clamped to the store's wall clock (the one stamping `updated_at`). Returns the record as it is
-/// on disk afterwards and whether any field of this reading was written.
 fn patch_vm_quota_record(
     vm_store: &vm2_slot::vm_file::VmStore,
     vm_id: &str,
@@ -1484,8 +1429,7 @@ fn patch_vm_quota_record(
                 if !merged.future_clock_changed {
                     return Patch::Skip;
                 }
-                // A higher producer stamp can tie the held field after clamping. Record only
-                // its ordering information, without refreshing usage or clearing an error.
+                // On a clamped tie, record ordering metadata only without refreshing usage or clearing errors.
                 let mut extra = codex_val
                     .get("extra")
                     .and_then(Value::as_object)
@@ -1533,7 +1477,6 @@ fn patch_vm_quota_record(
     Some((to_serde(&JsValue::Object(patched)), written))
 }
 
-/// [`patch_vm_quota_record`] with only the window reading, for the ordering tests.
 #[cfg(test)]
 pub(crate) fn patch_vm_quota_record_for_test(
     vm_store: &vm2_slot::vm_file::VmStore,
@@ -1559,8 +1502,6 @@ pub(crate) fn patch_vm_quota_record_for_test(
     .map(|(_, written)| written)
 }
 
-/// The usage view of a merged extra, keeping the probe's own `quota.updated_at` / `updated_at`
-/// stamps (the answer's view, `build_extra_and_usage`) when the merge kept every key it wrote.
 fn merged_usage_view(merged_extra: &Value, answer_usage: &Value, sampled_at_ms: i64) -> Value {
     let mut usage =
         vm2_schedcfg::codex::build_codex_usage_view(Some(merged_extra), sampled_at_ms as f64);
@@ -1577,10 +1518,6 @@ fn merged_usage_view(merged_extra: &Value, answer_usage: &Value, sampled_at_ms: 
     usage
 }
 
-/// The whole post-fetch persistence of one wham answer minus PG and the scheduler push, for the
-/// ordering tests: the real parser (`build_extra_and_usage`, `normalize_codex_credits`), the
-/// vm.json patch and the runtime row the probe upserts. Returns the record on disk afterwards,
-/// the row and the usage view the probe pushes.
 #[cfg(test)]
 pub(crate) fn persist_probe_answer_for_test(
     vm_store: &vm2_slot::vm_file::VmStore,
@@ -1625,9 +1562,7 @@ pub(crate) fn persist_probe_answer_for_test(
     (vm_after, rec, usage)
 }
 
-/// Called under the runtime row lock. Passive events carry only an account hash, so a new
-/// account's raw ID stays empty until a probe supplies it. Salvage explicitly marked quota
-/// from older mixed rows without transferring the previous owner's limits or errors.
+/// Call under runtime row lock; salvage marked quota without transferring the previous owner's limits/errors.
 pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner: Option<&str>) {
     use vm2_schedcfg::codex_quota_record::{
         ACCOUNT_KEY, REFRESH_ERROR_ACCOUNT_KEY, identify_runtime_extra, is_window_key,
@@ -1654,7 +1589,6 @@ pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner:
         extra: json!({}),
         ..Default::default()
     };
-    // An error recorded for this very account stays with it.
     let own_error = row.extra[REFRESH_ERROR_ACCOUNT_KEY].as_str() == owner;
     if own_error {
         clean.refresh_error = row.refresh_error.take();
@@ -1677,8 +1611,6 @@ pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner:
     *row = clean;
 }
 
-/// The `codex_slot_runtime` row one probe answer upserts: the answer merged onto the row read
-/// just before (`existing`) under the one rule, keyed by the slot's ChatGPT account.
 #[allow(clippy::too_many_arguments)]
 fn probe_runtime_record(
     vm_id: &str,
@@ -1723,8 +1655,7 @@ fn probe_runtime_record(
     let usage = &merged_usage;
     let codex_ref = vm_after.and_then(|v| v.get("codex"));
     let quota = usage.get("quota");
-    // Quota sample ordering is independent of the modification watermark, 429 park
-    // and refresh status. A late answer can contribute credits without clearing any of them.
+    // Keep quota sample ordering independent of updated_at, 429 park, and refresh status.
     let updated_at = existing
         .map_or(now_iso.as_str(), |r| r.updated_at.as_str().max(&now_iso))
         .to_owned();
@@ -1734,7 +1665,6 @@ fn probe_runtime_record(
             .and_then(Value::as_str)
             == account.as_deref()
     });
-    // After a switch the first quota and the already recorded error can have different owners.
     let keep_error = existing.filter(|row| {
         vm2_schedcfg::codex_quota_record::refresh_error_owned(
             account.as_deref(),
@@ -1745,6 +1675,28 @@ fn probe_runtime_record(
     let usage_updated_at = same_account
         .and_then(|r| r.usage_updated_at.clone())
         .max(Some(now_iso));
+    let used_5h_pct = quota
+        .and_then(|q| q.get("used_5h_percent"))
+        .and_then(Value::as_f64);
+    let used_7d_pct = quota
+        .and_then(|q| q.get("used_7d_percent"))
+        .and_then(Value::as_f64);
+    let reset_5h_at = quota
+        .and_then(|q| q.get("reset_5h_at"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let reset_7d_at = quota
+        .and_then(|q| q.get("reset_7d_at"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let window_history = vm2_sched_helpers::dataplane::window::roll_codex_window_history(
+        same_account.and_then(|r| r.window_history.as_ref()),
+        used_5h_pct,
+        reset_5h_at.as_deref(),
+        used_7d_pct,
+        reset_7d_at.as_deref(),
+        now_ms.min(wall_now_ms) as f64,
+    );
     CodexSlotRuntimeRecord {
         vm_id: vm_id.to_owned(),
         chatgpt_account_id: codex_ref
@@ -1774,21 +1726,11 @@ fn probe_runtime_record(
         extra: extra_val,
         credits: merged.credits,
         reset_credits: Some(reset_credits.clone()),
-        window_history: same_account.and_then(|r| r.window_history.clone()),
-        used_5h_pct: quota
-            .and_then(|q| q.get("used_5h_percent"))
-            .and_then(Value::as_f64),
-        used_7d_pct: quota
-            .and_then(|q| q.get("used_7d_percent"))
-            .and_then(Value::as_f64),
-        reset_5h_at: quota
-            .and_then(|q| q.get("reset_5h_at"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        reset_7d_at: quota
-            .and_then(|q| q.get("reset_7d_at"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        window_history,
+        used_5h_pct,
+        used_7d_pct,
+        reset_5h_at,
+        reset_7d_at,
         limited_until_ms: same_account.and_then(|r| r.limited_until_ms),
         temp_unschedulable_until_ms: same_account.and_then(|r| r.temp_unschedulable_until_ms),
         temp_unschedulable_reason: same_account.and_then(|r| r.temp_unschedulable_reason.clone()),
@@ -1796,6 +1738,21 @@ fn probe_runtime_record(
         refresh_error_at: keep_error.and_then(|r| r.refresh_error_at.clone()),
         usage_updated_at,
         updated_at,
+    }
+}
+
+async fn sync_changed_plan(cp: &CpRoutesState, id: &str, before: &Value, after: &Value) {
+    use vm2_core::routing::capacity::openai_key;
+    if openai_key(before) != openai_key(after)
+        && cp.codex_supervisor.mode() == CodexKernelMode::Shared
+    {
+        let result = cp
+            .codex_supervisor
+            .reload_account_warm(&cp.routing.current(), id)
+            .await;
+        if result["status"] != "applied" {
+            tracing::warn!(vm_id = id, status = ?result["status"], "Codex account limits not confirmed after plan change");
+        }
     }
 }
 
@@ -1858,6 +1815,9 @@ async fn persist_quota_snapshot_and_runtime(
     if refresh_grant(&patched) != grant {
         return Err(stale());
     }
+    if written {
+        sync_changed_plan(cp, vm_id, &slot.vm, &patched).await;
+    }
     if !written {
         tracing::info!(
             vm_id,
@@ -1866,13 +1826,14 @@ async fn persist_quota_snapshot_and_runtime(
         );
     }
 
-    // The row lands under the same rule, read and written under its row lock so a concurrent
-    // write-behind of a passive frame is neither lost nor overwritten.
+    // Read and write under row lock so concurrent passive write-behind is neither lost nor overwritten.
+    let mut rolled_window = false;
     let merged = cp
         .vm2_store
         .codex_slot_runtime()
         .merge_with(vm_id, &grant, |existing| {
-            Some(probe_runtime_record(
+            let before_hist = existing.as_ref().and_then(|r| r.window_history.clone());
+            let next = probe_runtime_record(
                 vm_id,
                 Some(&patched),
                 existing,
@@ -1884,7 +1845,13 @@ async fn persist_quota_snapshot_and_runtime(
                 email,
                 now_ms,
                 cp.vm_store.now_ms(),
-            ))
+            );
+            rolled_window = !vm2_sched_helpers::dataplane::window::rolled_prev_windows(
+                before_hist.as_ref(),
+                next.window_history.as_ref(),
+            )
+            .is_empty();
+            Some(next)
         })
         .await;
     match merged {
@@ -1892,7 +1859,15 @@ async fn persist_quota_snapshot_and_runtime(
             if committed.value().is_none() {
                 return Err(stale());
             }
+            let saved_rec = committed.value().clone();
             committed.publish(cp.vm2_store.cache().as_ref());
+            if rolled_window && let Some(saved) = saved_rec {
+                vm2_panel::slot_usage::spawn_seal_codex_runtime(
+                    cp.vm2_store.clone(),
+                    saved,
+                    cp.vm_store.now_ms(),
+                );
+            }
         }
         Err(e) => {
             tracing::warn!(
@@ -1919,8 +1894,6 @@ pub(crate) fn record_grant(rec: &JsObject) -> scheduler_proto::CodexGrant {
     refresh_grant(&json!({"id":rec.get("id").map(to_serde),"codex":rec.get("codex").map(to_serde)}))
 }
 
-/// Check ownership under the same record lock as the mutation. A skipped patch returns the
-/// current record too, so explicitly distinguish it from a successful write.
 pub(crate) fn patch_refresh_for_owner(
     store: &vm2_slot::vm_file::VmStore,
     vm_id: &str,
@@ -2050,8 +2023,6 @@ async fn query_openai_quota_upstream(
                 })?;
             let status = usage_resp.status().as_u16();
             let usage_payload: Value = usage_resp.json().await.unwrap_or(Value::Null);
-            // The reading's own time: the reset-credit detail request and the writes below
-            // run after it, and traffic seen meanwhile is newer than this reading.
             let sampled_at_ms = CpRoutesState::now_ms();
             if status == 401 || status == 403 {
                 return Err(QuotaFail::new(
@@ -2172,7 +2143,6 @@ async fn query_openai_quota_upstream(
     Ok(out)
 }
 
-/// Read-only / out-of-band Codex quota probe used by `#4190` cooldown revalidation.
 pub(crate) async fn query_openai_quota_for_slot(cp: &CpRoutesState, vm_id: &str) -> Value {
     let slot = match load_codex_slot(cp, vm_id) {
         Ok(s) => s,
@@ -2218,7 +2188,6 @@ async fn probe_loaded_slot(cp: &CpRoutesState, vm_id: &str, slot: LoadedCodexSlo
     }
 }
 
-/// `POST /api/panel/vms/:id/openai-quota/refresh`
 async fn openai_quota_refresh(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -2242,7 +2211,6 @@ async fn openai_quota_refresh(
     }
 }
 
-/// `POST /api/panel/vms/:id/openai-quota/reset`
 async fn openai_quota_reset(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -2388,9 +2356,6 @@ async fn openai_quota_reset(
     out.insert("windows_reset".into(), json!(windows_reset));
     panel_json(StatusCode::OK, &panel_ok(Value::Object(out)))
 }
-
-// ---------------------------------------------------------------------------
-// Unified Linux physical identity helpers (`fingerprint/reset` & `migrate-host`)
 
 fn codex_computer_dir(project_root: &Path, vm_id: &str) -> PathBuf {
     project_root.join("data").join("computers").join(vm_id)
@@ -2649,7 +2614,6 @@ fn resolve_proxy_bound_ip(vm: &Value) -> Option<String> {
     Some(host.to_owned())
 }
 
-/// `POST /api/panel/vms/:id/fingerprint/reset`
 async fn fingerprint_reset(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -2796,8 +2760,6 @@ async fn fingerprint_reset(
         .map(|o| to_serde(&JsValue::Object(o)))
         .unwrap_or(vm);
 
-    // Sync credentials & notify kernel to reload via Wave 3.1 HostCredentialsService
-    // (ClusterRefreshPublisher + local/remote KvmSlotAgentClient + UDS kernel notifier).
     let slot_dir = cp.project_root.join("vms").join(&id);
     if let Err(e) = cp.credentials.sync_slot_credentials(&id, &slot_dir).await {
         tracing::warn!(vm = %id, error = %e, "codex fingerprint/reset credential/kernel sync degraded");
@@ -2870,8 +2832,6 @@ fn runtime_kind_of(vm: &Value) -> String {
         .unwrap_or_else(|| "docker".to_owned())
 }
 
-/// Stop any companion desktop (best-effort) and the slot's Codex kernel before tearing down
-/// a legacy Docker/KVM Codex container during `migrate-host` (`codex-slot.mjs:813-829`).
 async fn stop_legacy_codex_before_migrate(
     id: &str,
     vm: &Value,
@@ -2894,7 +2854,6 @@ async fn stop_legacy_codex_before_migrate(
     codex_supervisor.stop_codex_kernel_and_wait(id).await
 }
 
-/// `POST /api/panel/vms/:id/migrate-host`
 async fn migrate_host(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -2947,9 +2906,6 @@ async fn migrate_host(
         );
     }
 
-    // Align with codex-slot.mjs:813-872:
-    // 1. Best-effort stop companion desktop before dropping its netns (retain profile volume).
-    // 2. Stop any running Codex kernel for this slot before removing the legacy container.
     let had_desktop = vm.get("desktop").is_some_and(|v| !v.is_null());
     if let Err(e) = stop_legacy_codex_before_migrate(
         &id,
@@ -2973,7 +2929,6 @@ async fn migrate_host(
         );
     }
 
-    // Best-effort stop & remove any legacy Docker container (preserving credentials/proxy/stats).
     let mut container_removed = false;
     let container_name = vm
         .get("runtime")
@@ -3122,10 +3077,6 @@ async fn migrate_host(
         })),
     )
 }
-
-// ---------------------------------------------------------------------------
-// #4057 Independent Codex Kernel Maintenance (`GET/POST /api/panel/kernels/codex`)
-// 1:1 port of `src/lib/admin/codex-kernel-maintenance.mjs` & `panel-routes.mjs:5572-5587`
 
 const CODEX_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/dofastted/vm2api/main/config/codex-kernel-updates.json";
@@ -3650,11 +3601,6 @@ async fn codex_kernel_select(cp: &CpRoutesState, body: &Value) -> Result<Value, 
     Ok(codex_maintenance_status(cp))
 }
 
-/// After a kernel switch: recycle the shared / per-slot kernels still running the previous
-/// binary (`recycleStaleCodexKernels`) in the background, so the selection takes effect now
-/// instead of at the next handover exclusive pass. Only on an exclusive leader (re-checked in
-/// the task); the supervisor compares digests, leaves busy kernels alone and re-registers the
-/// accounts into the fresh shared daemon.
 fn spawn_codex_kernel_recycle(cp: &CpRoutesState) {
     if !codex_maint_exclusive(cp) {
         return;
@@ -3828,7 +3774,6 @@ mod tests {
 
     #[test]
     fn host_proxy_url_for_vm_normalizes_socks5_and_preserves_http_local_auth_ipv6() {
-        // 1. Serialized `url` field: `socks5://` / `SOCKS5://` -> `socks5h://`, default ports, auth & IPv6
         assert_eq!(
             host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5://1.2.3.4:1080" } })),
             Some("socks5h://1.2.3.4:1080".to_owned())
@@ -3854,7 +3799,6 @@ mod tests {
             Some("socks5h://127.0.0.1:1080".to_owned())
         );
 
-        // 2. `http://` & `https://` URLs stay on their protocol with default ports and IPv6
         assert_eq!(
             host_proxy_url_for_vm(&json!({ "proxy": { "url": "http://10.0.0.2:8080" } })),
             Some("http://10.0.0.2:8080".to_owned())
@@ -3868,7 +3812,6 @@ mod tests {
             Some("https://u:p%40ss@[2001:db8::1]:443".to_owned())
         );
 
-        // 3. `host` + `port` fallback: scheme/type normalization, credentials, IPv6 bracketing
         assert_eq!(
             host_proxy_url_for_vm(&json!({ "proxy": { "host": "1.2.3.4", "port": 1080 } })),
             Some("socks5h://1.2.3.4:1080".to_owned())
@@ -3904,7 +3847,6 @@ mod tests {
             Some("https://u1:p%401@proxy.example.com:8443".to_owned())
         );
 
-        // 4. Local egress & missing proxy return None
         assert_eq!(host_proxy_url_for_vm(&json!({})), None);
         assert_eq!(
             host_proxy_url_for_vm(
@@ -3935,7 +3877,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.as_path();
 
-        // No credentials on disk and no vm.codex flags (even with vm.claude stub) -> false
         let stub_vm = json!({
             "id": "vm-cx1",
             "codex_kernel": true,
@@ -3944,7 +3885,6 @@ mod tests {
         });
         assert!(!has_codex_credential(root, &stub_vm));
 
-        // vm.codex.has_refresh = true -> true
         let refresh_flag_vm = json!({
             "id": "vm-cx1",
             "codex_kernel": true,
@@ -3952,7 +3892,6 @@ mod tests {
         });
         assert!(has_codex_credential(root, &refresh_flag_vm));
 
-        // codex-credentials.json accounts[0] with access_token -> true even when vm.codex flags are false
         write_codex_accounts(
             root,
             "vm-cx1",
@@ -3961,7 +3900,6 @@ mod tests {
         .unwrap();
         assert!(has_codex_credential(root, &stub_vm));
 
-        // codex-credentials.json accounts[0] with refresh_token only -> true
         write_codex_accounts(
             root,
             "vm-cx1",
@@ -3970,7 +3908,6 @@ mod tests {
         .unwrap();
         assert!(has_codex_credential(root, &stub_vm));
 
-        // Empty tokens in codex-credentials.json -> false
         write_codex_accounts(
             root,
             "vm-cx1",
@@ -3987,7 +3924,6 @@ mod tests {
             std::env::temp_dir().join(format!("vm-codex-shared-refresh-{}", uuid::Uuid::new_v4()));
         let vm_dir = root.join("vms").join("vm-c1");
         std::fs::create_dir_all(&vm_dir).unwrap();
-        // What the kernel wrote to `credential_path` after `ops/refresh`.
         std::fs::write(
             vm_dir.join("codex-credentials.json"),
             r#"{"accounts":[{"access_token":"at-new","refresh_token":"rt-rotated","id_token":"it"}],"kin_credential_generation":3}"#,
@@ -3998,7 +3934,6 @@ mod tests {
         assert_eq!(out.refresh_token, "rt-rotated");
         assert_eq!(out.id_token, "it");
         assert_eq!(out.expires_at, 1_797_444_690_000);
-        // No access token on disk: a failure, never an empty token handed back as fresh.
         std::fs::write(
             vm_dir.join("codex-credentials.json"),
             r#"{"accounts":[{"refresh_token":"rt"}]}"#,
@@ -4011,8 +3946,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// #4663 review P2-2: a refresh that switches the account and carries only the new account
-    /// ID leaves neither the nested nor the top-level email (or plan) of the old account.
     #[tokio::test]
     async fn switch_mirror_drops_the_old_top_level_identity() {
         use base64::Engine as _;
@@ -4116,12 +4049,10 @@ mod tests {
             code: code.into(),
             message: String::new(),
         };
-        // Grant dead → `oauth_revoked` (the callers mark the slot's refresh error).
         assert_eq!(
             shared_refresh_error(&err(401, "reauth_required")),
             ("oauth_revoked".to_owned(), 502)
         );
-        // Kernel unavailable is a failure, not a licence to refresh locally.
         assert_eq!(
             shared_refresh_error(&err(503, "codex_kernel_unavailable")),
             ("codex_kernel_unavailable".to_owned(), 503)
@@ -4422,8 +4353,6 @@ mod tests {
         )
         .unwrap();
 
-        // Single-use rotating OAuth mock: accepting `rt-v1` once, returning `refresh_token_reused`
-        // if a concurrent racer submits `rt-v1` a second time.
         let oauth_hits = Arc::new(AtomicUsize::new(0));
         let spent = Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<String>::new(),
@@ -4497,8 +4426,6 @@ mod tests {
             "concurrent control-plane + data-plane refreshes must execute exactly 1 OAuth POST"
         );
 
-        // Immediate follow-up data-plane 401 right after a control-plane rotation must also
-        // coalesce via `record_rotation` instead of rotating `rt-v2` unnecessarily.
         let follow_up = refresher.refresh_per_slot("vm-race").await;
         assert_eq!(
             follow_up,
@@ -4506,8 +4433,6 @@ mod tests {
         );
         assert_eq!(oauth_hits.load(Ordering::SeqCst), 1);
 
-        // Account switch while waiting on the shared lock returns 409 account_changed without
-        // touching OAuth.
         let guard = refresher.slot_lock("vm-race").lock_owned().await;
         let switched_vm = json!({
             "id": "vm-race",

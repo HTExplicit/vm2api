@@ -71,7 +71,6 @@ const HostMaintenance = lazy(() =>
 const asDoc = (value: unknown): Obj | undefined =>
   isRecord(value) ? value : undefined
 
-/** 有自己接口的设置，只在用到的页面读取。 */
 function useServerDocs(page: SettingPage) {
   const sources = new Set(leafRows(page).map((row) => requestKind(row.path)))
   const uses = (source: OwnSource) => ({ enabled: sources.has(source) })
@@ -124,7 +123,6 @@ function useServerDocs(page: SettingPage) {
   }
 }
 
-/** 改动或填错的内容在哪一页，提示里要能直接过去。套餐容量的格子由接口决定，在第一页。 */
 function pageOf(scope: SettingScope, path: string): SettingPage {
   return (
     scope.pages.find((page) =>
@@ -227,7 +225,6 @@ export function SettingsPage() {
   const [edits, setDraft] = useState<Draft>({})
   const [invalid, setInvalid] = useState<Invalid>({})
   const [applying, setApplying] = useState<VendorId | null>(null)
-  // 服务器的值变了以后，已经一致的不再算改动。
   const draft = useMemo(() => pruneDraft(edits, docs), [edits, docs])
   const saver = useSettingsSave({
     onSaved: (id, saved) =>
@@ -328,7 +325,6 @@ export function SettingsPage() {
     window.addEventListener('beforeunload', onLeave)
     return () => window.removeEventListener('beforeunload', onLeave)
   }, [dirty])
-  // 在设置页内部换厂牌、换页时改动都留着，只拦离开设置页。
   const blocker = useBlocker({
     shouldBlockFn: ({ next }) =>
       dirty && !/^\/settings(\/|$)/.test(next.pathname),

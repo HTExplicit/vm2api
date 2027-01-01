@@ -95,6 +95,13 @@ const ERROR_TEXT: Record<string, string> = {
   gemini_client_unsupported: 'Google 拒绝当前客户端（UNSUPPORTED_CLIENT）',
   gemini_oauth_required: 'Google OAuth 凭据已失效，需要重新授权',
   gemini_onboarding_seat_unavailable: 'CRAG 订阅没有可用名额或名额绑定失败',
+  gemini_sandbox_apparmor_restricted:
+    '宿主机 AppArmor 限制了 Gemini 非特权沙箱',
+  gemini_sandbox_unavailable: '宿主机非特权沙箱（bwrap）不可用',
+  gemini_crag_host_dir_permission_denied:
+    '宿主机沙箱无权访问 CRAGGemini 公共授权目录',
+  gemini_crag_host_dir_missing: '宿主机 CRAGGemini 公共授权目录缺失或无效',
+  gemini_host_resource_exhausted: '宿主机文件描述符耗尽（EMFILE/ENFILE）',
   gemini_onboarding_project_missing:
     'Google 未返回 Code Assist 项目（onboardUser 未完成）',
   gemini_onboarding_interrupted: '流程被中断，请从该步骤重试',
@@ -116,7 +123,6 @@ export function onboardingErrorText(step: GeminiOnboardingStep): string {
   return (step.error_code && ERROR_TEXT[step.error_code]) || '该步骤失败'
 }
 
-/** The onboarding state of an environment as the list shows it (`null` = not gated). */
 export function onboardingNotice(
   environment: Pick<GeminiEnvironment, 'onboarding'>
 ): { tone: 'progress' | 'failed'; text: string } | null {
@@ -194,7 +200,6 @@ function allowsFallbackActionUrl(
   )
 }
 
-/** The 4-step list with the failed step's reason and its verification / appeal links. */
 export function GeminiOnboardingSteps({
   onboarding,
   fallbackValidationUrl,
@@ -360,10 +365,6 @@ export function onboardingFailedSyncKey(
 
 export const ONBOARDING_POLL_MS = 1500
 
-/**
- * After a terminal login: polls the onboarding until it completes (then `onDone`) or fails
- * (stays, with retry / restart-terminal actions).
- */
 export function GeminiOnboardingProgress({
   environmentId,
   initial,
@@ -378,7 +379,6 @@ export function GeminiOnboardingProgress({
   const client = useQueryClient()
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
-  // 按钮重新渲染成禁用之前，也要拦住连点。
   const retryPending = useRef(false)
   const [attempt, setAttempt] = useState(initial)
   const [generation, setGeneration] = useState(0)
@@ -425,7 +425,6 @@ export function GeminiOnboardingProgress({
       return { environmentId, generation, runId: polledRunId }
     })
   }, [environmentId, generation, polledRunId])
-  // Legacy hosts omit run_id and reuse started_at across retries.
   const runId =
     attempt?.run_id ||
     (polledRun?.environmentId === environmentId &&
@@ -521,7 +520,6 @@ export function GeminiOnboardingProgress({
   )
 }
 
-/** Presentational half of [`GeminiOnboardingProgress`]. */
 export function GeminiOnboardingPanel({
   onboarding,
   fallbackValidationUrl,
@@ -587,7 +585,6 @@ export function GeminiOnboardingPanel({
   )
 }
 
-/** The list / detail notice of a gated environment with a retry action for a failed one. */
 export function GeminiOnboardingNotice({
   environment,
 }: {

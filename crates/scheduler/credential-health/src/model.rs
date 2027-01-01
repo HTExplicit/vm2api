@@ -83,6 +83,7 @@ pub enum ReasonCode {
     PathRestored,
     CapacityAvailable,
     Reauth,
+    IdentityDrift,
     VerifyAccount,
     LocationUnsupported,
     ClientUnsupported,
@@ -111,6 +112,7 @@ impl ReasonCode {
         Self::PathRestored,
         Self::CapacityAvailable,
         Self::Reauth,
+        Self::IdentityDrift,
         Self::VerifyAccount,
         Self::LocationUnsupported,
         Self::ClientUnsupported,
@@ -149,6 +151,7 @@ impl ReasonCode {
                 "credential_missing",
                 "oauth_refresh_required",
             ],
+            IdentityDrift => &["principal_identity_drift"],
             VerifyAccount => &[
                 "verification_required",
                 "account_verification",
@@ -427,11 +430,18 @@ pub struct Verdict {
     pub findings: Vec<Finding>,
 }
 
+impl Verdict {
+    pub fn has_identity_drift(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|f| f.code == ReasonCode::IdentityDrift)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GeminiHealth {
     pub last_test: Option<GeminiModelTest>,
     pub status: &'static str,
-    /// The account still needs its first 200 and only specific groups are blocked.
     pub initial_group_limit: bool,
     pub reason: Option<String>,
     pub next_probe_at_ms: Option<u64>,
@@ -455,7 +465,6 @@ pub struct GeminiModelTest {
     pub action_url: Option<String>,
 }
 
-/// Long-lived health slot serialized to/from persistent storage (e.g. PostgreSQL).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedHealthSlot {
     #[serde(default)]

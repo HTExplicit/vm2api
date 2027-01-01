@@ -1,8 +1,3 @@
-//! Takes back the penalties one refused request wrote, once it is judged a false positive.
-//!
-//! The rows keep no history, so the store remembers what each ban write found and left. After a
-//! restart, or once [`MAX_REQUESTS`] newer requests have written, a penalty simply runs out.
-
 use super::RiskSnapshotStore;
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
@@ -17,7 +12,6 @@ use tokio::sync::OwnedMutexGuard;
 
 const MAX_REQUESTS: usize = 4096;
 
-/// What a ban row says. `hit_count` and `last_seen_at` are left out: a blocked request moves them.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct BanState {
     first_seen_at: String,
@@ -35,22 +29,18 @@ impl BanState {
     }
 }
 
+#[derive(Clone)]
 struct BanWrite {
     key: String,
-    /// Order among all writes this process made.
     seq: u64,
-    /// How much of the row's violation count this request added.
     counted: i32,
     before: Option<BanState>,
-    /// What this request itself left.
     after: BanState,
-    /// Someone else wrote the row between this request's two writes, so it cannot be put back.
     shared: bool,
 }
 
 #[derive(Default)]
 struct RequestWrites {
-    /// Serialises this request's writes with its lift.
     turn: Arc<tokio::sync::Mutex<()>>,
     lifted: bool,
     rows: Vec<BanWrite>,
@@ -76,14 +66,11 @@ impl BanJournal {
         self.requests.entry(request_id.to_owned()).or_default()
     }
 
-    /// `found` is the row as this write met it, `after` as it left it.
     fn record(&mut self, request_id: &str, key: &str, found: Option<BanState>, after: BanState) {
         self.seq += 1;
         let seq = self.seq;
         let counted = after.violations - found.as_ref().map_or(0, |b| b.violations);
         let rows = &mut self.request(request_id).rows;
-        // A request that writes a row twice keeps what it found the first time, and that place in
-        // the order: whatever came between its two writes counts as written after it.
         match rows.iter_mut().find(|w| w.key == key) {
             Some(written) => {
                 written.counted += counted;
@@ -104,11 +91,14 @@ impl BanJournal {
         }
     }
 
-    /// Removes this request's write to `key`, telling whether anyone wrote the row after it.
-    fn take(&mut self, request_id: &str, key: &str) -> Option<(BanWrite, bool)> {
-        let rows = &mut self.request(request_id).rows;
-        let at = rows.iter().position(|w| w.key == key)?;
-        let write = rows.swap_remove(at);
+    fn peek(&self, request_id: &str, key: &str) -> Option<(BanWrite, bool)> {
+        let write = self
+            .requests
+            .get(request_id)?
+            .rows
+            .iter()
+            .find(|w| w.key == key)?
+            .clone();
         let written_since = self
             .requests
             .values()
@@ -117,13 +107,17 @@ impl BanJournal {
         Some((write, written_since))
     }
 
-    /// Later writes were stacked on `lifted`; take it out from under them, so that lifting them too
-    /// ends where the row was before either.
-    fn rebase(&mut self, lifted: &BanWrite) {
+    fn remove(&mut self, request_id: &str, key: &str) -> Option<BanWrite> {
+        let rows = &mut self.requests.get_mut(request_id)?.rows;
+        let at = rows.iter().position(|w| w.key == key)?;
+        Some(rows.swap_remove(at))
+    }
+
+    fn rebase(&mut self, lifted: &BanWrite, up_to: u64) {
         let drop_count =
             |state: &mut BanState| state.violations = (state.violations - lifted.counted).max(1);
         for write in self.requests.values_mut().flat_map(|r| &mut r.rows) {
-            if write.key != lifted.key || write.seq < lifted.seq {
+            if write.key != lifted.key || write.seq <= lifted.seq || write.seq > up_to {
                 continue;
             }
             if write.before.as_ref() == Some(&lifted.after) {
@@ -162,21 +156,18 @@ async fn read_ban_row(tx: &Transaction<'_>, key: &str) -> Result<Option<BanState
 }
 
 pub(super) struct LockedRow {
-    /// The row as it is now.
     pub(super) current: Option<BanState>,
     existed: bool,
 }
 
 impl LockedRow {
-    /// What a new violation escalates from. A first offence that had to queue behind another first
-    /// offence still counts from nothing, so racing refusals count once.
+    /// First offences queued behind another first offence still count from 0 so racing refusals count once.
     pub(super) fn escalates_from(&self) -> Option<&BanState> {
         self.current.as_ref().filter(|_| self.existed)
     }
 }
 
-/// Queues behind other writers of the row, existing or not, and holds it until `tx` ends. Every
-/// writer and lift takes the advisory lock before the row lock.
+/// Every writer and lift must take the advisory lock before the row lock.
 pub(super) async fn lock_ban_row(tx: &Transaction<'_>, key: &str) -> Result<LockedRow, StoreError> {
     let existed = tx
         .query_opt(
@@ -196,11 +187,9 @@ pub(super) async fn lock_ban_row(tx: &Transaction<'_>, key: &str) -> Result<Lock
     Ok(LockedRow { current, existed })
 }
 
-/// A request's turn to write bans. Its lift waits until this is dropped.
 pub(super) struct BanWriteTurn(Option<OwnedMutexGuard<()>>);
 
 impl RiskSnapshotStore {
-    /// `None` when the request has already been judged a false positive: write nothing for it.
     pub(super) async fn ban_write_turn(&self, request_id: &str) -> Option<BanWriteTurn> {
         if request_id.is_empty() {
             return Some(BanWriteTurn(None));
@@ -213,8 +202,7 @@ impl RiskSnapshotStore {
         Some(BanWriteTurn(Some(held)))
     }
 
-    /// Call inside the writing transaction, after the write, so that a lift of an earlier request
-    /// that waits on the row also sees this one.
+    /// Must be called inside the writing tx after the write so waiting lifts see it.
     pub(super) async fn journal_ban_write(
         &self,
         tx: &Transaction<'_>,
@@ -234,8 +222,6 @@ impl RiskSnapshotStore {
         Ok(())
     }
 
-    /// Undo the identity bans `request_id` wrote and the device cooldown marker of `cooldown`.
-    /// Whatever someone else wrote since stays; only this request's violation count comes off it.
     pub(super) async fn lift_refusal(
         &self,
         request_id: &str,
@@ -285,69 +271,123 @@ impl RiskSnapshotStore {
     }
 
     async fn lift_ban_row(&self, request_id: &str, key: &str) -> Result<bool, StoreError> {
-        let StoreDatabase::Postgres(pool) = &self.db;
-        let mut client = pool.get().await.map_err(database_error)?;
-        let tx = client.transaction().await.map_err(database_error)?;
-        let current = lock_ban_row(&tx, key).await?.current;
-        let Some((write, written_since)) = self.ban_journal.lock().take(request_id, key) else {
-            return Ok(false);
-        };
-        // Gone, or removed and made again, or never committed: nothing of this request is in it.
-        let Some(current) = current.filter(|c| {
-            c.first_seen_at == write.after.first_seen_at && write.before.as_ref() != Some(c)
-        }) else {
-            return Ok(false);
-        };
-        let still_ours = !written_since
-            && !write.shared
-            && current.source_request_id.as_deref() == Some(request_id)
-            && current == write.after;
-        if still_ours {
-            match &write.before {
-                None => {
-                    tx.execute(
-                        "DELETE FROM refusal_device_blocks WHERE device_id = $1",
-                        &[&key],
-                    )
-                    .await
-                }
-                Some(b) => {
-                    tx.execute(
-                        "UPDATE refusal_device_blocks SET source_request_id = $2, fingerprint = $3,
-                            reason = $4, session_id = $5, violations = $6, expires_at = $7
-                         WHERE device_id = $1",
-                        &[
-                            &key,
-                            &b.source_request_id,
-                            &b.fingerprint,
-                            &b.reason,
-                            &b.session_id,
-                            &b.violations,
-                            &b.expires_at,
-                        ],
-                    )
-                    .await
-                }
-            }
-            .map_err(database_error)?;
-        } else {
-            // A later refusal or a manual ban: it stays, without this request's count.
-            let violations = (current.violations - write.counted).max(1);
-            tx.execute(
-                "UPDATE refusal_device_blocks SET violations = $2 WHERE device_id = $1",
-                &[&key, &violations],
-            )
-            .await
-            .map_err(database_error)?;
-            self.ban_journal.lock().rebase(&write);
+        enum LiftOutcome {
+            Missing,
+            Stale,
+            Committed {
+                write: BanWrite,
+                still_ours: bool,
+                rebase_up_to: u64,
+            },
         }
-        tx.commit().await.map_err(database_error)?;
-        Ok(true)
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        let client = tokio::time::timeout_at(deadline, pool.get())
+            .await
+            .map_err(|_| StoreError::Timeout("refusal lift PG checkout timed out".into()))?
+            .map_err(database_error)?;
+        let mut client = crate::db::InUse::new(client);
+        let outcome = tokio::time::timeout_at(deadline, async {
+            let tx = client.transaction().await.map_err(database_error)?;
+            let current = lock_ban_row(&tx, key).await?.current;
+            let Some((write, written_since)) = self.ban_journal.lock().peek(request_id, key) else {
+                tx.rollback().await.map_err(database_error)?;
+                return Ok(LiftOutcome::Missing);
+            };
+            let Some(current) = current.filter(|c| {
+                c.first_seen_at == write.after.first_seen_at && write.before.as_ref() != Some(c)
+            }) else {
+                tx.rollback().await.map_err(database_error)?;
+                return Ok(LiftOutcome::Stale);
+            };
+            let still_ours = !written_since
+                && !write.shared
+                && current.source_request_id.as_deref() == Some(request_id)
+                && current == write.after;
+            if still_ours {
+                match &write.before {
+                    None => {
+                        tx.execute(
+                            "DELETE FROM refusal_device_blocks WHERE device_id = $1",
+                            &[&key],
+                        )
+                        .await
+                    }
+                    Some(b) => {
+                        tx.execute(
+                            "UPDATE refusal_device_blocks SET source_request_id = $2, fingerprint = $3,
+                                reason = $4, session_id = $5, violations = $6, expires_at = $7
+                             WHERE device_id = $1",
+                            &[
+                                &key,
+                                &b.source_request_id,
+                                &b.fingerprint,
+                                &b.reason,
+                                &b.session_id,
+                                &b.violations,
+                                &b.expires_at,
+                            ],
+                        )
+                        .await
+                    }
+                }
+                .map_err(database_error)?;
+            } else {
+                let violations = (current.violations - write.counted).max(1);
+                tx.execute(
+                    "UPDATE refusal_device_blocks SET violations = $2 WHERE device_id = $1",
+                    &[&key, &violations],
+                )
+                .await
+                .map_err(database_error)?;
+            }
+            let rebase_up_to = self.ban_journal.lock().seq;
+            tx.commit().await.map_err(database_error)?;
+            Ok::<LiftOutcome, StoreError>(LiftOutcome::Committed {
+                write,
+                still_ours,
+                rebase_up_to,
+            })
+        })
+        .await
+        .map_err(|_| StoreError::Timeout("refusal lift PG transaction timed out".into()))??;
+        drop(client.release());
+        match outcome {
+            LiftOutcome::Missing => Ok(false),
+            LiftOutcome::Stale => {
+                self.ban_journal.lock().remove(request_id, key);
+                Ok(false)
+            }
+            LiftOutcome::Committed {
+                write,
+                still_ours,
+                rebase_up_to,
+            } => {
+                let mut journal = self.ban_journal.lock();
+                journal.remove(request_id, key);
+                if !still_ours {
+                    journal.rebase(&write, rebase_up_to);
+                }
+                Ok(true)
+            }
+        }
     }
 
     async fn lift_cooldown(&self, receipt: &UpstreamMarkerReceipt) -> Result<bool, StoreError> {
         let StoreDatabase::Postgres(pool) = &self.db;
-        let mut client = pool.get().await.map_err(database_error)?;
-        retract_upstream_marker(&mut client, receipt).await
+        let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        let client = tokio::time::timeout_at(deadline, pool.get())
+            .await
+            .map_err(|_| StoreError::Timeout("cooldown lift PG checkout timed out".into()))?
+            .map_err(database_error)?;
+        let mut client = crate::db::InUse::new(client);
+        let lifted =
+            tokio::time::timeout_at(deadline, retract_upstream_marker(&mut client, receipt))
+                .await
+                .map_err(|_| {
+                    StoreError::Timeout("cooldown lift PG transaction timed out".into())
+                })??;
+        drop(client.release());
+        Ok(lifted)
     }
 }

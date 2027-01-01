@@ -1,4 +1,5 @@
 import { queryOptions } from '@tanstack/react-query'
+import type { ClusterApiNode } from '@/types/panel-cluster'
 import { api, isApiError, type VmKernelSwitchJob } from '@/lib/api'
 import { cragSlotsInUse } from '@/features/vm/crag-runtime-counts'
 import type { CragHostStatus, GeminiHostStatus } from '@/features/vm/queries'
@@ -11,22 +12,105 @@ export type CragShopSlot =
       dataplane: 'crag'
       matched: boolean
       license_code: string | null
+      node_id?: string | null
+      runtime_type?: 'docker' | 'kvm'
     }
   | {
       vm_id: string
       name: string | null
       dataplane: 'cli-node'
       switchable: boolean
+      node_id?: string | null
+      runtime_type?: 'docker' | 'kvm'
     }
 
-/** 只含运行中的槽，仅管理员可读。 */
+export type CragShopHostUsage = {
+  host_key: string
+  node_id: string | null
+  crag_matched: number
+  crag_missing: number
+  cli_node: number
+}
+
 export type CragShopSlots = {
-  /** null 表示未知，此时读宿主订阅的 available_seats。 */
   available_seats: number | 'unlimited' | null
   crag_matched: number
   crag_missing: number
   cli_node: number
+  by_host?: CragShopHostUsage[]
   slots: CragShopSlot[]
+}
+
+export type ClusterHostUsageRow = {
+  hostKey: string
+  nodeId: string | null
+  label: string
+  cragMatched: number
+  cragMissing: number
+  cliNode: number
+}
+
+export function resolveHostLabel(
+  nodeId: string | null | undefined,
+  nodes?: readonly ClusterApiNode[]
+): string {
+  if (!nodeId) return '本机（主控）'
+  const found = nodes?.find((node) => node.id === nodeId)
+  if (found) return found.label || found.host || nodeId
+  return `节点 ${nodeId}`
+}
+
+export function clusterHostUsage(
+  slots?: CragShopSlots,
+  nodes?: readonly ClusterApiNode[]
+): ClusterHostUsageRow[] {
+  const byKey = new Map<string, ClusterHostUsageRow>()
+  const ensure = (nodeId: string | null) => {
+    const hostKey = nodeId ?? 'local'
+    let row = byKey.get(hostKey)
+    if (!row) {
+      row = {
+        hostKey,
+        nodeId,
+        label: resolveHostLabel(nodeId, nodes),
+        cragMatched: 0,
+        cragMissing: 0,
+        cliNode: 0,
+      }
+      byKey.set(hostKey, row)
+    }
+    return row
+  }
+
+  ensure(null)
+
+  if (slots?.by_host?.length) {
+    for (const entry of slots.by_host) {
+      const row = ensure(entry.node_id ?? null)
+      row.cragMatched += entry.crag_matched
+      row.cragMissing += entry.crag_missing
+      row.cliNode += entry.cli_node
+    }
+  } else if (slots?.slots?.length) {
+    for (const slot of slots.slots) {
+      const row = ensure(slot.node_id ?? null)
+      if (slot.dataplane === 'cli-node') row.cliNode += 1
+      else if (slot.matched) row.cragMatched += 1
+      else row.cragMissing += 1
+    }
+  }
+
+  if (nodes?.length) {
+    for (const node of nodes) {
+      ensure(node.id)
+    }
+  }
+
+  const local = byKey.get('local')
+  const remote = [...byKey.values()]
+    .filter((row) => row.hostKey !== 'local')
+    .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+  return local ? [local, ...remote] : remote
 }
 
 export function cragShopSlotsQueryOptions() {
@@ -38,7 +122,6 @@ export function cragShopSlotsQueryOptions() {
         cache: 'no-store',
       }),
     retry: false,
-    // 旧后端没有这个接口，读不到就停，不再每 10 秒重试一次。
     refetchInterval: ({ state }) => (state.status === 'error' ? false : 10_000),
     refetchIntervalInBackground: false,
   })
@@ -86,7 +169,6 @@ export function switchErrorText(error: unknown) {
   return `没有切换：${error.message}`
 }
 
-/** 任务 succeeded 只表示内核换好了；deferred_start 说明槽没有启动，不能当成功。 */
 export function switchJobResult(job: VmKernelSwitchJob): SwitchResult {
   if (job.status === 'running')
     return { state: 'running', text: '正在切换，槽会重启' }
@@ -108,7 +190,6 @@ export function switchJobResult(job: VmKernelSwitchJob): SwitchResult {
 
 export type QuotaGrant = { code_id?: string; expires_at: number; slots: number }
 
-/** 把两种产品的额度明细整理成同一形状；不限额记为 Infinity。 */
 export function quotaGrants(
   host?: CragHostStatus | GeminiHostStatus,
   now = Math.floor(Date.now() / 1000)
@@ -137,7 +218,6 @@ export function quotaGrants(
     .sort((a, b) => a.expires_at - b.expires_at)
 }
 
-/** 到期水位：每到一个到期时刻，剩余槽位降一级。 */
 export function quotaLevels(grants: readonly QuotaGrant[], now: number) {
   const ends = [...new Set(grants.map((grant) => grant.expires_at))]
   return ends.map((end, index) => {

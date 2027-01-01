@@ -16,7 +16,7 @@
 use crate::{PlatformPreSanitizer, SanitizeError};
 use gateway_ir::{
     AttemptDraft, AttemptIdMap, CodexFileScope, FenceProtectionMode, FlatStreamEvent,
-    FlatTextVisitor, SlotContext, TextSlotKind, TextVisitorScope,
+    FlatTextVisitor, ResponseTextPathRestorer, SlotContext, TextSlotKind, TextVisitorScope,
 };
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -671,12 +671,19 @@ impl NativeRedactor {
     }
 
     pub fn restore_json_value(val: &mut Value, id_map: &AttemptIdMap) {
-        if !id_map.has_redactions() {
+        if !id_map.has_redactions() && !id_map.has_brand_aliases() {
             return;
         }
         match val {
             Value::String(s) => {
-                let restored = id_map.unmask_redacted_text(s);
+                let mut restored = if id_map.has_redactions() {
+                    id_map.unmask_redacted_text(s)
+                } else {
+                    s.clone()
+                };
+                if id_map.has_brand_aliases() {
+                    restored = id_map.restore_brand_aliases_in_text(&restored);
+                }
                 if restored != *s {
                     *s = restored;
                 }
@@ -1256,10 +1263,30 @@ enum StreamBufKey {
 /// Handles arbitrary byte/token splits across SSE frames (e.g. `"[[KIN_RED"` + `"ACT_0001]]"` or
 /// `"[REDACTED_"` + `"APIKEY_1]"`), buffering incomplete prefixes until the next chunk or stream end.
 #[derive(Clone, Debug, Default)]
+struct StreamChunkBuf {
+    redact_buf: String,
+    args: gateway_ir::JsonPathStreamRestorer,
+    sha_buf: String,
+    brand_buf: String,
+    response_paths: ResponseTextPathRestorer,
+}
+
+impl StreamChunkBuf {
+    fn is_empty(&self) -> bool {
+        self.redact_buf.is_empty()
+            && self.args.is_empty()
+            && self.sha_buf.is_empty()
+            && self.brand_buf.is_empty()
+            && self.response_paths.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SseRedactionRestorer {
-    pending: String,
-    event_buffers: BTreeMap<StreamBufKey, String>,
+    pending: StreamChunkBuf,
+    event_buffers: BTreeMap<StreamBufKey, StreamChunkBuf>,
     text_phases: BTreeMap<u32, compact_str::CompactString>,
+    tool_win_forward_slash: BTreeMap<u32, bool>,
 }
 
 impl SseRedactionRestorer {
@@ -1277,12 +1304,12 @@ impl SseRedactionRestorer {
         {
             return chunk.to_owned();
         }
-        Self::push_into_buf(&mut self.pending, chunk, id_map, false)
+        Self::push_into_buf(&mut self.pending, chunk, id_map, false, false)
     }
 
     /// Flushes any remaining buffered bytes at the end of a text stream.
     pub fn flush(&mut self, id_map: &AttemptIdMap) -> String {
-        Self::flush_buf(&mut self.pending, id_map, false)
+        Self::flush_buf(&mut self.pending, id_map, false, false)
     }
 
     /// Restores placeholders (and virtual paths / tool IDs / tool names) on a [`FlatStreamEvent`]
@@ -1298,10 +1325,20 @@ impl SseRedactionRestorer {
             return;
         }
         match event {
-            FlatStreamEvent::ToolCallStart { call_id, name, .. } => {
+            FlatStreamEvent::ToolCallStart {
+                index,
+                call_id,
+                name,
+                ..
+            } => {
                 self.flush_content_except(None, id_map, flushed_before_terminal);
                 *call_id = restore_tool_id_for_client(id_map, call_id);
                 *name = id_map.to_client_tool_name(name).to_owned();
+                if gateway_ir::tool_prefers_win_forward_slash(name) {
+                    self.tool_win_forward_slash.insert(*index, true);
+                } else {
+                    self.tool_win_forward_slash.remove(index);
+                }
             }
             FlatStreamEvent::TextDelta { index, text, phase } => {
                 let key = StreamBufKey::Text(*index);
@@ -1312,13 +1349,13 @@ impl SseRedactionRestorer {
                     *phase = Some(saved.clone());
                 }
                 let buf = self.event_buffers.entry(key).or_default();
-                *text = Self::push_into_buf(buf, text, id_map, false);
+                *text = Self::push_into_buf(buf, text, id_map, false, false);
             }
             FlatStreamEvent::ThinkingDelta { index, text } => {
                 let key = StreamBufKey::Thinking(*index);
                 self.flush_content_except(Some(key), id_map, flushed_before_terminal);
                 let buf = self.event_buffers.entry(key).or_default();
-                *text = Self::push_into_buf(buf, text, id_map, false);
+                *text = Self::push_into_buf(buf, text, id_map, false, false);
             }
             FlatStreamEvent::ThinkingStart { index, .. } => {
                 self.flush_content_except(
@@ -1362,11 +1399,17 @@ impl SseRedactionRestorer {
                 if let Some(cid) = call_id {
                     *cid = restore_tool_id_for_client(id_map, cid);
                 }
+                let force_win_forward = self
+                    .tool_win_forward_slash
+                    .get(index)
+                    .copied()
+                    .unwrap_or(false);
                 let buf = self
                     .event_buffers
                     .entry(StreamBufKey::ToolArgs(*index))
                     .or_default();
-                *partial_json = Self::push_into_buf(buf, partial_json, id_map, true);
+                *partial_json =
+                    Self::push_into_buf(buf, partial_json, id_map, true, force_win_forward);
             }
             FlatStreamEvent::ToolCallEnd { index, call_id } => {
                 if let Some(cid) = call_id {
@@ -1381,12 +1424,36 @@ impl SseRedactionRestorer {
             }
             FlatStreamEvent::SealedThinking { sealed, .. } => {
                 self.flush_content_except(None, id_map, flushed_before_terminal);
-                if let gateway_ir::SealedBlob::Opaque {
-                    proto: gateway_ir::VendorProto::Anthropic,
-                    payload,
-                } = sealed
-                {
-                    restore_anthropic_opaque_tool_ids_with_seed(payload, id_map);
+                match sealed {
+                    gateway_ir::SealedBlob::ResponsesEncryptedContent { summary, .. } => {
+                        if id_map.has_text_rewrites() {
+                            for part in summary.iter_mut() {
+                                if !part.is_empty()
+                                    && let std::borrow::Cow::Owned(updated) =
+                                        id_map.restore_mapped_text_cow(part)
+                                {
+                                    *part = updated;
+                                }
+                            }
+                        }
+                    }
+                    gateway_ir::SealedBlob::Opaque {
+                        proto: gateway_ir::VendorProto::Anthropic,
+                        payload,
+                    } => {
+                        restore_anthropic_opaque_tool_ids_with_seed(payload, id_map);
+                        gateway_ir::restore_anthropic_opaque_tool_block(payload, id_map);
+                    }
+                    gateway_ir::SealedBlob::ResponsesCallbackItemAdded { item } => {
+                        gateway_ir::restore_responses_local_tool_item(item, id_map);
+                    }
+                    gateway_ir::SealedBlob::Opaque {
+                        proto: gateway_ir::VendorProto::OpenAiResponses,
+                        payload,
+                    } => {
+                        gateway_ir::restore_responses_local_tool_item(payload, id_map);
+                    }
+                    _ => {}
                 }
             }
             FlatStreamEvent::Stop {
@@ -1415,6 +1482,7 @@ impl SseRedactionRestorer {
             self.flush_event_buffer(key, id_map, None, out);
         }
         self.text_phases.clear();
+        self.tool_win_forward_slash.clear();
     }
 
     // Content switches can close the current text/thinking block at the encoder. Tool arguments
@@ -1443,10 +1511,21 @@ impl SseRedactionRestorer {
         call_id: Option<&str>,
         out: &mut Vec<FlatStreamEvent>,
     ) {
+        let force_win_forward = match key {
+            StreamBufKey::ToolArgs(index) => {
+                self.tool_win_forward_slash.remove(&index).unwrap_or(false)
+            }
+            _ => false,
+        };
         let Some(mut rem) = self.event_buffers.remove(&key) else {
             return;
         };
-        let tail = Self::flush_buf(&mut rem, id_map, matches!(key, StreamBufKey::ToolArgs(_)));
+        let tail = Self::flush_buf(
+            &mut rem,
+            id_map,
+            matches!(key, StreamBufKey::ToolArgs(_)),
+            force_win_forward,
+        );
         if tail.is_empty() {
             return;
         }
@@ -1465,124 +1544,166 @@ impl SseRedactionRestorer {
         });
     }
 
+    fn unmask_fragment(ids: &AttemptIdMap, is_json_args: bool, text: &str) -> String {
+        if is_json_args {
+            ids.unmask_redacted_json_fragment(text)
+        } else {
+            ids.unmask_redacted_text(text)
+        }
+    }
+
     fn push_into_buf(
-        buf: &mut String,
+        state: &mut StreamChunkBuf,
         chunk: &str,
         id_map: &AttemptIdMap,
         is_json_args: bool,
+        force_win_forward_slash: bool,
     ) -> String {
-        if chunk.is_empty() && buf.is_empty() {
+        if chunk.is_empty() && state.is_empty() {
             return String::new();
         }
-        buf.push_str(chunk);
 
-        // Stage 1a: Unmask complete redaction placeholders on the ready prefix of `buf`,
-        // holding any trailing incomplete `[...` placeholder or strict prefix of a redaction key.
-        if id_map.has_redactions() {
-            let redact_hold = find_trailing_incomplete_placeholder_start(buf)
-                .into_iter()
-                .chain(find_trailing_incomplete_redaction_prefix_start(buf, id_map))
-                .min();
-            match redact_hold {
-                Some(pos) if pos > 0 => {
-                    let head = id_map.unmask_redacted_text(&buf[..pos]);
-                    let tail = buf[pos..].to_owned();
-                    buf.clear();
-                    buf.push_str(&head);
-                    buf.push_str(&tail);
+        // Stage 1: Redaction unmasking in its own `redact_buf`. Splitting off incomplete
+        // trailing placeholders BEFORE unmasking ensures restored secrets are never re-scanned.
+        let unmasked = if id_map.has_redactions() || !state.redact_buf.is_empty() {
+            state.redact_buf.push_str(chunk);
+            let redact_hold = if id_map.has_redactions() {
+                find_trailing_incomplete_placeholder_start(&state.redact_buf)
+                    .into_iter()
+                    .chain(find_trailing_incomplete_redaction_prefix_start(
+                        &state.redact_buf,
+                        id_map,
+                    ))
+                    .min()
+            } else {
+                None
+            };
+            let ready = match redact_hold {
+                Some(0) => String::new(),
+                Some(pos) => {
+                    let head = state.redact_buf[..pos].to_owned();
+                    let tail = state.redact_buf[pos..].to_owned();
+                    state.redact_buf = tail;
+                    head
                 }
-                Some(_) => {}
-                None => {
-                    *buf = id_map.unmask_redacted_text(buf);
-                }
+                None => std::mem::take(&mut state.redact_buf),
+            };
+            if ready.is_empty() {
+                String::new()
+            } else {
+                Self::unmask_fragment(id_map, is_json_args, &ready)
             }
-        }
+        } else {
+            chunk.to_owned()
+        };
 
-        // Stage 1b: Restore complete slot virtual paths on the ready prefix of `buf`
-        // BEFORE checking Git-SHA hex holds (so paths ending in hex chars like `workspace`
-        // or `my-repo-dead` restore intact on 1-byte chunk splits).
-        let max_vp_hold = id_map.max_virtual_path_hold_bytes();
-        if max_vp_hold > 0 {
-            let vp_hold = find_trailing_incomplete_virtual_path_start(buf, id_map, max_vp_hold)
-                .into_iter()
-                .chain(id_map.find_trailing_unterminated_cross_os_virtual_path(buf, is_json_args))
-                .min();
-            match vp_hold {
-                Some(pos) if pos > 0 => {
-                    let head = if is_json_args {
-                        id_map.restore_virtual_paths_in_json(&buf[..pos])
-                    } else {
-                        id_map.restore_virtual_paths_in_text(&buf[..pos])
-                    };
-                    let tail = buf[pos..].to_owned();
-                    buf.clear();
-                    buf.push_str(&head);
-                    buf.push_str(&tail);
-                }
-                Some(_) => {}
-                None => {
-                    *buf = if is_json_args {
-                        id_map.restore_virtual_paths_in_json(buf)
-                    } else {
-                        id_map.restore_virtual_paths_in_text(buf)
-                    };
-                }
-            }
-        }
+        let vp_restored = if is_json_args {
+            state.args.push(&unmasked, id_map, force_win_forward_slash)
+        } else {
+            state.response_paths.push(&unmasked, id_map)
+        };
 
-        // Stage 2: Hold any still-incomplete placeholder, virtual-path prefix, or candidate
-        // Git-SHA hex run (including an exact short-SHA match at the end of `buf` whose next
-        // byte might still be hex, preventing premature prefix replacement of a 40-char SHA).
-        let mut hold_start: Option<usize> = None;
-        let mut merge_hold = |cand: Option<usize>| {
-            if let Some(pos) = cand {
-                hold_start = Some(match hold_start {
-                    Some(cur) => cur.min(pos),
-                    None => pos,
-                });
+        // Stage 3: Git-SHA restoration strictly downstream in its own `sha_buf`.
+        let sha_restored = if !id_map.has_git_shas() && state.sha_buf.is_empty() {
+            vp_restored
+        } else {
+            state.sha_buf.push_str(&vp_restored);
+            if state.sha_buf.is_empty() {
+                String::new()
+            } else {
+                let next_is_non_hex = state.args.pending_starts_with_non_hex();
+                let sha_hold = if next_is_non_hex || !id_map.has_git_shas() {
+                    None
+                } else {
+                    find_trailing_candidate_git_sha_start(&state.sha_buf, id_map)
+                };
+                let ready = match sha_hold {
+                    Some(0) => String::new(),
+                    Some(pos) => {
+                        let head = state.sha_buf[..pos].to_owned();
+                        let tail = state.sha_buf[pos..].to_owned();
+                        state.sha_buf = tail;
+                        head
+                    }
+                    None => std::mem::take(&mut state.sha_buf),
+                };
+                if ready.is_empty() {
+                    String::new()
+                } else {
+                    id_map.restore_git_shas_in_text(&ready)
+                }
             }
         };
 
-        if id_map.has_redactions() {
-            merge_hold(find_trailing_incomplete_placeholder_start(buf));
-            merge_hold(find_trailing_incomplete_redaction_prefix_start(buf, id_map));
+        // Stage 4: Reversible brand alias restoration strictly downstream in its own `brand_buf`.
+        if !id_map.has_brand_aliases() && state.brand_buf.is_empty() {
+            return sha_restored;
         }
-        if max_vp_hold > 0 {
-            merge_hold(find_trailing_incomplete_virtual_path_start(
-                buf,
-                id_map,
-                max_vp_hold,
-            ));
-            merge_hold(id_map.find_trailing_unterminated_cross_os_virtual_path(buf, is_json_args));
-        }
-        if id_map.has_git_shas() {
-            merge_hold(find_trailing_candidate_git_sha_start(buf, id_map));
-        }
-
-        let (ready_raw, held_tail) = match hold_start {
-            Some(pos) => (buf[..pos].to_owned(), buf[pos..].to_owned()),
-            None => (std::mem::take(buf), String::new()),
-        };
-        *buf = held_tail;
-
-        if ready_raw.is_empty() {
+        state.brand_buf.push_str(&sha_restored);
+        if state.brand_buf.is_empty() {
             return String::new();
         }
-        id_map.restore_git_shas_in_text(&ready_raw)
+        let brand_hold = if id_map.has_brand_aliases() {
+            id_map.find_trailing_incomplete_brand_alias_start(&state.brand_buf)
+        } else {
+            None
+        };
+        let ready = match brand_hold {
+            Some(0) => return String::new(),
+            Some(pos) => {
+                let head = state.brand_buf[..pos].to_owned();
+                let tail = state.brand_buf[pos..].to_owned();
+                state.brand_buf = tail;
+                head
+            }
+            None => std::mem::take(&mut state.brand_buf),
+        };
+        if is_json_args {
+            id_map.restore_brand_aliases_in_json(&ready)
+        } else {
+            id_map.restore_brand_aliases_in_text(&ready)
+        }
     }
 
-    fn flush_buf(buf: &mut String, id_map: &AttemptIdMap, is_json_args: bool) -> String {
-        if buf.is_empty() {
+    fn flush_buf(
+        state: &mut StreamChunkBuf,
+        id_map: &AttemptIdMap,
+        is_json_args: bool,
+        force_win_forward_slash: bool,
+    ) -> String {
+        if state.is_empty() {
             return String::new();
         }
-        let raw = std::mem::take(buf);
-        let unmasked = id_map.unmask_redacted_text(&raw);
-        let unmasked = if is_json_args {
-            id_map.restore_virtual_paths_in_json(&unmasked)
+        let raw_redact = std::mem::take(&mut state.redact_buf);
+        let mut vp_restored = String::new();
+        if !raw_redact.is_empty() {
+            let unmasked = Self::unmask_fragment(id_map, is_json_args, &raw_redact);
+            if is_json_args {
+                vp_restored.push_str(&state.args.push(&unmasked, id_map, force_win_forward_slash));
+            } else {
+                vp_restored.push_str(&state.response_paths.push(&unmasked, id_map));
+            }
+        }
+        if is_json_args {
+            vp_restored.push_str(&state.args.flush(id_map, force_win_forward_slash));
         } else {
-            id_map.restore_virtual_paths_in_text(&unmasked)
-        };
-        id_map.restore_git_shas_in_text(&unmasked)
+            vp_restored.push_str(&state.response_paths.flush(id_map));
+        }
+        if !vp_restored.is_empty() {
+            state.sha_buf.push_str(&vp_restored);
+        }
+        let raw_sha = std::mem::take(&mut state.sha_buf);
+        if !raw_sha.is_empty() {
+            state
+                .brand_buf
+                .push_str(&id_map.restore_git_shas_in_text(&raw_sha));
+        }
+        let raw_brand = std::mem::take(&mut state.brand_buf);
+        if is_json_args {
+            id_map.restore_brand_aliases_in_json(&raw_brand)
+        } else {
+            id_map.restore_brand_aliases_in_text(&raw_brand)
+        }
     }
 }
 
@@ -1654,28 +1775,6 @@ fn restore_anthropic_opaque_tool_ids_with_seed(val: &mut serde_json::Value, id_m
         }
         _ => {}
     }
-}
-
-fn find_trailing_incomplete_virtual_path_start(
-    text: &str,
-    id_map: &AttemptIdMap,
-    max_hold: usize,
-) -> Option<usize> {
-    if text.is_empty() || max_hold == 0 {
-        return None;
-    }
-    let min_scan = text.len().saturating_sub(max_hold.saturating_add(1));
-    let mut scan_start = min_scan;
-    while scan_start < text.len() && !text.is_char_boundary(scan_start) {
-        scan_start += 1;
-    }
-    for (rel, _) in text[scan_start..].char_indices() {
-        let pos = scan_start + rel;
-        if id_map.is_incomplete_virtual_path_prefix(&text[pos..]) {
-            return Some(pos);
-        }
-    }
-    None
 }
 
 fn find_trailing_incomplete_redaction_prefix_start(
@@ -2096,6 +2195,7 @@ mod tests {
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 },
             },
         ] {
@@ -2277,6 +2377,146 @@ mod tests {
             out7,
             "See /Users/alice/my-app. Also /Users/alice/apple/x, /Users/alice/app.bak, <cwd>/Users/alice/my-app</cwd>, **/Users/alice/my-app**"
         );
+    }
+
+    #[test]
+    fn nested_json_paths_in_fragmented_tool_arguments() {
+        let mut map = AttemptIdMap::new();
+        map.record_path_mapping(r"D:\中文", "/home/slot");
+        let inner = serde_json::json!(["/home/slot/日本語/🧪.rs"]).to_string();
+        let middle = serde_json::json!({"inner": inner}).to_string();
+        let input = serde_json::json!({"payload": middle, "plain": "{not json} /home/slot/a"});
+        let mut stream = SseRedactionRestorer::new();
+        let mut out = String::new();
+        let mut flushed = Vec::new();
+        for ch in input.to_string().chars() {
+            let mut event = FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: None,
+                partial_json: ch.to_string(),
+            };
+            stream.restore_stream_event(&mut event, &map, &mut flushed);
+            let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = event else {
+                panic!("expected tool arguments");
+            };
+            out.push_str(&partial_json);
+        }
+        assert!(flushed.is_empty());
+        let outer: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(outer["plain"], r"{not json} D:\中文\a");
+        let middle: serde_json::Value =
+            serde_json::from_str(outer["payload"].as_str().unwrap()).unwrap();
+        let inner: serde_json::Value =
+            serde_json::from_str(middle["inner"].as_str().unwrap()).unwrap();
+        assert_eq!(inner[0], r"D:\中文\日本語\🧪.rs");
+    }
+
+    #[test]
+    fn sse_redactor_streams_large_incomplete_json_prefix_with_bounded_hold() {
+        const MAX_UNEMITTED_BYTES: usize = 16 * 1024;
+
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let input = format!(r#"{{"text":"{}"#, "x".repeat(200 * 1024));
+        let mut restorer = SseRedactionRestorer::new();
+        let mut received = 0;
+        let mut emitted = 0;
+        let mut assembled = String::new();
+
+        for chunk in input.as_bytes().chunks(4096) {
+            let chunk = std::str::from_utf8(chunk).expect("test chunks stay UTF-8");
+            received += chunk.len();
+            let piece = restorer.push_chunk(chunk, &id_map);
+            emitted += piece.len();
+            assembled.push_str(&piece);
+            assert!(
+                received.saturating_sub(emitted) <= MAX_UNEMITTED_BYTES,
+                "held {} bytes after delta, limit {MAX_UNEMITTED_BYTES}",
+                received.saturating_sub(emitted)
+            );
+        }
+
+        assembled.push_str(&restorer.flush(&id_map));
+        assert_eq!(assembled, input);
+    }
+
+    #[test]
+    fn sse_redactor_preserves_order_across_long_json_candidates() {
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let cases = [
+            (
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+            ),
+            (
+                "object {                                        \"a\": 1} end",
+                "object {                                        \"a\": 1} end",
+            ),
+            (
+                r#"prefix /home/techacc/中文/src["a"]"#,
+                r#"prefix C:\Users\alice\中文\src["a"]"#,
+            ),
+            (
+                r#"{{"path":"/home/techacc/中文"}}"#,
+                r#"{{"path":"C:\\Users\\alice\\中文"}}"#,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let mut restorer = SseRedactionRestorer::new();
+            let mut output = restorer.push_chunk(input, &id_map);
+            output.push_str(&restorer.flush(&id_map));
+            assert_eq!(output, expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn sse_redactor_bounds_long_number_arrays_and_whitespace() {
+        const MAX_UNEMITTED_BYTES: usize = 16 * 1024;
+
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let mut numbers = String::from("values [");
+        for index in 0..40_000 {
+            if index > 0 {
+                numbers.push_str(", ");
+            }
+            numbers.push_str(&index.to_string());
+        }
+        numbers.push_str("] end");
+        let whitespace = format!("object {{{}\"a\": 1}} end", " ".repeat(200 * 1024));
+
+        for input in [numbers, whitespace] {
+            let mut restorer = SseRedactionRestorer::new();
+            let mut received = 0;
+            let mut emitted = 0;
+            let mut assembled = String::new();
+            for chunk in input.as_bytes().chunks(4096) {
+                let chunk = std::str::from_utf8(chunk).expect("test chunks stay UTF-8");
+                received += chunk.len();
+                let piece = restorer.push_chunk(chunk, &id_map);
+                emitted += piece.len();
+                assembled.push_str(&piece);
+                assert!(
+                    received.saturating_sub(emitted) <= MAX_UNEMITTED_BYTES,
+                    "held {} bytes after delta, limit {MAX_UNEMITTED_BYTES}",
+                    received.saturating_sub(emitted)
+                );
+            }
+            assembled.push_str(&restorer.flush(&id_map));
+            assert_eq!(assembled, input);
+        }
+    }
+
+    #[test]
+    fn sse_redactor_without_mapping_passes_each_delta_immediately() {
+        let id_map = AttemptIdMap::default();
+        let mut restorer = SseRedactionRestorer::new();
+        for chunk in [r#"{"path":"/tmp/part"#, r#"ial"}"#, " tail"] {
+            assert_eq!(restorer.push_chunk(chunk, &id_map), chunk);
+        }
+        assert!(restorer.flush(&id_map).is_empty());
     }
 
     #[test]

@@ -16,8 +16,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(super) fn compaction_subagent_and_advisor_end_to_end_cc_native() {
-    // 1. Outbound: opaque compaction/advisor replay, history-only advisor beta,
-    //    advisor `input_schema` strip, and subagent header + `cc_is_subagent=true` propagation.
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -88,7 +86,6 @@ pub(super) fn compaction_subagent_and_advisor_end_to_end_cc_native() {
         readonly_protected: false,
     });
     req.items.push(FlatItem::user_text(2, "Proceed."));
-    // Advisor tool with stray `input_schema` -> MUST be stripped on wire!
     let mut adv_tool =
         FlatToolDef::function("advisor", None, json!({"type": "object", "properties": {}}));
     adv_tool.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
@@ -135,17 +132,13 @@ pub(super) fn compaction_subagent_and_advisor_end_to_end_cc_native() {
         )
         .unwrap();
 
-    // Opaque compaction + advisor blocks replayed verbatim!
     let asst_blocks = out.payload.messages[1]["content"].as_array().unwrap();
     assert_eq!(asst_blocks[0]["type"], "compaction");
     assert_eq!(asst_blocks[1]["type"], "server_tool_use");
     assert_eq!(asst_blocks[2]["type"], "advisor_tool_result");
-    // Advisor tool has `type: advisor_20260301`, `model`, and NO stray `input_schema`!
     let wire_adv = &out.payload.tools.as_ref().unwrap()[0];
     assert_eq!(wire_adv["type"], "advisor_20260301");
     assert!(wire_adv.get("input_schema").is_none());
-    // Stage 3 CRAG wire parity: cut ALL caller subagent headers & billing `cc_is_subagent=true`
-    // leaks on managed CRAG/SHM slots; normal/custom subagent turns emit `main`/`main`!
     assert_eq!(
         out.headers.get("x-claude-1p-request-class").unwrap(),
         "main"
@@ -165,7 +158,6 @@ pub(super) fn compaction_subagent_and_advisor_end_to_end_cc_native() {
             .unwrap()
             .contains("cc_is_subagent=true;")
     );
-    // History-only advisor turn ALSO triggers `advisor-tool-2026-03-01` beta even without tool in `tools[]`.
     let mut req_hist_only = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -203,8 +195,6 @@ pub(super) fn compaction_subagent_and_advisor_end_to_end_cc_native() {
             .contains(BETA_ADVISOR_TOOL)
     );
 
-    // 2. Inbound SSE decoder: compaction + compaction_delta + server_tool_use + advisor_tool_result
-    //    + stop_reason="compaction" + usage.iterations!
     let mut dec = ClaudeUpstreamEventDecoder::with_account_id("acct-adv");
     let mut evs = Vec::new();
     dec.decode_chunk(
@@ -271,7 +261,6 @@ pub(super) fn compaction_subagent_and_advisor_end_to_end_cc_native() {
         .unwrap();
     dec.finish(&mut evs).unwrap();
 
-    // `server_tool_use` MUST NEVER emit `ToolCallStart`!
     assert!(
         !evs.iter()
             .any(|e| matches!(e, FlatStreamEvent::ToolCallStart { .. }))
@@ -354,7 +343,6 @@ pub(super) fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
         );
     }
 
-    // Both feature declarations must come from the retained inline definition alone.
     let raw = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5", "stream": true, "max_tokens": 1024, "tools": [],
         "messages": [
@@ -418,7 +406,6 @@ pub(super) fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
     let betas = out.headers["anthropic-beta"].to_str().unwrap();
     assert_eq!(betas, [structured, advanced, INLINE_BETA].join(","));
 
-    // Responses clients explicitly send the default even when structured output is disabled.
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-responses");
     for strict in [false, true] {
         let raw = serde_json::to_vec(&json!({
@@ -522,7 +509,6 @@ pub(super) fn cc_native_roundtrips_inline_tool_addition_and_tool_removal_wire_sc
         .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
         .unwrap();
 
-    // Every non-directive `role: "system"` message must precede an `assistant` message or end the array.
     for (i, msg) in out.payload.messages.iter().enumerate() {
         if msg["role"] == "system" && msg["content"].as_array().is_some_and(|arr| !arr.is_empty()) {
             let next_role = out
@@ -538,8 +524,6 @@ pub(super) fn cc_native_roundtrips_inline_tool_addition_and_tool_removal_wire_sc
         }
     }
 
-    // Mid-conversation `role: "system"` turn (preceding `assistant`, matching PH24 `messages[19]`):
-    // preserves text + tool_addition (tool_reference & tool_definition) + tool_removal (advisor).
     let mid_sys = &out.payload.messages[3];
     assert_eq!(mid_sys["role"], "system");
     assert_eq!(out.payload.messages[4]["role"], "assistant");
@@ -575,8 +559,6 @@ pub(super) fn cc_native_roundtrips_inline_tool_addition_and_tool_removal_wire_sc
     assert_eq!(advisor_removal["cache_control"]["type"], "ephemeral");
     assert_eq!(advisor_removal["cache_control"]["ttl"], "5m");
 
-    // Trailing `role: "system"` turn (end of messages array):
-    // preserves text + MCP tool_removal (with cache_control), and skips empty tool_removal.
     let tail_sys = out.payload.messages.last().unwrap();
     assert_eq!(tail_sys["role"], "system");
     let tail_blocks = tail_sys["content"].as_array().unwrap();
@@ -646,7 +628,6 @@ pub(super) fn cc_native_does_not_emit_illegal_system_tool_removal_between_user_m
 }
 
 pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_request_classes() {
-    // Bug #1 + Bug #2 + Bug #3 + Bug #4 comprehensive positive & negative coverage.
     let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
     facts.client_origin = ClientOrigin::OfficialClaudeCode {
         tier: OfficialCcOriginTier::OfficialDirect,
@@ -691,6 +672,7 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: Some(CacheTtl::FiveMin),
@@ -713,6 +695,7 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,
@@ -815,6 +798,7 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             }],
             is_error: false,
             loaded_tools: Vec::new(),
@@ -833,7 +817,6 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
     ctx.official_passthrough = true;
     let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
 
-    // Bug #1: Anthropic `compaction` & `server_tool_use` survive; foreign OpenAiResponses opaque dropped; `scope: global` stripped.
     let asst_blocks = out.payload.messages[1]["content"].as_array().unwrap();
     assert!(asst_blocks.iter().any(|b| {
         b["type"] == "compaction" && b["content"] == "COMPACTION_SUMMARY_TOKEN_98765"
@@ -849,7 +832,6 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
             .any(|b| b.get("encrypted_content").is_some())
     );
 
-    // Bug #2: `compact-2026-01-12` present exactly once right after `context-management-2025-06-27`.
     let betas: Vec<&str> = out
         .headers
         .get("anthropic-beta")
@@ -869,7 +851,6 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
         .collect();
     assert_eq!(compact_positions, vec![cm_pos + 1]);
 
-    // Bug #2 negative guard: sticky_rejected_betas strips `compact-2026-01-12` and its edit.
     let mut rej_ctx = ctx.clone();
     rej_ctx
         .sticky_rejected_betas
@@ -885,7 +866,6 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
     assert!(out_rej.payload.thinking.is_none());
     assert!(out_rej.payload.context_management.is_none());
 
-    // Bug #3: top-level and tool_result `document` `source.type == "text"` preserved; PDF stays `"base64"`.
     let user0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
     let text_doc = user0_blocks
         .iter()
@@ -915,8 +895,6 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
     assert_eq!(tr_doc["source"]["media_type"], "text/plain");
     assert_eq!(tr_doc["source"]["data"], "tool_result plain text doc");
 
-    // Stage 3 CRAG wire parity: caller request-class/subagent headers are stripped on managed
-    // CRAG slots (always `main`/`main` unless classified as a pure `builtin_task_kind`).
     assert_eq!(
         out.headers.get("x-claude-code-request-class").unwrap(),
         "main"
@@ -940,8 +918,6 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
         "main"
     );
 
-    // Bug #4 negative guards:
-    // (a) Non-official/spoofed caller cannot inject request-class headers -> falls back to `"main"`.
     let mut spoof_facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
     spoof_facts.client_origin = ClientOrigin::SpoofedClaudeCode {
         reason: Some(CompactString::const_new("bad_ua")),
@@ -999,8 +975,6 @@ pub(super) fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_re
             .is_none()
     );
 
-    // (b) Raw caller `x-claude-code-request-class: compaction` without a verified pure `/compact`
-    //     system prompt MUST NOT leak onto managed CRAG slots -> normalized to `main`/`main`.
     let mut partial_facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
     partial_facts.client_origin = ClientOrigin::OfficialClaudeCode {
         tier: OfficialCcOriginTier::OfficialAuxiliary,
@@ -1213,8 +1187,6 @@ pub(super) fn cc_native_preserves_custom_tool_metadata_task_budget_and_compactio
 pub(super) fn cc_native_dangerous_tool_use_beta_and_safeguards_parity() {
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-safeguards");
 
-    // 1. Non-empty array `safeguards` on `auto` model emits `dangerous-tool-use-2026-09-03` once
-    //    and preserves `payload.safeguards`.
     let mut req_arr =
         NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, "auto", true));
     req_arr.items.push(FlatItem::user_text(0, "run safe check"));
@@ -1244,7 +1216,6 @@ pub(super) fn cc_native_dangerous_tool_use_beta_and_safeguards_parity() {
         Some(json!([{ "type": "dangerous_tool_use" }]))
     );
 
-    // 2. Non-empty object `safeguards` emits `dangerous-tool-use-2026-09-03` and preserves `payload.safeguards`.
     let mut req_obj = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -1277,8 +1248,6 @@ pub(super) fn cc_native_dangerous_tool_use_beta_and_safeguards_parity() {
         Some(json!({ "policy": "strict" }))
     );
 
-    // 3. Empty `safeguards` (`[]`, `{}`, `None`) never emits `dangerous-tool-use-2026-09-03`
-    //    and does not leak an orphan `safeguards` field without the beta.
     for empty_sg in [None, Some(json!([])), Some(json!({}))] {
         let mut req_empty = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
@@ -1309,8 +1278,6 @@ pub(super) fn cc_native_dangerous_tool_use_beta_and_safeguards_parity() {
         );
     }
 
-    // 4. `count_tokens` omits `dangerous-tool-use-2026-09-03` and strips `payload.safeguards`
-    //    even when non-empty safeguards and inbound beta are present.
     let mut req_ct = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -1342,8 +1309,6 @@ pub(super) fn cc_native_dangerous_tool_use_beta_and_safeguards_parity() {
         "count_tokens must strip payload.safeguards"
     );
 
-    // 5. `sticky_rejected_betas` containing `dangerous-tool-use-2026-09-03` atomically strips
-    //    both the beta header and `payload.safeguards`.
     let mut rej_ctx = ctx.clone();
     rej_ctx.sticky_rejected_betas = vec!["DANGEROUS-TOOL-USE-2026-09-03".to_owned()];
     let mut req_rej = NormalizedFlatRequest::new(RoutingFacts::new(
@@ -1376,9 +1341,6 @@ pub(super) fn cc_native_dangerous_tool_use_beta_and_safeguards_parity() {
         "sticky_rejected_betas must atomically strip payload.safeguards"
     );
 
-    // 6. Stage 3 CRAG wire parity: caller `anthropic-beta: dangerous-tool-use-2026-09-03`
-    //    override WITHOUT `safeguards` MUST NOT leak onto managed CRAG/SHM slots; when
-    //    `safeguards` IS present, `dangerous-tool-use-2026-09-03` is still emitted once.
     let mut req_in_only = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -1549,8 +1511,6 @@ pub(super) fn cc_native_compaction_2_1_337_parity_preserves_main_class_thinking_
         "compaction must omit extended-cache-ttl-2025-04-11: {betas:?}"
     );
 
-    // Anti-spoofing: forged caller compaction headers WITHOUT a verified pure `/compact`
-    // system prompt must stay `main`/`main` with compaction headers stripped on `CcNativeCrag`.
     let forged_raw = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 4096,
@@ -1587,7 +1547,6 @@ pub(super) fn cc_native_sanitizes_anthropic_server_tools_and_drops_foreign_opena
     req.facts.requested_model = "claude-sonnet-4-6".to_owned();
     req.items.push(FlatItem::user_text(0, "search and run"));
 
-    // 1. OpenAI web_search_preview alias with OpenAI-only field
     let mut ws = gateway_ir::FlatToolDef::function("web_search_preview", None, Value::Null);
     ws.server_tool_type = Some(CompactString::const_new("web_search_preview"));
     ws.raw_server_spec = Some(json!({
@@ -1597,7 +1556,6 @@ pub(super) fn cc_native_sanitizes_anthropic_server_tools_and_drops_foreign_opena
     }));
     req.tools.push(ws);
 
-    // 2. Versioned Anthropic server tool with client leftovers
     let mut bash = gateway_ir::FlatToolDef::function("bash", None, Value::Null);
     bash.server_tool_type = Some(CompactString::const_new("bash_20250124"));
     bash.raw_server_spec = Some(json!({
@@ -1609,7 +1567,6 @@ pub(super) fn cc_native_sanitizes_anthropic_server_tools_and_drops_foreign_opena
     }));
     req.tools.push(bash);
 
-    // 3. Unsupported OpenAI server tools that must be dropped
     for foreign in ["image_generation", "code_interpreter", "file_search", "mcp"] {
         let mut ft = gateway_ir::FlatToolDef::function(foreign, None, Value::Null);
         ft.server_tool_type = Some(CompactString::from(foreign));
@@ -1642,7 +1599,6 @@ fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
     req.facts.requested_model = "claude-opus-5-5".to_owned();
     req.items.push(FlatItem::user_text(0, "review code"));
 
-    // 1. Versioned server tool carrying non-Anthropic `model: "group/ds-km"` & extra fields
     let mut fetch = gateway_ir::FlatToolDef::function("web_fetch", None, Value::Null);
     fetch.server_tool_type = Some(CompactString::const_new("web_fetch_20250910"));
     fetch.raw_server_spec = Some(json!({
@@ -1654,29 +1610,17 @@ fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
     }));
     req.tools.push(fetch);
 
-    // 2. Advisor tool carrying bogus third-party model vs valid Claude model
-    let mut adv_bad = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
-    adv_bad.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
-    adv_bad.raw_server_spec = Some(json!({
-        "type": "advisor_20260301",
-        "name": "advisor",
-        "model": "group/ds-km",
-        "max_uses": 2,
-        "extra_flag": true
-    }));
-    req.tools.push(adv_bad);
-
-    let mut adv_ok = gateway_ir::FlatToolDef::function("advisor_ok", None, Value::Null);
+    let mut adv_ok = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
     adv_ok.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
     adv_ok.raw_server_spec = Some(json!({
         "type": "advisor_20260301",
-        "name": "advisor_ok",
+        "name": "advisor",
         "model": "claude-opus-4-6",
-        "max_uses": 1
+        "max_uses": 1,
+        "extra_flag": true
     }));
     req.tools.push(adv_ok);
 
-    // 3. Regular function tool carrying `model` in raw_server_spec
     let mut fn_tool = gateway_ir::FlatToolDef::function(
         "Read",
         Some("read file".to_owned()),
@@ -1693,7 +1637,7 @@ fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-wl");
     let outbound = CcNativeBuilder::new().fill(&draft, &ctx).unwrap();
     let tools = outbound.payload.tools.expect("tools present");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 3);
 
     assert_eq!(tools[0]["type"], "web_fetch_20250910");
     assert_eq!(tools[0]["max_uses"], 3);
@@ -1701,12 +1645,265 @@ fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
     assert!(tools[0].get("vendor_ext").is_none());
 
     assert_eq!(tools[1]["type"], "advisor_20260301");
-    assert!(tools[1].get("model").is_none());
+    assert_eq!(tools[1]["model"], "claude-opus-4-6");
     assert!(tools[1].get("extra_flag").is_none());
 
-    assert_eq!(tools[2]["model"], "claude-opus-4-6");
+    assert_eq!(tools[2]["name"], "Read");
+    assert_eq!(tools[2]["allowed_callers"], json!(["direct"]));
+    assert!(tools[2].get("model").is_none());
 
-    assert_eq!(tools[3]["name"], "Read");
-    assert_eq!(tools[3]["allowed_callers"], json!(["direct"]));
-    assert!(tools[3].get("model").is_none());
+    let mut bad_adv_req = NormalizedFlatRequest::default();
+    bad_adv_req.facts.requested_model = "claude-opus-5-5".to_owned();
+    bad_adv_req
+        .items
+        .push(FlatItem::user_text(0, "review code"));
+    let mut adv_bad = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
+    adv_bad.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv_bad.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "group/ds-km",
+        "max_uses": 2,
+        "extra_flag": true
+    }));
+    bad_adv_req.tools.push(adv_bad);
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(bad_adv_req)), &ctx)
+            .is_err(),
+        "advisor with non-Claude router model must be rejected locally"
+    );
+}
+
+pub(super) fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_root_schema_unions()
+{
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-dirty");
+
+    let mut req = NormalizedFlatRequest::default();
+    req.facts.requested_model = "claude-sonnet-5-5".to_owned();
+    req.items.push(FlatItem::user_text(0, "inspect"));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "server_tool_use",
+                    "id": "call-bad.server/id",
+                    "name": "web_search",
+                    "input": { "query": "rust" }
+                }),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "call-bad.server/id",
+                    "content": []
+                }),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem::user_text(2, "next"));
+
+    let mut bash = FlatToolDef::function("bash", None, Value::Null);
+    bash.server_tool_type = Some(CompactString::const_new("bash_20250124"));
+    bash.raw_server_spec = Some(json!({
+        "type": "bash_20250124",
+        "name": "bash",
+        "model": "group/master",
+        "description": "dirty"
+    }));
+    req.tools.push(bash);
+
+    let mut adv_ok = FlatToolDef::function("advisor", None, Value::Null);
+    adv_ok.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv_ok.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "claude-opus-5.5",
+        "max_uses": 3,
+        "caching": { "type": "ephemeral" },
+        "defer_loading": true,
+        "input_schema": { "type": "object" },
+        "extra_dirty_key": "drop_me"
+    }));
+    req.tools.push(adv_ok);
+
+    req.tools.push(FlatToolDef::function(
+        "fetch_resource",
+        Some("Fetch URL or file".to_owned()),
+        json!({
+            "type": "object",
+            "properties": { "timeout": { "type": "integer" } },
+            "oneOf": [
+                { "required": ["url"], "properties": { "url": { "type": "string" } } },
+                { "required": ["file_path"], "properties": { "file_path": { "type": "string" } } }
+            ]
+        }),
+    ));
+    req.after_parse();
+
+    let out = CcNativeBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+        .unwrap();
+    let tools = out.payload.tools.as_ref().unwrap();
+    assert_eq!(tools.len(), 3);
+    assert!(
+        tools[0].get("model").is_none(),
+        "non-advisor model stripped"
+    );
+    assert_eq!(tools[1]["type"], "advisor_20260301");
+    assert_eq!(tools[1]["model"], "claude-opus-5-5");
+    assert_eq!(tools[1]["max_uses"], 3);
+    assert!(tools[1].get("input_schema").is_none());
+    assert!(tools[1].get("extra_dirty_key").is_none());
+
+    let fetch_schema = &tools[2]["input_schema"];
+    assert_eq!(fetch_schema["type"], "object");
+    assert!(fetch_schema.get("oneOf").is_none());
+    assert!(fetch_schema.get("allOf").is_none());
+    assert!(fetch_schema.get("anyOf").is_none());
+    assert!(fetch_schema["properties"].get("timeout").is_some());
+    assert!(fetch_schema["properties"].get("url").is_some());
+    assert!(fetch_schema["properties"].get("file_path").is_some());
+
+    let asst_blocks = out.payload.messages[1]["content"].as_array().unwrap();
+    let norm_id = asst_blocks[0]["id"].as_str().unwrap();
+    assert!(gateway_proto::is_valid_anthropic_server_tool_use_id(
+        norm_id
+    ));
+    assert_eq!(asst_blocks[1]["tool_use_id"], norm_id);
+
+    let bad_advisors: Vec<(&str, &str, Value)> = vec![
+        (
+            "router_group_master",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor", "model": "group/master"}),
+        ),
+        (
+            "router_group_dskm",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor", "model": "group/ds-km"}),
+        ),
+        (
+            "missing_model",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor"}),
+        ),
+        (
+            "unversioned_type",
+            "advisor",
+            json!({"type": "advisor", "name": "advisor", "model": "claude-opus-4-6"}),
+        ),
+        (
+            "wrong_name",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "my_advisor", "model": "claude-opus-4-6"}),
+        ),
+        (
+            "zero_max_uses",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-6", "max_uses": 0}),
+        ),
+        (
+            "bad_caching",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-6", "caching": {"type": "persistent"}}),
+        ),
+    ];
+    for (label, srv_ty, spec_val) in bad_advisors {
+        let mut bad_req = NormalizedFlatRequest::default();
+        bad_req.facts.requested_model = "claude-sonnet-5-5".to_owned();
+        bad_req.items.push(FlatItem::user_text(0, "hi"));
+        let mut t = FlatToolDef::function("advisor", None, Value::Null);
+        t.server_tool_type = Some(CompactString::from(srv_ty));
+        t.raw_server_spec = Some(spec_val);
+        bad_req.tools.push(t);
+        bad_req.after_parse();
+        assert!(
+            CcNativeBuilder::new()
+                .fill(&AttemptDraft::from_shared(Arc::new(bad_req)), &ctx)
+                .is_err(),
+            "advisor case `{label}` must be rejected locally"
+        );
+    }
+
+    let mut no_spec_adv = NormalizedFlatRequest::default();
+    no_spec_adv.facts.requested_model = "claude-sonnet-5-5".to_owned();
+    no_spec_adv.items.push(FlatItem::user_text(0, "hi"));
+    let mut adv_no_spec = FlatToolDef::function("advisor", None, Value::Null);
+    adv_no_spec.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    no_spec_adv.tools.push(adv_no_spec);
+    no_spec_adv.after_parse();
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(no_spec_adv)), &ctx)
+            .is_err(),
+        "advisor tool without raw_server_spec/model must be rejected locally"
+    );
+
+    let mut dup_req = NormalizedFlatRequest::default();
+    dup_req.facts.requested_model = "claude-sonnet-5-5".to_owned();
+    dup_req.items.push(FlatItem::user_text(0, "hi"));
+    for _ in 0..2 {
+        let mut t = FlatToolDef::function("advisor", None, Value::Null);
+        t.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+        t.raw_server_spec = Some(json!({
+            "type": "advisor_20260301",
+            "name": "advisor",
+            "model": "claude-opus-4-6"
+        }));
+        dup_req.tools.push(t);
+    }
+    dup_req.after_parse();
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(dup_req)), &ctx)
+            .is_err(),
+        "duplicate advisor tools must be rejected locally"
+    );
+
+    let mut bad_union = NormalizedFlatRequest::default();
+    bad_union.facts.requested_model = "claude-sonnet-5-5".to_owned();
+    bad_union.items.push(FlatItem::user_text(0, "hi"));
+    bad_union.tools.push(FlatToolDef::function(
+        "bad_union_tool",
+        None,
+        json!({
+            "type": "object",
+            "oneOf": [
+                { "type": "string" },
+                { "type": "number" }
+            ]
+        }),
+    ));
+    bad_union.after_parse();
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(bad_union)), &ctx)
+            .is_err(),
+        "root oneOf with non-object branches must be rejected locally"
+    );
 }

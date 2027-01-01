@@ -460,7 +460,6 @@ describe('Google Gemini model row', () => {
     expect(html).toContain('内置')
     expect(html).toContain('&gt;200k')
 
-    // Gemini Helium renders all 5 thinking tiers, gemini-4-helium alias, default medium, and flat pricing
     const heliumHtml = renderToStaticMarkup(
       <ModelRow
         model={{
@@ -835,15 +834,12 @@ describe('Google Gemini model row', () => {
     }
 
     try {
-      // Initial render + effect hydrates draft === savedSnap (!dirty)
       renderPage()
       renderPage()
 
-      // Make dirty on anthropic via batch invert
       modelsHarness.buttonClicks.find((b) => b.label === '反选')?.onClick?.()
       renderPage()
 
-      // 1. Expand model switch confirmation (dirty + another model already open)
       modelsHarness.dialogs[0]?.onOpenChange?.(true)
       renderPage()
       expect(modelsHarness.dialogs[0]?.open).toBe(true)
@@ -868,7 +864,6 @@ describe('Google Gemini model row', () => {
       renderPage()
       expect(modelsHarness.dialogs[1]?.open).toBe(true)
 
-      // 2. Platform switch confirmation cancels back to active tab ref on closing frame, or confirms to new active tab
       activeEl = openaiTabEl
       platformTabs()?.onValueChange?.('openai')
       const openSwitchHtml = renderPage()
@@ -883,7 +878,6 @@ describe('Google Gemini model row', () => {
       expect(platformTabs()?.value).toBe('anthropic')
       modelsHarness.alertOpenAutoFocus?.({ preventDefault: vi.fn() })
 
-      // Cancel once: simulate real closing frame (returnFocusRef becomes undefined) and execute closing onCloseAutoFocus
       anthropicTabEl.focus.mockClear()
       openaiTabEl.focus.mockClear()
       modelsHarness.alertOpenChange?.(false)
@@ -905,7 +899,6 @@ describe('Google Gemini model row', () => {
       expect(platformTabs()?.value).toBe('anthropic')
       expect(activeEl).toBe(anthropicTabEl)
 
-      // Confirm platform switch: open again -> confirm -> closing frame focuses newly selected OpenAI tab
       activeEl = openaiTabEl
       platformTabs()?.onValueChange?.('openai')
       renderPage()
@@ -922,14 +915,12 @@ describe('Google Gemini model row', () => {
       expect(afterConfirmHtml).not.toContain('data-slot="alert-dialog"')
       expect(platformTabs()?.value).toBe('openai')
 
-      // Switch back to anthropic (now clean) and make dirty again for reset / sync checks
       platformTabs()?.onValueChange?.('anthropic')
       renderPage()
       renderPage()
       modelsHarness.buttonClicks.find((b) => b.label === '反选')?.onClick?.()
       renderPage()
 
-      // 3. Reset confirmation & dialog-scoped isLoading lock
       modelsHarness.buttonClicks
         .find((b) => b.label === '恢复默认')
         ?.onClick?.()
@@ -965,7 +956,6 @@ describe('Google Gemini model row', () => {
         ?.onOpenChange(false)
       renderPage()
 
-      // 4. All 3 catalog sync confirm/cancel/isLoading checks
       const syncCases = [
         {
           platform: 'anthropic',
@@ -1049,7 +1039,6 @@ describe('Google Gemini model row', () => {
         renderPage()
       }
 
-      // 5. Route leave blocker opens ConfirmDialog and invokes proceed / reset
       modelsHarness.blockerStatus = 'blocked'
       const pageHtml = renderPage()
       expect(pageHtml).toContain('aria-label="按模型系列筛选"')
@@ -1065,7 +1054,6 @@ describe('Google Gemini model row', () => {
       leaveDialog?.handleConfirm?.()
       expect(modelsHarness.proceedSpy).toHaveBeenCalledTimes(1)
 
-      // 6. Slow platform response (q.isLoading=true) keeps platform TabsList mounted so returnFocusRef never falls back to CopyChip
       modelsHarness.blockerStatus = 'idle'
       client.removeQueries({ queryKey: ['panel', 'model-policy', 'openai'] })
       const loadingPageHtml = renderPage()
@@ -1148,7 +1136,6 @@ describe('Google Gemini model row', () => {
       renderPage()
       renderPage()
 
-      // !dirty: clicking sync triggers direct mutation without opening ConfirmDialog
       const syncMut = modelsHarness.mutations.find((m) =>
         String(m.options.mutationFn).includes('/model-policy/sync-worker')
       )
@@ -1159,7 +1146,6 @@ describe('Google Gemini model row', () => {
       renderPage()
       expect(modelsHarness.confirmDialogs.find((d) => d.open)).toBeUndefined()
 
-      // Edit policy then open and confirm reset dialog
       modelsHarness.buttonClicks.find((b) => b.label === '反选')?.onClick?.()
       renderPage()
       modelsHarness.buttonClicks
@@ -1177,7 +1163,6 @@ describe('Google Gemini model row', () => {
       const resetReqId = resetMut?.mutateSpy.mock.calls[0]?.[0]
       expect(typeof resetReqId).toBe('number')
 
-      // Earlier direct sync finishes first -> must NOT close reset dialog
       syncMut?.options.onSuccess?.(
         { synced: 2 },
         undefined,
@@ -1191,7 +1176,6 @@ describe('Google Gemini model row', () => {
         )?.open
       ).toBe(true)
 
-      // Subsequent reset fails -> dialog remains open and shows error toast
       resetMut?.options.onError?.(
         new Error('恢复默认失败'),
         resetReqId,
@@ -1206,7 +1190,6 @@ describe('Google Gemini model row', () => {
       ).toBe(true)
       expect(modelsHarness.toastError).toHaveBeenCalledWith('恢复默认失败')
 
-      // Matching reset success closes dialog
       resetMut?.options.onSuccess?.({}, resetReqId, undefined, {} as never)
       renderPage()
       expect(modelsHarness.confirmDialogs.find((d) => d.open)).toBeUndefined()
@@ -1302,7 +1285,6 @@ describe('Google Gemini model row', () => {
     }
 
     try {
-      // Case 1: returns focus to active trigger on closing frame
       renderDlg(false)
       activeEl = triggerEl
       focusableList = [triggerEl, siblingEl]
@@ -1314,7 +1296,6 @@ describe('Google Gemini model row', () => {
       expect(preventDefault).toHaveBeenCalled()
       expect(triggerEl.focus).toHaveBeenCalledWith({ preventScroll: true })
 
-      // Case 2: trigger removed from DOM -> falls back to adjacent sibling, then main when siblings gone
       triggerEl.focus.mockClear()
       triggerEl.isConnected = true
       siblingEl.isConnected = true
@@ -1335,7 +1316,6 @@ describe('Google Gemini model row', () => {
       modelsHarness.alertCloseAutoFocus?.({ preventDefault: vi.fn() })
       expect(mainEl.focus).toHaveBeenCalledWith({ preventScroll: true })
 
-      // Case 3: explicit returnFocusRef captured at open still works when closing frame receives undefined
       const explicitRef = {
         current: explicitTabEl as unknown as HTMLElement,
       }
@@ -1346,7 +1326,6 @@ describe('Google Gemini model row', () => {
       modelsHarness.alertCloseAutoFocus?.({ preventDefault: vi.fn() })
       expect(explicitTabEl.focus).toHaveBeenCalledWith({ preventScroll: true })
 
-      // Case 4: while isLoading, button is disabled and Esc/onOpenChange(false) are blocked
       const onOpenChange = vi.fn()
       const loadingHtml = renderDlg(true, undefined, {
         isLoading: true,
@@ -1446,12 +1425,11 @@ describe('Google Gemini model row', () => {
       return html
     }
     try {
-      renderPage() // flush initial hydration effect from query data into draft
+      renderPage()
       const initialHtml = renderPage()
       expect(initialHtml).toContain('Claude Live')
       expect(initialHtml).toContain('Claude Hidden')
 
-      // Switch anthropic -> api
       const switchTo = (value: string) => {
         const tabs = modelsHarness.tabsProps.find(
           (t) =>
@@ -1466,7 +1444,6 @@ describe('Google Gemini model row', () => {
       const apiHtml = renderPage()
       expect(apiHtml).toContain('ds/ds-chat')
 
-      // Enable 只看可用 on API tab
       const onlyLiveBtn = modelsHarness.buttonClicks.find(
         (b) => b.label === '只看可用'
       )
@@ -1476,7 +1453,6 @@ describe('Google Gemini model row', () => {
         /aria-pressed="true"[^>]*>(?:<[^>]+>)*只看可用/
       )
 
-      // Switch back to the SAME platform (anthropic) -> filter must be cleared
       switchTo('anthropic')
       const backHtml = renderPage()
       expect(backHtml).toContain('Claude Live')

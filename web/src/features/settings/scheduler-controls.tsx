@@ -15,7 +15,6 @@ import {
 } from '@/components/ui/tooltip'
 import { settleInt, typingInt } from './int-input'
 
-/** 一排可选的小档位；当前值高亮。 */
 export function ChipGroup<T extends string | number>({
   label,
   value,
@@ -96,7 +95,6 @@ export function FamilyLimitSelect({
   onChange: (value: number | null) => void
   disabled?: boolean
 }) {
-  // 范围大时下拉太长，改成直接填数字。
   if (max > 20) {
     return (
       <DraftIntInput
@@ -134,7 +132,6 @@ export function FamilyLimitSelect({
   )
 }
 
-/** 允许临时清空或输入中间值的整数框，失焦或回车时按 [min, max] 收口。 */
 function DraftIntInput({
   value,
   min,
@@ -189,7 +186,6 @@ function DraftIntInput({
   )
 }
 
-/** 小整数用的步进器：- [n] +，范围外的输入按边界收回。 */
 export function StepperSetting({
   id,
   label,

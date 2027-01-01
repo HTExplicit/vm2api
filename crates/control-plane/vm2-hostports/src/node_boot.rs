@@ -1,17 +1,3 @@
-//! vm2-cluster's [`NodeBootEnv`] (what a node boot reads from the rest of vm2d), built from the
-//! existing pieces:
-//!
-//! * `write_worker_files` — vm2-slot `kernel_config::write_worker_files` with
-//!   `node_boot::node_host_shape()` (`transparent: true`, the routing given);
-//! * `live_wrap_files` — `pushLiveWrap`'s file list (remote-slot-files.mjs:412-447) from
-//!   vm2-kernelops' `WrapFiles` (`describeKernelPayload`, `cliPayloadPath`, `glibc239/`);
-//! * `crag_payload` — [`crag_slot_payload`] (`cragSlotPayload`, slot-image.mjs:56-108) over
-//!   vm2-crag's package env and `verify_crag_v2_tree`;
-//! * `slot_binaries` — `kin-egress` for `slot-bin/` (no `kin-worker`: H-22);
-//! * `subscription_files` — vm2-crag `FsLicense::read_subscription_files`
-//!   (`readCragClusterSubscription`: Docker node slots only);
-//! * `publish_kvm_crag_license` / `project_crag_universal` — vm2-crag + the S6c remote grant.
-
 use crate::BoxFut;
 use serde_json::Value;
 use sha2::Digest;
@@ -25,7 +11,6 @@ use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::to_serde;
 
-/// `cragV2KernelWrapperScript()`.
 pub fn crag_v2_kernel_wrapper_script() -> String {
     "#!/bin/sh\nDIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nexec \"$DIR/crag-v2/crag-v2\" \"$@\"\n"
         .to_owned()
@@ -35,7 +20,6 @@ fn hex_sha(b: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(b))
 }
 
-/// One file of `cragSlotPayload` (`name` relative to the image root).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CragFile {
     pub name: String,
@@ -45,8 +29,6 @@ pub struct CragFile {
     pub sha256: String,
 }
 
-/// `cragSlotPayload(projectRoot, { required })` (amd64, bundled tree): `Ok(None)` = no package
-/// and not required.
 pub fn crag_slot_payload(
     package: &vm2_crag::package::FsPackageTrust,
     required: bool,
@@ -142,7 +124,6 @@ fn crag_slot_payload_for_arch(
     Ok(Some((files, hex::encode(digest.finalize()))))
 }
 
-/// `pushLiveWrap`'s files: `Ok(None)` = kernel missing and not required.
 pub fn live_wrap_files(
     wrap: &vm2_kernelops::wrap::WrapFiles,
     required: bool,
@@ -231,35 +212,27 @@ pub fn live_wrap_files(
     Ok(Some(files))
 }
 
-/// `persistVmRuntime`-style write of `vm.machine` (vm id, machine).
 pub type PersistMachine = Arc<dyn Fn(&str, &Value) + Send + Sync>;
-/// After a credential push: strip a local emailed credential, mirror presence (vm, emailed).
 pub type AfterCredentials = Arc<dyn Fn(&Value, bool) + Send + Sync>;
 
-/// Remote-grant projection of a cluster slot (S6c `ClusterRemoteGrant`).
 pub type RemoteGrantFn = Arc<dyn vm2_panel::p8::wiring::RemoteGrant>;
 
-/// The production [`NodeBootEnv`].
+pub type Ipv6EnabledFn = Arc<dyn Fn() -> BoxFut<'static, bool> + Send + Sync>;
+
 pub struct HostNodeBootEnv {
     pub env: SlotEnv,
     pub project_root: PathBuf,
-    /// `resolveSlotRouting(projectRoot, routing)`.
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub wrap: vm2_kernelops::wrap::WrapFiles,
     pub package: Arc<vm2_crag::package::FsPackageTrust>,
     pub license: Arc<vm2_crag::license::slot::FsLicense>,
-    /// `projectRemoteGrant(vm, code)` for `projectCragUniversalVm` of a node slot.
     pub remote_grant: Option<RemoteGrantFn>,
-    /// Node guest licence publication, shared with admission and resync.
     pub node_kvm: Arc<NodeKvmLicensePublisher>,
-    /// `resolveEgressBin({ cluster: true })` (`kin-proxy` or a custom program).
     pub egress_bin: PathBuf,
     pub pool_config: Option<vm2_slot::jscompat_local::json::JsObject>,
-    pub ipv6: bool,
+    pub ipv6: Ipv6EnabledFn,
     pub allow_tcg: bool,
-    /// Persist `vm.machine` backfilled from a running KVM container.
     pub persist_machine: PersistMachine,
-    /// After a credential push (strip local email, mirror presence).
     pub after_credentials: AfterCredentials,
     pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -310,7 +283,7 @@ impl NodeBootEnv for HostNodeBootEnv {
     fn routing(&self) -> JsValue {
         self.ctx_routing()
     }
-    fn write_worker_files(&self, vm: &JsValue) -> Result<(), String> {
+    fn write_worker_files(&self, vm: &JsValue, ipv6: bool) -> Result<(), String> {
         let root = self.project_root.to_string_lossy().to_string();
         let routing = self.ctx_routing();
         let ctx = vm2_slot::kernel_config::KernelCtx {
@@ -337,7 +310,7 @@ impl NodeBootEnv for HostNodeBootEnv {
             &vm2_slot::kernel_config::WorkerOpts {
                 transparent: Some(true),
                 routing: Some(routing),
-                ipv6_enabled: self.ipv6,
+                ipv6_enabled: ipv6,
                 ..Default::default()
             },
             owner,
@@ -353,8 +326,6 @@ impl NodeBootEnv for HostNodeBootEnv {
         &'a self,
         vm: &'a JsValue,
     ) -> vm2_cluster::ssh::session::BoxFut<'a, Result<(), String>> {
-        // Node `publishKvmCragLicense(projectRoot, vm, { force: true })` for a node KVM slot
-        // (kvm-crag-license.mjs:39, I2c H-4).
         Box::pin(async move {
             self.node_kvm
                 .publish(&to_serde(vm), true)
@@ -376,20 +347,16 @@ impl NodeBootEnv for HostNodeBootEnv {
         let arch = vm2_slot::kernel_config::slot_crag_arch(vm, self.env(), "amd64");
         self.crag_payload_with_custom(required, custom, arch)
     }
-    /// `pushSlotBinaries`' `SLOT_BINARIES` (remote-slot-files.mjs:74) minus `kin-worker` (H-22:
-    /// no node slot runs it). An old `slot-bin/kin-worker` on a node is left as it is: the push
-    /// never deletes, the mount is read-only and nothing executes it.
     fn slot_binaries(&self) -> Vec<(String, Option<Vec<u8>>)> {
         vec![("kin-egress".into(), std::fs::read(&self.egress_bin).ok())]
     }
     fn pool_config(&self) -> Option<vm2_slot::jscompat_local::json::JsObject> {
         self.pool_config.clone()
     }
-    fn ipv6_enabled(&self) -> bool {
-        self.ipv6
+    fn ipv6_enabled(&self) -> vm2_cluster::ssh::session::BoxFut<'_, bool> {
+        (self.ipv6)()
     }
     fn subscription_files(&self, vm: &JsValue) -> Option<SubscriptionFiles> {
-        // `readCragClusterSubscription`: node Docker slots only.
         let v = to_serde(vm);
         if crate::host::node_id(&v).is_none() || vm2_slot::kind::is_kvm_runtime(vm) {
             return None;
@@ -405,7 +372,6 @@ impl NodeBootEnv for HostNodeBootEnv {
     }
     fn project_crag_universal(&self, vm: &JsValue) {
         // `projectCragUniversalVm` (fire and forget: the boot only awaits it in Node to order the
-        // grant before the kernel restart; a failed projection surfaces as a license check).
         let v = to_serde(vm);
         let Ok(Some(code)) = self.license.read_universal_code() else {
             return;
@@ -436,13 +402,8 @@ impl NodeBootEnv for HostNodeBootEnv {
     }
 }
 
-/// `BoxFut` re-export for wiring code that builds the closures.
 pub type Fut<'a, T> = BoxFut<'a, T>;
 
-// ------------------------------------------------------------------- node KVM licence (I2c H-4)
-
-/// `publishing` / `published` of kvm-crag-license.mjs (per slot instance: project, node, id,
-/// container id, start time).
 #[derive(Default)]
 pub struct NodeLicensePublishing {
     inner: std::sync::Mutex<NodeLicenseState>,
@@ -450,20 +411,11 @@ pub struct NodeLicensePublishing {
 
 #[derive(Default)]
 struct NodeLicenseState {
-    /// key → digest of the publication in flight.
     active: std::collections::HashMap<String, String>,
-    /// key → digest last published (bounded at 1024 like Node's `published`).
     published: std::collections::HashMap<String, String>,
     order: std::collections::VecDeque<String>,
 }
 
-/// `publishKvmCragLicense(projectRoot, vm, { force })` for a legacy node slot:
-/// `readKvmCragLicense` → `false` when there
-/// is none; else the guest licence script (`docker/kin-kvm/guest/kin-crag-license`) runs as root in
-/// the guest through `slotExecArgv` on the node's daemon with `JSON.stringify(files)` on stdin
-/// (4 s). A second publication of the same slot instance with other bytes while one is in flight
-/// is refused (`crag_guest_license_changed`); with the same bytes it waits for the first one and
-/// publishes again (Node shares the first one's promise; the guest write is idempotent).
 async fn publish_legacy_node_kvm_license(
     project_root: &Path,
     license: &dyn vm2_crag::kvm::GuestFiles,
@@ -471,11 +423,11 @@ async fn publish_legacy_node_kvm_license(
     state: &NodeLicensePublishing,
     vm: &Value,
     force: bool,
-) -> Result<bool, String> {
+) -> vm2_crag::CragResult<bool> {
     let files = match license.kvm_license(vm) {
         Ok(Some(f)) => f,
         Ok(None) => return Ok(false),
-        Err(e) => return Err(e.code),
+        Err(e) => return Err(e),
     };
     let input = vm2_crag::js::stringify(&files);
     let digest = hex::encode(sha2::Sha256::digest(input.as_bytes()));
@@ -491,12 +443,13 @@ async fn publish_legacy_node_kvm_license(
             .cloned()
             .unwrap_or(Value::Null),
     ]));
-    // `publishing.get(key)`: a different payload in flight is an error; the same one is waited for.
     loop {
         {
             let mut st = state.inner.lock().unwrap_or_else(|p| p.into_inner());
             match st.active.get(&key) {
-                Some(d) if *d != digest => return Err("crag_guest_license_changed".to_owned()),
+                Some(d) if *d != digest => {
+                    return Err(vm2_crag::CragError::new("crag_guest_license_changed", 503));
+                }
                 Some(_) => {}
                 None => {
                     if !force && st.published.get(&key) == Some(&digest) {
@@ -520,12 +473,21 @@ async fn publish_legacy_node_kvm_license(
     let _release = Release(state, key.clone());
     let script =
         std::fs::read_to_string(project_root.join("docker/kin-kvm/guest/kin-crag-license"))
-            .map_err(|_| "crag_guest_license_sync_failed".to_owned())?;
+            .map_err(|_| vm2_crag::CragError::new("crag_guest_license_sync_failed", 503))?;
     let r = guest
-        .guest_python(vm, &script, &[], Some(&input), 4000)
+        .guest_python(vm, &script, &[], Some(&input), 15_000)
         .await;
     if !r.ok {
-        return Err("crag_guest_license_sync_failed".to_owned());
+        let details = format!("\n{}", r.stderr);
+        let retryable = details.contains("guest ssh unavailable")
+            || details.contains("timed out")
+            || (r.code == Some(75)
+                && details
+                    .split('\n')
+                    .any(|l| l.trim() == "CRAG guest setup is not ready"));
+        let mut err = vm2_crag::CragError::new("crag_guest_license_sync_failed", 503);
+        err.retryable = Some(retryable);
+        return Err(err);
     }
     let mut st = state.inner.lock().unwrap_or_else(|p| p.into_inner());
     if st.published.insert(key.clone(), digest).is_none() {
@@ -541,9 +503,6 @@ async fn publish_legacy_node_kvm_license(
     Ok(true)
 }
 
-/// The node KVM publisher of the subscription host (`SlotSubscriptionHost::node_kvm`): admission,
-/// roster and resync publish a node KVM slot's grant into its guest exactly like Node's
-/// `publishKvmCragLicense(projectRoot, vm, { force })` through the guest agent or legacy script.
 pub struct NodeKvmLicensePublisher {
     pub project_root: PathBuf,
     pub projection: Arc<vm2_crag::kvm::KvmProjection>,
@@ -566,7 +525,6 @@ impl NodeKvmLicensePublisher {
             force,
         )
         .await
-        .map_err(|code| vm2_crag::CragError::new(&code, 503))
     }
 }
 
@@ -611,7 +569,6 @@ mod tests {
         let pkg_dir = root.join("share/crag/kernels/v2/amd64");
         crate::materialize::tests::seed_signed_crag_pkg(&pkg_dir);
 
-        // Move the bundled official Claude binary into the local read-only shared store.
         let bundled_claude = pkg_dir.join("claude-code-2.1.321/claude");
         let store_ver_dir = root.join("store/claude/versions/2.1.321");
         fs::create_dir_all(&store_ver_dir).unwrap();
@@ -621,8 +578,6 @@ mod tests {
         symlink("versions/2.1.321/claude", root.join("store/claude/current")).unwrap();
         fs::remove_dir_all(pkg_dir.join("claude-code-2.1.321")).unwrap();
 
-        // Convert manifest.json to officialClaude.bundled = false without altering signatures
-        // (the officialClaude signature covers product/arch/version/path/sha256).
         let manifest_path = pkg_dir.join("manifest.json");
         let mut manifest: Value =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
@@ -644,7 +599,6 @@ mod tests {
             host_arch: "amd64".into(),
             docker_default_platform: String::new(),
             crag_v2_root: String::new(),
-            // Deliberately unset KIN_OS_RUNTIME_MODE so only per-slot custom-OS detection applies.
             os_runtime_mode: String::new(),
             shared_store_dir: String::new(),
         };
@@ -707,7 +661,7 @@ mod tests {
             node_kvm,
             egress_bin: root.join("bin/kin-egress"),
             pool_config: None,
-            ipv6: false,
+            ipv6: Arc::new(|| Box::pin(async { false })),
             allow_tcg: false,
             persist_machine: Arc::new(|_, _| {}),
             after_credentials: Arc::new(|_, _| {}),
@@ -769,7 +723,6 @@ mod tests {
         );
         assert_eq!(global_err.code, "slot_payload_invalid");
 
-        // crag-debian13 KVM slot also succeeds with unbundled store; writable store binary rejects.
         let crag_debian13_kvm = from_serde(&json!({
             "id": "slot-node-d13-kvm",
             "node_id": "node-1",
@@ -792,6 +745,109 @@ mod tests {
         assert_eq!(writable_err.code, "slot_payload_invalid");
         fs::set_permissions(&store_bin, fs::Permissions::from_mode(0o555)).unwrap();
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn legacy_node_kvm_license_publish_marks_guest_boot_errors_retryable() {
+        struct BootingGuest {
+            code: Option<i32>,
+            stderr: String,
+        }
+        impl vm2_crag::kvm::GuestTransport for BootingGuest {
+            fn running<'a>(
+                &'a self,
+                _: &'a Value,
+            ) -> vm2_crag::subscription::BoxFut<'a, vm2_crag::kvm::ExecResult> {
+                Box::pin(async {
+                    vm2_crag::kvm::ExecResult {
+                        ok: true,
+                        code: Some(0),
+                        stdout: "true".into(),
+                        stderr: String::new(),
+                    }
+                })
+            }
+            fn guest_python<'a>(
+                &'a self,
+                _: &'a Value,
+                _: &'a str,
+                _: &'a [String],
+                _: Option<&'a str>,
+                _: u64,
+            ) -> vm2_crag::subscription::BoxFut<'a, vm2_crag::kvm::ExecResult> {
+                let (code, stderr) = (self.code, self.stderr.clone());
+                Box::pin(async move {
+                    vm2_crag::kvm::ExecResult {
+                        ok: false,
+                        code,
+                        stdout: String::new(),
+                        stderr,
+                    }
+                })
+            }
+            fn agent<'a>(
+                &'a self,
+                _: &'a Value,
+                _: &'a str,
+                _: Value,
+            ) -> vm2_crag::subscription::BoxFut<'a, vm2_crag::kvm::AgentResult> {
+                Box::pin(async { vm2_crag::kvm::AgentResult::default() })
+            }
+        }
+        struct FixedFiles;
+        impl vm2_crag::kvm::GuestFiles for FixedFiles {
+            fn subscription_files(&self, _: &Value) -> vm2_crag::CragResult<Option<Value>> {
+                Ok(None)
+            }
+            fn kvm_license(&self, _: &Value) -> vm2_crag::CragResult<Option<Value>> {
+                Ok(Some(json!({ "permit": "CRAGU1.test" })))
+            }
+        }
+
+        let root = temp_root("legacy-node-kvm-retry");
+        fs::create_dir_all(root.join("docker/kin-kvm/guest")).unwrap();
+        fs::write(
+            root.join("docker/kin-kvm/guest/kin-crag-license"),
+            "print('ok')\n",
+        )
+        .unwrap();
+        let vm = json!({ "id": "vm-n1-kvm", "node_id": "node-1", "runtime": { "type": "kvm" } });
+
+        for (code, stderr, expect_retryable) in [
+            (Some(255), "guest ssh unavailable: connection refused", true),
+            (Some(75), "CRAG guest setup is not ready\n", true),
+            (Some(1), "permission denied on license file", false),
+        ] {
+            let guest: Arc<dyn vm2_crag::kvm::GuestTransport> = Arc::new(BootingGuest {
+                code,
+                stderr: stderr.to_string(),
+            });
+            let files: Arc<dyn vm2_crag::kvm::GuestFiles> = Arc::new(FixedFiles);
+            let projection = Arc::new(KvmProjection::new(
+                &root,
+                guest.clone(),
+                files.clone(),
+                GuestScripts {
+                    subscription: String::new(),
+                    license: String::new(),
+                },
+            ));
+            let pubber = NodeKvmLicensePublisher {
+                project_root: root.clone(),
+                projection,
+                license: files,
+                guest,
+                state: Arc::new(NodeLicensePublishing::default()),
+            };
+            let err = pubber.publish(&vm, true).await.unwrap_err();
+            assert_eq!(err.code, "crag_guest_license_sync_failed");
+            assert_eq!(
+                err.retryable,
+                Some(expect_retryable),
+                "stderr={stderr:?} should have retryable={expect_retryable}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

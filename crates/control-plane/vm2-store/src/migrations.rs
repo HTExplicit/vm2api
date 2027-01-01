@@ -46,7 +46,6 @@ const TRANSIENT_PG_CODES: &[&str] = &[
 
 include!("embedded_migrations.rs");
 
-/// One migration (file name, version prefix, SQL text).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MigrationFile {
     pub version: String,
@@ -54,17 +53,13 @@ pub struct MigrationFile {
     pub sql: String,
 }
 
-/// Where migrations come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MigrationSource {
-    /// The files compiled into the binary (default).
     Embedded,
-    /// A directory on disk (e.g. the Node tree), read like `listPgMigrationFiles`.
     Dir(PathBuf),
 }
 
 impl MigrationSource {
-    /// `VM2_STORE_MIGRATIONS_DIR` overrides the embedded set.
     pub fn from_env() -> Self {
         match std::env::var("VM2_STORE_MIGRATIONS_DIR") {
             Ok(dir) if !dir.is_empty() => MigrationSource::Dir(PathBuf::from(dir)),
@@ -73,24 +68,20 @@ impl MigrationSource {
     }
 }
 
-/// `lockScope` of `applyPgMigrations`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LockScope {
-    /// One lock for the whole database (production; shared with Node).
     #[default]
     Global,
-    /// One lock per schema, indexes built without `CONCURRENTLY` (fresh private schemas only).
+    /// Per-schema lock; builds indexes without `CONCURRENTLY` (fresh private schemas only).
     Schema,
 }
 
-/// `/^\d+.*\.sql$/`.
 fn is_migration_name(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_digit())
         && name.ends_with(".sql")
         && !name.contains('\n')
 }
 
-/// Order like `Array.prototype.sort` and reject duplicate version prefixes.
 fn order_and_check(mut items: Vec<(String, String)>, origin: &str) -> Result<Vec<MigrationFile>> {
     items.sort_by(|a, b| cmp_utf16(&a.0, &b.0));
     let mut seen: HashMap<String, String> = HashMap::new();
@@ -108,7 +99,6 @@ fn order_and_check(mut items: Vec<(String, String)>, origin: &str) -> Result<Vec
     Ok(out)
 }
 
-/// `listPgMigrationFiles` + file contents for a directory.
 pub fn list_migration_files(dir: &Path) -> Result<Vec<MigrationFile>> {
     if !dir.exists() {
         return Ok(Vec::new());
@@ -125,7 +115,6 @@ pub fn list_migration_files(dir: &Path) -> Result<Vec<MigrationFile>> {
     order_and_check(items, &dir.display().to_string())
 }
 
-/// The embedded migrations in execution order.
 pub fn embedded_migrations() -> Result<Vec<MigrationFile>> {
     order_and_check(
         EMBEDDED_MIGRATIONS
@@ -137,7 +126,6 @@ pub fn embedded_migrations() -> Result<Vec<MigrationFile>> {
     )
 }
 
-/// Every registered `(version, file, sha256)` must be in `files` with exactly that LF checksum.
 pub fn check_known_checksums(files: &[MigrationFile]) -> Result<()> {
     for (version, name, expected) in KNOWN_PG_MIGRATION_CHECKSUMS {
         let Some(file) = files
@@ -158,7 +146,6 @@ pub fn check_known_checksums(files: &[MigrationFile]) -> Result<()> {
     Ok(())
 }
 
-/// Load the migration set and enforce [`KNOWN_PG_MIGRATION_CHECKSUMS`].
 pub fn load_migrations(source: &MigrationSource) -> Result<Vec<MigrationFile>> {
     let files = match source {
         MigrationSource::Embedded => embedded_migrations()?,
@@ -168,7 +155,6 @@ pub fn load_migrations(source: &MigrationSource) -> Result<Vec<MigrationFile>> {
     Ok(files)
 }
 
-/// Target of a `CREATE INDEX CONCURRENTLY` statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexTarget {
     pub schema: Option<String>,
@@ -215,7 +201,6 @@ fn concurrently_keyword_re() -> &'static Regex {
     })
 }
 
-/// `parseConcurrentCreateIndex`.
 pub fn parse_concurrent_create_index(stmt: &str) -> Option<IndexTarget> {
     let caps = concurrent_index_re().captures(strip_leading_sql_comments(stmt))?;
     let schema = caps
@@ -229,8 +214,7 @@ pub fn parse_concurrent_create_index(stmt: &str) -> Option<IndexTarget> {
     Some(IndexTarget { schema, name })
 }
 
-/// `withoutConcurrently(stmt)`: the same CREATE INDEX built plainly; the keyword is removed from
-/// the statement itself, after its leading comments (a comment may say CONCURRENTLY too).
+/// Strips `CONCURRENTLY` only after leading SQL comments (comments may mention the word).
 pub fn without_concurrently(stmt: &str) -> String {
     concurrently_keyword_re()
         .replace(strip_leading_sql_comments(stmt), "$1")
@@ -241,14 +225,12 @@ fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-/// Options for [`apply_migrations`] (defaults = Node defaults).
 #[derive(Clone, Debug)]
 pub struct MigrateOptions {
     pub source: MigrationSource,
     pub lock_scope: LockScope,
     pub max_connect_attempts: u32,
     pub base_delay_ms: u64,
-    /// `VM2API_PG_MIGRATION_LOCK_TIMEOUT_MS` (0 disables `lock_timeout`).
     pub lock_timeout_ms: i64,
     pub max_lock_retries: u32,
     pub lock_retry_delay_ms: u64,
@@ -268,7 +250,6 @@ impl Default for MigrateOptions {
     }
 }
 
-/// `isTransientConnectError`.
 fn is_transient_connect_error(e: &StoreError) -> bool {
     if let Some(code) = e.sqlstate() {
         if TRANSIENT_PG_CODES.contains(&code) {
@@ -291,7 +272,6 @@ fn is_transient_connect_error(e: &StoreError) -> bool {
         || matches!(e, StoreError::Db(err) if err.as_db_error().is_none())
 }
 
-/// `connectWithRetry`: one direct session, retried with backoff while PostgreSQL is starting.
 async fn connect_with_retry(
     config: &StoreConfig,
     opts: &MigrateOptions,
@@ -319,7 +299,6 @@ async fn connect_with_retry(
     }
 }
 
-/// `lockKeyFor(client, lockScope)`.
 async fn lock_key_for(client: &tokio_postgres::Client, scope: LockScope) -> Result<String> {
     if scope != LockScope::Schema {
         return Ok(MIGRATION_LOCK_KEY.to_string());
@@ -334,7 +313,6 @@ async fn lock_key_for(client: &tokio_postgres::Client, scope: LockScope) -> Resu
     ))
 }
 
-/// `acquireAdvisoryLock`: `pg_try_advisory_lock` polled every 250 ms for 30 s.
 async fn acquire_advisory_lock(client: &tokio_postgres::Client, key: &str) -> Result<()> {
     let deadline = Instant::now() + ADVISORY_LOCK_WAIT;
     loop {
@@ -412,8 +390,6 @@ fn backoff(opts: &MigrateOptions, attempt: u32) -> Duration {
     )
 }
 
-/// `applyPgMigrations`: apply every pending migration in name order; returns the file names
-/// applied.
 pub async fn apply_migrations(config: &StoreConfig, opts: &MigrateOptions) -> Result<Vec<String>> {
     apply_migrations_with_clock(config, opts, &SystemClock).await
 }
@@ -432,7 +408,6 @@ pub async fn apply_migrations_with_clock(
     result
 }
 
-/// Stored `version → checksum` (`''` for NULL).
 async fn read_ledger(client: &tokio_postgres::Client) -> Result<HashMap<String, String>> {
     let rows = client
         .query("SELECT version, checksum FROM schema_migrations", &[])
@@ -466,7 +441,7 @@ async fn run_locked(
             "CREATE TABLE IF NOT EXISTS schema_migrations (\n        version TEXT PRIMARY KEY,\n        name TEXT,\n        checksum TEXT,\n        applied_at TEXT\n      )",
         )
         .await?;
-    // An ordinary numbered migration runs too late: the old version is already in the map.
+    // Must run before numbered migrations because the old version is already in the ledger map.
     if files
         .iter()
         .any(|f| f.name == "064_proxies_retired_for.sql")

@@ -48,6 +48,7 @@
    "tools/bench/perf/replay-window/",
    "tools/test/probe-anthropic-thinking-signatures.mjs",
    "tools/test/run-isolated-tests.mjs",
+   "scripts/test-warm-reload.py",
    "tools/dev/rust-cache-gc.sh",
    "tools/spec/sync-agy-acp-spec.mjs",
    "tools/spec/sync-claude-code-spec.mjs",
@@ -216,6 +217,7 @@
     "groups",
     "image_billing_holds",
     "request_quota_holds",
+    "request_quota_reconciliation",
     "users"
    ],
    "rust_crates": [
@@ -284,7 +286,8 @@
     "codex_slot_runtime",
     "slot_browser_profiles",
     "credential_lifecycle_events",
-    "credential_lifecycles"
+    "credential_lifecycles",
+    "credential_window_summaries"
    ],
    "rust_crates": [
     "vm2-oauth"

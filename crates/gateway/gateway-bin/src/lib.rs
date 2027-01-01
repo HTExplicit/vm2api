@@ -20,6 +20,7 @@ pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
 pub mod scheduler_runtime;
+pub mod shutdown;
 pub mod telemetry;
 pub mod wiring;
 
@@ -45,13 +46,12 @@ mod tests {
     use bytes::Bytes;
     use compact_str::CompactString;
     use futures_util::stream;
-    use gateway_store::ApiKeyAuthRecord;
+    use gateway_store::{ApiKeyAuthRecord, AuthStore, BillingDelta};
     use http_body_util::BodyExt;
     use hyper_util::rt::TokioIo;
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use serde_json::{Value, json};
 
-    /// contracts/scheduler-ipc.json lists the internal endpoints served on the TCP port.
     #[test]
     fn gateway_internal_endpoints_match_the_ipc_manifest() {
         use std::collections::BTreeSet;
@@ -148,7 +148,6 @@ mod tests {
         let state = GatewayHttpState::new(Arc::clone(&handover), None);
         let app = build_gateway_router(state);
 
-        // 1. /healthz leader + HEAD
         let resp = app
             .clone()
             .oneshot(
@@ -165,7 +164,6 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert!(body.get("role").is_none());
 
-        // 2. Telemetry path short-circuit (including CC 2.1.337+ v2 event_logging batch)
         let resp = app
             .clone()
             .oneshot(
@@ -199,7 +197,6 @@ mod tests {
                 .unwrap();
         assert_eq!(body_v2, json!({}));
 
-        // 3. A panel route no Rust handler answers is a 404
         let resp = app
             .clone()
             .oneshot(
@@ -215,7 +212,6 @@ mod tests {
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["error"]["code"], "not_found");
 
-        // 5. Standby mode returns role=standby on /healthz and 429/503 on traffic
         handover.set_role(GatewayRole::Standby);
         let resp = app
             .clone()
@@ -256,12 +252,10 @@ mod tests {
             ..Default::default()
         };
 
-        // Allowed header override is accepted
         let mut h_ok = HeaderMap::new();
         h_ok.insert("x-vm2api-pool", HeaderValue::from_static("pool_b"));
         assert_eq!(resolve_origin_pool_id(&h_ok, &bound_key).as_str(), "pool_b");
 
-        // Spoofed/unauthorized pool header is rejected in favor of key's bound default pool
         let mut h_spoof = HeaderMap::new();
         h_spoof.insert("x-vm2api-pool", HeaderValue::from_static("pool_evil"));
         assert_eq!(
@@ -269,7 +263,6 @@ mod tests {
             "pool_a"
         );
 
-        // Unbound managed key MUST ignore spoofed `x-vm2api-pool` and fall back to `__virtual_claude__`
         let unbound_managed = ApiKeyAuthRecord {
             id: CompactString::const_new("ak_unbound"),
             role: CompactString::const_new("admin"),
@@ -280,7 +273,6 @@ mod tests {
             "__virtual_claude__"
         );
 
-        // Master session adopts header or falls back to `__virtual_claude__`
         let master_key = ApiKeyAuthRecord {
             id: CompactString::const_new("__master__"),
             role: CompactString::const_new("master"),
@@ -343,7 +335,6 @@ mod tests {
             .with_internal_stats("tok_stats_secret", collector);
         let app = build_gateway_router(state);
 
-        // Missing token -> 401
         let unauth = app
             .clone()
             .oneshot(
@@ -356,7 +347,6 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Wrong token -> 401
         let wrong = app
             .clone()
             .oneshot(
@@ -370,7 +360,6 @@ mod tests {
             .unwrap();
         assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
 
-        // Valid token with active inflight stream and Standby role -> 200
         let _inflight_guard = handover.track_request();
         handover.set_role(GatewayRole::Standby);
         let resp = app
@@ -397,6 +386,8 @@ mod tests {
         assert_eq!(body["redis_connected"], false);
         assert_eq!(body["log_queue_depth"], 0);
         assert_eq!(body["billing_pending"], 0);
+        assert_eq!(body["billing_uncharged_requests"], 0);
+        assert_eq!(body["billing_staged_bills"], 0);
     }
 
     #[tokio::test]
@@ -449,6 +440,14 @@ mod tests {
         runtime
             .stop_background_jobs_graceful(Duration::from_secs(2))
             .await;
+        assert!(runtime.store.auth.stage_billing_overlay(&BillingDelta {
+            api_key_id: CompactString::const_new("stats"),
+            requests: 1,
+            ..BillingDelta::default()
+        }));
+        let snap = collector.snapshot();
+        assert_eq!(snap.billing_uncharged_requests, 0);
+        assert_eq!(snap.billing_staged_bills, 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -520,10 +519,8 @@ mod tests {
         let override_path = data_dir.join("claude-code-spec.override.json");
         let crag_sock = tmp.join("crag-slot.sock");
 
-        // Start mock CRAG UDS listener enforcing `x-kin-internal-token` on `POST /internal/v1/spec/reload`.
         let crag_listener = UnixListener::bind(&crag_sock).unwrap();
         let crag_seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-        // 0 = normal load from path, 1 = mismatch hash/rev, 2 = empty hash/rev
         let mock_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let srv_seen = Arc::clone(&crag_seen);
         let srv_mode = Arc::clone(&mock_mode);
@@ -606,7 +603,6 @@ mod tests {
             }
         });
 
-        // Write override spec file with custom revision
         let mut raw_spec: Value = serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
         raw_spec["spec_revision"] = json!("2026-12-06.77");
         std::fs::write(
@@ -649,7 +645,6 @@ mod tests {
             .with_spec_reload(token.clone(), coord);
         let app = build_gateway_router(http_state);
 
-        // 1. Unauthorized POST -> 401
         let unauth = app
             .clone()
             .oneshot(
@@ -663,7 +658,6 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // 2. GET -> 405
         let wrong_method = app
             .clone()
             .oneshot(
@@ -678,7 +672,6 @@ mod tests {
             .unwrap();
         assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-        // 3. Invalid path traversal -> 400
         let bad_body = app
             .clone()
             .oneshot(
@@ -694,7 +687,6 @@ mod tests {
             .unwrap();
         assert_eq!(bad_body.status(), StatusCode::BAD_REQUEST);
 
-        // 4. Valid HTTP POST /internal/v1/spec/reload -> 200 + CRAG UDS fanout with internal token!
         raw_spec["spec_revision"] = json!("2026-12-06.88");
         std::fs::write(
             &override_path,
@@ -729,7 +721,6 @@ mod tests {
         assert_eq!(ok_json["crag_slots"]["reloaded"], 1);
         assert_eq!(registry.spec().spec_revision, "2026-12-06.88");
 
-        // 5. A second reload picks up the new override file.
         raw_spec["spec_revision"] = json!("2026-12-06.99");
         std::fs::write(
             &override_path,
@@ -758,7 +749,6 @@ mod tests {
         assert_eq!(second_json["spec_revision"], "2026-12-06.99");
         assert_eq!(second_json["crag_slots"]["reloaded"], 1);
 
-        // 6. Slot revision/sha256 mismatch AND empty revision/sha256 MUST fail closed (`ok: false, reloaded: false`)!
         for bad_mode in [1u8, 2u8] {
             mock_mode.store(bad_mode, std::sync::atomic::Ordering::SeqCst);
             let mismatch_resp = app
@@ -797,8 +787,6 @@ mod tests {
         }
         mock_mode.store(0, std::sync::atomic::Ordering::SeqCst);
 
-        // 7. Explicit missing override path MUST fail closed (`ok: false, reloaded: false`)
-        //    and keep active spec intact (`2026-12-06.99`).
         let missing_path = tmp.join("missing-spec.json");
         let missing_resp = app
             .clone()
@@ -847,7 +835,6 @@ mod tests {
         assert_eq!(parse_max_body_env(Some("0")), 128 * MIB);
         assert_eq!(parse_max_body_env(Some("104857600")), 104_857_600);
 
-        // Absent/invalid falls back to 32 MiB (matches Node `DEFAULT_MAX_REQUEST_BYTES`).
         assert_eq!(
             resolve_inbound_body_limit_bytes(&json!({}), 128 * MIB),
             32 * MIB
@@ -897,7 +884,6 @@ mod tests {
             ),
             128 * MIB
         );
-        // Process ceiling (`KIN_MAX_BODY`) caps larger panel values.
         assert_eq!(
             resolve_inbound_body_limit_bytes(
                 &json!({ "failover": { "max_request_mib": 96 } }),
@@ -907,8 +893,6 @@ mod tests {
         );
     }
 
-    /// Stands in for an extension that hands requests to another node: the source of
-    /// `FallbackToNode`.
     struct DelegateToNode(Arc<std::sync::atomic::AtomicBool>);
 
     impl gateway_store::KeyScopeOverlay for DelegateToNode {
@@ -1065,7 +1049,6 @@ mod tests {
         let app = build_gateway_router(GatewayHttpState::new(handover, Some(dp)));
         let delegate = install_delegation(&runtime);
 
-        // 1. Repeated read-only & count_tokens calls must consume 0 RPM on an `rpm=1` key.
         for _ in 0..2 {
             let r_models = app
                 .clone()
@@ -1125,7 +1108,6 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // No VMs here, so the status may vary; either way 0 RPM burned.
             assert_ne!(r_gem_ct.status(), StatusCode::TOO_MANY_REQUESTS);
 
             let r_ct_default = app
@@ -1143,7 +1125,6 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // `count_tokens` defaults to enabled and local-only; with no VMs it returns 200 and burns 0 RPM.
             assert_eq!(r_ct_default.status(), StatusCode::OK);
             let ct_json: Value = serde_json::from_slice(
                 &r_ct_default.into_body().collect().await.unwrap().to_bytes(),
@@ -1154,8 +1135,6 @@ mod tests {
         let now_ms = crate::proxy::current_time_ms();
         assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
 
-        // 2a. `group_type=gemini` calling an OpenAI model (`gpt-4o`) on `/v1/chat/completions`
-        //     must be rejected with `403 key_group_mismatch` (never misclassified as Gemini).
         let r_gem_mismatch = app
             .clone()
             .oneshot(
@@ -1183,7 +1162,6 @@ mod tests {
         .unwrap();
         assert_eq!(mm_json["error"]["code"], "key_group_mismatch");
 
-        // 2b. Unified HTTP `FallbackToNode` must roll back RPM before answering 404.
         delegate.store(true, Ordering::SeqCst);
         let r_fb = app
             .clone()
@@ -1208,9 +1186,6 @@ mod tests {
         let now_ms = crate::proxy::current_time_ms();
         assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
 
-        // 3. Once the `rpm=1` slot is actually consumed, read-only & count_tokens routes enforce
-        //    `429 api_key_rate_limit` + `Retry-After` (matching Node `canAcceptAsync`).
-        // RPM counts per wall-clock minute: keep the slot and the reads below in one of them.
         let left_ms = 60_000 - crate::proxy::current_time_ms() % 60_000;
         if left_ms < 15_000 {
             tokio::time::sleep(Duration::from_millis(left_ms + 100)).await;
@@ -1393,7 +1368,6 @@ mod tests {
             Some(dp.clone()),
         ));
 
-        // 1. Missing `x-request-id` on Anthropic 401 -> canonical lowercase UUID v4 in header & `error.request_id`.
         let r_unauth = app
             .clone()
             .oneshot(
@@ -1425,7 +1399,6 @@ mod tests {
         assert_eq!(unauth_json["error"]["request_id"], hdr_id);
         assert!(unauth_json.get("request_id").is_none());
 
-        // 2. Inbound `x-request-id` with surrounding whitespace -> trimmed & echoed on 2xx AND 403 `claude_code_only`.
         let r_models = app
             .clone()
             .oneshot(
@@ -1477,7 +1450,6 @@ mod tests {
                 .unwrap();
         assert_eq!(sched_json["error"]["request_id"], "req-sched-503");
 
-        // 3. Oversized inbound `x-request-id` (> 128 bytes) -> replaced by canonical UUID v4 (matching Node `newRequestId`).
         let oversized = "x".repeat(129);
         let r_over = app
             .clone()
@@ -1508,8 +1480,6 @@ mod tests {
                 .unwrap();
         assert_eq!(over_json["error"]["request_id"], over_hdr);
 
-        // 4. Gemini wire protocol (`/v1beta/models/...:generateContent`) echoes `x-request-id` header
-        //    without mutating Google's strict `{"error":{"code","message","status"}}` schema.
         let r_gem = app
             .clone()
             .oneshot(
@@ -1538,9 +1508,9 @@ mod tests {
         assert_eq!(gem_json["error"]["status"], "UNAUTHENTICATED");
         assert!(gem_json["error"].get("request_id").is_none());
 
-        // 5. Every Rust-owned entry point (not just `/v1/messages`) stamps one id on header and error body.
         for (method, uri, body) in [
             (Method::GET, "/v1/me/quota", ""),
+            (Method::GET, "/api/usage/token", ""),
             (Method::GET, "/v1/me/usage", ""),
             (Method::GET, "/v1/usage?platform=claude", ""),
             (Method::POST, "/v1/alpha/search", r#"{"query":"x"}"#),
@@ -1578,8 +1548,6 @@ mod tests {
             assert_eq!(json["error"]["request_id"], "rid-entry-point", "{uri}");
         }
 
-        // 6. The fallback 404 stays unstamped: Rust adds neither an `x-request-id` header nor an
-        //    `error.request_id` to it.
         install_delegation(&runtime).store(true, Ordering::SeqCst);
         let resp = app
             .clone()
@@ -1629,11 +1597,9 @@ mod tests {
         };
 
         assert_eq!(with(b"  req-1  "), "req-1");
-        // Node keeps ids up to and including 128 characters and replaces longer ones.
         let at_limit = "a".repeat(128);
         assert_eq!(with(at_limit.as_bytes()), at_limit.as_str());
         assert!(is_fresh_uuid(&with("a".repeat(129).as_bytes())));
-        // Empty / whitespace-only / non-ASCII values and a missing header all fall back to a UUID v4.
         assert!(is_fresh_uuid(&with(b"   ")));
         assert!(is_fresh_uuid(&with("请求".as_bytes())));
         assert!(is_fresh_uuid(&resolve_request_id(&HeaderMap::new())));
@@ -1651,7 +1617,6 @@ mod tests {
         use std::pin::Pin;
         use std::task::{Context, Poll};
 
-        /// Reports an exact size but fails on first read.
         struct FailingBody;
         impl hyper::body::Body for FailingBody {
             type Data = Bytes;
@@ -1691,7 +1656,6 @@ mod tests {
         }
         let proto = Some(WireProtocol::OpenAiChat);
 
-        // Small sized JSON error: header + `error.request_id`, `Content-Length` follows the rewrite.
         let r = stamp_dataplane_response(
             sized(500, &json!({ "error": { "message": "boom" } })),
             proto,
@@ -1705,7 +1669,6 @@ mod tests {
         let v: Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v["error"]["request_id"], "rid-1");
 
-        // An existing `error.request_id` is never overwritten.
         let r = stamp_dataplane_response(
             sized(500, &json!({ "error": { "request_id": "kept" } })),
             proto,
@@ -1714,7 +1677,6 @@ mod tests {
         .await;
         assert_eq!(body_json(r).await["error"]["request_id"], "kept");
 
-        // Success, Gemini and encoded bodies get the header only.
         let ok = json!({ "error": { "message": "not really an error" } });
         let r = stamp_dataplane_response(sized(200, &ok), proto, "rid-3").await;
         assert_eq!(rid(&r), Some("rid-3"));
@@ -1730,7 +1692,6 @@ mod tests {
         assert_eq!(rid(&r), Some("rid-5"));
         assert_eq!(body_json(r).await, ok);
 
-        // Bodies over 64 KiB or of unknown size are passed through unread, byte for byte.
         let big = json!({ "error": { "message": "x".repeat(70_000) } });
         let big_bytes = serde_json::to_vec(&big).unwrap();
         let r = stamp_dataplane_response(sized(500, &big), proto, "rid-6").await;
@@ -1749,14 +1710,12 @@ mod tests {
             json!({ "error": { "message": "streamed" } })
         );
 
-        // A response that already carries its own `x-request-id` keeps it.
         let mut own = sized(500, &ok);
         own.headers_mut()
             .insert("x-request-id", HeaderValue::from_static("already-set"));
         let r = stamp_dataplane_response(own, proto, "rid-13").await;
         assert_eq!(rid(&r), Some("already-set"));
 
-        // The 64 KiB limit is inclusive: exactly 65_536 bytes is stamped, one more byte is not.
         let padded = |total: usize| {
             let base = serde_json::to_vec(&json!({ "error": { "message": "" } })).unwrap();
             let pad = "x".repeat(total - base.len());
@@ -1772,7 +1731,6 @@ mod tests {
         assert_eq!(rid(&r), Some("rid-11"));
         assert!(body_json(r).await["error"].get("request_id").is_none());
 
-        // Only `application/json` bodies are rewritten, even if the text happens to parse as JSON.
         let mut text = sized(500, &ok);
         text.headers_mut().insert(
             "content-type",
@@ -1782,7 +1740,6 @@ mod tests {
         assert_eq!(rid(&r), Some("rid-12"));
         assert_eq!(body_json(r).await, ok);
 
-        // A body that cannot be read must not keep a `Content-Length` it no longer matches.
         let r = stamp_dataplane_response(
             json_resp(502, Body::new(FailingBody), Some(16)),
             proto,
@@ -1793,7 +1750,6 @@ mod tests {
         assert_eq!(rid(&r), Some("rid-8"));
         assert!(r.headers().get("content-length").is_none());
 
-        // Fallback answers are left untouched.
         let r = stamp_dataplane_response(mark_unstamped(sized(500, &ok)), proto, "rid-9").await;
         assert_eq!(rid(&r), None);
         assert_eq!(body_json(r).await, ok);

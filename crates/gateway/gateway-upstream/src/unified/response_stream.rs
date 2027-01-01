@@ -4,13 +4,14 @@ use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, AttemptDraft, AttemptIdMap, BTreeMap, BTreeSet,
     Bytes, BytesMut, CanonicalStreamError, CcIdentity, ClientCancelDropState, ClientOutputLimiter,
     ClientStreamEncoder, CodexBodyStream, CollectedFlatResponse, CompactString,
-    DebugResponseCapture, DecodeError, ExtraBillingUsage, FlatResultCollector, FlatStopReason,
-    FlatStreamEvent, FlatUsage, Instant, PersonaHideConfig, PersonaResponseMaskConfig,
-    PersonaTextStreamMasker, RawSseGateInput, ResolvedRequestLog, SlotContext,
-    SseCollectionDeadline, SseMode, SseProcessorConfig, SseRedactionRestorer, SseStreamProcessor,
-    SseTransformOptions, SseTransformPlan, TargetChannel, UpstreamStreamError, Utf8SseFrameDecoder,
-    Value, WireProtocol, apply_persona_hide_to_flat_usage, evaluate_raw_sse_fast_path_parity,
-    flat_stop_reason_to_log, is_context_length_exceeded_message, mpsc,
+    DebugResponseCapture, DecodeError, Duration, ExtraBillingUsage, FlatResultCollector,
+    FlatStopReason, FlatStreamEvent, FlatUsage, Instant, PersonaHideConfig,
+    PersonaResponseMaskConfig, PersonaTextStreamMasker, RawSseGateInput, ResolvedRequestLog,
+    SlotContext, SseCollectionDeadline, SseMode, SseProcessorConfig, SseRedactionRestorer,
+    SseStreamProcessor, SseTransformOptions, SseTransformPlan, TargetChannel, UpstreamStreamError,
+    Utf8SseFrameDecoder, Value, WireProtocol, apply_persona_hide_to_flat_usage,
+    evaluate_raw_sse_fast_path_parity, flat_stop_reason_to_log, is_context_length_exceeded_message,
+    mpsc,
 };
 
 use crate::anthropic_rate_limits::AnthropicResponseHeadersTap;
@@ -113,9 +114,13 @@ impl UnifiedRawStream {
         ))
     }
 
-    pub(super) async fn abort_gemini_turn_for_failover(&mut self) {
+    pub(super) async fn abort_gemini_turn_for_failover(
+        &mut self,
+    ) -> Option<crate::gemini_turn::TurnAbortOutcome> {
         if let Self::Gemini(body) = self {
-            body.abort_for_failover().await;
+            body.abort_for_failover().await
+        } else {
+            None
         }
     }
 }
@@ -496,6 +501,8 @@ pub(super) async fn encode_stream_events(
     mut defer_stop: Option<&mut Option<FlatStreamEvent>>,
 ) -> BytesMut {
     let mut out_bytes = BytesMut::new();
+    let mut masked = Vec::new();
+    let mut filtered = Vec::new();
 
     for mut event in raw_events {
         if limiter
@@ -511,26 +518,24 @@ pub(super) async fn encode_stream_events(
         };
         let mut pre_flushed = Vec::new();
         restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
-        let mut masked = Vec::new();
         for flushed in pre_flushed {
             mask_state.process_event(flushed, &mut masked);
         }
         mask_state.process_event(event, &mut masked);
         let ready = if let Some(lim) = limiter.as_mut() {
-            let mut filtered = Vec::new();
-            for ev in masked {
+            for ev in masked.drain(..) {
                 lim.push_event(ev, &mut filtered);
             }
             // 限额可能截掉待译原文的一部分，不能把完整译文补回去。
             if lim.is_triggered() && matches!(display, Some(ReplyDisplay::Suffix { .. })) {
                 display = None;
             }
-            filtered
+            &mut filtered
         } else {
-            masked
+            &mut masked
         };
         // 先排出上一块尚未发完的英文，再发译文，最后才允许新块或 Stop 关闭它。
-        for ev in ready {
+        for ev in ready.drain(..) {
             if let Some(stream) = reply_stream.as_deref_mut() {
                 if let Some(extra) = display.take_if(|extra| !extra.follows(&ev)) {
                     encode_display(
@@ -769,6 +774,20 @@ pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
     matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.has_started_output())
 }
 
+// Responses failures may carry usage without any output. Preserve the same
+// retry decision for both framed and unterminated terminal events.
+fn only_precommit_metadata(decoder: &AnyUpstreamDecoder, buffered: &[FlatStreamEvent]) -> bool {
+    buffered.iter().all(|e| {
+        matches!(
+            e,
+            FlatStreamEvent::MessageStart { .. }
+                | FlatStreamEvent::KeepAlive
+                | FlatStreamEvent::Error(_)
+        ) || (matches!(decoder, AnyUpstreamDecoder::Responses(_))
+            && matches!(e, FlatStreamEvent::Usage(_)))
+    })
+}
+
 #[cfg(test)]
 pub(super) async fn hold_until_first_stream_commit(
     diagnostics: &mut AttemptDiagnostics,
@@ -786,11 +805,15 @@ pub(super) async fn hold_until_first_stream_commit(
         upstream_model,
         deadline,
         None,
+        None,
     )
     .await?;
     Ok((evs, eof, framer, utf8_rem))
 }
 
+/// `stall_after`: when the deadline ends the hold, an upstream silent for at least this long counts
+/// as an idle timeout. `None` never counts the deadline as one.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn hold_until_first_stream_commit_with_cancel(
     diagnostics: &mut AttemptDiagnostics,
     up_stream: &mut UnifiedRawStream,
@@ -798,6 +821,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
     upstream_is_sse: bool,
     upstream_model: &str,
     deadline: Instant,
+    stall_after: Option<Duration>,
     mut cancel_state: Option<&mut ClientCancelDropState>,
 ) -> Result<
     (
@@ -879,10 +903,15 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
     let mut buffered = Vec::new();
 
     loop {
+        let waiting_since = Instant::now();
         let next_chunk = match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await
         {
             Ok(opt) => opt,
             Err(_) => {
+                if stall_after.is_some_and(|silence| waiting_since.elapsed() >= silence) {
+                    diagnostics.stream_transport_error =
+                        Some(crate::error::UpstreamTransportKind::IdleTimeout);
+                }
                 return Err(CanonicalStreamError {
                     code: CompactString::const_new("upstream_timeout"),
                     message: "upstream pre-commit deadline exceeded".to_owned(),
@@ -955,14 +984,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                     .iter()
                     .find(|e| matches!(e, FlatStreamEvent::Error(_)))
                 {
-                    if buffered.iter().all(|e| {
-                        matches!(
-                            e,
-                            FlatStreamEvent::MessageStart { .. }
-                                | FlatStreamEvent::KeepAlive
-                                | FlatStreamEvent::Error(_)
-                        )
-                    }) {
+                    if only_precommit_metadata(decoder, &buffered) {
                         if let UnifiedRawStream::Gemini(body) = up_stream {
                             body.complete().await;
                         }
@@ -981,6 +1003,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                 }
             }
             Some(Err(e)) => {
+                diagnostics.stream_transport_error = Some(e.kind);
                 return Err(CanonicalStreamError {
                     code: CompactString::const_new("upstream_precommit_disconnect"),
                     message: e.to_string(),
@@ -1025,14 +1048,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                     .iter()
                     .find(|e| matches!(e, FlatStreamEvent::Error(_)))
                 {
-                    if buffered.iter().all(|e| {
-                        matches!(
-                            e,
-                            FlatStreamEvent::MessageStart { .. }
-                                | FlatStreamEvent::KeepAlive
-                                | FlatStreamEvent::Error(_)
-                        )
-                    }) {
+                    if only_precommit_metadata(decoder, &buffered) {
                         return Err(err.clone());
                     }
                 }
@@ -1147,6 +1163,7 @@ pub(super) async fn collect_full_response_from_upstream(
                       collector: &mut FlatResultCollector,
                       explicit_stream_err: &mut Option<CanonicalStreamError>,
                       cancel_state: &mut ClientCancelDropState| {
+        let mut filtered = Vec::new();
         for mut ev in events {
             if limiter
                 .as_ref()
@@ -1165,12 +1182,11 @@ pub(super) async fn collect_full_response_from_upstream(
                 cancel_state.observe_usage(u);
             }
             if let Some(lim) = limiter.as_mut() {
-                let mut filtered = Vec::new();
                 for pf in pre_flushed {
                     lim.push_event(pf, &mut filtered);
                 }
                 lim.push_event(ev, &mut filtered);
-                for fev in filtered {
+                for fev in filtered.drain(..) {
                     if let FlatStreamEvent::Error(ref ce) = fev {
                         *explicit_stream_err = Some(ce.clone());
                     }
@@ -1250,12 +1266,15 @@ pub(super) async fn collect_full_response_from_upstream(
                     Ok(None) => break,
                     Err(_) => return Err(collection.timeout()),
                 };
-            let chunk = chunk_res.map_err(|e| CanonicalStreamError {
-                code: CompactString::const_new("upstream_truncated"),
-                message: e.to_string(),
-                status: 502,
-                retryable: false,
-                is_context_length_exceeded: false,
+            let chunk = chunk_res.map_err(|e| {
+                diagnostics.stream_transport_error = Some(e.kind);
+                CanonicalStreamError {
+                    code: CompactString::const_new("upstream_truncated"),
+                    message: e.to_string(),
+                    status: 502,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                }
             })?;
             total_sse_bytes = total_sse_bytes.saturating_add(chunk.len());
             if total_sse_bytes > MAX_UPSTREAM_JSON_BYTES {
@@ -1334,6 +1353,15 @@ pub(super) async fn collect_full_response_from_upstream(
                 &mut explicit_stream_err,
                 cancel_state,
             );
+            // A non-streaming POST can still receive Codex SSE. Its terminal batch
+            // already carries the final usage or error, even if the body stays open.
+            if matches!(
+                cancel_state.target_channel,
+                Some(TargetChannel::CodexOAuth | TargetChannel::Siwc)
+            ) && (decoder.responses_has_emitted_stop() || explicit_stream_err.is_some())
+            {
+                break;
+            }
             if limiter
                 .as_ref()
                 .is_some_and(ClientOutputLimiter::is_triggered)
@@ -1448,6 +1476,7 @@ pub(super) fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
 }
 
 pub(super) struct RawSseFastPathInput<'a> {
+    pub(super) native_caller_sse: bool,
     pub(super) inbound_proto: WireProtocol,
     pub(super) upstream_is_sse: bool,
     pub(super) target_channel: TargetChannel,
@@ -1574,6 +1603,7 @@ pub(super) fn try_build_raw_sse_processor(
         .then(|| Arc::new(input.draft.id_map.clone()));
     let processor =
         SseStreamProcessor::with_config(input.delivery_mode, transform_plan, sse_cfg, body_tx)
+            .with_public_sse_fields(input.native_caller_sse)
             .with_cc_identity(input.cc_identity.cloned())
             .with_text_path_id_map(text_path_id_map);
 

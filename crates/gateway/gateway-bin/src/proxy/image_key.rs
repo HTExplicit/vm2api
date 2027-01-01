@@ -1,4 +1,3 @@
-//! Image-only credentials terminate here, before ordinary inference or proxy dispatch.
 use super::{GatewayHttpState, extract_api_key_token_with_uri, localized_error_response};
 use crate::p2_routes;
 use axum::Json;
@@ -7,6 +6,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use gateway_ir::{ImageOperation, WireProtocol, resolve_image_model};
 use gateway_store::{ApiKeyAuthRecord, KeyMode};
+use gateway_upstream::InboundEndpointKind;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -24,8 +24,7 @@ impl KeyOperation {
     pub(super) fn classify(req: &Request) -> Self {
         let headers = req.headers();
         let path = req.uri().path();
-        // Reverse proxies may set Connection: upgrade on ordinary HTTP requests.
-        // Only the Upgrade header names a requested protocol switch.
+        // Reverse proxies may send Connection: upgrade on plain HTTP; only Upgrade requests a protocol switch.
         if [
             "upgrade",
             "sec-websocket-key",
@@ -50,7 +49,7 @@ impl KeyOperation {
             (&Method::POST, "/v1/images/generations") => Self::Images(ImageOperation::Generations),
             (&Method::POST, "/v1/images/edits") => Self::Images(ImageOperation::Edits),
             (&Method::POST, "/v1/chat/completions" | "/v1/responses") => Self::Bridge,
-            (&Method::GET, "/v1/me/quota") => Self::SelfQuota,
+            (&Method::GET, "/v1/me/quota" | "/api/usage/token") => Self::SelfQuota,
             (&Method::GET, "/v1/me/usage") => Self::SelfUsage,
             (&Method::GET, _)
                 if (path.starts_with("/v1/models") || path.starts_with("/v1beta/models"))
@@ -99,7 +98,6 @@ fn conflict() -> Response {
     )
 }
 
-// Inspect duplicates as well as the credential selected by the ordinary precedence rules.
 fn credentials(headers: &HeaderMap, uri: &Uri) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut push = |token: &str| {
@@ -157,9 +155,6 @@ fn credentials(headers: &HeaderMap, uri: &Uri) -> Vec<String> {
     tokens
 }
 
-// Keep the original list for the raw count limit and image-only conflict checks.
-// At most eight entries reach this loop. Compare exact bytes in first-seen order
-// without allocating another collection or caching authority across requests.
 fn distinct_credentials(tokens: &[String]) -> impl Iterator<Item = &String> {
     tokens
         .iter()
@@ -279,7 +274,7 @@ pub(super) async fn dispatch(
     }
     let routing = dp.fleet_store.routing();
     let cfg = dp.failover.config().before_classification(&routing.raw);
-    let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
+    let ms = gateway_upstream::effective_image_deadline_ms(cfg.total_retry_deadline_ms);
     let start = req
         .extensions()
         .get::<super::IngressStart>()
@@ -333,15 +328,14 @@ pub(super) async fn dispatch(
     };
     let selected = dp.fleet_store.routing_for_vendor(routing, vendor);
     let cfg = dp.failover.config().resolve_with_routing(&selected.raw);
-    let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
+    let ms = gateway_upstream::effective_image_deadline_ms(cfg.total_retry_deadline_ms);
     let deadline = start + Duration::from_millis(ms);
     body["model"] = json!(model.id);
     let request = match p2_routes::ImageRequest::parse(body, model, parts.uri.path()) {
         Ok(request) => request,
         Err(response) => return response,
     };
-    // Hyper can coalesce HTTP/2 DATA frames. Reject before RPM or a lease
-    // until the transport can confirm individual writes for each stream.
+    // Reject non-HTTP/1.1 before RPM/lease: Hyper can coalesce HTTP/2 DATA frames without per-write confirmation.
     if parts.version != http::Version::HTTP_11 {
         return error(
             StatusCode::HTTP_VERSION_NOT_SUPPORTED,
@@ -361,9 +355,27 @@ pub(super) async fn dispatch(
         );
     }
     let id = format!("img_{}", uuid::Uuid::new_v4().simple());
-    let execute = async {
+    let bridge = match parts.uri.path() {
+        "/v1/chat/completions" => Some(InboundEndpointKind::OpenAiChatCompletions),
+        "/v1/responses" => Some(InboundEndpointKind::OpenAiResponsesHttp),
+        _ => None,
+    };
+    let keepalive = if request.stream {
+        gateway_upstream::plan_image_keepalive(bridge.as_ref(), &parts.headers, &selected.raw)
+    } else {
+        None
+    };
+    let user_agent = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let (state, dp) = (state.clone(), dp.clone());
+    let (request_id, plan) = (id.clone(), keepalive.clone());
+    let execute = async move {
         let (key, _, _) = super::auth_quota::authenticate_and_gate_quota_inner(
-            dp,
+            &dp,
             state.rate_limiter.as_ref(),
             &parts.headers,
             &parts.uri,
@@ -382,23 +394,28 @@ pub(super) async fn dispatch(
         .await?;
         request
             .execute(
-                dp,
+                &dp,
                 key,
                 parts,
-                &id,
+                &request_id,
                 state.handover.track_request(),
                 deadline,
+                plan.as_ref(),
             )
             .await
     };
-    let mut response = match tokio::time::timeout_at(deadline, execute).await {
-        Ok(Ok(r) | Err(r)) => r,
-        Err(_) => error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "gateway_timeout",
-            "Image request timed out",
-        ),
-    };
+    let run = Box::pin(async move {
+        match tokio::time::timeout_at(deadline, execute).await {
+            Ok(Ok(r) | Err(r)) => r,
+            Err(_) => error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "gateway_timeout",
+                "Image request timed out",
+            ),
+        }
+    });
+    let mut response =
+        p2_routes::image_keepalive::respond(keepalive, bridge, user_agent, run).await;
     if let Ok(value) = id.parse() {
         response.headers_mut().insert("x-request-id", value);
     }

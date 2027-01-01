@@ -1,17 +1,3 @@
-//! Sign in with ChatGPT (SIWC) onboarding for GPT slots: authorization code + PKCE with dynamic
-//! client registration, token rotation and the 7-day keep-alive.
-//!
-//! The protocol part ([`authorization_url`], [`parse_callback`], [`Keys`], [`Tokens`],
-//! [`Failure::from_token_response`]) is adapted from codex-proxy-rs
-//! (<https://github.com/zyycn/codex-proxy-rs>, `backend/crates/providers/openai/src/credential/siwc/`,
-//! added in commit `2bc2aab4c`, taken from the parent of `f287348ed`), licensed under the Apache
-//! License 2.0; see `THIRD_PARTY_NOTICES.txt`. Modified for vm2api: `ring` instead of
-//! `jsonwebtoken`, one credential file per slot, slot exits, no inference transport.
-//!
-//! A SIWC token is issued for `https://api.openai.com/v1`, not for the Codex backend. It lives only
-//! in `vms/<id>/siwc-credentials.json`; `vm.codex.siwc` carries metadata without tokens, so the slot
-//! keeps `no_credential` and no probe, quota call or dispatch selects it.
-
 use super::CpRoutesState;
 use super::codex_cred_runtime::{
     credential_proxy, normalize_proxy_url, random_b64url_32, sha256_b64url, topology_resync,
@@ -21,6 +7,8 @@ use gateway_upstream::siwc::{
     Slot,
     auth::{BOOTSTRAP_CLIENT, Failure, Keys, send, valid_client_id},
 };
+use gateway_upstream::{SiwcCredentialError, SiwcCredentialProvider, SiwcRequestCredential};
+use http::StatusCode;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,9 +45,7 @@ const MAX_SESSIONS: usize = 1000;
 /// The refresh token dies 30 days after its last rotation.
 const KEEPALIVE_AFTER_MS: i64 = 7 * 24 * 3600 * 1000;
 
-/// `codex.siwc.refresh_error`: the grant is gone, the user has to sign in again.
 const REAUTH_REQUIRED: &str = "reauth_required";
-/// `codex.siwc.refresh_error`: the last refresh did not get through; the credential is kept.
 const UNAVAILABLE: &str = "unavailable";
 
 pub(super) fn is_siwc_flavor(body: &Value) -> bool {
@@ -69,7 +55,6 @@ pub(super) fn is_siwc_flavor(body: &Value) -> bool {
         .is_some_and(|f| f.trim().eq_ignore_ascii_case("siwc"))
 }
 
-/// An account document of a SIWC sign-in (codex-proxy-rs export or this module's own file).
 pub(super) fn is_siwc_document(doc: &Value) -> bool {
     match doc {
         Value::Object(map) => map.iter().any(|(k, v)| match k.as_str() {
@@ -167,7 +152,6 @@ struct Tokens {
     earliest_refresh_at: Option<Value>,
 }
 
-/// The checked token part of an answer.
 struct Grant {
     token_type: String,
     access_token: String,
@@ -250,6 +234,7 @@ impl Credential {
             "subject": self.subject,
             "email": self.email,
             "scopes": self.scopes,
+            "enabled": false,
             "expires_at": self.expires_at,
             "refreshed_at": vm2_store::jscompat_local::iso_from_ms(self.refreshed_at),
             "earliest_refresh_at": self.earliest_refresh_at,
@@ -290,21 +275,17 @@ fn host_id(data_dir: &Path) -> std::io::Result<Uuid> {
     }
 }
 
-// ---------------------------------------------------------------------------- runtime
-
 #[derive(Clone)]
 struct Session {
     vm_id: String,
     state: String,
     nonce: String,
     code_verifier: String,
-    /// The saved client id of a re-authorization.
     client_id: Option<String>,
     host_id: Uuid,
     created_at_ms: i64,
 }
 
-/// Sign-ins waiting for their callback, by session id.
 #[derive(Clone, Default)]
 pub(super) struct Sessions(Arc<Mutex<HashMap<String, Session>>>);
 
@@ -345,19 +326,16 @@ impl Default for Endpoints {
     }
 }
 
-/// The account already bound to the slot.
 struct Account {
     client_id: String,
     subject: String,
 }
 
-/// A cheap handle over the shared state of `GatewaySlotCredRuntime`. Every call that spends an
-/// authorization code or a refresh token runs in its own task ([`detached`]): a closed browser tab
-/// must not drop a rotated refresh token between the answer and the file.
 #[derive(Clone)]
-pub(super) struct SiwcRuntime {
+pub(crate) struct SiwcRuntime {
     pub(super) project_root: PathBuf,
     pub(super) vm_store: Arc<VmStore>,
+    pub(super) engine: Arc<scheduler_core::SchedulerEngine>,
     pub(super) routing: Arc<RoutingRuntime>,
     pub(super) gateway_store: Arc<gateway_store::GatewayStore>,
     pub(super) resync_wake: Option<Arc<Notify>>,
@@ -398,13 +376,11 @@ impl SiwcRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))
     }
 
-    /// The slot holds a SIWC account.
     pub(super) fn holds(&self, vm_id: &str) -> bool {
         self.read_vm(vm_id)
             .is_ok_and(|vm| holds_credential(&self.slot_dir(vm_id), &vm))
     }
 
-    /// A Codex credential must not land on a slot signed in with ChatGPT.
     pub(super) fn refuse_codex(&self, vm_id: &str) -> Result<(), CodexCredError> {
         if self.holds(vm_id) {
             return Err(CodexCredError::new(
@@ -429,12 +405,170 @@ impl SiwcRuntime {
             .ok_or_else(|| conflict("SIWC 凭证文件无法识别，请先清除凭证"))
     }
 
-    /// The account a new sign-in has to match, or `None` for an empty slot.
+    fn global_enabled(&self) -> bool {
+        vm2_schedcfg::codex::siwc_global_enabled(&self.routing.current())
+    }
+
+    pub(crate) async fn inference_credential(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        if !self.global_enabled() {
+            return Err(SiwcCredentialError::Disabled);
+        }
+        let vm = self
+            .read_vm(vm_id)
+            .map_err(|_| SiwcCredentialError::Unavailable)?;
+        if !vm2_slot::siwc::is_enabled(&vm) {
+            return Err(SiwcCredentialError::Disabled);
+        }
+        let proxy = credential_proxy(&to_serde(&JsValue::Object(vm.clone())))
+            .map_err(|_| SiwcCredentialError::ProxyRequired)?
+            .and_then(|url| normalize_proxy_url(Some(&url)))
+            .ok_or(SiwcCredentialError::ProxyRequired)?;
+        let mut cred = self
+            .load(vm_id)
+            .map_err(|_| SiwcCredentialError::Unavailable)?
+            .ok_or(SiwcCredentialError::Missing)?;
+        let refresh_error = vm
+            .get("codex")
+            .and_then(|codex| codex.get("siwc"))
+            .and_then(|siwc| siwc.get("refresh_error"))
+            .and_then(JsValue::as_str);
+        if refresh_error == Some(REAUTH_REQUIRED) {
+            return Err(SiwcCredentialError::ReauthRequired);
+        }
+        let now = CpRoutesState::now_ms();
+        if cred.expires_at <= now + 60_000 {
+            if !cred.refresh_allowed(now) {
+                return Err(SiwcCredentialError::Unavailable);
+            }
+            self.refresh(vm_id)
+                .await
+                .map_err(|error| match error.code.as_str() {
+                    "siwc_reauth_required" => SiwcCredentialError::ReauthRequired,
+                    _ => SiwcCredentialError::Unavailable,
+                })?;
+            cred = self
+                .load(vm_id)
+                .map_err(|_| SiwcCredentialError::Unavailable)?
+                .ok_or(SiwcCredentialError::Missing)?;
+        }
+        if cred.expires_at <= CpRoutesState::now_ms() {
+            return Err(SiwcCredentialError::Unavailable);
+        }
+        Ok(SiwcRequestCredential {
+            access_token: cred.access_token,
+            proxy_url: proxy,
+        })
+    }
+
+    pub(crate) async fn force_refresh_inference_credential(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        if !self.global_enabled() {
+            return Err(SiwcCredentialError::Disabled);
+        }
+        let vm = self
+            .read_vm(vm_id)
+            .map_err(|_| SiwcCredentialError::Unavailable)?;
+        if !vm2_slot::siwc::is_enabled(&vm) {
+            return Err(SiwcCredentialError::Disabled);
+        }
+        let proxy = credential_proxy(&to_serde(&JsValue::Object(vm)))
+            .map_err(|_| SiwcCredentialError::ProxyRequired)?
+            .and_then(|url| normalize_proxy_url(Some(&url)))
+            .ok_or(SiwcCredentialError::ProxyRequired)?;
+        self.load(vm_id)
+            .map_err(|_| SiwcCredentialError::Unavailable)?
+            .ok_or(SiwcCredentialError::Missing)?;
+        self.force_refresh(vm_id)
+            .await
+            .map_err(|error| match error.code.as_str() {
+                "siwc_reauth_required" => SiwcCredentialError::ReauthRequired,
+                _ => SiwcCredentialError::Unavailable,
+            })?;
+        let cred = self
+            .load(vm_id)
+            .map_err(|_| SiwcCredentialError::Unavailable)?
+            .ok_or(SiwcCredentialError::Missing)?;
+        Ok(SiwcRequestCredential {
+            access_token: cred.access_token,
+            proxy_url: proxy,
+        })
+    }
+
+    pub(crate) fn report_inference_status(&self, vm_id: &str, status: StatusCode) {
+        if status == StatusCode::UNAUTHORIZED {
+            self.report_inference_error(
+                vm_id,
+                status,
+                Some("subscription_sharing_invalid_user"),
+                None,
+            );
+        }
+    }
+
+    pub(crate) fn report_inference_error(
+        &self,
+        vm_id: &str,
+        status: StatusCode,
+        code: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let reason = match (status, code) {
+            (StatusCode::UNAUTHORIZED, Some("subscription_sharing_invalid_user")) => {
+                Some((REAUTH_REQUIRED, "oauth_revoked"))
+            }
+            (StatusCode::FORBIDDEN, Some("subscription_sharing_user_not_eligible")) => Some((
+                "subscription_sharing_user_not_eligible",
+                "subscription_sharing_user_not_eligible",
+            )),
+            _ => None,
+        };
+        let Some((refresh_error, stop_reason)) = reason else {
+            return;
+        };
+        let now = CpRoutesState::now_ms();
+        let patched = self.vm_store.patch(vm_id, |record| {
+            let mut codex = match record.get("codex") {
+                Some(JsValue::Object(value)) => value.clone(),
+                _ => JsObject::new(),
+            };
+            let mut siwc = match codex.get("siwc") {
+                Some(JsValue::Object(value)) => value.clone(),
+                _ => JsObject::new(),
+            };
+            let has_ordinary_codex_credential = has_codex_credential(
+                &self.project_root,
+                &to_serde(&JsValue::Object(record.clone())),
+            );
+            siwc.set("refresh_error", refresh_error);
+            if let Some(detail) = detail.filter(|detail| !detail.trim().is_empty()) {
+                siwc.set("eligibility_reason", detail);
+            }
+            codex.set("siwc", siwc);
+            record.set("codex", codex);
+            if !has_ordinary_codex_credential {
+                let _ =
+                    vm2_slot::schedule_state::apply_unschedulable(record, stop_reason, None, now);
+            }
+            record.set("updated_at", vm2_store::jscompat_local::iso_from_ms(now));
+            Patch::Mutated
+        });
+        if patched.is_ok() {
+            topology_resync(self.resync_wake.as_ref(), &self.gateway_store, stop_reason);
+        } else {
+            tracing::warn!(vm_id, code = ?code, "SIWC inference failure could not be persisted");
+        }
+    }
+
     fn bound_account(&self, vm_id: &str, vm: &JsObject) -> Result<Option<Account>, CodexCredError> {
-        let record = to_serde(&JsValue::Object(vm.clone()));
         if !vm2_slot::kind::is_codex_vm(&JsValue::Object(vm.clone())) {
             return Err(conflict("SIWC 只能用于 GPT 槽"));
         }
+        let record = to_serde(&JsValue::Object(vm.clone()));
         if has_codex_credential(&self.project_root, &record) {
             return Err(conflict("该槽已有 Codex 凭证，请先清除凭证"));
         }
@@ -451,7 +585,6 @@ impl SiwcRuntime {
                 subject: c.subject,
             }));
         }
-        // The file is gone but the record still names the account: only that one may come back.
         let text = |k: &str| {
             record
                 .pointer(&format!("/codex/siwc/{k}"))
@@ -467,7 +600,6 @@ impl SiwcRuntime {
         Some(self.locks.as_ref()?.slot_lock(vm_id).lock_owned().await)
     }
 
-    /// The slot's own exit; a slot without one never falls back to the host network.
     fn http(vm: &JsObject) -> Result<reqwest::Client, CodexCredError> {
         let proxy =
             credential_proxy(&to_serde(&JsValue::Object(vm.clone())))?.ok_or_else(|| {
@@ -636,8 +768,6 @@ impl SiwcRuntime {
             ),
         };
         let http = Self::http(&vm)?;
-        // The keys come first: the code works once, so nothing that can still fail for an unrelated
-        // reason may happen after it is spent.
         let keys = self.fetch_keys(&http).await.map_err(failed)?;
         if self.sessions.0.lock().remove(session_id).is_none() {
             return Err(session_expired());
@@ -670,7 +800,7 @@ impl SiwcRuntime {
                 "登录的 ChatGPT 账号与该槽已有账号不一致，请先清除凭证",
             ));
         }
-        self.save(
+        let answer = self.save(
             vm_id,
             &Credential {
                 schema_version: SCHEMA_VERSION,
@@ -688,20 +818,35 @@ impl SiwcRuntime {
                 earliest_refresh_at: grant.earliest_refresh_at,
                 refreshed_at: now_ms,
             },
-        )
+            true,
+        )?;
+        self.engine
+            .clear_identity_drift_after_reauth(format!("codex_vm:{vm_id}").into());
+        Ok(answer)
     }
 
     pub(super) async fn refresh(&self, vm_id: &str) -> Result<Value, CodexCredError> {
+        self.refresh_with_mode(vm_id, false).await
+    }
+
+    async fn force_refresh(&self, vm_id: &str) -> Result<Value, CodexCredError> {
+        self.refresh_with_mode(vm_id, true).await
+    }
+
+    async fn refresh_with_mode(&self, vm_id: &str, force: bool) -> Result<Value, CodexCredError> {
         let seen = self.load(vm_id)?.ok_or_else(|| {
             CodexCredError::new(409, "siwc_reauth_required", "SIWC 凭证不存在，请重新授权")
         })?;
         let (rt, vm_id) = (self.clone(), vm_id.to_owned());
-        detached(async move { rt.refresh_locked(&vm_id, &seen.refresh_token).await }).await
+        detached(async move { rt.refresh_locked(&vm_id, &seen.refresh_token, force).await }).await
     }
 
-    /// `seen` is the refresh token the caller decided on: a refresh that waited for another one of
-    /// the same slot reports that result instead of rotating again.
-    async fn refresh_locked(&self, vm_id: &str, seen: &str) -> Result<Value, CodexCredError> {
+    async fn refresh_locked(
+        &self,
+        vm_id: &str,
+        seen: &str,
+        force: bool,
+    ) -> Result<Value, CodexCredError> {
         let _guard = self.lock(vm_id).await;
         let vm = self.read_vm(vm_id)?;
         let Some(cred) = self.load(vm_id)? else {
@@ -714,7 +859,7 @@ impl SiwcRuntime {
         if cred.refresh_token != seen {
             return Ok(self.answer(&to_serde(&JsValue::Object(vm)), true));
         }
-        if !cred.refresh_allowed(CpRoutesState::now_ms()) {
+        if !force && !cred.refresh_allowed(CpRoutesState::now_ms()) {
             return Err(CodexCredError::new(
                 409,
                 "siwc_refresh_too_early",
@@ -724,7 +869,7 @@ impl SiwcRuntime {
         let http = Self::http(&vm)?;
         match self.rotate(&http, cred).await {
             Ok(next) => {
-                let mut out = self.save(vm_id, &next)?;
+                let mut out = self.save(vm_id, &next, false)?;
                 out["refreshed"] = json!(true);
                 Ok(out)
             }
@@ -773,7 +918,6 @@ impl SiwcRuntime {
             .await?;
         let now_ms = CpRoutesState::now_ms();
         // From here on the old refresh token is spent: an answer that does not check out cannot be
-        // retried, so every failure is `Rejected`.
         let (id_token, email) = match &tokens.id_token {
             Some(token) => {
                 let id = keys.verify(token, &cred.client_id, None, now_ms / 1000)?;
@@ -803,9 +947,12 @@ impl SiwcRuntime {
         })
     }
 
-    /// Tokens to the file first, then the metadata: a crash in between leaves a slot that is still
-    /// recognized as SIWC and signs in again with the same client.
-    fn save(&self, vm_id: &str, cred: &Credential) -> Result<Value, CodexCredError> {
+    fn save(
+        &self,
+        vm_id: &str,
+        cred: &Credential,
+        reauthorized: bool,
+    ) -> Result<Value, CodexCredError> {
         let write = || -> std::io::Result<()> {
             let dir = self.slot_dir(vm_id);
             std::fs::create_dir_all(&dir)?;
@@ -820,8 +967,32 @@ impl SiwcRuntime {
             storage("写入 SIWC 凭证失败")
         })?;
         let metadata = cred.metadata();
+        self.patch_metadata(vm_id, |_| Some(metadata))?
+            .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
         let vm = self
-            .patch_metadata(vm_id, |_| Some(metadata))?
+            .vm_store
+            .patch(vm_id, |record| {
+                let stop_reason = record
+                    .get("unschedulable")
+                    .and_then(|value| value.get("reason"))
+                    .and_then(JsValue::as_str)
+                    .filter(|reason| {
+                        matches!(
+                            *reason,
+                            "oauth_revoked" | "subscription_sharing_user_not_eligible"
+                        ) || (reauthorized && *reason == "identity_drift")
+                    });
+                if stop_reason.is_none() {
+                    return Patch::Skip;
+                }
+                let _ = vm2_slot::schedule_state::apply_clear_unschedulable(
+                    record,
+                    "credential_import",
+                    CpRoutesState::now_ms(),
+                );
+                Patch::Mutated
+            })
+            .map_err(|_| CodexCredError::new(500, "vm_patch_failed", "更新槽位记录失败"))?
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
         topology_resync(
             self.resync_wake.as_ref(),
@@ -887,8 +1058,6 @@ impl SiwcRuntime {
         })
     }
 
-    /// One pass of `siwc-keepalive`: refresh, one slot at a time, every credential that has not
-    /// rotated for 7 days. Returns `(refreshed, failed)`.
     pub(super) async fn keepalive(
         &self,
         now_ms: i64,
@@ -919,6 +1088,34 @@ impl SiwcRuntime {
             }
         }
         (refreshed, failed)
+    }
+}
+
+#[async_trait::async_trait]
+impl SiwcCredentialProvider for SiwcRuntime {
+    async fn credential(&self, vm_id: &str) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        self.inference_credential(vm_id).await
+    }
+
+    async fn force_refresh(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        self.force_refresh_inference_credential(vm_id).await
+    }
+
+    fn report_status(&self, vm_id: &str, status: StatusCode) {
+        self.report_inference_status(vm_id, status);
+    }
+
+    fn report_error(
+        &self,
+        vm_id: &str,
+        status: StatusCode,
+        code: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        self.report_inference_error(vm_id, status, code, detail);
     }
 }
 

@@ -3,7 +3,7 @@
 git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share/wrap-cli` 里的 ELF / glibc / 客体系统资产都不进 git：
 
 - `web/dist`、Rust 二进制（控制面 `kin-gateway`、出口代理 `kin-proxy`，Rust 1.98.0）由源码编译（镜像构建内或本机），不随 `deploy/payload.json` 分发。仓库已无 Go 模块。
-- 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`6.0.47`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
+- 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`6.0.48`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
 
 ## 完整应用交付
 
@@ -26,7 +26,7 @@ git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share
 
 ## Codex 组件版本与历史资产
 
-Codex kernel `0.5.28` 是组件版本（对应 `payload-2026.12.27-codex-kernel-0.5.28`），不是应用版本；随完整应用清单、Release 和镜像交付。私有源码不进入公开 git；早期历史 `codex-kernel-v0.1.1` / `codex-kernel-v0.1.2`（见 [0.1.2 构建记录](releases/codex-kernel-v0.1.2.json)）资产保持不变，作为历史可校验记录，不作为完整应用升级替代方案。正常升级使用应用 `v*` Release；不要把只替换 `bin/kin-codex-kernel` 当作完整部署。VM Analytics 的槽内身份采集、开关和出口边界见 [OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
+Codex kernel `0.5.34` 是组件版本（对应 `payload-2026.12.29-codex-kernel-0.5.34`），不是应用版本；随完整应用清单、Release 和镜像交付。私有源码不进入公开 git；早期历史 `codex-kernel-v0.1.1` / `codex-kernel-v0.1.2`（见 [0.1.2 构建记录](releases/codex-kernel-v0.1.2.json)）资产保持不变，作为历史可校验记录，不作为完整应用升级替代方案。正常升级使用应用 `v*` Release；不要把只替换 `bin/kin-codex-kernel` 当作完整部署。VM Analytics 的槽内身份采集、开关和出口边界见 [OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
 
 ## 版本怎么记
 
@@ -53,7 +53,7 @@ git push origin "v$version"
 | 文件 | 角色 |
 |---|---|
 | `kin-kernel` | Claude Code 槽内核（payload，推理必带） |
-| `kin-codex-kernel` | Codex 槽内核（payload，`0.5.28`） |
+| `kin-codex-kernel` | Codex 槽内核（payload，`0.5.34`） |
 | `kin-oauth-auth` | OAuth / Setup Token 换票服务二进制（payload；源码不随部署上传） |
 | `kin-computer` | 槽位计算机身份生成二进制（payload） |
 | `kin-egress` | Rust 出口代理 `kin-proxy`，沿用旧文件名（amd64 走 payload；ARM64 控制面镜像里是源码编的同一份拷贝） |

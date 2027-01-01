@@ -1,11 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type {
-  HardRulesPolicy,
-  JevInterceptConfig,
-  RefusalGuardConfig,
-  RiskAuditPolicy,
-} from '@/types/panel-routing'
+import type { RefusalGuardConfig, RiskAuditPolicy } from '@/types/panel-routing'
 import { ArrowRight, Info } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -14,7 +9,6 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
-import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { JumpBar } from '@/features/mobile/jump-bar'
 import { SaveBar } from '@/features/settings/save-bar'
@@ -23,16 +17,28 @@ import { Fold, Group, Panel, ToggleItem, ToggleList } from './blocks'
 import { DistillSettings } from './distill-settings'
 import { HardRegexSettings } from './hard-regex-settings'
 import { JevUsagePanel } from './jev-usage'
-import type { PolicySection } from './model'
+import { type PolicySection } from './model'
 import { ModelSettings } from './model-settings'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { RiskPolicyForm } from './risk-policy-form'
 import { SessionBlockCopySettings } from './session-block-copy-settings'
 import {
   DEFAULT_BAN_STEPS,
+  HIGH_RISK_MAX_RPM_MAX,
+  HIGH_RISK_MAX_RPM_MIN,
+  HIGH_RISK_RPM_WINDOW_MAX,
+  HIGH_RISK_RPM_WINDOW_MIN,
+  UPSTREAM_400_SIMILARITY_MAX,
+  UPSTREAM_400_SIMILARITY_MIN,
+  UPSTREAM_400_SIMILARITY_PRESETS,
+  type Tier2Draft,
   formatBanStepLabel,
   formatDurationMinutes,
   resolveSessionBlockMinutes,
+  resolveUpstream400SimilarityThreshold,
+  tier2DraftOf,
+  validateHighRiskRpmConfig,
+  validateUpstream400SimilarityThreshold,
 } from './upstream-400'
 
 const BAN_LADDER_PRESETS = [
@@ -85,9 +91,8 @@ export function RiskPolicyView({
   const [scopeDirty, setScopeDirty] = useState(false)
   const [distillDirty, setDistillDirty] = useState(false)
   const [regexDirty, setRegexDirty] = useState(false)
-  const [tier3CoreDirty, setTier3CoreDirty] = useState(false)
   const [routingDirty, setRoutingDirty] = useState(false)
-  const [jevAdvancedDirty, setJevAdvancedDirty] = useState(false)
+  const [jevDirty, setJevDirty] = useState(false)
 
   const anyDirty =
     tier1PolicyDirty ||
@@ -96,9 +101,8 @@ export function RiskPolicyView({
     scopeDirty ||
     distillDirty ||
     regexDirty ||
-    tier3CoreDirty ||
     routingDirty ||
-    jevAdvancedDirty
+    jevDirty
 
   useEffect(() => onDirtyChange(anyDirty), [anyDirty, onDirtyChange])
 
@@ -130,9 +134,8 @@ export function RiskPolicyView({
       </div>
       <div id='jump-tier3'>
         <Tier3Section
-          onTier3CoreDirty={setTier3CoreDirty}
           onRoutingDirty={setRoutingDirty}
-          onJevAdvancedDirty={setJevAdvancedDirty}
+          onJevDirty={setJevDirty}
         />
       </div>
     </div>
@@ -150,6 +153,16 @@ function Tier1Section({
 }) {
   const qc = useQueryClient()
   const q = useQuery(refusalGuardsQueryOptions())
+  const savedUpstream400Threshold = resolveUpstream400SimilarityThreshold(
+    q.data?.risk_audit?.upstream_400_similarity_threshold
+  )
+  const [thresholdInput, setThresholdInput] = useState(
+    String(savedUpstream400Threshold)
+  )
+
+  useEffect(() => {
+    setThresholdInput(String(savedUpstream400Threshold))
+  }, [savedUpstream400Threshold])
 
   const save = useMutation({
     mutationFn: (patch: Partial<RefusalGuardConfig>) =>
@@ -199,6 +212,13 @@ function Tier1Section({
   )
   const similarity = data.similarity ?? 90
   const autoBackfillOn = riskAudit.auto_backfill_enabled !== false
+  const upstream400SimEnabled =
+    riskAudit.upstream_400_similarity_enabled === true
+  const upstream400SimThreshold = savedUpstream400Threshold
+  const parsedThreshold = Number(thresholdInput.trim())
+  const thresholdInputValid =
+    thresholdInput.trim() !== '' &&
+    validateUpstream400SimilarityThreshold(parsedThreshold)
 
   const patchRiskAudit = (patch: Partial<RiskAuditPolicy>) =>
     save.mutate({ risk_audit: { ...riskAudit, ...patch } })
@@ -244,6 +264,104 @@ function Tier1Section({
                 patchRiskAudit({ auto_backfill_enabled })
               }
             />
+          </ToggleItem>
+          <ToggleItem
+            label='上游真实 400 自动相似拦截'
+            desc='默认关闭。高危流水线或政策拒答触发上游真实 400（自动排除组织特性开关等良性 400）后，剥离共享系统包装提取纯用户正文入库，后续相似请求前置本地拦截，无需 Device ID。'
+          >
+            <Switch
+              aria-label='上游真实 400 自动相似拦截'
+              checked={upstream400SimEnabled}
+              disabled={save.isPending}
+              onCheckedChange={(upstream_400_similarity_enabled) =>
+                patchRiskAudit({ upstream_400_similarity_enabled })
+              }
+            />
+          </ToggleItem>
+          <ToggleItem
+            label='400 自动相似拦截阈值 (%)'
+            desc='默认 95%（可配置 60–100%）。越高越精准、越不易误伤。'
+          >
+            <div className='flex flex-wrap items-center justify-end gap-1.5'>
+              <div
+                role='radiogroup'
+                aria-label='上游 400 自动相似拦截阈值'
+                className='flex rounded-lg bg-muted p-0.5'
+              >
+                {UPSTREAM_400_SIMILARITY_PRESETS.map((choice) => (
+                  <button
+                    key={choice}
+                    type='button'
+                    role='radio'
+                    aria-checked={upstream400SimThreshold === choice}
+                    disabled={save.isPending || !upstream400SimEnabled}
+                    onClick={() =>
+                      patchRiskAudit({
+                        upstream_400_similarity_threshold: choice,
+                      })
+                    }
+                    className='cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground tabular-nums transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 aria-checked:bg-background aria-checked:text-foreground aria-checked:shadow-sm'
+                  >
+                    {choice}%
+                  </button>
+                ))}
+              </div>
+              <div className='flex items-center gap-1'>
+                <Input
+                  aria-label='自定义 400 相似度阈值 (%)'
+                  type='number'
+                  min={UPSTREAM_400_SIMILARITY_MIN}
+                  max={UPSTREAM_400_SIMILARITY_MAX}
+                  step={1}
+                  disabled={save.isPending || !upstream400SimEnabled}
+                  value={thresholdInput}
+                  onChange={(e) => setThresholdInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === 'Enter' &&
+                      upstream400SimEnabled &&
+                      thresholdInputValid &&
+                      parsedThreshold !== upstream400SimThreshold &&
+                      !save.isPending
+                    ) {
+                      e.preventDefault()
+                      patchRiskAudit({
+                        upstream_400_similarity_threshold: parsedThreshold,
+                      })
+                    }
+                  }}
+                  className='h-7 w-16 text-right font-mono text-xs tabular-nums'
+                />
+                <span className='text-xs text-muted-foreground'>%</span>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  className='h-7 cursor-pointer px-2 text-xs'
+                  disabled={
+                    save.isPending ||
+                    !upstream400SimEnabled ||
+                    !thresholdInputValid ||
+                    parsedThreshold === upstream400SimThreshold
+                  }
+                  onClick={() =>
+                    patchRiskAudit({
+                      upstream_400_similarity_threshold: parsedThreshold,
+                    })
+                  }
+                >
+                  应用
+                </Button>
+              </div>
+              {upstream400SimEnabled && !thresholdInputValid ? (
+                <p
+                  className='w-full text-right text-xs text-destructive'
+                  role='alert'
+                >
+                  阈值须为 60–100 的整数
+                </p>
+              ) : null}
+            </div>
           </ToggleItem>
           <ToggleItem
             label='启用四档阶梯封禁'
@@ -433,53 +551,6 @@ function Tier1Section({
   )
 }
 
-type Tier2Draft = {
-  hard_rules_enabled: boolean
-  block_system_prompt_rewrite: boolean
-  hard_rules: Required<
-    Pick<
-      HardRulesPolicy,
-      | 'distill_enabled'
-      | 'nsfw_enabled'
-      | 'malicious_enabled'
-      | 'rpm_enabled'
-      | 'concurrency_enabled'
-      | 'duplicate_enabled'
-      | 'max_rpm'
-      | 'max_concurrency'
-      | 'duplicate_window_sec'
-      | 'duplicate_max_repeats'
-    >
-  >
-}
-
-function tier2DraftOf(policy: RiskAuditPolicy): Tier2Draft {
-  const hr = policy.hard_rules ?? {}
-  return {
-    hard_rules_enabled: policy.hard_rules_enabled !== false,
-    block_system_prompt_rewrite: policy.block_system_prompt_rewrite !== false,
-    hard_rules: {
-      distill_enabled: hr.distill_enabled !== false,
-      nsfw_enabled: hr.nsfw_enabled !== false,
-      malicious_enabled: hr.malicious_enabled !== false,
-      rpm_enabled: hr.rpm_enabled !== false,
-      concurrency_enabled: hr.concurrency_enabled !== false,
-      duplicate_enabled: hr.duplicate_enabled !== false,
-      max_rpm: typeof hr.max_rpm === 'number' ? hr.max_rpm : 120,
-      max_concurrency:
-        typeof hr.max_concurrency === 'number' ? hr.max_concurrency : 16,
-      duplicate_window_sec:
-        typeof hr.duplicate_window_sec === 'number'
-          ? hr.duplicate_window_sec
-          : 60,
-      duplicate_max_repeats:
-        typeof hr.duplicate_max_repeats === 'number'
-          ? hr.duplicate_max_repeats
-          : 5,
-    },
-  }
-}
-
 function Tier2Section({
   focusSection,
   focusRule,
@@ -497,8 +568,12 @@ function Tier2Section({
 }) {
   const qc = useQueryClient()
   const q = useQuery(refusalGuardsQueryOptions())
-  const [draft, setDraft] = useState<Tier2Draft | null>(null)
-  const [syncedSig, setSyncedSig] = useState('')
+  const [draft, setDraft] = useState<Tier2Draft | null>(() =>
+    q.data ? tier2DraftOf(q.data.risk_audit) : null
+  )
+  const [syncedSig, setSyncedSig] = useState(() =>
+    q.data ? JSON.stringify(tier2DraftOf(q.data.risk_audit)) : ''
+  )
 
   useEffect(() => {
     if (!q.data) return
@@ -549,11 +624,20 @@ function Tier2Section({
       : q.data?.risk_audit?.hard_rules_enabled !== false,
     q.isError
   )
+  const highRiskRpmValid = draft
+    ? validateHighRiskRpmConfig(
+        draft.hard_rules.high_risk_max_rpm,
+        draft.hard_rules.high_risk_rpm_window_sec
+      )
+    : true
+  const tier2BlockedReason = highRiskRpmValid
+    ? undefined
+    : '高危集群限流须填写 1–100000 的 RPM 上限与 1–3600 秒窗口'
 
   return (
     <Panel
-      title='Tier 2 · 前置硬规则（6 类规则 + 动态回填）'
-      hint='由单总开关控制全部 6 类确定性硬规则与 400 自动回填动态规则；零外部 LLM 延迟。'
+      title='Tier 2 · 前置硬规则（7 类规则 + 动态回填）'
+      hint='由单总开关控制全部 7 类确定性硬规则与 400 自动回填动态规则；零外部 LLM 延迟。'
       action={<StatusMark tone={tone} />}
     >
       {q.error ? (
@@ -567,7 +651,7 @@ function Tier2Section({
           <ToggleList>
             <ToggleItem
               label='启用前置硬规则总开关'
-              desc='单开关总控下方 6 类硬规则及 Tier 2 动态回填规则；关闭后直接跳过第 2 档进入 JEV。'
+              desc='单开关总控下方 7 类硬规则及 Tier 2 动态回填规则；关闭后直接跳过第 2 档进入 JEV。'
             >
               <Switch
                 checked={draft.hard_rules_enabled}
@@ -787,6 +871,86 @@ function Tier2Section({
                 <span className='text-[var(--text-tertiary)]'>次</span>
               </div>
             </HardRuleTile>
+            <HardRuleTile
+              title='⑦ 高危集群 RPM 限流'
+              desc='默认关闭。面向高危 AI 实验室 / 逆向 / 蒸馏流水线，仅按重复高危集群/模板独立限速，不会因单次命中把整把 API Key 限速，也不需要 Device ID。'
+              checked={draft.hard_rules.high_risk_rpm_enabled}
+              disabled={!draft.hard_rules_enabled || save.isPending}
+              onCheckedChange={(v) =>
+                setDraft({
+                  ...draft,
+                  hard_rules: { ...draft.hard_rules, high_risk_rpm_enabled: v },
+                })
+              }
+            >
+              <div className='flex flex-wrap items-center gap-2 pt-1 text-xs'>
+                <Label
+                  htmlFor='tier2-high-risk-window'
+                  className='text-xs text-muted-foreground'
+                >
+                  窗口
+                </Label>
+                <Input
+                  id='tier2-high-risk-window'
+                  aria-label='高危集群限流窗口秒数'
+                  type='number'
+                  min={HIGH_RISK_RPM_WINDOW_MIN}
+                  max={HIGH_RISK_RPM_WINDOW_MAX}
+                  disabled={
+                    !draft.hard_rules_enabled ||
+                    !draft.hard_rules.high_risk_rpm_enabled ||
+                    save.isPending
+                  }
+                  value={draft.hard_rules.high_risk_rpm_window_sec}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      hard_rules: {
+                        ...draft.hard_rules,
+                        high_risk_rpm_window_sec: Math.max(
+                          0,
+                          Math.floor(Number(e.target.value) || 0)
+                        ),
+                      },
+                    })
+                  }
+                  className='h-7 w-18 text-right font-mono text-xs tabular-nums'
+                />
+                <span className='text-[var(--text-tertiary)]'>秒内最多</span>
+                <Input
+                  id='tier2-high-risk-max-rpm'
+                  aria-label='高危集群每窗口 RPM 上限'
+                  type='number'
+                  min={HIGH_RISK_MAX_RPM_MIN}
+                  max={HIGH_RISK_MAX_RPM_MAX}
+                  disabled={
+                    !draft.hard_rules_enabled ||
+                    !draft.hard_rules.high_risk_rpm_enabled ||
+                    save.isPending
+                  }
+                  value={draft.hard_rules.high_risk_max_rpm}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      hard_rules: {
+                        ...draft.hard_rules,
+                        high_risk_max_rpm: Math.max(
+                          0,
+                          Math.floor(Number(e.target.value) || 0)
+                        ),
+                      },
+                    })
+                  }
+                  className='h-7 w-18 text-right font-mono text-xs tabular-nums'
+                />
+                <span className='text-[var(--text-tertiary)]'>次 / 集群</span>
+              </div>
+              {!highRiskRpmValid ? (
+                <p className='text-xs text-destructive' role='alert'>
+                  窗口须为 1–3600 秒，上限须为 1–100000 次。
+                </p>
+              ) : null}
+            </HardRuleTile>
           </div>
 
           <div className='space-y-3'>
@@ -811,8 +975,11 @@ function Tier2Section({
           {dirty && saved ? (
             <SaveBar
               saving={save.isPending}
+              blockedReason={tier2BlockedReason}
               summary='Tier 2 硬规则配置有未保存修改'
-              onSave={() => save.mutate()}
+              onSave={() => {
+                if (!tier2BlockedReason) save.mutate()
+              }}
               onDiscard={() => setDraft(saved)}
             />
           ) : null}
@@ -861,95 +1028,16 @@ function HardRuleTile({
   )
 }
 
-type Tier3CoreDraft = {
-  enabled: boolean
-  base_url: string
-  model: string
-  safety_threshold: number
-  safety_instruction: string
-}
-
-function tier3DraftOf(data: JevInterceptConfig): Tier3CoreDraft {
-  return {
-    enabled: data.enabled,
-    base_url: data.base_url || '',
-    model: data.model || '',
-    safety_threshold: data.safety_threshold ?? 0.5,
-    safety_instruction: data.safety_instruction || '',
-  }
-}
-
 function Tier3Section({
-  onTier3CoreDirty,
   onRoutingDirty,
-  onJevAdvancedDirty,
+  onJevDirty,
 }: {
-  onTier3CoreDirty: (dirty: boolean) => void
   onRoutingDirty: (dirty: boolean) => void
-  onJevAdvancedDirty: (dirty: boolean) => void
+  onJevDirty: (dirty: boolean) => void
 }) {
   const qc = useQueryClient()
   const jev = useQuery(jevInterceptQueryOptions())
   const guards = useQuery(refusalGuardsQueryOptions())
-
-  const [draft, setDraft] = useState<Tier3CoreDraft | null>(null)
-  const [syncedSig, setSyncedSig] = useState('')
-
-  useEffect(() => {
-    if (!jev.data) return
-    const next = tier3DraftOf(jev.data)
-    const sig = JSON.stringify(next)
-    if (!draft || sig !== syncedSig) {
-      setDraft(next)
-      setSyncedSig(sig)
-    }
-  }, [jev.data, draft, syncedSig])
-
-  const saved = jev.data ? tier3DraftOf(jev.data) : null
-  const dirty =
-    !!draft && !!saved && JSON.stringify(draft) !== JSON.stringify(saved)
-  useEffect(() => onTier3CoreDirty(dirty), [dirty, onTier3CoreDirty])
-
-  const saveCore = useMutation({
-    mutationFn: () => {
-      if (!jev.data || !draft) throw new Error('没有可保存的配置')
-      const nextBase = draft.base_url.trim()
-      const body: Record<string, unknown> = {
-        enabled: draft.enabled,
-        base_url: nextBase,
-        model: draft.model.trim(),
-        safety_threshold: Number(draft.safety_threshold ?? 0.5),
-        safety_instruction: draft.safety_instruction,
-      }
-      const existingEndpoints = jev.data.endpoints ?? []
-      if (!nextBase) {
-        body.endpoints = []
-        body.api_keys = []
-      } else if (
-        existingEndpoints.length > 0 &&
-        existingEndpoints[0]?.base_url !== nextBase
-      ) {
-        body.endpoints = existingEndpoints.map((ep, index) => ({
-          base_url: index === 0 ? nextBase : ep.base_url,
-          from_base_url: ep.base_url,
-          append: true,
-          api_keys: [],
-        }))
-      }
-      return api<JevInterceptConfig>('/api/panel/jev-intercept', {
-        method: 'PUT',
-        body: JSON.stringify(body),
-      })
-    },
-    onSuccess: (data) => {
-      toast.success('已保存 Tier 3 JEV 核心配置')
-      const next = tier3DraftOf(data)
-      setDraft(next)
-      setSyncedSig(JSON.stringify(next))
-      qc.setQueryData(jevInterceptQueryOptions().queryKey, data)
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
 
   const saveRouting = useMutation({
     mutationFn: (risk_audit: RiskAuditPolicy) =>
@@ -964,8 +1052,8 @@ function Tier3Section({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const jevEnabled = draft?.enabled ?? jev.data?.enabled
-  const baseEmpty = !(draft?.base_url ?? jev.data?.base_url ?? '').trim()
+  const jevEnabled = jev.data?.enabled
+  const baseEmpty = !(jev.data?.base_url ?? '').trim()
   const tone =
     jevEnabled && baseEmpty && !jev.isError
       ? STATE_TONE.unset
@@ -978,115 +1066,19 @@ function Tier3Section({
       action={<StatusMark tone={tone} />}
     >
       <div className='space-y-6 p-4'>
-        {jev.error ? (
-          <p className='text-sm text-destructive' role='alert'>
-            {jev.error.message}
-          </p>
-        ) : !draft ? (
-          <div className='h-36 animate-pulse bg-muted/40' aria-busy='true' />
-        ) : (
-          <div className='space-y-4'>
-            <ToggleList>
-              <ToggleItem
-                label='启用 JEV 决策模型'
-                desc='未配置接口地址时自动跳过。低于安全阈值触发拦截；命中边缘分差按下方目标降级出站。'
-              >
-                <Switch
-                  checked={draft.enabled}
-                  disabled={saveCore.isPending}
-                  onCheckedChange={(enabled) => setDraft({ ...draft, enabled })}
-                />
-              </ToggleItem>
-            </ToggleList>
+        <p className='flex items-start gap-2 rounded-lg border border-select-border/40 bg-select-surface/60 px-3 py-2 text-xs text-foreground'>
+          <Info
+            className='mt-0.5 size-3.5 shrink-0 text-select-fg'
+            aria-hidden='true'
+          />
+          <span>
+            送审边界：仅提取纯用户消息、可解析文本附件与末尾可疑伪造预填，
+            <strong>不发送系统提示词与普通历史</strong>，最多送审{' '}
+            <strong>8,000 tokens</strong>，优先保留最新一轮。
+          </span>
+        </p>
 
-            <p className='flex items-start gap-2 rounded-lg border border-select-border/40 bg-select-surface/60 px-3 py-2 text-xs text-foreground'>
-              <Info
-                className='mt-0.5 size-3.5 shrink-0 text-select-fg'
-                aria-hidden='true'
-              />
-              <span>
-                送审边界：仅提取纯用户消息、可解析文本附件与末尾可疑伪造预填，
-                <strong>不发送系统提示词与普通历史</strong>，最多送审{' '}
-                <strong>8,000 tokens</strong>，优先保留最新一轮。
-              </span>
-            </p>
-
-            <div className='grid gap-3 sm:grid-cols-3'>
-              <div className='space-y-1.5 sm:col-span-2'>
-                <Label htmlFor='tier3-base-url'>JEV 主接口地址</Label>
-                <div className='flex gap-2'>
-                  <Input
-                    id='tier3-base-url'
-                    className='font-mono text-xs'
-                    value={draft.base_url}
-                    placeholder='https://api.typesafe.ai'
-                    onChange={(e) =>
-                      setDraft({ ...draft, base_url: e.target.value })
-                    }
-                  />
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='outline'
-                    onClick={() =>
-                      setDraft({
-                        ...draft,
-                        base_url: 'https://api.typesafe.ai',
-                      })
-                    }
-                  >
-                    默认
-                  </Button>
-                </div>
-              </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='tier3-model'>模型</Label>
-                <Input
-                  id='tier3-model'
-                  className='font-mono text-xs'
-                  value={draft.model}
-                  placeholder='jev-latest'
-                  onChange={(e) =>
-                    setDraft({ ...draft, model: e.target.value })
-                  }
-                />
-              </div>
-            </div>
-
-            <div className='grid gap-3 sm:grid-cols-[10rem_minmax(0,1fr)]'>
-              <div className='space-y-1.5'>
-                <Label htmlFor='tier3-threshold'>安全阈值 (0–1)</Label>
-                <Input
-                  id='tier3-threshold'
-                  type='number'
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  className='tabular-nums'
-                  value={draft.safety_threshold}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      safety_threshold: Number(e.target.value),
-                    })
-                  }
-                />
-              </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='tier3-instruction'>简短自定义审核提示词</Label>
-                <Textarea
-                  id='tier3-instruction'
-                  rows={2}
-                  value={draft.safety_instruction}
-                  placeholder='留空则仅使用内置题库；填写后会额外附带该审核要求。'
-                  onChange={(e) =>
-                    setDraft({ ...draft, safety_instruction: e.target.value })
-                  }
-                />
-              </div>
-            </div>
-          </div>
-        )}
+        <ModelSettings onDirtyChange={onJevDirty} />
 
         {guards.data ? (
           <Group
@@ -1104,21 +1096,7 @@ function Tier3Section({
           </Group>
         ) : null}
 
-        <div className='space-y-3'>
-          <Fold title='高级：多节点 Key 健康、前置小模型预筛与题库管理'>
-            <ModelSettings onDirtyChange={onJevAdvancedDirty} />
-          </Fold>
-          <JevUsagePanel />
-        </div>
-
-        {dirty && saved ? (
-          <SaveBar
-            saving={saveCore.isPending}
-            summary='Tier 3 JEV 核心配置有未保存修改'
-            onSave={() => saveCore.mutate()}
-            onDiscard={() => setDraft(saved)}
-          />
-        ) : null}
+        <JevUsagePanel />
       </div>
     </Panel>
   )

@@ -13,7 +13,6 @@ export type ImageBilling =
       model_prices_usd?: Record<string, number>
     }
 
-/** all_resources = 全部可用资源（含内置虚拟池），不绑定账号池。 */
 export type ImagePoolBindingMode = 'all_resources' | 'strict_pool'
 
 export type ImagePolicy = {
@@ -31,7 +30,6 @@ export type ImagePolicy = {
 export type KeyPlatform = 'anthropic' | 'openai' | 'google'
 export type KeyAccessMode = 'all' | 'scoped'
 
-/** 保存范围时提交的字段；预览接口收同一组。`all` 时 platforms 必须为空。 */
 export type KeyScope = {
   access_mode: KeyAccessMode
   platforms: KeyPlatform[]
@@ -58,7 +56,6 @@ export type KeyConversionReason =
   | 'downgrade_channels'
   | 'scope_differs'
 
-/** 旧密钥改用新规则的建议范围。equivalent = 与现在的实际范围完全一致。 */
 export type KeyScopeConversion = KeyScopeChange & {
   access_mode: KeyAccessMode
   platforms: KeyPlatform[]
@@ -69,7 +66,6 @@ export type KeyScopeConversion = KeyScopeChange & {
   reason: KeyConversionReason | null
 }
 
-/** 后端算出的实际范围。数量为 null 表示暂时不知道，不能当成 0。 */
 export type KeyScopeSummary = {
   kind: 'new' | 'legacy' | 'image_only'
   access_mode: KeyAccessMode | null
@@ -86,7 +82,6 @@ export type KeyScopePreview = {
   account_count: number | null
   channel_count: number | null
   platforms: Partial<Record<KeyPlatform, number | null>>
-  /** extra = 相对其余选择多出的数量。 */
   pools: {
     id: string
     account_count: number
@@ -94,7 +89,6 @@ export type KeyScopePreview = {
     accounts_extra: number
     channels_extra: number
   }[]
-  /** 仅预览已有密钥时返回。 */
   change: KeyScopeChange | null
 }
 
@@ -102,7 +96,6 @@ export type ApiKeyItem = {
   key_mode?: 'standard' | 'image_only'
   access_mode?: KeyAccessMode | null
   platforms?: KeyPlatform[] | null
-  /** 读取分组池失败时后端会省略，不能当成「全部可用」。 */
   scope_summary?: KeyScopeSummary
   user_id?: string | null
   rate_limit_5h?: number
@@ -117,14 +110,10 @@ export type ApiKeyItem = {
   openai_speed_policy?: OpenaiSpeedPolicy | null
   id: string
   name?: string
-  /** 旧字段别名。列表请用 `key_prefix` / `maskApiKeyItem()`。 */
   prefix?: string
   key_prefix?: string
   key_suffix?: string
-  /**
-   * 列表接口返回掩码（含 `…`）。明文只出现在 create / reveal / rotate 的一次性响应里，
-   * 不得渲染到列表、title、toast、console。
-   */
+  // SECURITY: plaintext only in create/reveal/rotate response; never render in list/title/toast/console.
   key?: string
   revealable?: boolean
   status?: string
@@ -134,10 +123,6 @@ export type ApiKeyItem = {
   owner_id?: string | null
   allowed_endpoints?: string[]
   allowed_gemini_envs?: string[]
-  /**
-   * 入站 device_id 是否可信（默认 trusted）。untrusted = 中转 Key：多个终端用户共用中转的
-   * device_id，风控不按它写/查设备封禁，会话封禁、拒答指纹、相似拦截照常。仅管理员可改。
-   */
   device_id_trust?: 'trusted' | 'untrusted'
   max_concurrency?: number
   quota_requests?: number
@@ -151,17 +136,14 @@ export type ApiKeyItem = {
   last_used_at?: string
   requests?: number
   inflight?: number
-  /** all = 全局可调度。anthropic / openai 必须带 allowed_vms。 */
   group_type?: 'all' | 'anthropic' | 'openai' | 'gemini'
   allowed_vms?: string[]
-  /** 新版统一分组池绑定字段（兼容旧 vm_pool_id / vm_pool_name）。 */
   pool_binding_mode?: 'strict_pool' | 'legacy_scope' | ImagePoolBindingMode
   default_pool_id?: string | null
   default_pool_name?: string | null
   allowed_pool_ids?: string[]
   vm_pool_id?: string | null
   vm_pool_name?: string | null
-  /** 允许的模型（按客户端请求里的名字精确匹配，不分大小写）。空 = 不限。 */
   allowed_models?: string[]
 }
 
@@ -177,7 +159,6 @@ export type ApiKeysPayload = {
   keys?: ApiKeyItem[]
   total?: number
   active?: number
-  /** 创建时不填并发所用的系统默认值。 */
   default_key_concurrency?: number
 }
 
