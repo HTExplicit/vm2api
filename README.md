@@ -51,7 +51,7 @@
 
 控制面镜像默认使用 `ghcr.io/htexplicit/vm2api`，通过 `VM2API_IMAGE` 配置；`VM2API_GITHUB_REPO` 指定发布仓库，Compose 会传入控制面，面板更新默认检查本 fork 的公开 Release。槽位闭源二进制由 `deploy/payload.json` 固定上游来源、版本、大小和 SHA256；`kin-egress` 随官方固定载荷提供，客体系统镜像来源保持原配置。
 
-当前发布 **linux/amd64** 控制面镜像、21 个上游固定载荷和 `build-provenance.json`，共 22 个附件。按官方 `payload-2026.12.29-codex-kernel-0.5.34` 和 `payload-2026.12.28-crag-6.0.48` 核对原版 CLI、槽内核、换票助手、出口程序和已签名 CRAG 标准归档。来源清单记录提交、镜像 digest 和实际附件校验值。发布流程先准备草稿，再构建推送版本镜像并提取、校验、上传附件，核验 GHCR 匿名访问后才移动镜像 `latest` 并公开 Release。若新建包为私有，维护者需设为 Public；匿名访问检查失败时保留草稿，修正包权限后可重跑失败的 `publish` job。当前不提供 ARM64 控制面镜像。
+维护版 `v2.0.29401` 以 **linux/amd64** 离线镜像归档、21 个固定载荷和 `build-provenance.json` 交付，共 23 个附件。请按 [Release](https://github.com/HTExplicit/vm2api/releases/tag/v2.0.29401) 校验归档和镜像 ID，使用 `docker image load` 导入并以 `--pull never` 重建控制面。本版不更新 GHCR `latest`。载荷按官方 `payload-2026.12.29-codex-kernel-0.5.34` 和 `payload-2026.12.28-crag-6.0.48` 校验，来源清单记录源码提交、镜像摘要和附件校验值。
 
 普通 CLI/Codex 集群槽不依赖可选 CRAG 包，cc-node 继续可选。镜像携带原签名 `v6.0.48` standard 工厂包；入口仅在工厂缺失时预装，已有工厂、自定义来源和下载选择保持，预装不选择或激活 CRAG。控制面升级不主动拉取最新 CRAG 或当前应用标签的 CLI，统一收尾按当前模板和已选缓存同步适用槽的差异，并核验服务。运行中的 Claude 槽有载荷差异时可能重启；停止槽不开机，人工调度关闭保持，内核重启不暂停调度。非空且全部为本地 Codex 时跳过 CRAG 与无适用目标 CLI 同步，启动恢复器在控制面替换后补起 Codex 内核。CRAG 下载与应用发布分仓，内核页通过固定载荷标签拉取和明确确认安装；已选下载缓存优先于工厂，同步不构成长期固定已装版本。
 
@@ -63,7 +63,7 @@ Claude Code 默认使用槽内原生授权终端生成链接并处理回调。CA
 
 GPT 登录与 SIWC 授权使用 [ShardBrowser](https://github.com/ProxyShard/ShardBrowser)。控制面用 Rust 管理运行目录、账号窗口、授权回调和逐槽代理。管理员在设置的 OpenAI 接入页安装浏览器，镜像不包含浏览器内核。应用升级保留原账号资料，登录状态及授权按各服务实际返回为准。
 
-已登录的 GPT 槽位可在凭据面板绑定 [Sign in with ChatGPT（SIWC）](https://developers.openai.com/siwc/token-sharing-open-source)。管理员选择槽位浏览器或手动回调，成功后立即用该槽的 ChatGPT 计划。这条路径支持 Responses、Chat Completions、Messages 和 Responses WebSocket，按槽位出口调用并沿用额度调度。切回普通 Codex 后，运行中的槽位仍会自动续期 SIWC。停机或禁用槽位会暂停新续期，本地解绑会清除槽位的 SIWC 令牌。面板区分已绑定、自动续期已验证和等待恢复。备份时须连同槽位凭据保留 `vms/.siwc-renewals/`，不要删除待确认的换票记录来强制重试。仅从历史归档恢复且缺少在线凭据时，应在访问令牌到期前重新绑定。详见[持续推理与续期](docs/API.md#codex-持续推理)。
+独立 SIWC 仅保活，不加入推理调度。新授权需要先确认风险提示，已有绑定继续沿用。已登录的 GPT 槽位可在凭据面板绑定 [Sign in with ChatGPT（SIWC）](https://developers.openai.com/siwc/token-sharing-open-source)。管理员选择槽位浏览器或手动回调，成功后立即用该槽的 ChatGPT 计划。这条路径支持 Responses、Chat Completions、Messages 和 Responses WebSocket，按槽位出口调用并沿用额度调度。切回普通 Codex 后，运行中的槽位仍会自动续期 SIWC。停机或禁用槽位会暂停新续期，本地解绑会清除槽位的 SIWC 令牌。面板区分已绑定、自动续期已验证和等待恢复。备份时须连同槽位凭据保留 `vms/.siwc-renewals/`，不要删除待确认的换票记录来强制重试。仅从历史归档恢复且缺少在线凭据时，应在访问令牌到期前重新绑定。详见[持续推理与续期](docs/API.md#codex-持续推理)。
 
 Codex 生图默认将 `gpt-image-2` 转发为 `gpt-image-2.6-sunburst`。管理员可更换目标或恢复直通，详见[图像模型映射](docs/API.md#图像模型映射)。
 
