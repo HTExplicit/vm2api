@@ -64,7 +64,6 @@ export function routingQueryOptions() {
   })
 }
 
-/** 显示账号上限和调度状态的查询，按前缀刷新。 */
 export const ACCOUNT_KEYS = [
   ['panel', 'vms'],
   ['panel', 'vm'],
@@ -239,7 +238,6 @@ export function runHealthProbe(
   })
 }
 
-/** `GET /api/panel/outbound-profile` → `vm2-panel/src/handlers/proxies.rs`. */
 export type OutboundProfile = {
   preset: string
   cli_version: string
@@ -254,6 +252,38 @@ export function outboundProfileQueryOptions() {
     queryKey: ['panel', 'outbound-profile'] as const,
     queryFn: () =>
       api<{ profile: OutboundProfile }>('/api/panel/outbound-profile'),
+  })
+}
+
+export type ClientReleaseChannelStatus = {
+  latest: string | null
+  previous: string | null
+  effective_required: string | null
+  embedded_floor?: string | null
+  embedded_cli_floor?: string | null
+  in_grace_window: boolean
+  pub_date?: string | null
+  source: string | null
+  fetched_at: string | null
+  last_error: string | null
+}
+
+export type ClientReleasesPayload = {
+  config: Record<string, unknown>
+  claude_cli: ClientReleaseChannelStatus
+  claude_desktop: ClientReleaseChannelStatus
+}
+
+export function clientReleasesQueryOptions() {
+  return queryOptions({
+    queryKey: ['panel', 'client-releases'] as const,
+    queryFn: () => api<ClientReleasesPayload>('/api/panel/client-releases'),
+  })
+}
+
+export function refreshClientReleases() {
+  return api<ClientReleasesPayload>('/api/panel/client-releases/refresh', {
+    method: 'POST',
   })
 }
 

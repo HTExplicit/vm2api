@@ -163,6 +163,7 @@ fn thirty_local_compactions_do_not_accumulate_old_turns_or_pending_calls() {
             ws_extract_request_defaults(body),
             resolved.ws_chain_session_id,
             false,
+            None,
             resolved.metadata.unwrap(),
         );
         next = body["input"].clone();
@@ -199,6 +200,7 @@ fn local_compaction_requires_the_same_owner_but_no_live_parent() {
             defaults,
             Some("session".into()),
             false,
+            None,
             metadata(),
         );
         replay.mark_local_interrupt("resp_parent");

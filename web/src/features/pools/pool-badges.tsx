@@ -107,13 +107,6 @@ export function PoolRoleBadge({
   )
 }
 
-/**
- * 强视觉区分：
- * - OpenAI / Google：中性灰「无 Prompt 注入 / 透传」
- * - Anthropic `official`：鲜明青绿实感徽章「官方提示词」
- * - Anthropic `zero_inject`：高辨识琥珀橙徽章「0注入」
- * - `override` / `append` / `inherit_global` / `passthrough` 各自清晰辨识
- */
 export function PromptModeBadge({
   providerScope,
   mode,
@@ -252,13 +245,21 @@ export function WeightTierBadge({
       )}
       title={
         valid
-          ? `有效权重等级 ${n}（${override ? '池成员覆盖' : isManual ? '手动 manual' : '自动 auto'}，1–10 数值越高越优先）`
+          ? `有效权重等级 ${n}（${mode === 'fixed' ? '降智固定' : override ? '池成员覆盖' : isManual ? '手动 manual' : '自动 auto'}，1–10 数值越高越优先）`
           : '未设置权重等级'
       }
     >
       <span>有效 {valid ? n : '—'}</span>
       <span className='font-sans text-[10px] font-normal opacity-80'>
-        ({override ? '池覆写' : isManual ? 'manual' : 'auto'})
+        (
+        {mode === 'fixed'
+          ? '降智固定'
+          : override
+            ? '池覆写'
+            : isManual
+              ? 'manual'
+              : 'auto'}
+        )
       </span>
     </span>
   )

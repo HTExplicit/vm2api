@@ -34,7 +34,6 @@ pub(super) fn claude_upstream_event_decoder_handles_full_sse_lifecycle_and_rejec
         &mut events,
     )
     .unwrap();
-    // Split signature across two `signature_delta` chunks to verify lossless concatenation
     dec.decode_chunk(
         Some("content_block_delta"),
         r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_part_A_"}}"#,
@@ -132,7 +131,6 @@ pub(super) fn claude_upstream_event_decoder_handles_full_sse_lifecycle_and_rejec
         }
     );
 
-    // Truncated stream WITHOUT `message_stop` MUST fail closed in `finish()`!
     let mut trunc_dec = ClaudeUpstreamEventDecoder::new();
     let mut trunc_events = Vec::new();
     trunc_dec
@@ -146,7 +144,6 @@ pub(super) fn claude_upstream_event_decoder_handles_full_sse_lifecycle_and_rejec
 }
 
 pub(super) fn advisor_decode_records_owner_and_rejected_beta_strips_history_pairs() {
-    // 1. Decode SSE path binds `advisor_redacted_result.encrypted_content` to its account.
     let enc = "enc_adv_decode_sse_owner_0001";
     let mut dec = ClaudeUpstreamEventDecoder::with_account_id("acct-adv-dec");
     let mut evs = Vec::new();
@@ -173,8 +170,6 @@ pub(super) fn advisor_decode_records_owner_and_rejected_beta_strips_history_pair
         )
     );
 
-    // 2. Sticky-rejected `advisor-tool-2026-03-01`: drop advisor tool, beta, and history pairs
-    //    while keeping the rest of the turn and strict role alternation.
     let opaque = |turn: u32, payload: Value| FlatItem {
         turn_index: turn,
         role: FlatRole::Assistant,
@@ -222,6 +217,11 @@ pub(super) fn advisor_decode_records_owner_and_rejected_beta_strips_history_pair
     req.items.push(FlatItem::user_text(4, "last"));
     let mut adv = FlatToolDef::function("advisor", None, json!({"type": "object"}));
     adv.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "claude-opus-4-6"
+    }));
     req.tools.push(adv);
     req.after_parse();
     let draft = AttemptDraft::from_shared(Arc::new(req));
@@ -436,10 +436,6 @@ pub(super) fn cc_native_decoder_preserves_web_search_tool_result_citations_and_u
 }
 
 pub(super) fn message_delta_safeguard_results_survive_the_flat_ir_path() {
-    // #4423: Auto-mode approvals ride the final message_delta; the decoder
-    // must attach them to the terminal Stop event so the flat-IR re-encode
-    // path (raw SSE fast path exited via path rewrites/redactions) can pass
-    // them through instead of silently dropping the inline safety check.
     let mut dec = ClaudeUpstreamEventDecoder::new();
     let mut events = Vec::new();
     dec.decode_chunk(

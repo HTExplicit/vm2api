@@ -1,13 +1,4 @@
-//! Side panels of the scrolling log page: `/api/panel/usage-logs/{summary,filter-options,
-//! session-suggestions,active-sessions,overview}`.
-//!
-//! Ports panel-routes.mjs:4810-4882 and, from usage-logs-view.mjs, the PostgreSQL paths Node takes in
-//! production: `SUMMARY_SELECT_COLUMNS` / `aggregateScannedSummaryRows` / `toSummary` /
-//! `_summaryPgAsync` (:1366-1431, :2024-2037, :3041-3063), `buildVmFilterOptions` (:307-337),
-//! `_filterOptionsPgAsync` / `filterOptionsAsync` (:2165-2332), `_sessionSuggestionsPgAsync`
-//! (:2334-2362), `_buildActiveSessionsSql` / `_activeSessionsPgAsync` / `mapRawActiveSessionRow` /
-//! `activeSessionsAsync` (:1315-1340, :2404-2577, :2621-2840), `formatOverviewResult` /
-//! `_overviewPgAsync` / `overviewAsync` (:1433-1461, :2887-3039).
+//! `*ActualCost` is the settled charge (`actual_cost`); `totalCost` is the base price before multipliers (`total_cost`).
 
 use super::RequestMeta;
 use super::logs::store_failed;
@@ -59,14 +50,12 @@ const OPTION_LIMIT: i64 = 200;
 pub const CLIENT_SESSION_SQL: &str = "NULLIF(NULLIF(session_id, ''), '第三方')";
 pub const PROMPT_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 
-/// `CONVERSATION_KEY_SQL`.
 pub fn conversation_key_sql() -> String {
     format!(
         "COALESCE({CLIENT_SESSION_SQL}, CASE WHEN scheduler_session_id NOT LIKE '%:bg:%' THEN scheduler_session_id END, outbound_session_id)"
     )
 }
 
-/// `SUCCESS_PRED` (usage-log-preds.mjs:16).
 pub fn success_pred() -> String {
     format!(
         "(status < 400 AND (error_code IS NULL OR error_code = '' OR error_code IN ({})))",
@@ -74,7 +63,6 @@ pub fn success_pred() -> String {
     )
 }
 
-/// `ownerPredPg(owner, start)`: `(sql, bound owner)`.
 pub fn owner_pred_pg(owner: Option<&str>, idx: usize) -> Option<(String, String)> {
     let id = js_trim(owner.unwrap_or("")).to_owned();
     if id.is_empty() {
@@ -103,7 +91,6 @@ fn refs(p: &Params) -> Vec<&(dyn ToSql + Sync)> {
         .collect()
 }
 
-/// `clampInt(v, min, max, fallback)` on a query-string value.
 pub fn clamp_int(v: Option<&str>, min: i64, max: i64, fallback: i64) -> i64 {
     let Some(s) = v.filter(|s| !s.is_empty()) else {
         return fallback;
@@ -132,9 +119,6 @@ fn cache_failed(e: &str) -> Response {
     crate::response::internal_error()
 }
 
-// ------------------------------------------------------------------------------ summary
-
-/// `toSummary(row)`.
 fn to_summary(row: &Value) -> Value {
     let g = |k: &str| num(row.get(k));
     let input = g("input_tokens");
@@ -185,7 +169,6 @@ fn summary_select_columns() -> String {
     )
 }
 
-/// `aggregateScannedSummaryRows(rawRows, keep)`.
 fn aggregate_scanned(raw: &[Value], keep: impl Fn(&Value) -> bool) -> Value {
     let rows: Vec<Value> = raw
         .iter()
@@ -256,7 +239,6 @@ fn aggregate_scanned(raw: &[Value], keep: impl Fn(&Value) -> bool) -> Value {
     to_summary(&Value::Object(acc))
 }
 
-/// `_summaryPgAsync(pool, filters)`.
 pub async fn summary_data(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Value, String> {
     let view = d.store.usage_logs_view(Some(d.muted()));
     let (sessions, _, _) = super::logs::session_context(d, &view, filters, false, d.store.now_ms())
@@ -326,12 +308,9 @@ async fn summary(
     }
 }
 
-// ------------------------------------------------------------------------------ filter options
-
 /// ICU root collation order of the ASCII punctuation that occurs in slot ids.
 const PUNCT_ORDER: &str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
 
-/// `a.localeCompare(b)` approximated for ids (punctuation < digits < letters, case-insensitive first).
 pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
     let key = |s: &str| -> Vec<(u8, u32)> {
         s.chars()
@@ -351,13 +330,11 @@ pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
             .collect()
     };
     key(a).cmp(&key(b)).then_with(|| {
-        // Tertiary: lowercase before uppercase.
         let case = |s: &str| -> Vec<bool> { s.chars().map(char::is_uppercase).collect() };
         case(a).cmp(&case(b))
     })
 }
 
-/// `buildVmFilterOptions(vmIds, names)`.
 pub fn build_vm_filter_options(vm_ids: &[String], names: &Names) -> Vec<Value> {
     let order = |p: Option<&str>| match p {
         Some("anthropic") => 0,
@@ -398,7 +375,6 @@ fn cmp_js_default(a: &str, b: &str) -> std::cmp::Ordering {
     vm2_store::jscompat_local::cmp_utf16(a, b)
 }
 
-/// `filterOptionsAsync({ owner_user_id })` value (raw PG options + names).
 pub async fn filter_options_data(d: &UsageDeps, owner: Option<&str>) -> Result<Value, String> {
     let owner_id = owner
         .map(js_trim)
@@ -699,8 +675,6 @@ async fn filter_options(
     }
 }
 
-// ------------------------------------------------------------------------------ session suggestions
-
 pub async fn session_suggestions_data(
     d: &UsageDeps,
     q: &str,
@@ -770,9 +744,6 @@ async fn session_suggestions(
     }
 }
 
-// ------------------------------------------------------------------------------ active sessions
-
-/// `loadOwnerKeyIdsAsync(db, owner)` (errors → empty).
 pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
     if let Some(ids) = vm2_store::usage_logs_view::owner_key_scope(owner) {
         return ids;
@@ -920,7 +891,6 @@ fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
     )
 }
 
-/// `mapRawActiveSessionRow(r, names)`.
 fn map_active_session(r: &Value, names: &Names) -> Value {
     let sv = logview::resolve_log_slot_view(r.get("vm_id"), r.get("account"), names);
     let name_of = |k: &str, map: &std::collections::HashMap<String, String>| match r.get(k) {
@@ -954,11 +924,10 @@ fn map_active_session(r: &Value, names: &Names) -> Value {
         "lastStatus": nullable_num(r.get("status")),
         "lastDurationMs": nullable_num(r.get("duration_ms")),
         "totalTokens": number_value(num(r.get("tokens"))),
-        "totalCost": number_value(num(r.get("cost"))),
+        "totalActualCost": number_value(num(r.get("cost"))),
     })
 }
 
-/// `activeSessionsAsync` base (PG rows + names), before the live overlay.
 pub async fn active_sessions_base(
     d: &UsageDeps,
     mins: i64,
@@ -1059,9 +1028,6 @@ async fn active_sessions(
     send_cached_json(&meta, StatusCode::OK, &ok(data), None, None)
 }
 
-// ------------------------------------------------------------------------------ overview
-
-/// `formatOverviewResult(today, yesterday, activeSessions, rpm)`.
 fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value) -> Value {
     let t = |k: &str| num(today.get(k));
     let avg = |v: Option<&Value>| match v {
@@ -1077,7 +1043,6 @@ fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value
         "activeSessions": number_value(num(Some(active))),
         "rpm": number_value(num(Some(rpm))),
         "todayRequests": number_value(t("requests")),
-        "todayCost": number_value(t("cost")),
         "todayActualCost": number_value(t("actual_cost")),
         "todayErrors": number_value(t("errors")),
         "todayTokens": number_value(input + output + cache_read + cache_creation),
@@ -1091,12 +1056,11 @@ fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value
         "todayAvgDurationMs": avg(today.get("avg_duration_ms")),
         "todayAvgTtftMs": avg(today.get("avg_ttft_ms")),
         "yesterdayRequests": number_value(num(yesterday.get("requests"))),
-        "yesterdayCost": number_value(num(yesterday.get("cost"))),
+        "yesterdayActualCost": number_value(num(yesterday.get("actual_cost"))),
         "yesterdayAvgDurationMs": avg(yesterday.get("avg_duration_ms")),
     })
 }
 
-/// `_overviewPgAsync(pool, { tz, owner_user_id, now })`.
 pub async fn overview_data(
     d: &UsageDeps,
     zone: &str,
@@ -1127,7 +1091,6 @@ pub async fn overview_data(
         "
       SELECT COUNT(*) FILTER (WHERE created_at >= $3) AS requests,
              COUNT(*) FILTER (WHERE created_at >= $3 AND {ep}) AS errors,
-             COALESCE(SUM(total_cost) FILTER (WHERE created_at >= $3), 0) AS cost,
              COALESCE(SUM(actual_cost) FILTER (WHERE created_at >= $3), 0) AS actual_cost,
              COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $3), 0) AS input_tokens,
              COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $3), 0) AS output_tokens,
@@ -1166,7 +1129,7 @@ pub async fn overview_data(
                 format!(
                     "
         SELECT COUNT(*) AS requests,
-               COALESCE(SUM(actual_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost,
                AVG(duration_ms) AS avg_duration_ms
         FROM usage_logs WHERE {}
         ",
@@ -1176,7 +1139,7 @@ pub async fn overview_data(
             )
             .await
         } else {
-            Ok(json!({ "requests": 0, "cost": 0, "avg_duration_ms": null }))
+            Ok(json!({ "requests": 0, "actual_cost": 0, "avg_duration_ms": null }))
         }
     };
     let (recent, yesterday) = tokio::join!(run(recent_sql, rp), yesterday);
@@ -1211,19 +1174,12 @@ async fn overview(
         let (zone, owner) = (zone2.clone(), owner2.clone());
         async move { overview_data(&d, &zone, owner.as_deref(), now).await }
     });
-    let (base, inflight) = tokio::join!(
-        d.cache
-            .swr("overview", &params, load, 5_000, 15_000, bypass),
-        crate::live_logs::inflight_count(&d, owner.as_deref(), now)
-    );
-    let base = match base {
-        Ok(e) => e.value,
-        Err(e) => return cache_failed(&e),
-    };
-    let mut data = (*base).clone();
-    if let Some(o) = data.as_object_mut() {
-        o.insert("inflightCount".into(), json!(inflight));
-        o.insert("inflight_count".into(), json!(inflight));
+    match d
+        .cache
+        .swr("overview", &params, load, 5_000, 15_000, bypass)
+        .await
+    {
+        Ok(e) => send_cached_json(&meta, StatusCode::OK, &ok((*e.value).clone()), None, None),
+        Err(e) => cache_failed(&e),
     }
-    send_cached_json(&meta, StatusCode::OK, &ok(data), None, None)
 }

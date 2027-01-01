@@ -2,8 +2,6 @@ use gateway_store::{PgPool, build_pg_pool, hmac_sha256_hex, resolve_api_key_hash
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// Startup loads sticky routes and credential health together. The minimal PG
-// fixtures need the same penalty columns as the deployed scheduler schema.
 pub(crate) const SCHEDULER_HEALTH_SCHEMA: &str = concat!(
     include_str!("../../../../../../migrations/040_credential_health_states.sql"),
     include_str!("../../../../../../migrations/049_codex_slot_revision.sql"),
@@ -20,11 +18,33 @@ pub(crate) struct TestPg {
     pub(crate) schema: String,
     pub(crate) url: String,
     pub(crate) pool: PgPool,
+    server_url: Option<String>,
 }
 
 impl TestPg {
     pub(crate) async fn open(tag: &str) -> Option<Self> {
-        let base_url = test_pg_url()?;
+        Some(Self::open_at(test_pg_url()?, tag).await)
+    }
+
+    pub(crate) async fn open_own_database(tag: &str) -> Option<Self> {
+        let server_url = test_pg_url()?;
+        let name = Self::unique_name(tag);
+        let admin = build_pg_pool(&server_url, 2).expect("build admin pg pool");
+        let client = admin.get().await.expect("connect admin pg");
+        client
+            .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+            .await
+            .expect("create isolated e2e database");
+        drop(client);
+        admin.close();
+        let mut own = url::Url::parse(&server_url).expect("VM2API_TEST_PG_URL is a URL");
+        own.set_path(&name);
+        let mut pg = Self::open_at(own.into(), tag).await;
+        pg.server_url = Some(server_url);
+        Some(pg)
+    }
+
+    fn unique_name(tag: &str) -> String {
         static SEQ: AtomicUsize = AtomicUsize::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -36,11 +56,15 @@ impl TestPg {
             .filter(|c| c.is_ascii_alphanumeric())
             .take(14)
             .collect();
-        let schema = format!(
+        format!(
             "e2e_{clean}_{}_{}_{n}",
             std::process::id(),
             nanos % 1_000_000
-        );
+        )
+    }
+
+    async fn open_at(base_url: String, tag: &str) -> Self {
+        let schema = Self::unique_name(tag);
         let admin = build_pg_pool(&base_url, 2).expect("build admin pg pool");
         let client = admin.get().await.expect("connect admin pg");
         client
@@ -53,24 +77,34 @@ impl TestPg {
         let sep = if base_url.contains('?') { '&' } else { '?' };
         let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
         let pool = build_pg_pool(&url, 2).expect("build e2e test pg pool");
-        Some(Self {
+        Self {
             base_url,
             schema,
             url,
             pool,
-        })
+            server_url: None,
+        }
     }
 
     pub(crate) async fn cleanup(self) {
         self.pool.close();
-        if let Ok(admin) = build_pg_pool(&self.base_url, 2) {
+        let (admin_url, sql) = match &self.server_url {
+            Some(server_url) => {
+                let own = url::Url::parse(&self.base_url).expect("own database URL");
+                let name = own.path().trim_start_matches('/');
+                (
+                    server_url,
+                    format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
+                )
+            }
+            None => (
+                &self.base_url,
+                format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.schema),
+            ),
+        };
+        if let Ok(admin) = build_pg_pool(admin_url, 2) {
             if let Ok(client) = admin.get().await {
-                let _ = client
-                    .batch_execute(&format!(
-                        "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
-                        self.schema
-                    ))
-                    .await;
+                let _ = client.batch_execute(&sql).await;
             }
             admin.close();
         }

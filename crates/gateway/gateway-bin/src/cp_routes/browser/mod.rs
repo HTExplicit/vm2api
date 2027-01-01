@@ -173,6 +173,7 @@ impl Context {
                 let r = authlink::generate_auth_url(
                     State(self.state.clone()),
                     Extension(self.meta.clone()),
+                    Extension(self.auth.clone()),
                     Body::from(r#"{"flavor":"codex"}"#),
                 )
                 .await;
@@ -278,6 +279,13 @@ async fn handle(
         } else {
             json!({"active":false,"status":"closed"})
         });
+    }
+    if action == "open"
+        && input["purpose"] == "siwc"
+        && let Err(response) =
+            vm2_panel::handlers::siwc_terms::require_current_terms(&state, &auth).await
+    {
+        return response;
     }
     if action == "open" {
         if current.is_some() || runtime::busy() {

@@ -1,12 +1,3 @@
-//! Codex OAuth credential runtime (`SlotCredRuntime`),
-//! and persistent GPT model policy cache (`GptPolicyCache`) wired into the in-process Rust
-//! control plane.
-//!
-//! 1:1 port of:
-//! - `src/lib/oauth/codex-oauth.mjs` (`generateCodexAuthUrl`, `exchangeCodexAuthCode`,
-//!   `deriveCodexSurfaceStableId`, `parseCodexOAuthCallback`)
-//! - `src/lib/admin/panel-routes.mjs` Codex OAuth import / edit / refresh flows
-
 use super::CpRoutesState;
 use super::codex_catalog::{
     is_gpt_series_id, list_gpt_policy_models, list_image_tool_models,
@@ -61,15 +52,10 @@ const CODEX_OAUTH_DESKTOP_AUTH_URL: &str = "https://chatgpt.com/codex/desktop-au
 const CODEX_OAUTH_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 const CODEX_APP_VERSION: &str = "0.180.0";
 const CODEX_OAUTH_SESSION_TTL_MS: i64 = 10 * 60 * 1000;
-/// `batch: true`: one operator signs in to many accounts before pasting the callbacks back.
 const CODEX_OAUTH_BATCH_SESSION_TTL_MS: i64 = 60 * 60 * 1000;
 const MAX_CODEX_OAUTH_SESSIONS: usize = 1000;
 const SURFACE_STABLE_ID_DOMAIN: &[u8] = b"openai/codex-desktop/surface-stable-id/v1\0";
 const GPT_POLICY_SETTINGS_KEY: &str = "gpt_model_policy";
-
-// ============================================================================
-// Persistent GPT Model Policy Cache (`Platform::OpenAi` in `CatalogPort`)
-// ============================================================================
 
 pub struct GptPolicyCache {
     doc: parking_lot::RwLock<Value>,
@@ -230,10 +216,6 @@ impl GptPolicyCache {
     }
 }
 
-// ============================================================================
-// Codex PKCE Helpers (`src/lib/oauth/codex-oauth.mjs`)
-// ============================================================================
-
 #[derive(Clone, Debug)]
 struct CodexPkceSession {
     state: String,
@@ -390,7 +372,10 @@ pub(super) struct OpenAiJwtClaims {
 
 pub(super) fn normalize_proxy_url(proxy_url: Option<&str>) -> Option<String> {
     proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
-        if s.len() >= 9 && s[..9].eq_ignore_ascii_case("socks5://") {
+        if s.as_bytes()
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"socks5://"))
+        {
             format!("socks5h://{}", &s[9..])
         } else {
             s.to_owned()
@@ -549,7 +534,9 @@ pub(super) fn decode_openai_jwt_full(token: &str) -> OpenAiJwtClaims {
 
 fn looks_like_claude_secret(text: &str) -> bool {
     let t = text.trim();
-    t.len() >= 7 && t[..7].eq_ignore_ascii_case("sk-ant-")
+    t.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"sk-ant-"))
 }
 
 fn looks_like_openai_api_key_line(text: &str) -> bool {
@@ -667,7 +654,6 @@ fn contains_claude_secret_field(doc: &Value) -> bool {
     .any(|s| looks_like_claude_secret(&s))
 }
 
-/// Account documents inside an import, each with its JSON pointer from the document root.
 pub(super) fn collect_import_candidates<'a>(
     doc: &'a Value,
     at: &str,
@@ -696,7 +682,11 @@ pub(super) fn collect_import_candidates<'a>(
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .unwrap_or_default();
-                    if !provider.is_empty() && provider != "openai" && provider != "codex" {
+                    if !provider.is_empty()
+                        && provider != "openai"
+                        && provider != "codex"
+                        && provider != "chatgpt"
+                    {
                         continue;
                     }
                     if let Some(nested_doc) = eobj
@@ -1035,15 +1025,12 @@ struct SlotBackoffState {
     last_status: u16,
 }
 
-/// Per-slot negative-cache / exponential backoff guarding Codex OAuth token refresh
-/// against request storms on transient 429 / 5xx / transport failures.
 #[derive(Default)]
 pub(crate) struct CodexRefreshBackoff {
     slots: Mutex<HashMap<String, SlotBackoffState>>,
 }
 
 impl CodexRefreshBackoff {
-    /// Returns remaining backoff milliseconds if `vm_id` is still cooling down at `now_ms`.
     pub(crate) fn remaining_ms(&self, vm_id: &str, now_ms: i64) -> Option<i64> {
         let key = vm_id.trim();
         if key.is_empty() {
@@ -1055,7 +1042,6 @@ impl CodexRefreshBackoff {
         if rem > 0 {
             Some(rem)
         } else {
-            // Expired cooldown: keep streak cleared lazily once a fresh call succeeds, or evict if stale.
             if now_ms.saturating_sub(entry.backoff_until_ms) > CODEX_REFRESH_BACKOFF_MAX_MS {
                 guard.remove(key);
             }
@@ -1063,10 +1049,6 @@ impl CodexRefreshBackoff {
         }
     }
 
-    /// Record a transient refresh failure (`status == 403 || status == 408 || status == 429 ||
-    /// status >= 500 || status == 0`) and return the applied backoff duration in milliseconds.
-    /// Non-transient statuses (e.g. 400 / 401) return 0. Callers must exclude permanent grant-dead
-    /// revocations before invoking this method.
     pub(crate) fn record_transient_failure(
         &self,
         vm_id: &str,
@@ -1096,7 +1078,6 @@ impl CodexRefreshBackoff {
             backoff_until_ms: 0,
             last_status: status,
         });
-        // Reset streak if previous backoff expired long ago.
         if entry.backoff_until_ms > 0
             && now_ms.saturating_sub(entry.backoff_until_ms) > CODEX_REFRESH_BACKOFF_MAX_MS
         {
@@ -1128,7 +1109,6 @@ impl CodexRefreshBackoff {
     }
 }
 
-/// Parse an HTTP `Retry-After` header (delta-seconds or IMF-fixdate HTTP-date) into bounded ms.
 pub(crate) fn parse_retry_after_ms(header_val: Option<&str>, now_ms: i64) -> Option<i64> {
     let raw = header_val?.trim();
     if raw.is_empty() {
@@ -1152,7 +1132,6 @@ pub(crate) fn parse_retry_after_ms(header_val: Option<&str>, now_ms: i64) -> Opt
     None
 }
 
-/// Minimal RFC 7231 IMF-fixdate parser (`Day, DD Mon YYYY HH:MM:SS GMT`) -> epoch ms.
 fn parse_http_date_ms(raw: &str) -> Option<i64> {
     let (_, rest) = raw.split_once(',')?;
     let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -1188,7 +1167,6 @@ fn parse_http_date_ms(raw: &str) -> Option<i64> {
     {
         return None;
     }
-    // Howard Hinnant civil-from-days inverse.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -1284,10 +1262,6 @@ fn is_shared_kernel_revocation(code: &str, status: u16, message: &str) -> bool {
     is_permanent_revocation_error(status, message)
 }
 
-// ============================================================================
-// GatewaySlotCredRuntime (`impl SlotCredRuntime`)
-// ============================================================================
-
 pub struct GatewaySlotCredRuntime {
     pub project_root: PathBuf,
     pub vm_store: Arc<VmStore>,
@@ -1299,10 +1273,8 @@ pub struct GatewaySlotCredRuntime {
     pub supplier_tags: Arc<SupplierTagStore>,
     codex_per_slot_refresher: Option<Arc<crate::wiring::CodexPerSlotRefresher>>,
     refresh_backoff: Arc<CodexRefreshBackoff>,
-    // Only file-only fixtures run without a grant repository.
     grant_store: Option<Vm2Store>,
     pkce_sessions: Mutex<HashMap<String, CodexPkceSession>>,
-    /// Held from the duplicate check to the commit of a `skip_existing` import.
     new_account: tokio::sync::Mutex<()>,
     siwc_sessions: codex_siwc::Sessions,
     siwc_endpoints: codex_siwc::Endpoints,
@@ -1310,8 +1282,6 @@ pub struct GatewaySlotCredRuntime {
     token_url_override: Mutex<Option<String>>,
 }
 
-// A successful refresh only supersedes older refresh diagnostics. It is
-// neither proof of inference success nor authority to lift a restriction.
 fn clear_old_refresh_error(record: &mut JsObject, refreshed_at: &str) {
     let newer = record
         .get("refresh_error_at")
@@ -1417,10 +1387,11 @@ impl GatewaySlotCredRuntime {
         topology_resync(self.resync_wake.as_ref(), &self.gateway_store, reason);
     }
 
-    pub(super) fn siwc(&self) -> SiwcRuntime {
+    pub(crate) fn siwc(&self) -> SiwcRuntime {
         SiwcRuntime {
             project_root: self.project_root.clone(),
             vm_store: Arc::clone(&self.vm_store),
+            engine: Arc::clone(&self.engine),
             routing: Arc::clone(&self.routing),
             gateway_store: Arc::clone(&self.gateway_store),
             resync_wake: self.resync_wake.clone(),
@@ -1430,7 +1401,6 @@ impl GatewaySlotCredRuntime {
         }
     }
 
-    /// One pass of the `siwc-keepalive` job: `(refreshed, failed)`.
     pub(crate) async fn siwc_keepalive(
         &self,
         now_ms: i64,
@@ -1611,9 +1581,6 @@ impl GatewaySlotCredRuntime {
         })
     }
 
-    /// Persist Codex OAuth revocation onto `vm.json` (`persistCodexCredentialState` +
-    /// `markCodexGrantDead`), report `grant_dead` to `SchedulerEngine`, and trigger topology
-    /// resync so the revoked slot is removed from scheduling immediately.
     async fn mark_codex_grant_dead(
         &self,
         vm_id: &str,
@@ -1764,8 +1731,6 @@ impl GatewaySlotCredRuntime {
         }
     }
 
-    /// Node panel `oauth/refresh` shared branch: `ops/refresh` on the host kernel, then mirror
-    /// the new expiry into `vm.json` (`codex.expires_at` / `refreshed_at`) and resync topology.
     async fn refresh_via_shared_kernel(
         &self,
         vm_id: &str,
@@ -1787,8 +1752,6 @@ impl GatewaySlotCredRuntime {
         {
             return Ok(out);
         }
-        // Automatic renewal is already paced by its own interval; it records failures below but
-        // is not held back by them.
         if automatic.is_none()
             && let Some(rem_ms) = self
                 .refresh_backoff
@@ -1968,8 +1931,6 @@ impl GatewaySlotCredRuntime {
     ) -> Result<(), CodexCredError> {
         match res {
             Ok(committed) => {
-                // A refresh may have no error to clear. Only replacement returns
-                // acceptance of the grant itself.
                 if !committed.publish(store.cache().as_ref()) && replace_credentials {
                     return Err(CodexCredError::new(
                         409,
@@ -1997,8 +1958,6 @@ impl GatewaySlotCredRuntime {
         Ok(())
     }
 
-    /// With `skip_existing`, refuse an account another slot holds; the returned guard keeps a
-    /// concurrent import of the same account out until this one is committed.
     async fn claim_new_account(
         &self,
         vm_id: &str,
@@ -2036,8 +1995,6 @@ impl GatewaySlotCredRuntime {
         if let TokenCommit::Refresh(request) = commit {
             self.check_grant(vm_id, request)?;
         }
-        // A refresh already holds this mutex across the exchange. Replacement
-        // takes it here through the file, VM and runtime-row commit.
         let _guard = if replace_credentials {
             self.lock_grant(vm_id).await
         } else {
@@ -2076,7 +2033,6 @@ impl GatewaySlotCredRuntime {
         let refresh_token = tokens.refresh_token.as_str();
         let id_token = tokens.id_token.as_str();
 
-        // Prefer id_token claims and fill gaps from access_token (`openaiIdentityFromOauthTokens`).
         let id_claims = if id_token.is_empty() {
             OpenAiJwtClaims::default()
         } else {
@@ -2187,10 +2143,6 @@ impl GatewaySlotCredRuntime {
 
         let routing_cur = self.routing.current();
 
-        // ABI 2 single-writer red line: in shared mode the host kernel owns
-        // `codex-credentials.json`; hand it the credential (`CredentialPut`) and only record
-        // the slot as credentialed once the kernel acknowledged the write. Without a reachable
-        // shared kernel (per-slot mode, kernel down) nothing else writes the file.
         let kernel_ack = if self.codex_supervisor.mode() == CodexKernelMode::Shared {
             let vm_val = self
                 .vm_store
@@ -2212,8 +2164,6 @@ impl GatewaySlotCredRuntime {
                         "codex_kernel_unavailable" | "codex_account_upsert_failed"
                     ) =>
                 {
-                    // Node `tryUpsertSharedCodex` → `available: false`: the kernel does not
-                    // serve this account, so the file has no concurrent writer.
                     tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel unavailable; writing codex-credentials.json directly");
                     None
                 }
@@ -2282,7 +2232,6 @@ impl GatewaySlotCredRuntime {
                 codex.set("refreshed_at", JsValue::String(now_iso.clone()));
 
                 if let Some(version) = replacement_version {
-                    // Clear stale identity, token, and quota fields from any previous account.
                     for stale_key in [
                         "account_id",
                         "id_token",
@@ -2838,8 +2787,6 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
 
     fn probe_usage(&self, _vm_id: &str) {}
 
-    // ------------------------------------------------------------------ Codex OAuth flows
-
     async fn codex_generate_auth_url(
         &self,
         vm_id: &str,
@@ -3085,11 +3032,9 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         if vm_id.is_empty() {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
-        // Before the exchange below: a refused import must not spend its refresh token.
         self.siwc().refuse_codex(vm_id)?;
         let mut tokens = parse_codex_import_tokens(body)?;
         if flag(body, "skip_existing") {
-            // Before the exchange: spending a refresh token another slot holds logs it out.
             self.refuse_existing_account(vm_id, &tokens)?;
         }
         if tokens.access_token.is_empty() && !tokens.refresh_token.is_empty() {
@@ -3172,18 +3117,194 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
 
-        // A SIWC credential is unknown to every Codex kernel mode.
         if self.siwc().holds(vm_id) {
             return self.siwc().refresh(vm_id).await;
         }
 
-        // ABI 2 shared mode: the host kernel is the single writer of the credential and runs the
-        // OAuth refresh itself (`ops/refresh`); no local refresh and no fallback to one.
         if self.codex_supervisor.mode() == CodexKernelMode::Shared {
             return self.refresh_via_shared_kernel(vm_id, vm).await;
         }
 
         self.refresh_per_slot(vm_id, vm).await
+    }
+
+    async fn draft_exchange_codex(
+        &self,
+        draft_scope_id: &str,
+        session_id: &str,
+        code: &str,
+        proxy_url: &str,
+    ) -> Result<Value, CodexCredError> {
+        let now_ms = CpRoutesState::now_ms();
+        let session = {
+            let mut guard = self.pkce_sessions.lock();
+            guard.retain(|_, s| now_ms <= s.expires_at_ms);
+            guard.get(session_id).cloned()
+        }
+        .ok_or_else(|| {
+            CodexCredError::new(
+                400,
+                "session_expired",
+                "授权会话不存在或已过期，请重新生成授权链接",
+            )
+        })?;
+        if session.vm_id != draft_scope_id {
+            return Err(CodexCredError::new(
+                400,
+                "session_vm_mismatch",
+                "授权会话与当前草稿不匹配",
+            ));
+        }
+        let (parsed_code, parsed_state) = parse_codex_oauth_callback(code);
+        if parsed_code.is_empty() {
+            return Err(CodexCredError::new(
+                400,
+                "code_required",
+                "请粘贴 Codex 回调 URL 或授权码",
+            ));
+        }
+        if !parsed_state.is_empty() && parsed_state != session.state {
+            return Err(CodexCredError::new(
+                400,
+                "state_mismatch",
+                "回调 state 与授权会话不匹配",
+            ));
+        }
+        let effective_px = (!proxy_url.trim().is_empty()).then(|| proxy_url.trim());
+        let routing_cur = self.routing.current();
+        let ua = codex_user_agent_override(&routing_cur);
+        let client = self
+            .build_http_client(effective_px, Duration::from_secs(20))
+            .map_err(|e| CodexCredError::new(502, "exchange_failed", e))?;
+        let token_url = self.resolved_token_url();
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", CODEX_OAUTH_CLIENT_ID),
+            ("code", parsed_code.as_str()),
+            ("redirect_uri", CODEX_OAUTH_REDIRECT_URI),
+            ("code_verifier", session.code_verifier.as_str()),
+        ];
+        let resp = client
+            .post(&token_url)
+            .header("accept", "application/json")
+            .header(
+                "user-agent",
+                ua.as_deref().unwrap_or(CODEX_DEFAULT_USER_AGENT),
+            )
+            .form(&form)
+            .send()
+            .await
+            .map_err(|_| {
+                CodexCredError::new(
+                    502,
+                    "exchange_failed",
+                    "Codex OAuth 换票失败，请重新生成授权链接",
+                )
+            })?;
+        let status = resp.status().as_u16();
+        let payload: Value = resp.json().await.unwrap_or(Value::Null);
+        if status >= 400 {
+            return Err(CodexCredError::new(
+                502,
+                "exchange_failed",
+                "Codex OAuth 换票失败，请重新生成授权链接",
+            ));
+        }
+        let access_token = payload
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if access_token.is_empty() {
+            return Err(CodexCredError::new(
+                502,
+                "exchange_empty",
+                "Codex OAuth 返回空 access_token",
+            ));
+        }
+        let refresh_token = payload
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let id_token = payload
+            .get("id_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let expires_at = payload
+            .get("expires_in")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|s| CpRoutesState::now_ms() + (s * 1000.0) as i64);
+
+        self.pkce_sessions.lock().remove(session_id);
+        let id_claims = decode_openai_jwt_full(id_token);
+        let access_claims = decode_openai_jwt_full(access_token);
+        let email = id_claims.email.or(access_claims.email);
+        let chatgpt_account_id = id_claims
+            .chatgpt_account_id
+            .or(access_claims.chatgpt_account_id);
+        let plan_type = if id_claims.has_plan_type {
+            id_claims.chatgpt_plan_type
+        } else {
+            access_claims.chatgpt_plan_type
+        };
+        let sub_until = if id_claims.has_active_until {
+            id_claims.chatgpt_subscription_active_until
+        } else {
+            access_claims.chatgpt_subscription_active_until
+        };
+        let token_expires_at = expires_at
+            .or(access_claims.expires_at_ms)
+            .or(id_claims.expires_at_ms);
+
+        Ok(json!({
+            "tokens_json": {
+                "tokens": {
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "id_token": id_token,
+                },
+                "expires_at": token_expires_at,
+            },
+            "profile": {
+                "email": email,
+                "chatgpt_account_id": chatgpt_account_id,
+                "chatgpt_plan_type": plan_type,
+                "plan_type": plan_type,
+                "chatgpt_subscription_active_until": sub_until,
+                "has_refresh": !refresh_token.is_empty(),
+                "token_expires_at": token_expires_at,
+            }
+        }))
+    }
+}
+
+#[async_trait]
+impl gateway_upstream::CodexIdentitySync for GatewaySlotCredRuntime {
+    async fn sync_identity(&self, vm_id: &str, generation: u64) -> Option<u64> {
+        if self.codex_supervisor.mode() != CodexKernelMode::Shared
+            || !vm2_slot::vm_file::is_valid_vm_id(vm_id)
+        {
+            return None;
+        }
+        let _guard = self.lock_grant(vm_id).await?;
+        let vm = JsValue::Object(self.vm_store.read(vm_id).ok()??);
+        if !vm2_slot::kind::is_codex_vm(&vm)
+            || vm.get("id").and_then(JsValue::as_str) != Some(vm_id)
+            || self
+                .engine
+                .identity_drift_locked(&format!("codex_vm:{vm_id}"))
+            || self.codex_supervisor.live_shared_generation(vm_id).await? != generation
+        {
+            return None;
+        }
+        self.codex_supervisor
+            .upsert_shared_codex_account(&to_serde(&vm), &self.routing.current())
+            .await
+            .inspect_err(|_| tracing::warn!(vm_id, "shared codex identity sync failed"))
+            .ok()
     }
 }
 
@@ -3235,8 +3356,6 @@ impl GatewaySlotCredRuntime {
         {
             return Ok(out);
         }
-        // Automatic renewal is already paced by its own interval; it records failures below but
-        // is not held back by them.
         if automatic.is_none()
             && let Some(rem_ms) = self
                 .refresh_backoff
@@ -3436,7 +3555,6 @@ pub(crate) mod tests {
         assert_eq!(listed_arr[0]["id"], "gpt-image-2.6-flare");
         assert_eq!(listed_arr[4]["id"], "gpt-image-2");
 
-        // Partial upgrade: legacy key dropped, existing gpt-image-2 toggle preserved, missing ones default true.
         let partial = json!({
             "version": 1,
             "models": { "gpt-5.4": { "id": "gpt-5.4", "enabled": true } },
@@ -3456,7 +3574,6 @@ pub(crate) mod tests {
         assert_eq!(tools2["gpt-image-2"]["enabled"], json!(false));
         assert_eq!(tools2["gpt-image-2.6-flare"]["enabled"], json!(true));
 
-        // Already normalized doc does not report changed.
         let (_, changed3) = GptPolicyCache::from_stored(
             Some(cache2.policy()),
             dummy_vm2_store(),
@@ -3470,7 +3587,6 @@ pub(crate) mod tests {
         let (cache, _) =
             GptPolicyCache::from_stored(None, dummy_vm2_store(), tokio::runtime::Handle::current());
 
-        // Toggle gpt-image-2 off while passing a legacy key; legacy key must be ignored.
         let saved1 = cache.save_policy(&json!({
             "image_tools": {
                 "gpt-image-2": { "enabled": false },
@@ -3483,7 +3599,6 @@ pub(crate) mod tests {
         assert_eq!(t1["gpt-image-2.6-flare"]["enabled"], json!(true));
         assert!(!t1.contains_key("gpt-image-1.5"));
 
-        // Save another toggle without repeating gpt-image-2; existing gpt-image-2=false must be preserved.
         let saved2 = cache.save_policy(&json!({
             "image_tools": {
                 "gpt-image-2.5-flare": { "enabled": false }
@@ -3494,7 +3609,6 @@ pub(crate) mod tests {
         assert_eq!(t2["gpt-image-2.5-flare"]["enabled"], json!(false));
         assert_eq!(t2["gpt-image-2.6-flare"]["enabled"], json!(true));
 
-        // Save using only models (no image_tools field): toggles must persist.
         let saved3 = cache.save_policy(&json!({
             "models": { "gpt-5.4": { "enabled": true } }
         }));
@@ -3507,7 +3621,6 @@ pub(crate) mod tests {
             json!(false)
         );
 
-        // Save via snapshot id re-enables canonical gpt-image-2 without adding snapshot key.
         let saved4 = cache.save_policy(&json!({
             "image_tools": {
                 "gpt-image-2-2026-04-21": { "enabled": true }
@@ -3518,7 +3631,6 @@ pub(crate) mod tests {
         assert_eq!(t4["gpt-image-2"]["enabled"], json!(true));
         assert!(!t4.contains_key("gpt-image-2-2026-04-21"));
 
-        // replace_in_memory normalizes stale payloads synced from PG.
         cache.replace_in_memory(json!({
             "version": 1,
             "source": "codex",
@@ -3651,7 +3763,6 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_codex_import_tokens_supports_raw_text_data_and_paste_modes() {
-        // Plain text AT paste via `raw`
         let at_only = parse_codex_import_tokens(&json!({
             "mode": "access_token",
             "raw": "  eyJ_at_first  \neyJ_at_ignored\n"
@@ -3660,7 +3771,6 @@ pub(crate) mod tests {
         assert_eq!(at_only.access_token, "eyJ_at_first");
         assert!(at_only.refresh_token.is_empty());
 
-        // Plain text RT paste via `text`
         let rt_only = parse_codex_import_tokens(&json!({
             "mode": "refresh_token",
             "text": "\nrt-line-1\nrt-line-2"
@@ -3669,7 +3779,6 @@ pub(crate) mod tests {
         assert!(rt_only.access_token.is_empty());
         assert_eq!(rt_only.refresh_token, "rt-line-1");
 
-        // JSON string inside `data` with nested tokens + legacy email id
         let from_data = parse_codex_import_tokens(&json!({
             "data": serde_json::to_string(&json!({
                 "id": "legacy@example.com",
@@ -3686,7 +3795,6 @@ pub(crate) mod tests {
         assert_eq!(from_data.id_token, "id-from-data");
         assert_eq!(from_data.email.as_deref(), Some("legacy@example.com"));
 
-        // CPR openai document format
         let cpr = parse_codex_import_tokens(&json!({
             "documents": [
                 { "provider": "anthropic", "document": { "access_token": "sk-ant-oat01-ignore" } },
@@ -3700,7 +3808,6 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_codex_import_tokens_rejects_openai_api_key_and_claude_secrets() {
-        // OPENAI_API_KEY JSON object
         let err_api = parse_codex_import_tokens(&json!({
             "OPENAI_API_KEY": "sk-proj-not-oauth"
         }))
@@ -3708,7 +3815,6 @@ pub(crate) mod tests {
         assert_eq!(err_api.status, 400);
         assert_eq!(err_api.code, "not_oauth_account");
 
-        // OPENAI_API_KEY JSON string in `raw`
         let err_api_raw = parse_codex_import_tokens(&json!({
             "raw": "{\"OPENAI_API_KEY\":\"sk-proj-raw\"}"
         }))
@@ -3716,7 +3822,6 @@ pub(crate) mod tests {
         assert_eq!(err_api_raw.status, 400);
         assert_eq!(err_api_raw.code, "not_oauth_account");
 
-        // OPENAI_API_KEY env line in text paste
         let err_api_line = parse_codex_import_tokens(&json!({
             "mode": "access_token",
             "text": "OPENAI_API_KEY=sk-proj-line"
@@ -3725,7 +3830,6 @@ pub(crate) mod tests {
         assert_eq!(err_api_line.status, 400);
         assert_eq!(err_api_line.code, "not_oauth_account");
 
-        // Claude key in paste mode
         let err_claude_paste = parse_codex_import_tokens(&json!({
             "mode": "access_token",
             "raw": "sk-ant-oat01-claude-secret"
@@ -3734,7 +3838,6 @@ pub(crate) mod tests {
         assert_eq!(err_claude_paste.status, 400);
         assert_eq!(err_claude_paste.code, "credential_kind_mismatch");
 
-        // Claude key in JSON object
         let err_claude_json = parse_codex_import_tokens(&json!({
             "tokens": { "access_token": "sk-ant-api03-secret" }
         }))
@@ -3742,7 +3845,6 @@ pub(crate) mod tests {
         assert_eq!(err_claude_json.status, 400);
         assert_eq!(err_claude_json.code, "credential_kind_mismatch");
 
-        // Claude session_key JSON
         let err_claude_sid = parse_codex_import_tokens(&json!({
             "session_key": "sk-ant-sid01-secret"
         }))
@@ -3772,6 +3874,16 @@ pub(crate) mod tests {
         assert_eq!(normalize_proxy_url(Some("   ")), None);
     }
 
+    #[test]
+    fn codex_cred_runtime_utf8_multibyte_does_not_panic() {
+        assert_eq!(
+            normalize_proxy_url(Some("a中文代理")).as_deref(),
+            Some("a中文代理")
+        );
+        assert!(!looks_like_claude_secret("中文密钥测试"));
+        assert!(looks_like_claude_secret("SK-ANT-api03-test"));
+    }
+
     #[tokio::test]
     async fn codex_import_pure_rt_exchanges_token_and_fails_without_polluting_existing_credentials()
     {
@@ -3781,7 +3893,6 @@ pub(crate) mod tests {
         .await;
         let vm_id = "vm-rt-import";
 
-        // 1. Unbound VM without proxy must refuse pure RT import with 400 proxy_required.
         let unbound_vm = json!({
             "id": vm_id,
             "platform": "openai",
@@ -3803,7 +3914,6 @@ pub(crate) mod tests {
         assert_eq!(err_no_proxy.code, "proxy_required");
         assert!(read_codex_accounts(&dir, vm_id).is_empty());
 
-        // 2. Local-egress VM exchanges pure RT via mock HTTP token endpoint.
         let new_id_jwt = make_jwt(&json!({
             "email": "exchanged@example.com",
             "https://api.openai.com/auth": {
@@ -3865,7 +3975,6 @@ pub(crate) mod tests {
         assert_eq!(accounts[0]["chatgpt_account_id"], json!("acct-exchanged-1"));
         assert!(accounts[0]["expires_at"].as_i64().unwrap_or(0) > 0);
 
-        // 3. Subsequent failed RT exchange must return 502 and MUST NOT pollute existing credentials.
         let fail_res = rt
             .codex_import_credential(
                 &local_vm,
@@ -4032,6 +4141,37 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "too_many_accounts");
+
+        let mut chatgpt_acct = batch_account("cgpt@x.io", "acct-cgpt", far, "rt-cgpt");
+        chatgpt_acct["provider"] = json!("chatgpt");
+        let ndjson = format!(
+            "{}\n{}",
+            batch_account("nd1@x.io", "acct-nd1", far, "rt-nd1"),
+            chatgpt_acct
+        );
+        let nd_out = rt
+            .codex_batch_preview(&json!({ "files": [{ "name": "粘贴内容", "text": ndjson }] }))
+            .await
+            .unwrap();
+        let nd_rows: Vec<(&str, &str, Option<&str>)> = nd_out["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["pointer"].as_str().unwrap(),
+                    i["status"].as_str().unwrap(),
+                    i["email"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            nd_rows,
+            vec![
+                ("/__ndjson/0", "ready", Some("nd1@x.io")),
+                ("/__ndjson/1", "ready", Some("cgpt@x.io")),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4047,12 +4187,10 @@ pub(crate) mod tests {
         rt.codex_import_credential(&first, &body(&doc), "", "admin")
             .await
             .unwrap();
-        // Re-importing into the slot that already holds the account is not a duplicate.
         rt.codex_import_credential(&first, &body(&doc), "", "admin")
             .await
             .unwrap();
 
-        // Any exchange would answer 200 here, so a 409 proves the token was not spent.
         let (url, server) = spawn_mock_oauth_server(vec![(
             200,
             json!({ "access_token": "at-spent", "refresh_token": "rt-spent" }),
@@ -4073,7 +4211,6 @@ pub(crate) mod tests {
         }
         assert!(read_codex_accounts(&dir, "vm-second").is_empty());
 
-        // Without the flag the single-slot flow keeps accepting it.
         rt.codex_import_credential(
             &second,
             &json!({ "mode": "json", "auth_json": doc }),
@@ -4121,7 +4258,6 @@ pub(crate) mod tests {
             spawn_mock_oauth_server(vec![grant("c"), grant("a"), grant("b"), grant("a")]).await;
         rt.set_token_url_override(url);
 
-        // vm-a's session with vm-b's callback never reaches the token endpoint.
         let crossed = rt
             .codex_exchange_auth_code(
                 &links[0].0,
@@ -4153,7 +4289,6 @@ pub(crate) mod tests {
             assert_eq!(stored[0]["email"], json!(format!("{who}@x.io")));
         }
 
-        // The fourth link was signed in with an account that is already onboarded.
         let (vm, session, callback) = &links[3];
         let repeated = rt
             .codex_exchange_auth_code(
@@ -4181,7 +4316,6 @@ pub(crate) mod tests {
         .await;
         let vm_id = "vm-switch-clean";
 
-        // Seed previous account with rich identity + stale quota/errors + unschedulable.
         write_codex_accounts(
             &dir,
             vm_id,
@@ -4241,7 +4375,6 @@ pub(crate) mod tests {
         });
         seed_codex_vm(&rt, vm_id, old_vm.clone());
 
-        // Import minimal new AT-only credential (no email, no plan, no id_token, no workspace/org).
         let new_at = make_jwt(&json!({
             "https://api.openai.com/auth": { "chatgpt_account_id": "acct-new" }
         }));
@@ -4254,7 +4387,6 @@ pub(crate) mod tests {
         .await
         .expect("switch account import");
 
-        // Verify codex-credentials.json has zero stale Account A fields.
         let accounts = read_codex_accounts(&dir, vm_id);
         assert_eq!(accounts.len(), 1);
         let acct = accounts[0].as_object().unwrap();
@@ -4279,7 +4411,6 @@ pub(crate) mod tests {
             );
         }
 
-        // Verify vm.json cleared stale identity, quota, errors, and synced policy.
         let saved_obj = rt.vm_store.read(vm_id).unwrap().unwrap();
         let saved = to_serde(&JsValue::Object(saved_obj));
         assert_eq!(saved["schedulable"], json!(true));
@@ -4313,8 +4444,6 @@ pub(crate) mod tests {
                 "stale field `codex.{stale}` leaked into vm.json: {codex:?}"
             );
         }
-        // Policy: concurrency pin preserved (wasCodex && concurrencyOverride: true),
-        // rpm/sessions inherited from routing.codex.quota.
         assert_eq!(saved["policy"]["maxConcurrency"], json!(9));
         assert_eq!(saved["policy"]["concurrencyOverride"], json!(true));
         assert_eq!(saved["policy"]["maxRpm"], json!(120));
@@ -4468,8 +4597,6 @@ pub(crate) mod tests {
                     TokenCommit::Refresh(&request),
                 )
                 .await;
-            // A refresh response without account claims cannot rely on the ID binder
-            // for protection. Its original grant must still guard the credential file.
             let opaque = ParsedCodexTokens {
                 access_token: "fake-late-opaque-token".into(),
                 ..Default::default()
@@ -4568,7 +4695,6 @@ pub(crate) mod tests {
         });
         seed_codex_vm(&rt, vm_id, vm.clone());
 
-        // 1. Transient 503 error must NOT mark slot dead.
         let transient_err = rt
             .handle_shared_refresh_error(
                 vm_id,
@@ -4689,7 +4815,7 @@ pub(crate) mod tests {
             "codex": {"refresh_token": Uuid::new_v4().to_string()}
         });
         seed_codex_vm(&rt, id, vm.clone());
-        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm);
+        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm, || false);
         let egress = vm2_oauth::worker::resolve_panel_oauth_egress(&slot.egress).unwrap();
         assert_eq!(egress.egress_mode, "socks");
         assert!(egress.proxy_required);
@@ -4702,8 +4828,6 @@ pub(crate) mod tests {
         assert_eq!(spec["proxy_required"], true);
         assert!(spec["proxy_url"] == egress.proxy_url);
 
-        // The endpoint is directly reachable, but SSH rejects this CONNECT. The single
-        // success response must still be available for the subsequent node-routed POST.
         rt.set_token_url_override(url);
         let error = rt.refresh_per_slot(id, &vm).await.unwrap_err();
         assert_eq!(error.code, "node_egress_unavailable");
@@ -4727,17 +4851,31 @@ pub(crate) mod tests {
         seed_codex_vm(&rt, id, vm.clone());
         let error = rt.refresh_per_slot(id, &vm).await.unwrap_err();
         assert_eq!(error.code, "node_egress_unavailable");
-        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm);
+        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm, || false);
         assert!(vm2_oauth::worker::resolve_panel_oauth_egress(&slot.egress).is_err());
         assert!(matches!(rt.egress_view(&vm), EgressView::Local(Err(_))));
-        assert!(
-            rt.codex_supervisor
-                .refresh_shared_account(&vm, &json!({}))
-                .await
-                .is_err_and(|err| err.code == "node_egress_unavailable")
-        );
+        let error = rt
+            .codex_supervisor
+            .refresh_shared_account(&vm, &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 503);
+        assert_eq!(error.code, "node_egress_unavailable");
 
-        // Only the controller-local slot may consume the mock endpoint's single response.
+        let token = make_jwt(&json!({"exp": 4_102_444_800i64}));
+        let error = rt
+            .codex_import_credential(
+                &vm,
+                &json!({"mode":"json", "auth_json":{"tokens":{"access_token":token}}}),
+                "",
+                "admin",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 503);
+        assert_eq!(error.code, "node_egress_unavailable");
+        assert!(!rt.codex_supervisor.per_slot_paths(id).cred_path.exists());
+
         vm["node_id"] = Value::Null;
         vm["proxy"]["id"] = json!("px-local");
         seed_codex_vm(&rt, id, vm.clone());
@@ -4794,7 +4932,6 @@ pub(crate) mod tests {
             vm
         };
 
-        // 1. Transient 500 -> refresh_failed, stays schedulable & running.
         let vm_500 = make_slot("vm-ps-500");
         let e500 = rt.refresh_per_slot("vm-ps-500", &vm_500).await.unwrap_err();
         assert_eq!(e500.code, "refresh_failed");
@@ -4820,7 +4957,6 @@ pub(crate) mod tests {
         assert_eq!(rec_401["status"], json!("running"));
         assert!(rec_401.get("unschedulable").is_none());
 
-        // 3. Permanent revocation errors (token_revoked, invalid_grant, refresh_token_reused) -> oauth_revoked + dead/paused.
         for vm_id in ["vm-ps-revoked", "vm-ps-invalid-grant", "vm-ps-reused"] {
             let vm = make_slot(vm_id);
             let notified = wake.notified();
@@ -4875,7 +5011,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A runtime with the per-slot credential lock whose SIWC endpoints are a local mock.
     pub(crate) async fn siwc_runtime(
         jwks: String,
         token: String,
@@ -4905,7 +5040,6 @@ pub(crate) mod tests {
 
         let (dir, base_rt, _wake) = build_test_runtime(json!({})).await;
 
-        // Single-use rotating OAuth mock: each refresh token may only be redeemed once.
         let spent = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
         let seq = Arc::new(AtomicUsize::new(1));
         let spent_srv = Arc::clone(&spent);
@@ -5028,12 +5162,10 @@ pub(crate) mod tests {
         let backoff = CodexRefreshBackoff::default();
         let t0 = 1_766_577_600_000_i64; // 2025-12-24T12:00:00Z
 
-        // Non-transient 400/401 does not trigger backoff.
         assert_eq!(backoff.record_transient_failure("vm-a", 400, None, t0), 0);
         assert_eq!(backoff.record_transient_failure("vm-a", 401, None, t0), 0);
         assert!(backoff.remaining_ms("vm-a", t0).is_none());
 
-        // Non-revoked transient 403 (e.g. WAF block) and 408 timeout trigger 5s backoff and scale.
         assert_eq!(
             backoff.record_transient_failure("vm-waf", 403, None, t0),
             CODEX_REFRESH_BACKOFF_BASE_403_408_MS
@@ -5048,16 +5180,13 @@ pub(crate) mod tests {
             CODEX_REFRESH_BACKOFF_BASE_403_408_MS
         );
 
-        // First 429 triggers 5s base backoff.
         assert_eq!(
             backoff.record_transient_failure("vm-a", 429, None, t0),
             CODEX_REFRESH_BACKOFF_BASE_429_MS
         );
         assert_eq!(backoff.remaining_ms("vm-a", t0 + 1_000), Some(4_000));
-        // Unrelated slot is unaffected.
         assert!(backoff.remaining_ms("vm-b", t0 + 1_000).is_none());
 
-        // Second 429 doubles to 10s, unless Retry-After requests more (e.g. 15s).
         let retry_after = parse_retry_after_ms(Some("15"), t0 + 5_000);
         assert_eq!(retry_after, Some(15_000));
         assert_eq!(
@@ -5066,19 +5195,16 @@ pub(crate) mod tests {
         );
         assert_eq!(backoff.remaining_ms("vm-a", t0 + 10_000), Some(10_000));
 
-        // Excessively large Retry-After is clamped to CODEX_REFRESH_BACKOFF_MAX_MS (60s).
         assert_eq!(
             parse_retry_after_ms(Some("3600"), t0),
             Some(CODEX_REFRESH_BACKOFF_MAX_MS)
         );
-        // HTTP-date Retry-After is parsed accurately (12s ahead of 2026-12-24 12:00:00 GMT).
         let base_2026 = parse_http_date_ms("Thu, 24 Dec 2026 12:00:00 GMT").unwrap();
         assert_eq!(
             parse_retry_after_ms(Some("Thu, 24 Dec 2026 12:00:12 GMT"), base_2026),
             Some(12_000)
         );
 
-        // 5xx backoff starts at 2s and clears on success.
         assert_eq!(
             backoff.record_transient_failure("vm-b", 503, None, t0),
             CODEX_REFRESH_BACKOFF_BASE_5XX_MS
@@ -5177,12 +5303,10 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        // 1st manual refresh hits upstream 429 and arms shared per-slot backoff.
         let first = rt.refresh_per_slot("vm-backoff-429", &vm).await;
         assert!(first.is_err(), "429 must fail first refresh");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // 2nd immediate manual refresh is short-circuited by backoff (zero extra upstream calls).
         let second = rt
             .refresh_per_slot("vm-backoff-429", &vm)
             .await
@@ -5191,7 +5315,6 @@ pub(crate) mod tests {
         assert_eq!(second.code, "refresh_backoff");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // Data-plane refresher shares the same backoff state and skips without hitting upstream.
         let dp = refresher.refresh_per_slot("vm-backoff-429").await;
         assert_eq!(
             dp,

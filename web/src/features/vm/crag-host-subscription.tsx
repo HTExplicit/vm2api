@@ -10,6 +10,8 @@ import {
   cragHostMigrateErrors,
   cragOrderClaimErrors,
   cragSubscriptionErrors,
+  describeClaimOrRedeemAuthForbidden,
+  describeRebuildIdentityFailure,
 } from './crag-subscription-errors'
 import {
   cragHostOrdersQueryOptions,
@@ -78,7 +80,6 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
         })
         qc.setQueryData(options.queryKey, next)
         if (action === 'unbind') {
-          // 说清被释放的张数，因为能迁走的恰好是这些。
           const count = next.released?.released_codes?.length ?? 0
           setNotice({
             text: count
@@ -98,18 +99,32 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
         }
       }
     } catch (error) {
-      setNotice({
-        text:
-          (isApiError(error) &&
-            // 迁移路径下 not_found / redeem_unavailable 的含义与别处不同，
-            // 先查它独有的文案，再回落到按码索引的通用表。
-            ((action === 'claim-by-order' &&
-              cragOrderClaimErrors[error.code]) ||
-              (action === 'migrate' && cragHostMigrateErrors[error.code]) ||
-              cragSubscriptionErrors[error.code])) ||
-          '无法确认订阅操作，请检查连接后重试。',
-        error: true,
-      })
+      if (action === 'rebuild-identity') {
+        setNotice({
+          text: describeRebuildIdentityFailure(error, 'crag-v2'),
+          error: true,
+        })
+      } else if (
+        action === 'claim-by-order' &&
+        isApiError(error) &&
+        error.code === 'auth_forbidden'
+      ) {
+        setNotice({
+          text: describeClaimOrRedeemAuthForbidden(error, 'claim', 'crag-v2'),
+          error: true,
+        })
+      } else {
+        setNotice({
+          text:
+            (isApiError(error) &&
+              ((action === 'claim-by-order' &&
+                cragOrderClaimErrors[error.code]) ||
+                (action === 'migrate' && cragHostMigrateErrors[error.code]) ||
+                cragSubscriptionErrors[error.code])) ||
+            '无法确认订阅操作，请检查连接后重试。',
+          error: true,
+        })
+      }
     } finally {
       await Promise.all([
         qc.invalidateQueries({ queryKey: options.queryKey }),
@@ -182,7 +197,7 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
       <p className='text-sm text-muted-foreground'>
         {pending
           ? '上次订阅变更尚未同步。已在运行的槽不受影响；请点「继续同步」完成后，再进行新的绑定或兑换。'
-          : '切换到 CRAG 内核不占槽位。只有绑定订阅且正在运行调度的 CRAG 槽计入使用中的槽位；本机与集群的 Docker、KVM 槽共用同一份充值可用槽位，用满后继续充值即可。绑定不会自动启动或重启槽位。'}
+          : '切换到 CRAG 内核不占槽位。只有绑定订阅且正在运行调度的 CRAG 槽计入使用中的槽位；在主控购买一次后，本机与集群所有节点的 Docker、KVM 槽自动共用同一份额度，节点上无需重复购买或兑换。用满后在主控继续充值即可；绑定不会自动启动或重启槽位。'}
       </p>
       <CragQuotaGrants status={host.isError ? undefined : status} />
       <CragDeviceIdentity

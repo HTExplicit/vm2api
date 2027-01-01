@@ -1,8 +1,3 @@
-//! Redemption and the operator / shop entry points (`crag-subscription.mjs:454-541`, `:1635-1770`,
-//! `:2229-2316`, `:2431-3068`): voucher redemption with a crash-safe intent and a private
-//! receipt, recovery, order activation onto a pinned slot, claim-by-order, migration, unbind,
-//! upgrade to the H2 roster, slot bind / install authorization.
-
 use super::files::{MAX_REDEEM_INTENT_BYTES, valid_voucher};
 use super::rights::{Confirmed, Previous};
 use super::{
@@ -27,7 +22,6 @@ fn st<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
     m.get(k).and_then(Value::as_str)
 }
 
-/// `pinnedIntentKind(intent)` → `legacy` | `recorded`.
 pub fn pinned_intent_kind(intent: &Value) -> CragResult<&'static str> {
     let invalid = || fail("crag_subscription_recovery_unverified", 409);
     let Some(i) = intent.as_object() else {
@@ -72,7 +66,6 @@ pub fn pinned_intent_kind(intent: &Value) -> CragResult<&'static str> {
     Ok("recorded")
 }
 
-/// What `activateOrder` needs (the shop's `activateTarget` arguments).
 #[derive(Clone)]
 pub struct OrderActivation {
     pub order_id: Option<String>,
@@ -84,7 +77,6 @@ pub struct OrderActivation {
     pub on_redeemed: Option<crate::shop::AsyncCheck>,
 }
 
-/// `orderTarget()` result.
 #[derive(Clone, Debug)]
 pub struct OrderTarget {
     pub vm: Value,
@@ -95,7 +87,6 @@ pub struct OrderTarget {
 }
 
 impl HostSubscription {
-    /// `hostPackageDigest` + `cragTargetIds` (via the license seam).
     fn package_digest(&self) -> CragResult<String> {
         self.license.host_package_digest()
     }
@@ -107,7 +98,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `hostEnrollmentIdentity(projectRoot, digest)`.
     fn host_enrollment_identity(&self, digest: &str) -> CragResult<Map<String, Value>> {
         self.assert_host_package(Some(digest))?;
         let ids = self
@@ -117,7 +107,6 @@ impl HostSubscription {
         self.license.standard_enrollment(&ids, true)
     }
 
-    /// `recordedEnrollment(projectRoot, intent)`.
     fn recorded_enrollment(&self, intent: &Value) -> CragResult<Map<String, Value>> {
         if pinned_intent_kind(intent)? != "recorded" {
             return Err(fail("crag_subscription_recovery_unverified", 409));
@@ -139,8 +128,6 @@ impl HostSubscription {
             .join(format!("redeemed-{digest}.json"))
     }
 
-    /// `appliedRedemption(hostId, digest)` → the installed rights when this voucher's receipt is
-    /// present and consistent.
     pub fn applied_redemption(&self, host_id: &str, digest: &str) -> CragResult<Option<Previous>> {
         if !is_digest(digest) {
             return Err(fail("crag_subscription_invalid_request", 400));
@@ -178,12 +165,10 @@ impl HostSubscription {
             .map_err(|_| fail("crag_subscription_invalid_redemption_receipt", 409))
     }
 
-    /// `isRedemptionApplied(hostId, digest)`.
     pub fn is_redemption_applied(&self, host_id: &str, digest: &str) -> CragResult<bool> {
         Ok(self.applied_redemption(host_id, digest)?.is_some())
     }
 
-    /// `prepareRecovery(hostId, intent, previous, useCurrentPackage)`.
     async fn prepare_recovery(
         &self,
         host_id: &str,
@@ -236,8 +221,6 @@ impl HostSubscription {
         Ok(next)
     }
 
-    /// `redeemAtAuthority(hostId, intent, enrollment)` (retries once without `order_id` against an
-    /// Authority that predates it).
     async fn redeem_at_authority(
         &self,
         host_id: &str,
@@ -282,7 +265,6 @@ impl HostSubscription {
         }
     }
 
-    /// `finish(hostId, intent, previous, asserted, replay)`.
     async fn finish(
         &self,
         host_id: &str,
@@ -368,7 +350,6 @@ impl HostSubscription {
         }
     }
 
-    /// `reconcileStaleOrderIntent(hostId, previous)`.
     async fn reconcile_stale_order_intent(
         &self,
         host_id: &str,
@@ -398,7 +379,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `redeem(value, renewal, expectedHost, orderId)`.
     pub async fn redeem(
         &self,
         value: &str,
@@ -443,7 +423,7 @@ impl HostSubscription {
                     {
                         return Err(host_package_changed());
                     }
-                    let confirmed = self
+                    let (confirmed, identity_rebuilt) = self
                         .redeem_with_collision_rebuild(
                             &host_id,
                             saved,
@@ -457,7 +437,13 @@ impl HostSubscription {
                     return Ok(if expected_host.is_some() {
                         None
                     } else {
-                        Some(self.status_with(Some(confirmed), true).await)
+                        let mut status = self.status_with(Some(confirmed), true).await;
+                        if identity_rebuilt {
+                            if let Some(o) = status.as_object_mut() {
+                                o.insert("identity_rebuilt".into(), Value::Bool(true));
+                            }
+                        }
+                        Some(status)
                     });
                 }
                 if expected_host.is_some() {
@@ -509,7 +495,7 @@ impl HostSubscription {
                 0o600,
                 true,
             )?;
-            let confirmed = self
+            let (confirmed, identity_rebuilt) = self
                 .redeem_with_collision_rebuild(
                     &host_id,
                     intent,
@@ -523,10 +509,45 @@ impl HostSubscription {
             Ok(if expected_host.is_some() {
                 None
             } else {
-                Some(self.status_with(Some(confirmed), true).await)
+                let mut status = self.status_with(Some(confirmed), true).await;
+                if identity_rebuilt {
+                    if let Some(o) = status.as_object_mut() {
+                        o.insert("identity_rebuilt".into(), Value::Bool(true));
+                    }
+                }
+                Some(status)
             })
         })
         .await
+    }
+
+    fn has_any_redemption_receipt(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir(&self.paths.private_dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                return false;
+            };
+            s.starts_with("redeemed-") && s.ends_with(".json")
+        })
+    }
+
+    fn can_auto_rebuild_for_auth_rejection(
+        &self,
+        previous: Option<&Previous>,
+        err: &CragError,
+    ) -> bool {
+        previous.is_none()
+            && !fsx::exists(&self.paths.entitlement_file)
+            && !self.has_any_redemption_receipt()
+            && err.code == "auth_forbidden"
+            && err.status == Some(403)
+            && matches!(
+                err.recovery.as_deref(),
+                Some("host_id_collision" | "not_activated")
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -539,17 +560,16 @@ impl HostSubscription {
         replay: bool,
         renewal: bool,
         expected_host: bool,
-    ) -> CragResult<Confirmed> {
+    ) -> CragResult<(Confirmed, bool)> {
         match self
             .finish(host_id, &intent, previous, asserted.clone(), replay)
             .await
         {
-            Ok(c) => Ok(c),
+            Ok(c) => Ok((c, false)),
             Err(e) => {
                 if renewal
                     || expected_host
-                    || e.code != "auth_forbidden"
-                    || e.recovery.as_deref() != Some("host_id_collision")
+                    || !self.can_auto_rebuild_for_auth_rejection(previous, &e)
                 {
                     return Err(e);
                 }
@@ -565,13 +585,14 @@ impl HostSubscription {
                     0o600,
                     true,
                 )?;
-                self.finish(&rebuilt.host_id, &next, None, asserted, false)
-                    .await
+                let confirmed = self
+                    .finish(&rebuilt.host_id, &next, None, asserted, false)
+                    .await?;
+                Ok((confirmed, true))
             }
         }
     }
 
-    /// `preserveOtherLicense(vm)`: never replace a valid non-host grant.
     fn preserve_other_license(&self, vm: &Value) -> CragResult<()> {
         let lic = self.license.get_license(vm, true);
         if lic.valid() && lic.scope() != Some("host") {
@@ -580,7 +601,6 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `orderTarget(hostId, vmId)`: resolve and fingerprint a shop activation target.
     pub async fn order_target(&self, host_id: &str, id: &str) -> CragResult<OrderTarget> {
         if !is_crag_order_vm_id(id) {
             return Err(target_unready());
@@ -625,13 +645,11 @@ impl HostSubscription {
         })
     }
 
-    /// `pinOrderTarget(vmId)`.
     pub async fn pin_order_target(&self, id: &str) -> CragResult<String> {
         let host_id = self.identity()?;
         Ok(self.order_target(&host_id, id).await?.fingerprint)
     }
 
-    /// `listOrderTargets()`.
     pub async fn list_order_targets(&self) -> CragResult<Vec<String>> {
         let ok = self.identity().and_then(|h| self.current(&h, None));
         if ok.is_err() {
@@ -671,7 +689,6 @@ impl HostSubscription {
         Ok(out)
     }
 
-    /// `activateTarget({ orderId, target, authorize, claim, redeemed, onRedeemed })`.
     pub async fn activate_order(&self, a: OrderActivation) -> CragResult<super::roster::Bound> {
         self.exclusive(true, move || async move {
             let host_id = self.identity()?;
@@ -850,7 +867,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `activateVoucher(vmId, voucher)`.
     pub async fn activate_voucher(
         &self,
         id: &str,
@@ -877,7 +893,6 @@ impl HostSubscription {
         Ok(bound.activated)
     }
 
-    /// `redeemDeviceOrder(target, voucher, orderId)`: `target` = host id or device UUID.
     pub async fn redeem_device_order(
         &self,
         target: &str,
@@ -897,7 +912,6 @@ impl HostSubscription {
             .map(|_| ())
     }
 
-    /// `renewalProof()`.
     pub async fn renewal_proof(&self) -> CragResult<String> {
         let host_id = self.identity()?;
         self.check_no_intent()?;
@@ -925,7 +939,6 @@ impl HostSubscription {
         Ok(proof.to_string())
     }
 
-    /// `upgrade()`: move an H1 subscription onto the H2 roster.
     pub async fn upgrade(&self) -> CragResult<Value> {
         self.exclusive(false, move || async move {
             let host_id = self.identity()?;
@@ -968,7 +981,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `claimByOrder(orderId)`.
     pub async fn claim_by_order(&self, order_id: &str) -> CragResult<Value> {
         let order_id = order_id.to_string();
         self.exclusive(false, move || async move {
@@ -993,20 +1005,20 @@ impl HostSubscription {
                 body.insert(k.clone(), v.clone());
             }
             let key = self.credential(&host_id, false)?;
+            let mut identity_rebuilt = false;
             let data = match self
                 .authority("claim-by-order", &host_id, Some(&key), Some(&body), true)
                 .await
             {
                 Ok(d) => d,
                 Err(e) => {
-                    if e.code != "auth_forbidden"
-                        || e.recovery.as_deref() != Some("host_id_collision")
-                    {
+                    if !self.can_auto_rebuild_for_auth_rejection(previous.as_ref(), &e) {
                         return Err(e);
                     }
                     let rebuilt = self.rebuild_device_identity("host_id_collision")?;
                     host_id = rebuilt.host_id;
                     previous = None;
+                    identity_rebuilt = true;
                     self.credential(&host_id, true)?;
                     let key = self.credential(&host_id, false)?;
                     self.authority("claim-by-order", &host_id, Some(&key), Some(&body), true)
@@ -1021,12 +1033,17 @@ impl HostSubscription {
                 0o644,
                 false,
             )?;
-            Ok(self.status_with(Some(confirmed), true).await)
+            let mut status = self.status_with(Some(confirmed), true).await;
+            if identity_rebuilt {
+                if let Some(o) = status.as_object_mut() {
+                    o.insert("identity_rebuilt".into(), Value::Bool(true));
+                }
+            }
+            Ok(status)
         })
         .await
     }
 
-    /// `rebuildIdentity()`.
     pub async fn rebuild_identity(&self) -> CragResult<Value> {
         self.exclusive(true, move || async move {
             self.storage(true)?;
@@ -1036,7 +1053,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `unbind()`: retire this machine's subscription at the Authority, then drop local rights.
     pub async fn unbind(&self) -> CragResult<Value> {
         self.exclusive(false, move || async move {
             let host_id = self.identity()?;
@@ -1064,7 +1080,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `orders({ limit, offset })`.
     pub async fn orders(&self, limit: Option<i64>, offset: Option<i64>) -> CragResult<Value> {
         let safe_limit = limit.filter(|l| (1..=200).contains(l)).unwrap_or(50);
         let safe_offset = offset.filter(|o| (0..=1_000_000).contains(o)).unwrap_or(0);
@@ -1103,7 +1118,6 @@ impl HostSubscription {
         }))
     }
 
-    /// `migrate(fromHostInput, proofInput)`.
     pub async fn migrate(&self, from_host: &str, proof: &Value) -> CragResult<Value> {
         let from_host = from_host.to_string();
         let proof = proof.clone();
@@ -1235,11 +1249,7 @@ impl HostSubscription {
         .await
     }
 
-    /// `recover({ useCurrentPackage })`: resume an interrupted redemption / roster change.
     pub async fn recover(&self, use_current_package: bool) -> CragResult<()> {
-        // Startup and leader takeover: a guest another process failed to deliver to is still
-        // fenced on the old grant, and nothing here remembers it. The next retry pass checks
-        // every running local KVM guest against its own state (#4793).
         self.lock().kvm_reconcile_due = true;
         self.host.forget_kvm_publications();
         let p = &self.paths;
@@ -1325,7 +1335,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `bind(vm)`: give a ready slot a seat.
     pub async fn bind(&self, vm: &Value) -> CragResult<u64> {
         let vm = vm.clone();
         self.exclusive(false, move || async move {
@@ -1374,7 +1383,6 @@ impl HostSubscription {
         .await
     }
 
-    /// `authorizeInstall(vm, { allowLegacyReissue })`.
     pub async fn authorize_install(
         &self,
         vm: &Value,
@@ -1463,8 +1471,304 @@ impl HostSubscription {
         .await
     }
 
-    /// `node_id` helper for callers.
     pub fn is_node_slot(vm: &Value) -> bool {
         vm_node(vm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testkit::{MockFault, NOW_S, World};
+    use crate::js;
+
+    fn test_voucher(seed: u8) -> String {
+        format!("CRAGR1.{}", js::b64url(&[seed; 32]))
+    }
+
+    #[tokio::test]
+    async fn status_reports_credential_recovery_when_unactivated_host_gets_403() {
+        let (world, sub, _, dir) = World::new("status-403-with-cred", vec![]);
+        let host_id = sub.identity().unwrap();
+        sub.credential(&host_id, true).unwrap();
+        world.forbid_host(&host_id);
+
+        let st = sub.status().await;
+        assert_eq!(st["state"], "unredeemed");
+        assert!(
+            matches!(
+                st["credential_recovery"].as_str(),
+                Some("not_activated" | "host_id_collision")
+            ),
+            "expected credential_recovery to report collision/not_activated, got: {st}"
+        );
+
+        let (world2, sub2, _, dir2) = World::new("status-403-no-cred", vec![]);
+        let host_id2 = sub2.identity().unwrap();
+        world2.forbid_host(&host_id2);
+
+        let st2 = sub2.status().await;
+        assert_eq!(st2["state"], "unredeemed");
+        assert!(
+            matches!(
+                st2["credential_recovery"].as_str(),
+                Some("not_activated" | "host_id_collision")
+            ),
+            "expected credential_recovery without local cred on 403, got: {st2}"
+        );
+
+        for fault in [
+            MockFault::Http(404, Some("not_found")),
+            MockFault::Http(503, None),
+            MockFault::Http(429, None),
+            MockFault::Network,
+        ] {
+            world2.set_fault(Some(fault));
+            let st_err = sub2.status().await;
+            assert!(
+                st_err.get("credential_recovery").is_none(),
+                "non-403 error must not report credential_recovery: {st_err}"
+            );
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claim_by_order_auto_rebuilds_once_for_unactivated_host_on_403() {
+        let (world, sub, _, dir) = World::new("claim-403-auto-rebuild", vec![]);
+        let old_host_id = sub.identity().unwrap();
+        sub.credential(&old_host_id, true).unwrap();
+        world.forbid_host(&old_host_id);
+
+        let out = sub
+            .claim_by_order("ord_collision_test_1")
+            .await
+            .expect("unactivated host should auto-rebuild identity once and succeed");
+        let new_host_id = sub.identity().unwrap();
+        assert_ne!(new_host_id, old_host_id);
+        assert_eq!(out["state"], "active");
+        assert_eq!(out["host_id"], new_host_id);
+        assert_eq!(out["identity_rebuilt"], true);
+
+        let claim_calls: Vec<(String, String)> = world
+            .call_hosts()
+            .into_iter()
+            .filter(|(action, _)| action == "claim-by-order")
+            .collect();
+        assert_eq!(claim_calls.len(), 2);
+        assert_eq!(claim_calls[0].1, old_host_id);
+        assert_eq!(claim_calls[1].1, new_host_id);
+
+        // If the retry ALSO returns 403, stop after one retry (no loop).
+        let (world2, sub2, _, dir2) = World::new("claim-403-retry-fails", vec![]);
+        let initial_host_id = sub2.identity().unwrap();
+        sub2.credential(&initial_host_id, true).unwrap();
+        world2.reject_all_forbidden(true);
+
+        let err = sub2
+            .claim_by_order("ord_collision_test_2")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "auth_forbidden");
+        let claim_calls2: Vec<_> = world2
+            .call_hosts()
+            .into_iter()
+            .filter(|(action, _)| action == "claim-by-order")
+            .collect();
+        assert_eq!(claim_calls2.len(), 2, "must retry at most once");
+        assert_ne!(claim_calls2[0].1, claim_calls2[1].1);
+
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn redeem_auto_rebuilds_once_for_unactivated_host_on_403() {
+        let (world, sub, _, dir) = World::new("redeem-403-auto-rebuild", vec![]);
+        let old_host_id = sub.identity().unwrap();
+        sub.credential(&old_host_id, true).unwrap();
+        world.forbid_host(&old_host_id);
+
+        let out = sub
+            .redeem(&test_voucher(9), false, None, None)
+            .await
+            .expect("unactivated host redeem should auto-rebuild once and succeed")
+            .unwrap();
+        let new_host_id = sub.identity().unwrap();
+        assert_ne!(new_host_id, old_host_id);
+        assert_eq!(out["state"], "active");
+        assert_eq!(out["host_id"], new_host_id);
+        assert_eq!(out["identity_rebuilt"], true);
+
+        let redeem_calls: Vec<(String, String)> = world
+            .call_hosts()
+            .into_iter()
+            .filter(|(action, _)| action == "redeem")
+            .collect();
+        assert_eq!(redeem_calls.len(), 2);
+        assert_eq!(redeem_calls[0].1, old_host_id);
+        assert_eq!(redeem_calls[1].1, new_host_id);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_with_existing_entitlement_never_auto_rebuilds_on_403() {
+        for (name, expires_s) in [
+            ("active-entitlement", Some(NOW_S + 86_400)),
+            ("expired-entitlement", Some(NOW_S - 60)),
+        ] {
+            let (world, sub, _, dir) = World::new(&format!("keep-id-{name}"), vec![]);
+            let host_id = sub.identity().unwrap();
+            world.credit(2);
+            world.set_expires_s(expires_s);
+            let initial = sub.claim_by_order("ord_initial_1").await.unwrap();
+            assert!(
+                initial.get("identity_rebuilt").is_none(),
+                "normal claim without collision must not report identity_rebuilt"
+            );
+            let entitlement_before =
+                std::fs::read_to_string(&sub.paths().entitlement_file).unwrap();
+            let cred_before = std::fs::read_to_string(&sub.paths().key_file).unwrap();
+
+            world.clear_calls();
+            world.forbid_host(&host_id);
+
+            let claim_err = sub.claim_by_order("ord_second_2").await.unwrap_err();
+            assert_eq!(claim_err.code, "auth_forbidden");
+            assert_eq!(claim_err.recovery.as_deref(), Some("host_id_collision"));
+            assert_eq!(
+                sub.identity().unwrap(),
+                host_id,
+                "claim_by_order must NEVER auto-rebuild when local entitlement exists ({name})"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&sub.paths().entitlement_file).unwrap(),
+                entitlement_before
+            );
+            assert_eq!(
+                std::fs::read_to_string(&sub.paths().key_file).unwrap(),
+                cred_before
+            );
+
+            let redeem_err = sub
+                .redeem(&test_voucher(11), false, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(redeem_err.code, "auth_forbidden");
+            assert_eq!(redeem_err.recovery.as_deref(), Some("host_id_collision"));
+            assert_eq!(
+                sub.identity().unwrap(),
+                host_id,
+                "redeem must NEVER auto-rebuild when local entitlement exists ({name})"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&sub.paths().entitlement_file).unwrap(),
+                entitlement_before
+            );
+
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn non_auth_errors_never_trigger_auto_rebuild() {
+        for (idx, fault) in [
+            MockFault::Network,
+            MockFault::Http(429, None),
+            MockFault::Http(500, None),
+            MockFault::Http(502, None),
+            MockFault::Http(503, None),
+            MockFault::Http(404, Some("not_found")),
+            MockFault::Http(404, Some("redeem_unavailable")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (world, sub, _, dir) = World::new(&format!("no-rebuild-non-403-{idx}"), vec![]);
+            let host_id = sub.identity().unwrap();
+            let cred_before = sub.credential(&host_id, true).unwrap();
+            world.set_fault(Some(fault.clone()));
+
+            assert!(sub.claim_by_order("ord_fault_test").await.is_err());
+            assert_eq!(sub.identity().unwrap(), host_id, "claim fault: {fault:?}");
+            assert_eq!(
+                sub.credential(&host_id, false).unwrap(),
+                cred_before,
+                "claim cred fault: {fault:?}"
+            );
+            assert_eq!(
+                world
+                    .call_hosts()
+                    .iter()
+                    .filter(|(a, _)| a == "claim-by-order")
+                    .count(),
+                1,
+                "claim must not retry on {fault:?}"
+            );
+
+            world.clear_calls();
+            assert!(
+                sub.redeem(&test_voucher(13), false, None, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(sub.identity().unwrap(), host_id, "redeem fault: {fault:?}");
+            assert_eq!(
+                sub.credential(&host_id, false).unwrap(),
+                cred_before,
+                "redeem cred fault: {fault:?}"
+            );
+            assert_eq!(
+                world
+                    .call_hosts()
+                    .iter()
+                    .filter(|(a, _)| a == "redeem")
+                    .count(),
+                1,
+                "redeem must not retry on {fault:?}"
+            );
+
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_rebuild_changes_identity_without_saved_host_file_and_keeps_gemini_dir_isolated()
+    {
+        let (world, sub, _, dir) = World::new("manual-rebuild-isolation", vec![]);
+        let gemini_pub = dir.join("crag-gemini-subscription").join("public");
+        let gemini_priv = dir.join("crag-gemini-subscription").join("private");
+        std::fs::create_dir_all(&gemini_pub).unwrap();
+        std::fs::create_dir_all(&gemini_priv).unwrap();
+        let gemini_host_file = gemini_pub.join("host_id");
+        let gemini_cred_file = gemini_priv.join("credential");
+        std::fs::write(&gemini_host_file, "a".repeat(64)).unwrap();
+        std::fs::write(&gemini_cred_file, "gemini-cred-marker").unwrap();
+
+        let original_host_id = sub.identity().unwrap();
+        assert!(!sub.host_file_present().unwrap());
+        world.forbid_host(&original_host_id);
+
+        let rebuilt = sub.rebuild_identity().await.unwrap();
+        let new_host_id = sub.identity().unwrap();
+        assert_ne!(
+            new_host_id, original_host_id,
+            "rebuild must generate a different host_id even before host_file was saved"
+        );
+        assert_eq!(rebuilt["host_id"], new_host_id);
+        assert!(rebuilt.get("credential_recovery").is_none());
+
+        assert_eq!(
+            std::fs::read_to_string(&gemini_host_file).unwrap(),
+            "a".repeat(64)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&gemini_cred_file).unwrap(),
+            "gemini-cred-marker"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

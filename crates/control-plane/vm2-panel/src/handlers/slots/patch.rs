@@ -1,22 +1,3 @@
-//! `PATCH /api/panel/vms/:id` (panel-routes.mjs:6443-7050): every field the console edits on a
-//! slot. Runs on the slot's serial queue (`SlotLifecycle::exec`, Node's `withVmLock`):
-//!
-//! 1. vm2-slot's `SlotCmd::Patch` handles the hard rules — a body `id` different from the slot is
-//!    refused with 400 `slot_id_immutable` (approved deviation: Node renames the slot), `name` and
-//!    `weight`; it reports every other field back in `extra.unhandled`;
-//! 2. here, all other fields are validated first (Node's order and messages), then applied in
-//!    Node's order: concurrency / RPM (pin or inherit), session slots, family limits, quota
-//!    override, allowed models (checked against the model catalog), auth scheme, engine policy
-//!    (vm2-slot `apply_slot_policy`), schedule level, active hours, timezone (manual or from the
-//!    exit), subscription expiry, memory raise, and the AFO fields (note, owner, exit, schedulable,
-//!    supplier);
-//! 3. the answer is the drawer view (`buildVmDetail`) plus `timezone_sync` / `memory_raise` /
-//!    `engine_switch` like Node.
-//!
-//! The runtime side effects (hot account-quota limits, credential sync for `auth_scheme`, kernel
-//! config projection after a timezone change, memory raise, exit rebind with audit) go through the
-//! [`SlotPatchRuntime`] port; the exit only changes through its explicit rebind door.
-
 use super::js::{at, coalesce, num, number, present, string_or_empty, trim, truthy};
 use super::lifecycle::js_body;
 use super::list::{service, unavailable};
@@ -40,48 +21,34 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::{SlotCmd, SlotLifecycle, StepError};
 use vm2_slot::vm_file::Patch;
 
-/// Runtime effects of a PATCH that are not record writes.
 #[async_trait]
 pub trait SlotPatchRuntime: Send + Sync {
-    /// Routing config (tiers, quota, inference.session_slots) as the panel reads it.
     fn routing(&self) -> Value;
-    /// `accountQuota.setMaxConcurrency` / `setMaxRpm` / `setVmQuotaOverride` hot updates.
     fn account_limits_changed(&self, vm: &Value);
-    /// `parseAllowedModelsPatch`: the policy catalog id of a model, `None` when unknown.
     fn resolve_model(&self, model: &str) -> Option<String>;
-    /// `slotHost(vm).syncCredentials(vm, dir)` after an `auth_scheme` change (also rewrites the slot
-    /// credentials file's scheme). `Err(message)` → 502 `credential_sync_failed`.
     async fn sync_auth_scheme(&self, vm: &Value, scheme: &str) -> Result<(), String>;
-    /// `projectSlotKernelConfig(vm)` after a timezone change → `changed` (kernel hot-reloads it).
     async fn project_kernel_config(&self, vm: &Value) -> bool;
-    /// `pushLiveSlotTimezoneSync` for a running KVM slot.
+    async fn sync_account_warm(&self, _id: &str) -> Value {
+        json!({"status":"unsupported"})
+    }
     async fn push_live_timezone(&self, vm: &Value);
-    /// `syncVmTimezoneFromProxy(..., { force: true, persist })` → `Ok(zone)` / `Err(reason)`.
     async fn timezone_from_exit(
         &self,
         vm_id: &str,
         persist: bool,
     ) -> Result<(String, bool), String>;
-    /// `raiseDockerSlotMemory(projectRoot, vm, memory)` → the Node result object.
     async fn raise_memory(&self, vm: &Value, memory: &Value) -> Value;
-    /// `proxyPool.snapshot().proxies` row (for the AFO `proxy_id` checks).
     fn proxy_row(&self, proxy_id: &str) -> Option<Value>;
-    /// Explicit exit rebind (`proxyPool.bind` + `bindVmProxy`, audited) or unbind (`None`).
-    /// `degraded_switch`: bind only while the `degraded_pool_ids` list allows this proxy, checked
-    /// under the lock that binds; otherwise `Err("degraded_pool_changed")` and nothing changes.
+    /// Explicit exit rebind; `degraded_switch` checks `degraded_pool_ids` under the bind lock.
     async fn rebind_exit(
         &self,
         vm_id: &str,
         proxy_id: Option<&str>,
         degraded_switch: bool,
     ) -> Result<(), String>;
-    /// `panelUsers.getById(id)` exists.
     fn user_exists(&self, id: &str) -> bool;
-    /// `afoBackendModeStore.getConfig()`.
     fn afo_config(&self) -> Value;
-    /// `supplierTagStore.applyFromBody('vm', id, body, ...)`.
     fn apply_supplier(&self, vm_id: &str, body: &Value, owner: Option<&str>);
-    /// `notifySchedulerTelemetry()` / `poolScheduler.notifyCapacity()`.
     fn scheduler_changed(&self);
 }
 
@@ -100,8 +67,7 @@ fn has(body: &Map<String, Value>, k: &str) -> bool {
     body.contains_key(k)
 }
 
-/// `strictInteger(value, min, max, label)`.
-fn strict_integer(v: &Value, min: f64, max: f64, label: &str) -> Result<(), String> {
+pub(crate) fn strict_integer(v: &Value, min: f64, max: f64, label: &str) -> Result<(), String> {
     let n = match v {
         Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
         _ => return Err(format!("{label} must be an integer")),
@@ -130,8 +96,7 @@ fn hhmm_ok(v: Option<&Value>) -> Option<u32> {
     (h <= 23 && m <= 59).then_some(h * 60 + m)
 }
 
-/// `parseActiveHoursInput(raw)`.
-fn parse_active_hours(raw: &Value) -> Result<Value, String> {
+pub(crate) fn parse_active_hours(raw: &Value) -> Result<Value, String> {
     if raw.is_null() {
         return Ok(Value::Null);
     }
@@ -183,10 +148,12 @@ fn parse_active_hours(raw: &Value) -> Result<Value, String> {
     Ok(Value::Object(o))
 }
 
-/// `parseScheduleLevelInput(value)`.
-pub(crate) fn parse_schedule_level(v: &Value) -> Result<Value, String> {
+pub(crate) fn parse_schedule_level(v: &Value, is_codex: bool) -> Result<Value, String> {
     if v.is_null() || trim(&super::js::string(Some(v))).to_lowercase() == "auto" {
         return Ok(Value::Null);
+    }
+    if is_codex {
+        return Err("Codex schedule_level is managed automatically".into());
     }
     let n = number(Some(v));
     if n.fract() != 0.0 || !(1.0..=10.0).contains(&n) {
@@ -195,8 +162,18 @@ pub(crate) fn parse_schedule_level(v: &Value) -> Result<Value, String> {
     Ok(num(n))
 }
 
-/// `parseVmQuotaOverride(raw)`.
-fn parse_quota_override(raw: &Value) -> Result<Value, String> {
+#[test]
+fn single_slot_priorities_are_read_only_for_codex() {
+    for level in [json!(1), json!(7), json!("10")] {
+        assert!(parse_schedule_level(&level, true).is_err());
+        assert!(parse_schedule_level(&level, false).is_ok());
+    }
+    for level in [Value::Null, json!("auto")] {
+        assert_eq!(parse_schedule_level(&level, true), Ok(Value::Null));
+    }
+}
+
+pub(crate) fn parse_quota_override(raw: &Value) -> Result<Value, String> {
     if raw.is_null() {
         return Ok(Value::Null);
     }
@@ -250,8 +227,7 @@ fn parse_quota_override(raw: &Value) -> Result<Value, String> {
     })
 }
 
-/// `parseSubscriptionExpiresAt(value)` → `Ok(normalized | null)`.
-fn parse_subscription_expires_at(v: &Value) -> Result<Value, &'static str> {
+pub(crate) fn parse_subscription_expires_at(v: &Value) -> Result<Value, &'static str> {
     const ERR: &str = "订阅到期时间必须是 YYYY-MM-DD 或有效的 ISO 时间戳";
     const MIN: f64 = 946_684_800_000.0; // 2000-01-01
     const MAX: f64 = 4_133_980_799_999.0; // 2100-12-31T23:59:59.999Z
@@ -315,8 +291,7 @@ fn parse_subscription_expires_at(v: &Value) -> Result<Value, &'static str> {
     }
 }
 
-/// `normalizeAuthScheme(raw)` → canonical scheme or "".
-fn normalize_auth_scheme(raw: &str) -> &'static str {
+pub(crate) fn normalize_auth_scheme(raw: &str) -> &'static str {
     match trim(raw).to_lowercase().replace('-', "_").as_str() {
         "authorization_bearer" | "bearer" | "authorization" | "oauth" => "authorization_bearer",
         "x_goog_api_key" | "goog_api_key" | "gemini_api_key" => "x_goog_api_key",
@@ -335,7 +310,6 @@ fn obj_value(o: &JsObject) -> Value {
     to_serde(&JsValue::Object(o.clone()))
 }
 
-/// Patch the record's `policy` with `f` (`patchVmRecord(..., (record) => ({ policy: ... }))`).
 fn policy_patch(lc: &SlotLifecycle, id: &str, f: impl FnOnce(&mut JsObject)) -> Option<JsObject> {
     lc.deps
         .store
@@ -353,7 +327,6 @@ fn policy_patch(lc: &SlotLifecycle, id: &str, f: impl FnOnce(&mut JsObject)) -> 
         .flatten()
 }
 
-/// `PATCH /api/panel/vms/:id`.
 pub async fn patch_vm(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -402,8 +375,7 @@ pub async fn patch_vm(
     }
 }
 
-/// The apply phase commits several independent writes. An error or cancellation after any one
-/// of them must invalidate the same lower caches as the normal successful response path.
+/// Invalidates lower caches on drop if an error or cancellation interrupts multi-write apply.
 struct PartialPatch<'a> {
     state: &'a PanelState,
     meta: &'a RequestMeta,
@@ -419,7 +391,7 @@ impl Drop for PartialPatch<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_patch(
+pub(crate) async fn run_patch(
     state: &PanelState,
     svc: &Arc<super::list::SlotsService>,
     lc: &Arc<SlotLifecycle>,
@@ -442,7 +414,6 @@ async fn run_patch(
         Value::Object(m) => m.clone(),
         _ => Map::new(),
     };
-    // 1. Hard rules (vm2-slot): a new id is refused (D2, approved deviation).
     if let Some(v) = b.get("id") {
         let requested = if v.is_null() {
             String::new()
@@ -481,6 +452,10 @@ async fn run_patch(
             .or(b.get("maxConcurrency"))
             .is_some_and(|v| !v.is_null());
     let has_max_sessions = has(&b, "max_sessions");
+    let has_warm = has(&b, "ws_warm_target");
+    if has_warm && !is_codex {
+        return bad("WS 预热仅支持 OpenAI 账号");
+    }
     let has_primary = has(&b, "max_primary_sessions");
     let has_sub = has(&b, "max_subagents_per_session");
     let inherit_conc = b.get("max_concurrency") == Some(&Value::Null);
@@ -510,7 +485,6 @@ async fn run_patch(
     .iter()
     .any(|k| has(&b, k));
     let _ = has_conc_null;
-    // AFO fields (integration-ext.mjs validateAfoVmPatchFields).
     let afo = match validate_afo(&b, &cur, role, rt) {
         Ok(a) => a,
         Err(resp) => return resp,
@@ -521,6 +495,7 @@ async fn run_patch(
         && !inherit_rpm
         && !has_slots
         && !has_max_sessions
+        && !has_warm
         && !has_primary
         && !has_sub
         && !has_quota
@@ -567,6 +542,13 @@ async fn run_patch(
     let vendor = if is_codex { "openai" } else { "anthropic" };
     let session_max = vm2_core::routing::capacity::session_limit_max(vendor) as f64;
     let checks: Vec<(bool, &Value, f64, f64, &str)> = vec![
+        (
+            has_warm && !b["ws_warm_target"].is_null(),
+            b.get("ws_warm_target").unwrap_or(&Value::Null),
+            0.,
+            128.,
+            "ws_warm_target",
+        ),
         (
             has_conc && !next_conc.is_null(),
             &next_conc,
@@ -628,7 +610,8 @@ async fn run_patch(
         }
     }
     let level = if has_level {
-        match parse_schedule_level(b.get("schedule_level").unwrap_or(&Value::Null)) {
+        match parse_schedule_level(b.get("schedule_level").unwrap_or(&Value::Null), is_codex) {
+            Ok(_) if is_codex => None,
             Ok(v) => Some(v),
             Err(m) => return bad(&m),
         }
@@ -774,7 +757,6 @@ async fn run_patch(
             }
         }
     }
-    // 2. Apply, in Node's order.
     let mut changes = PartialPatch {
         state,
         meta,
@@ -786,8 +768,31 @@ async fn run_patch(
         }
     };
     let tiers = resolve_inherit(&routing, &cur);
-    if has_conc || has_slots || has_sub || has_primary {
+    if has_conc || has_slots || has_sub || has_primary || has_warm || has_max_sessions {
         let Some(record) = policy_patch(lc, id, |p| {
+            if let Some(value) = b.get("ws_warm_target") {
+                if value.is_null() {
+                    p.remove("wsWarmTarget");
+                } else {
+                    p.set("wsWarmTarget", from_serde(value));
+                }
+            }
+            if let Some(value) = b.get("max_sessions") {
+                p.set("sessionsOverride", !value.is_null());
+                if value.is_null() {
+                    let pol = super::summary::normalize_openai_quota_policy(path_v(
+                        &routing,
+                        &["codex", "quota"],
+                    ));
+                    if let Some(v) = pol.get("max_sessions").filter(|v| !v.is_null()) {
+                        p.set("maxSessions", from_serde(v));
+                    } else {
+                        p.remove("maxSessions");
+                    }
+                } else {
+                    p.set("maxSessions", from_serde(value));
+                }
+            }
             if has_conc {
                 p.set(
                     "maxConcurrency",
@@ -830,7 +835,7 @@ async fn run_patch(
             ops.account_limits(&obj_value(&record), true, false);
         }
         if let Some(runtime) = rt {
-            // The Codex kernel enforces the account's request limit itself.
+            // Codex kernel enforces the account's request limit itself, so project config on concurrency changes.
             if has_slots || (has_conc && is_codex) {
                 runtime.project_kernel_config(&obj_value(&record)).await;
             }
@@ -851,33 +856,18 @@ async fn run_patch(
             p.set("rpmOverride", false);
         });
     }
-    if has_conc || has_rpm {
+    if has_conc || has_rpm || has_max_sessions {
         notify(rt, lc);
     }
-    if has_max_sessions && is_codex {
-        let raw_ms = b.get("max_sessions").cloned().unwrap_or(Value::Null);
-        let openai_pol =
-            super::summary::normalize_openai_quota_policy(path_v(&routing, &["codex", "quota"]));
-        policy_patch(lc, id, |p| {
-            if raw_ms.is_null() {
-                p.set("sessionsOverride", false);
-                match openai_pol.get("max_sessions") {
-                    Some(v) if !v.is_null() => p.set("maxSessions", from_serde(v)),
-                    _ => {
-                        p.remove("maxSessions");
-                    }
-                }
-            } else {
-                let v = number(Some(&raw_ms)).clamp(0.0, 256.0);
-                p.set("maxSessions", v);
-                p.set("sessionsOverride", true);
-            }
-        });
-        notify(rt, lc);
-        if let Some(r) = rt {
-            r.scheduler_changed();
-        }
-    }
+    let warm_reload =
+        if is_codex && (has_warm || has_max_sessions || has_primary || has_conc || has_slots) {
+            Some(match rt {
+                Some(runtime) => runtime.sync_account_warm(id).await,
+                None => json!({"status":"unsupported"}),
+            })
+        } else {
+            None
+        };
     if let Some(q) = &quota {
         let q = q.clone();
         policy_patch(lc, id, |p| {
@@ -1111,7 +1101,7 @@ async fn run_patch(
             }
         }
     }
-    // name + weight: vm2-slot's PATCH command (same queue; we already hold it, so run the body).
+    // Already holding the slot queue; run name/weight patch inline.
     if has_name || has_weight {
         let mut sub = JsObject::new();
         for k in ["name", "weight"] {
@@ -1229,12 +1219,14 @@ async fn run_patch(
             r.manual_enabled(id).await;
         }
     }
-    // 3. The drawer view.
     let resp = super::list::detail_response(state, svc, id, role, auth).await;
     let Ok((code, mut detail)) = resp else {
         return crate::response::internal_error();
     };
     if let Some(d) = detail.get_mut("data").and_then(Value::as_object_mut) {
+        if let Some(reload) = warm_reload {
+            d.insert("ws_warm_reload".into(), reload);
+        }
         if let Some(r) = &engine_switch {
             if r.reclaim_pending {
                 d.insert("reclaim_pending".into(), json!(true));
@@ -1299,7 +1291,6 @@ fn path_v<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     super::js::path(Some(v), keys)
 }
 
-/// Tier defaults a PATCH `null` returns the slot to (`inheritVmScheduling`): `(maxConcurrency, maxRpm)`.
 pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
     if super::summary::is_codex_vm_val(vm) {
         let p = super::summary::normalize_openai_quota_policy(path_v(routing, &["codex", "quota"]));
@@ -1316,7 +1307,6 @@ pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
     }
     let summary = super::summary::summarize_vm(vm, 0.0);
     let tier = super::quota::infer_claude_tier(&summary, &json!({}));
-    // `vmTierKey`: an unconfirmed slot without a token follows the default tier.
     let known = truthy(path_v(vm, &["claude", "account_tier"]))
         || truthy(vm.get("account_tier"))
         || truthy(path_v(vm, &["claude", "has_access"]))
@@ -1335,7 +1325,6 @@ pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
     )
 }
 
-/// `parseAllowedModelsPatch(raw, { vm })` (Claude catalog).
 fn parse_allowed_models(
     raw: &Value,
     rt: Option<&dyn SlotPatchRuntime>,
@@ -1366,7 +1355,6 @@ fn parse_allowed_models(
     Ok(ids)
 }
 
-/// Validated AFO fields (`validateAfoVmPatchFields`).
 #[derive(Default)]
 struct Afo {
     any: bool,
@@ -1685,8 +1673,6 @@ async fn apply_afo(
     Ok(())
 }
 
-/// `inheritVmScheduling` tier limits `(maxConcurrency, maxRpm)` for callers outside the panel
-/// (vm2d's warm-up graduation, S9c).
 pub fn inherit_tier_limits(routing: &Value, vm: &Value) -> (f64, f64) {
     resolve_inherit(routing, vm)
 }

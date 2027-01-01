@@ -238,6 +238,7 @@ describe('authenticated console navigation', () => {
     const html = renderToStaticMarkup(<AuthenticatedLayout />)
     expect(html).toContain('AFO 协同后端模式')
     expect(html).toContain('crag-debian13')
+    expect(html).toContain('max-md:hidden')
   })
 
   it('configures SidebarInset with min-w-0, pt-safe, and dvh viewport sizing', () => {
@@ -320,9 +321,24 @@ describe('mobile shell primitives', () => {
     expect(defaultClasses).toEqual(
       expect.arrayContaining([
         'max-h-[90dvh]',
-        'overflow-y-auto',
+        'flex-col',
+        'overflow-hidden',
         'p-4',
         'sm:p-6',
+      ])
+    )
+    expect(defaultClasses).not.toContain('overflow-y-auto')
+
+    const bodyClasses =
+      defaultHtml
+        .match(/data-slot="dialog-body" class="([^"]+)"/)?.[1]
+        ?.split(/\s+/) ?? []
+    expect(bodyClasses).toEqual(
+      expect.arrayContaining([
+        'min-h-0',
+        'flex-1',
+        'overflow-y-auto',
+        'overscroll-contain',
       ])
     )
 
@@ -404,7 +420,6 @@ describe('mobile shell primitives', () => {
       defaultOptions: { queries: { retry: 0 } },
     })
 
-    // 1. 冷启动 /me 返回 503：beforeLoad 抛出错误交给 AuthenticatedError，而非跳走或白屏
     const firstErr = await opts
       .beforeLoad?.({
         context: { queryClient },
@@ -434,7 +449,6 @@ describe('mobile shell primitives', () => {
     expect(errorHtml).toContain('upstream 503')
     expect(errorHtml).toContain('重试')
 
-    // 2. 点击重试 -> 清理失败缓存、重置边界、重新执行路由守卫
     const retryBtn = mocks.buttons.find((b) =>
       renderToStaticMarkup(<>{b.children}</>).includes('重试')
     )
@@ -447,7 +461,6 @@ describe('mobile shell primitives', () => {
     expect(reset).toHaveBeenCalledOnce()
     expect(mocks.invalidate).toHaveBeenCalledWith({ forcePending: true })
 
-    // 3. 分包资源加载失败（asset 错误）时给出中文刷新提示并调用 window.location.reload()
     const reload = vi.fn()
     vi.stubGlobal('window', { location: { reload } })
     mocks.captureButtons = true

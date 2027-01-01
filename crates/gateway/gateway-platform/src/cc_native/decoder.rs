@@ -1,10 +1,7 @@
-//! Stateful upstream Anthropic SSE and JSON response decoder (`ClaudeUpstreamEventDecoder`).
-
 use crate::{DecodeError, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
-    CanonicalStreamError, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, SealedBlob,
-    VendorProto, VendorSignature,
+    FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, SealedBlob, VendorProto, VendorSignature,
 };
 use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::anthropic::{
@@ -13,10 +10,6 @@ use gateway_proto::wire::anthropic::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-
-// ============================================================================
-// `ClaudeUpstreamEventDecoder` (Anthropic SSE -> 16 Canonical `FlatStreamEvent`s)
-// ============================================================================
 
 #[derive(Debug)]
 enum ActiveAnthropicBlock {
@@ -41,7 +34,6 @@ enum ActiveAnthropicBlock {
     },
 }
 
-/// Stateful upstream Anthropic SSE event decoder producing canonical [`FlatStreamEvent`]s.
 #[derive(Debug, Default)]
 pub struct ClaudeUpstreamEventDecoder {
     ids: ResponseIds,
@@ -96,7 +88,6 @@ impl ClaudeUpstreamEventDecoder {
         self.last_message_id.as_deref()
     }
 
-    /// `stop_reason: refusal` was received but its `message_stop` has not arrived yet.
     pub fn has_pending_refusal(&self) -> bool {
         matches!(self.pending_stop, Some((FlatStopReason::Refusal, _)))
     }
@@ -494,9 +485,7 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                     {
                         self.last_stop_details_category = Some(CompactString::from(cat));
                     }
-                    // Auto-mode safeguard approvals ride on the final message_delta
-                    // (#4423); keep them so the flat-IR path can restore them
-                    // instead of silently dropping the inline safety check.
+                    // Preserve Auto-mode `safeguard_results` on the final `message_delta`.
                     if let Some(sg) = delta_obj.get("safeguard_results") {
                         self.pending_safeguard_results = Some(sg.clone());
                     }
@@ -522,8 +511,7 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             }
             "message_stop" => {
                 self.saw_message_stop = true;
-                // Flush any accumulated thinking/text signature whose block stop was coalesced,
-                // WITHOUT fabricating `ToolCallEnd` for unclosed tool calls.
+                // Flush coalesced thinking/text signatures without fabricating `ToolCallEnd` for unclosed tool calls.
                 let open_keys: Vec<u32> = self.active_blocks.keys().copied().collect();
                 for idx in open_keys {
                     if matches!(
@@ -552,29 +540,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             }
             "error" => {
                 self.saw_error = true;
-                let err_obj = obj.get("error").and_then(Value::as_object).unwrap_or(obj);
-                let raw_code = err_obj
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("api_error");
-                let message = err_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream Anthropic stream error")
-                    .to_owned();
-                let (status, retryable) = classify_anthropic_error(raw_code);
-                let msg_lower = message.to_ascii_lowercase();
-                let is_ctx_exceeded = raw_code == "model_context_window_exceeded"
-                    || msg_lower.contains("prompt is too long")
-                    || msg_lower.contains("context_length_exceeded")
-                    || msg_lower.contains("exceeds the model's maximum context");
-                out.push(FlatStreamEvent::Error(CanonicalStreamError {
-                    code: CompactString::from(raw_code),
-                    message,
-                    status,
-                    retryable,
-                    is_context_length_exceeded: is_ctx_exceeded,
-                }));
+                out.push(FlatStreamEvent::Error(gateway_proto::anthropic_sse_error(
+                    &parsed,
+                )));
             }
             _ => {}
         }
@@ -586,7 +554,7 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             return Ok(());
         }
         if self.saw_stream_activity && !self.saw_message_stop {
-            // #22 Rule 6: NEVER fabricate a terminal `Stop` event on truncated TCP streams!
+            // Never fabricate a terminal `Stop` event on truncated TCP streams.
             return Err(DecodeError::MalformedFrame(
                 "truncated Anthropic SSE stream: missing terminal message_stop".to_owned(),
             ));
@@ -726,8 +694,6 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                     | "text_editor_code_execution_tool_result"
                     | "tool_search_tool_result"
                     | "mcp_tool_result" => {
-                        // Server-side blocks stay opaque (never client `ToolCallStart`), and
-                        // advisor `encrypted_content` is bound to its issuing account (#4337).
                         if let Some(acct) =
                             self.origin_account_id.as_deref().filter(|a| !a.is_empty())
                         {
@@ -761,8 +727,6 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             .get("stop_sequence")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        // Non-stream Anthropic responses carry Auto-mode approvals top-level
-        // (#4423); preserve them on the terminal Stop event.
         let safeguard_results = val.get("safeguard_results").cloned();
         self.saw_message_stop = true;
         out.push(FlatStreamEvent::Stop {
@@ -901,8 +865,7 @@ impl ClaudeUpstreamEventDecoder {
                 });
             }
             "server_tool_use" | "mcp_tool_use" => {
-                // Keep server tool blocks opaque so AnthropicStreamEncoder preserves
-                // `"type": "server_tool_use"` and NEVER flips `stop_reason` to `"tool_use"`!
+                // Keep server tool blocks opaque so the encoder preserves `server_tool_use` and never flips `stop_reason` to `tool_use`.
                 self.active_blocks.insert(
                     index,
                     ActiveAnthropicBlock::ServerToolUse {
@@ -946,9 +909,7 @@ impl ClaudeUpstreamEventDecoder {
                 });
             }
             "web_search_tool_result" | "search_result" => {
-                // `web_search_tool_result` is an Anthropic content block: keep it opaque so the
-                // Anthropic encoder/renderer echo it 1:1 (and restore `tool_use_id`), while
-                // `SearchResult` still feeds cross-protocol grounding consumers.
+                // Keep `web_search_tool_result` opaque for 1:1 Anthropic echo while `SearchResult` feeds cross-protocol consumers.
                 if cb_type == "web_search_tool_result" {
                     out.push(FlatStreamEvent::SealedThinking {
                         index,
@@ -1133,20 +1094,5 @@ fn map_anthropic_stop_reason(raw: &str) -> FlatStopReason {
         "refusal" => FlatStopReason::Refusal,
         "content_filter" => FlatStopReason::ContentFilter,
         other => FlatStopReason::Other(CompactString::from(other)),
-    }
-}
-
-fn classify_anthropic_error(raw_type: &str) -> (u16, bool) {
-    match raw_type.trim() {
-        "rate_limit_error" => (429, true),
-        "overloaded_error" => (529, true),
-        "timeout_error" => (504, true),
-        "api_error" | "internal_server_error" => (500, true),
-        "authentication_error" => (401, false),
-        "permission_error" => (403, false),
-        "not_found_error" => (404, false),
-        "request_too_large" => (413, false),
-        "invalid_request_error" | "model_context_window_exceeded" => (400, false),
-        _ => (502, false),
     }
 }

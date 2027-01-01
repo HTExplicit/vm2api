@@ -1,18 +1,18 @@
-//! One durable hold per logical request. The request-scoped auth handle is cloned
-//! into both SSE paths and cancellation tails. Only the final owner may refund.
 use super::{
     AccumulatedBillingDelta, GatewayAuthStore, GatewayCache, StoreError, current_time_ms, ms_to_iso,
 };
 use crate::PgPool;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::time::{Instant, timeout_at};
 
-// A negative hint only. Lost invalidation can delay a retry by at most this TTL.
-// Never grant a unit from Redis, including during failover or a circuit break.
+// Negative hint only; never grant a quota unit from Redis.
 const FULL_HINT_MS: u64 = 250;
+const RECOVERY_BUDGET: Duration = Duration::from_secs(5);
 
 mod batch;
 mod intent;
@@ -20,21 +20,100 @@ pub(super) use batch::Lane;
 use batch::{Admission, Peer};
 use intent::Checkout;
 
-// One local writer per tracked key. Untracked keys still arbitrate in PG.
-#[derive(Default)]
-pub(super) struct ReservationLanes(
-    parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<Lane>>>,
-    // Held by the only writer allowed to keep a contended client.
-    Arc<tokio::sync::Mutex<()>>,
-);
+const WAIT_BUDGET: Duration = Duration::from_secs(12);
+const WAIT_LIMIT: usize = 512;
+
+async fn try_budget_lock(
+    tx: &deadpool_postgres::Transaction<'_>,
+    key: &str,
+) -> Result<bool, StoreError> {
+    let acquired: bool = tx.query_one(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
+        &[&key],
+    ).await.map_err(db_error)?.get(0);
+    if !acquired {
+        return Ok(false);
+    }
+    let row = tx
+        .query_opt(
+            "SELECT 1 FROM api_keys WHERE id=$1 FOR KEY SHARE NOWAIT",
+            &[&key],
+        )
+        .await;
+    match row {
+        Ok(_) => Ok(true),
+        Err(err) if err.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) => {
+            Ok(false)
+        }
+        Err(err) => Err(db_error(err)),
+    }
+}
+
+struct WaitLimits {
+    requests: Semaphore,
+    writers: OnceLock<Arc<Semaphore>>,
+}
+
+impl WaitLimits {
+    async fn writer(&self, pool: &PgPool) -> Result<OwnedSemaphorePermit, StoreError> {
+        self.writers
+            .get_or_init(|| Arc::new(Semaphore::new((pool.status().max_size / 2).max(1))))
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(db_error)
+    }
+}
+
+pub(super) struct ReservationLanes {
+    lanes: parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<Lane>>>,
+    resident: Arc<tokio::sync::Mutex<()>>,
+    wait: Option<WaitLimits>,
+}
+
+impl Default for ReservationLanes {
+    fn default() -> Self {
+        Self::new(std::env::var("VM2API_QUOTA_WAIT").as_deref() == Ok("1"))
+    }
+}
 
 impl ReservationLanes {
+    pub(super) fn new(enabled: bool) -> Self {
+        Self {
+            lanes: Default::default(),
+            resident: Arc::default(),
+            wait: enabled.then(|| WaitLimits {
+                requests: Semaphore::new(WAIT_LIMIT),
+                writers: OnceLock::new(),
+            }),
+        }
+    }
+
+    async fn bounded<T>(
+        &self,
+        reservation: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        let Some(limits) = &self.wait else {
+            return reservation.await;
+        };
+        let _slot = limits
+            .requests
+            .try_acquire()
+            .map_err(|_| db_error("quota wait queue full"))?;
+        let deadline = Instant::now() + WAIT_BUDGET;
+        let result = timeout_at(deadline, reservation).await;
+        if Instant::now() >= deadline {
+            return Err(db_error("quota reservation budget expired"));
+        }
+        result.map_err(db_error)?
+    }
+
     pub(super) fn resident_seat(&self) -> Arc<tokio::sync::Mutex<()>> {
-        self.1.clone()
+        self.resident.clone()
     }
 
     pub(super) fn lane(&self, key: &str) -> Option<Arc<Lane>> {
-        let mut lanes = self.0.lock();
+        let mut lanes = self.lanes.lock();
         if let Some(active) = lanes.get(key).and_then(std::sync::Weak::upgrade) {
             return Some(active);
         }
@@ -44,9 +123,24 @@ impl ReservationLanes {
                 return None;
             }
         }
-        let lane = Arc::new(Lane::new());
+        let lane = Arc::new(Lane::new(self.wait.is_some()));
         lanes.insert(key.to_owned(), Arc::downgrade(&lane));
         Some(lane)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SettlementOutcome {
+    #[default]
+    Pending,
+    Journaled,
+    Unresolved,
+    Applied,
+}
+
+impl SettlementOutcome {
+    pub(super) fn is_final(self) -> bool {
+        self > Self::Journaled
     }
 }
 
@@ -56,10 +150,11 @@ pub(super) struct RequestHold {
     key_id: String,
     pool: PgPool,
     cache: Arc<GatewayCache>,
+    settlements: Arc<super::billing::Settlements>,
     claimed: AtomicBool,
     flushes: Arc<AtomicUsize>,
     notify: Arc<tokio::sync::Notify>,
-    pub(super) flushed: tokio::sync::watch::Sender<bool>,
+    pub(super) outcome: tokio::sync::watch::Sender<SettlementOutcome>,
 }
 
 impl RequestHold {
@@ -74,6 +169,10 @@ impl RequestHold {
     pub(super) fn claim(&self, key_id: &str, requests: u64) -> bool {
         self.key_id == key_id && requests == 1 && !self.claimed.swap(true, Ordering::AcqRel)
     }
+
+    pub(super) fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
 }
 
 pub(super) fn hint(cache: &GatewayCache, key: &str) -> String {
@@ -86,14 +185,53 @@ pub(super) async fn release(
     op: &str,
     owner: &str,
 ) -> Result<(), StoreError> {
-    let db = pool.get().await.map_err(db_error)?;
-    db.execute(
-        "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND owner_id=$3 AND terminal_delta IS NULL",
-        &[&key, &op, &owner],
-    )
-    .await
-    .map_err(db_error)?;
-    Ok(())
+    release_before(None, pool, key, op, owner).await
+}
+
+const REFUND_REPLY_MARGIN: Duration = Duration::from_millis(500);
+
+async fn release_before(
+    exit: Option<Instant>,
+    pool: &PgPool,
+    key: &str,
+    op: &str,
+    owner: &str,
+) -> Result<(), StoreError> {
+    let limit = || {
+        let usual = Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        exit.map_or(usual, |exit| usual.min(exit))
+    };
+    let mut db = timeout_at(limit(), pool.get())
+        .await
+        .map_err(db_error)?
+        .map_err(db_error)?;
+    let end = limit();
+    let in_pg = end
+        .saturating_duration_since(Instant::now())
+        .saturating_sub(REFUND_REPLY_MARGIN)
+        .as_millis();
+    // Zero disables `statement_timeout` in PG.
+    if in_pg == 0 {
+        return Err(db_error("no time left for the refund"));
+    }
+    let in_pg = format!("SET LOCAL statement_timeout={in_pg}");
+    let refund = async {
+        let tx = db.transaction().await?;
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&key, &op, &owner];
+        let delete = tx.execute(
+            "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND owner_id=$3 AND terminal_delta IS NULL",
+            params,
+        );
+        tokio::try_join!(biased; tx.batch_execute(&in_pg), delete)?;
+        tx.commit().await
+    };
+    let refunded = timeout_at(end, refund).await;
+    let Ok(refunded) = refunded else {
+        // PG ignores `statement_timeout` once COMMIT starts; abandon the connection.
+        crate::db::abandon(db);
+        return Err(db_error("refund timed out"));
+    };
+    refunded.map_err(db_error)
 }
 
 impl Drop for RequestHold {
@@ -106,9 +244,10 @@ impl Drop for RequestHold {
             tracing::error!("request hold retained at runtime shutdown");
             return;
         };
-        let (pool, cache, key, op, owner) = (
+        let (pool, cache, settlements, key, op, owner) = (
             self.pool.clone(),
             self.cache.clone(),
+            self.settlements.clone(),
             self.key_id.clone(),
             self.op_id.clone(),
             self.owner.clone(),
@@ -122,11 +261,7 @@ impl Drop for RequestHold {
                 if backoff > 0 {
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                 }
-                if matches!(
-                    tokio::time::timeout(Duration::from_secs(3), release(&pool, &key, &op, &owner))
-                        .await,
-                    Ok(Ok(()))
-                ) {
+                if release(&pool, &key, &op, &owner).await.is_ok() {
                     if let Some(mut conn) = cache.state_redis_connection() {
                         let _: Option<i64> = cache
                             .state_redis_op(async {
@@ -140,7 +275,8 @@ impl Drop for RequestHold {
                     return;
                 }
             }
-            tracing::error!(op_id = %op, "request hold release needs reconciliation");
+            tracing::error!(op_id = %op, "request hold release failed, the recovery repeats it");
+            settlements.refunds.lock().push_back((key, op));
         });
     }
 }
@@ -150,9 +286,7 @@ fn db_error(err: impl std::fmt::Display) -> StoreError {
 }
 
 impl GatewayAuthStore {
-    // Only the original caller, before it gives a handle to the scheduler,
-    // may resolve a lost COMMIT response. Never re-issue INSERT or dispatch
-    // on behalf of a different worker. The caller must release its old client.
+    // Only the original caller may confirm a lost COMMIT; never re-issue INSERT.
     pub(super) async fn confirm_request_commit(
         &self,
         scheduler_id: Option<&str>,
@@ -161,27 +295,32 @@ impl GatewayAuthStore {
             .request_hold
             .as_ref()
             .ok_or_else(|| db_error("missing operation"))?;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let db = self.db.pool().get().await.map_err(db_error)?;
-            let confirmed = db
-                .query_opt(
-                    "SELECT 1 FROM request_quota_holds
+        let timed_out = || db_error("request commit confirmation timed out");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let db = timeout_at(deadline, self.db.pool().get())
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(db_error)?;
+        let db = crate::db::InUse::new(db);
+        let confirmed = timeout_at(
+            deadline,
+            db.query_opt(
+                "SELECT 1 FROM request_quota_holds
                  WHERE op_id=$1 AND api_key_id=$2 AND owner_id=$3 AND terminal_delta IS NULL
                    AND (($4::text IS NULL AND prepare_until > clock_timestamp()
                          AND dispatch_intent_at IS NULL AND scheduler_request_id IS NULL)
                      OR ($4 IS NOT NULL AND scheduler_request_id=$4
                          AND dispatch_intent_at IS NOT NULL AND prepare_until IS NULL))",
-                    &[&hold.op_id, &hold.key_id, &self.instance_id, &scheduler_id],
-                )
-                .await
-                .map_err(db_error)?;
-            if confirmed.is_none() {
-                return Err(db_error("request commit could not be confirmed"));
-            }
-            Ok(db)
-        })
+                &[&hold.op_id, &hold.key_id, &self.instance_id, &scheduler_id],
+            ),
+        )
         .await
-        .map_err(|_| db_error("request commit confirmation timed out"))?
+        .map_err(|_| timed_out())?;
+        let db = db.release();
+        if confirmed.map_err(db_error)?.is_none() {
+            return Err(db_error("request commit could not be confirmed"));
+        }
+        Ok(db)
     }
 
     #[cfg(test)]
@@ -203,15 +342,31 @@ impl GatewayAuthStore {
     ) -> Result<Option<(Self, Checkout)>, StoreError> {
         let live = Arc::new(());
         let result = self
-            .prepare(
-                key_id,
-                request_id,
-                hint_clear,
-                Some(intent::Registration {
-                    scheduler: scheduler.to_owned(),
-                    live: Arc::downgrade(&live),
-                }),
-            )
+            .reservation_lanes
+            .bounded(async {
+                let mut prepared = self
+                    .prepare(
+                        key_id,
+                        request_id,
+                        hint_clear,
+                        Some(intent::Registration {
+                            scheduler: scheduler.to_owned(),
+                            live: Arc::downgrade(&live),
+                        }),
+                    )
+                    .await?;
+                if self.reservation_lanes.wait.is_some()
+                    && let Some((
+                        store,
+                        Checkout::Recorded(id, outcome @ intent::Outcome::Uncertain),
+                    )) = &mut prepared
+                    && id == scheduler
+                {
+                    drop(store.confirm_request_commit(Some(scheduler)).await?);
+                    *outcome = intent::Outcome::Armed;
+                }
+                Ok(prepared)
+            })
             .await;
         drop(live);
         result
@@ -226,8 +381,6 @@ impl GatewayAuthStore {
     ) -> Result<Option<(Self, Checkout)>, StoreError> {
         tracing::debug!(target: "gateway_dispatch::quota_start", %request_id);
         let marker = hint(&self.cache, key_id);
-        // A positive hint could have expired during risk checks. Re-read it.
-        // A missed update on a clear hint still reaches the same PG row lock.
         if !hint_clear && let Some(mut conn) = self.cache.state_redis_connection() {
             let full: Option<bool> = self
                 .cache
@@ -242,8 +395,6 @@ impl GatewayAuthStore {
                 return Ok(None);
             }
         }
-        // Bound detached admission work by pool capacity. A cancelled pool wait
-        // must never turn into a future admission.
         tracing::debug!(target: "gateway_dispatch::pg_start", %request_id);
         let pool = self.db.pool();
         let mut timeouts = pool.timeouts();
@@ -251,6 +402,10 @@ impl GatewayAuthStore {
         let deadline =
             queued_at + batch::LOCAL_WAIT.saturating_add(timeouts.wait.unwrap_or_default());
         let lane = self.reservation_lanes.lane(key_id);
+        let limits = &self.reservation_lanes.wait;
+        if limits.is_some() && lane.is_none() {
+            return Err(db_error("quota wait lanes full"));
+        }
         let turn = if let Some(lane) = &lane {
             match lane.enter(request_id, deadline, &mut registration).await? {
                 Admission::Write(turn) => Some(turn),
@@ -270,8 +425,15 @@ impl GatewayAuthStore {
             None
         };
         let queued = queued_at.elapsed();
-        // Tokio can poll a ready semaphore even after its timeout. Recheck
-        // the absolute budget before entering the pool, including that race.
+        let writer = if let Some(limits) = limits {
+            if queued >= batch::SLOW_QUEUE {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Some(limits.writer(pool).await?)
+        } else {
+            None
+        };
+        // Tokio can poll a ready semaphore past timeout; recheck deadline before entering pool.
         if let Some(wait) = timeouts.wait {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -310,8 +472,12 @@ impl GatewayAuthStore {
         let scoped = self.clone_handle();
         let key = key_id.to_owned();
         let request = request_id.to_owned();
-        // If ingress disconnects during COMMIT, drop the detached result only
-        // after PG has resolved the transaction. Release cannot overtake it.
+        let (wait, _live) = writer
+            .map(|permit| {
+                let (cancel, live) = oneshot::channel();
+                ((permit, cancel), live)
+            })
+            .unzip();
         let result = tokio::spawn(async move {
             let mut next = None;
             let result = scoped
@@ -324,12 +490,11 @@ impl GatewayAuthStore {
                     lane.clone(),
                     donated,
                     registration,
+                    wait,
                     &mut next,
                 )
                 .await;
             if let (Some((turn, db)), Some(lane), Ok(Some((store, _)))) = (next, lane, &result) {
-                // First-batch receipts must not wait for the next COMMIT.
-                // This task owns the original writer permit and pool client.
                 let store = store.clone_handle();
                 tokio::spawn(store.drain_reservations(key, marker, lane, turn, db, donated));
             }
@@ -343,10 +508,6 @@ impl GatewayAuthStore {
         result
     }
 
-    // Serve one key's backlog until it is empty, without scheduling a request
-    // task between batches. Every batch keeps its own two durable commits and
-    // every caller its own deadline. Any error ends the task: the permit wakes
-    // the next caller, and an unproven client is never passed on.
     async fn drain_reservations(
         self,
         key: String,
@@ -361,7 +522,6 @@ impl GatewayAuthStore {
         loop {
             let status = pool.status();
             let waiting = status.waiting;
-            // Same-key settlement and readers use the other clients meanwhile.
             let resident = residency.keep(waiting, status.max_size);
             let reused = resident || lane.may_reuse(waiting, donated);
             let (mut wait, mut runnable, mut poll) = Default::default();
@@ -369,15 +529,11 @@ impl GatewayAuthStore {
                 donated |= waiting > 0;
             } else {
                 residency.leave();
-                // A donation is used once. Only a fresh client is offered to
-                // same-key settlement or snapshot readers.
                 if donated {
                     drop(db);
                 } else {
                     lane.offer_intent(db);
                 }
-                // Never wait past the last live caller, and never queue for
-                // callers which are all gone. Returning wakes the next head.
                 let now = tokio::time::Instant::now();
                 let Some(budget) = lane
                     .latest_live_deadline()
@@ -426,6 +582,7 @@ impl GatewayAuthStore {
                     Some(lane.clone()),
                     donated,
                     peer.registration,
+                    None,
                     &mut next,
                 )
                 .await;
@@ -464,30 +621,78 @@ impl GatewayAuthStore {
         lane: Option<Arc<Lane>>,
         donated: bool,
         registration: Option<intent::Registration>,
+        mut wait: Option<(OwnedSemaphorePermit, oneshot::Sender<()>)>,
         next: &mut Option<(batch::Writer, deadpool_postgres::Client)>,
     ) -> Result<Option<(Self, Checkout)>, StoreError> {
-        let tx = db.transaction().await.map_err(db_error)?;
-        let setup = tx.batch_execute(
+        let mut backoff_ms = 25;
+        let (tx, writer) = loop {
+            let Some((permit, mut cancel)) = wait.take() else {
+                break (db.transaction().await.map_err(db_error)?, None);
+            };
+            let tx = db
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+                .start()
+                .await
+                .map_err(db_error)?;
+            let acquired = tokio::select! {
+                biased;
+                _ = cancel.closed() => None,
+                locked = try_budget_lock(&tx, &key) => Some(locked?),
+            };
+            match acquired {
+                Some(true) => break (tx, Some(permit)),
+                Some(false) => tx.rollback().await.map_err(db_error)?,
+                None => {
+                    drop(tx);
+                    crate::db::abandon(db);
+                    return Err(db_error("quota wait cancelled"));
+                }
+            }
+            drop(db);
+            let writers = Arc::clone(permit.semaphore());
+            drop(permit);
+            let delay = backoff_ms + u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % backoff_ms;
+            backoff_ms = (backoff_ms * 2).min(250);
+            let (permit, client) = tokio::select! {
+                biased;
+                _ = cancel.closed() => return Err(db_error("quota wait cancelled")),
+                result = async {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let permit = writers.acquire_owned().await.map_err(db_error)?;
+                    let db = self.db.pool().get().await.map_err(db_error)?;
+                    Ok::<_, StoreError>((permit, db))
+                } => result?,
+            };
+            wait = Some((permit, cancel));
+            db = client;
+        };
+        let setup = tx.batch_execute(if writer.is_some() {
+            "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='2s'; SET LOCAL statement_timeout='3s'"
+        } else {
             "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
              SET LOCAL synchronous_commit=on;
              SET LOCAL lock_timeout='2s';
-             SET LOCAL statement_timeout='3s'",
-        );
-        // Poll SET first, including on a cold statement cache. With cache
-        // hits, both writes are submitted before the first server wakeup.
+             SET LOCAL statement_timeout='3s'"
+        });
         let reserve = async {
-            // Prepare ALL statements before submitting any query. A hit on
-            // the insert statement cache must never overtake a cold lock query.
-            let fence = tx.prepare_cached(
-                "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
-            );
+            // Prepare all statements first so a cached INSERT cannot overtake a cold lock query.
+            let fence = async {
+                if writer.is_some() {
+                    return Ok(None);
+                }
+                tx.prepare_cached(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
+                ).await.map(Some)
+            };
             let lock = tx.prepare_cached(
-                "SELECT 1 FROM api_keys k WHERE id=$1 AND deleted_at IS NULL
-              AND COALESCE(to_jsonb(k)->>'key_mode','standard')='standard' FOR KEY SHARE",
+                "SELECT 1 FROM (VALUES ('standard'::text)) AS legacy(key_mode)
+                 WHERE EXISTS (
+                     SELECT 1 FROM api_keys k WHERE k.id=$1 AND k.deleted_at IS NULL
+                       AND COALESCE(key_mode,'standard')='standard' FOR KEY SHARE OF k
+                 )",
             );
-            // KEY SHARE fences limit changes and deletion until COMMIT, but not
-            // settlement: it moves a unit from holds to used in one commit, so
-            // this statement's single snapshot always sees the same sum.
+            // KEY SHARE fences limit changes/deletes without blocking settlement's atomic hold->used move.
             let insert = tx.prepare_cached(
             "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until,hold_xid)
              SELECT r.op,k.id,r.req,$4,clock_timestamp()+interval '30 seconds',pg_current_xact_id()
@@ -500,13 +705,9 @@ impl GatewayAuthStore {
                           <= k.quota_requests::numeric - COALESCE(k.quota_requests_used,0))",
         );
             let (fence, lock, insert) = tokio::try_join!(biased; fence, lock, insert)?;
-            // Include arrivals during BEGIN and statement preparation. No delay,
-            // and no waiting for peers after taking the key fence.
             let peers: Vec<Peer> = lane.as_ref().map_or_else(Vec::new, |l| l.take_waiters());
             let mut requests = vec![request.clone()];
             for peer in &peers {
-                // Followers share the writer's checkout. Their wait up to this
-                // point is lane wait, not an additional connection acquisition.
                 tracing::debug!(target:"gateway_dispatch::pg_checkout", request_id = %peer.request);
                 tracing::debug!(target:"gateway_dispatch::pg_connected", request_id = %peer.request);
                 requests.push(peer.request.clone());
@@ -519,11 +720,7 @@ impl GatewayAuthStore {
             for request_id in &requests {
                 tracing::debug!(target: "gateway_dispatch::pg_prepared", %request_id);
             }
-            // One connection, separate READ COMMITTED snapshots. Polling in this
-            // order pipelines the count behind the fence without holding it across
-            // a client wakeup. A single CTE would miss a waiting writer's new hold.
-            // Fence before row: at most one KEY SHARE per key, so an administrator
-            // waiting FOR UPDATE is not passed by overlapping reservations.
+            // Fence before row lock, pipelined behind it: separate READ COMMITTED snapshots avoid missing waiting writers.
             let locked = async {
                 let row = tx.query_opt(&lock, &[&key]).await?;
                 for request_id in &requests {
@@ -533,12 +730,16 @@ impl GatewayAuthStore {
             };
             let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
                 &[&ops, &key, &requests, &self.instance_id];
-            let fenced: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&key];
-            // Never await the fence alone: the INSERT would then be sent before
-            // the row lock and take its snapshot without it.
+            let fenced = async {
+                if let Some(fence) = fence {
+                    tx.query_one(&fence, &[&key]).await?;
+                }
+                Ok(())
+            };
+            // Never await the fence alone or INSERT would take its snapshot before the row lock.
             let (_, found, written) = tokio::try_join!(
                 biased;
-                tx.query_one(&fence, fenced),
+                fenced,
                 locked,
                 tx.execute(&insert, params)
             )?;
@@ -547,8 +748,7 @@ impl GatewayAuthStore {
         let (_, (peers, requests, ops, found, written)) =
             tokio::try_join!(biased; setup, reserve).map_err(db_error)?;
         if !found {
-            // Even if a newly created key became visible to statement two,
-            // the first statement did not lock it. Never commit that insert.
+            // Never commit an insert if statement 1 did not lock the key.
             tx.rollback().await.map_err(db_error)?;
             for peer in peers {
                 let _ = peer.reply.send(None);
@@ -559,16 +759,14 @@ impl GatewayAuthStore {
             tracing::debug!(target: "gateway_dispatch::pg_written", %request_id);
         }
         let committed = tx.commit().await;
-        // Without a backlog the permit is released here, before the intent.
-        // Exhausted quota or an unconfirmed COMMIT always ends the drain.
         let mut continuation = turn.filter(|_| {
-            committed.is_ok()
+            writer.is_none()
+                && committed.is_ok()
                 && written == requests.len() as u64
                 && registration.is_some()
                 && lane.as_ref().is_some_and(|l| l.has_waiters())
         });
         let handoff = lane.filter(|_| !donated && committed.is_ok());
-        // Allocate per-request receipts only after PG has released the row.
         let mut holds: Vec<_> = ops
             .into_iter()
             .take(written as usize)
@@ -578,10 +776,11 @@ impl GatewayAuthStore {
                 key_id: key.clone(),
                 pool: self.db.pool().clone(),
                 cache: self.cache.clone(),
+                settlements: self.settlements.clone(),
                 claimed: AtomicBool::new(false),
                 flushes: self.in_flight_flushes.clone(),
                 notify: self.flush_notify.clone(),
-                flushed: tokio::sync::watch::channel(false).0,
+                outcome: tokio::sync::watch::channel(SettlementOutcome::Pending).0,
             })
             .collect();
         let admitted = !holds.is_empty();
@@ -593,8 +792,6 @@ impl GatewayAuthStore {
                 return Err(db_error(err));
             }
             drop(db);
-            // Verify every admitted sibling in the same read, with the
-            // original owner and no dispatch intent. Never replay the batch.
             db = self.confirm_request_commit(None).await?;
             if !holds.is_empty() {
                 let siblings: Vec<_> = holds.iter().map(|h| h.op_id.as_str()).collect();
@@ -608,9 +805,12 @@ impl GatewayAuthStore {
                         &[&siblings, &key, &self.instance_id],
                     ),
                 )
-                .await
-                .map_err(|_| db_error("batch confirmation timed out"))?
-                .map_err(db_error)?;
+                .await;
+                let Ok(check) = check else {
+                    crate::db::abandon(db);
+                    return Err(db_error("batch confirmation timed out"));
+                };
+                let check = check.map_err(db_error)?;
                 if check.get::<_, i64>(0) != siblings.len() as i64 {
                     return Err(db_error("batch commit could not be confirmed"));
                 }
@@ -620,22 +820,17 @@ impl GatewayAuthStore {
         for request_id in &requests {
             tracing::debug!(target: "gateway_dispatch::pg_committed", %request_id);
         }
-        // COMMIT is acknowledged or proven here. An intent for the same op must
-        // start later on this process clock, whatever the wall clock does.
+        // COMMIT is durable here; intent must start strictly later on monotonic clock.
         for hold in self.request_hold.iter().chain(&holds) {
             tracing::debug!(target:"gateway_dispatch::hold_durable", op_id=%hold.op_id, mono_us=intent::mono_us());
         }
         let shared = !holds.is_empty();
-        // A batch of one takes the same path. It must not wait for its caller
-        // to be scheduled while it holds the client between both commits.
         if let (Some(leader), Some(reg)) = (&self.request_hold, &registration)
             && peers
                 .iter()
                 .take(holds.len())
                 .all(|p| p.registration.is_some())
         {
-            // No wake-up or second checkout between the two durable writes.
-            // Match by reservation ordinal, never by external request ID.
             let mut batch = vec![(leader, reg)];
             batch.extend(
                 holds
@@ -673,8 +868,6 @@ impl GatewayAuthStore {
             Checkout::Single(db)
         };
         for peer in peers {
-            // A closed receiver drops the unarmed hold and schedules its
-            // owner-fenced refund. Never arm on behalf of a cancelled peer.
             let held = match (&checkout, siblings.next()) {
                 (Checkout::Shared(group, _), Some(hold)) => {
                     Some((hold, Checkout::Shared(group.clone(), peer.request)))
@@ -684,8 +877,6 @@ impl GatewayAuthStore {
             let _ = peer.reply.send(held);
         }
         if admitted {
-            // Return the checkout with the committed hold. The caller must still
-            // be alive to arm it. Redis and scheduler waits never hold this client.
             return Ok(Some((self, checkout)));
         }
         drop(checkout);
@@ -706,8 +897,7 @@ impl GatewayAuthStore {
         Ok(None)
     }
 
-    // No scheduler may see this handle until this compare-and-set commits.
-    // The competing reaper can only win before that boundary.
+    // No scheduler may see this handle before this CAS commits; reaper can only win before it.
     pub(super) async fn arm_request_impl(
         &self,
         checkout: impl Into<Checkout>,
@@ -717,7 +907,7 @@ impl GatewayAuthStore {
             .request_hold
             .as_ref()
             .ok_or_else(|| db_error("missing prepared hold"))?;
-        let mut db = match checkout.into() {
+        let db = match checkout.into() {
             Checkout::Recorded(id, outcome) => {
                 if id != scheduler_id {
                     return Err(db_error("intent scheduler mismatch"));
@@ -732,15 +922,30 @@ impl GatewayAuthStore {
                         .confirm_intent(receipt.await.map_err(db_error)?, scheduler_id)
                         .await;
                 }
-                // A late receiver missed the SQL snapshot. It must still arm its
-                // own op under the original owner fence before dispatch.
                 let start = std::time::Instant::now();
                 let db = self.db.pool().get().await.map_err(db_error)?;
                 tracing::debug!(target:"gateway_dispatch::arm_checkout",request_id=%request,wait_us=start.elapsed().as_micros() as u64);
                 db
             }
         };
+        let mut db = crate::db::InUse::new(db);
         let began = intent::mono_us();
+        let committed = self.arm_on(&mut db, hold, scheduler_id).await;
+        drop(db.release());
+        if !committed? {
+            drop(self.confirm_request_commit(Some(scheduler_id)).await?);
+            tracing::warn!(op_id = %hold.op_id, "confirmed dispatch intent after lost commit response");
+        }
+        intent::log_durable(&hold.op_id, began);
+        Ok(())
+    }
+
+    async fn arm_on(
+        &self,
+        db: &mut deadpool_postgres::Client,
+        hold: &RequestHold,
+        scheduler_id: &str,
+    ) -> Result<bool, StoreError> {
         let tx = db.transaction().await.map_err(db_error)?;
         let setup =
             tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'");
@@ -764,18 +969,9 @@ impl GatewayAuthStore {
             return Err(db_error("expired or superseded request reservation"));
         }
         match tx.commit().await {
-            Ok(()) => {
-                intent::log_durable(&hold.op_id, began);
-                Ok(())
-            }
+            Ok(()) => Ok(true),
             Err(err) if err.as_db_error().is_some() => Err(db_error(err)),
-            Err(_) => {
-                drop(db);
-                drop(self.confirm_request_commit(Some(scheduler_id)).await?);
-                intent::log_durable(&hold.op_id, began);
-                tracing::warn!(op_id = %hold.op_id, "confirmed dispatch intent after lost commit response");
-                Ok(())
-            }
+            Err(_) => Ok(false),
         }
     }
 
@@ -794,13 +990,71 @@ impl GatewayAuthStore {
         }
     }
 
-    // A second process can finish accounting, never resend the upstream request.
-    // retry_at is a scheduling lease only. A late worker still has to consume
-    // the exact same (key, op) in the idempotent billing transaction.
+    // Never cancel externally: that returns a busy connection to the pool.
     pub(super) async fn recover_requests(&self) -> Result<usize, StoreError> {
-        let db = self.db.pool().get().await.map_err(db_error)?;
-        let rows = db
-            .query(
+        let rows = self.claim_due_requests().await?;
+        let started = std::time::Instant::now();
+        let mut applied = 0;
+        let mut failed = false;
+        for row in rows {
+            if started.elapsed() >= RECOVERY_BUDGET
+                || self.settlements.stopping.load(Ordering::Acquire)
+            {
+                break;
+            }
+            let op: String = row.get(0);
+            let key: String = row.get(1);
+            let Ok(delta) = serde_json::from_str::<AccumulatedBillingDelta>(row.get(2)) else {
+                tracing::error!(%op,"malformed terminal delta retained");
+                failed = true;
+                continue;
+            };
+            if delta.key_id != key || !op.starts_with("req:") {
+                tracing::error!(%op,"terminal identity mismatch");
+                failed = true;
+                continue;
+            }
+            let mut keys = self.settlements.keys();
+            if keys.claim(&key).is_err() {
+                continue;
+            }
+            let ops = [(op, delta)];
+            let now = current_time_ms();
+            let mut checkout = None;
+            let result = self
+                .commit_part(
+                    &ops,
+                    &ms_to_iso(now),
+                    super::billing::BillingCommit::Recovery,
+                    &mut checkout,
+                )
+                .await;
+            drop((checkout, keys));
+            match result {
+                Ok(committed) => {
+                    applied += committed.keys.len();
+                    self.apply_cache_and_retire_after_commit(&[key], &ops, now, true)
+                        .await;
+                }
+                Err(err) => {
+                    let err = StoreError::from(err);
+                    tracing::warn!(%err,"terminal settlement retained for retry");
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            return Err(db_error("incomplete request recovery"));
+        }
+        Ok(applied)
+    }
+
+    async fn claim_due_requests(&self) -> Result<Vec<tokio_postgres::Row>, StoreError> {
+        let mut db = self.db.pool().get().await.map_err(db_error)?;
+        let claim = async {
+            let tx = db.transaction().await?;
+            let limit = tx.batch_execute(crate::db::LIMIT_STATEMENT_SQL);
+            let claim = tx.query(
                 "WITH expired AS (
             SELECT op_id FROM request_quota_holds WHERE prepare_until <= statement_timestamp()
               AND dispatch_intent_at IS NULL AND scheduler_request_id IS NULL AND terminal_delta IS NULL
@@ -814,45 +1068,40 @@ impl GatewayAuthStore {
         ) UPDATE request_quota_holds h SET recover_after=clock_timestamp()+interval '15 seconds'
           FROM due WHERE h.op_id=due.op_id RETURNING h.op_id,h.api_key_id,h.terminal_delta",
                 &[],
-            )
-            .await
-            .map_err(db_error)?;
-        drop(db);
-        let mut applied = 0;
-        let mut failed = false;
-        for row in rows {
-            let op: String = row.get(0);
-            let key: String = row.get(1);
-            let Ok(delta) = serde_json::from_str::<AccumulatedBillingDelta>(row.get(2)) else {
-                tracing::error!(%op,"malformed terminal delta retained");
-                failed = true;
-                continue;
-            };
-            if delta.key_id != key || !op.starts_with("req:") {
-                tracing::error!(%op,"terminal identity mismatch");
-                failed = true;
-                continue;
-            }
-            let ops = [(op, delta)];
-            let now = current_time_ms();
-            match self
-                .commit_billing_ops_to_db(&ops, &ms_to_iso(now), true)
-                .await
-            {
-                Ok(keys) => {
-                    applied += keys.len();
-                    self.apply_cache_and_retire_after_commit(&[key], &ops, now, true)
-                        .await;
-                }
-                Err(err) => {
-                    tracing::warn!(%err,"terminal settlement retained for retry");
-                    failed = true;
+            );
+            let (_, rows) = tokio::try_join!(biased; limit, claim)?;
+            tx.commit().await?;
+            Ok::<_, tokio_postgres::Error>(rows)
+        };
+        let claimed = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, claim).await;
+        let Ok(claimed) = claimed else {
+            crate::db::abandon(db);
+            return Err(db_error("recovery claim timed out"));
+        };
+        claimed.map_err(db_error)
+    }
+
+    pub(super) async fn retry_refunds(&self, exit: Option<Instant>) {
+        let end = exit.unwrap_or_else(|| Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT);
+        let mut tries = match exit {
+            Some(_) => self.settlements.refunds.lock().len(),
+            None => usize::MAX,
+        };
+        while tries > 0 && Instant::now() < end {
+            tries -= 1;
+            let next = self.settlements.refunds.lock().front().cloned();
+            let Some(next) = next else { return };
+            let (key, op) = &next;
+            let released = release_before(exit, self.db.pool(), key, op, &self.instance_id).await;
+            let mut refunds = self.settlements.refunds.lock();
+            refunds.retain(|refund| *refund != next);
+            if let Err(err) = released {
+                tracing::warn!(%err, "request hold release failed again");
+                refunds.push_back(next);
+                if exit.is_none() {
+                    return;
                 }
             }
         }
-        if failed {
-            return Err(db_error("incomplete request recovery"));
-        }
-        Ok(applied)
     }
 }

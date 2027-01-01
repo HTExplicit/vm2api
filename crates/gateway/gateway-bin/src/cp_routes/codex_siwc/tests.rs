@@ -609,6 +609,7 @@ async fn a_signed_in_slot_keeps_its_tokens_private_and_stays_out_of_dispatch() {
             "client_id",
             "earliest_refresh_at",
             "email",
+            "enabled",
             "expires_at",
             "refresh_error",
             "refreshed_at",

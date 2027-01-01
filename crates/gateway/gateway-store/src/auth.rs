@@ -6,7 +6,7 @@ use crate::config::{
 use crate::crypto::hmac_sha256_hex;
 #[cfg(test)]
 use crate::crypto::sha256_hex;
-use crate::db::StoreDatabase;
+use crate::db::{InUse, StoreDatabase};
 use crate::error::StoreError;
 #[cfg(test)]
 use crate::models::RpmChargeBackend;
@@ -36,9 +36,13 @@ mod lua;
 mod panel_session;
 mod pg;
 mod quota;
+mod request_owner;
+pub use request_owner::{RequestOwnerState, request_owner_id, request_owner_state};
 mod request_quota;
+pub use request_quota::SettlementOutcome;
 mod self_usage;
 mod slot_lease;
+mod stop_refund;
 
 use billing::StagedOverlayOp;
 
@@ -52,8 +56,10 @@ use panel_session::{
     PanelSessionEntry, PanelUserRow, ResolvedPanelSubject, resolve_active_panel_session_subject,
 };
 #[cfg(test)]
-use pg::commit_billing_ops_pg;
-use pg::{ensure_billing_ops_table_pg, load_api_key_pg, load_api_key_pg_with_client};
+use pg::{commit_billing_ops_pg, load_api_key_pg, load_api_key_pg_with_client};
+use pg::{
+    ensure_billing_ops_table_pg, load_api_key_pg_with_client_schema, load_api_key_pg_with_schema,
+};
 pub use quota::{
     AccumulatedBillingDelta, BillingFlushReport, ClaimedBillingBatch, QuotaCheckVerdict,
     WINDOW_1D_MS, WINDOW_5H_MS, WINDOW_7D_MS, active_window_usage, check_api_key_quota,
@@ -76,9 +82,8 @@ const DEFAULT_API_KEY_L2_TTL_MS: u64 = 300_000;
 const DEFAULT_API_KEY_NEG_TTL_MS: u64 = 30_000;
 const DEFAULT_SLOT_TTL_SEC: u64 = 300;
 const DEFAULT_INFLIGHT_LEASE_MS: u64 = 30_000;
-// Keep the shared invalidation namespace. Old gateways reject v3, and a v2
-// entry written during rollback lacks the policy even for an unbound all key.
-const CACHE_SCHEMA_VERSION: u32 = 3;
+// v4 rejects pre-fix v3 entries that could drop pool bindings under concurrent settlement.
+const CACHE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VersionedCacheEnvelope<T> {
@@ -89,16 +94,9 @@ struct VersionedCacheEnvelope<T> {
 #[derive(Clone, Debug)]
 pub struct AuthStoreConfig {
     pub hash_secret: Option<String>,
-    /// Optional explicit Master API Key override.
-    /// - `None`: resolves from `VM2API_API_KEY` / `KIN_API_KEY` env vars (matching Node `config.mjs`).
-    /// - `Some("")`: explicitly disables Master Key authentication.
-    /// - `Some(non_empty)`: uses the provided Master Key verbatim.
     pub master_api_key: Option<String>,
-    /// Path to Node's persisted panel session registry (`data/panel-sessions.json`).
     pub panel_sessions_file: Option<PathBuf>,
-    /// Optional explicit panel session store mode (`None` reads `VM2API_SESSION_STORE`, default `redis`).
     pub panel_session_store_mode: Option<PanelSessionStoreMode>,
-    /// Optional explicit configured env-admin metadata (`None` reads `VM2API_ADMIN_*` / `KIN_ADMIN_*`).
     pub panel_admin: Option<PanelAdminConfig>,
     pub l1_ttl: Duration,
     pub l2_ttl: Duration,
@@ -136,8 +134,7 @@ struct ReadSlot<T> {
     owners: usize,
 }
 
-// Only waiters that joined BEFORE the SELECT may observe its result. Closing
-// the channel on cancellation lets them make their own authoritative read.
+// Only waiters joined before SELECT may share its result; closing rx forces a fresh read.
 struct PendingCheckout<'a, T> {
     reads: &'a PendingReads<T>,
     hash: &'a str,
@@ -146,8 +143,6 @@ struct PendingCheckout<'a, T> {
 }
 
 impl<T> PendingCheckout<'_, T> {
-    // Close this cohort before the first SELECT. Later arrivals can form a
-    // fresh cohort while we still own the only checkout for this hash.
     fn seal(&self) -> &ReadSender<T> {
         if let Some(slot) = self.reads.lock().get_mut(self.hash) {
             slot.collecting = None;
@@ -159,8 +154,7 @@ impl<T> PendingCheckout<'_, T> {
 impl<T> Drop for PendingCheckout<'_, T> {
     fn drop(&mut self) {
         let mut reads = self.reads.lock();
-        // Account for concurrent drops under the registry lock. A cancelled
-        // queued owner must not evict an in-flight reader or its successor.
+        // Under registry lock, a cancelled queued owner must not evict an active reader.
         let Some(slot) = reads.get_mut(self.hash) else {
             return;
         };
@@ -187,7 +181,6 @@ async fn join_checkout<'a, T: Clone>(
     hash: &'a str,
     retry_budget: Duration,
 ) -> Result<Checkout<'a, T>, StoreError> {
-    // On a cancelled owner re-elect one reader, never fan out all followers.
     let started = Instant::now();
     loop {
         let mut rx = {
@@ -225,10 +218,6 @@ async fn join_checkout<'a, T: Clone>(
     }
 }
 
-/// Concrete production `AuthStore` supporting L1 (`DashMap`) + L2 Redis + PG18,
-/// rolling 5h/1d/7d windows, distributed concurrency slots, two-phase Redis Lua billing
-/// write-behind (routed to `redis-state` when configured), and synchronous cap-hit
-/// immediate flush + invalidation.
 pub struct GatewayAuthStore {
     request_hold: Option<request_quota::RequestHold>,
     instance_id: String,
@@ -247,25 +236,16 @@ pub struct GatewayAuthStore {
     slot_ttl_sec: u64,
     inflight_lease_ms: u64,
     write_behind_enabled: bool,
-    /// Latest known record per `key_id` (updated on auth + local billing overlays).
     key_snapshots: Arc<DashMap<String, ApiKeyAuthRecord>>,
     pending_reads: Arc<PendingReads<ApiKeyAuthRecord>>,
     pending_snapshots: Arc<PendingReads<ReconciledRead>>,
     reservation_lanes: Arc<request_quota::ReservationLanes>,
-    /// Unflushed per-op local billing delta overlay per `key_id -> op_id` (for instant read-your-writes).
     pending_overlay: Arc<DashMap<String, BTreeMap<String, StagedOverlayOp>>>,
-    /// Keys that have at least one local overlay op already handed off to Redis (`key_id -> Option<key_hash>`).
     handed_off_keys: Arc<DashMap<String, Option<String>>>,
-    /// Per-op local dirty queue fallback when Redis is absent or transiently unavailable.
     local_dirty_queue: Arc<DashMap<String, BTreeMap<String, AccumulatedBillingDelta>>>,
-    /// Keys whose Redis claim/reclaim needs recovery on the next pass (`key_id -> Option<lease_gen>`).
     pending_recover_keys: Arc<Mutex<HashMap<String, Option<String>>>>,
-    /// In-process concurrency slots (`scope` -> `slot_token -> expires_at`).
     local_slots: Arc<DashMap<String, HashMap<String, Instant>>>,
-    /// In-process fallback RPM buckets (`key:{id}:{bucket}` -> `(count, expires_at_ms)`).
     local_rpm: Arc<DashMap<String, (u32, u64)>>,
-    /// Pending in-flight Redis dirty enqueue or DB billing flush operations so shutdown drain waits
-    /// until ownership transfers or DB persistence completes.
     in_flight_flushes: Arc<AtomicUsize>,
     flush_notify: Arc<tokio::sync::Notify>,
     dirty_seq: Arc<AtomicU64>,
@@ -274,8 +254,10 @@ pub struct GatewayAuthStore {
     l2_stale_until: Arc<DashMap<String, Instant>>,
     l2_all_stale_until: Arc<Mutex<Option<Instant>>>,
     billing_ops_table_ready: Arc<AtomicBool>,
+    key_read_full_schema: Arc<AtomicBool>,
     quota_consistency_lock: Arc<tokio::sync::RwLock<()>>,
     post_commit_cache_lock: Arc<tokio::sync::Mutex<()>>,
+    settlements: Arc<billing::Settlements>,
 }
 
 impl GatewayAuthStore {
@@ -290,7 +272,7 @@ impl GatewayAuthStore {
             .unwrap_or_else(resolve_panel_admin_from_env);
         let store = Arc::new(Self {
             request_hold: None,
-            instance_id: uuid::Uuid::new_v4().simple().to_string(),
+            instance_id: request_owner_id(),
             next_op_seq: Arc::new(AtomicU64::new(1)),
             db,
             cache: Arc::clone(&cache),
@@ -324,12 +306,12 @@ impl GatewayAuthStore {
             l2_stale_until: Arc::new(DashMap::new()),
             l2_all_stale_until: Arc::new(Mutex::new(None)),
             billing_ops_table_ready: Arc::new(AtomicBool::new(false)),
+            key_read_full_schema: Arc::new(AtomicBool::new(false)),
             quota_consistency_lock: Arc::new(tokio::sync::RwLock::new(())),
             post_commit_cache_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settlements: Arc::default(),
         });
 
-        // Wire cache invalidation listener so `apikey:` or `billing:` prefix invalidations
-        // drop local snapshots immediately even without Redis.
         let snapshots = Arc::clone(&store.key_snapshots);
         let auth_read_seq = Arc::clone(&store.auth_read_seq);
         cache.register_listener(move |prefixes, _reason| {
@@ -346,7 +328,6 @@ impl GatewayAuthStore {
             }
         });
 
-        // Propagate peer L2 bypasses and committed op retirements (foreign flushers).
         let weak_store = Arc::downgrade(&store);
         cache.register_remote_payload_listener(move |payload| {
             let Some(store) = weak_store.upgrade() else {
@@ -393,7 +374,6 @@ impl GatewayAuthStore {
 
     fn clone_handle(&self) -> Self {
         Self {
-            // A background flusher handles many unrelated ops. It never owns a request.
             request_hold: None,
             instance_id: self.instance_id.clone(),
             next_op_seq: Arc::clone(&self.next_op_seq),
@@ -429,8 +409,10 @@ impl GatewayAuthStore {
             l2_stale_until: Arc::clone(&self.l2_stale_until),
             l2_all_stale_until: Arc::clone(&self.l2_all_stale_until),
             billing_ops_table_ready: Arc::clone(&self.billing_ops_table_ready),
+            key_read_full_schema: Arc::clone(&self.key_read_full_schema),
             quota_consistency_lock: Arc::clone(&self.quota_consistency_lock),
             post_commit_cache_lock: Arc::clone(&self.post_commit_cache_lock),
+            settlements: Arc::clone(&self.settlements),
         }
     }
 
@@ -463,7 +445,8 @@ impl GatewayAuthStore {
                 return true;
             }
             drop(exp);
-            self.l2_stale_until.remove(key_hash);
+            self.l2_stale_until
+                .remove_if(key_hash, |_, until| *until <= now);
         }
         false
     }
@@ -484,14 +467,7 @@ impl GatewayAuthStore {
         &self,
         group: Option<&'a PendingCheckout<'_, T>>,
         lane: Option<&request_quota::Lane>,
-    ) -> Result<
-        (
-            deadpool_postgres::Client,
-            Option<tokio::sync::MutexGuard<'a, ()>>,
-            bool,
-        ),
-        StoreError,
-    > {
+    ) -> Result<(InUse, Option<tokio::sync::MutexGuard<'a, ()>>, bool), StoreError> {
         let pool = self.db.pool();
         let mut timeouts = pool.timeouts();
         let start = Instant::now();
@@ -519,7 +495,7 @@ impl GatewayAuthStore {
         };
         tracing::debug!(target:"gateway_auth::checkout",
             cohort_us=waited.as_micros() as u64, pool_us=checkout.elapsed().as_micros() as u64, donated);
-        Ok((client, turn, donated))
+        Ok((InUse::new(client), turn, donated))
     }
 
     fn overlay_key_hint(&self, hash: &str) -> Option<String> {
@@ -534,8 +510,6 @@ impl GatewayAuthStore {
         cache_key: &str,
         now_ms: u64,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
-        // A regular lookup has no applied-op set. Never let its readers join
-        // this group, or let arrivals after the snapshot reuse its record.
         let leader =
             match join_checkout(&self.pending_snapshots, hash, self.auth_wait_budget()).await? {
                 Checkout::Query(group) => group,
@@ -548,37 +522,49 @@ impl GatewayAuthStore {
                 }
             };
         let (effective, to_retire) = {
-            // A queued pool checkout owns no MVCC snapshot. Keeping a read
-            // guard there stalls overlay retirement, sending more requests
-            // through reconciliation while the pool is already busy.
+            // Do not hold `quota_consistency_lock` across pool checkout (stalls overlay retirement).
             let started = Instant::now();
-            // The hint only routes an idle connection. Read credentials by
-            // hash and predict the operation set afresh after BEGIN.
             let lane = leader
                 .as_ref()
                 .and_then(|_| self.overlay_key_hint(hash))
                 .and_then(|id| self.reservation_lanes.lane(&id));
             let (mut client, turn, donated) =
                 self.checkout_auth(leader.as_ref(), lane.as_deref()).await?;
-            ensure_billing_ops_table_pg(&client, &self.billing_ops_table_ready).await?;
-            // BEGIN does not establish the repeatable-read snapshot. Keep
-            // collecting readers and let settlement retire during this RTT.
-            let connected = Instant::now();
-            let snapshot_tx = client
-                .build_transaction()
-                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .await
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            let begun = Instant::now();
-            let _r = self.quota_consistency_lock.read().await;
-            let locked = Instant::now();
-            let tx = leader.as_ref().map(PendingCheckout::seal);
-            let epoch = self.cache.invalidate_epoch();
-            let snapshot = self
-                .load_key_by_hash_with_applied_ops(snapshot_tx, hash)
-                .await?;
+            let limit = crate::db::LOCKED_QUERY_TIMEOUT;
+            let read = async {
+                let deadline = tokio::time::Instant::now() + limit;
+                let ready = ensure_billing_ops_table_pg(&client, &self.billing_ops_table_ready);
+                if let Err(err) = tokio::time::timeout_at(deadline, ready).await? {
+                    return Ok(Err(err));
+                }
+                // BEGIN does not pin REPEATABLE READ snapshot; keep collecting readers until first query.
+                let connected = Instant::now();
+                let begin = client
+                    .build_transaction()
+                    .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start();
+                let snapshot_tx = match tokio::time::timeout_at(deadline, begin).await? {
+                    Ok(snapshot_tx) => snapshot_tx,
+                    Err(err) => return Ok(Err(StoreError::Database(err.to_string()))),
+                };
+                let begun = Instant::now();
+                let guard = self.quota_consistency_lock.read().await;
+                let locked = Instant::now();
+                let tx = leader.as_ref().map(PendingCheckout::seal);
+                let epoch = self.cache.invalidate_epoch();
+                let read = self.load_key_by_hash_with_applied_ops(snapshot_tx, hash);
+                let read = tokio::time::timeout(limit, read).await?;
+                Ok::<_, tokio::time::error::Elapsed>(
+                    read.map(|snapshot| (snapshot, guard, tx, epoch, [connected, begun, locked])),
+                )
+            }
+            .await;
+            let Ok(read) = read else {
+                return Err(StoreError::Database("authentication read timed out".into()));
+            };
+            let client = client.release();
+            let (snapshot, _r, tx, epoch, [connected, begun, locked]) = read?;
             if !donated
                 && snapshot.is_some()
                 && let Some(lane) = lane
@@ -637,8 +623,6 @@ impl GatewayAuthStore {
             }
             let delta = self.pending_delta_excluding(rec.id.as_str(), &applied_set);
             if let Some(tx) = tx.filter(|tx| tx.receiver_count() > 0) {
-                // Capture overlay exactly once under the retirement guard.
-                // Each caller still evaluates sliding windows at its own time.
                 let _ = tx.send(Some((rec.clone(), delta.clone())));
             }
             let effective = match delta {
@@ -650,6 +634,7 @@ impl GatewayAuthStore {
             (effective, to_retire)
         };
         if !to_retire.is_empty() {
+            self.mark_l2_stale(hash);
             self.cache.delete_l1(cache_key);
             self.retire_local_overlay_ops(&to_retire).await;
         }
@@ -661,8 +646,22 @@ impl GatewayAuthStore {
         tx: deadpool_postgres::Transaction<'_>,
         key_hash: &str,
     ) -> Result<Option<(ApiKeyAuthRecord, Vec<String>)>, StoreError> {
-        // This index can be stale after rotation. It only predicts which
-        // operation IDs to pipeline, never which credential to authorize.
+        let result = self.read_key_snapshot(&tx, key_hash).await;
+        if result.is_ok() {
+            tx.commit().await
+        } else {
+            tx.rollback().await
+        }
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        result
+    }
+
+    async fn read_key_snapshot(
+        &self,
+        tx: &deadpool_postgres::Transaction<'_>,
+        key_hash: &str,
+    ) -> Result<Option<(ApiKeyAuthRecord, Vec<String>)>, StoreError> {
+        // Hint may be stale after rotation; only predicts op_ids, never authorizes a credential.
         let hint = self.overlay_key_hint(key_hash);
         let pending_ids = |id: &str| -> Vec<String> {
             self.pending_overlay
@@ -671,21 +670,28 @@ impl GatewayAuthStore {
                 .unwrap_or_default()
         };
         let predicted = hint.as_deref().map(pending_ids).unwrap_or_default();
-        let (record, applied) = tokio::try_join!(
+        let limit = async {
+            tx.batch_execute(crate::db::LIMIT_STATEMENT_SQL)
+                .await
+                .map_err(|e| StoreError::Database(e.to_string()))
+        };
+        let ((), record, applied) = tokio::try_join!(
             biased;
-            load_api_key_pg_with_client(&tx, key_hash, false),
-            read_applied_ops(&tx, &predicted)
+            limit,
+            load_api_key_pg_with_client_schema(
+                tx,
+                key_hash,
+                false,
+                Some(&self.key_read_full_schema)
+            ),
+            read_applied_ops(tx, &predicted)
         )?;
         let Some(rec) = record else {
-            let _ = tx.commit().await;
             return Ok(None);
         };
-        // Retirement is fenced by the caller, but new deltas may be staged
-        // during either read. Recheck the ordered set on this same snapshot.
         let pending = pending_ids(rec.id.as_str());
         let hit = hint.as_deref() == Some(rec.id.as_str()) && predicted == pending;
-        // A repeatable-read snapshot cannot change its answer for the
-        // intersection. A rotated hash must discard every predicted result.
+        // Rotated hash must discard predicted op_ids; REPEATABLE READ keeps intersection exact.
         let (mut applied_op_ids, missing) = if hit {
             (applied, Vec::new())
         } else if hint.as_deref() == Some(rec.id.as_str()) {
@@ -694,13 +700,10 @@ impl GatewayAuthStore {
             (Vec::new(), pending.clone())
         };
         if !missing.is_empty() {
-            applied_op_ids.extend(read_applied_ops(&tx, &missing).await?);
+            applied_op_ids.extend(read_applied_ops(tx, &missing).await?);
         }
         tracing::debug!(target:"gateway_auth::ops", pipelined=hit && !pending.is_empty(),
             retry=!missing.is_empty() && !predicted.is_empty(), ops=pending.len(), queried_again=missing.len());
-        tx.commit()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
         Ok(Some((rec, applied_op_ids)))
     }
 
@@ -721,13 +724,22 @@ impl GatewayAuthStore {
         let (client, turn, _) = self.checkout_auth(leader.as_ref(), None).await?;
         let tx = leader.as_ref().map(PendingCheckout::seal);
         let checked_out = Instant::now();
-        let record = load_api_key_pg_with_client(&client, key_hash, false).await?;
-        drop(client);
+        let read = load_api_key_pg_with_client_schema(
+            &*client,
+            key_hash,
+            false,
+            Some(&self.key_read_full_schema),
+        );
+        let read = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await;
+        let Ok(record) = read else {
+            return Err(StoreError::Database("authentication read timed out".into()));
+        };
+        let record = record?;
+        drop(client.release());
         drop(turn);
         if let Some(tx) = tx
             && tx.receiver_count() != 0
         {
-            // Receivers may have cancelled while PG was busy.
             let _ = tx.send(record.clone());
         }
         tracing::debug!(target:"gateway_auth::read", shared=false,
@@ -741,7 +753,10 @@ impl GatewayAuthStore {
         key_id: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
         match &self.db {
-            StoreDatabase::Postgres(pool) => load_api_key_pg(pool, key_id, true).await,
+            StoreDatabase::Postgres(pool) => {
+                load_api_key_pg_with_schema(pool, key_id, true, Some(&self.key_read_full_schema))
+                    .await
+            }
         }
     }
 }
@@ -755,14 +770,17 @@ impl AuthStore for GatewayAuthStore {
             .get()
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        db.query_opt(
-            "SELECT 1 FROM claude_session_trust WHERE session_digest = $1 AND
+        let db = InUse::new(db);
+        let row = db
+            .query_opt(
+                "SELECT 1 FROM claude_session_trust WHERE session_digest = $1 AND
              ($2::int = 0 OR last_success_at > statement_timestamp() - make_interval(days => $2))",
-            &[&digest, &days],
-        )
-        .await
-        .map(|row| row.is_some())
-        .map_err(|e| StoreError::Database(e.to_string()))
+                &[&digest, &days],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(db.release());
+        Ok(row.is_some())
     }
 
     async fn confirm_claude_session(&self, digest: &str, days: i32) -> Result<(), StoreError> {
@@ -772,8 +790,7 @@ impl AuthStore for GatewayAuthStore {
             .get()
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        // Expiry is enforced on reads. Bound physical cleanup and never delete a
-        // concurrently refreshed row or the row being confirmed by this request.
+        let db = InUse::new(db);
         db.execute(
             "WITH expired AS (
                 DELETE FROM claude_session_trust WHERE session_digest IN (
@@ -790,13 +807,19 @@ impl AuthStore for GatewayAuthStore {
         )
         .await
         .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(db.release());
         Ok(())
     }
 
-    // Unlimited in a cached snapshot does not prove unlimited in PG. Holds
-    // also fence a change to a finite limit with requests already in flight.
+    // Cached unlimited does not prove PG unlimited; holds also fence concurrent limit changes.
     fn requires_request_reservation(&self, key: &ApiKeyAuthRecord) -> bool {
         key.key_mode == crate::KeyMode::Standard && !is_synthetic_auth_key_id(&key.id)
+    }
+
+    fn settlement_receipt(&self) -> Option<tokio::sync::watch::Receiver<SettlementOutcome>> {
+        self.request_hold
+            .as_ref()
+            .map(|hold| hold.outcome.subscribe())
     }
 
     fn has_request_reservation(&self) -> bool {
@@ -816,6 +839,7 @@ impl AuthStore for GatewayAuthStore {
         scheduler_id: &str,
         hint_clear: bool,
     ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.admit(key_id)?;
         let Some((store, db)) = self
             .prepare_dispatch(key_id, request_id, hint_clear, scheduler_id)
             .await?
@@ -868,10 +892,6 @@ impl AuthStore for GatewayAuthStore {
         }
         let now_ms = current_time_ms();
 
-        // 0. Synthetic auth parity (`src/server.mjs` `requireAuthAsync`):
-        //    Panel session tokens (`kin-panel-*` from `redis-state` -> PG `panel_sessions` ->
-        //    legacy `data/panel-sessions.json`, validated fail-closed against `users` / env-admin)
-        //    and Master env API key (`VM2API_API_KEY` / `KIN_API_KEY`) bypass `api_keys` cache.
         if raw_key.starts_with(PANEL_TOKEN_PREFIX) {
             if let Some(panel_rec) = self.verify_panel_session(raw_key, now_ms).await {
                 return Ok(Some(panel_rec));
@@ -894,18 +914,18 @@ impl AuthStore for GatewayAuthStore {
         for _attempt in 0..4usize {
             let ret_before = self.overlay_retire_seq.load(Ordering::Acquire);
             let auth_before = self.auth_read_seq.load(Ordering::Acquire);
-            let l1_ep_before = self.cache.invalidate_epoch();
+            let mut l1_ep_before = self.cache.invalidate_epoch();
             if (ret_before & 1) == 1 {
                 tokio::task::yield_now().await;
                 continue;
             }
             let bypass_l2 = self.is_l2_bypassed(&hash);
+            let stale_before = self.l2_stale_until.get(&hash).map(|until| *until);
             let force_db = _attempt >= 2 || bypass_l2;
             let mut baseline_opt: Option<ApiKeyAuthRecord> = None;
             let mut from_db = false;
 
             if !force_db {
-                // 1. Positive L1 cache
                 if let Some(raw_json) = self.cache.get_l1_raw(&cache_key) {
                     if let Some(rec) = decode_cached_api_key(&raw_json) {
                         baseline_opt = Some(rec);
@@ -913,7 +933,6 @@ impl AuthStore for GatewayAuthStore {
                         self.cache.delete_l1(&cache_key);
                     }
                 }
-                // 2. Bounded L1 negative cache
                 if baseline_opt.is_none() && self.cache.is_neg_cached(&hash) {
                     if (self.overlay_retire_seq.load(Ordering::Acquire) & 1) == 0
                         && self.overlay_retire_seq.load(Ordering::Acquire) == ret_before
@@ -924,7 +943,6 @@ impl AuthStore for GatewayAuthStore {
                     tokio::task::yield_now().await;
                     continue;
                 }
-                // 3. L2 Redis (skipped when L2 invalidation failed and is marked stale)
                 if baseline_opt.is_none() && self.cache.has_redis() && !bypass_l2 {
                     if let Some(val) = self
                         .cache
@@ -950,15 +968,11 @@ impl AuthStore for GatewayAuthStore {
                 }
             }
 
-            // 4. Authoritative DB lookup (PG18 pool)
             let mut l2_ver_before = None;
             let baseline = match baseline_opt {
                 Some(rec) if rec.key_mode == crate::models::KeyMode::Standard => rec,
                 _ => {
                     from_db = true;
-                    // A flush may have started during L2. A bare key lookup
-                    // would then be discarded immediately. Join only a new
-                    // or still-open snapshot, never reuse a completed one.
                     if self.has_handed_off_ops_for_hash(&hash)
                         || self
                             .pending_snapshots
@@ -969,6 +983,7 @@ impl AuthStore for GatewayAuthStore {
                         tracing::debug!(target:"gateway_auth::miss", reconcile=true);
                         break;
                     }
+                    l1_ep_before = self.cache.invalidate_epoch();
                     l2_ver_before = self
                         .cache
                         .read_key_version(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
@@ -1016,7 +1031,9 @@ impl AuthStore for GatewayAuthStore {
                             if self.overlay_retire_seq.load(Ordering::Acquire) == ret_before
                                 && self.auth_read_seq.load(Ordering::Acquire) == auth_before
                             {
-                                self.l2_stale_until.remove(&hash);
+                                // Keep newer stale mark from a charge this read may have missed.
+                                self.l2_stale_until
+                                    .remove_if(&hash, |_, until| Some(*until) == stale_before);
                             } else {
                                 let l2_ok = self
                                     .cache
@@ -1050,16 +1067,13 @@ impl AuthStore for GatewayAuthStore {
                     .insert(effective.id.to_string(), effective.clone());
                 return Ok(Some(effective));
             }
-            // A PG baseline that raced with a settlement needs the applied-op
-            // set. Repeating bare reads here amplified hot-key pool pressure.
+            // Break to MVCC reconcile on raced PG baseline instead of repeating bare reads.
             if from_db {
                 break;
             }
             tokio::task::yield_now().await;
         }
 
-        // All lock-free attempts raced with concurrent overlay retirement or cache invalidation:
-        // reconcile against an authoritative REPEATABLE READ PG snapshot with pending_overlay op_ids.
         return self
             .authenticate_with_mvcc_reconcile(&hash, &cache_key, now_ms)
             .await;
@@ -1175,8 +1189,10 @@ impl AuthStore for GatewayAuthStore {
             .get()
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
+        let client = InUse::new(client);
         let row = client.query_one("SELECT (SELECT value::jsonb FROM settings WHERE key='gpt_model_policy'), (SELECT value::jsonb FROM settings WHERE key='gemini_model_policy')", &[])
             .await.map_err(|_| StoreError::Database("Cannot read image model policies".into()))?;
+        drop(client.release());
         Ok((row.get(0), row.get(1)))
     }
 
@@ -1191,6 +1207,7 @@ impl AuthStore for GatewayAuthStore {
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let client = InUse::new(client);
                 let row = client
                     .query_opt(
                         "SELECT value FROM settings WHERE key = $1::text LIMIT 1",
@@ -1198,6 +1215,7 @@ impl AuthStore for GatewayAuthStore {
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
+                drop(client.release());
                 Ok(row.and_then(|r| {
                     let s: String = r.get(0);
                     serde_json::from_str::<serde_json::Value>(&s).ok()
@@ -1222,8 +1240,8 @@ impl AuthStore for GatewayAuthStore {
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-                // A VM may retain rows for previous organizations. Only consider the
-                // current subscription and its pre-upgrade account row, in that order.
+                let client = InUse::new(client);
+                // Prefer current org subscription over pre-upgrade account row; ignore older org rows.
                 if let (Some(key), Some(vm)) = (aid, vid)
                     && let Some((uuid, org)) = vm2_schedcfg::claude::scoped_identity(key)
                 {
@@ -1236,6 +1254,7 @@ impl AuthStore for GatewayAuthStore {
                         )
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
+                    drop(client.release());
                     return Ok(row.and_then(|r| {
                         let raw = r.get::<_, Option<&str>>("extra")?;
                         let mut extra = serde_json::from_str::<serde_json::Value>(raw).ok()?;
@@ -1277,6 +1296,7 @@ impl AuthStore for GatewayAuthStore {
                         }
                     }
                 };
+                drop(client.release());
                 Ok(row.and_then(|r| {
                     let s: String = r.get(0);
                     serde_json::from_str::<serde_json::Value>(&s).ok()
@@ -1304,7 +1324,6 @@ impl AuthStore for GatewayAuthStore {
     }
 }
 
-// Both input sets are ordered keys from the per-key overlay BTreeMap.
 fn reconcile_op_ids(
     predicted: &[String],
     pending: &[String],
@@ -1336,6 +1355,10 @@ async fn read_applied_ops(
         .map_err(|e| StoreError::Database(e.to_string()))
 }
 
+pub fn effective_group_rate(rate: f64) -> f64 {
+    if rate == 0.0 { 1.0 } else { rate }
+}
+
 fn decode_cached_api_key(raw_json: &str) -> Option<ApiKeyAuthRecord> {
     let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
     decode_cached_api_key_value(&val)
@@ -1345,24 +1368,33 @@ fn decode_cached_api_key_value(val: &serde_json::Value) -> Option<ApiKeyAuthReco
     if val.get("v")?.as_u64()? != u64::from(CACHE_SCHEMA_VERSION) {
         return None;
     }
-    let record: ApiKeyAuthRecord = serde_json::from_value(val.get("data")?.clone()).ok()?;
+    let mut record: ApiKeyAuthRecord = serde_json::from_value(val.get("data")?.clone()).ok()?;
+    record.rate_multiplier = effective_group_rate(record.rate_multiplier);
     record.valid_key_policy().then_some(record)
 }
 
 #[test]
-fn auth_cache_requires_v3_and_explicit_consistent_mode() {
+fn auth_cache_requires_v4_and_explicit_consistent_mode() {
     use serde_json::json;
     let mut data = json!(ApiKeyAuthRecord::default());
-    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_some());
+    for (stored, expected) in [(0.0, 1.0), (0.25, 0.25), (1.5, 1.5)] {
+        data["rate_multiplier"] = json!(stored);
+        let cached = decode_cached_api_key_value(&json!({"v":4,"data":data})).unwrap();
+        assert_eq!(cached.rate_multiplier, expected);
+    }
+    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&json!({"v":1,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&data).is_none());
     data.as_object_mut().unwrap().remove("key_mode");
-    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
+    assert!(decode_cached_api_key_value(&json!({"v":4,"data":data})).is_none());
     for mode in ["unknown", "image_only"] {
         data["key_mode"] = json!(mode);
-        assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
+        assert!(decode_cached_api_key_value(&json!({"v":4,"data":data})).is_none());
     }
+    let mut bad_scoped = json!(ApiKeyAuthRecord::default());
+    bad_scoped["tier_policy"] = json!({"access_mode":"scoped","default_pool_id":"pool-a"});
+    assert!(decode_cached_api_key_value(&json!({"v":4,"data":bad_scoped})).is_none());
 }
 
 #[cfg(test)]

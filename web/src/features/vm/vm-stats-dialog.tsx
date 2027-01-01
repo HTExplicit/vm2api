@@ -71,7 +71,6 @@ import {
   type StatsDayPoint,
 } from '@/features/vm/vm-stats-model'
 
-/** tokens 量级大，K / M / B 缩写比千分位好读。 */
 export function fmtTokens(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`
@@ -109,7 +108,6 @@ const ACCENT = {
   },
 } as const
 
-/** 顶部四张渐变指标卡：大数字 + 一行口径说明。 */
 export function MetricCard({
   accent,
   icon,
@@ -147,7 +145,6 @@ export function MetricCard({
   )
 }
 
-/** 带彩色图标头的信息卡，行内左标签右数值。 */
 export function InfoCard({
   tone,
   icon,
@@ -249,7 +246,6 @@ function TrendTip({
   )
 }
 
-/** 双轴趋势：面积是费用（左轴），折线是请求数（右轴）。 */
 export function TrendChart({ points }: { points: StatsDayPoint[] }) {
   return (
     <div className='h-60'>
@@ -343,7 +339,6 @@ export function TrendChart({ points }: { points: StatsDayPoint[] }) {
   )
 }
 
-/** 环形图 + 右侧明细表：占比按请求数，表里同时给 tokens 与费用。 */
 export function DistributionChart({
   rows,
   empty,
@@ -436,7 +431,6 @@ export function DistributionChart({
   )
 }
 
-/** 入站路径分布：横向条比表格更容易一眼看出主次。 */
 export function EndpointBars({ rows }: { rows: VmUsageStatsRank[] }) {
   const max = Math.max(1, ...rows.map((r) => r.requests))
   if (!rows.length) {
@@ -476,9 +470,7 @@ export function EndpointBars({ rows }: { rows: VmUsageStatsRank[] }) {
 type WindowCell = {
   key: string
   label: string
-  /** 已用百分比 0–100；未探测为 null。 */
   pct: number | null
-  /** 起止或重置时刻。 */
   when: string
   cost: number
   requests: number | null
@@ -491,7 +483,6 @@ const periodTokens = (p: VmBillingPeriod) =>
   p.cache_read_tokens +
   p.cache_creation_tokens
 
-/** 窗口一格：标签 · 已用% / 占用条 / 起止或重置 / 花费 · 请求 · tokens。 */
 function WindowLine({ cell }: { cell: WindowCell }) {
   const { pct } = cell
   const nums = [
@@ -576,7 +567,6 @@ function closedCell(label: string, w: VmClosedWindow | null | undefined) {
   } satisfies WindowCell
 }
 
-/** 上个窗口靠后端在窗口翻转时归档，翻转前没有记录。 */
 function QuotaWindows({
   vm,
   accounts,
@@ -620,27 +610,28 @@ function QuotaWindows({
     ['5H', billing?.prev_window_5h],
     ['7D', billing?.prev_window_7d],
   ] as const
-  const proj = weeklyOnly
+  const proj5 = weeklyOnly
     ? null
     : projectionView(
         billing?.window_5h_projection,
         vm.estimate_5h,
         Boolean(billing?.prev_window_5h)
       )
+  const proj7 = projectionView(
+    billing?.window_7d_projection,
+    vm.estimate_7d,
+    Boolean(billing?.prev_window_7d)
+  )
   const spent5 = live['5h']?.total_cost ?? fallback.h5
+  const spent7 = live['7d']?.total_cost ?? fallback.d7
 
   return (
-    <div
-      className={cn(
-        'grid gap-3',
-        weeklyOnly ? 'lg:grid-cols-2' : 'lg:grid-cols-3'
-      )}
-    >
+    <div className='grid gap-3 lg:grid-cols-3'>
       <WindowCard
         tone='bg-slate-500/15 text-slate-600 dark:text-slate-300'
         icon={<History />}
         title='上个窗口'
-        meta='结束时已用'
+        meta='结束时已用 · 仅保留统计结果'
       >
         {loading ? (
           <Skeleton className='h-32 rounded-lg' />
@@ -682,51 +673,96 @@ function QuotaWindows({
         </div>
       </WindowCard>
 
-      {proj && (
-        <WindowCard
-          tone='bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-          icon={<Hourglass />}
-          title='预计剩余 5H 额度'
-        >
-          {loading ? (
-            <Skeleton className='h-32 rounded-lg' />
-          ) : (
-            <>
-              <div>
-                <p
+      <WindowCard
+        tone='bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+        icon={<Hourglass />}
+        title={weeklyOnly ? '预计剩余 7D 额度' : '预计剩余额度'}
+      >
+        {loading ? (
+          <Skeleton className='h-32 rounded-lg' />
+        ) : (
+          <>
+            {proj5 ? (
+              <div className='space-y-1.5'>
+                <div className='flex items-baseline justify-between gap-2'>
+                  <span className='text-xs font-medium text-muted-foreground'>
+                    5H 预计剩余
+                  </span>
+                  <span
+                    className={cn(
+                      'font-mono text-lg leading-tight font-bold tabular-nums',
+                      proj5.remaining == null &&
+                        'text-[color:var(--text-tertiary)]'
+                    )}
+                  >
+                    {proj5.remaining == null ? '—' : fmtUsd(proj5.remaining, 2)}
+                  </span>
+                </div>
+                <p className='text-[11px] text-muted-foreground'>
+                  {proj5.basis}
+                </p>
+                <dl className='space-y-1 text-xs'>
+                  <div className='flex justify-between gap-3'>
+                    <dt className='text-muted-foreground'>本窗口已花</dt>
+                    <dd className='font-mono tabular-nums'>
+                      {fmtUsd(spent5, 2)}
+                    </dd>
+                  </div>
+                  <div className='flex justify-between gap-3'>
+                    <dt className='text-muted-foreground'>5H 总额度</dt>
+                    <dd className='font-mono tabular-nums'>
+                      {proj5.total == null
+                        ? '—'
+                        : `≈ ${fmtUsd(proj5.total, 2)}`}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            ) : null}
+
+            <div
+              className={cn(
+                'space-y-1.5',
+                proj5 && 'border-t border-border/60 pt-2.5'
+              )}
+            >
+              <div className='flex items-baseline justify-between gap-2'>
+                <span className='text-xs font-medium text-muted-foreground'>
+                  7D 预计剩余
+                </span>
+                <span
                   className={cn(
-                    'text-2xl leading-tight font-bold tabular-nums',
-                    proj.remaining == null &&
+                    'font-mono text-lg leading-tight font-bold tabular-nums',
+                    proj7.remaining == null &&
                       'text-[color:var(--text-tertiary)]'
                   )}
                 >
-                  {proj.remaining == null ? '—' : fmtUsd(proj.remaining, 2)}
-                </p>
-                <p className='mt-1 text-[11px] text-muted-foreground'>
-                  {proj.basis}
-                </p>
+                  {proj7.remaining == null ? '—' : fmtUsd(proj7.remaining, 2)}
+                </span>
               </div>
-              <dl className='space-y-1.5 text-xs'>
+              <p className='text-[11px] text-muted-foreground'>{proj7.basis}</p>
+              <dl className='space-y-1 text-xs'>
                 <div className='flex justify-between gap-3'>
-                  <dt className='text-muted-foreground'>本窗口已花</dt>
+                  <dt className='text-muted-foreground'>7D 已花</dt>
                   <dd className='font-mono tabular-nums'>
-                    {fmtUsd(spent5, 2)}
+                    {fmtUsd(spent7, 2)}
                   </dd>
                 </div>
                 <div className='flex justify-between gap-3'>
-                  <dt className='text-muted-foreground'>窗口总额度</dt>
+                  <dt className='text-muted-foreground'>7D 总额度</dt>
                   <dd className='font-mono tabular-nums'>
-                    {proj.total == null ? '—' : `≈ ${fmtUsd(proj.total, 2)}`}
+                    {proj7.total == null ? '—' : `≈ ${fmtUsd(proj7.total, 2)}`}
                   </dd>
                 </div>
               </dl>
-              <p className='mt-auto text-[11px] text-[color:var(--text-tertiary)]'>
-                按网关实扣估算，未计入网关外用量
-              </p>
-            </>
-          )}
-        </WindowCard>
-      )}
+            </div>
+
+            <p className='mt-auto text-[11px] text-[color:var(--text-tertiary)]'>
+              按网关实扣估算，未计入网关外用量
+            </p>
+          </>
+        )}
+      </WindowCard>
     </div>
   )
 }
@@ -933,7 +969,6 @@ function StatsBody({
   )
 }
 
-/** 查看近 30 天用量的可视化面板。 */
 export function VmStatsDialog({
   vm,
   accounts,

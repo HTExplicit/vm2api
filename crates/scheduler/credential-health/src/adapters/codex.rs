@@ -8,6 +8,7 @@ pub const OPENAI_403_COOLDOWN_MS: u64 = 600_000;
 pub const OPENAI_403_STRIKE_THRESHOLD: u8 = 3;
 pub const OPENAI_403_STRIKE_WINDOW_MS: u64 = 10_800_000;
 pub const OPENAI_401_REFRESH_COOLDOWN_MS: u64 = 600_000;
+pub const CODEX_KERNEL_REAUTH_SIGNATURE: &str = "codex_kernel_reauth_required";
 pub const OPENAI_TRANSIENT_429_COOLDOWN_MS: u64 = 30_000;
 const OPENAI_TRANSIENT_429_CAP_MS: u64 = 120_000;
 
@@ -78,7 +79,6 @@ pub struct Evidence {
     #[serde(flatten)]
     pub http: HttpEvidence,
     pub health: Option<Health>,
-    /// Parsed from the fleet's `codex_limited_until` timestamp.
     pub codex_limited_until_ms: Option<u64>,
     #[serde(default, rename = "grantDead")]
     pub grant_dead: bool,
@@ -116,6 +116,11 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         return origin.observation(vec![]);
     }
     let http = &raw.http;
+    if super::is_identity_drift(http.http_status, http.error_code.as_deref()) {
+        return origin.observation(vec![
+            Signal::account(IdentityDrift).with_http_status(http.http_status),
+        ]);
+    }
     if let Some(path) = http.path_failure() {
         return origin.observation(vec![path]);
     }
@@ -173,6 +178,10 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
                 .with_strikes(OPENAI_403_STRIKE_THRESHOLD, OPENAI_403_STRIKE_WINDOW_MS),
             ),
         ]
+    } else if http.http_status == Some(401)
+        && http.error_code.as_deref() == Some(CODEX_KERNEL_REAUTH_SIGNATURE)
+    {
+        vec![http.decorate(Signal::account(Reauth))]
     } else if http.http_status == Some(401) {
         vec![
             http.decorate(Signal::scoped(

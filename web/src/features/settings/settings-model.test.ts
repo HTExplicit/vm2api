@@ -31,6 +31,7 @@ import {
   currentPreset,
   displayValue,
   parseNumber,
+  planWarmHint,
   pruneDraft,
   saveOutcome,
   serverValue,
@@ -116,13 +117,15 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     inference.prewarm_enabled inference.mode_b_builder_profile
     inference.mode_b_max_builders inference.session_idle_ttl_seconds
     anthropic.brand_sanitizer.enabled anthropic.brand_sanitizer.custom_rules
+    anthropic.third_party_system_prompt_scrub
     anthropic.thinking_signature_pool.enabled
     anthropic.thinking_signature_pool.signatures
     anthropic.thinking_signature_pool.account_ids
     compatibility.preserve_thinking_signatures
     compatibility.preserve_thinking_signatures_on_switch
     compatibility.preserve_pruned_tool_results
-    compatibility.tool_result_prune_cache_mib compatibility.min_max_tokens
+    compatibility.tool_result_prune_cache_mib compatibility.home_path_unify
+    compatibility.min_max_tokens
     compatibility.min_max_tokens.value`),
   openai: words(`codex.quota.limit_5h codex.quota.limit_7d codex.quota.max_rpm
     codex.quota.max_sessions codex.quota.daily_session_limit
@@ -144,9 +147,9 @@ describe('settings registry', () => {
     const paths = pathsOf(v)
     const only = ONLY[v]
     const wanted = [
-      ...[...SCHEDULER, ...only.scheduler].map(
-        (key) => `vendors.${v}.scheduler.${key}`
-      ),
+      ...[...SCHEDULER, ...only.scheduler]
+        .filter((key) => v !== 'openai' || key !== 'reset_priority')
+        .map((key) => `vendors.${v}.scheduler.${key}`),
       ...[...SESSION, ...only.session].map(
         (key) => `vendors.${v}.session.${key}`
       ),
@@ -508,7 +511,93 @@ describe('settings requests', () => {
   })
 })
 
+it.each([0, 10, 128])(
+  'saves per-account warm target %i without replacing sibling limits',
+  (target) => {
+    const docs = docsOf({
+      codex: { ws_limits: { warm_target: 30, proxy_connections: 8 } },
+      capacity_defaults: { openai_plus: plan(3, { ws_warm_target: 2 }) },
+    })
+    const draft = edit(docs, 'openai', {
+      'capacity_defaults.openai_plus.ws_warm_target': target,
+    })
+    expect(buildRequests(docs, draft, 'openai')).toEqual({
+      routing: null,
+      capacity: {
+        capacity_action: 'save',
+        capacity_vendor: 'openai',
+        capacity_defaults: { openai_plus: plan(3, { ws_warm_target: target }) },
+        expected_defaults: { openai_plus: plan(3, { ws_warm_target: 2 }) },
+      },
+      own: {},
+    })
+  }
+)
+
+it('requires a separate kernel acknowledgement for OpenAI warm settings', () => {
+  const submitted = { 'codex.quota.max_sessions': 5 }
+  const saved = { applied: true, codex: { quota: { max_sessions: 5 } } }
+  for (const status of [
+    'unsupported',
+    'not_running',
+    'failed',
+    'applied',
+  ] as const) {
+    const result = saveOutcome('openai', [
+      { submitted, receipt: { ...saved, ws_warm_reload: { status } } },
+    ])
+    expect(result.kind).toBe('partial')
+    expect(result.notes.length).toBe(1)
+  }
+  expect(saveOutcome('openai', [{ submitted, receipt: saved }]).kind).toBe(
+    'partial'
+  )
+  const effective = {
+    warm_target: 0,
+    sticky_ttl_ms: 3600000,
+    warm_account_limit: 0,
+  }
+  expect(
+    saveOutcome('openai', [
+      {
+        submitted,
+        receipt: { ...saved, ws_warm_reload: { status: 'applied', effective } },
+      },
+    ]).kind
+  ).toBe('applied')
+})
+
+it('does not report a mixed routing and account update as fully applied', () => {
+  const capacity_stats = {
+    updated: 1,
+    skipped: 0,
+    failed: 0,
+    ws_warm_status: 'failed' as const,
+  }
+  const outcome = saveOutcome('openai', [
+    { submitted: {}, receipt: { applied: true } },
+    { submitted: {}, receipt: { applied: true, capacity_stats } },
+  ])
+  expect(outcome.kind).toBe('partial')
+  expect(applySummary('openai', capacity_stats).ok).toBe(false)
+})
+
 describe('plan capacity', () => {
+  it('previews a real cap without replacing the plan target or using a legacy pool', () => {
+    const path = 'capacity_defaults.openai_pro.ws_warm_target'
+    const values: Obj = {
+      [path]: 10,
+      'codex.ws_limits.warm_target': 1,
+      'codex.quota.max_sessions': 0,
+    }
+    const read = (key: string) => values[key]
+    expect(planWarmHint(path, read)).toBeUndefined()
+    values['codex.quota.max_sessions'] = 5
+    expect(planWarmHint(path, read)).toBe('上限 5 · 账号会话')
+    values['vendors.openai.scheduler.websocket_enabled'] = false
+    expect(planWarmHint(path, read)).toBe('上限 0 · 只用 HTTP')
+    expect(read(path)).toBe(10)
+  })
   it('saves one vendor in its own request, with unknown rows and fields untouched', () => {
     const docs = docsOf()
     const table = docs.routing!.capacity_defaults as Obj
@@ -633,7 +722,15 @@ describe('plan capacity', () => {
 
   it('reports what applying to accounts really did', () => {
     expect(
-      applySummary('openai', { updated: 3, skipped: 1, failed: 0 })
+      applySummary('openai', { updated: 3, skipped: 1, failed: 0 }).ok
+    ).toBe(false)
+    expect(
+      applySummary('openai', {
+        updated: 3,
+        skipped: 1,
+        failed: 0,
+        ws_warm_status: 'applied',
+      })
     ).toEqual({
       ok: true,
       text: '已同步 3 个 OpenAI 账号，1 个单独改过的保留自己的上限。',
@@ -660,6 +757,10 @@ describe('settings input', () => {
   }
 
   it('converts units and rejects values the backend would refuse', () => {
+    const extra = 'quota.gate_overshoot'
+    expect(parse('anthropic', extra, '35')).toEqual({ ok: true, value: 0.35 })
+    expect(parse('anthropic', extra, '100')).toEqual({ ok: true, value: 1 })
+    expect(parse('anthropic', extra, '101').ok).toBe(false)
     const wait = 'vendors.openai.scheduler.queue_timeout_ms'
     expect(parse('openai', wait, '45')).toEqual({ ok: true, value: 45000 })
     expect(parse('openai', wait, '')).toMatchObject({ ok: false })
@@ -1616,6 +1717,133 @@ describe('Anthropic thinking signature pool parser and settings model', () => {
       ok: true,
       signatures: [v0, v16, v15Empty, v2O5],
       ignored: 0,
+    })
+  })
+
+  it('defaults Anthropic brand / 3P system prompt scrub OFF and validates system context limit settings', () => {
+    const brandPath = 'anthropic.brand_sanitizer.enabled'
+    const scrubPath = 'anthropic.third_party_system_prompt_scrub'
+    const actionPath = 'context_limit.action'
+    const thresholdPath = 'context_limit.threshold_tokens'
+
+    const unloaded: ServerDocs = { routing: undefined }
+    expect(serverValue(unloaded, 'anthropic', brandPath)).toBeUndefined()
+    expect(serverValue(unloaded, 'anthropic', scrubPath)).toBeUndefined()
+    expect(serverValue(unloaded, 'system', actionPath)).toBeUndefined()
+    expect(serverValue(unloaded, 'system', thresholdPath)).toBeUndefined()
+
+    const omitted = docsOf({ anthropic: {}, context_limit: {} })
+    expect(serverValue(omitted, 'anthropic', brandPath)).toBe(false)
+    expect(serverValue(omitted, 'anthropic', scrubPath)).toBe(false)
+    expect(serverValue(omitted, 'system', actionPath)).toBe('block')
+    expect(serverValue(omitted, 'system', thresholdPath)).toBe(970_000)
+
+    expect(
+      buildRequests(
+        omitted,
+        edit(omitted, 'anthropic', { [scrubPath]: true }),
+        'anthropic'
+      ).routing
+    ).toEqual({
+      anthropic: { third_party_system_prompt_scrub: true },
+    })
+
+    const scrubRow = findRow('anthropic', scrubPath)!
+    expect(scrubRow.label).toContain('Claude Code')
+    expect(scrubRow.hint).toContain('Anthropic 模型')
+    expect(scrubRow.hint).toContain('Anthropic 托管槽位')
+
+    const thresholdRow = findRow('system', thresholdPath) as NumRow
+    expect(parseNumber('0', thresholdRow, thresholdRow.scale)).toEqual({
+      ok: true,
+      value: 0,
+    })
+    expect(parseNumber('970000', thresholdRow, thresholdRow.scale)).toEqual({
+      ok: true,
+      value: 970_000,
+    })
+    expect(parseNumber('-1', thresholdRow, thresholdRow.scale).ok).toBe(false)
+    expect(parseNumber('100000001', thresholdRow, thresholdRow.scale).ok).toBe(
+      false
+    )
+    expect(parseNumber('100.5', thresholdRow, thresholdRow.scale).ok).toBe(
+      false
+    )
+    expect(
+      buildRequests(
+        omitted,
+        edit(omitted, 'system', {
+          [actionPath]: 'observe',
+          [thresholdPath]: 950_000,
+        }),
+        'system'
+      ).routing
+    ).toEqual({
+      context_limit: { action: 'observe', threshold_tokens: 950_000 },
+    })
+  })
+
+  it('reads, toggles, and checks save receipts for compatibility.home_path_unify under Anthropic', () => {
+    const path = 'compatibility.home_path_unify'
+    const row = findRow('anthropic', path)
+    expect(row?.t).toBe('switch')
+    expect(findRow('openai', path)).toBeUndefined()
+    expect(findRow('google', path)).toBeUndefined()
+
+    // Routing not yet loaded or older backend omitting the field: never guess defaults.
+    expect(
+      serverValue({ routing: undefined }, 'anthropic', path)
+    ).toBeUndefined()
+    expect(
+      serverValue(docsOf({ compatibility: {} }), 'anthropic', path)
+    ).toBeUndefined()
+
+    const enabled = docsOf({ compatibility: { home_path_unify: true } })
+    const disabled = docsOf({ compatibility: { home_path_unify: false } })
+    expect(serverValue(enabled, 'anthropic', path)).toBe(true)
+    expect(serverValue(disabled, 'anthropic', path)).toBe(false)
+
+    expect(
+      buildRequests(
+        enabled,
+        edit(enabled, 'anthropic', { [path]: false }),
+        'anthropic'
+      ).routing
+    ).toEqual({ compatibility: { home_path_unify: false } })
+    expect(
+      buildRequests(
+        disabled,
+        edit(disabled, 'anthropic', { [path]: true }),
+        'anthropic'
+      ).routing
+    ).toEqual({ compatibility: { home_path_unify: true } })
+
+    const applied = saveOutcome('anthropic', [
+      {
+        submitted: { [path]: false },
+        receipt: {
+          applied: true,
+          routing_version: 9,
+          compatibility: { home_path_unify: false },
+        },
+      },
+    ])
+    expect(applied).toEqual({ kind: 'applied', version: 9, notes: [] })
+
+    const stale = saveOutcome('anthropic', [
+      {
+        submitted: { [path]: false },
+        receipt: {
+          applied: false,
+          routing_version: 9,
+          compatibility: { home_path_unify: true },
+        },
+      },
+    ])
+    expect(stale).toEqual({
+      kind: 'stale',
+      mismatches: [{ path, live: true }],
+      notes: [],
     })
   })
 })

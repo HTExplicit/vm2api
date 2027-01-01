@@ -1,21 +1,3 @@
-//! OpenAI Chat Completions (`/v1/chat/completions` & `/v1/completions`) production wire adapter.
-//!
-//! Responsibilities:
-//! 1. `OpenAiChatWireParser`:
-//!    - Step 1 `extract_facts`: streaming `serde` visitor with zero full-history allocation and
-//!      bounded `system_preview` & `tail_text_8kb` (<= 8192B UTF-8 safe).
-//!    - Step 2 `parse`: supports string/array `content`, `system`/`developer` directives split
-//!      into `Leading` vs post-assistant `MidTurnContext`, multimodal `user` parts (`image_url`,
-//!      `input_audio`, `file`), `assistant` (`reasoning_content`/`reasoning`/fence-safe `<think>`
-//!      and `tool_calls`), `role: "tool"` preserved in order as `FlatRole::User` `ToolResult`, and
-//!      legacy `/v1/completions` `prompt` (string or string array).
-//! 2. `OpenAiChatStreamEncoder` & `OpenAiChatResponseRenderer`:
-//!    - Emits anonymous `data: {...}\n\n` chunks (`reasoning_content` deltas, `content` deltas,
-//!      contiguous 0-based `tool_calls` deltas), followed on `Stop` by a `finish_reason` chunk,
-//!      an empty `choices: []` usage chunk (`PromptTokens = in + cache_read + cache_write`), and
-//!      `data: [DONE]\n\n` in `finish()`.
-//!    - Truncated or mid-stream errored streams never emit `data: [DONE]`.
-
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, av_media_from_reference, classify_file_attachment,
     detect_non_cc_client_origin, extract_header_session_key, guess_image_media_type,
@@ -26,7 +8,7 @@ use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_inline_document_resource,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -100,15 +82,10 @@ fn unix_timestamp_secs() -> u64 {
         .unwrap_or(1_700_000_000)
 }
 
-/// Renders token-count fallback JSON (`{"input_tokens": N}`).
 pub fn render_openai_chat_count_tokens(input_tokens: u64) -> RenderedClientResponse {
     let body = Bytes::from(serde_json::to_vec(&json!({ "input_tokens": input_tokens })).unwrap());
     RenderedClientResponse::json(StatusCode::OK, body)
 }
-
-// ============================================================================
-// OpenAI Chat Inbound Parser
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenAiChatWireParser;
@@ -187,8 +164,7 @@ impl<'de> Visitor<'de> for SingleChatMsgFactsSeed<'_> {
     {
         self.0.pending_trailing_assistant_tail = None;
         let mut role = String::new();
-        // Role can follow content. Borrow plain JSON strings until this
-        // message is classified, owning only strings unescaped by serde.
+        // Role can follow content; borrow plain JSON strings until the message is classified.
         let mut msg_texts: Vec<std::borrow::Cow<'de, str>> = Vec::new();
         let mut has_explicit_reasoning = false;
 
@@ -401,7 +377,6 @@ impl<'de> Visitor<'de> for ChatPartFactsSeed<'_, 'de> {
                     }
                 }
                 _ => {
-                    // Skips `input_audio.data` & `file.file_data` without retaining base64 blobs!
                     let _ = map.next_value::<IgnoredAny>()?;
                 }
             }
@@ -554,7 +529,6 @@ fn extract_chat_facts_streaming(
                         map.next_value_seed(OptMsgs(&mut out))?;
                     }
                     "prompt" => {
-                        // Legacy `/v1/completions` prompt
                         let v = map.next_value::<Value>()?;
                         match v {
                             Value::String(s) => out.preview.push_tail(&s),
@@ -593,8 +567,6 @@ fn extract_chat_facts_streaming(
     Ok(facts)
 }
 
-// --- Step 2 Full Normalization Parse ---
-
 fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
     parse_chat_dom(&body, headers)
@@ -632,7 +604,6 @@ pub(crate) fn parse_chat_dom(
         }
         parse_chat_messages(msgs, &mut req, &mut preview)?;
     } else if let Some(prompt_val) = obj.get("prompt").filter(|v| !v.is_null()) {
-        // Legacy `/v1/completions` support
         match prompt_val {
             Value::String(s) if s.is_empty() => {
                 return Err(WireError::InvalidRequest(
@@ -656,7 +627,6 @@ pub(crate) fn parse_chat_dom(
         ));
     }
 
-    // Parse `tools` (and legacy `functions`)
     if let Some(tools_val) = obj.get("tools").filter(|v| !v.is_null()) {
         let arr = tools_val
             .as_array()
@@ -669,14 +639,12 @@ pub(crate) fn parse_chat_dom(
         parse_legacy_chat_functions(arr, &mut req.tools)?;
     }
 
-    // Parse `tool_choice` (and legacy `function_call`)
     if let Some(tc_val) = obj.get("tool_choice").filter(|v| !v.is_null()) {
         req.tool_choice = parse_chat_tool_choice(tc_val)?;
     } else if let Some(fc_val) = obj.get("function_call").filter(|v| !v.is_null()) {
         req.tool_choice = parse_chat_tool_choice(fc_val)?;
     }
 
-    // Parse `GenerationParams` (with string-number coercion + cross-protocol expansion)
     if let Some(mct) = super::parse_opt_u32(obj, "max_completion_tokens")? {
         req.params.max_tokens = Some(mct);
         req.passthrough.extra_fields.insert(
@@ -733,7 +701,6 @@ pub(crate) fn parse_chat_dom(
     }
     super::apply_cross_protocol_params(obj, &mut req)?;
 
-    // Passthrough & Session Key
     if let Some(pck) = obj
         .get("prompt_cache_key")
         .and_then(Value::as_str)
@@ -1086,7 +1053,6 @@ fn parse_chat_messages(
                         });
                     }
                 } else if let Some(fc_obj) = mobj.get("function_call").and_then(Value::as_object) {
-                    // Legacy OpenAI `function_call` on assistant message (no wire `id` field).
                     let name = fc_obj
                         .get("name")
                         .and_then(Value::as_str)
@@ -1208,8 +1174,6 @@ fn parse_chat_messages(
     Ok(())
 }
 
-/// Extracts a leading `<think>...</think>` block only when `<think>` starts outside any
-/// Markdown code fence (```` ``` ```` / `` ` ``).
 fn split_leading_think_outside_fences(raw: &str) -> Option<(&str, &str)> {
     let trimmed = raw.trim_start();
     if trimmed.starts_with("```") || trimmed.starts_with('`') {
@@ -1355,6 +1319,7 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 });
             }
             if let Some((mime, data)) = split_data_url(raw_url) {
@@ -1368,6 +1333,7 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 })
             } else {
                 Some(FlatMedia {
@@ -1382,10 +1348,10 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 })
             }
         }
-        // `input_audio` (alias `audio`): `{data, format}` object (bare base64 or `data:` URL).
         "input_audio" | "audio" => {
             let aval = pobj.get("input_audio").or_else(|| pobj.get("audio"))?;
             let (data, fmt) = match aval {
@@ -1403,7 +1369,6 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
             };
             av_media_from_reference(MediaKind::Audio, data, fmt, None)
         }
-        // `audio_url` / `video_url`: `{url, mime_type?}` object or a bare URL string.
         "audio_url" | "video_url" => {
             let kind = if ptype == "audio_url" {
                 MediaKind::Audio
@@ -1452,6 +1417,7 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 });
             }
             let raw_data = fobj.get("file_data").and_then(Value::as_str)?.trim();
@@ -1477,10 +1443,49 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             })
         }
         _ => None,
     }
+}
+
+fn validate_chat_media_part(pobj: &Map<String, Value>) -> Result<(), WireError> {
+    if pobj.get("type").and_then(Value::as_str) != Some("file") {
+        return Ok(());
+    }
+    let Some(file) = pobj.get("file").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(raw) = file.get("file_data").and_then(Value::as_str).map(str::trim) else {
+        return Ok(());
+    };
+    if !gateway_ir::is_local_file_reference(raw) {
+        return Ok(());
+    }
+    let filename = file.get("filename").and_then(Value::as_str);
+    let declared = file
+        .get("mime_type")
+        .or_else(|| file.get("mimeType"))
+        .and_then(Value::as_str);
+    let looks_like_pdf = |value: &str| {
+        value
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".pdf")
+    };
+    if declared.is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+        || filename.is_some_and(looks_like_pdf)
+        || looks_like_pdf(raw)
+    {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: local PDF file_data references are not allowed".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_chat_user_content(
@@ -1539,7 +1544,23 @@ fn parse_chat_user_content(
                     }
                     "image_url" | "input_image" | "input_audio" | "audio" | "audio_url"
                     | "video_url" | "file" => {
-                        if let Some(media) = parse_chat_media_part(ptype, pobj) {
+                        validate_chat_media_part(pobj)?;
+                        if let Some(mut media) = parse_chat_media_part(ptype, pobj) {
+                            crate::wire::gemini::apply_part_media_options(&mut media, pobj);
+                            req.items.push(FlatItem {
+                                turn_index: 0,
+                                role: FlatRole::User,
+                                block: FlatBlock::Media(media),
+                                block_boundary: true,
+                                cache_ttl: None,
+                                cache_scope: None,
+                                is_system_context: false,
+                                readonly_protected: true,
+                            });
+                        }
+                    }
+                    "resource" | "resource_link" => {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
                             req.items.push(FlatItem {
                                 turn_index: 0,
                                 role: FlatRole::User,
@@ -1604,8 +1625,16 @@ fn extract_chat_tool_result_content(
                     if let Some(t) = pobj.get("text").and_then(Value::as_str) {
                         texts.push(t.to_owned());
                     }
-                } else if let Some(media) = parse_chat_media_part(ptype, pobj) {
-                    attachments.push(media);
+                } else {
+                    validate_chat_media_part(pobj)?;
+                    if let Some(mut media) = parse_chat_media_part(ptype, pobj) {
+                        crate::wire::gemini::apply_part_media_options(&mut media, pobj);
+                        attachments.push(media);
+                    } else if matches!(ptype, "resource" | "resource_link") {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
+                            attachments.push(media);
+                        }
+                    }
                 }
             }
             Ok((texts.join("\n"), attachments))
@@ -1876,10 +1905,6 @@ fn parse_stop_sequences(val: &Value) -> Result<Vec<String>, WireError> {
         )),
     }
 }
-
-// ============================================================================
-// OpenAI Chat Stream Encoder (#22 Iron Law 1 & 6)
-// ============================================================================
 
 #[derive(Debug)]
 struct OpenChatToolCall {
@@ -2189,7 +2214,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
             FlatStreamEvent::Stop { reason, .. } => {
                 self.ensure_preamble(out);
 
-                // Ensure any zero-arg tool call emits `"{}"` before closing
+                // Ensure any zero-arg tool call emits `"{}"` before closing.
                 let mut unemitted: Vec<u32> = self
                     .tool_calls
                     .values_mut()
@@ -2227,7 +2252,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                 let fr = chat_wire_finish_reason(&effective);
                 self.emit_delta_chunk(out, json!({}), Some(fr));
 
-                // #22 Iron Law 1: Empty `choices: []` usage chunk before `[DONE]`
+                // Emit empty `choices: []` usage chunk before `[DONE]`.
                 let id = self.effective_id();
                 let created = self.created_ts();
                 let usage_val = build_chat_usage_json(&self.usage);
@@ -2255,8 +2280,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
     }
 
     fn finish(&mut self, out: &mut BytesMut) -> Result<(), WireError> {
-        // #22 Iron Law 1 & 6: Emit `data: [DONE]\n\n` ONLY on normal completed streams;
-        // NEVER emit `[DONE]` on truncated or errored streams!
+        // Emit `data: [DONE]` only on normal completed streams, never on truncated or errored streams.
         if self.saw_stop && !self.saw_error && !self.done_emitted {
             out.extend_from_slice(b"data: [DONE]\n\n");
             self.done_emitted = true;
@@ -2315,8 +2339,9 @@ fn build_chat_usage_json(u: &FlatUsage) -> Value {
         "total_tokens".to_owned(),
         Value::Number(total_tokens.into()),
     );
-    if cache_read > 0 || u.image_input_tokens.is_some_and(|v| v > 0) {
+    if cache_read > 0 || u.openai_write.is_some() || u.image_input_tokens.is_some_and(|v| v > 0) {
         let mut details = Map::new();
+        u.write_openai_cache(&mut details);
         if cache_read > 0 {
             details.insert("cached_tokens".to_owned(), Value::Number(cache_read.into()));
         }
@@ -2372,10 +2397,6 @@ fn build_chat_stream_error_json(err: &CanonicalStreamError) -> Value {
     }
     json!({ "error": Value::Object(body) })
 }
-
-// ============================================================================
-// OpenAI Chat Non-Streaming Response Renderer
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenAiChatResponseRenderer;
@@ -2601,7 +2622,6 @@ mod tests {
         assert_eq!(norm.params.max_tokens, Some(4096));
         assert_eq!(norm.params.effort.as_deref(), Some("high"));
 
-        // Leading system vs mid-turn developer split
         assert_eq!(norm.directives.len(), 2);
         assert_eq!(norm.directives[0].position, DirectivePos::Leading);
         assert_eq!(norm.directives[0].origin, DirectiveOrigin::CustomSystem);
@@ -2611,7 +2631,6 @@ mod tests {
             DirectivePos::AfterItem(_)
         ));
 
-        // Assistant `<think>` extracted as `Thinking`, `role:"tool"` converted to `FlatRole::User` `ToolResult`
         assert!(norm.items.iter().any(|it| matches!(
             &it.block,
             FlatBlock::Thinking { text: Some(t), .. } if t == "Need to read config first"
@@ -2625,7 +2644,6 @@ mod tests {
                 )
         }));
 
-        // Legacy `/v1/completions` prompt array
         let legacy_raw = serde_json::to_vec(&json!({
             "model": "gpt-3.5-turbo-instruct",
             "prompt": ["First prompt", "Second prompt"],
@@ -2715,7 +2733,6 @@ mod tests {
             20
         );
 
-        // Truncated stream MUST NOT emit `[DONE]`!
         let mut trunc_enc = OpenAiChatStreamEncoder::new();
         let mut trunc_out = BytesMut::new();
         trunc_enc
@@ -2824,7 +2841,6 @@ mod tests {
             }
         );
 
-        // Legacy function_call turns must receive distinct non-empty call_ids paired FIFO with role="function".
         let (cid1, cid2) = match (&norm.items[1].block, &norm.items[3].block) {
             (
                 FlatBlock::ToolCall {
@@ -2868,7 +2884,6 @@ mod tests {
             other => panic!("expected paired ToolResults, got {other:?}"),
         }
 
-        // Custom tool_call on assistant message preserves name and wraps freeform input as {"input": ...}.
         match &norm.items[5].block {
             FlatBlock::ToolCall {
                 call_id,
@@ -2884,7 +2899,6 @@ mod tests {
             other => panic!("expected custom ToolCall, got {other:?}"),
         }
 
-        // Legacy `functions` + case-sensitive string `function_call` preserves mixed-case tool name.
         let raw_fc_str = serde_json::to_vec(&json!({
             "model": "gpt-5.4",
             "functions": [
@@ -2963,7 +2977,6 @@ mod tests {
             Some(&json!("tenant-shared-user-42"))
         );
 
-        // Explicit `session_id` still populates `facts.session_key`.
         let raw_explicit = serde_json::to_vec(&json!({
             "model": "gpt-5.4",
             "user": "tenant-shared-user-42",
@@ -3112,7 +3125,6 @@ mod tests {
             tool_sig
         );
 
-        // Round-trip inbound parse preserves extra_content.google.thought_signature on tool_calls.
         let inbound_raw = serde_json::to_vec(&json!({
             "model": "gemini-2.5-pro",
             "messages": [
@@ -3157,6 +3169,7 @@ mod tests {
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 },
             },
             FlatStreamEvent::Stop {

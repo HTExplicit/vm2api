@@ -1,10 +1,3 @@
-//! #4016 acceptance tests: passive Anthropic quota windows from the Rust dataplane.
-//!
-//! ① live passive updates (5h / 7d / 7d_oi, zero values, ratios, resets, statuses) reach the
-//!   account row, the panel quota view and the `event: quota` feed without a manual probe;
-//! ② the persisted row survives the PG round trip and a restart re-seeds the scheduler;
-//! ③ late / out-of-order snapshots and concurrent official probes never replace newer windows.
-
 use super::*;
 use crate::cp_wire::quota_feed::{
     QuotaFeed, QuotaFeedSink, QuotaFeedSource, quota_delta, seed_scheduler_from_accounts,
@@ -61,8 +54,6 @@ fn quota_of(row: &Map<String, Value>, now: i64) -> Value {
     quota_from_account(Some(&Value::Object(row.clone())), None, now as f64)
 }
 
-// ------------------------------------------------------------------------------ ① live updates
-
 #[test]
 fn passive_snapshot_persists_5h_7d_and_7d_oi_with_zero_values_resets_and_status() {
     let book = book_with_row();
@@ -105,7 +96,6 @@ fn passive_snapshot_persists_5h_7d_and_7d_oi_with_zero_values_resets_and_status(
     assert_eq!(q["reset_7d"], json!(iso(NOW + 72 * HOUR)));
     assert_eq!(q["reset_7d_oi"], json!(iso(NOW + 96 * HOUR)));
 
-    // A continuing stream of requests keeps moving the windows.
     let mut next = event(NOW + 60_000);
     next.five_hour = Some(win(Some(0.07), Some(NOW + 2 * HOUR), Some("allowed")));
     next.seven_day = Some(win(
@@ -213,10 +203,6 @@ async fn feed_publishes_changed_windows_once_and_skips_unchanged_ones() {
     assert_eq!(quota_delta(&json!({}))["utilization_7d_oi"], Value::Null);
 }
 
-// ------------------------------------------------------------------------------ ② restart
-
-/// `accounts.extra` → `AccountRecord` → the hydrated hot row, as `ControlPlaneRuntime::start`
-/// rebuilds it from PG.
 fn pg_round_trip(row: &Map<String, Value>) -> Map<String, Value> {
     let extra: Value = serde_json::from_str(&vm2_store::repos::accounts::build_extra(row)).unwrap();
     let mut rec = serde_json::to_value(vm2_store::repos::accounts::AccountRecord {
@@ -262,7 +248,6 @@ fn persisted_windows_reload_after_restart_without_regressing() {
         .ingest_passive_headers(&later, (NOW + 60_000) as f64)
         .unwrap();
 
-    // Fresh process: new book hydrated from PG, no scheduler samples.
     let fresh = AccountQuotaBook::new(None);
     fresh.load(pg_round_trip(&saved));
     let reloaded = fresh.account("acct").unwrap();
@@ -272,7 +257,6 @@ fn persisted_windows_reload_after_restart_without_regressing() {
     assert_eq!(q["utilization_7d_oi"], json!(0.13));
     assert_eq!(q["status_7d"], "allowed_warning");
 
-    // A snapshot older than the persisted one (still in flight across the restart) is ignored.
     assert!(
         fresh
             .ingest_passive_headers(&event(NOW + 30_000), (NOW + 120_000) as f64)
@@ -349,6 +333,106 @@ fn claude_legacy_windows_only_fill_a_missing_compatible_organization() {
         assert_eq!(find_account_for_vm(&vm, &rows).is_some(), ok);
         let n = seed_scheduler_from_accounts(&engine, [pg_round_trip(&old)], now as f64);
         assert_eq!(n, usize::from(ok));
+    }
+}
+
+struct MemRows {
+    rows: Mutex<HashMap<String, Map<String, Value>>>,
+    slots: Vec<Value>,
+}
+
+impl MemRows {
+    fn new(old: &Map<String, Value>, slots: Vec<Value>) -> Self {
+        Self {
+            rows: Mutex::new(HashMap::from([("acct".to_owned(), old.clone())])),
+            slots,
+        }
+    }
+}
+
+impl acct::AccountRows for MemRows {
+    fn get(&self, id: &str) -> Option<Map<String, Value>> {
+        self.rows.lock().get(id).cloned()
+    }
+    fn list(&self) -> Vec<Map<String, Value>> {
+        self.rows.lock().values().cloned().collect()
+    }
+    fn save(&self, acc: Map<String, Value>) {
+        let id = acc["account_id"].as_str().unwrap().to_owned();
+        self.rows.lock().insert(id, acc);
+    }
+    fn defaults(&self) -> (f64, f64) {
+        (2.0, 30.0)
+    }
+    fn slot(&self, vm_id: &str) -> Option<Value> {
+        self.slots.iter().find(|vm| vm["id"] == vm_id).cloned()
+    }
+}
+
+fn legacy_max_row() -> Map<String, Value> {
+    let mut old = acct::new_row("acct", Some("vm-a"), None, 2.0, 120.0);
+    acct::set_max_concurrency(&mut old, 9.0, true);
+    old["unified"]["headers"] = json!({"5h":{"utilization":0.5}});
+    old
+}
+
+fn limits_of(row: &Map<String, Value>) -> [Value; 4] {
+    [
+        "max_rpm",
+        "rpm_override",
+        "max_concurrency",
+        "concurrency_override",
+    ]
+    .map(|k| row[k].clone())
+}
+
+#[test]
+fn claude_org_row_keeps_the_limits_of_its_pre_upgrade_row() {
+    use acct::AccountRows as _;
+    let key = "claude:acct:team";
+    let slot = json!({"id":"vm-a","claude":{"account_uuid":"acct","org_uuid":"team"},
+        "policy":{"maxRpm":120,"rpmOverride":false,"maxConcurrency":2,"concurrencyOverride":false}});
+    for slots in [vec![], vec![slot]] {
+        let rows = MemRows::new(&legacy_max_row(), slots);
+        let row = acct::ensure(&rows, key, Some("vm-a"), None);
+        assert_eq!(limits_of(&row), [120, 0, 9, 1].map(|n| json!(n)));
+    }
+
+    let rows = MemRows::new(&legacy_max_row(), vec![]);
+    acct::set_max_concurrency_of(&rows, key, Some("vm-a"), 4.0, true);
+    let row = rows.get(key).unwrap();
+    assert_eq!(limits_of(&row), [120, 0, 4, 1].map(|n| json!(n)));
+    assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0.5);
+
+    let rows = MemRows::new(&legacy_max_row(), vec![]);
+    acct::set_max_rpm_of(&rows, key, Some("vm-a"), 80.0, true);
+    let row = rows.get(key).unwrap();
+    assert_eq!(limits_of(&row), [80, 1, 9, 1].map(|n| json!(n)));
+    assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0.5);
+}
+
+#[test]
+fn claude_org_row_never_takes_the_limits_of_another_organization() {
+    let mut slot = json!({"id":"vm-b","claude":{"account_uuid":"acct","org_uuid":"pro"},
+        "policy":{"maxRpm":60,"rpmOverride":false,"maxConcurrency":3,"concurrencyOverride":true}});
+    let mut tagged = legacy_max_row();
+    tagged.insert("org_uuid".into(), json!("team"));
+    tagged.insert("vm_id".into(), json!("vm-b"));
+    for old in [legacy_max_row(), tagged] {
+        let rows = MemRows::new(&old, vec![slot.clone()]);
+        let row = acct::ensure(&rows, "claude:acct:pro", Some("vm-b"), None);
+        assert_eq!(limits_of(&row), [60, 0, 3, 1].map(|n| json!(n)));
+        assert!(row["unified"].get("headers").is_none());
+        let row = acct::ensure(&rows, "claude:acct:left", Some("vm-b"), None);
+        assert_eq!(limits_of(&row), [30, 0, 2, 0].map(|n| json!(n)));
+    }
+    let mut shared = legacy_max_row();
+    shared.insert("vm_id".into(), json!("vm-b"));
+    for rpm in [60, 0] {
+        slot["policy"]["maxRpm"] = json!(rpm);
+        let rows = MemRows::new(&shared, vec![slot.clone()]);
+        let row = acct::ensure(&rows, "claude:acct:pro", Some("vm-b"), None);
+        assert_eq!(limits_of(&row), [rpm, 0, 3, 1].map(|n| json!(n)));
     }
 }
 
@@ -564,9 +648,6 @@ fn acquire_req(req_id: &str, model: &str, is_fable_model: bool) -> scheduler_pro
     .unwrap()
 }
 
-/// PR #4623 P1: restarting within the 30-minute no-reset reject hold must seed a bounded fallback
-/// expiry (not unbounded 100%) so the slot recovers and can acquire once the hold elapses; a
-/// restart AFTER the hold has already expired must not seed an active 100% gate at all.
 #[tokio::test]
 async fn restart_seed_preserves_bounded_fallback_expiry_and_skips_already_expired_no_reset_reject()
 {
@@ -578,14 +659,12 @@ async fn restart_seed_preserves_bounded_fallback_expiry_and_skips_already_expire
     ev.seven_day_oi = None;
     let saved = book.ingest_passive_headers(&ev, t0 as f64).unwrap();
 
-    // 1. Restart 10 minutes after the reset-less rejection (20 minutes remain in the 30m hold).
     let restart_ms = (t0 + 10 * 60_000) as u64;
     let clock = Arc::new(scheduler_core::ManualClock::new(restart_ms));
     let engine = engine_with_node_clock_and_quota("acct", clock.clone(), false);
     let seeded = seed_scheduler_from_accounts(&engine, [pg_round_trip(&saved)], restart_ms as f64);
     assert_eq!(seeded, 1);
 
-    // During the remaining hold, 5h is 100% and acquire is blocked by anthropic_quota.
     assert!(
         engine
             .acquire(acquire_req("r-during", "claude-sonnet-4-6", false))
@@ -594,7 +673,6 @@ async fn restart_seed_preserves_bounded_fallback_expiry_and_skips_already_expire
         "slot must remain gated while the 30m no-reset reject hold is still active"
     );
 
-    // Advance clock 21 minutes past the 30m hold: slot must recover and acquire cleanly.
     clock.advance_ms(21 * 60_000);
     let lease = engine
         .acquire(acquire_req("r-after", "claude-sonnet-4-6", false))
@@ -607,7 +685,6 @@ async fn restart_seed_preserves_bounded_fallback_expiry_and_skips_already_expire
         ..Default::default()
     });
 
-    // 2. Restart 31 minutes after the rejection (hold already expired): must NOT seed active 100%.
     let late_restart_ms = (t0 + 31 * 60_000) as u64;
     let late_clock = Arc::new(scheduler_core::ManualClock::new(late_restart_ms));
     let late_engine = engine_with_node_clock_and_quota("acct", late_clock, false);
@@ -623,8 +700,6 @@ async fn restart_seed_preserves_bounded_fallback_expiry_and_skips_already_expire
     assert_eq!(late_lease.selected_node.node_key.as_str(), "claude_vm:vm-a");
 }
 
-/// PR #4623 P2: restart seed parity for reset-less rejected `7d_oi` Fable window under
-/// `fable_7d_gate = true`.
 #[tokio::test]
 async fn restart_seed_preserves_bounded_fallback_expiry_for_resetless_fable_7d_oi() {
     let t0 = NOW;
@@ -635,8 +710,6 @@ async fn restart_seed_preserves_bounded_fallback_expiry_for_resetless_fable_7d_o
     ev.seven_day_oi = Some(win(None, None, Some("rejected")));
     let saved = book.ingest_passive_headers(&ev, t0 as f64).unwrap();
 
-    // 1. Restart 10 minutes after the reset-less 7d_oi rejection: Fable is gated during remaining
-    //    20m hold, then acquires cleanly once the 30m hold elapses.
     let restart_ms = (t0 + 10 * 60_000) as u64;
     let clock = Arc::new(scheduler_core::ManualClock::new(restart_ms));
     let engine = engine_with_node_clock_and_quota("acct", clock.clone(), true);
@@ -649,7 +722,6 @@ async fn restart_seed_preserves_bounded_fallback_expiry_for_resetless_fable_7d_o
             .is_err(),
         "fable_7d_gate must block Fable while reset-less 7d_oi hold is active"
     );
-    // Non-Fable traffic remains dispatchable.
     let sonnet = engine
         .acquire(acquire_req("sonnet-during", "claude-sonnet-4-6", false))
         .await
@@ -675,7 +747,6 @@ async fn restart_seed_preserves_bounded_fallback_expiry_for_resetless_fable_7d_o
         ..Default::default()
     });
 
-    // 2. Restart 31 minutes after the rejection (hold already expired): Fable acquires immediately.
     let late_restart_ms = (t0 + 31 * 60_000) as u64;
     let late_clock = Arc::new(scheduler_core::ManualClock::new(late_restart_ms));
     let late_engine = engine_with_node_clock_and_quota("acct", late_clock, true);
@@ -691,8 +762,6 @@ async fn restart_seed_preserves_bounded_fallback_expiry_for_resetless_fable_7d_o
     assert_eq!(late_fable.selected_node.node_key.as_str(), "claude_vm:vm-a");
 }
 
-// ------------------------------------------------------------------------------ ③ ordering
-
 #[test]
 fn out_of_order_passive_snapshots_never_replace_newer_windows() {
     let book = book_with_row();
@@ -701,7 +770,6 @@ fn out_of_order_passive_snapshots_never_replace_newer_windows() {
     newer.seven_day_oi = Some(win(Some(0.2), Some(NOW + 96 * HOUR), Some("allowed")));
     book.ingest_passive_headers(&newer, (NOW + 2000) as f64)
         .unwrap();
-    // The older response is delivered late.
     assert!(
         book.ingest_passive_headers(&event(NOW + 1000), (NOW + 2500) as f64)
             .is_none()
@@ -738,7 +806,6 @@ fn passive_snapshot_older_than_an_official_probe_leaves_the_probe_in_place() {
         probe_at as f64,
     )
     .unwrap();
-    // A response sampled before the probe arrives after it.
     let mut late = event(NOW + 1000);
     late.five_hour = Some(win(Some(0.10), Some(NOW + 2 * HOUR), Some("allowed")));
     late.seven_day = None;
@@ -761,7 +828,6 @@ fn official_probe_started_before_a_newer_passive_snapshot_keeps_the_passive_wind
     ev.five_hour = Some(win(Some(0.70), Some(NOW + 2 * HOUR), Some("allowed")));
     book.ingest_passive_headers(&ev, (NOW + 5000) as f64)
         .unwrap();
-    // The probe left before that response and lands after it.
     let opts = OauthIngestOpts {
         started_at: Some(json!(NOW + 1000)),
         active_calibration: true,
@@ -829,8 +895,6 @@ fn snapshot_of_a_request_started_before_a_reset_boundary_is_denied() {
 fn precise_snapshot_wins_over_the_lossy_engine_sample_of_the_same_response() {
     let book = book_with_row();
     let mut row = book.account("acct").unwrap();
-    // The scheduler sample of the same response (same millisecond, f32 percent, synthesized
-    // status) reached the row first through `merge_passive_windows`.
     let sample = QuotaSample {
         used_pct: 41.999_998,
         reset_ms: Some((NOW + 72 * HOUR) as u64),
@@ -846,19 +910,111 @@ fn precise_snapshot_wins_over_the_lossy_engine_sample_of_the_same_response() {
 }
 
 #[test]
+fn late_official_result_does_not_revert_a_newer_probe() {
+    let book = book_with_row();
+    let deliver = |at, five| {
+        book.ingest_oauth_usage(
+            "acct",
+            &probe_doc(at, five, 0.3),
+            &Default::default(),
+            (NOW + 6000) as f64,
+        )
+        .unwrap()
+        .0
+    };
+    let latest = deliver(NOW + 5000, 0.66);
+    let saved = deliver(NOW, 0.10);
+    assert_eq!(saved["unified"]["last_probe"], latest["last_probe"]);
+    assert_eq!(
+        saved["unified"]["official"]["5h"]["utilization"],
+        json!(0.66)
+    );
+    let limited = |at| {
+        book.ingest_oauth_usage(
+            "acct",
+            &json!({"usage_status": 429, "probed_at": iso(at)}),
+            &Default::default(),
+            (NOW + 6000) as f64,
+        )
+        .unwrap()
+        .0
+    };
+    assert!(limited(NOW)["unified"]["usage_rate_limited_until"].is_null());
+    let paused = limited(NOW + 6000);
+    let cached = deliver(NOW + 5000, 0.66);
+    assert_eq!(cached["last_probe"], paused["last_probe"]);
+    assert_eq!(
+        cached["unified"]["usage_rate_limited_until"],
+        paused["unified"]["usage_rate_limited_until"]
+    );
+}
+
+#[test]
+fn stale_account_edit_keeps_probe_and_check_clocks_independent() {
+    let book = book_with_row();
+    let mut edit = book.account("acct").unwrap();
+    let at = NOW + 5000;
+    let (mut probed, _) = book
+        .ingest_oauth_usage(
+            "acct",
+            &probe_doc(at, 0.66, 0.3),
+            &Default::default(),
+            at as f64,
+        )
+        .unwrap();
+    probed["unified"]["last_probe_check"] = json!({"at":iso(at), "ok":true});
+    book.load(probed.clone());
+    let saved = book.load(edit.clone());
+    assert_eq!(saved["last_probe"], probed["last_probe"]);
+    assert_eq!(
+        saved["unified"]["last_probe_check"],
+        probed["unified"]["last_probe_check"]
+    );
+
+    edit["unified"]["last_probe_check"] = json!({"at":iso(at + 500), "via":"passive-headers"});
+    let saved = book.load(edit);
+    assert_eq!(
+        saved["unified"]["last_probe_check"]["via"],
+        "passive-headers"
+    );
+    assert_eq!(saved["unified"]["last_probe"], probed["last_probe"]);
+    assert_eq!(saved["unified"]["usage_probe_attempted_at"], iso(at));
+    assert_eq!(
+        quota_of(&saved, at + 1000)["last_probe"],
+        probed["last_probe"]
+    );
+
+    let (limited, _) = book
+        .ingest_oauth_usage(
+            "acct",
+            &json!({"usage_status":429,"probed_at":iso(at + 2000)}),
+            &Default::default(),
+            (at + 2000) as f64,
+        )
+        .unwrap();
+    let mut kept = book.load(saved);
+    assert_eq!(kept["unified"]["last_probe"], limited["last_probe"]);
+    assert_eq!(
+        kept["unified"]["usage_rate_limited_until"],
+        limited["unified"]["usage_rate_limited_until"]
+    );
+    assert_eq!(acct::clear_usage_flags(&mut kept), Some((true, false)));
+    let cleared = book.load(kept);
+    assert_eq!(cleared["unified"]["last_probe"]["rate_limited"], false);
+    assert!(cleared["unified"]["usage_rate_limited_until"].is_null());
+}
+
+#[test]
 fn saving_a_row_read_before_a_passive_update_does_not_revert_it() {
     let book = book_with_row();
     book.ingest_passive_headers(&event(NOW), NOW as f64)
         .unwrap();
-    // A probe / tier / rebind writer reads the row ...
     let mut stale = book.account("acct").unwrap();
-    // ... a newer response lands meanwhile ...
     let mut newer = event(NOW + 5000);
     newer.five_hour = Some(win(Some(0.55), Some(NOW + 2 * HOUR), Some("allowed")));
     newer.seven_day_oi = Some(win(Some(0.25), Some(NOW + 96 * HOUR), Some("allowed")));
     book.ingest_passive_headers(&newer, (NOW + 5000) as f64)
         .unwrap();
-    // ... and the writer saves its full copy.
     stale["unified"]["last_probe_check"] = json!({"at": iso(NOW + 6000)});
     let stored = book.load(stale);
     let q = quota_of(&stored, NOW + 7000);
@@ -873,7 +1029,6 @@ fn saving_a_row_read_before_a_passive_update_does_not_revert_it() {
         json!(iso(NOW + 5000))
     );
 
-    // An operator clear of a rejected window still applies.
     let mut reject = event(NOW + 8000);
     reject.five_hour = Some(win(Some(1.0), Some(NOW + HOUR), Some("rejected")));
     book.ingest_passive_headers(&reject, (NOW + 8000) as f64)
@@ -889,18 +1044,13 @@ fn saving_a_row_read_before_a_passive_update_does_not_revert_it() {
     );
 }
 
-/// Blue-green promotion re-hydrates the book from PG: rows the old leader flushed after this
-/// standby booted replace the standby's stale copy; windows the standby itself observed later are
-/// kept.
 #[test]
 fn promotion_rehydrate_takes_newer_pg_rows_and_keeps_newer_hot_windows() {
-    // Standby booted with the row as it was at NOW.
     let standby = book_with_row();
     standby
         .ingest_passive_headers(&event(NOW), NOW as f64)
         .unwrap();
 
-    // Meanwhile the old leader served more traffic and flushed it during demote.
     let leader = book_with_row();
     leader
         .ingest_passive_headers(&event(NOW), NOW as f64)
@@ -917,7 +1067,6 @@ fn promotion_rehydrate_takes_newer_pg_rows_and_keeps_newer_hot_windows() {
     assert_eq!(q["utilization_5h"], json!(0.37), "newer PG row wins");
     assert_eq!(q["utilization_7d_oi"], json!(0.21));
 
-    // A window the promoted node observed after the PG row stays.
     let mut own = event(NOW + 90_000);
     own.five_hour = Some(win(Some(0.40), Some(NOW + 2 * HOUR), Some("allowed")));
     own.seven_day = None;

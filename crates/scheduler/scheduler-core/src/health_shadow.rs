@@ -1,8 +1,5 @@
-//! Unified 3-platform credential-health shadow/enforce tracker layered cleanly beside `SchedulerEngine`.
-//!
-//! Strict lock-order invariant:
-//! - Never acquire any `CredentialHealthTracker` lock while holding `NodeMutable::inner`.
-//! - When `CredentialHealthMode::Off` or `Shadow`, zero mutations occur on `NodeMutable`.
+//! Lock order: never acquire any `CredentialHealthTracker` lock while holding `NodeMutable::inner`.
+//! `Off` and `Shadow` modes never mutate `NodeMutable`.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -61,8 +58,7 @@ pub struct CredentialHealthTracker {
 }
 
 impl CredentialHealthTracker {
-    // Serialize topology rebinding with observation through node application. The stripe
-    // precedes both tracker and node locks and is never held during handoff or I/O.
+    // Stripe lock precedes both tracker and node locks; never held during handoff or I/O.
     pub(crate) fn lock_codex(&self, key: &str) -> Option<parking_lot::MutexGuard<'_, ()>> {
         (key.starts_with("codex_vm:") || key.starts_with("gemini_env:")).then(|| {
             let mut hash = DefaultHasher::new();
@@ -195,11 +191,8 @@ impl CredentialHealthTracker {
         }
     }
 
-    /// Hydrate persisted long-lived slots at startup/bootstrap without emitting deltas or
-    /// recording historical incidents into the live `FleetBreaker`.
     pub fn hydrate(&self, rows: &[PersistedCredentialHealthDto], now_ms: u64) -> usize {
         let mut grouped: BTreeMap<NodeKey, Vec<_>> = BTreeMap::new();
-        // The database snapshot is complete, including deletions since standby boot.
         for binding in &self.gemini_generations {
             grouped.entry(binding.key().clone()).or_default();
         }
@@ -241,8 +234,6 @@ impl CredentialHealthTracker {
         loaded
     }
 
-    // The presence of the turn binding, including a host without a generation,
-    // identifies which Gemini accounts can be tested through the host.
     pub(crate) fn bind_gemini(
         &self,
         key: &NodeKey,
@@ -500,8 +491,7 @@ impl CredentialHealthTracker {
                     _ => Some("quota_exhausted".to_owned()),
                 },
                 ErrorClass::KernelBusy => Some("runtime_queue_full".to_owned()),
-                // The gateway masks host configuration errors with the same public
-                // code as an invalid seat. Only the latter is an AuthError.
+                // Gateway masks host config errors with the same public code as invalid seats; only the latter is AuthError.
                 ErrorClass::Client4xx
                     if node_type == NodeType::GeminiEnv
                         && sig.as_deref() == Some("crag_license_denied") =>
@@ -743,6 +733,20 @@ impl CredentialHealthTracker {
             };
         };
         let mode = cfg.credential_health.mode_for_node_type(node_type);
+        if mode == CredentialHealthMode::Off
+            && credential_health::adapters::is_identity_drift(
+                req.http_status,
+                req.error_code.as_deref(),
+            )
+        {
+            return HealthObserveResponse {
+                ok: true,
+                accepted: 0,
+                mode,
+                breaker_tripped: false,
+                verdict: None,
+            };
+        }
         if node_type == NodeType::GeminiEnv
             && !self.matches_gemini_generation(
                 &req.node_key,
@@ -956,17 +960,13 @@ impl CredentialHealthTracker {
     ) -> ObserveOutcome {
         let platform = channel.platform();
         self.count_obs(platform);
-        // Serialize read/reduce/persist for the same node: a recheck must not
-        // publish a stale clone over a concurrent inference rejection.
+        // Serialize read/reduce/persist per node so a recheck never overwrites a concurrent inference rejection.
         let entry = self.states.entry(node_key.clone());
         let prev = match &entry {
             dashmap::mapref::entry::Entry::Occupied(e) => e.get().clone(),
             dashmap::mapref::entry::Entry::Vacant(_) => HealthState::new(channel),
         };
-        // Binding transports existing restrictions. Only evidence from the
-        // identified account should be emitted as a new observation. A second
-        // revocation confirms the inherited terminal state without clearing it
-        // or counting a second incident against the fleet breaker.
+        // Re-confirming an inherited revocation keeps terminal state without double-counting the fleet breaker.
         let inherited = node_type == NodeType::CodexVm && self.inherited.contains(node_key);
         let confirmed = inherited
             && observation
@@ -987,6 +987,7 @@ impl CredentialHealthTracker {
                     | ReasonCode::CredentialRevoked
                     | ReasonCode::BanSuspected
                     | ReasonCode::Reauth
+                    | ReasonCode::IdentityDrift
                     | ReasonCode::VerifyAccount
                     | ReasonCode::LocationUnsupported
                     | ReasonCode::ClientUnsupported
@@ -1025,8 +1026,7 @@ impl CredentialHealthTracker {
             if inherited && accepted > 0 {
                 self.inherited.remove(node_key);
             }
-            // Host path faults are transient. Renewing their probe deadline must not
-            // rewrite an earlier successful test or a held quota window.
+            // Host path faults are transient; renewing their probe must not overwrite an earlier test or held quota.
             let path_only =
                 channel == Channel::GeminiHost && tr.events.iter().all(|e| e.axis == Axis::Path);
             self.sync_persisted_slots(
@@ -1442,6 +1442,326 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identity_drift_requires_replacement_and_only_enforce_blocks_dispatch() {
+        for mode in [
+            CredentialHealthMode::Enforce,
+            CredentialHealthMode::Shadow,
+            CredentialHealthMode::Off,
+        ] {
+            let clock = Arc::new(ManualClock::new(10_000));
+            let make_engine = || {
+                setup_engine(
+                    clock.clone(),
+                    CredentialHealthPolicy {
+                        claude: mode,
+                        ..Default::default()
+                    },
+                    vec![test_node("vm1", NodeType::ClaudeVm, Provider::Anthropic)],
+                )
+            };
+            let engine = make_engine();
+            let lease = engine.acquire(acq_req("drift")).await.unwrap();
+            engine.release(ReleaseRequest {
+                lease_id: lease.lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(409),
+                error_class: Some(ErrorClass::AuthError),
+                error_signature: Some("principal_identity_drift".into()),
+                ..Default::default()
+            });
+            let enforce = mode == CredentialHealthMode::Enforce;
+            let live = engine.live_snapshot();
+            let node = &live.nodes[0];
+            assert_eq!(node.schedulable, !enforce, "{mode:?}");
+            assert!(!node.permanent_unschedulable);
+            let drain = engine.drain_persistence(DrainRequest::default()).unwrap();
+            let rows = &drain.credential_health_upserts;
+            assert!(engine.acquire(acq_req("next")).await.is_err(), "{mode:?}");
+            if enforce {
+                assert_eq!(node.node_cooldown_until_ms, 0);
+            }
+            if mode == CredentialHealthMode::Off {
+                assert!(rows.is_empty());
+                continue;
+            }
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].code, "identity_drift");
+            assert_eq!(rows[0].until_ms, 0);
+            assert_eq!(
+                node.health_verdict.as_ref().unwrap()["findings"][0]["recovery"],
+                serde_json::json!({"kind":"user_action","action":"reauth"})
+            );
+            assert_eq!(
+                node.health_verdict.as_ref().unwrap()["findings"][0]["code"],
+                "identity_drift"
+            );
+            assert_eq!(
+                node.unschedulable_reason.as_deref(),
+                enforce.then_some("identity_drift")
+            );
+            clock.advance_ms(7 * 86_400_000);
+            let restored = make_engine();
+            assert_eq!(restored.hydrate_credential_health_states(rows), 1);
+            let key = NodeKey::from("claude_vm:vm1");
+            for source in ["refresh", "inference"] {
+                restored.observe_health(HealthObserveRequest {
+                    node_key: key.clone(),
+                    source: source.into(),
+                    http_status: Some(200),
+                    ..Default::default()
+                });
+            }
+            for source in [TelemetrySource::ControlPlane, TelemetrySource::DataPlane] {
+                restored.update_telemetry_from(
+                    source,
+                    TelemetryBatchRequest {
+                        source,
+                        nodes: vec![NodeTelemetryUpdate {
+                            node_key: key.clone(),
+                            schedulable: Some(true),
+                            unschedulable_reason: Some(None),
+                            ..Default::default()
+                        }],
+                    },
+                );
+                assert_eq!(restored.live_snapshot().nodes[0].schedulable, !enforce);
+            }
+            restored.unrest(UnrestRequest {
+                node_key: key.clone(),
+                clear_ban: true,
+                ..Default::default()
+            });
+            let live = restored.live_snapshot();
+            assert_eq!(live.nodes[0].schedulable, !enforce);
+            assert_eq!(
+                live.nodes[0].health_verdict.as_ref().unwrap()["findings"][0]["code"],
+                "identity_drift"
+            );
+            assert_eq!(
+                restored.acquire(acq_req("after-restart")).await.is_err(),
+                enforce
+            );
+            for (config_version, next) in [
+                (2, CredentialHealthMode::Shadow),
+                (3, CredentialHealthMode::Enforce),
+            ] {
+                let mut config_snapshot = restored.config_snapshot().raw.clone();
+                config_snapshot.credential_health.claude = next;
+                restored.sync_config(scheduler_proto::ConfigSyncRequest {
+                    config_version,
+                    config_snapshot,
+                });
+                assert_eq!(
+                    restored.live_snapshot().nodes[0].schedulable,
+                    next == CredentialHealthMode::Shadow
+                );
+            }
+            assert!(
+                restored
+                    .credential_replaced(HealthCredentialReplacedRequest {
+                        node_key: key,
+                        ..Default::default()
+                    })
+                    .cleared
+            );
+            assert!(restored.acquire(acq_req("relogin")).await.is_ok());
+            assert_eq!(
+                restored
+                    .drain_persistence(DrainRequest::default())
+                    .unwrap()
+                    .credential_health_deletes
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn identity_drift_excludes_expiry_throttling_outages_and_unrelated_conflicts() {
+        for (kind, provider) in [
+            (NodeType::CodexVm, Provider::Openai),
+            (NodeType::ClaudeVm, Provider::Anthropic),
+        ] {
+            for (status, code) in [
+                (401, "token_expired"),
+                (429, "rate_limited"),
+                (503, "overloaded"),
+                (502, "principal_identity_drift"),
+                (409, "account_generation_mismatch"),
+                (409, "principal_identity_drift"),
+            ] {
+                let engine = setup_engine(
+                    Arc::new(ManualClock::new(10_000)),
+                    CredentialHealthPolicy::default(),
+                    vec![test_node("vm1", kind, provider)],
+                );
+                let response = engine.observe_health(HealthObserveRequest {
+                    node_key: format!("{}:vm1", kind.as_str()).into(),
+                    source: "inference".into(),
+                    http_status: Some(status),
+                    error_code: Some(code.into()),
+                    message: Some("principal_identity_drift".into()),
+                    ..Default::default()
+                });
+                assert!(response.ok);
+                let drift = status == 409 && code == "principal_identity_drift";
+                let live = engine.live_snapshot();
+                assert_eq!(
+                    live.nodes[0].unschedulable_reason.as_deref() == Some("identity_drift"),
+                    drift,
+                    "{kind:?} {status} {code}"
+                );
+                assert_eq!(
+                    engine
+                        .drain_persistence(DrainRequest::default())
+                        .unwrap()
+                        .credential_health_upserts
+                        .iter()
+                        .any(|row| row.code == "identity_drift"),
+                    drift
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_drift_keeps_auth_cooldown_and_lock_when_quarantine_is_inactive() {
+        for mode in [
+            CredentialHealthMode::Shadow,
+            CredentialHealthMode::Off,
+            CredentialHealthMode::Enforce,
+        ] {
+            let clock = Arc::new(ManualClock::new(10_000));
+            let engine = setup_engine(
+                clock.clone(),
+                CredentialHealthPolicy {
+                    claude: mode,
+                    ..Default::default()
+                },
+                (0..7)
+                    .map(|i| test_node(&format!("vm{i}"), NodeType::ClaudeVm, Provider::Anthropic))
+                    .collect(),
+            );
+            if mode == CredentialHealthMode::Enforce {
+                for i in 0..6 {
+                    let response = engine.observe_health(HealthObserveRequest {
+                        node_key: format!("claude_vm:vm{i}").into(),
+                        source: "inference".into(),
+                        http_status: Some(403),
+                        wording_only_ban: true,
+                        ..Default::default()
+                    });
+                    assert_eq!(response.breaker_tripped, i == 5);
+                }
+            }
+            let request = |id: &str| {
+                let mut req = acq_req(id);
+                req.exclude_nodes = (0..6).map(|i| format!("claude_vm:vm{i}").into()).collect();
+                req
+            };
+            for (i, delay) in [30_000, 60_000, 0].into_iter().enumerate() {
+                let lease = engine
+                    .acquire(request(&format!("attempt-{i}")))
+                    .await
+                    .unwrap();
+                assert_eq!(lease.selected_node.node_key, "claude_vm:vm6");
+                engine.release(ReleaseRequest {
+                    lease_id: lease.lease_id,
+                    outcome: ReleaseOutcome::Error,
+                    http_status: Some(409),
+                    error_class: Some(ErrorClass::AuthError),
+                    error_signature: Some("principal_identity_drift".into()),
+                    ..Default::default()
+                });
+                let live = engine.live_snapshot();
+                let node = live
+                    .nodes
+                    .iter()
+                    .find(|n| n.node_key == "claude_vm:vm6")
+                    .unwrap();
+                assert!(
+                    engine
+                        .acquire(request(&format!("immediate-{i}")))
+                        .await
+                        .is_err(),
+                    "{mode:?} {i}"
+                );
+                assert_eq!(
+                    node.node_cooldown_until_ms.saturating_sub(engine.now_ms()),
+                    delay,
+                    "{mode:?} {i}"
+                );
+                assert_eq!(
+                    node.unschedulable_reason.as_deref(),
+                    (delay == 0).then_some("auth_dead")
+                );
+                if delay > 0 {
+                    assert_eq!(node.node_cooldown_reason.as_deref(), Some("auth_error"));
+                    clock.advance_ms(delay);
+                }
+            }
+            let mut config_snapshot = engine.config_snapshot().raw.clone();
+            config_snapshot.credential_health.claude = CredentialHealthMode::Shadow;
+            engine.sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot,
+            });
+            assert!(engine.acquire(request("after-switch")).await.is_err());
+            let live = engine.live_snapshot();
+            let node = live
+                .nodes
+                .iter()
+                .find(|n| n.node_key == "claude_vm:vm6")
+                .unwrap();
+            assert_eq!(node.unschedulable_reason.as_deref(), Some("auth_dead"));
+        }
+    }
+
+    #[test]
+    fn identity_drift_mode_change_preserves_a_separate_permanent_ban() {
+        let engine = setup_engine(
+            Arc::new(ManualClock::new(10_000)),
+            CredentialHealthPolicy::default(),
+            vec![test_node("vm1", NodeType::ClaudeVm, Provider::Anthropic)],
+        );
+        let key = NodeKey::from("claude_vm:vm1");
+        engine.observe_health(HealthObserveRequest {
+            node_key: key.clone(),
+            source: "inference".into(),
+            http_status: Some(409),
+            error_code: Some("principal_identity_drift".into()),
+            ..Default::default()
+        });
+        assert!(engine.identity_drift_locked(&key));
+        engine.hydrate_persisted_state(
+            &[],
+            &[scheduler_proto::NodePenaltyDto {
+                node_type: NodeType::ClaudeVm,
+                node_key: key.clone(),
+                node_id: "vm1".into(),
+                permanent: true,
+                reason: "permanent_ban".into(),
+                model_scope: "*".into(),
+                ladder_step: 0,
+                cooldown_until_ms: 0,
+                updated_at_ms: 10_000,
+                codex_grant: Default::default(),
+            }],
+            &[],
+        );
+        let mut config_snapshot = engine.config_snapshot().raw.clone();
+        config_snapshot.credential_health.claude = CredentialHealthMode::Shadow;
+        engine.sync_config(scheduler_proto::ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot,
+        });
+        let live = engine.live_snapshot();
+        assert!(live.nodes[0].permanent_unschedulable);
+        assert!(!live.nodes[0].schedulable);
+        assert!(!engine.is_node_effectively_schedulable(&key));
+    }
+
+    #[tokio::test]
     async fn shadow_mode_preserves_legacy_behavior_and_records_diffs() {
         let clock = Arc::new(ManualClock::new(10_000));
         let engine = setup_engine(
@@ -1464,7 +1784,6 @@ mod tests {
             ..Default::default()
         });
 
-        // Legacy behavior unchanged: `permanent_unschedulable` is set, NOT 5m `ban_suspected`
         let live = engine.live_snapshot();
         let node = &live.nodes[0];
         assert!(node.permanent_unschedulable);
@@ -1475,7 +1794,6 @@ mod tests {
         assert_eq!(node.health_mode, Some(CredentialHealthMode::Shadow));
         assert!(node.health_verdict.is_some());
 
-        // Drain emits persisted long-lived BanSuspected slot
         let drain = engine.drain_persistence(DrainRequest::default()).unwrap();
         assert_eq!(drain.credential_health_upserts.len(), 1);
         assert_eq!(drain.credential_health_upserts[0].code, "ban_suspected");
@@ -1506,7 +1824,6 @@ mod tests {
             ..Default::default()
         });
 
-        // Wording-only ban enters 5m `BanSuspected` instead of permanent ban
         let live1 = engine.live_snapshot();
         let node1 = &live1.nodes[0];
         assert!(!node1.permanent_unschedulable);
@@ -1518,8 +1835,6 @@ mod tests {
                 .contains(&UnavailableReason::BanSuspected)
         );
 
-        // During 5m quarantine, ControlPlane `schedulable = true` keeps node schedulable for recheck
-        // AND keeps `BanSuspected` active instead of flipping schedulable=false permanently.
         engine.update_telemetry_from(
             TelemetrySource::ControlPlane,
             TelemetryBatchRequest {
@@ -1539,7 +1854,6 @@ mod tests {
                 .contains(&UnavailableReason::BanSuspected)
         );
 
-        // Repeat wording-only ban AFTER 5m cooldown expires upgrades to PermanentBan
         clock.advance_ms(305_000);
         let acq2 = engine.acquire(acq_req("r2")).await.unwrap();
         engine.release(ReleaseRequest {
@@ -1558,7 +1872,6 @@ mod tests {
                 .contains(&UnavailableReason::PermanentBan)
         );
 
-        // ControlPlane disable followed by stale ControlPlane `schedulable = true` is blocked by quarantine guard
         engine.update_telemetry_from(
             TelemetrySource::ControlPlane,
             TelemetryBatchRequest {
@@ -1584,7 +1897,6 @@ mod tests {
         let live_after_cp_blocked = engine.live_snapshot();
         assert!(!live_after_cp_blocked.nodes[0].schedulable);
 
-        // CredentialReplaced clears ban + emits DB delete + lifts ControlPlane enable guard
         engine.drain_persistence(DrainRequest::default()).unwrap();
         let cr = engine.credential_replaced(HealthCredentialReplacedRequest {
             node_key: NodeKey::from("claude_vm:vm1"),
@@ -1624,7 +1936,6 @@ mod tests {
             nodes,
         );
 
-        // 5 nodes can quarantine (threshold=5 for 6 nodes); 6th trips FleetBreaker and halts auto-quarantine
         for i in 0..5 {
             let r = engine.observe_health(HealthObserveRequest {
                 node_key: NodeKey::from(format!("claude_vm:vm{i}")),
@@ -1645,13 +1956,11 @@ mod tests {
         assert!(r6.breaker_tripped);
         assert_eq!(r6.accepted, 0);
 
-        // Reset breaker restores incident acceptance
         let reset = engine.reset_health_breaker(HealthBreakerResetRequest {
             platform: CompactString::const_new("claude"),
         });
         assert!(reset.ok);
 
-        // Verify vm0 post-quarantine committed ReleaseOutcome::Ok after 5m clears BanSuspected
         clock.advance_ms(305_000);
         let mut pin_req = acq_req("post-quarantine-ok");
         pin_req.is_admin_diagnostic = true;
@@ -1681,7 +1990,6 @@ mod tests {
                 .is_some_and(|v| v["quarantined"] == false)
         );
 
-        // Unrest clears quarantine cleanly and keeps breaker untripped
         engine.unrest(UnrestRequest {
             node_key: NodeKey::from("claude_vm:vm1"),
             clear_ban: true,
@@ -1706,7 +2014,6 @@ mod tests {
                 test_node("g1", NodeType::GeminiEnv, Provider::Google),
             ],
         );
-        // Re-bootstrap with ProviderScope::Mixed + members for all 3 platforms in one test pool
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep1"),
             role: Role::Leader,
@@ -1765,7 +2072,6 @@ mod tests {
             ..Default::default()
         });
 
-        // 1. Codex 402 deactivated_workspace -> PermanentBan (via shadow observation or Enforce failure)
         let r402 = engine.observe_health(HealthObserveRequest {
             node_key: NodeKey::from("codex_vm:x1"),
             source: CompactString::const_new("inference"),
@@ -1779,7 +2085,6 @@ mod tests {
             r402.verdict.as_ref().unwrap()["credential"]["kind"],
             "banned"
         );
-        // unrest(clear_ban=false) keeps AccountBanned
         engine.unrest(UnrestRequest {
             node_key: NodeKey::from("codex_vm:x1"),
             clear_ban: false,
@@ -1797,7 +2102,6 @@ mod tests {
                 .unwrap()["credential"]["kind"],
             "banned"
         );
-        // unrest(clear_ban=true) clears it
         engine.unrest(UnrestRequest {
             node_key: NodeKey::from("codex_vm:x1"),
             clear_ban: true,
@@ -1816,7 +2120,6 @@ mod tests {
             "valid"
         );
 
-        // 2. Codex 403 structured 3-strike cooldown -> permanent ban in Enforce
         for strike in 1..=3u64 {
             let mut req = acq_req(&format!("codex-strike-{strike}"));
             req.model = CompactString::const_new("gpt-5.3-codex");
@@ -1858,7 +2161,6 @@ mod tests {
             }
         }
 
-        // A business failure is not a model-test observation.
         let req = HealthObserveRequest {
             node_key: "gemini_env:g1".into(),
             source: "inference".into(),
@@ -1868,7 +2170,6 @@ mod tests {
         };
         assert_eq!(engine.observe_health(req).accepted, 0);
 
-        // 4. Claude Fable 7d_oi 429 records scoped capacity cooldown
         let cl_acq = engine.acquire(acq_req("cl-fable")).await.unwrap();
         engine.release(ReleaseRequest {
             lease_id: cl_acq.lease_id,
@@ -2117,7 +2418,6 @@ mod tests {
         acq.protocol = CompactString::const_new("gemini");
         assert!(engine.acquire(acq.clone()).await.is_err());
 
-        // Hydrating a fresh engine with the persisted delta must also lock `g_verify` immediately.
         let persisted = engine
             .drain_persistence(DrainRequest::default())
             .unwrap()

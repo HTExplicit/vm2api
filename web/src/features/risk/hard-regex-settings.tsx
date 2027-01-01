@@ -63,6 +63,7 @@ type Draft = {
   rules: PolicyRule[]
   patterns: string
   bypass_api_key_id: string
+  jev_only_api_key_id: string
 }
 
 function draftOf(data: JevInterceptConfig): Draft {
@@ -75,6 +76,7 @@ function draftOf(data: JevInterceptConfig): Draft {
     rules: data.rules || [],
     patterns: (data.patterns || []).join('\n'),
     bypass_api_key_id: data.bypass_api_key_id || '',
+    jev_only_api_key_id: data.jev_only_api_key_id || '',
   }
 }
 
@@ -87,11 +89,11 @@ function draftDiffers(draft: Draft, saved: Draft) {
     draft.strip_reminders !== saved.strip_reminders ||
     ruleKey(draft.rules) !== ruleKey(saved.rules) ||
     linesOf(draft.patterns).join('\n') !== linesOf(saved.patterns).join('\n') ||
-    draft.bypass_api_key_id !== saved.bypass_api_key_id
+    draft.bypass_api_key_id !== saved.bypass_api_key_id ||
+    draft.jev_only_api_key_id !== saved.jev_only_api_key_id
   )
 }
 
-/** The stored hit carries `rule.source.slice(0, 120)`; find the rule it came from. */
 function ruleIndexOf(rules: PolicyRule[], source: string) {
   const want = source.trim()
   if (!want) return -1
@@ -102,7 +104,6 @@ export function HardRegexSettings({
   focusRule,
   onDirtyChange,
 }: {
-  /** Rule source picked from today's hits; scrolled to and highlighted. */
   focusRule: string | null
   onDirtyChange: (dirty: boolean) => void
 }) {
@@ -141,10 +142,12 @@ export function HardRegexSettings({
         patterns: linesOf(draft.patterns),
         bypass_api_key_id: draft.bypass_api_key_id,
       }
+      if (draft.jev_only_api_key_id !== saved?.jev_only_api_key_id) {
+        body.jev_only_api_key_id = draft.jev_only_api_key_id
+      }
       const builtin = q.data?.builtin_rules || []
       const current = draft.rules.filter((rule) => rule.source.trim())
       if (q.data?.rules_customized || ruleKey(current) !== ruleKey(builtin)) {
-        // null resets to the shipped list so later builtin updates still apply.
         body.rules = ruleKey(current) === ruleKey(builtin) ? null : current
       }
       return api<JevInterceptConfig>('/api/panel/jev-intercept', {
@@ -231,41 +234,69 @@ export function HardRegexSettings({
 
       <Group
         title='单个 API Key 豁免'
-        hint='所选 Key 只跳过硬正则、蒸馏与 JEV。Refusal Guard、封禁和强制检查仍会执行。'
+        hint='仅豁免语义审核时，硬正则、蒸馏检测、限速和封禁仍生效。强制检查优先。清除并保存后，下次请求恢复审核。'
       >
-        <div className='flex flex-wrap items-center gap-3'>
-          <Select
-            value={draft.bypass_api_key_id || 'none'}
-            onValueChange={(value) =>
-              setDraft({
-                ...draft,
-                bypass_api_key_id: value === 'none' ? '' : value,
-              })
-            }
-          >
-            <SelectTrigger aria-label='JEV 豁免 API Key' className='min-w-64'>
-              <SelectValue placeholder='不豁免任何 Key' />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value='none'>不豁免任何 Key</SelectItem>
-              {(apiKeys.data?.keys || []).map((key) => (
-                <SelectItem key={key.id} value={key.id}>
-                  {key.name || key.key_prefix || key.id}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {draft.bypass_api_key_id ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='cursor-pointer'
-              onClick={() => setDraft({ ...draft, bypass_api_key_id: '' })}
-            >
-              清除豁免
-            </Button>
-          ) : null}
+        <div className='grid min-w-0 gap-4'>
+          {(
+            [
+              [
+                'jev_only_api_key_id',
+                '仅豁免 JEV 语义审核',
+                draft.bypass_api_key_id,
+              ],
+              [
+                'bypass_api_key_id',
+                '完整风控豁免（原有设置）',
+                draft.jev_only_api_key_id,
+              ],
+            ] as const
+          ).map(([field, label, other]) => (
+            <div key={field} className='grid min-w-0 gap-2'>
+              <span className='text-sm font-medium'>{label}</span>
+              <div className='flex min-w-0 flex-wrap items-center gap-2'>
+                <Select
+                  value={draft[field] || 'none'}
+                  onValueChange={(value) =>
+                    setDraft({
+                      ...draft,
+                      [field]: value === 'none' ? '' : value,
+                    })
+                  }
+                >
+                  <SelectTrigger
+                    aria-label={label}
+                    className='w-full min-w-0 sm:w-64'
+                  >
+                    <SelectValue placeholder='不豁免任何 Key' />
+                  </SelectTrigger>
+                  <SelectContent className='max-w-[var(--radix-select-trigger-width)]'>
+                    <SelectItem value='none'>不豁免任何 Key</SelectItem>
+                    {(apiKeys.data?.keys || []).map((key) => (
+                      <SelectItem
+                        key={key.id}
+                        value={key.id}
+                        disabled={key.id === other}
+                      >
+                        <span className='block truncate'>
+                          {key.name || key.id}
+                        </span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {draft[field] && (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    onClick={() => setDraft({ ...draft, [field]: '' })}
+                  >
+                    清除豁免
+                  </Button>
+                )}
+              </div>
+            </div>
+          ))}
           {apiKeys.error ? (
             <span className='text-xs text-destructive' role='alert'>
               {(apiKeys.error as Error).message}

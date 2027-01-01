@@ -1,7 +1,3 @@
-//! SSOT request log mode resolution, redaction, response capture, and
-//! `request_log_debug` record assembly aligned with Node's
-//! `src/lib/admin/request-log.mjs` and `src/lib/core/security.mjs`.
-
 use crate::codex_degraded::{has_probe_session, redact_probe_audio};
 use gateway_proto::CapturedSseResponse;
 use gateway_store::{RequestDebugRow, RoutingSnapshot, UsageLogRow};
@@ -19,7 +15,6 @@ const SUMMARIZE_MAX_ROLES: usize = 256;
 const REDACT_MAX_DEPTH: usize = 32;
 const HEADER_VALUE_MAX_CHARS: usize = 512;
 
-/// Request logging mode aligned 1:1 with `src/lib/admin/request-log.mjs` (`off | normal | debug`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RequestLogMode {
     Off,
@@ -47,19 +42,11 @@ impl RequestLogMode {
     }
 }
 
-/// Effective per-request logging policy derived from operator config + request headers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResolvedRequestLog {
-    /// Effective logging mode for this request (`off` | `normal` | `debug`).
     pub mode: RequestLogMode,
-    /// Whether outbound request headers/body may be stored in `request_log_debug`.
-    ///
-    /// Security invariant (matching `request-log.mjs:1029-1032`):
-    /// outbound bodies carry gateway rewrites (persona / overlay), so ONLY the
-    /// operator's configured `debug` mode may enable them — NEVER caller
-    /// `x-kin-debug: 1` or `x-kin-log: debug` headers alone.
+    /// Security invariant: only operator `debug` mode enables outbound capture, never caller `x-kin-debug`/`x-kin-log` headers.
     pub capture_outbound: bool,
-    /// Unicode scalar cap for each inbound/outbound/response body preview.
     pub max_debug_body_chars: usize,
 }
 
@@ -87,14 +74,7 @@ impl ResolvedRequestLog {
     }
 }
 
-/// Resolve operator-configured log mode from `RoutingSnapshot` + optional `KIN_REQUEST_LOG_MODE`.
-///
-/// Mirrors `src/server.mjs:888` + `src/lib/admin/routing-runtime.mjs:884`:
-/// - `KIN_REQUEST_LOG_MODE` wins at boot (`routing.version <= 1`) so E2E/ops can force `off|debug`.
-/// - Once `routing.json` is hot-updated via Panel PUT (`routing.version > 1`), `routing.logging.mode`
-///   takes precedence.
-/// - When `KIN_REQUEST_LOG_MODE` is unset, `routing.logging.mode` is always authoritative, falling
-///   back to `normal`.
+/// `KIN_REQUEST_LOG_MODE` wins only at boot (`routing.version <= 1`); panel hot-updates (`version > 1`) take precedence.
 pub fn resolve_configured_log_mode(
     routing: &RoutingSnapshot,
     env_mode: Option<&str>,
@@ -117,7 +97,6 @@ pub fn resolve_configured_log_mode(
     }
 }
 
-/// Pure, env-injected resolver for deterministic unit tests and production use.
 pub fn resolve_request_log_with_env(
     routing: &RoutingSnapshot,
     headers: &HeaderMap,
@@ -148,8 +127,6 @@ pub fn resolve_request_log_with_env(
     }
 }
 
-/// Resolve per-request logging policy from the live `RoutingSnapshot`, request headers,
-/// and `KIN_REQUEST_LOG_MODE` / `KIN_REQUEST_LOG_DEBUG_CHARS` environment variables.
 pub fn resolve_request_log(routing: &RoutingSnapshot, headers: &HeaderMap) -> ResolvedRequestLog {
     let env_mode = std::env::var("KIN_REQUEST_LOG_MODE").ok();
     let env_max = std::env::var("KIN_REQUEST_LOG_DEBUG_CHARS").ok();
@@ -181,11 +158,6 @@ fn is_query_key_val_byte(b: u8) -> bool {
     )
 }
 
-/// Mask credential-shaped substrings matching `src/lib/core/security.mjs:19-26` (`redactSecrets`):
-/// - `sk-ant-[a-zA-Z0-9-]{8,}` -> `<first 14 chars>***REDACTED***`
-/// - `sk-(?:kin|vm)-[a-fA-F0-9]{8,}` -> `<first 10 chars>***REDACTED***`
-/// - `Bearer\s+[A-Za-z0-9._-]+` -> `Bearer ***REDACTED***`
-/// - `([?&]key=)[^&"'\s\\]+` -> `$1***REDACTED***`
 pub fn redact_secrets_str(input: &str) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -195,7 +167,6 @@ pub fn redact_secrets_str(input: &str) -> String {
     while i < len {
         let rest = &bytes[i..];
 
-        // 1. sk-ant-[a-zA-Z0-9-]{8,}
         if starts_with_ascii_ci(rest, b"sk-ant-") {
             let mut end = 7;
             while end < rest.len() && (rest[end].is_ascii_alphanumeric() || rest[end] == b'-') {
@@ -210,7 +181,6 @@ pub fn redact_secrets_str(input: &str) -> String {
             }
         }
 
-        // 2. sk-(?:kin|vm)-[a-fA-F0-9]{8,}
         if starts_with_ascii_ci(rest, b"sk-kin-") || starts_with_ascii_ci(rest, b"sk-vm-") {
             let prefix_len = if starts_with_ascii_ci(rest, b"sk-kin-") {
                 7
@@ -230,7 +200,6 @@ pub fn redact_secrets_str(input: &str) -> String {
             }
         }
 
-        // 3. Bearer\s+[A-Za-z0-9._-]+
         if starts_with_ascii_ci(rest, b"bearer") {
             let mut ws = 6;
             while ws < rest.len() && rest[ws].is_ascii_whitespace() {
@@ -249,7 +218,6 @@ pub fn redact_secrets_str(input: &str) -> String {
             }
         }
 
-        // 4. ([?&]key=)[^&"'\s\\]+
         if (rest[0] == b'?' || rest[0] == b'&') && starts_with_ascii_ci(&rest[1..], b"key=") {
             let mut end = 5;
             while end < rest.len() && is_query_key_val_byte(rest[end]) {
@@ -263,7 +231,6 @@ pub fn redact_secrets_str(input: &str) -> String {
             }
         }
 
-        // Advance safely by one UTF-8 scalar.
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -296,7 +263,6 @@ fn redact_header_value(lower_key: &str, raw_value: &str) -> String {
     }
 }
 
-/// Redact an HTTP `HeaderMap` for `request_log_debug` storage (`redactHeaders` parity).
 pub fn redact_header_map(headers: &HeaderMap) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in headers {
@@ -319,7 +285,6 @@ pub fn redact_header_map(headers: &HeaderMap) -> Map<String, Value> {
     out
 }
 
-/// Redact a `BTreeMap<String, String>` header map for `request_log_debug` storage.
 pub fn redact_headers_btree(headers: &BTreeMap<String, String>) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in headers {
@@ -332,7 +297,6 @@ pub fn redact_headers_btree(headers: &BTreeMap<String, String>) -> Map<String, V
     out
 }
 
-/// Redact a JSON header map (e.g. from CRAG `kin_outbound_headers` SSE event).
 pub fn redact_headers_json(raw: &Value) -> Option<Map<String, Value>> {
     let obj = raw
         .get("headers")
@@ -368,8 +332,6 @@ fn is_image_data_key(key: &str) -> bool {
     matches!(key, "data" | "base64" | "b64_json")
 }
 
-/// Replace inline base64 image payloads with compact byte-length placeholders
-/// (`redactImagePayloads` parity in `request-log.mjs:509-538`).
 pub fn redact_image_payloads(value: &Value) -> Value {
     redact_image_payloads_depth(value, 0)
 }
@@ -446,10 +408,9 @@ fn is_sensitive_body_key(key: &str) -> bool {
         || lower.contains("apikey")
 }
 
-/// Produce a compact sanitized snapshot of an inbound request body
-/// (`sanitizeRequestBodySnapshot` parity in `request-log.mjs:540-604`).
 pub fn sanitize_request_body_snapshot(value: &Value) -> Value {
-    let snap = sanitize_snapshot_inner(value, 0);
+    let redacted_pdf = redact_pdf_payloads(value);
+    let snap = sanitize_snapshot_inner(&redacted_pdf, 0);
     if let Ok(raw) = serde_json::to_string(&snap) {
         let masked = redact_secrets_str(&raw);
         let char_len = masked.chars().count();
@@ -465,6 +426,74 @@ pub fn sanitize_request_body_snapshot(value: &Value) -> Value {
         }
     }
     snap
+}
+
+pub fn redact_pdf_payloads(value: &Value) -> Value {
+    fn is_pdf_mime(value: &Value) -> bool {
+        value
+            .as_str()
+            .and_then(|mime| mime.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+    }
+
+    fn is_pdf_data_url(value: &Value) -> bool {
+        let Some(raw) = value.as_str() else {
+            return false;
+        };
+        let Some((scheme, rest)) = raw.split_once(':') else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("data") {
+            return false;
+        }
+        let Some((metadata, _)) = rest.split_once(',') else {
+            return false;
+        };
+        let mut parts = metadata.split(';');
+        parts.next().is_some_and(|mime| {
+            mime.trim().eq_ignore_ascii_case("application/pdf")
+                && parts.any(|part| part.trim().eq_ignore_ascii_case("base64"))
+        })
+    }
+
+    fn recurse(value: &Value, inherited_pdf: bool, depth: usize) -> Value {
+        if depth >= REDACT_MAX_DEPTH {
+            return Value::String("[REDACTED MAX DEPTH]".to_owned());
+        }
+        match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| recurse(item, inherited_pdf, depth + 1))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let own_pdf = inherited_pdf
+                    || map.get("mimeType").is_some_and(is_pdf_mime)
+                    || map.get("mime_type").is_some_and(is_pdf_mime)
+                    || map.get("media_type").is_some_and(is_pdf_mime)
+                    || map.get("type").and_then(Value::as_str) == Some("resource");
+                let mut out = Map::with_capacity(map.len());
+                for (key, child) in map {
+                    let redact = (own_pdf && matches!(key.as_str(), "data" | "blob"))
+                        || key == "file_data"
+                        || (key == "file_url" && is_pdf_data_url(child));
+                    if redact && child.is_string() {
+                        out.insert(
+                            key.clone(),
+                            Value::String("[REDACTED PDF BASE64]".to_owned()),
+                        );
+                    } else {
+                        out.insert(key.clone(), recurse(child, own_pdf, depth + 1));
+                    }
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+
+    recurse(value, false, 0)
 }
 
 fn sanitize_snapshot_inner(value: &Value, depth: usize) -> Value {
@@ -594,7 +623,6 @@ fn system_instruction_len(value: Option<&Value>) -> usize {
     0
 }
 
-/// Summarize structural metadata of a request body (`summarizeBody` parity in `request-log.mjs:312-355`).
 pub fn summarize_body(body: &Value) -> Value {
     let Some(obj) = body.as_object() else {
         return json!({ "empty": true });
@@ -673,10 +701,8 @@ pub fn summarize_body(body: &Value) -> Value {
     })
 }
 
-/// Redact images & secrets and clamp serialized JSON body to `max_chars`
-/// (`clampBody` parity in `request-log.mjs:606-621`).
 pub fn clamp_debug_body(value: &Value, max_chars: usize) -> (Value, bool) {
-    let cleaned = redact_image_payloads(value);
+    let cleaned = redact_image_payloads(&redact_pdf_payloads(value));
     let raw = match serde_json::to_string(&cleaned) {
         Ok(s) => redact_secrets_str(&s),
         Err(_) => r#"{"error":"redact_failed"}"#.to_owned(),
@@ -698,7 +724,6 @@ pub fn clamp_debug_body(value: &Value, max_chars: usize) -> (Value, bool) {
     }
 }
 
-/// Bounded client-facing response tap (allocated ONLY when `ResolvedRequestLog::is_debug()`).
 #[derive(Clone, Debug)]
 pub struct DebugResponseCapture {
     pub status: u16,
@@ -710,8 +735,7 @@ pub struct DebugResponseCapture {
 }
 
 impl DebugResponseCapture {
-    /// Chunks can split a scalar. Bound the raw tap by worst-case UTF-8 width, then
-    /// enforce the exact character limit on the redacted preview at finalization.
+    /// Bound raw bytes by worst-case 4-byte UTF-8 width since chunks can split a scalar; exact char cap runs on finalization.
     pub fn byte_budget(max_chars: usize) -> usize {
         max_chars.saturating_mul(4)
     }
@@ -795,7 +819,6 @@ impl DebugResponseCapture {
     }
 }
 
-/// Optional outbound request snapshot captured ONLY when `ResolvedRequestLog::capture_outbound` is true.
 #[derive(Clone, Debug, Default)]
 pub struct DebugOutboundCapture {
     pub body: Option<Value>,
@@ -804,7 +827,6 @@ pub struct DebugOutboundCapture {
     pub cli_final_headers: Option<Value>,
 }
 
-/// Input bundle for constructing a `RequestDebugRow` aligned with `request-log.mjs:_buildDebugRecord`.
 pub struct DebugRecordInput<'a> {
     pub log_cfg: ResolvedRequestLog,
     pub inbound_headers: &'a HeaderMap,
@@ -814,7 +836,6 @@ pub struct DebugRecordInput<'a> {
     pub hop_meta: Option<Value>,
 }
 
-/// Build a redacted, size-bounded `RequestDebugRow` ready for `LogSink::enqueue_debug`.
 pub fn build_request_debug_row(
     usage_row: &UsageLogRow,
     input: DebugRecordInput<'_>,
@@ -1014,6 +1035,67 @@ mod tests {
     }
 
     #[test]
+    fn inline_pdf_base64_never_reaches_debug_request_or_outbound_logs() {
+        let headers = HeaderMap::new();
+        let body = json!({
+            "contents": [{"role": "user", "parts": [{
+                "inlineData": {"mimeType": "application/pdf", "data": "JVBERi0xLjQKPDF_SECRET%%EOF"}
+            }]}]
+        });
+        let log_cfg = resolve_request_log_with_env(
+            &routing_with_mode(Some("debug"), 1),
+            &headers,
+            None,
+            None,
+        );
+        let row = build_request_debug_row(
+            &UsageLogRow::default(),
+            DebugRecordInput {
+                log_cfg,
+                inbound_headers: &headers,
+                inbound_body: Some(&body),
+                outbound: Some(DebugOutboundCapture {
+                    body: Some(body.clone()),
+                    ..Default::default()
+                }),
+                response: None,
+                hop_meta: None,
+            },
+        );
+        assert!(
+            !row.record_json.contains("PDF_SECRET"),
+            "{}",
+            row.record_json
+        );
+        assert!(
+            row.record_json.contains("REDACTED PDF BASE64"),
+            "{}",
+            row.record_json
+        );
+    }
+
+    #[test]
+    fn pdf_data_file_urls_are_redacted_and_deep_payloads_are_bounded() {
+        let mut nested = json!("data:application/pdf;base64,SECRET");
+        for _ in 0..REDACT_MAX_DEPTH + 2 {
+            nested = json!({"next": nested});
+        }
+        let redacted = redact_pdf_payloads(&json!({
+            "file_url": "data:application/pdf;base64,PDF_FILE_SECRET",
+            "nested": nested,
+            "ordinary": "https://example.test/document.pdf"
+        }));
+        let output = redacted.to_string();
+        assert!(!output.contains("PDF_FILE_SECRET"), "{output}");
+        assert!(output.contains("REDACTED PDF BASE64"), "{output}");
+        assert!(output.contains("REDACTED MAX DEPTH"), "{output}");
+        assert!(
+            output.contains("https://example.test/document.pdf"),
+            "{output}"
+        );
+    }
+
+    #[test]
     fn debug_body_chars_follow_live_routing_for_all_three_bodies() {
         let headers = HeaderMap::new();
         let mut routing = routing_with_mode(Some("debug"), 1);
@@ -1072,12 +1154,10 @@ mod tests {
     fn resolve_log_mode_precedence_and_outbound_security_boundary() {
         let empty_hdrs = HeaderMap::new();
 
-        // 1. Default normal when nothing configured.
         let r = resolve_request_log_with_env(&routing_with_mode(None, 0), &empty_hdrs, None, None);
         assert_eq!(r.mode, RequestLogMode::Normal);
         assert!(!r.capture_outbound);
 
-        // 2. Operator routing.logging.mode = "debug" enables debug + capture_outbound.
         let r = resolve_request_log_with_env(
             &routing_with_mode(Some("debug"), 1),
             &empty_hdrs,
@@ -1087,7 +1167,6 @@ mod tests {
         assert_eq!(r.mode, RequestLogMode::Debug);
         assert!(r.capture_outbound);
 
-        // 3. Caller x-kin-debug: 1 enables debug for inbound/response ONLY (capture_outbound = false!).
         let mut caller_dbg = HeaderMap::new();
         caller_dbg.insert("x-kin-debug", HeaderValue::from_static("1"));
         let r = resolve_request_log_with_env(
@@ -1102,7 +1181,6 @@ mod tests {
             "caller x-kin-debug header must NEVER enable capture_outbound"
         );
 
-        // 4. Caller x-kin-log: debug also must NEVER enable capture_outbound.
         let mut caller_hdr = HeaderMap::new();
         caller_hdr.insert("x-kin-log", HeaderValue::from_static("debug"));
         let r = resolve_request_log_with_env(
@@ -1114,7 +1192,6 @@ mod tests {
         assert_eq!(r.mode, RequestLogMode::Debug);
         assert!(!r.capture_outbound);
 
-        // 5. Boot env KIN_REQUEST_LOG_MODE wins at version <= 1, Panel hot-update (version > 1) wins after.
         let r_boot = resolve_request_log_with_env(
             &routing_with_mode(Some("normal"), 1),
             &empty_hdrs,
@@ -1213,7 +1290,6 @@ mod tests {
             200_000,
         );
 
-        // Operator debug mode: outbound captured + redacted.
         let op_cfg = ResolvedRequestLog {
             mode: RequestLogMode::Debug,
             capture_outbound: true,
@@ -1261,7 +1337,6 @@ mod tests {
         assert_eq!(parsed["response"]["status"], 200);
         assert_eq!(parsed["response"]["body"]["id"], "msg_1");
 
-        // Caller header-only debug mode (`capture_outbound == false`): outbound MUST be null!
         let caller_cfg = ResolvedRequestLog {
             mode: RequestLogMode::Debug,
             capture_outbound: false,

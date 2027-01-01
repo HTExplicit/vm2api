@@ -38,7 +38,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Lightweight operational health & saturation snapshot for `/internal/v1/gateway/stats`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StoreHealthStats {
     pub db_driver: DbBackend,
@@ -61,10 +60,12 @@ pub struct StoreHealthStats {
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
+    #[serde(default)]
+    pub billing_uncharged_requests: usize,
+    #[serde(default)]
+    pub billing_staged_bills: usize,
 }
 
-/// Unified bundle wiring all concrete `gateway-store` implementations together
-/// around a shared `StoreDatabase` and `GatewayCache` (`CacheInvalidator`).
 pub struct GatewayStore {
     pub db: StoreDatabase,
     pub cache: Arc<GatewayCache>,
@@ -78,7 +79,6 @@ pub struct GatewayStore {
 }
 
 impl GatewayStore {
-    /// Open and wire all `gateway-store` subsystems from `StoreConfig`.
     pub async fn open(config: &StoreConfig) -> Result<Self, StoreError> {
         let db = StoreDatabase::open(config)?;
         let cache = Arc::new(
@@ -132,7 +132,6 @@ impl GatewayStore {
         let scheduler_store = Arc::new(SchedulerPersistenceStore::new(db.clone()));
         let vm2_risk = vm2_risk_repo::Vm2RiskStore::new(db.clone(), Arc::clone(&cache));
 
-        // Best-effort initial async warmups (empty DBs in tests succeed cleanly).
         let _ = runtime_view.refresh_api_endpoints_from_db().await;
         let _ = runtime_view.refresh_vm_runtime_states_from_db().await;
         let _ = risk.refresh_all().await;
@@ -151,7 +150,6 @@ impl GatewayStore {
         })
     }
 
-    /// Return a lock-free/O(1) health & queue depth snapshot for ops observability.
     pub fn health_stats(&self) -> StoreHealthStats {
         let (pg_pool_size, pg_pool_available) = self.db.pg_pool_status().unwrap_or((0, 0));
         let log_stats = self.logs.stats();
@@ -173,11 +171,11 @@ impl GatewayStore {
             log_queue_depth,
             log_inflight: log_stats.inflight,
             billing_pending: self.auth.pending_billing_count(),
+            billing_uncharged_requests: self.auth.uncharged_request_count(),
+            billing_staged_bills: self.auth.staged_bill_count(),
         }
     }
 
-    /// Stop internal background watchers (`RuntimeViewStore` inotify + `RiskSnapshotStore` refresher)
-    /// during graceful shutdown or blue-green handover.
     pub fn close_background_watchers(&self) {
         self.runtime_view.close();
         self.risk.close();

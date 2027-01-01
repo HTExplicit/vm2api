@@ -1,16 +1,3 @@
-//! Gemini model policy (what the outbound builder reads of it).
-//!
-//! Ports protocol/gemini-model-policy.mjs: `seedGeminiPolicy` (:559) + `entry` (:494, the fields
-//! read downstream), `findPolicyRow` (:1166), `getGeminiPolicyAliasMap` (:1639),
-//! `resolveCanonicalGeminiModelId` (:1665), `resolveGeminiDefaultEffort` (:1278),
-//! `resolveGeminiModelFormatProfile` (:1747, thinking part), `resolveThinkingFormatForModel`
-//! (:1970), `isAntigravityThirdPartyId` (:337), `canonicalGeminiPolicyId` (:353),
-//! `supportsGeminiModelThinking` (:405); model-catalog.mjs `canonicalizeAntigravityClaudeSlug`
-//! (:206), `abstractGeminiModelId` for Claude (:283), `inferDefaultGoogleEfforts` (:159).
-//!
-//! The live policy comes from settings `gemini_model_policy` (store crate, G4 panel); without
-//! one Node runs the seed, which is what [`ModelPolicy::seed`] reproduces.
-
 use serde_json::{Value, json};
 
 use super::js;
@@ -60,9 +47,8 @@ static OPUS_45_RE: LazyJsRegex = js_re!(r"^claude-opus-4-5", "i");
 static FLASH_RE: LazyJsRegex = js_re!(r"flash", "i");
 static HYDROGEN_NEON_RE: LazyJsRegex = js_re!(r"(?:hydrogen|neon)", "i");
 static HELIUM_RE: LazyJsRegex = js_re!(r"helium", "i");
-static GEMINI3_FLASH_RE: LazyJsRegex = js_re!(r"^gemini-3(?:\.1)?-flash", "i");
+static GEMINI3_FLASH_RE: LazyJsRegex = js_re!(r"^gemini-3(?:\.[15])?-flash", "i");
 
-/// One policy row, reduced to what the builder reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PolicyRow {
     pub id: String,
@@ -73,11 +59,9 @@ pub struct PolicyRow {
     pub thinking_mode: String,
     pub supported_efforts: Vec<String>,
     pub default_effort: String,
-    /// effort -> (enabled, aliases)
     pub effort_overrides: Vec<(String, bool, Vec<String>)>,
 }
 
-/// The Gemini model policy (`settings.gemini_model_policy`, normalized).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelPolicy {
     pub allow_third_party_models: bool,
@@ -99,7 +83,6 @@ fn provider_of_policy_id(id: &str) -> &'static str {
     }
 }
 
-/// gemini-model-policy.mjs:405 `supportsGeminiModelThinking`.
 pub fn supports_gemini_model_thinking(model_id: &str) -> bool {
     let lower = js::trim(model_id).to_lowercase();
     if lower.is_empty() || NON_CHAT_RE.test(&lower) || IMAGE_RE.test(&lower) {
@@ -121,7 +104,6 @@ fn normalize_default_effort(value: Option<&str>, fallback: &str) -> String {
     }
 }
 
-/// `preferredDefaultEffort(tiers)`.
 pub fn preferred_default_effort<S: AsRef<str>>(tiers: &[S]) -> &'static str {
     let e = sort_efforts(tiers);
     if e.contains(&"medium") {
@@ -141,7 +123,6 @@ struct Extra<'a> {
     default_effort: Option<&'a str>,
 }
 
-/// `entry(id, extra)` (the fields read downstream).
 fn entry(id: &str, x: &Extra<'_>) -> PolicyRow {
     let provider = provider_of_policy_id(id);
     let core = js::trim(strip_antigravity_prefix(id)).to_lowercase();
@@ -221,7 +202,6 @@ fn entry(id: &str, x: &Extra<'_>) -> PolicyRow {
 }
 
 impl ModelPolicy {
-    /// `seedGeminiPolicy()`.
     pub fn seed() -> Self {
         let lmh: &[&str] = &["low", "medium", "high"];
         let lmhx: &[&str] = &["low", "medium", "high", "xhigh"];
@@ -238,7 +218,6 @@ impl ModelPolicy {
         };
         let mut rows = vec![
             entry("gemini-4-neon", &base(lmhx)),
-            entry("gemini-4-argon", &base(lmh)),
             entry(
                 "gemini-helium",
                 &Extra {
@@ -253,10 +232,33 @@ impl ModelPolicy {
             ),
             entry("gemini-4-hydrogen", &base(lmhx)),
             entry("gemini-4-carbon", &base(lmh)),
-            entry("gemini-3.8-flash", &base(lmh)),
-            entry("gemini-3.7-flash", &base(lmh)),
-            entry("gemini-3.6-flash", &base(lmh)),
-            entry("gemini-3.1-pro", &base(lmh)),
+            entry("gemini-pro-orchestrator", &base(lmh)),
+            entry("gemini-pro-orchestrator-neon", &base(lmhx)),
+            entry(
+                "gemini-3-flash",
+                &Extra {
+                    enabled: true,
+                    aliases: &["gemini-3-flash-preview"],
+                    supports_thinking: None,
+                    supports_effort: None,
+                    thinking_mode: None,
+                    supported_efforts: mlmh,
+                    default_effort: None,
+                },
+            ),
+            entry(
+                "gemini-3.1-flash-lite",
+                &Extra {
+                    enabled: true,
+                    aliases: &["gemini-3.1-flash-lite-preview"],
+                    supports_thinking: None,
+                    supports_effort: None,
+                    thinking_mode: None,
+                    supported_efforts: mlmh,
+                    default_effort: None,
+                },
+            ),
+            entry("gemini-3.5-flash-lite", &base(mlmh)),
             entry(
                 "gemini-3.1-flash-image",
                 &Extra {
@@ -272,7 +274,7 @@ impl ModelPolicy {
             entry(
                 "gemini-nano-banana-3",
                 &Extra {
-                    enabled: false,
+                    enabled: true,
                     aliases: &["nano-banana-3"],
                     supports_thinking: Some(false),
                     supports_effort: Some(false),
@@ -281,21 +283,8 @@ impl ModelPolicy {
                     default_effort: Some("off"),
                 },
             ),
-            entry("anti-claude-opus-4-6", &base(lmhx)),
-            entry("anti-claude-sonnet-4-6", &base(lmh)),
-            entry(
-                "anti-claude-haiku-4-5",
-                &Extra {
-                    enabled: true,
-                    aliases: &[],
-                    supports_thinking: Some(true),
-                    supports_effort: Some(false),
-                    thinking_mode: Some("enabled_only"),
-                    supported_efforts: &[],
-                    default_effort: Some("off"),
-                },
-            ),
-            entry("ag-gpt-oss-120b-medium", &base(lmh)),
+            entry("anti-claude-opus-5-5", &base(lmh)),
+            entry("anti-claude-sonnet-5-5", &base(lmh)),
         ];
         for (id, efforts) in [
             ("gemini-2.5-pro", lmh),
@@ -321,7 +310,6 @@ impl ModelPolicy {
         }
     }
 
-    /// A stored (already normalized) policy document: `{ allow_third_party_models, models: {id: row} }`.
     pub fn from_json(doc: &Value) -> Self {
         let models = js::plain(doc.get("models"));
         let mut rows = Vec::new();
@@ -387,7 +375,6 @@ impl ModelPolicy {
         self.rows.iter().find(|r| r.id.to_lowercase() == lower)
     }
 
-    /// `findPolicyRow(modelId, policy)`.
     pub fn find_row(&self, model_id: &str) -> Option<&PolicyRow> {
         let bare = bare_model_id(model_id);
         if bare.is_empty() || is_blocked_upstream_id(&bare) {
@@ -435,7 +422,6 @@ impl ModelPolicy {
         None
     }
 
-    /// `getGeminiPolicyAliasMap(policy)` -> (alias, target model id with optional `-effort`).
     pub fn alias_map(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         let mut add = |alias: &str, target: String| {
@@ -460,7 +446,6 @@ impl ModelPolicy {
         out
     }
 
-    /// `resolveGeminiDefaultEffort(modelId, { availableTiers })`.
     pub fn default_effort(&self, model_id: &str, available: Option<&[String]>) -> Option<String> {
         let bare = bare_model_id(model_id);
         if bare.is_empty() || is_blocked_upstream_id(&bare) {
@@ -528,7 +513,6 @@ fn strip_variant_suffixes(id: &str) -> String {
     cur
 }
 
-/// gemini-model-policy.mjs:337 `isAntigravityThirdPartyId`.
 pub fn is_antigravity_third_party_id(id: &str) -> bool {
     let raw = js::trim(id);
     if raw.contains('/') && !MODELS_PREFIX_RE.test(raw) {
@@ -545,25 +529,31 @@ pub fn is_antigravity_third_party_id(id: &str) -> bool {
     THIRD_PARTY_SERIES_RE.test(&bare)
 }
 
-/// model-catalog.mjs:206 `canonicalizeAntigravityClaudeSlug`.
 pub fn canonicalize_antigravity_claude_slug(raw_id: &str) -> String {
     let s = js::trim(raw_id);
     if s.is_empty() {
         return String::new();
     }
-    let prefix_len = if s.len() >= ANTIGRAVITY_CLAUDE_PREFIX.len()
-        && s[..ANTIGRAVITY_CLAUDE_PREFIX.len()].eq_ignore_ascii_case(ANTIGRAVITY_CLAUDE_PREFIX)
+    let sb = s.as_bytes();
+    let prefix_len = if sb
+        .get(..ANTIGRAVITY_CLAUDE_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(ANTIGRAVITY_CLAUDE_PREFIX.as_bytes()))
     {
         ANTIGRAVITY_CLAUDE_PREFIX.len()
-    } else if s.len() >= ANTIGRAVITY_PREFIX.len()
-        && s[..ANTIGRAVITY_PREFIX.len()].eq_ignore_ascii_case(ANTIGRAVITY_PREFIX)
+    } else if sb
+        .get(..ANTIGRAVITY_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(ANTIGRAVITY_PREFIX.as_bytes()))
     {
         ANTIGRAVITY_PREFIX.len()
     } else {
         0
     };
     let core = &s[prefix_len..];
-    if !(core.len() >= 7 && core[..7].eq_ignore_ascii_case("claude-")) {
+    if !core
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"claude-"))
+    {
         return s.to_owned();
     }
     let norm = CLAUDE_DOT_RE.replace_all(core, "$1-$2");
@@ -574,7 +564,6 @@ pub fn canonicalize_antigravity_claude_slug(raw_id: &str) -> String {
     }
 }
 
-/// `abstractGeminiModelId(core, 'anthropic')` base id (Claude tier/thinking folding).
 pub fn abstract_claude_base(core_slug: &str) -> (String, &'static str, bool) {
     static PAREN: LazyJsRegex = js_re!(
         r"\((minimal|min|low|medium|med|high|xhigh|extra-high|extra_high|max|ultra)\)$",
@@ -616,7 +605,6 @@ pub fn abstract_claude_base(core_slug: &str) -> (String, &'static str, bool) {
 
 type JsRegexRef = super::jsre::JsRegex;
 
-/// gemini-model-policy.mjs:353 `canonicalGeminiPolicyId`.
 pub fn canonical_gemini_policy_id(raw_id: &str) -> String {
     let bare = bare_model_id(raw_id);
     if bare.is_empty() || is_blocked_upstream_id(&bare) {
@@ -652,8 +640,6 @@ pub fn canonical_gemini_policy_id(raw_id: &str) -> String {
     String::new()
 }
 
-/// `resolveCanonicalGeminiModelId(raw)` (the fields read: canonicalId, baseId, provider,
-/// impliedEffort).
 pub struct CanonicalModel {
     pub canonical_id: String,
     pub base_id: String,
@@ -731,7 +717,6 @@ pub fn resolve_canonical_model_id(policy: &ModelPolicy, raw_model_id: &str) -> C
     }
 }
 
-/// `inferDefaultGoogleEfforts(baseId, mode)`.
 pub fn infer_default_google_efforts(base_id: &str, mode: &str) -> Vec<String> {
     let lower = base_id.to_lowercase();
     let v: &[&str] = match mode {
@@ -747,7 +732,6 @@ pub fn infer_default_google_efforts(base_id: &str, mode: &str) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// The thinking half of `resolveGeminiModelFormatProfile(model, { target })`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThinkingProfile {
     pub supported: bool,
@@ -759,11 +743,9 @@ pub struct ThinkingProfile {
     pub supported_efforts: Vec<String>,
     pub allowed_levels: Vec<String>,
     pub default_effort: String,
-    /// (min, max)
     pub budget_range: Option<(f64, f64)>,
 }
 
-/// `resolveGeminiModelFormatProfile(modelId, { target, availableTiers }).thinking`.
 pub fn thinking_profile(
     policy: &ModelPolicy,
     model_id: &str,
@@ -944,7 +926,6 @@ pub fn thinking_profile(
     }
 }
 
-/// `resolveThinkingFormatForModel(...)` input.
 #[derive(Clone, Debug, Default)]
 pub struct ThinkingInput {
     pub thinking_type: String,
@@ -958,7 +939,6 @@ pub struct ThinkingInput {
     pub hide_thinking: bool,
 }
 
-/// The parts of the result `buildThinkingConfig` reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThinkingFormat {
     pub supported: bool,
@@ -968,8 +948,6 @@ pub struct ThinkingFormat {
     pub reasoning_effort: Option<String>,
 }
 
-/// `resolveThinkingFormatForModel(modelId, input, { target: 'antigravity', defaultEffort })`;
-/// `default_effort = None` is JS `undefined` (use the profile default), `Some("")` is `null`.
 pub fn resolve_thinking_format(
     policy: &ModelPolicy,
     model_id: &str,

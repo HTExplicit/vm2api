@@ -7,6 +7,7 @@ import { JevUsagePanel } from './jev-usage'
 import { usageMoney } from './jev-usage-format'
 import { jevKeyStatusTone } from './model'
 import { ModelSettings } from './model-settings'
+import { RiskPolicyView } from './policy-view'
 import { SessionBlockCopySettings } from './session-block-copy-settings'
 
 const riskHarness = vi.hoisted(() => ({
@@ -108,11 +109,17 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
         ? refusalGuardsState
         : options.queryKey?.[1] === 'jev-intercept'
           ? jevInterceptState
-          : {
-              data: { items: [], rows: [], more: false },
-              isLoading: false,
-              isError: false,
-            },
+          : options.queryKey?.[1] === 'scheduler-pools'
+            ? {
+                data: [],
+                isLoading: false,
+                isError: false,
+              }
+            : {
+                data: { items: [], rows: [], more: false },
+                isLoading: false,
+                isError: false,
+              },
   }
 })
 
@@ -401,8 +408,8 @@ describe('session block copy settings', () => {
   })
 })
 
-describe('JEV prescreen advanced collapsible settings', () => {
-  it('keeps prescreen disabled and collapsed by default under 高级配置 and masks API key without triggering Chrome password autofill', () => {
+describe('JEV single enable switch, provider single-select, and prescreen removal', () => {
+  it('removes prescreen UI completely, renders single-select provider radio group, preserves TypeSafe long-context guards, and masks API keys', () => {
     jevInterceptState.isLoading = false
     jevInterceptState.isError = false
     jevInterceptState.error = null
@@ -422,70 +429,175 @@ describe('JEV prescreen advanced collapsible settings', () => {
       endpoints: [],
       question_bank: [],
       builtin_questions: [],
+      provider_profiles: {
+        safe_jev: {
+          base_url: 'https://jevtest.tersemind.cn',
+          model: 'M84',
+          api_key_set: true,
+          api_key_count: 2,
+        },
+      },
     }
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: Infinity } },
     })
     try {
-      const collapsed = renderToStaticMarkup(
+      const html = renderToStaticMarkup(
         <QueryClientProvider client={client}>
           <ModelSettings onDirtyChange={() => {}} />
         </QueryClientProvider>
       )
-      expect(collapsed).toContain('jev-1.16.0')
-      expect(collapsed).toContain('TypeSafe 长上下文')
-      expect(collapsed).toContain('max="64000"')
-      expect(collapsed).toContain('max="8000"')
-      expect(collapsed).toContain('前置小模型预筛')
-      expect(collapsed).toContain('关闭')
-      expect(collapsed).toContain('高级配置')
-      expect(collapsed).not.toContain('jev-prescreen-base-url')
-      expect(collapsed).not.toContain('jev-prescreen-api-key')
-      expect(collapsed).not.toContain('jev-prescreen-system-prompt')
+      expect(html).toContain('jev-1.16.0')
+      expect(html).toContain('TypeSafe 长上下文')
+      expect(html).toContain('max="64000"')
+      expect(html).toContain('max="8000"')
+      // Prescreen UI must be completely gone.
+      expect(html).not.toContain('前置小模型预筛')
+      expect(html).not.toContain('启用前置小模型预筛')
+      expect(html).not.toContain('jev-prescreen-base-url')
+      expect(html).not.toContain('jev-prescreen-api-key')
+      expect(html).not.toContain('jev-prescreen-system-prompt')
+      // Single-select provider radiogroup with preserved profile badge.
+      expect(html).toContain('data-testid="jev-provider-selector"')
+      expect(html).toContain('role="radiogroup"')
+      expect(html).toContain('已存 2 把 Key')
+      expect(html).not.toContain('type="password"')
+      expect(html).toContain('masked-input')
 
       jevInterceptState.data = {
         ...(jevInterceptState.data as object),
         provider: 'laya',
         model: 'jev-1.16.0',
         endpoints: [
-          { base_url: 'http://127.0.0.1:8000' },
-          { base_url: 'https://api.typesafe.ai' },
+          { base_url: 'http://127.0.0.1:8000', keys: [] },
+          { base_url: 'https://api.typesafe.ai', keys: [] },
         ],
         typesafe_long_context: true,
         max_state_chars: 180000,
         timeout_ms: 15000,
       }
-      const mixed = renderToStaticMarkup(
+      const nonTypeSafe = renderToStaticMarkup(
         <QueryClientProvider client={client}>
           <ModelSettings onDirtyChange={() => {}} />
         </QueryClientProvider>
       )
-      expect(mixed).not.toContain('TypeSafe 长上下文')
-      expect(mixed).toContain('value="64000"')
-      expect(mixed).toContain('value="8000"')
+      expect(nonTypeSafe).not.toContain('TypeSafe 长上下文')
+      expect(nonTypeSafe).toContain('value="64000"')
+      expect(nonTypeSafe).toContain('value="8000"')
+
       jevInterceptState.data = {
         ...(jevInterceptState.data as object),
         provider: 'jev',
         endpoints: [
-          { base_url: 'https://api.typesafe.ai' },
-          { base_url: 'https://api.us.typesafe.ai/v1' },
+          { base_url: 'https://api.typesafe.ai', keys: [] },
+          { base_url: 'https://api.us.typesafe.ai/v1', keys: [] },
         ],
+        legacy_mixed_notice: {
+          active_provider: 'jev',
+          separated_provider: 'safe_jev',
+          separated_endpoints: ['https://jevtest.tersemind.cn'],
+          active_endpoints_empty: false,
+          message:
+            '检测到升级前的混用配置：已保留当前选中的「Jev」且未改变拦截开关，已自动隔离非本服务商地址（https://jevtest.tersemind.cn）。',
+        },
       }
-      const expanded = renderToStaticMarkup(
+      const longCtxAndNotice = renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <ModelSettings onDirtyChange={() => {}} defaultPrescreenOpen />
+          <ModelSettings onDirtyChange={() => {}} />
         </QueryClientProvider>
       )
-      expect(expanded).toContain('max="200000"')
-      expect(expanded).toContain('max="30000"')
-      expect(expanded).toContain('value="180000"')
-      expect(expanded).toContain('启用前置小模型预筛')
-      expect(expanded).toContain('jev-prescreen-base-url')
-      expect(expanded).toContain('jev-prescreen-api-key')
-      expect(expanded).toContain('jev-prescreen-system-prompt')
-      expect(expanded).not.toContain('type="password"')
-      expect(expanded).toContain('masked-input')
+      expect(longCtxAndNotice).toContain('max="200000"')
+      expect(longCtxAndNotice).toContain('max="30000"')
+      expect(longCtxAndNotice).toContain('value="180000"')
+      expect(longCtxAndNotice).toContain(
+        'data-testid="jev-legacy-mixed-notice"'
+      )
+      expect(longCtxAndNotice).toContain('data-testid="jev-legacy-mixed-save"')
+      expect(longCtxAndNotice).toContain('保存新格式')
+      expect(longCtxAndNotice).toContain('已自动隔离升级前的混用服务商配置')
+      expect(longCtxAndNotice).toContain('https://jevtest.tersemind.cn')
     } finally {
+      client.clear()
+    }
+  })
+
+  it('renders exactly one JEV enable switch across the entire RiskPolicyView page', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    const prevRefusal = refusalGuardsState.data
+    const prevJev = jevInterceptState.data
+    refusalGuardsState.isLoading = false
+    refusalGuardsState.isError = false
+    refusalGuardsState.error = null
+    jevInterceptState.isLoading = false
+    jevInterceptState.isError = false
+    jevInterceptState.error = null
+    refusalGuardsState.data = {
+      enabled: true,
+      similarity_enabled: false,
+      similarity: 90,
+      device_block_enabled: true,
+      session_block_enabled: true,
+      count: 0,
+      items: [],
+      device_count: 0,
+      devices: [],
+      session_count: 0,
+      sessions: [],
+      risk_audit: {
+        ban_steps: [10, 30, 1440, 0],
+        blocked_tools: [],
+        block_system_prompt_rewrite: true,
+        upstream_policy_phrases: [],
+        downgrade_pool: '',
+        downgrade_endpoint: '',
+        downgrade_model: '',
+        route_margin: 0.15,
+        model_margin: 0.05,
+        hard_rules_enabled: true,
+        auto_backfill_enabled: false,
+      },
+    }
+    jevInterceptState.data = {
+      enabled: true,
+      hard_regex_enabled: true,
+      provider: 'jev',
+      base_url: 'https://api.typesafe.ai',
+      model: 'jev-latest',
+      timeout_ms: 4000,
+      safety_instruction: '',
+      safety_threshold: 0.5,
+      block_if_below: true,
+      fail_open: true,
+      dedup_sec: 60,
+      max_state_chars: 16000,
+      expand_base64: true,
+      strip_reminders: true,
+      openai_platform_enabled: false,
+      account_platform_plans: [],
+      account_types: [],
+      account_plan_types: [],
+      account_ids: [],
+      api_key_set: true,
+      api_key_count: 1,
+      categories: [],
+      patterns: [],
+    }
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RiskPolicyView focusRule={null} onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      const jevEnableSwitches =
+        html.match(/aria-label="启用 JEV 决策模型"/g) ?? []
+      expect(jevEnableSwitches).toHaveLength(1)
+      expect(html).not.toContain('前置小模型预筛')
+      expect(html).not.toContain('启用前置小模型预筛')
+    } finally {
+      refusalGuardsState.data = prevRefusal
+      jevInterceptState.data = prevJev
       client.clear()
     }
   })
@@ -531,6 +643,201 @@ describe('JEV prescreen advanced collapsible settings', () => {
     } finally {
       refusalGuardsState.data = prevRefusal
       riskHarness.blockerStatus = 'idle'
+      client.clear()
+    }
+  })
+
+  it('renders upstream 400 similarity (default off, 95%) and cluster high-risk RPM (default off, no Device ID) in RiskPolicyView', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    const prevRefusal = refusalGuardsState.data
+    const prevJev = jevInterceptState.data
+    refusalGuardsState.isLoading = false
+    refusalGuardsState.isError = false
+    refusalGuardsState.error = null
+    jevInterceptState.isLoading = false
+    jevInterceptState.isError = false
+    jevInterceptState.error = null
+    jevInterceptState.data = {
+      enabled: false,
+      hard_regex_enabled: true,
+      provider: 'jev',
+      base_url: '',
+      model: 'jev-latest',
+      timeout_ms: 4000,
+      safety_instruction: '',
+      safety_threshold: 0.5,
+      block_if_below: true,
+      fail_open: true,
+      dedup_sec: 60,
+      max_state_chars: 12000,
+      expand_base64: true,
+      strip_reminders: true,
+      openai_platform_enabled: false,
+      account_platform_plans: [],
+      account_types: [],
+      account_plan_types: [],
+      account_ids: [],
+      api_key_set: false,
+      api_key_count: 0,
+      categories: [],
+      patterns: [],
+    }
+
+    try {
+      // 1. Omitted policy fields default OFF with 95% threshold and 20 / 60s cluster limits.
+      refusalGuardsState.data = {
+        enabled: true,
+        similarity_enabled: false,
+        similarity: 90,
+        device_block_enabled: true,
+        session_block_enabled: true,
+        count: 0,
+        items: [],
+        device_count: 0,
+        devices: [],
+        session_count: 0,
+        sessions: [],
+        risk_audit: {
+          ban_steps: [10, 30, 1440, 0],
+          blocked_tools: [],
+          block_system_prompt_rewrite: true,
+          upstream_policy_phrases: [],
+          downgrade_pool: '',
+          downgrade_endpoint: '',
+          downgrade_model: '',
+          route_margin: 0.15,
+          model_margin: 0.05,
+          hard_rules_enabled: true,
+          auto_backfill_enabled: false,
+        },
+      }
+      const defaultHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RiskPolicyView focusRule={null} onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(defaultHtml).toContain('上游真实 400 自动相似拦截')
+      expect(defaultHtml).toContain('400 自动相似拦截阈值 (%)')
+      expect(defaultHtml).toMatch(
+        /<button[^>]*role="switch"[^>]*aria-checked="false"[^>]*aria-label="上游真实 400 自动相似拦截"/
+      )
+      expect(defaultHtml).toMatch(
+        /role="radio"[^>]*aria-checked="true"[^>]*>95%</
+      )
+      expect(defaultHtml).toContain('min="60"')
+      expect(defaultHtml).toContain('max="100"')
+      expect(defaultHtml).toContain('⑦ 高危集群 RPM 限流')
+      expect(defaultHtml).toContain('不会因单次命中把整把 API Key 限速')
+      expect(defaultHtml).toContain('不需要 Device ID')
+      expect(defaultHtml).toMatch(
+        /<button[^>]*role="switch"[^>]*aria-checked="false"[^>]*aria-label="⑦ 高危集群 RPM 限流"/
+      )
+
+      // 2. Enabled policy reflects custom threshold (85%) and enabled cluster high-risk RPM.
+      refusalGuardsState.data = {
+        ...(refusalGuardsState.data as Record<string, unknown>),
+        risk_audit: {
+          ...(
+            refusalGuardsState.data as { risk_audit: Record<string, unknown> }
+          ).risk_audit,
+          upstream_400_similarity_enabled: true,
+          upstream_400_similarity_threshold: 85,
+          hard_rules: {
+            high_risk_rpm_enabled: true,
+            high_risk_max_rpm: 15,
+            high_risk_rpm_window_sec: 120,
+          },
+        },
+      }
+      const enabledHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RiskPolicyView focusRule={null} onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(enabledHtml).toMatch(
+        /<button[^>]*role="switch"[^>]*aria-checked="true"[^>]*aria-label="上游真实 400 自动相似拦截"/
+      )
+      expect(enabledHtml).toMatch(
+        /role="radio"[^>]*aria-checked="true"[^>]*>85%</
+      )
+      expect(enabledHtml).toMatch(
+        /<button[^>]*role="switch"[^>]*aria-checked="true"[^>]*aria-label="⑦ 高危集群 RPM 限流"/
+      )
+      expect(enabledHtml).toContain('value="15"')
+      expect(enabledHtml).toContain('value="120"')
+    } finally {
+      refusalGuardsState.data = prevRefusal
+      jevInterceptState.data = prevJev
+      client.clear()
+    }
+  })
+
+  it('renders Safe-JEV testing preset, consent notice, feedback key count, and telemetry stats in ModelSettings', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    const prevJev = jevInterceptState.data
+    jevInterceptState.isLoading = false
+    jevInterceptState.isError = false
+    jevInterceptState.error = null
+    jevInterceptState.data = {
+      enabled: true,
+      hard_regex_enabled: true,
+      provider: 'safe_jev',
+      base_url: 'https://jevtest.tersemind.cn',
+      model: 'M84',
+      timeout_ms: 4000,
+      safety_instruction: '',
+      safety_threshold: 0.5,
+      block_if_below: true,
+      fail_open: true,
+      dedup_sec: 60,
+      max_state_chars: 16000,
+      expand_base64: true,
+      strip_reminders: true,
+      openai_platform_enabled: false,
+      account_platform_plans: [],
+      account_types: [],
+      account_plan_types: [],
+      account_ids: [],
+      api_key_set: true,
+      api_key_count: 1,
+      question_ids: ['safety'],
+      categories: [],
+      patterns: [],
+      safe_jev: {
+        consent_accepted: true,
+        consent_version: 'safe-jev-test-v1',
+        consent_required_version: 'safe-jev-test-v1',
+        consent_text:
+          'Safe-JEV 为第三方测试判定服务：待审核文本将发送至 jevtest.tersemind.cn，开启回传后完整对话、系统提示、工具内容与上游报错将发送给对方用于训练，已发送数据无法撤回。',
+        feedback_enabled: true,
+        feedback_api_key_ids: ['ak-1', 'ak-2'],
+        feedback_api_key_count: 2,
+        stats: { sent: 7, failed: 1, dropped: 2, queued: 0 },
+      },
+    }
+
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelSettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('Safe-JEV（测试用）')
+      expect(html).toContain('测试用')
+      expect(html).toContain('jevtest.tersemind.cn')
+      expect(html).toContain('无法撤回')
+      expect(html).toContain('已开启')
+      expect(html).toContain('2 把')
+      expect(html).toContain('成功 7 · 失败 1 · 丢弃 2')
+      expect(html).toContain('非 JEV 审核开关')
+      expect(html).toContain('不会开启或关闭 JEV')
+      expect(html).not.toContain('添加 Safe-JEV（测试用）')
+    } finally {
+      jevInterceptState.data = prevJev
       client.clear()
     }
   })

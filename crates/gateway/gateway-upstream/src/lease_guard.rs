@@ -1,6 +1,7 @@
 use crate::codex_rate_limits::{
     FrameQuotaCell, FrameQuotaObservation, failure_classification_quota, overlay_frame_quota,
 };
+use crate::unified::{ActiveLeaseHeartbeatGuard, renew_lease};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, CommitRequest, CommitResponse, FailureReport, LeaseId,
@@ -10,24 +11,17 @@ use scheduler_proto::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// RAII guard for an acquired `SchedulerEngine` lease.
-///
-/// Holds `(engine, lease_id, node_key, committed)` and guarantees ZERO ghost leases:
-/// if dropped before explicit `release()` or `switch_to()` / `disarm()`, `Drop`
-/// synchronously invokes `engine.release(..., ReleaseOutcome::Aborted)` — covering
-/// task cancellation, client disconnect, early `?` return, and panic unwinds.
 pub struct LeaseGuard {
     engine: Arc<SchedulerEngine>,
     lease_id: LeaseId,
     node_key: Option<NodeKey>,
     exit_id: Option<String>,
     committed: AtomicBool,
+    pub(crate) codex_turn: Option<[u8; 32]>,
     released: bool,
     pub(crate) after_attribution: Option<Box<dyn FnOnce() + Send + Sync>>,
-    /// Quota reading parsed from this attempt's in-stream rate-limit frames (#4496), already
-    /// pushed live by the tap. See [`Self::success_quota`] and [`Self::overlay_frame_quota`] for
-    /// how releases and switches treat it.
     frame_quota: Option<FrameQuotaCell>,
+    heartbeat: Option<ActiveLeaseHeartbeatGuard>,
 }
 
 impl LeaseGuard {
@@ -38,9 +32,11 @@ impl LeaseGuard {
             node_key: None,
             exit_id: None,
             committed: AtomicBool::new(false),
+            codex_turn: None,
             released: false,
             after_attribution: None,
             frame_quota: None,
+            heartbeat: None,
         }
     }
 
@@ -51,10 +47,17 @@ impl LeaseGuard {
             node_key: Some(node_key),
             exit_id: None,
             committed: AtomicBool::new(false),
+            codex_turn: None,
             released: false,
             after_attribution: None,
             frame_quota: None,
+            heartbeat: None,
         }
+    }
+
+    pub fn renewing(mut self) -> Self {
+        self.heartbeat = Some(renew_lease(Arc::clone(&self.engine), self.lease_id.clone()));
+        self
     }
 
     #[cfg(test)]
@@ -67,22 +70,17 @@ impl LeaseGuard {
         self.exit_id = exit_id;
     }
 
-    /// Attach the attempt's in-stream quota reading (see [`FrameQuotaCell`]).
     pub fn set_frame_quota(&mut self, cell: Option<FrameQuotaCell>) {
         self.frame_quota = cell;
     }
 
-    /// Snapshot the attempt's latest in-stream frame observation, if any.
     pub fn frame_observation(&self) -> Option<FrameQuotaObservation> {
         self.frame_quota
             .as_ref()
             .and_then(|cell| cell.lock().clone())
     }
 
-    /// Failure / switch reports: once the tap has already ingested live quota telemetry in real
-    /// time for this attempt, NEVER replay utilization/window telemetry onto live scheduler state
-    /// (which would clobber newer concurrent turns). Instead, forward only failure-classification
-    /// metadata (rejected window flags, cooldown reset targets, and `Retry-After`) (#4590).
+    /// Once the tap ingested live quota, never replay live telemetry on failure/switch; forward failure metadata only.
     fn failure_quota_and_retry(
         &self,
         quota_headers: Option<QuotaHeaders>,
@@ -96,11 +94,7 @@ impl LeaseGuard {
         (classification, retry_after_sec.or(obs.retry_after_sec))
     }
 
-    /// Successful releases only write quota state. Once the tap has pushed an in-stream reading
-    /// for this attempt, that live write was the attempt's newest observation, and the response
-    /// headers it saw at dispatch (already applied then) are older still. Replaying either at
-    /// release would land out of order and could overwrite a newer reading from a concurrent turn
-    /// on the same node, so the release carries no quota reading at all (#4496).
+    /// Skip quota headers on success once the tap pushed a live reading so release cannot overwrite newer concurrent turns.
     fn success_quota(&self, quota_headers: Option<QuotaHeaders>) -> Option<QuotaHeaders> {
         match self.frame_quota.as_ref() {
             Some(cell) if cell.lock().is_some() => None,
@@ -124,7 +118,6 @@ impl LeaseGuard {
         self.committed.load(Ordering::Acquire)
     }
 
-    /// Idempotently commit the lease on first emitted downstream byte.
     pub fn commit(&self) -> CommitResponse {
         let resp = self.engine.commit(CommitRequest {
             lease_id: self.lease_id.clone(),
@@ -135,9 +128,7 @@ impl LeaseGuard {
         resp
     }
 
-    /// Idempotently commit an image lease with the exact generated image count.
-    /// Passing `0` (e.g. non-failoverable HTTP 400) clears slot cooldown without charging the
-    /// account's daily image quota.
+    /// `actual_images == 0` (e.g. non-failoverable 400) clears slot cooldown without charging daily image quota.
     pub fn commit_images(&self, actual_images: u32) -> CommitResponse {
         let resp = self
             .engine
@@ -148,7 +139,6 @@ impl LeaseGuard {
         resp
     }
 
-    /// Explicitly release the lease with a custom `ReleaseRequest`.
     pub fn release(mut self, mut req: ReleaseRequest) -> ReleaseResponse {
         req.lease_id = self.lease_id.clone();
         if matches!(req.outcome, ReleaseOutcome::Ok | ReleaseOutcome::Aborted) {
@@ -166,7 +156,6 @@ impl LeaseGuard {
         self.engine.release(req)
     }
 
-    /// Release the lease as successful (`ReleaseOutcome::Ok`).
     pub fn release_ok(
         self,
         ttft_ms: Option<u64>,
@@ -190,7 +179,6 @@ impl LeaseGuard {
         })
     }
 
-    /// Release the lease as aborted (`ReleaseOutcome::Aborted`).
     pub fn release_aborted(self, reason: Option<String>) -> ReleaseResponse {
         self.release(ReleaseRequest {
             lease_id: LeaseId::default(),
@@ -209,7 +197,15 @@ impl LeaseGuard {
         })
     }
 
-    /// Release the lease with a failure report (`ReleaseOutcome::Error` or `Timeout`).
+    pub(crate) fn client_disconnected(mut self, interrupted: bool) {
+        if interrupted && let Some(history) = self.codex_turn {
+            self.released = true;
+            self.engine.cancel_codex_turn(&self.lease_id, history);
+            return;
+        }
+        self.release_aborted(Some("client_disconnected".into()));
+    }
+
     pub fn release_failure(
         self,
         outcome: ReleaseOutcome,
@@ -242,11 +238,7 @@ impl LeaseGuard {
         })
     }
 
-    /// Atomically switch this lease to another eligible node via `SchedulerEngine::switch`,
-    /// preserving the caller's `SessionGate` and returning a fresh `LeaseGuard` for the new lease.
-    ///
-    /// Cancellation-safe: `self` is only disarmed immediately before calling `engine.switch`,
-    /// which synchronously pops the old lease before any `.await` point.
+    /// Cancellation-safe: disarms only immediately before `engine.switch`, which synchronously pops the old lease before awaiting.
     pub async fn switch_to(
         self,
         failure: FailureReport,
@@ -255,7 +247,6 @@ impl LeaseGuard {
         self.switch_to_inner(failure, next_attempt, None).await
     }
 
-    /// Atomically switch this lease bounded by an explicit caller deadline.
     pub async fn switch_to_before(
         self,
         failure: FailureReport,
@@ -300,6 +291,11 @@ impl LeaseGuard {
             resp.lease_id.clone(),
             resp.selected_node.node_key.clone(),
         );
+        let next_guard = if self.heartbeat.is_some() {
+            next_guard.renewing()
+        } else {
+            next_guard
+        };
         Ok((resp, next_guard))
     }
 
@@ -309,7 +305,6 @@ impl LeaseGuard {
         }
     }
 
-    /// Disarm the guard when ownership of the lease is transferred (e.g. atomic `switch`).
     pub fn disarm(mut self) -> LeaseId {
         self.released = true;
         self.lease_id.clone()
@@ -318,6 +313,15 @@ impl LeaseGuard {
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
+        // Only armed before commit; post-commit disconnects are reported explicitly before draining usage.
+        if !self.released
+            && !self.is_committed()
+            && !std::thread::panicking()
+            && let Some(history) = self.codex_turn
+        {
+            self.released = true;
+            self.engine.cancel_codex_turn(&self.lease_id, history);
+        }
         if !self.released {
             self.released = true;
             let _ = self.engine.release(ReleaseRequest {
@@ -336,7 +340,6 @@ impl Drop for LeaseGuard {
                 ..Default::default()
             });
         }
-        // A cancelled switch, early rejection or explicit release still owns its log row.
         self.finish_attempt();
     }
 }
@@ -352,7 +355,11 @@ mod tests {
     };
 
     fn test_engine_two_nodes() -> Arc<SchedulerEngine> {
-        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        two_nodes_on(SchedulerEngine::new(EngineOptions::default()))
+    }
+
+    fn two_nodes_on(engine: SchedulerEngine) -> Arc<SchedulerEngine> {
+        let engine = Arc::new(engine);
         engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
         let mut nodes = Vec::new();
         let mut members = Vec::new();
@@ -491,8 +498,6 @@ mod tests {
             ..Default::default()
         });
 
-        // Because both guards propagated the same `proxy-exit-shared` exit_id, PoisonTracker
-        // must NOT treat this as 2 independent node poison hits and must NOT roll back failures.
         let (_, _, _, fails1) = engine.node_health_snapshot(key1.as_str());
         let (_, _, _, fails2) = engine.node_health_snapshot(key2.as_str());
         assert_eq!(fails1, 1);
@@ -510,8 +515,6 @@ mod tests {
         }
     }
 
-    /// What `FailoverRunner::codex_rate_limit_tap` does per frame: push the reading live, then
-    /// remember it for the attempt's lease.
     fn tap_frame(
         engine: &SchedulerEngine,
         node_key: &NodeKey,
@@ -567,9 +570,44 @@ mod tests {
         LeaseGuard::with_node(Arc::clone(engine), lease.lease_id, key)
     }
 
-    /// #4496 review: two concurrent turns on one node. A's frame (5h=50) arrives first, B's
-    /// (5h=60) later; B finishes first, A last. A's success release must not move the node back
-    /// to 50, neither with its frame reading nor with its even older opening response header.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewing_lease_and_its_switch_outlive_the_ttl_until_dropped() {
+        let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
+        let engine = two_nodes_on(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            clock.clone(),
+        ));
+        let pass = async |secs: u64| {
+            let mut reaped = 0;
+            for _ in 0..secs {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                clock.advance_ms(1_000);
+                reaped += engine.reap_expired();
+            }
+            reaped
+        };
+        let lease = acquire_on(&engine, "req-image", "api_endpoint:ep2").await;
+        let lease = lease.renewing();
+        assert_eq!(pass(310).await, 0);
+        let next: AcquireRequest = serde_json::from_value(serde_json::json!({
+            "request_id": "req-image", "attempt_no": 2, "origin_pool_id": "pool-lg",
+            "api_key_scope": { "api_key_id": "ak_lg", "allowed_pool_ids": ["pool-lg"] },
+            "model": "claude-sonnet-4-6", "session_id": "req-image", "skip_session_gate": true
+        }))
+        .unwrap();
+        let (_, lease) = lease
+            .switch_to(FailureReport::default(), next)
+            .await
+            .unwrap();
+        assert_eq!(pass(310).await, 0);
+        assert_eq!(engine.health().active_leases, 1);
+        drop(lease);
+        assert_eq!(engine.health().active_leases, 0);
+
+        let _lease = acquire_on(&engine, "req-plain", "api_endpoint:ep2").await;
+        assert_eq!(pass(310).await, 1);
+    }
+
     #[tokio::test]
     async fn success_release_never_replays_an_older_quota_reading_over_a_concurrent_turn() {
         let engine = test_engine_two_nodes();
@@ -589,7 +627,6 @@ mod tests {
         tap_frame(&engine, &node_key, &cell_b, codex_quota(60.0, reset));
         assert!((quota_5h(&engine, node) - 60.0).abs() < 0.01);
 
-        // Each release carries its dispatch-time opening header reading (older than its frames).
         let _ = b.release_ok(None, None, Some(codex_quota(30.0, reset)));
         assert!(
             (quota_5h(&engine, node) - 60.0).abs() < 0.01,
@@ -602,8 +639,6 @@ mod tests {
             quota_5h(&engine, node)
         );
 
-        // Window reset: A saw the pre-reset 99% reading, B the post-reset 2%. A finishing last
-        // must not re-trip the gate.
         let next_reset = reset + 18_000_000;
         let mut a = acquire_on(&engine, "req-a2", "api_endpoint:ep2").await;
         let mut b = acquire_on(&engine, "req-b2", "api_endpoint:ep2").await;
@@ -617,8 +652,6 @@ mod tests {
         assert!((quota_5h(&engine, node) - 2.0).abs() < 0.01);
     }
 
-    /// A Codex attempt whose stream carried no rate-limit frame keeps the pre-#4496 behavior:
-    /// the success release applies the response-header reading.
     #[tokio::test]
     async fn success_release_without_a_frame_still_applies_response_headers() {
         let engine = test_engine_two_nodes();
@@ -629,8 +662,6 @@ mod tests {
         assert!((quota_5h(&engine, "api_endpoint:ep1") - 33.0).abs() < 0.01);
     }
 
-    /// Failure reports still carry the attempt's freshest reading (frame over header) so the
-    /// scheduler classifies quota exhaustion from it.
     #[tokio::test]
     async fn failure_release_reports_the_frame_reading_over_the_opening_header() {
         let engine = test_engine_two_nodes();
@@ -653,9 +684,6 @@ mod tests {
         assert!((quota_5h(&engine, "api_endpoint:ep1") - 100.0).abs() < 0.01);
     }
 
-    /// #4590 review P1-1: concurrent turn A observes 42%, concurrent turn B observes 100%, then
-    /// A fails (e.g. truncated 502) or switches. Replaying A's older frame reading on failure/switch
-    /// must NEVER overwrite B's newer live 100% reading in scheduler state.
     #[tokio::test]
     async fn failure_release_and_switch_never_replay_stale_quota_over_concurrent_turn() {
         let engine = test_engine_two_nodes();
@@ -663,7 +691,6 @@ mod tests {
         let node_key: NodeKey = CompactString::const_new(node);
         let reset = engine.now_ms() + 3_600_000;
 
-        // 1. Failure release path: A(42%) -> B(100%) -> A fails 502 -> stays 100%.
         let mut a = acquire_on(&engine, "req-fail-a", "api_endpoint:ep2").await;
         let mut b = acquire_on(&engine, "req-fail-b", "api_endpoint:ep2").await;
         let (cell_a, cell_b): (FrameQuotaCell, FrameQuotaCell) = (Arc::default(), Arc::default());
@@ -691,7 +718,6 @@ mod tests {
         );
         let _ = b.release_ok(None, None, None);
 
-        // 2. Switch path: C(42%) -> D(100%) -> C switches away on 502 -> stays 100%.
         let engine = test_engine_two_nodes();
         let reset = engine.now_ms() + 3_600_000;
         let mut c = acquire_on(&engine, "req-switch-c", "api_endpoint:ep2").await;

@@ -5,14 +5,6 @@ import { Button } from '@/components/ui/button'
 import { productNames, type CopyKey, type CragProduct } from './crag-catalog'
 import { join } from './crag-layout'
 
-/*
- * 订阅商城的共享渲染层：/crag-subscription、/crag-purchase 和 /crag-preview 画布
- * 都只用这里的组件排版和写文案，各页只负责提供数据。
- *
- * 画布页不允许发请求（见 crag-preview-channel.test.tsx），所以本文件和
- * crag-buy-panel.tsx 都不能依赖 @/lib/api、react-query 或 router。
- */
-
 const kernelLine: Record<CragProduct, string> = {
   'crag-v2': 'Claude Code（CC）推理内核',
   craggemini: 'Antigravity（AGY）推理内核',
@@ -34,11 +26,9 @@ const productTone: Record<CragProduct, { on: string; name: string }> = {
   },
 }
 
-/** 折叠区编号。三个页面共用，画布据此自动展开。 */
 export type FoldId = 'detail' | 'slots' | 'guide' | 'orders' | 'tools'
 export type OpenFolds = Partial<Record<FoldId, boolean>>
 
-/** 折叠行：左侧一句摘要，整行可点；内容只在展开时渲染。 */
 export function StoreFold({
   id,
   label,
@@ -55,7 +45,6 @@ export function StoreFold({
   onToggle: (id: FoldId) => void
   summary: ReactNode
   extra?: ReactNode
-  /** 不受折叠影响的内容，例如付款后的激活进度。 */
   live?: ReactNode
   children: () => ReactNode
 }) {
@@ -115,10 +104,8 @@ export function StoreFrame({
   product: CragProduct
   products: readonly CragProduct[]
   onProduct?: (product: CragProduct) => void
-  /** 免登录页放在第二格的说明（Gemini 没有免登录购买入口）。 */
   productExtra?: ReactNode
   copy: (key: CopyKey) => ReactNode
-  /** 当前不收款：显示停售提示，仍可比较套餐。 */
   closed?: boolean
   notice?: ReactNode
   buy: ReactNode
@@ -177,7 +164,9 @@ export function StoreFrame({
         </div>
         <p className='flex items-start gap-2 text-[13px] text-muted-foreground'>
           <Lock aria-hidden className='mt-0.5 size-4 shrink-0' />
-          内核加密交付、授权绑定本机，用来保护内核的知识产权；换机器可以自助迁移。
+          {product === 'crag-v2'
+            ? '内核加密交付、授权绑定主控机，用来保护内核的知识产权；主控购买一次后，本机与旗下所有集群节点（Docker / KVM）自动共用额度，节点上无需重复购买或兑换；换机器可自助迁移。'
+            : '内核加密交付、授权绑定本机，用来保护内核的知识产权；换机器可以自助迁移。'}
         </p>
       </div>
 
@@ -232,14 +221,12 @@ export function StoreFrame({
 }
 
 export type SlotsSummary = {
-  /** undefined 表示当前账号看不到，null 表示待核对。 */
   capacity?: number | 'unlimited' | null
   running?: number | null
   missing?: number | null
   free?: number | 'unlimited' | null
 }
 
-/** 「当前槽位」一行摘要。只写确实读到的数字，读不到就说待核对，不猜 0。 */
 export function StoreSlotsLine({
   product,
   summary,
@@ -384,7 +371,14 @@ const rules: Record<
         '立即释放，不占槽位。再启动时自动占座；没有空闲槽位时不能启动',
       ],
       ['cli-node 槽', '不占。系统不会自动切换，要在「槽位与激活详情」里勾选'],
-      ['Docker、KVM、集群节点', '共用同一份槽位，不分开买'],
+      [
+        'Docker、KVM、集群节点',
+        '在主控买一次即可，本机与所有集群节点自动共用同一份槽位，不要在节点上重复购买或兑换',
+      ],
+      [
+        '节点面板防误操作',
+        '如果当前机器是被别的主控管理的集群节点，请回到主控面板购买或兑换（刚接入、尚未建过容器的节点无法自动识别，请先确认自己打开的是主控面板）',
+      ],
       ['运行数超过槽位数', '只暂停超出的那几个，其余照常工作'],
     ],
     other:
@@ -404,7 +398,6 @@ const rules: Record<
 const guideSummary = '选方案付款 → 系统直充并激活 → 自动匹配在用的槽位'
 const deviceGuideSummary = '选方案付款 → 把额度应用到本机 → 自动匹配在用的槽位'
 
-/** 购买教程与计量说明，三个页面同一份。 */
 export function StoreGuide({
   product,
   device = false,
@@ -459,7 +452,6 @@ export function StoreGuide({
   )
 }
 
-/** 分段选择。用于购买方式、支付方式和画布工具条。 */
 export function StoreSegment<Value extends string | number>({
   label,
   value,
@@ -508,7 +500,6 @@ export function StoreSegment<Value extends string | number>({
   )
 }
 
-/** 订单区标题和空状态。列表本身由各页提供。 */
 export function StoreOrders({
   copy,
   empty,
@@ -556,10 +547,6 @@ export function ordersSummary(counts?: {
   )
 }
 
-/**
- * 折叠区的固定结构：槽位 → 教程 → 订单与高级工具。
- * orders_position=side 时订单移到账单下方，这里只剩高级工具。
- */
 export function StoreFolds({
   product,
   device = false,
@@ -655,7 +642,6 @@ export function StoreFolds({
   )
 }
 
-/** orders_position=side：订单收在账单下方。 */
 export function StoreSideOrders({
   open,
   onToggle,

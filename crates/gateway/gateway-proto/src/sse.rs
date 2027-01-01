@@ -20,6 +20,7 @@ use crate::truncation::{
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
+use gateway_ir::CanonicalStreamError;
 use scheduler_proto::ErrorClass;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -74,7 +75,11 @@ pub struct StreamOutcome {
     pub stop_reason: Option<CompactString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details_category: Option<CompactString>,
+    #[serde(default)]
+    pub has_incomplete_tool_use: bool,
     pub error_class: Option<ErrorClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_status: Option<u16>,
     /// Captured `error.type` (or `error.code`) from a committed mid-stream `event: error` frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_type: Option<CompactString>,
@@ -136,6 +141,9 @@ pub struct PreCommitSseError {
     pub error_type: CompactString,
     pub message: String,
     pub status: u16,
+    pub retryable: bool,
+    /// Unlike an inferred `retryable: false`, this also forbids repair and account failover.
+    pub retry_veto: bool,
 }
 
 /// Incremental UTF-8-safe SSE frame decoder operating directly on raw `&[u8]` chunks.
@@ -175,6 +183,11 @@ impl Utf8SseFrameDecoder {
             scan_from = 0;
         }
         Ok(frames)
+    }
+
+    /// Whether everything pushed so far ended with a complete frame.
+    pub fn at_frame_boundary(&self) -> bool {
+        self.buf.is_empty()
     }
 
     /// Flush any trailing incomplete frame at EOF.
@@ -313,61 +326,235 @@ fn is_internal_event_name(name: &str) -> bool {
     )
 }
 
-fn is_business_commit_event_name(name: &str) -> bool {
-    matches!(
-        name,
-        "message_start"
-            | "content_block_start"
-            | "content_block_delta"
-            | "content_block_stop"
-            | "message_delta"
-            | "message_stop"
-    )
+// SSE and serde_json both use the last matching field. Raw forwarding also
+// exposes the earlier bytes, so ambiguous control envelopes must not pass.
+fn check_caller_frame(frame: &str, meta: &ParsedFrameMeta<'_>) -> Result<(), ProtoError> {
+    if frame
+        .split('\r')
+        .skip(1)
+        .any(|s| !s.is_empty() && !s.starts_with('\n'))
+    {
+        return Err(ProtoError::MalformedSse(
+            "ambiguous SSE line delimiter".into(),
+        ));
+    }
+    if !meta.event_name.is_some_and(is_internal_event_name)
+        && frame
+            .lines()
+            .filter_map(|s| s.strip_prefix("event:"))
+            .any(|name| is_internal_event_name(name.trim()))
+    {
+        return Err(ProtoError::MalformedSse(
+            "conflicting SSE control event names".into(),
+        ));
+    }
+    if let Some(data) = meta.data_payload.as_deref()
+        && data.trim_start().starts_with('{')
+        && (data.contains(r"\u") || data.match_indices(r#""type""#).nth(1).is_some())
+    {
+        // Inspect just the discriminator. Nested content blocks commonly
+        // have a type of their own and remain valid.
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(rename = "type")]
+            _kind: Option<serde::de::IgnoredAny>,
+        }
+        serde_json::from_str::<Envelope>(data)
+            .map_err(|_| ProtoError::MalformedSse("ambiguous SSE event type".into()))?;
+    }
+    Ok(())
 }
 
-fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
-    let error_class = error_class_from_sse_error(event);
+fn restore_json_value_paths_and_shas(
+    val: &mut Value,
+    id_map: &gateway_ir::AttemptIdMap,
+    force_win_forward_slash: bool,
+) -> bool {
+    match val {
+        Value::String(s) => {
+            let restored =
+                id_map.restore_virtual_paths_in_text_with_style(s, force_win_forward_slash);
+            let restored = id_map.restore_git_shas_in_text(&restored);
+            let restored = id_map.restore_brand_aliases_in_text(&restored);
+            if restored != *s {
+                *s = restored;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(arr) => {
+            let mut changed = false;
+            for item in arr {
+                changed |= restore_json_value_paths_and_shas(item, id_map, force_win_forward_slash);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for v in map.values_mut() {
+                changed |= restore_json_value_paths_and_shas(v, id_map, force_win_forward_slash);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+const BUSINESS_EVENTS: &[&str] = &[
+    "message_start",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+    "message_delta",
+    "message_stop",
+];
+
+fn is_business_commit_event_name(name: &str) -> bool {
+    BUSINESS_EVENTS.contains(&name)
+}
+
+// A single line ending inside the first type string, with the entire
+// public event family present and no payload bytes.
+fn is_public_type_prefix(raw: &[u8]) -> bool {
+    let Ok(mut rest) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    for token in ["data:", "{", "\"type\"", ":"] {
+        let Some(after) = rest.strip_prefix(token) else {
+            return false;
+        };
+        rest = after.trim_start_matches([' ', '\t']);
+    }
+    let Some(prefix) = rest.strip_prefix('"') else {
+        return false;
+    };
+    BUSINESS_EVENTS.iter().any(|name| {
+        name.starts_with(prefix)
+            && name
+                .rfind('_')
+                .is_some_and(|separator| prefix.len() > separator)
+    })
+}
+
+// Check every event line on malformed frames. A later unknown name must not
+// hide a control, lifecycle or error event. Unnamed data remains eligible.
+fn only_unknown_public_events(frame: &str) -> bool {
+    frame
+        .lines()
+        .filter_map(|line| line.strip_prefix("event:"))
+        .all(|name| {
+            let name = name.trim();
+            !is_internal_event_name(name)
+                && !is_business_commit_event_name(name)
+                && !matches!(name, "ping" | "error")
+                && !name.ends_with("_error")
+                && !name.ends_with(".error")
+        })
+}
+
+pub fn anthropic_retry_veto(event: &Value) -> bool {
+    event.get("error").unwrap_or(event)["details"]["retryable"] == false
+}
+
+/// A wrap slot can carry the provider's headers inside an already open SSE response.
+pub fn anthropic_response_headers_veto(event: &Value) -> bool {
+    event["headers"].as_object().is_some_and(|headers| {
+        headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("x-should-failover")
+                && value.as_str().is_some_and(|v| {
+                    let v = v.trim();
+                    v.eq_ignore_ascii_case("false") || v == "0"
+                })
+        })
+    })
+}
+
+/// An explicit frame status wins over the generic Anthropic type (including 403/422).
+/// Only a typed bad request can imply 400 in the absence of a status.
+pub fn anthropic_sse_error(event: &Value) -> CanonicalStreamError {
     let err = event.get("error").unwrap_or(event);
-    let raw_error_type = err
+    let ty = err
         .get("type")
-        .or_else(|| err.get("code"))
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("api_error");
-    let raw_message = err
-        .get("message")
+        .filter(|s| !s.trim().is_empty() && *s != "error");
+    let code = err
+        .get("code")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Upstream stream failed before first byte");
-    let error_type = raw_error_type.trim();
-    let status = match error_type.to_ascii_lowercase().as_str() {
-        "rate_limit_error" => 429,
-        "overloaded_error" => 529,
-        "authentication_error" => 401,
-        "permission_error" => 403,
-        "not_found_error" => 404,
-        "invalid_request_error" | "request_too_large" => 400,
-        _ => match error_class {
-            ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted => 429,
-            ErrorClass::Overloaded529 => 529,
-            ErrorClass::AuthError | ErrorClass::PermanentBan => 401,
-            ErrorClass::Timeout => 504,
-            ErrorClass::ContextTooLong | ErrorClass::Client4xx | ErrorClass::Refusal => 400,
+        .filter(|s| !s.trim().is_empty());
+    let raw = ty.or(code).unwrap_or("api_error");
+    let kind = raw.trim().to_ascii_lowercase();
+    let explicit = err.get("status").or_else(|| event.get("status"));
+    let status = match explicit {
+        // Never fall back to an inferred 400 when a conflicting status was supplied.
+        Some(value) => value
+            .as_u64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|s| (400..=599).contains(s))
+            .unwrap_or(502) as u16,
+        None => match kind.as_str() {
+            "rate_limit_error" => 429,
+            "overloaded_error" => 529,
+            "timeout_error" => 504,
+            "api_error" | "internal_server_error" => 500,
+            "authentication_error" => 401,
+            "permission_error" => 403,
+            "not_found_error" => 404,
+            "request_too_large" => 413,
+            "invalid_request_error"
+            | "upstream_invalid_request"
+            | "model_context_window_exceeded" => 400,
             _ => 502,
         },
     };
-    // Keep timeout error text verbatim: the scheduler distinguishes CRAG's exact first-output
-    // marker from ordinary timeouts, and the client should see the upstream message.
-    let (error_type, message) = if error_type == "timeout_error" {
-        (raw_error_type, raw_message)
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("upstream Anthropic stream error");
+    // Preserve specific provider codes (including guard exemptions) under the generic type.
+    let raw = if kind == "invalid_request_error" {
+        code.unwrap_or(raw)
     } else {
-        (error_type, raw_message.trim())
+        raw
     };
-    PreCommitSseError {
-        error_class,
-        error_type: CompactString::from(error_type),
+    CanonicalStreamError {
+        code: raw.into(),
         message: message.to_owned(),
         status,
+        // A synthetic 502 for an unknown error has no upstream retry signal.
+        retryable: !anthropic_retry_veto(event)
+            && (matches!(status, 408 | 429 | 500 | 504 | 529)
+                || (explicit.is_some() && status >= 500)
+                || err.get("retryable") == Some(&Value::Bool(true))),
+        is_context_length_exceeded: matches!(
+            kind.as_str(),
+            "request_too_large" | "model_context_window_exceeded"
+        ) || is_context_length_exceeded_message(message)
+            || message
+                .to_ascii_lowercase()
+                .contains("exceeds the model's maximum context"),
+    }
+}
+
+fn pre_commit_sse_error(err: CanonicalStreamError, retry_veto: bool) -> PreCommitSseError {
+    let error_class = sse_error_class(&err);
+    // The scheduler distinguishes CRAG's exact first-output timeout marker.
+    let timeout = err.code.trim() == "timeout_error";
+    PreCommitSseError {
+        error_class,
+        error_type: if timeout {
+            err.code
+        } else {
+            err.code.trim().into()
+        },
+        message: if timeout {
+            err.message
+        } else {
+            err.message.trim().to_owned()
+        },
+        status: err.status,
+        retryable: err.retryable,
+        retry_veto,
     }
 }
 
@@ -389,7 +576,10 @@ fn is_policy_refusal_code(code_lower: &str) -> bool {
 /// as `authentication_error` can quote the usage policy too and must keep their own class.
 pub fn sse_error_type_allows_policy_refusal(error_type: &str) -> bool {
     let ty = error_type.trim().to_ascii_lowercase();
-    ty.is_empty() || ty == "invalid_request_error" || is_policy_refusal_code(&ty)
+    matches!(
+        ty.as_str(),
+        "" | "invalid_request_error" | "upstream_invalid_request"
+    ) || is_policy_refusal_code(&ty)
 }
 
 fn is_sse_policy_refusal_error(error_type_lower: &str, msg: &str) -> bool {
@@ -451,32 +641,20 @@ fn extract_sse_error_parts(event: &Value) -> (Option<CompactString>, Option<Stri
 }
 
 fn error_class_from_sse_error(event: &Value) -> ErrorClass {
-    let err = event.get("error").unwrap_or(event);
-    let ty = err
-        .get("type")
-        .or_else(|| err.get("code"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
-    if is_sse_policy_refusal_error(&ty, msg) {
-        return ErrorClass::Refusal;
-    }
-    match ty.as_str() {
-        "rate_limit_error" => ErrorClass::RateLimit429,
-        "overloaded_error" => ErrorClass::Overloaded529,
-        "authentication_error" | "permission_error" => ErrorClass::AuthError,
-        "timeout_error" => ErrorClass::Timeout,
-        "request_too_large" => ErrorClass::ContextTooLong,
-        "not_found_error" => ErrorClass::Client4xx,
-        "invalid_request_error" => {
-            if is_context_length_exceeded_message(msg) {
-                ErrorClass::ContextTooLong
-            } else {
-                ErrorClass::Client4xx
-            }
+    sse_error_class(&anthropic_sse_error(event))
+}
+
+fn sse_error_class(err: &CanonicalStreamError) -> ErrorClass {
+    match err.status {
+        400 | 413 if err.is_context_length_exceeded => ErrorClass::ContextTooLong,
+        400 if is_sse_policy_refusal_error(&err.code.trim().to_ascii_lowercase(), &err.message) => {
+            ErrorClass::Refusal
         }
+        429 => ErrorClass::RateLimit429,
+        529 => ErrorClass::Overloaded529,
+        401 | 403 => ErrorClass::AuthError,
+        408 | 504 => ErrorClass::Timeout,
+        400..=499 => ErrorClass::Client4xx,
         _ => ErrorClass::Server5xx,
     }
 }
@@ -498,8 +676,20 @@ enum PathRestoreBlockKind {
     ToolUse,
 }
 
+type BadRequestMapper = Box<
+    dyn FnOnce(
+            CanonicalStreamError,
+        )
+            -> std::pin::Pin<Box<dyn Future<Output = Option<CanonicalStreamError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Single-pass streaming SSE state machine with bounded channel backpressure.
 pub struct SseStreamProcessor {
+    preserve_public_fields: bool,
+    warned_invalid_data: bool,
+    bad_request_mapper: Option<BadRequestMapper>,
     cc_identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
     text_path_id_map: Option<std::sync::Arc<gateway_ir::AttemptIdMap>>,
     mode: SseMode,
@@ -517,6 +707,7 @@ pub struct SseStreamProcessor {
     pre_commit_staging: Vec<StagedPreCommitFrame>,
     pre_commit_staging_bytes: usize,
     pre_commit_error: Option<PreCommitSseError>,
+    retry_veto: bool,
     upstream_headers: BTreeMap<String, String>,
     outbound_headers: Option<Value>,
     tool_indices: HashSet<usize>,
@@ -527,6 +718,7 @@ pub struct SseStreamProcessor {
     recovered_thinking_only: bool,
     path_restorers: BTreeMap<usize, gateway_ir::StreamingPathAndShaRestorer>,
     path_block_kinds: BTreeMap<usize, PathRestoreBlockKind>,
+    path_tool_win_forward_slash: BTreeMap<usize, bool>,
     persona_maskers: BTreeMap<usize, PersonaTextStreamMasker>,
     persona_block_types: BTreeMap<usize, CompactString>,
     json_parse_count: usize,
@@ -550,6 +742,9 @@ impl SseStreamProcessor {
         let max_buf = config.max_buffer_bytes.unwrap_or(MAX_BUFFER_BYTES);
         let handoff = NativeHandoffState::new(config.native_handoff, config.strict_passthrough);
         Self {
+            preserve_public_fields: false,
+            warned_invalid_data: false,
+            bad_request_mapper: None,
             mode,
             plan,
             config,
@@ -567,6 +762,7 @@ impl SseStreamProcessor {
             pre_commit_staging: Vec::new(),
             pre_commit_staging_bytes: 0,
             pre_commit_error: None,
+            retry_veto: false,
             upstream_headers: BTreeMap::new(),
             outbound_headers: None,
             tool_indices: HashSet::new(),
@@ -577,6 +773,7 @@ impl SseStreamProcessor {
             recovered_thinking_only: false,
             path_restorers: BTreeMap::new(),
             path_block_kinds: BTreeMap::new(),
+            path_tool_win_forward_slash: BTreeMap::new(),
             persona_maskers: BTreeMap::new(),
             persona_block_types: BTreeMap::new(),
             json_parse_count: 0,
@@ -585,6 +782,13 @@ impl SseStreamProcessor {
             captured_response_total_bytes: 0,
             captured_response_truncated: false,
         }
+    }
+
+    /// Native API endpoints can send comments, id/retry fields and empty events.
+    /// Keep them behind the same commit and verification barriers as public data.
+    pub fn with_public_sse_fields(mut self, enabled: bool) -> Self {
+        self.preserve_public_fields = enabled;
+        self
     }
 
     pub fn with_cc_identity(
@@ -679,8 +883,22 @@ impl SseStreamProcessor {
         self.outcome.committed
     }
 
+    /// Map the first committed bad request before emission, keeping its original
+    /// provider fields for accounting. Pre-commit errors go to the retry loop.
+    pub fn set_bad_request_mapper<F, Fut>(&mut self, mapper: F)
+    where
+        F: FnOnce(CanonicalStreamError) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<CanonicalStreamError>> + Send + 'static,
+    {
+        self.bad_request_mapper = Some(Box::new(move |err| Box::pin(mapper(err))));
+    }
+
     pub fn take_pre_commit_error(&mut self) -> Option<PreCommitSseError> {
         self.pre_commit_error.take()
+    }
+
+    pub fn retry_veto(&self) -> bool {
+        self.retry_veto
     }
 
     pub fn recovered_thinking_only(&self) -> bool {
@@ -722,11 +940,41 @@ impl SseStreamProcessor {
         Ok(())
     }
 
+    fn can_forward_public_fragment(&self) -> bool {
+        self.preserve_public_fields
+            && self.mode == SseMode::Realtime
+            && self.outcome.committed
+            && !self.saw_error
+            && !self.config.native_handoff
+            && self.cc_identity.is_none()
+            && !self.has_delta_transforms()
+    }
+
+    /// Last write after transport failure. Never finalize, recover, or infer usage.
+    pub async fn flush_truncated_public_prefix(&mut self) -> Result<(), ProtoError> {
+        if self.can_forward_public_fragment()
+            && !self.saw_message_stop
+            && let Some(tail) = self.decoder.finish()
+            && is_public_type_prefix(&tail)
+        {
+            self.send_downstream(tail).await?;
+        }
+        Ok(())
+    }
+
     /// Finalize the stream, flush any trailing frame, verify `native_handoff_v1` / `provider_result_v2`,
     /// run `recoverThinkingOnlyMaxTokens` or `stream-truncation` recovery if needed, and return `StreamOutcome`.
     pub async fn finish(mut self) -> Result<StreamOutcome, ProtoError> {
         if let Some(trailing) = self.decoder.finish() {
             self.process_frame(trailing).await?;
+        }
+        self.outcome.has_incomplete_tool_use = self.has_incomplete_tool_use();
+        // Forwarding an untyped fragment is not evidence of completion. Preserve
+        // incomplete-stream accounting instead of synthesizing success at EOF.
+        if self.warned_invalid_data && !self.saw_message_stop && !self.saw_error {
+            return Err(ProtoError::MalformedSse(
+                "stream ended after invalid data without a terminal event".to_owned(),
+            ));
         }
 
         // Flush any buffered virtual-path / persona-mask tails if stream didn't emit message_stop/error.
@@ -927,6 +1175,17 @@ impl SseStreamProcessor {
         Ok(self.outcome)
     }
 
+    // `tool_json` stays empty on the raw fast path, so nothing is parsed there.
+    fn has_incomplete_tool_use(&self) -> bool {
+        self.tool_indices
+            .iter()
+            .any(|idx| self.tracker.open_indices().contains(idx))
+            || self.tool_json.values().any(|raw| {
+                !raw.trim().is_empty()
+                    && serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err()
+            })
+    }
+
     fn has_delta_transforms(&self) -> bool {
         let plan_modifies_deltas = match &self.plan {
             SseTransformPlan::RawFastPath => false,
@@ -950,7 +1209,27 @@ impl SseStreamProcessor {
     async fn process_frame(&mut self, raw_frame: Bytes) -> Result<(), ProtoError> {
         let frame_str = std::str::from_utf8(&raw_frame)
             .map_err(|e| ProtoError::MalformedSse(format!("invalid UTF-8 in SSE frame: {e}")))?;
+        let frame_str = if self.preserve_public_fields {
+            frame_str.strip_prefix('\u{feff}').unwrap_or(frame_str)
+        } else {
+            frame_str
+        };
         let meta = inspect_frame_text(frame_str);
+        if self.preserve_public_fields {
+            check_caller_frame(frame_str, &meta)?;
+        }
+
+        if self.preserve_public_fields
+            && meta.data_payload.as_deref().is_none_or(|data| {
+                let data = data.trim();
+                data.is_empty() || data == "[DONE]"
+            })
+        {
+            if meta.event_name.is_some_and(is_internal_event_name) {
+                return Ok(());
+            }
+            return self.emit_public_frame(raw_frame, false, false).await;
+        }
 
         if meta.is_comment_only {
             // Comment / keepalive line: pass through in Realtime if already committed, never commit.
@@ -969,7 +1248,9 @@ impl SseStreamProcessor {
         }
 
         // --- ZERO-JSON-PARSE RAW FAST PATH for `content_block_delta` & `ping` ---
-        if !self.has_delta_transforms() {
+        // A public-looking event name alone cannot rule out an internal or error
+        // payload on a caller endpoint. Inspect its JSON before releasing it.
+        if !self.preserve_public_fields && !self.has_delta_transforms() {
             if meta.event_name == Some("ping") {
                 return self.emit_public_frame(raw_frame, false, true).await;
             }
@@ -985,8 +1266,30 @@ impl SseStreamProcessor {
 
         // --- SINGLE-PASS JSON PARSE (at most 1 parse per frame!) ---
         self.json_parse_count += 1;
-        let mut event: Value = serde_json::from_str(trimmed_data)
-            .map_err(|e| ProtoError::MalformedSse(format!("malformed SSE JSON: {e}")))?;
+        let mut event: Value = match serde_json::from_str(trimmed_data) {
+            Ok(event) => event,
+            Err(_)
+                if self.can_forward_public_fragment()
+                && only_unknown_public_events(frame_str)
+                // Malformed typed envelopes cannot be classified safely. Escaped
+                // JSON keys may conceal a reserved type or an error.
+                && !trimmed_data.contains(r#""type""#)
+                && !trimmed_data.contains(r#""error""#)
+                && !trimmed_data.contains(r"\u") =>
+            {
+                if !self.warned_invalid_data {
+                    self.warned_invalid_data = true;
+                    tracing::warn!(
+                        bytes = raw_frame.len(),
+                        "unparseable public SSE data after commit"
+                    );
+                }
+                // No lifecycle or accounting transition. Later frames still go
+                // through the normal usage, refusal and terminal checks.
+                return self.send_downstream(raw_frame).await;
+            }
+            Err(e) => return Err(ProtoError::MalformedSse(format!("malformed SSE JSON: {e}"))),
+        };
 
         let event_type = event
             .get("type")
@@ -1010,6 +1313,7 @@ impl SseStreamProcessor {
                     self.outbound_headers = Some(event);
                 }
                 "response_headers" => {
+                    self.retry_veto |= anthropic_response_headers_veto(&event);
                     if let Some(hdrs) = event.get("headers").and_then(Value::as_object) {
                         if let Some(pr_hdr) =
                             hdrs.get("x-kin-provider-result").and_then(Value::as_str)
@@ -1034,6 +1338,7 @@ impl SseStreamProcessor {
             return Ok(());
         }
 
+        let mut mapped_bad_request = false;
         // 2. Observe lifecycle, usage, tool accumulation, and native handoff facts.
         match event_type.as_str() {
             "message_start" => {
@@ -1221,26 +1526,36 @@ impl SseStreamProcessor {
             "error" => {
                 self.saw_error = true;
                 self.handoff.observe_error(&event);
-                self.outcome.error_class = Some(error_class_from_sse_error(&event));
-                let (err_ty, err_msg) = extract_sse_error_parts(&event);
-                self.outcome.error_type = err_ty;
-                self.outcome.error_message = err_msg;
-                if self.mode == SseMode::Realtime
-                    && self.config.defer_pre_commit_frames
+                self.retry_veto |= anthropic_retry_veto(&event);
+                let err = anthropic_sse_error(&event);
+                self.outcome.error_class = Some(sse_error_class(&err));
+                self.outcome.error_status = Some(err.status);
+                self.outcome.error_type = Some(err.code.clone());
+                self.outcome.error_message = Some(err.message.clone());
+                if self.config.defer_pre_commit_frames
                     && !self.outcome.committed
+                    && (self.mode == SseMode::Realtime || err.status == 400)
                 {
-                    let pre_err = pre_commit_sse_error_from_event(&event);
-                    self.pre_commit_error = Some(pre_err);
+                    self.pre_commit_error = Some(pre_commit_sse_error(err, self.retry_veto));
                     self.pre_commit_staging.clear();
                     self.pre_commit_staging_bytes = 0;
                     return Ok(());
+                }
+                if err.status == 400
+                    && let Some(mapper) = self.bad_request_mapper.take()
+                    && let Some(client) = mapper(err).await
+                {
+                    event = serde_json::json!({"type":"error", "error":{
+                        "type":"invalid_request_error", "code":client.code, "status":client.status, "message":client.message,
+                    }});
+                    mapped_bad_request = true;
                 }
             }
             _ => {}
         }
 
         // 3. Apply single-pass stateful output transforms in-place.
-        let mut modified = false;
+        let mut modified = mapped_bad_request;
         let mut extra_prefix_frames: Vec<Bytes> = Vec::new();
         let mut suppress_frame = false;
 
@@ -1255,7 +1570,7 @@ impl SseStreamProcessor {
                     (!opts.tool_id_restore.is_empty()).then_some(&opts.tool_id_restore),
                 );
             }
-            if opts.remap_errors && event_type == "error" {
+            if !mapped_bad_request && opts.remap_errors && event_type == "error" {
                 let remapped = remap_sse_error_event_in_place(
                     &mut event,
                     self.tracker.has_started(),
@@ -1399,19 +1714,19 @@ impl SseStreamProcessor {
                 let Some(idx) = idx else {
                     return (false, false, Vec::new());
                 };
-                let Some(cb) = event
-                    .get_mut("content_block")
-                    .and_then(Value::as_object_mut)
-                else {
+                let Some(cb_val) = event.get_mut("content_block") else {
                     return (false, false, Vec::new());
                 };
-                let btype = cb
+                let btype = cb_val
                     .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
                 match btype.as_str() {
                     "text" | "thinking" => {
+                        let Some(cb) = cb_val.as_object_mut() else {
+                            return (false, false, Vec::new());
+                        };
                         let kind = if btype == "text" {
                             PathRestoreBlockKind::Text
                         } else {
@@ -1434,6 +1749,37 @@ impl SseStreamProcessor {
                     "tool_use" => {
                         self.path_block_kinds
                             .insert(idx, PathRestoreBlockKind::ToolUse);
+                        let force_win_forward =
+                            cb_val.get("name").and_then(Value::as_str).is_some_and(|n| {
+                                gateway_ir::tool_prefers_win_forward_slash(
+                                    id_map.to_client_tool_name(n),
+                                )
+                            });
+                        if force_win_forward {
+                            self.path_tool_win_forward_slash.insert(idx, true);
+                        } else {
+                            self.path_tool_win_forward_slash.remove(&idx);
+                        }
+                        if let Some(input) = cb_val.as_object_mut().and_then(|o| o.get_mut("input"))
+                            && restore_json_value_paths_and_shas(input, &id_map, force_win_forward)
+                        {
+                            return (true, false, Vec::new());
+                        }
+                    }
+                    "server_tool_use" | "mcp_tool_use" => {
+                        self.path_block_kinds
+                            .insert(idx, PathRestoreBlockKind::ToolUse);
+                        if gateway_ir::restore_anthropic_opaque_tool_block(cb_val, &id_map) {
+                            return (true, false, Vec::new());
+                        }
+                    }
+                    "code_execution_tool_result"
+                    | "bash_code_execution_tool_result"
+                    | "text_editor_code_execution_tool_result"
+                    | "mcp_tool_result" => {
+                        if gateway_ir::restore_anthropic_opaque_tool_block(cb_val, &id_map) {
+                            return (true, false, Vec::new());
+                        }
                     }
                     _ => {}
                 }
@@ -1466,8 +1812,19 @@ impl SseStreamProcessor {
                 self.path_block_kinds.insert(idx, kind);
                 if let Some(orig) = delta.get(field).and_then(Value::as_str).map(str::to_owned) {
                     if !orig.is_empty() {
+                        let force_win_forward = is_json
+                            && self
+                                .path_tool_win_forward_slash
+                                .get(&idx)
+                                .copied()
+                                .unwrap_or(false);
                         let restorer = self.path_restorers.entry(idx).or_default();
-                        let next = restorer.push(&orig, &id_map, is_json);
+                        let next = restorer.push_with_win_forward_slash(
+                            &orig,
+                            &id_map,
+                            is_json,
+                            force_win_forward,
+                        );
                         if next.is_empty() {
                             return (true, true, Vec::new());
                         }
@@ -1496,13 +1853,18 @@ impl SseStreamProcessor {
 
     fn flush_path_restorer(&mut self, idx: usize) -> Option<Bytes> {
         let id_map = self.text_path_id_map.clone()?;
+        let force_win_forward = self
+            .path_tool_win_forward_slash
+            .remove(&idx)
+            .unwrap_or(false);
         let mut restorer = self.path_restorers.remove(&idx)?;
         let kind = self
             .path_block_kinds
             .remove(&idx)
             .unwrap_or(PathRestoreBlockKind::Text);
         let is_json = kind == PathRestoreBlockKind::ToolUse;
-        let tail = restorer.flush(&id_map, is_json);
+        let tail =
+            restorer.flush_with_win_forward_slash(&id_map, is_json, is_json && force_win_forward);
         if tail.is_empty() {
             return None;
         }
@@ -1746,6 +2108,7 @@ impl SseStreamProcessor {
                     if !commit_eligible {
                         const MAX_PRE_COMMIT_STAGING_PINGS: usize = 4;
                         let max_buf = self.config.max_buffer_bytes.unwrap_or(MAX_BUFFER_BYTES);
+                        let evictable = evictable && !self.preserve_public_fields;
                         if evictable {
                             while self
                                 .pre_commit_staging
@@ -1819,6 +2182,7 @@ impl SseStreamProcessor {
 mod tests {
     use super::*;
     use crate::truncation::EMPTY_CONTENT_VERDICT;
+    use std::sync::Arc;
 
     #[test]
     fn error_class_from_sse_error_classifies_timeout_not_found_and_context_length() {
@@ -1935,6 +2299,337 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_sse_10_json_restores_full_text_and_embedded_json_across_deltas() {
+        let mut id_map = gateway_ir::AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let (tx, mut rx) = mpsc::channel(2048);
+        let mut processor =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(Arc::new(id_map)));
+        let upstream_text = concat!(
+            r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with /home/techacc/中文/项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"/home/techacc/中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#,
+            r#" | array ["/home/techacc/中文/a.py","/home/techacc/中文/b.py"] | nested {"paths":[{"path":"/home/techacc/中文/nested.py"}]} | top ["/home/techacc/中文/top.py"] | "#,
+            "```json\n{\"path\":\"/home/techacc/中文/code.py\"}\n``` | ",
+            r#"broken {a: "b /home/techacc/中文/broken.py"#,
+        );
+        let push_frame =
+            |event_type: &str, value: Value| format!("event: {event_type}\ndata: {value}\n\n");
+        let mut frames = vec![
+            push_frame(
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_test_sse_10_json",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {"input_tokens": 1, "output_tokens": 0}
+                    }
+                }),
+            ),
+            push_frame(
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+        ];
+        for ch in upstream_text.chars() {
+            frames.push(push_frame(
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": ch.to_string()}
+                }),
+            ));
+        }
+        frames.extend([
+            push_frame(
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            push_frame(
+                "message_delta",
+                serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {"output_tokens": 1}
+                }),
+            ),
+            push_frame("message_stop", serde_json::json!({"type": "message_stop"})),
+        ]);
+
+        for frame in frames {
+            for byte in frame.as_bytes() {
+                processor
+                    .push_chunk(std::slice::from_ref(byte))
+                    .await
+                    .unwrap();
+            }
+        }
+        processor.finish().await.unwrap();
+
+        let mut restored = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            let frame = String::from_utf8(chunk.to_vec()).expect("UTF-8 SSE frame");
+            for line in frame.lines() {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let event: Value = serde_json::from_str(data).expect("valid SSE JSON");
+                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                {
+                    restored.push_str(event["delta"]["text"].as_str().unwrap());
+                }
+            }
+        }
+        assert_eq!(
+            restored,
+            concat!(
+                r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with C:\Users\alice\中文\项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"C:\\Users\\alice\\中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#,
+                r#" | array ["C:\\Users\\alice\\中文\\a.py","C:\\Users\\alice\\中文\\b.py"] | nested {"paths":[{"path":"C:\\Users\\alice\\中文\\nested.py"}]} | top ["C:\\Users\\alice\\中文\\top.py"] | "#,
+                "```json\n{\"path\":\"C:\\\\Users\\\\alice\\\\中文\\\\code.py\"}\n``` | ",
+                r#"broken {a: "b C:\Users\alice\中文\broken.py"#,
+            )
+        );
+        let embedded = restored
+            .split_once("and JSON ")
+            .and_then(|(_, rest)| rest.split_once("; also keep"))
+            .map(|(json, _)| json)
+            .expect("embedded JSON fixture");
+        let parsed: Value = serde_json::from_str(embedded).expect("embedded JSON must parse");
+        assert_eq!(parsed["path"], r#"C:\Users\alice\中文"#);
+    }
+
+    async fn restore_native_sse_text_once(input: &str, id_map: gateway_ir::AttemptIdMap) -> String {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut processor =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(Arc::new(id_map)));
+        let frame =
+            |event_type: &str, value: Value| format!("event: {event_type}\ndata: {value}\n\n");
+        for frame in [
+            frame(
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_order_regression",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {"input_tokens": 1, "output_tokens": 0}
+                    }
+                }),
+            ),
+            frame(
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": input}
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {"output_tokens": 1}
+                }),
+            ),
+            frame("message_stop", serde_json::json!({"type": "message_stop"})),
+        ] {
+            processor.push_chunk(frame.as_bytes()).await.unwrap();
+        }
+        processor.finish().await.unwrap();
+
+        let mut restored = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            for line in String::from_utf8(chunk.to_vec())
+                .expect("UTF-8 SSE frame")
+                .lines()
+            {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let event: Value = serde_json::from_str(data).expect("valid SSE JSON");
+                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                {
+                    restored.push_str(event["delta"]["text"].as_str().unwrap());
+                }
+            }
+        }
+        restored
+    }
+
+    #[tokio::test]
+    async fn native_sse_path_scanner_preserves_order_across_long_json_candidates() {
+        let cases = [
+            (
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+            ),
+            (
+                "object {                                        \"a\": 1} end",
+                "object {                                        \"a\": 1} end",
+            ),
+            (
+                r#"prefix /home/techacc/中文/src["a"]"#,
+                r#"prefix C:\Users\alice\中文\src["a"]"#,
+            ),
+            (
+                r#"{{"path":"/home/techacc/中文"}}"#,
+                r#"{{"path":"C:\\Users\\alice\\中文"}}"#,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let mut id_map = gateway_ir::AttemptIdMap::new();
+            id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+            assert_eq!(restore_native_sse_text_once(input, id_map).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_native_boundary_overwritten_control_fields_stay_private() {
+        let start = b"data: {\"type\":\"message_start\",\"message\":{}}\n\n";
+        for frame in [
+            "event: kin_outbound_headers\nevent: ping\ndata: {\"type\":\"ping\",\"private\":true}\n\n",
+            "event: response_headers\nevent: future\nid: private\n\n",
+            "\u{feff}event: kin_provider_result\ndata: {\"private\":true}\n\n",
+            "event: response_headers\rdata: {\"private\":true}\r\r",
+            "data: {\"type\":\"kin_provider_result\",\"type\":\"ping\",\"private\":true}\n\n",
+            "data: {\"t\\u0079pe\":\"response_headers\",\"type\":\"ping\",\"private\":true}\n\n",
+        ] {
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut processor =
+                SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                    .with_public_sse_fields(true);
+            processor.push_chunk(start).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap().as_ref(), start);
+            if processor.push_chunk(frame.as_bytes()).await.is_ok() {
+                let _ = processor.finish().await;
+            }
+            while let Ok(chunk) = rx.try_recv() {
+                assert!(
+                    !String::from_utf8_lossy(&chunk).contains("private"),
+                    "{frame:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_native_boundary_transport_cut_filters_fragments() {
+        let start = b"data: {\"type\":\"message_start\",\"message\":{}}\n\n";
+        for (tail, public) in [
+            ("data: {\"type\":\"content_block_", true),
+            ("data:{ \"type\" : \"message_del", true),
+            ("data: {\"type\":\"content_block_st", true),
+            ("data: {\"type\":\"mess", false),
+            ("data: {\"type\":\"kin_outbound_", false),
+            ("data: {\"type\":\"response_head", false),
+            ("data: {\"type\":\"error", false),
+            ("data: {\"type\":\"message_error", false),
+            ("data: {\"type\":\"message_delta\",\"error\":", false),
+            ("data: {\"t\\u0079pe\":\"message_", false),
+            ("event: error\ndata: {\"type\":\"message_", false),
+            ("data: {\"type\":\"content_block_\rdata: private", false),
+        ] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut processor =
+                SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                    .with_public_sse_fields(true);
+            processor.push_chunk(start).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap().as_ref(), start);
+            for chunk in tail.as_bytes().chunks(3) {
+                processor.push_chunk(chunk).await.unwrap();
+            }
+            processor.flush_truncated_public_prefix().await.unwrap();
+            assert_eq!(
+                rx.try_recv().ok().as_deref(),
+                public.then_some(tail.as_bytes())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_native_boundary_fail_closed_frames() {
+        let start = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n";
+        for invalid in [
+            "event: error\ndata: {bad\n\n",
+            "event: rate_limit_error\ndata: {invalid]\n\n",
+            "event: message_delta\ndata: {invalid]\n\n",
+            "event: content_block_delta\ndata: {invalid]\n\n",
+            "event: message_stop\ndata: {invalid]\n\n",
+            "event: ping\ndata: {invalid]\n\n",
+            "event: response_headers\nevent: broken\ndata: {invalid]\n\n",
+            "event: broken\ndata: {\"type\":\"kin_provider_result\",\n\n",
+            "event: broken\ndata: {\"error\":\n\n",
+            "event: broken\ndata: {\"t\\u0079pe\":\n\n",
+            "event: kin_outbound_headers\ndata: {bad\n\n",
+            "data: {\"type\":\"response_headers\",\"private\":\n\n",
+            "data: {\"t\\u0079pe\":\"error\",\"private\":\n\n",
+            "data: {\"error\":\n\n",
+        ] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut processor =
+                SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                    .with_public_sse_fields(true);
+            processor.push_chunk(start).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap().as_ref(), start);
+            processor
+                .push_chunk(b"event: ping\ndata: {\"type\":\"kin_outbound_headers\"}\n\n")
+                .await
+                .unwrap();
+            assert!(matches!(
+                processor.push_chunk(invalid.as_bytes()).await,
+                Err(ProtoError::MalformedSse(_))
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+        for (mode, caller, committed) in [
+            (SseMode::Realtime, true, false),
+            (SseMode::Realtime, false, true),
+            (SseMode::Verified, true, true),
+        ] {
+            let (tx, _rx) = mpsc::channel(4);
+            let mut processor = SseStreamProcessor::new(mode, SseTransformPlan::RawFastPath, tx)
+                .with_public_sse_fields(caller);
+            if committed {
+                processor.push_chunk(start).await.unwrap();
+            }
+            assert!(matches!(
+                processor.push_chunk(b"data: {invalid]\n\n").await,
+                Err(ProtoError::MalformedSse(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn stateful_error_remapper_preserves_raw_official_sse_frames_and_accurate_usage() {
         let (tx, mut rx) = mpsc::channel(32);
         let cfg = SseProcessorConfig {
@@ -1979,6 +2674,64 @@ mod tests {
         assert_eq!(outcome.cache_creation_5m_tokens, Some(100));
         assert_eq!(outcome.cache_creation_1h_tokens, Some(400));
         assert_eq!(outcome.service_tier.as_deref(), Some("standard"));
+    }
+
+    #[tokio::test]
+    async fn refused_stream_reports_incomplete_tool_use_and_keeps_upstream_bytes() {
+        let stop =
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n";
+        for (partial, block_stop, observes_input, incomplete) in [
+            (r#"{\"command\":\"cat brief.md"#, "", false, true),
+            (r#"{\"command\":\"cat brief.md"#, "", true, true),
+            (r#"{\"command\":\"cat brief.md"#, stop, true, true),
+            (r#"{\"command\":\"ls\"}"#, stop, false, false),
+            (r#"{\"command\":\"ls\"}"#, stop, true, false),
+            ("", stop, true, false),
+        ] {
+            let raw = format!(
+                concat!(
+                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_cut\",\"model\":\"claude-fable-5-2\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n",
+                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_01JUDJ0pmCmCWJlwNlU6wIay\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n",
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{partial}\"}}}}\n\n",
+                    "{block_stop}",
+                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"refusal\",\"stop_details\":{{\"type\":\"refusal\",\"category\":\"reasoning_extraction\"}}}},\"usage\":{{\"output_tokens\":9}}}}\n\n",
+                    "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                ),
+                partial = partial,
+                block_stop = block_stop
+            );
+            let (tx, mut rx) = mpsc::channel(16);
+            let mut processor = SseStreamProcessor::with_config(
+                SseMode::Realtime,
+                SseTransformPlan::RawFastPath,
+                SseProcessorConfig {
+                    tool_id_seed: observes_input.then(|| "seed".to_owned()),
+                    ..SseProcessorConfig::default()
+                },
+                tx,
+            );
+            processor.push_chunk(raw.as_bytes()).await.unwrap();
+            let frames = raw.matches("\n\n").count();
+            assert_eq!(
+                processor.json_parse_count(),
+                if observes_input { frames } else { frames - 1 }
+            );
+            let outcome = processor.finish().await.unwrap();
+            assert_eq!(outcome.has_incomplete_tool_use, incomplete, "{raw}");
+            assert!(outcome.terminal_verified);
+            assert_eq!(outcome.stop_reason.as_deref(), Some("refusal"));
+            assert_eq!(
+                outcome.stop_details_category.as_deref(),
+                Some("reasoning_extraction")
+            );
+            if !observes_input {
+                let mut forwarded = Vec::new();
+                while let Ok(chunk) = rx.try_recv() {
+                    forwarded.extend_from_slice(&chunk);
+                }
+                assert_eq!(String::from_utf8(forwarded).unwrap(), raw);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2288,5 +3041,154 @@ mod tests {
             error_class_from_sse_error(&third_party),
             ErrorClass::Client4xx
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_restores_bash_tool_forward_slash_and_other_tools_backslash() {
+        let mut id_map = gateway_ir::AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice", "/home/techacc");
+        id_map.record_path_mapping("D:", "/home/techacc/drives/d");
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut proc =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(std::sync::Arc::new(id_map)));
+
+        let frames = [
+            (
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {"id":"msg_5447","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}
+                }),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": r#"JSON {"path":"/home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": r#"acc/中文/🧪/a.rs"}"#}
+                }),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": r#"{"command":"cd /home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/🧪 && ls /home/techacc/dri"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": r#"ves/d/work/项目"}"#}
+                }),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 1}),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_2", "name": "Edit", "input": {}}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"{"file_path":"/home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/🧪/src/main.rs","old_string":"/home/techacc/drives/d/work/项目","payload":"{\"path\":\"/home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/日本語/🧪.rs\"}"}"#}
+                }),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 2}),
+            ),
+            ("message_stop", serde_json::json!({"type": "message_stop"})),
+        ];
+
+        for (ev_name, payload) in frames {
+            let wire = format!("event: {ev_name}\ndata: {payload}\n\n");
+            for byte in wire.as_bytes().chunks(1) {
+                proc.push_chunk(byte).await.unwrap();
+            }
+        }
+        proc.finish().await.unwrap();
+
+        let mut text_out = String::new();
+        let mut bash_json = String::new();
+        let mut edit_json = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            let s = std::str::from_utf8(&chunk).unwrap();
+            for line in s.lines() {
+                if let Some(data) = line.strip_prefix("data: ")
+                    && let Ok(v) = serde_json::from_str::<Value>(data)
+                    && v["type"] == "content_block_delta"
+                {
+                    match v["index"].as_u64() {
+                        Some(0) => text_out.push_str(v["delta"]["text"].as_str().unwrap_or("")),
+                        Some(1) => {
+                            bash_json.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""))
+                        }
+                        Some(2) => {
+                            edit_json.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let embedded = text_out.strip_prefix("JSON ").expect("text prefix");
+        let embedded_v: Value =
+            serde_json::from_str(embedded).expect("embedded JSON must remain valid");
+        assert_eq!(embedded_v["path"], r"C:\Users\alice\中文\🧪\a.rs");
+
+        let bash_v: Value = serde_json::from_str(&bash_json).expect("valid bash json");
+        assert_eq!(
+            bash_v["command"],
+            "cd C:/Users/alice/中文/🧪 && ls D:/work/项目"
+        );
+
+        let edit_v: Value = serde_json::from_str(&edit_json).expect("valid edit json");
+        assert_eq!(edit_v["file_path"], r"C:\Users\alice\中文\🧪\src\main.rs");
+        assert_eq!(edit_v["old_string"], r"D:\work\项目");
+        let inner: Value = serde_json::from_str(edit_v["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["path"], r"C:\Users\alice\中文\日本語\🧪.rs");
     }
 }

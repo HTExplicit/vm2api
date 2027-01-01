@@ -1,14 +1,3 @@
-//! P10 live panel ports (quota, scheduler snapshot & real Codex seats, pool live, dashboard facts,
-//! live slot list inputs, usage probe, and OAuth worker), ported from `vm2d/src/wire/p10live.rs`
-//! onto `kin-gateway`'s shared `SchedulerEngine`, `HostPlane`, `SlotPlane`, and `HostMemoryPressure`.
-//!
-//! Key adaptations for `vm2api`:
-//! - [`seat_snapshot`] and [`pool_scheduler_snapshot`] populate BOTH `seats` (`claude_vm`) AND
-//!   real `codex_seats` (`codex_vm`) from the live scheduler snapshot (never hardcoded `{}`);
-//! - [`ProcessAccountQuota`] sums Claude + Codex inflight counts from `SchedulerEngine`;
-//! - [`ProcessDashboardFacts`] reports real `HostMemoryPressure` state in `host_stats()`;
-//! - Zero `vm2-dataplane` imports and zero `#[cfg(test)]` blocks.
-
 use async_trait::async_trait;
 use scheduler_core::SchedulerEngine;
 use serde_json::{Map, Value, json};
@@ -62,10 +51,6 @@ fn slot_record(vm_store: &vm2_slot::vm_file::VmStore, id: &str) -> Option<Value>
     })
 }
 
-// ------------------------------------------------------------------------------ boot routing
-
-/// Normalize boot-time routing document defaults (`official_cc`, `health_probe`, `usage_probe`,
-/// `warmup`, `crag_zombie_guard`, `dead_slot_reap`, `notify`, `tiers`, `concurrency`, `quota`).
 pub fn apply_boot_routing_defaults(doc: &mut Value) {
     use vm2_panel::routing::config as rc;
     let Value::Object(root) = doc else {
@@ -127,9 +112,6 @@ pub fn apply_boot_routing_defaults(doc: &mut Value) {
     root.insert("quota".into(), Value::Object(quota));
 }
 
-// ------------------------------------------------------------------------------ account quota
-
-/// `accountQuota` as the P10 routes read it.
 pub struct ProcessAccountQuota {
     pub rt: Arc<P6Runtime>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
@@ -395,8 +377,6 @@ impl vm2_panel::p10::AccountQuota for ProcessAccountQuota {
     }
 }
 
-// ------------------------------------------------------------------------------ scheduler view
-
 const VIRTUAL_POOL_IDS: [&str; 5] = [
     "__virtual_claude__",
     "__virtual_codex__",
@@ -540,15 +520,11 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     let mut s = Map::new();
     s.insert("seats_used".into(), n(used));
     s.insert("seats_max".into(), n(live_max));
-    // The seat stream also backs the VM view when the full live node is absent.
     if let Some(slots) = node.get("kernel_ready_slots") {
         s.insert("kernel_ready_slots".into(), slots.clone());
         s.insert("kernel_busy".into(), node["kernel_busy"].clone());
     }
-    // Prefer the node's own session-gate waiter count (scheduler live snapshot); fall
-    // back to the pool-level projection for engines that do not export it yet. The
-    // projection smears the pool queue onto every member, which read as ten idle nodes
-    // all "排队 10" while one sticky node carried the queue.
+    // Prefer per-node session_queue_depth; pool-level projection smears one sticky queue across idle nodes.
     let node_queue = nn(node.get("session_queue_depth")).map(|v| num0(Some(v)));
     s.insert(
         "queue_depth".into(),
@@ -566,6 +542,8 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
         s.insert("rpm".into(), json!(rpm));
     }
     for field in [
+        "openai_degraded",
+        "quota_reset_7d_at_ms",
         "online_sessions",
         "held_sessions",
         "effective_max_concurrency",
@@ -706,8 +684,6 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
     Value::Object(s)
 }
 
-/// `poolScheduler.seatSnapshot(liveSnap)` for Claude (`claude_vm`), Codex (`codex_vm`), and
-/// Gemini (`gemini_env`) nodes from the live scheduler engine snapshot.
 pub fn seat_snapshot(snap: Option<&Value>, queue_max_cfg: f64) -> Map<String, Value> {
     let mut seats = Map::new();
     let mut codex_seats = Map::new();
@@ -862,7 +838,6 @@ pub fn seat_snapshot(snap: Option<&Value>, queue_max_cfg: f64) -> Map<String, Va
     out
 }
 
-/// `poolScheduler.snapshot(liveSnap)` including live `codex_seats`.
 pub fn pool_scheduler_snapshot(live: Option<&Value>, routing: &Value) -> Value {
     let (strategy, fable, queue_max) = pool_config(routing);
     let seat = seat_snapshot(live, queue_max);
@@ -897,7 +872,6 @@ pub fn pool_scheduler_snapshot(live: Option<&Value>, routing: &Value) -> Value {
     })
 }
 
-/// The engine's live snapshot as the panel client reads it.
 pub fn live_snapshot(engine: &Arc<SchedulerEngine>) -> Option<Value> {
     serde_json::to_value(engine.live_snapshot())
         .ok()
@@ -906,7 +880,6 @@ pub fn live_snapshot(engine: &Arc<SchedulerEngine>) -> Option<Value> {
         })
 }
 
-/// `stickyStats({ includeSessions: true, routingConfig })` over the shared `SchedulerEngine`.
 pub fn sticky_stats(engine: &Arc<SchedulerEngine>, routing: &Value) -> Value {
     let q = scheduler_proto::ipc::StickyQuery {
         limit: Some(1000),
@@ -981,7 +954,6 @@ pub fn sticky_stats(engine: &Arc<SchedulerEngine>, routing: &Value) -> Value {
     })
 }
 
-/// `ctx.poolScheduler` / `ctx.runtimeRepo` for `/admin/routing` and the dashboard.
 pub struct ProcessSchedulerView {
     pub engine: Arc<SchedulerEngine>,
     pub store: vm2_store::Store,
@@ -1007,12 +979,8 @@ impl vm2_panel::p10::SchedulerView for ProcessSchedulerView {
     }
 }
 
-// ------------------------------------------------------------------------------ pool live
-
-/// How long the pools build waits for the Gemini host's environment list.
 const GEMINI_LIST_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
 
-/// The pool views' live context (`assembleLiveContext`).
 pub struct ProcessPoolLive {
     pub engine: Arc<SchedulerEngine>,
     pub store: vm2_store::Store,
@@ -1064,9 +1032,7 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
             }
         }
         let host = self.gemini_host.clone();
-        // Node reads the in-memory scheduler list here; the host round-trip is bounded so a busy
-        // Gemini host cannot hold the pools build (and its blocking thread) past the wait. On a
-        // timeout the previous list is kept, however old.
+        // Bound the Gemini host RPC so a busy host cannot stall pool builds; keep the cached list on timeout.
         let fetched = match tokio::runtime::Handle::try_current() {
             Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| {
@@ -1110,9 +1076,6 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
     }
 }
 
-// ------------------------------------------------------------------------------ dashboard facts
-
-/// Host / gateway / proxy facts of `/api/panel/dashboard`, and its per-slot view.
 pub struct ProcessDashboardFacts {
     pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
     pub slots: Arc<dyn vm2_panel::services::SlotDirectory>,
@@ -1122,7 +1085,6 @@ pub struct ProcessDashboardFacts {
     pub host_memory: Option<Arc<HostMemoryPressure>>,
 }
 
-/// Live inputs prefetched for `/api/panel/vms`, `/api/panel/vms/:id`, and `/api/panel/dashboard`.
 pub struct LiveListInputs {
     pub accounts: Arc<dyn vm2_panel::p10::AccountQuota>,
     pub engine: Arc<SchedulerEngine>,
@@ -1152,8 +1114,6 @@ pub async fn live_credentials(
             .await
             .ok()
             .flatten();
-            // A stopped slot has no kernel UDS to probe, but still keeps the local credential
-            // file fallback so the panel shows its latest expiry.
             let stopped = vm
                 .get("status")
                 .and_then(Value::as_str)
@@ -1261,8 +1221,6 @@ impl LiveListInputs {
         live_cache_ms: f64,
     ) {
         let routing = i.routing.clone();
-        // Every read below is independent of the others: run them at once instead of one after
-        // another (the list used to pay the sum of seven round trips on every miss).
         let timed = |t: std::time::Instant| t.elapsed().as_millis() as u64;
         let accounts = async {
             let t = std::time::Instant::now();
@@ -1469,11 +1427,7 @@ impl LiveListInputs {
 }
 
 impl ProcessDashboardFacts {
-    /// The pool rows + config for the views: one bounded read of `ProxyService.ctl` (the prober
-    /// and exit writes hold it across their PostgreSQL save), the previous copy when it stays busy.
-    /// The 1000+ public views are built from the copy off the lock, on a blocking thread: building
-    /// them under the lock made every `/vms` build, probe and Gemini inventory queue behind each
-    /// other (`pool=` 1.1-17.8 s in the 2.0.233 cutover).
+    /// Snapshot pool rows under a bounded lock wait, then build views off-lock to avoid stalling probes.
     async fn pool_rows(&self) -> Arc<vm2_panel::handlers::proxies::PoolRowsCopy> {
         self.proxies
             .pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT)
@@ -1616,18 +1570,10 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         0.0
     };
     let rss = rss_bytes();
-    let memory_pressure = match host_memory {
-        Some(hm) => {
-            let cfg = hm.config();
-            json!({
-                "enabled": cfg.enabled,
-                "level": hm.level_of(vm2_slotjobs::host_memory::LOCAL).as_str(),
-                "tight_available_ratio": cfg.tight_available_ratio,
-                "critical_available_ratio": cfg.critical_available_ratio,
-            })
-        }
-        None => Value::Null,
-    };
+    let memory_pressure = crate::cp_wire::slots::host_memory_pressure_of(
+        host_memory,
+        vm2_slotjobs::host_memory::LOCAL,
+    );
     json!({
         "cpu_count": n(cpus),
         "load1": n(l1),
@@ -1639,8 +1585,6 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         "mem_used": n(used),
         "mem_pct": n(pct),
         "rss": n(rss),
-        "heap_used": n(rss),
-        "heap_total": n(rss),
         "uptime": n(host_uptime()),
         "proc_uptime": n(started.elapsed().as_secs_f64()),
         "memory_pressure": memory_pressure,
@@ -1708,21 +1652,11 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
         host_stats(self.started, self.host_memory.as_deref())
     }
 
-    fn gateway_stats(&self) -> Value {
-        json!({
-            "requests": 0, "passthrough": 0, "convert": 0, "rewrite": 0,
-            "stream": 0, "errors": 0, "by_route": {},
-        })
-    }
-
     fn proxy_snapshot(&self) -> Option<Value> {
         block_on(self.proxy_snapshot_async()).flatten()
     }
 }
 
-// ------------------------------------------------------------------------------ probe / oauth
-
-/// `panel.buildProbeOne({ id, hop, force })` through OAUTH2's usage plane.
 pub struct ProcessUsageProbe {
     pub rt: Arc<P6Runtime>,
 }
@@ -1756,7 +1690,6 @@ impl vm2_panel::p10::UsageProbe for ProcessUsageProbe {
     }
 }
 
-/// The slot worker's OAuth side for `/admin/vm/oauth*`.
 pub struct ProcessOauthWorker {
     pub rt: Arc<P6Runtime>,
 }
@@ -1798,6 +1731,27 @@ fn host_cpu_load_prefers_online_cpus_over_process_parallelism() {
     let parallelism = || 2;
     assert_eq!(cpu_stats_for_load(1.64, 8, parallelism), (8.0, 20.5));
     assert_eq!(cpu_stats_for_load(1.64, -1, parallelism), (2.0, 82.0));
+}
+
+#[test]
+fn host_memory_pressure_carries_the_ratio_the_panel_prints() {
+    use vm2_slot::jscompat_local::json::JsValue;
+    struct NoNodes;
+    impl vm2_slotjobs::world::NodeHooks for NoNodes {}
+    let routing: Arc<JsValue> = Arc::new(vm2_slot::json_bridge::from_serde(&json!({
+        "host_memory_pressure": { "enabled": true }
+    })));
+    let hm = HostMemoryPressure::new(
+        Arc::new(move || routing.clone()),
+        Arc::new(|| Some((100.0, 5.0))),
+        Arc::new(NoNodes),
+        Arc::new(|| 1_800_000_000_000),
+    );
+    hm.refresh();
+    assert_eq!(
+        host_stats(std::time::Instant::now(), Some(&hm))["memory_pressure"],
+        json!({ "level": "critical", "ratio": 0.05 })
+    );
 }
 
 #[cfg(test)]

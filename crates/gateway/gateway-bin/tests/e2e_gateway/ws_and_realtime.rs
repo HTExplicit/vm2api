@@ -37,8 +37,6 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-// #4069: the regular Rust CI job has no PostgreSQL service. Exercise the actual
-// Responses session and its queued Close reply even when the full E2E below skips.
 pub(crate) async fn responses_ws_echoes_close_after_warmup_without_postgres() {
     use gateway_store::{AuthStoreConfig, GatewayAuthStore};
 
@@ -47,7 +45,6 @@ pub(crate) async fn responses_ws_echoes_close_after_warmup_without_postgres() {
         project_root: tmp.path.clone(),
         data_dir: tmp.path.join("data"),
         routing_file: tmp.path.join("routing.json"),
-        // The runtime needs a pool config, but local auth and warmup need no database.
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
         ..Default::default()
@@ -98,7 +95,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
     )
     .unwrap();
 
-    // 1. Mock the live vm2-review JEV client at `/v1/systemone`.
     let jev_calls = Arc::new(AtomicUsize::new(0));
     let jev_calls_srv = Arc::clone(&jev_calls);
     let mock_jev = Router::new().route(
@@ -124,7 +120,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         let _ = axum::serve(jev_listener, mock_jev).await;
     });
 
-    // 2. Mock UDS `kin-codex-kernel` capturing Turn 2 expanded history
     let codex_sock = run_dir.join("codex-kernel.sock");
     let codex_turn_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let codex_bodies_srv = Arc::clone(&codex_turn_bodies);
@@ -183,8 +178,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
-    // The temporary project has only the fallback `safety` question. Pin the question
-    // the mock scores so a missing answer cannot turn into a fail-open pass.
     let jev_cfg_str = json!({
         "enabled": true,
         "policy_mode": "enforce",
@@ -282,7 +275,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         ..Default::default()
     });
 
-    // A) Real TCP WebSocket `GET /v1/responses`: Turn 1 warmup (`generate: false`) -> Turn 2 continuation!
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let ws_state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
     let (gw_task, mut tcp, warmup_resp_id) = tokio::time::timeout(
@@ -297,7 +289,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         "warmup turn must not hit upstream codex kernel"
     );
 
-    // Turn 2: `previous_response_id` continuation -> expands warmup state & streams bare JSON frames!
     let turn2_msg = json!({
         "type": "response.create",
         "response": {
@@ -344,7 +335,6 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
 
     assert_responses_ws_close_reply(tcp).await;
 
-    // B) Each independent POST must reach JEV. Only the safe one reaches Codex.
     let all_app = build_gateway_router(ws_state);
     let post_response = |input: &str| {
         let body = json!({"model": "gpt-5.4", "stream": false, "input": input});
@@ -543,16 +533,13 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     let hangup_bound_accounts: Arc<std::sync::Mutex<Vec<(String, String)>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
-    // (op, account, forwarded body)
     let video_ops: Arc<std::sync::Mutex<Vec<(String, String, Value)>>> = Arc::default();
 
-    // `session-id`, `x-session-id` and `voice-session-id` of every realtime create and sideband
     let realtime_sessions: Arc<std::sync::Mutex<Vec<[Option<String>; 3]>>> = Arc::default();
 
     let uds_listener = UnixListener::bind(&shared_sock).unwrap();
     let srv_vo = Arc::clone(&video_ops);
     let srv_rt = Arc::clone(&realtime_sessions);
-    // Added to every account's `binding_generation`: a changed value is another login.
     let rebound = Arc::new(AtomicUsize::new(0));
     let srv_rebound = Arc::clone(&rebound);
     let srv_caps = Arc::clone(&advertise_caps);
@@ -793,7 +780,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                         }
                         if req.method() == http::Method::POST && path.ends_with("/realtime/calls") {
                             let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
-                            // The first call below carries turn metadata with a workspace.
                             if n == 1 {
                                 assert_eq!(
                                     req.headers()["x-codex-turn-metadata"],
@@ -828,7 +814,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                             tokio::spawn(async move {
                                 if let Ok(upgraded) = on_upg.await {
                                     let mut io = hyper_util::rt::TokioIo::new(upgraded);
-                                    // Echo raw WebSocket frames back until EOF.
                                     let mut buf = [0u8; 512];
                                     while let Ok(n) = io.read(&mut buf).await {
                                         if n == 0 {
@@ -918,7 +903,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         })),
     });
     let set_media = |media: Value| {
-        // Only the media switches change; the rest of the snapshot stays as it was.
         let mut current = slots.routing.lock().unwrap();
         let mut next = RoutingSnapshot::clone(&current);
         next.raw["codex"]["media"] = media;
@@ -928,10 +912,10 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
-    // Give vm-codex-a higher weight initially so upload lands on vm-codex-a, then swap weights to
-    // prove follow-up `/v1/responses` with `file_id` STILL pins back to vm-codex-a!
-    let apply_cfg = |ver: u64, tier_a: u16, tier_b: u16| {
-        let make_node = |id: &'static str, nk: &'static str, tier: u16| BackendNodeConfig {
+    let a_first = ("codex_vm:vm-codex-a", "codex_vm:vm-codex-b");
+    let b_first = (a_first.1, a_first.0);
+    let apply_cfg = |ver: u64, (first, second): (&str, &str)| {
+        let make_node = |id: &'static str, nk: &'static str| BackendNodeConfig {
             node_key: CompactString::const_new(nk),
             node_type: NodeType::CodexVm,
             node_id: CompactString::const_new(id),
@@ -939,8 +923,8 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             protocol: None,
             owner_id: None,
             plan_tier: Some(CompactString::const_new("plus")),
-            weight_tier_mode: WeightTierMode::Manual,
-            weight_tier: tier,
+            weight_tier_mode: WeightTierMode::Auto7dReset,
+            weight_tier: 1,
             auto_weight_tier: None,
             sub_weight: 10,
             supported_models: vec![],
@@ -963,11 +947,12 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             controller_epoch: CompactString::const_new("ep-cxfr-e2e"),
             role: Role::Leader,
             config_version: Some(ver),
+            initial_telemetry: super::fixtures::codex_weekly_order(engine.now_ms(), first, second),
             config_snapshot: ConfigSnapshot {
                 config_version: ver,
                 nodes: vec![
-                    make_node("vm-codex-a", "codex_vm:vm-codex-a", tier_a),
-                    make_node("vm-codex-b", "codex_vm:vm-codex-b", tier_b),
+                    make_node("vm-codex-a", "codex_vm:vm-codex-a"),
+                    make_node("vm-codex-b", "codex_vm:vm-codex-b"),
                 ],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_codex__"),
@@ -978,7 +963,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                             node_id: CompactString::const_new("vm-codex-a"),
                             enabled: true,
                             member_role: MemberRole::Active,
-                            weight_tier_override: Some(tier_a),
+                            weight_tier_override: None,
                             sub_weight_override: None,
                             prompt_mask_override: None,
                             member_order: 1,
@@ -989,7 +974,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                             node_id: CompactString::const_new("vm-codex-b"),
                             enabled: true,
                             member_role: MemberRole::Active,
-                            weight_tier_override: Some(tier_b),
+                            weight_tier_override: None,
                             sub_weight_override: None,
                             prompt_mask_override: None,
                             member_order: 2,
@@ -1002,7 +987,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             ..Default::default()
         });
     };
-    apply_cfg(1, 100, 1);
+    apply_cfg(1, a_first);
 
     let api_direct = Arc::new(ApiDirectClient::default());
     let crag = Arc::new(CragUdsClient::new(
@@ -1046,7 +1031,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         Some(dp),
     ));
 
-    // A) Pre-body auth & key scope guards
     let unauth_files = app
         .clone()
         .oneshot(
@@ -1076,7 +1060,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(wrong_group_files.status(), StatusCode::FORBIDDEN);
     assert_eq!(file_upload_hits.load(Ordering::SeqCst), 0);
 
-    // B) Missing kernel capability -> 501 `codex_kernel_capability_unsupported` (zero /files or /realtime hits)
     let (st_cap_f, _, body_cap_f) = resp_json_and_status(
         app.clone()
             .oneshot(
@@ -1114,8 +1097,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(st_cap_rt, StatusCode::NOT_IMPLEMENTED, "{body_cap_rt}");
     assert_eq!(realtime_create_hits.load(Ordering::SeqCst), 0);
 
-    // C) Enable capabilities -> Security Premise 1: upload via multipart, reject cross-tenant file_id,
-    //    pin same-tenant `/v1/responses` back to uploading account even after weight flip!
     advertise_caps.store(true, Ordering::SeqCst);
     codex_client.invalidate_capability_cache();
 
@@ -1151,10 +1132,8 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(body_up["object"], "file");
     assert_eq!(body_up["uploaded_account"], "vm-codex-a");
 
-    // Flip weights so vm-codex-b dominates normal scheduling (tier 100 vs 1).
-    apply_cfg(2, 1, 100);
+    apply_cfg(2, b_first);
 
-    // Cross-tenant reference on `/v1/responses` AND `/v1/chat/completions` -> 403, ZERO upstream calls!
     let (st_xresp, _, body_xresp) = resp_json_and_status(
         app.clone()
             .oneshot(
@@ -1209,7 +1188,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         "cross-tenant file_id must never dispatch upstream"
     );
 
-    // Same-tenant `/v1/responses` with `file_id` MUST pin back to `vm-codex-a` (not `vm-codex-b`)!
     let (st_ok_resp, _, body_ok_resp) = resp_json_and_status(
         app.clone()
             .oneshot(
@@ -1243,8 +1221,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         json!({"type": "input_audio", "file_id": "file_audio_1"})
     );
 
-    // Same-tenant `/v1/chat/completions` with `file_id` MUST also pin back to `vm-codex-a` and
-    // render Codex `input_audio` with `file_id`!
     let (st_ok_chat, _, body_ok_chat) = resp_json_and_status(
         app.clone()
             .oneshot(
@@ -1278,8 +1254,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         json!({"type": "input_audio", "file_id": "file_audio_1"})
     );
 
-    // C2) Direct video upload: every step stays on the creating key and account, unconfirmed or
-    //     mismatched files never reach the kernel, and a video-only 403 leaves text turns alone.
     let video = |key: &'static str, path: &'static str, body: Value| {
         let app = app.clone();
         async move {
@@ -1319,7 +1293,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     );
     video_ops.lock().unwrap().clear();
 
-    // A cooled account would still answer, but only after queueing until the cooldown ends.
     let (st, created) = tokio::time::timeout(
         Duration::from_secs(5),
         video(a, "files", create("clip.mp4")),
@@ -1330,8 +1303,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(created["upload_url"], "https://blob.invalid/put");
     let owner = video_ops.lock().unwrap()[0].1.clone();
     assert_eq!(owner, "vm-codex-b");
-    // Prefer the other account from here on; the file must keep its own.
-    apply_cfg(3, 100, 1);
+    apply_cfg(3, a_first);
 
     for (key, path, body) in [
         (b, uploaded, json!({})),
@@ -1342,7 +1314,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         assert_eq!(st, 404, "{body}");
         assert_eq!(body["error"]["code"], "video_file_unavailable");
     }
-    // With video off nothing new starts, but the upload above can still be confirmed.
     set_media(json!({"video": false}));
     let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     for (path, body) in [
@@ -1358,7 +1329,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             "{path}"
         );
     }
-    // `/v1/files` also carries audio, which stays available.
     let uploads = file_upload_hits.load(Ordering::SeqCst);
     for (name, mime, status) in [
         ("clip.MP4", "application/octet-stream", 403),
@@ -1422,8 +1392,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         "an oversized reply must not pass as truncated JSON"
     );
 
-    // C3) A slot re-bound to another login no longer holds the files, whether the kernel or the
-    //     fleet snapshot notices first. Nothing may be sent for the new account.
     let reference = |file: &str| {
         let app = app.clone();
         let body = json!({"model": "gpt-5.4", "stream": false, "input": [
@@ -1486,8 +1454,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(video(a, "ps/mcp", view.clone()).await.0, 200);
     assert_eq!(reference("file_audio_1").await.0, 200);
 
-    // C3b) An ID this key has no record of may be another key's file whose record was lost, so no
-    //      spelling of it may reach a Codex account. The same goes for image edits.
     let post = |path: &'static str, key: &'static str, body: Value| {
         let app = app.clone();
         async move {
@@ -1552,7 +1518,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             {"role": "user", "content": [
                 {"type": "document", "source": {"type": "file", "file_id": "file_lost"}}]}]}),
         ),
-        // An image model on `/v1/responses` is bridged to an image edit.
         (
             "/v1/responses",
             json!({"model": "gpt-image-2", "stream": false, "input": [{"role": "user", "content": [
@@ -1583,8 +1548,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     );
     assert_eq!(sent(), before, "refused references must not reach a kernel");
 
-    // Known files keep working on their own login only.
-    apply_cfg(5, 1, 100);
+    apply_cfg(5, b_first);
     let own = edit(json!({"file_id": "file_audio_1"}));
     let (st, reply) = post("/v1/images/edits", a, own.clone()).await;
     assert_eq!(st, 200, "{reply}");
@@ -1614,7 +1578,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(st, 200, "{reply}");
     assert_eq!(video_ops.lock().unwrap().last().unwrap().2["bound"], false);
 
-    // C4) Failed video requests must not count as successes: earlier text failures stay recorded.
     let slot_keys = ["codex_vm:vm-codex-a", "codex_vm:vm-codex-b"];
     for key in slot_keys {
         let acquire = serde_json::from_value(json!({
@@ -1654,9 +1617,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     advertise_caps.store(true, Ordering::SeqCst);
     codex_client.invalidate_capability_cache();
 
-    // C5) A video created from a conversation goes to the account that conversation runs on, even
-    //     when another one is preferred by now. Without a known thread the preferred one is used.
-    apply_cfg(6, 100, 1);
+    apply_cfg(6, a_first);
     let mut talk = turn(json!({"type": "input_text", "text": "Look at my clip."}));
     talk["tools"] = json!([{"type": "function", "name": "get_metadata",
         "parameters": {"type": "object", "properties": {}}}]);
@@ -1679,7 +1640,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         responses_accounts.lock().unwrap().last().unwrap(),
         "vm-codex-a"
     );
-    apply_cfg(7, 1, 100);
+    apply_cfg(7, b_first);
     for (thread, account) in [
         ("conversation-1", "vm-codex-a"),
         ("conversation-2", "vm-codex-b"),
@@ -1691,8 +1652,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         assert_eq!(video_ops.lock().unwrap().last().unwrap().1, account);
     }
 
-    // D) Security Premise 2: Realtime call create + plain GET 426 + cross-tenant sideband/hangup
-    //    rejection + real TCP WebSocket bidirectional relay + 410 & hangup cleanup!
     let plain_get_rt = app
         .clone()
         .oneshot(
@@ -1709,7 +1668,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         .oneshot(
             Request::post("/v1/realtime/calls?intent=quicksilver&architecture=avas")
                 .header("x-api-key", "sk-tenant-a")
-                // Raw UTF-8: this route forwards the header without decoding it first.
                 .header(
                     "x-codex-turn-metadata",
                     HeaderValue::from_bytes(
@@ -1734,7 +1692,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         "/v1/realtime/calls/rtc_e2e_1"
     );
 
-    // Cross-tenant hangup -> 403, ZERO kernel hits!
     let (st_xhang, _, body_xhang) = resp_json_and_status(
         app.clone()
             .oneshot(
@@ -1751,7 +1708,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(body_xhang["error"]["code"], "realtime_call_forbidden");
     assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 0);
 
-    // Cross-tenant sideband WS -> 403, ZERO kernel hits!
     let (st_xsb, _, body_xsb) = resp_json_and_status(
         app.clone()
             .oneshot(
@@ -1772,7 +1728,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(body_xsb["error"]["code"], "realtime_call_forbidden");
     assert_eq!(realtime_sideband_hits.load(Ordering::SeqCst), 0);
 
-    // With voice calls off no new call starts; the open one keeps its sideband and can hang up.
     set_media(json!({"live": false}));
     let new_call = || {
         app.clone().oneshot(
@@ -1790,7 +1745,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     );
     assert_eq!(realtime_create_hits.load(Ordering::SeqCst), 1);
 
-    // Real TCP server for full bidirectional WebSocket relay over `/v1/realtime?call_id=rtc_e2e_1`
     let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr = tcp_listener.local_addr().unwrap();
     let app_srv = app.clone();
@@ -1821,7 +1775,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             hdr_str.starts_with("HTTP/1.1 101"),
             "expected 101 Switching Protocols, got: {hdr_str}"
         );
-        // Send raw Text frame bytes + Binary frame bytes + Ping frame bytes and verify exact echo!
         let text_frame: &[u8] = &[0x81, 0x05, b'h', b'e', b'l', b'l', b'o'];
         sock.write_all(text_frame).await.unwrap();
         let mut echoed = vec![0u8; text_frame.len()];
@@ -1840,7 +1793,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         sock.read_exact(&mut echoed_ping).await.unwrap();
         assert_eq!(echoed_ping, ping_frame);
     }
-    // After TCP close, concurrency permit must be released promptly!
     for _ in 0..40 {
         if active_conc.load(Ordering::SeqCst) == 0 {
             break;
@@ -1853,7 +1805,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         "WS disconnect must release key concurrency permit"
     );
 
-    // Upstream 410 on sideband MUST immediately evict `rtc_e2e_1` from registry!
     sideband_return_410.store(true, Ordering::SeqCst);
     let gone_sb = app
         .clone()
@@ -1884,7 +1835,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 0);
 
     set_media(json!({"live": true}));
-    // Create second call -> hangup succeeds with bound account & binding_generation -> clears registry!
     let create2 = app
         .clone()
         .oneshot(
@@ -1919,7 +1869,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         hangup_bound_accounts.lock().unwrap().as_slice(),
         &[("vm-codex-b".to_owned(), "202".to_owned())]
     );
-    // Repeat hangup -> already evicted, returns 404 with zero additional kernel hits!
     let hang_again = app
         .clone()
         .oneshot(
@@ -1933,7 +1882,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(hang_again.status(), StatusCode::NOT_FOUND);
     assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 1);
 
-    // Steering a call is logged, whether or not the upstream takes it.
     let steering: Vec<_> = {
         let rows = rows.0.lock().unwrap();
         let live = rows.iter().filter(|(model, ..)| model.starts_with("live."));
@@ -1954,7 +1902,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         ]
     );
 
-    // Key isolation covers call create, its sideband and the video tools' `_meta`.
     for isolated in [false, true] {
         *slots.routing.lock().unwrap() = Arc::new(RoutingSnapshot {
             raw: json!({"codex": {"session_isolation_by_key": isolated}}),
@@ -1962,8 +1909,6 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         });
         realtime_sessions.lock().unwrap().clear();
         let mut sessions = Vec::new();
-        // A sideband either belongs to the call its client just created and repeats that
-        // client's session, or joins an existing call and names it by its upstream ID.
         for (key, existing) in [(a, false), (a, true), (b, false), (b, true)] {
             let created = app
                 .clone()
@@ -2057,8 +2002,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
     fs::write(&routing_path, r#"{"websocket":{"enabled":true}}"#).unwrap();
     let routing_live = routing_path.clone();
 
-    // Mock UDS Codex kernel: normal turns complete immediately, turns with "HOLD_STREAM" hold
-    // open so we can exercise mid-stream `response.interrupt` cancellation and queue overflow (32).
     let codex_sock = run_dir.join("codex-kernel.sock");
     let vms = tmp.path.join("vms");
     fs::create_dir_all(&vms).unwrap();
@@ -2226,7 +2169,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         Some(dp),
     );
 
-    // 1. Binary frame -> Close Code 1003
     {
         let (gw_task, mut tcp) = open_raw_responses_ws(ws_state.clone(), &raw_key).await;
         rfc6455_write_masked_binary(&mut tcp, &[0xde, 0xad, 0xbe, 0xef]).await;
@@ -2240,9 +2182,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         gw_task.abort();
     }
 
-    // 2. Protocol validation errors (`type != response.create`, `stream: false`), implicit multi-turn
-    //    `WsConnectionReplay` without `previous_response_id`, unknown `previous_response_id`, and
-    //    mid-stream `response.interrupt` -> `response.interrupt.accepted`!
     {
         let (gw_task, mut tcp) = open_raw_responses_ws(ws_state.clone(), &raw_key).await;
 
@@ -2262,7 +2201,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         assert_eq!(e2["status"], 400);
         assert_eq!(e2["error"]["code"], "websocket_stream_false");
 
-        // Turn 1 completes
         rfc6455_write_masked_text(
             &mut tcp,
             r#"{"type":"response.create","model":"gpt-5.4","instructions":"Stay brief","input":"First turn question"}"#,
@@ -2275,7 +2213,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
             }
         }
 
-        // Turn 2 WITHOUT `previous_response_id` auto-chains Turn 1 + Reply 1 + instructions
         rfc6455_write_masked_text(
             &mut tcp,
             r#"{"type":"response.create","model":"gpt-5.4","input":"Second turn followup"}"#,
@@ -2301,7 +2238,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
             );
         }
 
-        // Unknown explicit `previous_response_id` -> 400 `previous_response_not_found`
         rfc6455_write_masked_text(
             &mut tcp,
             r#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_unknown_xyz","input":"hi"}"#,
@@ -2312,7 +2248,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         assert_eq!(e3["status"], 400);
         assert_eq!(e3["error"]["code"], "previous_response_not_found");
 
-        // Mid-stream `response.interrupt` cancels held stream and emits `response.interrupt.accepted`
         rfc6455_write_masked_text(
             &mut tcp,
             r#"{"type":"response.create","model":"gpt-5.4","input":"HOLD_STREAM please"}"#,
@@ -2344,7 +2279,6 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         gw_task.abort();
     }
 
-    // 3. Queue limit 32: hold Turn 1 open, send 33 more `response.create` -> `websocket_queue_full` + Close 1008
     {
         let (gw_task, mut tcp) = open_raw_responses_ws(ws_state.clone(), &raw_key).await;
         rfc6455_write_masked_text(
@@ -2383,8 +2317,66 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         gw_task.abort();
     }
 
-    // 4. Workspace metadata in the upgrade header and in the frame. The switch is read again on
-    //    every turn, so a saved setting reaches a connection that is already open.
+    {
+        let thread = uuid::Uuid::new_v4().to_string();
+        let (gw_task, mut tcp) = open_raw_responses_ws_with_headers(
+            ws_state.clone(),
+            &raw_key,
+            &format!("x-codex-window-id: {thread}:0\r\n"),
+        )
+        .await;
+        let full = |text: &str| {
+            json!([
+                {"type":"additional_tools","role":"developer","tools":[]},
+                {"type":"message","role":"developer","content":"Be concise"},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":text}]}
+            ])
+        };
+        let mut cache_key = None;
+        for (window, input) in [
+            (0, full("before_compact")),
+            (1, full("summary_one")),
+            (1, json!("follow_up_one")),
+            (2, full("summary_two")),
+            (2, json!("follow_up_two")),
+        ] {
+            let frame = json!({
+                "type":"response.create","model":"gpt-5.4","prompt_cache_key":thread,
+                "client_metadata":{"thread_id":thread,"session_id":thread,
+                    "x-codex-window-id":format!("{thread}:{window}")},
+                "input":input
+            });
+            rfc6455_write_masked_text(&mut tcp, &frame.to_string()).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event: Value =
+                        serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+                    assert_ne!(event["type"], "error", "{event}");
+                    if event["type"] == "response.completed" {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("missing response.completed");
+            let bodies = captured_bodies.lock().unwrap();
+            let sent = &bodies.last().unwrap()["body"];
+            let key = sent["prompt_cache_key"].as_str().unwrap();
+            assert_eq!(
+                cache_key.get_or_insert_with(|| key.to_owned()).as_str(),
+                key
+            );
+            let text = sent["input"].to_string();
+            let marker = ["before_compact", "summary_one", "summary_two"][window];
+            assert_eq!(text.matches(marker).count(), 1, "{text}");
+            assert_eq!(text.contains("before_compact"), window == 0);
+            assert_eq!(text.contains("summary_one"), window == 1);
+            assert_eq!(text.contains("follow_up_one"), input == "follow_up_one");
+            assert_eq!(text.contains("follow_up_two"), input == "follow_up_two");
+        }
+        gw_task.abort();
+    }
+
     {
         let turn = json!({"sandbox": "none", "workspaces": {"/srv/secret-repo": {
             "associated_remote_urls": {"origin": "https://example.invalid/secret-repo"},
@@ -2810,14 +2802,12 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
 
     let (gw_task, mut tcp) = open_raw_responses_ws(ws_state.clone(), &raw_key).await;
 
-    // 1. Happy path: client sends `response.cancel` -> upstream returns `response.incomplete` with usage.
     rfc6455_write_masked_text(
         &mut tcp,
         r#"{"type":"response.create","model":"gpt-5.4","input":"hello ws cancel"}"#,
     )
     .await;
 
-    // Wait until we observe response.created and at least one text delta.
     let mut active_id = String::new();
     let mut saw_delta = false;
     while !saw_delta {
@@ -2866,7 +2856,6 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
     );
     assert_eq!(terminal["response"]["usage"]["input_tokens"], 120);
 
-    // Wait for background pump to record billing delta and release lease.
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if engine.health().active_leases == 0 && !auth.deltas.lock().unwrap().is_empty() {
@@ -2899,8 +2888,6 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
         assert_eq!(rows[0].output_tokens, 45);
     }
 
-    // 2. Fallback path: upstream accepts interrupt but hangs -> after cancel_drain_timeout_ms,
-    //    WS receives synthetic response.incomplete without fabricated usage, and no new billing delta.
     rfc6455_write_masked_text(
         &mut tcp,
         r#"{"type":"response.create","model":"gpt-5.4","input":"HANG_ON_INTERRUPT please"}"#,
@@ -2965,8 +2952,6 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
     codex_task.abort();
 }
 
-/// Every media operation leaves one row, only a successful `video_view` or live call is charged,
-/// and no row or debug record holds a signed URL.
 #[cfg(unix)]
 pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
     use axum::extract::Path;
@@ -2997,7 +2982,6 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
     )
     .unwrap();
 
-    // Kernel: the JSON-RPC id picks the reply, and a "slow" one waits for `resume`.
     let hits: Arc<Mutex<Vec<String>>> = Arc::default();
     let resume = Arc::new(Notify::new());
     let ops = {
@@ -3180,7 +3164,6 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
     };
     let view = |id: &str| tool(id, "video_view", json!({"source_ref": "sediment://file_v"}));
     let method = |id: &str, method: &str| json!({"jsonrpc": "2.0", "id": id, "method": method});
-    // (requests used, USD used, units held)
     let usage = || async {
         wired.flush_scheduler_and_observability().await;
         let row = db
@@ -3198,7 +3181,6 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
             row.get::<_, i64>(2),
         )
     };
-    // Charges and refunds settle in the background.
     let settles_at = |want: (i64, f64, i64)| async move {
         let mut seen = usage().await;
         for _ in 0..100 {
@@ -3211,7 +3193,6 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
         assert_eq!(seen, want, "(requests, usd, held)");
     };
 
-    // Helpers around the billable call cost nothing and use no request.
     assert_eq!(
         status("files", json!({"file_name": "a.mp4", "file_size": 9})).await,
         200
@@ -3230,17 +3211,14 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
     assert_eq!(uploaded.status(), 200);
     settles_at((0, 0.0, 0)).await;
 
-    // 0.02 USD at the group's 1.5 multiplier.
     assert_eq!(status("ps/mcp", view("ok")).await, 200);
     settles_at((1, 0.03, 0)).await;
 
-    // A failed tool keeps its HTTP status, costs nothing and gives the request back.
     assert_eq!(status("ps/mcp", view("rpc-error")).await, 200);
     assert_eq!(status("ps/mcp", view("tool-error")).await, 200);
     assert_eq!(status("ps/mcp", view("denied")).await, 403);
     settles_at((1, 0.03, 0)).await;
 
-    // Unpriced calls still use a request; only the call itself does, not its hangup.
     let call = send("/v1/realtime/calls", "application/sdp", "v=0\r\n".into()).await;
     assert_eq!(call.status(), 201);
     settles_at((2, 0.03, 0)).await;
@@ -3252,7 +3230,6 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
     .await;
     assert_eq!(hangup.status(), 200);
 
-    // The client leaves while the upstream is still working.
     for body in [view("slow-view"), method("slow-list", "tools/list")] {
         let hit = format!("video_mcp:{}", body["id"]);
         let leaving = tokio::spawn(status("ps/mcp", body));
@@ -3291,7 +3268,6 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
         "video_understanding.video_view",
         "codex-video",
     );
-    // model, via, status, error, total and charged USD
     type Row<'a> = (&'a str, &'a str, i32, Option<&'a str>, f64, f64);
     let mut want: Vec<Row> = vec![
         ("files.create", mcp, 200, None, 0.0, 0.0),
@@ -3352,7 +3328,6 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
         assert!(!record.contains("blob.invalid"), "{record}");
     }
 
-    // A call that used up the key can still be joined and hung up, by that key and only it.
     fs::write(
         &cfg.routing_file,
         r#"{"claude_code_only":false,"codex":{"media_prices":{"live_call":0.02}}}"#,
@@ -3431,7 +3406,6 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
                 refused(429, "api_key_quota_exhausted")
             );
         }
-        // Being used up hides neither a disabled key nor an expired one.
         if code == "api_key_quota_exhausted" {
             set_key("expires_at='2020-01-01T00:00:00.000Z'").await;
             assert_eq!(
@@ -3447,7 +3421,6 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
         }
         assert_eq!(steer(key, "rtc_media", false).await.0, 101, "{code}");
         assert_eq!(steer(key, "rtc_media", true).await.0, 200, "{code}");
-        // Hung up, it is no longer a call of this key.
         assert_eq!(steer(key, "rtc_media", true).await, refused(429, code));
     }
 

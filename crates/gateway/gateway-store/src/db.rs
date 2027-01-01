@@ -31,9 +31,77 @@ use tokio_rustls::TlsConnector;
 const DEFAULT_PG_WAIT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_PG_RECYCLE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_PG_KEEPALIVE_IDLE_SECS: u64 = 30;
+/// Must exceed keepalive idle + probe intervals or a single lost probe drops healthy idle sockets.
+const PG_TCP_USER_TIMEOUT: Duration = Duration::from_secs(45);
+const PG_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_PG_APPLICATION_NAME: &str = "vm2api-gateway";
+pub(crate) const LOCKED_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shorter than `LOCKED_QUERY_TIMEOUT` so PG cancels first and keeps the connection usable.
+pub(crate) const LIMIT_STATEMENT_SQL: &str = "SET LOCAL statement_timeout='2500ms'";
 
-/// Production PostgreSQL 18 pool and TCP keepalive tuning options.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Close connection and send async PG cancel (PG won't notice EOF while waiting on a lock).
+pub(crate) fn abandon(client: deadpool_postgres::Client) {
+    let running = client.cancel_token();
+    // Close before sending cancel so the cancel can only hit our own statement.
+    drop(deadpool_postgres::Object::take(client));
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn(async move {
+        let Some(tls) = cancel_tls() else { return };
+        let sent = tokio::time::timeout(CANCEL_TIMEOUT, running.cancel_query(tls)).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            tracing::warn!("could not ask PostgreSQL to end an abandoned statement");
+        }
+    });
+}
+
+fn cancel_tls() -> Option<PgMakeTlsConnect> {
+    static TLS: std::sync::OnceLock<Option<PgMakeTlsConnect>> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let ssl_mode = PgSslMode::Require;
+        let config = build_rustls_client_config(ssl_mode, None).ok()?;
+        Some(PgMakeTlsConnect { ssl_mode, config })
+    })
+    .clone()
+}
+
+/// Abandons connection on drop unless `release()` is called (prevents returning busy clients to pool).
+pub struct InUse(Option<deadpool_postgres::Client>);
+
+impl InUse {
+    pub fn new(client: deadpool_postgres::Client) -> Self {
+        Self(Some(client))
+    }
+
+    pub fn release(mut self) -> deadpool_postgres::Client {
+        self.0.take().expect("only release and drop take it")
+    }
+}
+
+impl std::ops::Deref for InUse {
+    type Target = deadpool_postgres::Client;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("only release and drop take it")
+    }
+}
+
+impl std::ops::DerefMut for InUse {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("only release and drop take it")
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            abandon(client);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PgPoolOptions {
     pub max_size: usize,
@@ -74,7 +142,6 @@ impl PgPoolOptions {
     }
 }
 
-/// Supported PostgreSQL SSL/TLS modes (matching libpq and `src/lib/db/pg/config.mjs`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PgSslMode {
     Disable,
@@ -110,8 +177,7 @@ impl PgSslMode {
     }
 }
 
-/// Parsed PostgreSQL connection configuration alongside extracted TLS policy (`sslmode` / `sslrootcert`),
-/// since `tokio_postgres::Config::from_str` rejects `verify-ca`/`verify-full` and `sslrootcert`.
+/// Extracted separately because `tokio_postgres` rejects `verify-ca`/`verify-full` and `sslrootcert`.
 #[derive(Clone, Debug)]
 pub struct ParsedPgConnection {
     pub pg_config: tokio_postgres::Config,
@@ -126,8 +192,6 @@ fn non_empty_env_var(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Parse a PostgreSQL URL (or libpq key=value DSN) into a `tokio_postgres::Config` hardened
-/// with connect timeout, TCP keepalive, `application_name`, plus extracted `PgSslMode` and `sslrootcert`.
 pub fn parse_pg_connection(
     database_url: &str,
     opts: &PgPoolOptions,
@@ -202,6 +266,12 @@ pub fn parse_pg_connection(
     pg_cfg.connect_timeout(opts.connect_timeout);
     pg_cfg.keepalives(opts.keepalives);
     pg_cfg.keepalives_idle(opts.keepalives_idle);
+    if pg_cfg.get_keepalives_interval().is_none() {
+        pg_cfg.keepalives_interval(PG_KEEPALIVE_INTERVAL);
+    }
+    if pg_cfg.get_tcp_user_timeout().is_none() {
+        pg_cfg.tcp_user_timeout(PG_TCP_USER_TIMEOUT);
+    }
     if !opts.application_name.is_empty() {
         pg_cfg.application_name(&opts.application_name);
     }
@@ -516,7 +586,6 @@ where
     }
 }
 
-/// Connect a standalone `tokio_postgres::Client` honoring full `sslmode` & `sslrootcert` Rustls TLS.
 pub async fn connect_pg_client(
     database_url: &str,
     opts: &PgPoolOptions,
@@ -536,9 +605,6 @@ pub async fn connect_pg_client(
         .map_err(|e| StoreError::Database(format!("postgres connect failed: {e}")))
 }
 
-/// Build a production-hardened `deadpool-postgres` connection pool with connect/wait/create/recycle
-/// timeouts, TCP keepalives, `application_name`, Rustls TLS (`disable|prefer|require|verify-ca|verify-full`),
-/// and `RecyclingMethod::Fast`.
 pub fn build_pg_pool_with_options(
     database_url: &str,
     opts: &PgPoolOptions,
@@ -561,7 +627,6 @@ pub fn build_pg_pool_with_options(
         .map_err(|e| StoreError::Database(format!("failed to create postgres pool: {e}")))
 }
 
-/// Build a `deadpool-postgres` connection pool from a PostgreSQL connection URL.
 pub fn build_pg_pool(database_url: &str, max_size: usize) -> Result<PgPool, StoreError> {
     let opts = PgPoolOptions {
         max_size: max_size.max(2),
@@ -570,8 +635,6 @@ pub fn build_pg_pool(database_url: &str, max_size: usize) -> Result<PgPool, Stor
     build_pg_pool_with_options(database_url, &opts)
 }
 
-/// Unified PostgreSQL 18 database handle shared by `AuthStore`, `LogSink`,
-/// `RuntimeViewStore`, `RiskSnapshotStore`, `GatewayObservabilityStore`, and `SchedulerPersistenceStore`.
 #[derive(Clone)]
 pub enum StoreDatabase {
     Postgres(PgPool),
@@ -615,8 +678,6 @@ impl StoreDatabase {
     }
 }
 
-/// Database address for the tests that need PostgreSQL, shared by every crate's tests. Without it
-/// they skip, except in CI, where a skipped test would be reported as passed.
 pub fn test_pg_url() -> Option<String> {
     let url = std::env::var("VM2API_TEST_PG_URL")
         .ok()
@@ -635,7 +696,6 @@ pub(crate) mod test_pg {
 
     pub(crate) use super::test_pg_url;
 
-    /// The ignored cases which start processes only accept a local PG.
     pub(crate) fn is_loopback(url: &str) -> bool {
         url::Url::parse(url).is_ok_and(|u| u.host_str() == Some("127.0.0.1"))
     }
@@ -748,7 +808,6 @@ mod tests {
     fn generate_test_certs(
         dir: &Path,
     ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        // Root CA
         run_openssl(
             &[
                 "req",
@@ -771,7 +830,6 @@ mod tests {
             ],
             dir,
         );
-        // Server cert valid for localhost & 127.0.0.1
         std::fs::write(
             dir.join("valid-ext.cnf"),
             "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
@@ -812,7 +870,6 @@ mod tests {
             ],
             dir,
         );
-        // Server cert signed by trusted CA, but with wrong SAN
         std::fs::write(
             dir.join("wrong-ext.cnf"),
             "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:wrong.example.com\n",
@@ -853,7 +910,6 @@ mod tests {
             ],
             dir,
         );
-        // Untrusted self-signed cert for localhost/127.0.0.1
         run_openssl(
             &[
                 "req",
@@ -911,10 +967,8 @@ mod tests {
             if socket.read_exact(&mut hdr).await.is_err() {
                 return false;
             }
-            // PG SSLRequest code: length 8, code 80877103 (0x04d2162f)
             let is_ssl_request = hdr == [0, 0, 0, 8, 4, 210, 22, 47];
             if !is_ssl_request {
-                // Consume remaining StartupMessage body when disable skips SSLRequest
                 let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
                 if (9..8192).contains(&len) {
                     let mut rest = vec![0u8; len - 8];
@@ -922,7 +976,6 @@ mod tests {
                         return false;
                     }
                 }
-                // Respond AuthenticationOk + ReadyForQuery over plaintext so connect() succeeds without TLS
                 let _ = socket
                     .write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'])
                     .await;
@@ -938,7 +991,6 @@ mod tests {
             let Ok(mut tls_stream) = acc.accept(socket).await else {
                 return false;
             };
-            // Read PG StartupMessage over TLS, then send minimal AuthenticationOk + ReadyForQuery!
             let mut len_buf = [0u8; 4];
             if tls_stream.read_exact(&mut len_buf).await.is_err() {
                 return true;
@@ -950,7 +1002,6 @@ mod tests {
                     return true;
                 }
             }
-            // AuthenticationOk ('R', len=8, status=0) + ReadyForQuery ('Z', len=5, 'I')
             let _ = tls_stream
                 .write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'])
                 .await;
@@ -976,6 +1027,14 @@ mod tests {
             tokio_postgres::config::SslMode::Require
         );
         assert_eq!(parsed.pg_config.get_options(), Some("-csearch_path=s1"));
+        let config = &parsed.pg_config;
+        assert_eq!(
+            (
+                config.get_tcp_user_timeout().copied(),
+                config.get_keepalives_interval()
+            ),
+            (Some(Duration::from_secs(45)), Some(Duration::from_secs(5)))
+        );
 
         let parsed_ca = parse_pg_connection(
             "postgresql://vm2api:secret@db.example.com:5432/vm2api?sslmode=verify-ca",
@@ -1015,7 +1074,6 @@ mod tests {
             build_tls_acceptor(&dir.0.join("untrusted.crt"), &dir.0.join("untrusted.key"));
         let opts = PgPoolOptions::default();
 
-        // 1. sslmode=disable must succeed over plaintext without initiating TLS (no SSLRequest)
         let (port_dis, h_dis) = spawn_pg_tls_probe_server(None).await;
         let url_dis = format!("postgresql://vm2api:pw@127.0.0.1:{port_dis}/vm2api?sslmode=disable");
         let (client_dis, conn_dis) = connect_pg_client(&url_dis, &opts)
@@ -1027,7 +1085,6 @@ mod tests {
         drop(client_dis);
         assert!(!h_dis.await.unwrap(), "disable mode must not initiate TLS");
 
-        // 2. sslmode=require accepts self-signed TLS without CA verification
         let (port_req, h_req) = spawn_pg_tls_probe_server(Some(untrusted_acc.clone())).await;
         let url_req = format!("postgresql://vm2api:pw@127.0.0.1:{port_req}/vm2api?sslmode=require");
         let (client_req, conn_req) = connect_pg_client(&url_req, &opts)
@@ -1039,7 +1096,6 @@ mod tests {
         drop(client_req);
         assert!(h_req.await.unwrap());
 
-        // 3. sslmode=verify-full succeeds with matching CA + SAN and fails closed on wrong SAN or untrusted CA
         let ca_str = ca_pem.to_str().unwrap();
         let (port_vf_ok, h_vf_ok) = spawn_pg_tls_probe_server(Some(valid_acc.clone())).await;
         let url_vf_ok = format!(
@@ -1075,7 +1131,6 @@ mod tests {
         );
         let _ = h_vf_untrusted.await;
 
-        // 4. sslmode=verify-ca verifies CA chain even when SAN does not match 127.0.0.1
         let (port_vca, h_vca) = spawn_pg_tls_probe_server(Some(wrong_acc)).await;
         let url_vca = format!(
             "postgresql://vm2api:pw@127.0.0.1:{port_vca}/vm2api?sslmode=verify-ca&sslrootcert={ca_str}"

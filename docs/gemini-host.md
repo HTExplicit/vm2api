@@ -1,6 +1,14 @@
 # Gemini 宿主机候选
 
-Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准备 Gemini（Antigravity CLI）；CRAGGemini 载荷不再公开分发。管理员在「导入 → Gemini」激活并创建宿主环境，再从「虚拟机」页管理账号。该组件不创建 VM、Docker 槽或 VM 调度记录。Docker 控制面通过只读挂载的 Unix socket 目录连接宿主服务；不支持 ARM64 或远端集群。
+Linux amd64 的一键安装会准备好 Gemini（Antigravity CLI）的宿主环境；闭源的 CRAGGemini 内核不公开分发，订阅后在面板下载安装，也可以使用自行保管的本地签名载荷。管理员在「导入 → Gemini」激活并创建宿主环境，再从「虚拟机」页管理账号。该组件不创建 VM、Docker 槽或 VM 调度记录。Docker 控制面通过只读挂载的 Unix socket 目录连接宿主服务；不支持 ARM64 或远端集群。
+
+## 订阅与安装内核
+
+1. 新机器执行 `deploy/install.sh install`，或在已有部署上执行 `deploy/install.sh prepare-gemini`。它们准备维护服务、宿主依赖、`bwrap` 的 AppArmor 权限、目录与 `vm2api-gemini.service`，不下载 CRAGGemini 内核。`--no-install-deps` 只列出缺少的依赖；`--no-start` 跳过全部 Gemini 准备。一键升级不会给没有启用过 Gemini 的机器增加这些服务。
+2. 在面板「订阅 CRAG」兑换 `CRAGR1.…` 或下单。兑换、状态同步、续费和订单取回都不需要先安装内核，也不需要 Gemini 宿主服务在运行：没有安装内核时，订阅使用 [`deploy/payload.json`](../deploy/payload.json) 中 `geminiPublicKeyPin` 固定的发行公钥校验授权。内核已安装但校验失败，或 `KIN_GEMINI_PUBLIC_KEY_FILE` 指定的公钥无效时，订阅返回 `409 gemini_subscription_package_unready`，不会改用固定公钥。
+3. 在「设置 → Google → 宿主」或「内核管理」下载安装 CRAGGemini 内核。维护服务凭订阅下载，验签后安装，并按内核清单的 `min_agy_version` 一起安装 `agy`。没有有效订阅时返回 `gemini_purchase_required`。
+
+`agy` 不在一键安装时预先下载：它需要的版本由内核清单决定，归档约 130 MB，提前下载的版本可能与内核不匹配。
 
 ## 本地载荷安装与激活
 
@@ -20,8 +28,9 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 
 ### 自部署获取签名载荷、公钥与授权码的渠道
 
-- **签名载荷与验签公钥（仅本地载荷）**：通过 `--gemini-payload-source DIR` 提供本地签名产物及其验签公钥。发行公钥的大小和 SHA-256 摘要仍随 [`deploy/payload.json`](../deploy/payload.json) 的 `geminiPublicKeyPin` 提供，用于本地载荷的信任校验；该键不包含下载 tag、资产列表或 URL。
-- **宿主报 `payload_state: not_configured` / `gemini_public_key_missing`**：确认已提供本地签名载荷及匹配的验签公钥，再使用 `prepare-gemini --gemini-payload-source DIR` 准备宿主；重新执行不再自动获取载荷或公钥。
+- **签名载荷与验签公钥**：订阅后由面板下载，或通过 `--gemini-payload-source DIR` 提供本地签名产物及其验签公钥。发行公钥的大小和 SHA-256 摘要随 [`deploy/payload.json`](../deploy/payload.json) 的 `geminiPublicKeyPin` 提供，用于载荷的信任校验，以及安装内核之前的订阅校验；该键不包含下载 tag、资产列表或 URL。
+- **宿主报 `payload_state: not_configured` / `gemini_payload_source_missing`**：还没有安装内核，订阅后在「设置 → Google → 宿主」下载安装。
+- **宿主报 `gemini_public_key_missing`**：使用本地签名载荷时，确认已提供匹配的验签公钥，再执行 `prepare-gemini --gemini-payload-source DIR`；重新执行不会自动获取载荷或公钥。
 - **授权凭证（需单独获取并在面板兑换）**：本地载荷的验签不代替授权；激活推理所需的宿主订阅兑换码 `CRAGR1.…`（或兼容旧版清单的 `CGG1-…`）需通过官方 CRAG 订阅或维护者渠道单独获取，并在面板「订阅 CRAG」或「导入 → Gemini」兑换激活。上方第 6 步的签发脚本仅适用于自建发行方私下签发自管载荷。
 
 ## 导入与验收边界
@@ -59,7 +68,7 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 | --------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------- |
 | `PUT /concurrency`          | `{max_concurrency}`，`1–64` 整数                     | 环境视图，含更新后的 `max_concurrency`                                  |
 | `POST /proxy/probe`         | 无                                                   | `ok`、`latency_ms`，失败附 `code`                                       |
-| `PUT /proxy`                | `{proxy_id}`                                         | 环境视图；目标代理的 Gemini 席位已被别的环境占满时 `409 gemini_proxy_seat_taken`（见 `bind_limit_gemini`） |
+| `PUT /proxy`                | `{proxy_id}`                                         | 环境视图；目标代理的 Gemini 席位已被别的环境占满时 `409 gemini_proxy_seat_taken`（见 `bind_limit`） |
 | `POST /models`              | 无                                                                | 环境视图，含 `models`、`models_discovered` 及可选 `model_efforts`       |
 | `POST /usage`               | 无（单账号单飞去重，宿主在独立临时沙箱 `HOME` 执行 `agy -p /usage --output-format json`，失败保留上次有效额度） | `{ok,id,source:'agy_usage',environment,probe}`                          |
 | `POST /test-chat`           | `{model,prompt,effort?}`，限现拉模型和 4096 UTF-8 字节提示词；`effort` 可选 | `{run_id}`                                                              |

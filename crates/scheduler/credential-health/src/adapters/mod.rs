@@ -1,5 +1,3 @@
-//! Translate provider evidence without applying health policy.
-
 pub mod claude;
 pub mod codex;
 pub mod gemini;
@@ -40,6 +38,10 @@ pub struct HttpEvidence {
     pub html_or_edge_403: bool,
     #[serde(default)]
     pub quota_exhausted_confirmed: Option<bool>,
+}
+
+pub fn is_identity_drift(status: Option<u16>, code: Option<&str>) -> bool {
+    status == Some(409) && code == Some("principal_identity_drift")
 }
 
 pub(super) fn successful(status: Option<u16>) -> bool {

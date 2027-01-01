@@ -13,9 +13,12 @@ import { api } from '@/lib/api'
 import {
   captureLoginAuthUrl,
   formatTerminalCloseNote,
+  isGeminiOfficialLogin,
   loginAuthUrl,
+  loginTerminalRows,
   parseTerminalFrame,
   reconnectTerminalSocket,
+  terminalPastePlan,
   type LoginAuthProvider,
   type LoginCommit,
 } from '@/lib/login-terminal'
@@ -30,7 +33,6 @@ import { Button } from '@/components/ui/button'
 
 type Phase = 'connecting' | 'open' | 'closed'
 
-/** 快捷指令可调用面板接口，或在空提示符发送槽内命令。 */
 export type SlashCommand = {
   name: string
   desc: string
@@ -45,7 +47,6 @@ const RESET = '\x1b[0m'
 const HEARTBEAT_INTERVAL_MS = 15_000
 const PING_FRAME = JSON.stringify({ t: 'ping' })
 
-/** 调用方指令 + 内置 `/help` `/clear`；没有调用方指令时不启用快捷指令。 */
 function withBuiltins(own: SlashCommand[]): SlashCommand[] {
   if (!own.length) return []
   const list: SlashCommand[] = [
@@ -61,11 +62,6 @@ function withBuiltins(own: SlashCommand[]): SlashCommand[] {
   return list
 }
 
-/**
- * xterm ↔ WebSocket ↔ 远端 TTY（集群节点 SSH shell / 槽容器 exec）。浏览器
- * 不能在 WebSocket 握手上带 Authorization，所以每次连接先用面板会话换一张
- * 30s 一次性 ticket。传入 `commands` 时启用 `/` 快捷指令与按钮栏。
- */
 export type LoginTerminalHandle = {
   paste: (text: string) => boolean
   focus: () => void
@@ -88,6 +84,7 @@ export const WsTerminal = forwardRef<
     fontSize?: number
     onLogin?: (result: LoginCommit) => void
     onAuthUrl?: (url: string) => void
+    onAuthError?: (message: string) => void
   }
 >(function WsTerminal(
   {
@@ -104,13 +101,14 @@ export const WsTerminal = forwardRef<
     fontSize,
     onLogin,
     onAuthUrl,
+    onAuthError,
   },
   ref
 ) {
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const connectedRef = useRef(false)
-  const sendRef = useRef<(data: string) => void>(() => {})
+  const sendRef = useRef<(data: string, userInput?: boolean) => void>(() => {})
   const pendingMessagesRef = useRef<string[]>([])
   const lineRef = useRef<SlashLine>(SLASH_IDLE)
   const busyRef = useRef(false)
@@ -137,10 +135,6 @@ export const WsTerminal = forwardRef<
     commandsRef.current = commands || []
   }, [commands])
 
-  /**
-   * `echoed` = 终端里已本地回显的指令字符数（键入触发）；按钮触发为 0，
-   * 由这里补写指令名，看起来同手敲一致。
-   */
   const execute = useCallback(async (name: string, echoed: number) => {
     const term = termRef.current
     const cmd = withBuiltins(commandsRef.current).find((c) => c.name === name)
@@ -150,7 +144,6 @@ export const WsTerminal = forwardRef<
       return
     }
     const line = lineRef.current
-    // 按钮触发时 shell 行里若已有半截输入，执行完不能替它按回车。
     const shellLineEmpty = echoed > 0 || line.clean || line.buf !== null
     if (!echoed && line.buf !== null) term.write(eraseEcho(line.buf.length))
     lineRef.current = shellLineEmpty ? SLASH_IDLE : line
@@ -182,10 +175,8 @@ export const WsTerminal = forwardRef<
       busyRef.current = false
       setRunning('')
     }
-    // 指令跑的时候终端可能已被关掉或重开。
     if (termRef.current !== term) return
     for (const row of rows) term.write(`${row}\r\n`)
-    // 空行回车只让 shell 重画提示符。
     if (shellLineEmpty) sendRef.current('\r')
   }, [])
 
@@ -195,6 +186,8 @@ export const WsTerminal = forwardRef<
   onLoginRef.current = onLogin
   const onAuthUrlRef = useRef(onAuthUrl)
   onAuthUrlRef.current = onAuthUrl
+  const onAuthErrorRef = useRef(onAuthError)
+  onAuthErrorRef.current = onAuthError
   const onCliBinRef = useRef(onCliBin)
   onCliBinRef.current = onCliBin
   const onConnectionRef = useRef(onConnectionChange)
@@ -211,6 +204,8 @@ export const WsTerminal = forwardRef<
       if (!url || url === seenUrl || loginConfirmed || framedError) return
       seenUrl = url
       onAuthUrlRef.current?.(url)
+      if (isGeminiOfficialLogin(officialLogin, authProvider))
+        termRef.current?.focus()
     }
     const term = new Terminal({
       cursorBlink: true,
@@ -240,7 +235,29 @@ export const WsTerminal = forwardRef<
       }
       return true
     })
+    const userInputPendingRef = { current: false }
     term.attachCustomKeyEventHandler((event) => {
+      const isPasteShortcut =
+        event.type === 'keydown' &&
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        event.key.toLowerCase() === 'v'
+      if (
+        event.type === 'keydown' &&
+        !isPasteShortcut &&
+        ![
+          'Alt',
+          'CapsLock',
+          'Control',
+          'Fn',
+          'Meta',
+          'NumLock',
+          'ScrollLock',
+          'Shift',
+        ].includes(event.key)
+      ) {
+        userInputPendingRef.current = true
+      }
       if (
         event.type !== 'keydown' ||
         !(event.ctrlKey || event.metaKey) ||
@@ -255,7 +272,10 @@ export const WsTerminal = forwardRef<
       void navigator.clipboard
         ?.readText()
         .then((text) => {
-          if (text && termRef.current === term) term.paste(text)
+          if (text && termRef.current === term) {
+            userInputPendingRef.current = true
+            term.paste(text)
+          }
         })
         .catch(() => {})
       return false
@@ -305,16 +325,17 @@ export const WsTerminal = forwardRef<
         ws.send(payload)
         return
       }
-      // Do not queue input while the native login session is disconnected.
       if (officialLogin && input.t === 'd') return
       if (!ws || ws.readyState === WebSocket.CONNECTING) {
         const pending = pendingMessagesRef.current
         if (pending.length < 512) pending.push(payload)
       }
     }
-    sendRef.current = (d) => send({ t: 'd', d })
+    sendRef.current = (d, userInput = false) =>
+      send({ t: 'd', d, ...(userInput ? { user: true } : {}) })
     const onData = term.onData((d) => {
-      // 指令执行中丢弃键入：否则 shell 回显会和输出交错，结束时的回车还会把它执行掉。
+      const userInput = userInputPendingRef.current
+      userInputPendingRef.current = false
       if (busyRef.current) return
       const step = slashInput(
         lineRef.current,
@@ -327,12 +348,17 @@ export const WsTerminal = forwardRef<
       lineRef.current = step.line
       for (const a of step.actions) {
         if (a.kind === 'echo') term.write(a.data)
-        else if (a.kind === 'shell') send({ t: 'd', d: a.data })
+        else if (a.kind === 'shell')
+          send({ t: 'd', d: a.data, ...(userInput ? { user: true } : {}) })
         else void execute(a.name, a.echoed)
       }
     })
     const onResize = term.onResize(({ cols, rows }) =>
-      send({ t: 'r', c: cols, r: rows })
+      send({
+        t: 'r',
+        c: cols,
+        r: loginTerminalRows(rows, officialLogin, authProvider),
+      })
     )
     const observer = new ResizeObserver(fitTerminal)
     observer.observe(host)
@@ -349,7 +375,9 @@ export const WsTerminal = forwardRef<
         base.search = new URLSearchParams({
           ticket,
           cols: String(term.cols),
-          rows: String(term.rows),
+          rows: String(
+            loginTerminalRows(term.rows, officialLogin, authProvider)
+          ),
           ...(officialLogin ? { login: '1' } : {}),
         }).toString()
         ws = new WebSocket(base.toString())
@@ -405,6 +433,7 @@ export const WsTerminal = forwardRef<
               connectedRef.current = false
               onConnectionRef.current?.(false)
               term.options.disableStdin = true
+              onAuthErrorRef.current?.(msg.message)
             }
             setNote(msg.message)
           }
@@ -501,9 +530,15 @@ export const WsTerminal = forwardRef<
         ) {
           return false
         }
-        termRef.current.paste(value.replace(/[\r\n]+$/, ''))
-        sendRef.current('\r')
-        if (!officialLogin) termRef.current.focus()
+        const plan = terminalPastePlan(value, officialLogin, authProvider)
+        if (!plan) return false
+        if (plan.kind === 'gemini-frame') {
+          sendRef.current(plan.input, true)
+        } else {
+          termRef.current.paste(plan.text)
+          sendRef.current(plan.submit)
+          if (plan.focus) termRef.current.focus()
+        }
         return true
       },
       focus() {
@@ -511,7 +546,7 @@ export const WsTerminal = forwardRef<
       },
       reconnect: triggerReconnect,
     }),
-    [officialLogin, triggerReconnect]
+    [authProvider, officialLogin, triggerReconnect]
   )
   return (
     <div className='flex h-full min-h-0 flex-col gap-2'>

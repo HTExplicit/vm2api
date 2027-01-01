@@ -67,10 +67,10 @@ describe('fleet lifetime usage', () => {
       { ...codex, id: 'codex-2' },
       { id: 'retained', total_cost: 2, total_tokens: 20 },
     ]
-    expect(sumVmLifetimeUsage(vms)).toEqual({ cost: 62, tokens: 620 })
+    expect(sumVmLifetimeUsage(vms)).toEqual({ cost: 52, tokens: 520 })
     expect(sumVmLifetimeUsage([...vms].reverse())).toEqual({
-      cost: 62,
-      tokens: 620,
+      cost: 52,
+      tokens: 520,
     })
   })
 })
@@ -146,12 +146,10 @@ describe('vm cost ledger labels', () => {
       cost: 19,
       tokens: 41,
     })
-    // 可见标签本身必须能区分两种口径：`note` 走 `title`，触屏无悬停、
-    // 这两处又是不可聚焦的 `<td>`/`<span>`，不能让它承载唯一的区分。
     expect(retained[2].label).not.toBe(archived[2].label)
   })
 
-  it('prefers credential_lifecycle for cost/tokens/requests and labels ledger as 凭证累计', () => {
+  it('uses the merged lifetime usage for cost/tokens/requests', () => {
     const lcVm = {
       id: 'vm-a-01',
       total_cost: 4,
@@ -172,9 +170,9 @@ describe('vm cost ledger labels', () => {
       },
     } as Vm
 
-    expect(vmTotalCost(lcVm)).toBe(18.5)
-    expect(vmTotalTokens(lcVm)).toBe(120_000)
-    expect(vmTotalRequests(lcVm)).toBe(42)
+    expect(vmTotalCost(lcVm)).toBe(12)
+    expect(vmTotalTokens(lcVm)).toBe(30)
+    expect(vmTotalRequests(lcVm)).toBe(2)
     expect(formatLifecycleDuration(90_000_000)).toBe('1天1时')
     expect(formatLifecycleDuration(45_000)).toBe('45秒')
     expect(credentialLifecycleTooltip(lcVm.credential_lifecycle)).toContain(
@@ -182,11 +180,16 @@ describe('vm cost ledger labels', () => {
     )
     const ledger = vmCostLedger(lcVm)
     expect(ledger[2]).toMatchObject({
-      label: '凭证累计',
-      cost: 18.5,
-      tokens: 120_000,
+      label: '账号总计',
+      cost: 12,
+      tokens: 30,
     })
-    expect(ledger[2].note).toContain('凭证全生命周期统计')
+    expect(ledger[2].note).toBe('账号总计')
+
+    const restarted = { ...lcVm, billing_restarted: true }
+    expect(vmTotalCost(restarted)).toBe(18.5)
+    expect(vmTotalTokens(restarted)).toBe(120_000)
+    expect(vmTotalRequests(restarted)).toBe(42)
   })
 
   it('falls back to lifetime_usage when credential_lifecycle has zero usage and merges Gemini account rows', () => {
@@ -216,7 +219,6 @@ describe('vm cost ledger labels', () => {
     expect(vmTotalTokens(geminiVm)).toBe(900_000)
     expect(vmCostLedger(geminiVm)[2].label).toBe('账号总计')
 
-    // Newly swapped credential with both zero stays zero.
     const swapped = {
       ...geminiVm,
       lifetime_usage: { cost: 0, tokens: 0, requests: 0 },

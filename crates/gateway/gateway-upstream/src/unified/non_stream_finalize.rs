@@ -1,28 +1,23 @@
-//! Non-streaming response collection and post-lease-release finalization helpers.
-//!
-//! Extracted verbatim from `execute_unified_inner` Step 5 non-streaming paths. Lease commit/release,
-//! sanitizer prefix-cache confirmation, quota-read completion, and all retry/failover error branches
-//! remain directly inside `execute_unified_inner`.
-
 use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, BTreeMap, Bytes, CanonicalStreamError, CcIdentity,
     ClientCancelDropState, ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse,
     CompactString, DebugOutboundCapture, DebugResponseCapture, ExtraBillingUsage, FailoverRunner,
-    FlatBlock, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry, GeminiTurnLogAction,
-    HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant, MAX_UPSTREAM_JSON_BYTES,
-    NormalizedFlatRequest, ParsedInbound, PersonaHideConfig, PersonaResponseMaskConfig,
-    ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog, SlotContext, SseCollectionDeadline,
-    SseEventData, StatusCode, TargetChannel, ToolContinuationRecord, UnifiedRawStream,
-    UnifiedRequestContext, UnifiedUsageLogMeta, Value, WireProtocol,
-    advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    FlatBlock, FlatStopReason, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry,
+    GeminiTurnLogAction, HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant,
+    MAX_UPSTREAM_JSON_BYTES, NormalizedFlatRequest, ParsedInbound, PersonaHideConfig,
+    PersonaResponseMaskConfig, ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog,
+    SlotContext, SseCollectionDeadline, SseEventData, StatusCode, TargetChannel,
+    ToolContinuationRecord, UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, Value,
+    WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, assemble_native_anthropic_message_from_sse_with_id_map,
     build_client_response_renderer, collect_response_custom_call_ids,
     collect_response_namespaced_tools, finalize_gemini_tool_continuation,
     finalize_native_anthropic_json_with_id_map, flat_stop_reason_to_log,
     hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
     mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
-    observe_sse_billing_frame, record_session_last_message_id, response_history_directives,
-    session_id_for_log,
+    observe_sse_billing_frame, record_session_last_message_id, refusal_recovery_grace,
+    response_history_directives, session_id_for_log, stop_reason_denies_tool_continuation,
+    tool_continuation_session_scope,
 };
 
 pub(super) struct NativeAnthropicRestoreCtx<'a> {
@@ -145,7 +140,10 @@ pub(super) async fn collect_native_anthropic_non_stream(
         if let Some(err) = stream_err {
             Err(err)
         } else {
-            frames.extend(framer.finish_events());
+            if let Some((name, data)) = framer.finish_events() {
+                diagnostics.observe_frame(name.as_deref(), &data);
+                frames.push((name, data));
+            }
             assemble_native_anthropic_message_from_sse_with_id_map(
                 &frames,
                 Some(account_id),
@@ -168,7 +166,6 @@ pub(super) struct NativeAnthropicFinalizeArgs<'a> {
     pub(super) upstream_model: &'a str,
     pub(super) target_channel: TargetChannel,
     pub(super) is_official_aux: bool,
-    /// Platform of the serving account when a refusal may be written back, else `None`.
     pub(super) risk_platform: Option<&'static str>,
     pub(super) attempt_outbound_epoch: &'a str,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
@@ -213,7 +210,6 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) is_official_aux: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) is_gemini_compact: bool,
-    /// Platform of the serving account when a refusal may be written back, else `None`.
     pub(super) risk_platform: Option<&'static str>,
     pub(super) session_id: &'a CompactString,
     pub(super) attempt_outbound_epoch: &'a str,
@@ -248,6 +244,7 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) attempt_outbound_capture: Option<DebugOutboundCapture>,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
+    pub(super) committed_home_path: Option<&'a super::attempt_prep::PendingHomePathCommit>,
 }
 
 impl FailoverRunner {
@@ -258,8 +255,6 @@ impl FailoverRunner {
         reply_injection: Option<&std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
         args: NativeAnthropicFinalizeArgs<'_>,
     ) -> RenderedClientResponse {
-        // The response side of `claude-translation`: the native passthrough keeps its raw
-        // Anthropic body, so the segments are appended to the content blocks directly —
         // display copy only, never touching usage or the gateway's records.
         if let Some(reply) = reply_injection
             && let Ok(mut body) = serde_json::from_slice::<Value>(&native.body_bytes)
@@ -338,14 +333,50 @@ impl FailoverRunner {
                 );
             }
         }
+        let native_stop_str = flat_stop_reason_to_log(&native.stop_reason);
+        if stop_reason_denies_tool_continuation(
+            native_stop_str.as_deref(),
+            matches!(native.stop_reason, FlatStopReason::Refusal),
+        ) && native.body_bytes.windows(10).any(|w| w == b"\"tool_use\"")
+            && let Ok(val) = serde_json::from_slice::<Value>(&native.body_bytes)
+            && let Some(content) = val.get("content").and_then(Value::as_array)
+        {
+            let ids: Vec<&str> = content
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .filter_map(|b| b.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !ids.is_empty() {
+                let cont_scope = tool_continuation_session_scope(
+                    ctx.api_key.id.as_str(),
+                    effective_pre_session_id.as_deref(),
+                    facts.session_key.as_deref(),
+                );
+                self.non_resumable_tool_continuations()
+                    .record_non_resumable_tool_ids(
+                        ctx.api_key.id.as_str(),
+                        cont_scope.as_deref(),
+                        refusal_recovery_grace(native.stop_details_category.as_deref(), false),
+                        ids,
+                    );
+            }
+        }
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
-        // poison `refusal_guards`; only genuine upstream HTTP 400 responses may trigger bans.
-        let _ = (
-            inbound_body_json,
-            &risk_platform,
-            &deadline,
-            &inflight_token,
+        super::refusal::maybe_report_safe_jev_200_policy_stop(
+            self.pre_dispatch().as_ref(),
+            ctx,
+            WireProtocol::Anthropic,
+            risk_platform,
+            target_channel,
+            parsed_inbound.raw_json_arc().as_ref(),
+            Some(&native.stop_reason),
+            native_stop_str.as_deref(),
+            None,
+            None,
         );
+        let _ = (inbound_body_json, &deadline, &inflight_token);
         let mut extra_billing = ExtraBillingUsage::default();
         if native.web_search_requests > 0 {
             extra_billing.web_search_requests = native.web_search_requests;
@@ -534,12 +565,12 @@ impl FailoverRunner {
             log_cfg,
             attempt_outbound_capture,
             codex_degraded_cell,
+            committed_home_path,
         } = args;
         if !is_official_aux
             && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
             && let (Some(sk), Some(mid)) = (facts.session_key.as_deref(), decoder.last_message_id())
         {
-            // Only an upstream Anthropic ID can be sent back as previous_message_id.
             record_session_last_message_id(
                 sk,
                 slot_ctx.account_id.as_str(),
@@ -563,8 +594,18 @@ impl FailoverRunner {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&namespaced_tools, &collected);
+            let wire_id =
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id);
+            if let Some(hp) = committed_home_path
+                && !wire_id.is_empty()
+            {
+                self.session_home_paths().record_shared(
+                    format!("{}{wire_id}", hp.resp_key_prefix),
+                    Arc::clone(&hp.state),
+                );
+            }
             self.previous_responses().record_turn_with_metadata(
-                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
+                wire_id,
                 response_history_directives(shared_flat),
                 full_items,
                 shared_flat.tools.clone(),
@@ -576,14 +617,66 @@ impl FailoverRunner {
             );
         }
 
+        if matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        ) {
+            let decoded_stop_str = flat_stop_reason_to_log(&collected.stop_reason);
+            if stop_reason_denies_tool_continuation(
+                decoded_stop_str.as_deref(),
+                matches!(collected.stop_reason, FlatStopReason::Refusal),
+            ) {
+                let ids: Vec<&str> = collected
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        FlatBlock::ToolCall { call_id, .. } => {
+                            let trimmed = call_id.trim();
+                            (!trimmed.is_empty()).then_some(trimmed)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !ids.is_empty() {
+                    let cont_scope = tool_continuation_session_scope(
+                        ctx.api_key.id.as_str(),
+                        effective_pre_session_id.as_deref(),
+                        facts.session_key.as_deref(),
+                    );
+                    self.non_resumable_tool_continuations()
+                        .record_non_resumable_tool_ids(
+                            ctx.api_key.id.as_str(),
+                            cont_scope.as_deref(),
+                            refusal_recovery_grace(
+                                decoder
+                                    .stop_details_category()
+                                    .as_deref()
+                                    .or(extra_billing.stop_details_category.as_deref()),
+                                false,
+                            ),
+                            ids,
+                        );
+                }
+            }
+        }
+
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
-        // poison `refusal_guards`; only genuine upstream HTTP 400 responses may trigger bans.
-        let _ = (
-            inbound_body_json,
-            &risk_platform,
-            &deadline,
-            &inflight_token,
+        let collected_stop_str = flat_stop_reason_to_log(&collected.stop_reason);
+        super::refusal::maybe_report_safe_jev_200_policy_stop(
+            self.pre_dispatch().as_ref(),
+            ctx,
+            inbound_proto,
+            risk_platform,
+            target_channel,
+            parsed_inbound.raw_json_arc().as_ref(),
+            Some(&collected.stop_reason),
+            collected_stop_str.as_deref(),
+            decoder.gemini_raw_finish_reason(),
+            decoder.stop_details_category().as_deref(),
         );
+        let _ = (inbound_body_json, &deadline, &inflight_token);
 
         let req_service_tier = diagnostics
             .speed_trace

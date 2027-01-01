@@ -54,7 +54,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                 activeSessions: 2,
                 rpm: 10,
                 todayRequests: 42,
-                todayCost: 1.5,
+                todayActualCost: 1.5,
                 todayAvgDurationMs: 120,
               },
               isLoading: false,
@@ -79,11 +79,10 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                 until: '2026-12-20T00:00:00Z',
                 series: [],
                 seriesTotals: {},
-                metrics: { cost: [], requests: [], tokens: [] },
+                metrics: { actualCost: [], requests: [], tokens: [] },
                 totals: {
                   requests: 0,
                   errors: 0,
-                  cost: 0,
                   actualCost: 0,
                   tokens: 0,
                   inputTokens: 0,
@@ -96,7 +95,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                   avgDurationMs: null,
                   avgTtftMs: null,
                 },
-                deltas: { requests: null, cost: null, tokens: null },
+                detailSince: null,
               },
               isLoading: false,
               isPlaceholderData: false,
@@ -152,7 +151,6 @@ describe('statistics concurrent queries with me (§4.6 ④)', () => {
       )
     ).toBe(true)
 
-    // Shows structured chart + card skeletons instead of the old 2-bar QueryGate default
     expect(html).toContain('data-slot="chart-skeleton"')
     expect(html).toContain('data-slot="skeleton"')
   })
@@ -257,27 +255,16 @@ describe('statistics chunk loader failure recovery & fallback UI (P2⑤)', () =>
       return { default: FakeChart as never }
     })
 
-    // Silent preload must not cause unhandled rejection
     await expect(loader.warmStatisticsAreaChart()).resolves.toBeUndefined()
     expect(calls).toBe(1)
     expect(loader.getResolvedStatisticsAreaChart()).toBeNull()
 
-    // Second attempt retries instead of reusing rejected promise
     const mod = await loader.preloadStatisticsAreaChart()
     expect(calls).toBe(2)
     expect(mod.default).toBe(FakeChart)
     expect(loader.getResolvedStatisticsAreaChart()).toBe(FakeChart)
 
     loader.resetStatisticsAreaChartLoaderForTest()
-  })
-
-  it('renders error fallback UI with retry button when chart chunk fails to load', async () => {
-    const { ChartChunkFallback } = await import('./statistics-chart-card')
-    const html = renderToStaticMarkup(
-      <ChartChunkFallback height={240} onRetry={() => {}} />
-    )
-    expect(html).toContain('图表组件加载失败')
-    expect(html).toContain('重试')
   })
 })
 
@@ -307,7 +294,6 @@ describe('statistics skeleton layout alignment and aria-busy forwarding (P2⑧)'
         <StatisticsPage />
       </QueryClientProvider>
     )
-    // Overview card skeleton must match BentoGrid lg:grid-cols-4 and expose aria-busy="true"
     expect(pageHtml).toContain('lg:grid-cols-4')
     expect(
       pageHtml.match(/aria-busy="true"/g)?.length ?? 0

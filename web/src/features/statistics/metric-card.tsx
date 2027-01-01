@@ -64,7 +64,7 @@ const ACCENTS: Record<Accent, { glow: string; iconBg: string; text: string }> =
     },
   }
 
-export type MetricComparison = {
+type MetricComparison = {
   value: number
   label: string
   isPercentage?: boolean
@@ -72,7 +72,6 @@ export type MetricComparison = {
 
 const ANIMATION_MS = 200
 
-/** 数值变化时按 ease-out-cubic 在 400ms 内滚动到新值（hub BentoMetricCard）。 */
 function useAnimatedNumber(value: number) {
   const [display, setDisplay] = useState(value)
   const [animating, setAnimating] = useState(false)

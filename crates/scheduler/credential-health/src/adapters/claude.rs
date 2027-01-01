@@ -15,7 +15,6 @@ pub struct Evidence {
     pub quota_headers: Vec<QuotaWindow>,
 }
 
-/// Parsed from Anthropic unified status/reset headers by the transport boundary.
 #[derive(Debug, Deserialize)]
 pub struct QuotaWindow {
     pub scope: Scope,
@@ -47,6 +46,11 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         return origin.observation(vec![]);
     }
     let http = &raw.http;
+    if super::is_identity_drift(http.http_status, http.error_code.as_deref()) {
+        return origin.observation(vec![
+            Signal::account(IdentityDrift).with_http_status(http.http_status),
+        ]);
+    }
     if let Some(path) = http.path_failure() {
         return origin.observation(vec![path]);
     }

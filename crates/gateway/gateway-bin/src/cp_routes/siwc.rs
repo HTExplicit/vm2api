@@ -55,6 +55,7 @@ fn active(vm: &Value) -> bool {
         && vm["runtime"]["stopped"] != true
 }
 async fn handle(
+    axum::extract::State(state): axum::extract::State<PanelState>,
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
@@ -75,6 +76,12 @@ async fn handle(
     let session = body["session_id"].as_str().unwrap_or_default();
     if meta.method != "GET" && !codex_maint_exclusive(&cp) {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "not_leader");
+    }
+    if action == "bind"
+        && let Err(response) =
+            vm2_panel::handlers::siwc_terms::require_current_terms(&state, &auth).await
+    {
+        return response;
     }
     let result = match (meta.method.as_str(), action) {
         ("GET", "siwc") => slot.view(),

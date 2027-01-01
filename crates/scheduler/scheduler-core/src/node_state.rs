@@ -1,11 +1,5 @@
-//! Cold/hot separated per-node runtime state.
-//!
-//! - `AtomicNodeFast` (`#[repr(align(64))]`): cache-line-aligned lock-free hot state.
-//!   - `packed_cap`: `[0..16] in_flight | [16..32] external_in_flight | [32..48] eff_max_concurrency | [48..64] flags`.
-//!   - `in_flight` (low 16 bits) is modified ONLY via atomic CAS (`try_inc_inflight_cas` / `dec_inflight`),
-//!     while upper 48 bits are synchronized under `NodeRuntimeState::inner` via CAS preserving low 16 bits.
-//! - `NodeMutable`: cold metadata, active session maps, RPM ring, model/group cooldowns & quotas,
-//!   and O(1) bounded top-4 recent-session occupancy cache (eliminating 12k `session_sticks` scans).
+//! `packed_cap`: `[0..16] in_flight | [16..32] external_in_flight | [32..48] eff_max_concurrency | [48..64] flags`.
+//! Low 16 bits mutate ONLY via atomic CAS; upper 48 bits sync under `NodeRuntimeState::inner` preserving low 16 bits.
 
 use compact_str::CompactString;
 use parking_lot::Mutex;
@@ -28,24 +22,15 @@ pub const FLAG_LICENSE_INVALID: u16 = 1 << 5;
 pub const FLAG_HOST_MEM_PRESSURE: u16 = 1 << 6;
 pub const FLAG_NEW_SESSIONS_BLOCKED: u16 = 1 << 7;
 pub const FLAG_PROBE_IN_FLIGHT: u16 = 1 << 8;
-/// Set when cold maps/overrides/cooldowns need inspection OR before first `sync_fast`.
 pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
-/// Set when `sink_seq > 0` was caused by HTTP 429 rate-limiting (global `restricted_band = 1`).
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
 const FLAG_CODEX_QUOTA_CHECKED: u16 = 1 << 11;
 const FLAG_CODEX_QUOTA_LIMITED: u16 = 1 << 12;
+pub const FLAG_RECOVERY_WARMUP: u16 = 1 << 13;
 
-// Six default worker health intervals. PoolHealth supplies the configured window.
 const DEFAULT_KERNEL_HEALTH_WINDOW_MS: u64 = 6 * 5_000;
-/// The most requests a Gemini kernel runs for one account. The host cuts its limit to this.
 const GEMINI_KERNEL_LIMIT: u32 = 64;
 
-/// Effective `sink_seq` at `now_ms`.
-///
-/// A non-429 sink carries `sink_expires_at_ms != 0` and
-/// stops demoting the node once that instant has passed, so it can win a trial request again
-/// without waiting for a success or an operator `unrest`. `expires_at_ms == 0` never expires
-/// (429 sinks and every sink written before this field existed).
 #[inline]
 fn effective_sink_seq_at(sink_seq: u64, expires_at_ms: u64, now_ms: u64) -> u64 {
     if sink_seq > 0 && expires_at_ms != 0 && now_ms >= expires_at_ms {
@@ -55,11 +40,9 @@ fn effective_sink_seq_at(sink_seq: u64, expires_at_ms: u64, now_ms: u64) -> u64 
     }
 }
 
-/// Flags that make a node immediately unavailable (regardless of request type).
 pub const HARD_UNAVAIL_FLAGS: u16 =
     FLAG_UNSCHEDULABLE | FLAG_PERMANENT_BAN | FLAG_PROXY_NOT_READY | FLAG_LICENSE_INVALID;
 
-/// Flags that require checking cold state during Stage 0 evaluation.
 pub const COLD_INSPECT_FLAGS: u16 = FLAG_COLD_INSPECT;
 
 #[inline]
@@ -95,7 +78,6 @@ pub struct RecentStickSlot {
     pub expires_at_ms: u64,
 }
 
-/// An idle conversation window of a Codex account. Other accounts never hold one.
 #[derive(Clone, Debug)]
 pub struct HeldSeatEntry {
     pub last_seen_ms: u64,
@@ -103,11 +85,9 @@ pub struct HeldSeatEntry {
     pub is_primary: bool,
 }
 
-/// Cache-line aligned hot atomic state read lock-free in Stage 0 and CAS-reserved on fast path.
 #[repr(align(64))]
 #[derive(Debug)]
 pub struct AtomicNodeFast {
-    /// `[0..16] in_flight | [16..32] external_in_flight | [32..48] eff_max_concurrency | [48..64] flags`.
     pub packed_cap: AtomicU64,
     pub active_sessions_count: AtomicU32,
     pub active_primary_sessions_count: AtomicU32,
@@ -118,26 +98,24 @@ pub struct AtomicNodeFast {
     pub rpm_oldest_ms: AtomicU64,
     pub node_cooldown_until_ms: AtomicU64,
     pub sink_seq: AtomicU64,
-    /// Mirror of `NodeMutable::sink_expires_at_ms` (`0` = the sink never expires).
     pub sink_expires_at_ms: AtomicU64,
     pub quota_5h_bps: AtomicU32,
     pub quota_7d_bps: AtomicU32,
     pub quota_fable_7d_bps: AtomicU32,
     pub quota_reset_5h_at_ms: AtomicU64,
     pub quota_reset_7d_at_ms: AtomicU64,
+    pub codex_weight_reset_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
     pub last_success_at_ms: AtomicU64,
     pub soonest_reset_at_ms: AtomicU64,
-    /// One atomic keeps the zero-capacity signal and its expiry inseparable for ranking.
     pub kernel_full_until_ms: AtomicU64,
 }
 
 impl Default for AtomicNodeFast {
     fn default() -> Self {
         Self {
-            // Start with `FLAG_COLD_INSPECT` so direct `.inner.lock()` mutations in unit tests
-            // never read stale fast-path zeros; `SchedulerEngine` clears it on first `sync_fast`.
+            // Start with `FLAG_COLD_INSPECT` so direct `.inner.lock()` mutations never read stale fast-path zeros.
             packed_cap: AtomicU64::new(pack_cap_word(0, 0, u16::MAX, FLAG_COLD_INSPECT)),
             active_sessions_count: AtomicU32::new(0),
             active_primary_sessions_count: AtomicU32::new(0),
@@ -154,6 +132,7 @@ impl Default for AtomicNodeFast {
             quota_fable_7d_bps: AtomicU32::new(0),
             quota_reset_5h_at_ms: AtomicU64::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
+            codex_weight_reset_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
             last_success_at_ms: AtomicU64::new(0),
@@ -174,7 +153,6 @@ impl AtomicNodeFast {
         (self.packed_cap.load(Ordering::Acquire) & 0xFFFF) as u32
     }
 
-    /// Update upper 48 bits (`external`, `eff_max`, `flags`) atomically without touching `in_flight`.
     #[inline]
     pub fn store_upper(&self, external: u16, eff_max: u16, flags: u16) {
         let upper = ((external as u64) << 16) | ((eff_max as u64) << 32) | ((flags as u64) << 48);
@@ -185,10 +163,6 @@ impl AtomicNodeFast {
             });
     }
 
-    /// Lock-free single-word CAS reservation of 1 concurrency slot on `packed_cap`.
-    /// Validates `eff_max > 0`, `in_flight + external < eff_max`, and `!kernel_busy` (unless `is_admin_pin`),
-    /// plus `in_flight + external < cap_limit`. `overflow` raises both limits for a session
-    /// returning to this node; the caller rechecks it under the node lock.
     #[inline]
     pub fn try_inc_inflight_cas(&self, cap_limit: u32, overflow: u32, is_admin_pin: bool) -> bool {
         let cap_u16 = cap_limit.min(u16::MAX as u32) as u16;
@@ -216,7 +190,6 @@ impl AtomicNodeFast {
         }
     }
 
-    /// Decrement `in_flight` safely (saturating at 0).
     #[inline]
     pub fn dec_inflight(&self) {
         let _ = self
@@ -231,13 +204,11 @@ impl AtomicNodeFast {
             });
     }
 
-    /// Quick lock-free check whether this node has a free concurrency slot right now.
     #[inline]
     pub fn has_free_concurrency_fast(&self) -> bool {
         self.has_room_fast(0)
     }
 
-    /// The same check with the extra requests open to returning sessions.
     #[inline]
     pub fn has_room_fast(&self, overflow: u32) -> bool {
         let (in_f, ext, eff_max, flags) = self.load_packed();
@@ -246,8 +217,6 @@ impl AtomicNodeFast {
             && u32::from(in_f) + u32::from(ext) < u32::from(eff_max).saturating_add(overflow)
     }
 
-    /// Lock-free O(1) check: `true` when authoritative fast-path state (`FLAG_COLD_INSPECT` clear)
-    /// indicates this node is hard-unavailable or currently in a node-level cooldown.
     #[inline]
     pub fn is_fast_blocked_at(&self, now_ms: u64) -> bool {
         let (_, _, _, flags) = self.load_packed();
@@ -334,8 +303,6 @@ impl AtomicNodeFast {
     }
 }
 
-/// Upstream readings have independent clocks. The scheduler's default and expired
-/// values are both zero, so its effective admission counters cannot serve as samples.
 #[derive(Clone, Copy, Debug)]
 pub struct QuotaSample {
     pub used_pct: f32,
@@ -345,7 +312,6 @@ pub struct QuotaSample {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CodexPanelSample {
-    /// (value, ingress time) for the two independently sampled fields.
     pub used: Option<(f32, u64)>,
     pub reset: Option<(u64, u64)>,
     pub used_pending: bool,
@@ -354,21 +320,15 @@ pub struct CodexPanelSample {
 
 #[derive(Clone, Debug)]
 pub struct NodeMutable {
-    // Telemetry state (updated in-place via /nodes/telemetry without ArcSwap rebuild)
     pub schedulable: bool,
     pub unschedulable_reason: Option<CompactString>,
-    /// Set when Rust `DataPlane` marks a node unschedulable due to `auth_dead` /
-    /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
-    /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
+    /// DataPlane-owned lock: non-DataPlane telemetry cannot flip `schedulable` back to `true`.
     pub dataplane_locked_unschedulable: bool,
-    /// Snapshot of the reducer, published under the admission lock. The operator
-    /// switch remains in schedulable and is independent of a model test.
     pub gemini_health: Option<std::sync::Arc<credential_health::GeminiHealth>>,
     pub gemini_recheck: Option<CompactString>,
     /// Repeated writes of the same reason must invalidate an in-flight success verdict.
     pub credential_lock_generation: u64,
-    /// An operator stop can precede or follow a concurrent inference rejection.
-    /// Keep its reason independently while the data plane owns the displayed lock.
+    /// Preserves operator stop reason independently while DataPlane owns the displayed lock.
     pub gemini_operator_stop: Option<CompactString>,
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
@@ -378,46 +338,35 @@ pub struct NodeMutable {
     pub quota_reset_5h_at_ms: Option<u64>,
     pub quota_reset_7d_at_ms: Option<u64>,
     pub quota_reset_fable_7d_at_ms: Option<u64>,
-    /// Bounded fallback expiry for a rejected 5h/7d/7d_oi reading that lacked a real upstream
-    /// window reset timestamp (#4590). Never replaces a real future `quota_reset_*_at_ms`.
+    /// Bounded fallback expiry for reset-less rejections; never replaces a real future `quota_reset_*_at_ms`.
     pub quota_5h_fallback_expires_at_ms: Option<u64>,
     pub quota_7d_fallback_expires_at_ms: Option<u64>,
     pub quota_fable_7d_fallback_expires_at_ms: Option<u64>,
     pub quota_sample_account: Option<CompactString>,
     pub quota_samples: [Option<QuotaSample>; 2],
     pub codex_5h_absent: bool,
-    /// Sample time of the 5h / 7d / credits reading installed for `quota_sample_account`: a
-    /// traffic reading's ingress time or an official reading's upstream sample time. An official
-    /// reading sampled before it does not replace that field.
     pub quota_reading_sampled_ms: [Option<u64>; 5],
-    /// The last future sample time clamped per field (`codex_quota::FutureClamp`): the same
-    /// skewed reading re-sent keeps the time it got the first time.
     pub quota_future_clamps: [Option<FutureClamp>; 5],
-    /// Where each field's reading came from (`codex_quota::QuotaOrigin`): a passive frame this
-    /// node took itself and has not seen committed, a committed row revision, vm.json, or an
-    /// official / control-plane copy. A persisted seed decides a same-time tie by it.
     pub quota_reading_origin: [QuotaOrigin; 5],
-    /// Counter of the passive Codex frames this node applied (`QuotaOrigin::Local`).
     pub codex_grant: Option<scheduler_proto::CodexGrant>,
     pub quota_passive_gen: u64,
     pub codex_seed_pending: bool,
+    pub codex_held_week_sample_ms: Option<u64>,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
-    /// Epoch ms of the slot's latest OAuth credential rotation, as last reported by telemetry.
     pub credential_rotated_at_ms: Option<u64>,
-    /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
     pub openai_degraded_restricted: bool,
+    pub openai_degraded: bool,
+    pub recovery_warmup_max_concurrency: Option<u32>,
+    pub recovery_warmup_until_ms: u64,
+    pub codex_weight_reset_7d_at_ms: Option<u64>,
     pub daily_sessions_used: u32,
     pub daily_images_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
-    /// Set by version-neutral external overlays (e.g. an explicitly `google_ai_plan`-routed
-    /// shared account whose Google AI Plan OAuth is ready) so CRAG seat license expiry does
-    /// not block scheduling without mutating the underlying `crag_license_ok` telemetry bit.
     pub bypass_crag_license_gate: bool,
     pub temp_unschedulable_until_ms: Option<u64>,
     pub temp_unschedulable_reason: Option<CompactString>,
-    /// Set after any telemetry update to `temp_unschedulable_until_ms` (park, clear, or `0`).
     pub temp_park_live_authoritative: bool,
     pub plan_tier_override: Option<CompactString>,
     pub plan_tier_live_authoritative: bool,
@@ -439,50 +388,36 @@ pub struct NodeMutable {
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
     pub worker_capability_overrides: BTreeMap<String, bool>,
-    /// `worker_capability_overrides` is the running worker's live report only until this time.
     pub worker_capability_overrides_until_ms: u64,
     pub runtime_max_concurrency: Option<u32>,
     pub dataplane_reported_runtime_max_concurrency: bool,
     pub kernel_slots: Option<scheduler_proto::ipc::KernelSlots>,
-    /// The last shortfall of `usable_overflow` written to the log.
     pub logged_overflow: Option<(u32, scheduler_proto::ipc::StickyOverflowLimit)>,
     pub cached_cfg_max_concurrency: Option<u32>,
     pub kernel_busy: bool,
     pub dataplane_reported_kernel_busy: bool,
-    /// Free process slots of the wrap kernel when it reports a number (`ready_slots`);
-    /// `None` = no numeric report, admission falls back to the seat estimate.
     pub kernel_ready_slots: Option<u32>,
     pub kernel_ready_slots_until_ms: u64,
 
-    // Live capacity / concurrency state
     pub in_flight: u32,
-    /// Active leases currently occupying a concurrency slot on this node (`st` lock SSOT).
     pub live_leases: HashSet<LeaseId>,
-    /// Subset of `live_leases` that have confirmed first-byte / HTTP 200 (`commit()`).
     pub committed_leases: HashSet<LeaseId>,
     pub active_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_session_machines: HashMap<ScopedSessionKey, CompactString>,
     pub active_session_parents: HashMap<ScopedSessionKey, ScopedSessionKey>,
     pub active_primary_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_subagents: HashMap<ScopedSessionKey, u32>,
-    /// Sticky execution seats held across turns until idle TTL expiry (evictable via LRU when full).
     pub held_seats: HashMap<ScopedSessionKey, HeldSeatEntry>,
     // Expiry includes temporarily active roots. LRU only indexes evictable seats.
     pub held_expiry: BTreeSet<(u64, ScopedSessionKey)>,
     pub idle_lru: BTreeSet<(u64, u64, ScopedSessionKey)>,
     pub online_roots: u32,
     pub rpm_ring: VecDeque<u64>,
-    /// Bounded top-4 most recent distinct sticky sessions on this node (for O(1) idle-first check).
     pub recent_sessions: SmallVec<[RecentStickSlot; 4]>,
-    /// Bounded per-node read-only index of recently served OpenAI (`codex_vm`) conversations
-    /// (scoped by pool, family and caller), avoiding O(|session_sticks|) scans in `live_snapshot()`.
     pub codex_recent_sessions: HashMap<ScopedSessionKey, HeldSeatEntry>,
 
-    // Health / cooldown / sink state
     pub sink_seq: u64,
     pub sink_is_rate_limit: bool,
-    /// When a non-429 sink stops demoting the node;
-    /// `0` = never expires (429 sinks always leave this at `0`).
     pub sink_expires_at_ms: u64,
     pub permanent_unschedulable: bool,
     pub permanent_reason: Option<CompactString>,
@@ -492,69 +427,43 @@ pub struct NodeMutable {
     pub c_class_backoff_step: u32,
     pub first_byte_timeout_streak: u32,
     pub consecutive_failures: u32,
-    /// Consecutive `ErrorClass::AuthError` failures with no intervening confirmed HTTP 200.
-    /// At `>= CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD` (3), the node is locked out of scheduling
-    /// (`dataplane_locked_unschedulable = true`, `schedulable = false`) instead of cycling cooldowns.
     pub consecutive_auth_failures: u32,
-    /// Consecutive 429/529 failures the pool-wide anti-avalanche guard downgraded to a soft sink
-    /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
     pub anti_avalanche_soft_sinks: u32,
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
-    /// Checked only for audio, independent of node health and rate-limit probes.
     pub codex_audio_unsupported_until: HashMap<CompactString, u64>,
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
-    /// Last confirmed HTTP 200 success timestamp (epoch ms), used to separate realtime `auth_dead`
-    /// bans (<600s) from delayed discovery waves (>=3600s) and to arm cold-node canaries (>2h).
     pub last_success_at_ms: u64,
-    /// While `now_ms < canary_until_ms`, effective concurrency is capped to 1 for safe wakeup.
     pub canary_until_ms: u64,
 
-    // R1/R2 transient ban (Timeout / Server5xx, design §12-1 / §13.2). In-memory only.
-    /// End of the fixed ban window; `0` = not banned. Unavailable while `now < until`.
     pub transient_ban_until_ms: u64,
     pub transient_ban_cause: Option<TransientBanCause>,
-    /// Post-expiry decision recorded by `SchedulerEngine::resolve_transient_ban`; `None` while
-    /// the window is running or until the expired window has been resolved (still banned).
     pub transient_ban_hold: Option<TransientBanHold>,
-    /// Lease currently probing a half-open node (in flight while it is in `live_leases`).
     pub ban_probe_lease: Option<LeaseId>,
     pub ban_last_probe_at_ms: u64,
-    /// Why an expired window was extended (`credential_auto`, `node_cooldown`, `quota_park`);
-    /// `None` inside the original 30s window.
     pub transient_ban_wait: Option<&'static str>,
 }
 
-/// Cap on per-node retained OpenAI recent session entries for observability.
 const CODEX_RECENT_SESSION_MAX_ENTRIES: usize = 256;
 
-/// Fixed transient ban for Timeout / Server5xx (ted, design §13.2: "ban 30秒").
 pub const TRANSIENT_BAN_MS: u64 = 30_000;
-/// Minimum gap between two half-open probes on the same node (ted, Q1 = B).
 pub const BAN_PROBE_MIN_INTERVAL_MS: u64 = 1_000;
 
-/// What an expired transient ban is still waiting for.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TransientBanHold {
-    /// credential-health still holds an Account-scoped `Recovery::Probe` finding: one real
-    /// request may probe the node (at most one in flight, >= 1s apart); success releases it.
     HalfOpen,
-    /// Not released: `Recovery::UserAction` / `Recovery::Manual`, or (off/shadow) an invalid
-    /// account / permanent ban. Re-evaluated on every sweep.
     Held(&'static str),
 }
 
-/// Scheduling view of the transient ban at `now`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransientBanPhase {
     Clear,
-    /// Unavailable. `until_ms` is `Some` inside the fixed window, `None` when held or not yet
-    /// resolved after expiry.
+    /// `until_ms` is `Some` inside the fixed window, `None` when held or unresolved.
     Banned {
         until_ms: Option<u64>,
     },
-    /// Half-open: dispatchable only as the single probe.
+    /// Dispatchable only as the single half-open probe.
     HalfOpen {
         probe_ready: bool,
     },
@@ -590,10 +499,15 @@ impl Default for NodeMutable {
             codex_grant: None,
             quota_passive_gen: 0,
             codex_seed_pending: false,
+            codex_held_week_sample_ms: None,
             host_memory_pressure: false,
             new_sessions_blocked: false,
             credential_rotated_at_ms: None,
             openai_degraded_restricted: false,
+            openai_degraded: false,
+            recovery_warmup_max_concurrency: None,
+            recovery_warmup_until_ms: 0,
+            codex_weight_reset_7d_at_ms: None,
             daily_sessions_used: 0,
             daily_images_used: 0,
             proxy_ready: true,
@@ -716,7 +630,6 @@ impl NodeMutable {
         self.unschedulable_reason.clone()
     }
 
-    /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
     pub fn apply_transient_ban(&mut self, cause: TransientBanCause, now_ms: u64) {
         self.transient_ban_until_ms = now_ms.saturating_add(TRANSIENT_BAN_MS).max(1);
         self.transient_ban_cause = Some(cause);
@@ -767,7 +680,6 @@ impl NodeMutable {
         }
     }
 
-    /// `true` unless the node is ban-free or a half-open probe may be dispatched right now.
     #[inline]
     pub fn transient_ban_blocks_dispatch(&self, now_ms: u64) -> bool {
         !matches!(
@@ -776,7 +688,6 @@ impl NodeMutable {
         )
     }
 
-    /// Record a successful reservation: if the node is half-open, that lease becomes its probe.
     pub fn note_reserved_for_transient_ban(&mut self, lease_id: &LeaseId, now_ms: u64) {
         if matches!(
             self.transient_ban_phase(now_ms),
@@ -787,14 +698,12 @@ impl NodeMutable {
         }
     }
 
-    /// `true` when `lease_id` is the probe of a half-open transient ban.
     #[inline]
     pub fn is_half_open_probe_lease(&self, lease_id: &LeaseId) -> bool {
         self.ban_probe_lease.as_ref() == Some(lease_id)
             && self.transient_ban_hold == Some(TransientBanHold::HalfOpen)
     }
 
-    /// The half-open probe `lease_id` succeeded: release the ban. Returns `true` if released.
     pub fn release_transient_ban_on_probe_success(&mut self, lease_id: &LeaseId) -> bool {
         if self.is_half_open_probe_lease(lease_id) {
             self.clear_transient_ban();
@@ -861,11 +770,20 @@ impl NodeMutable {
                 f |= FLAG_CODEX_QUOTA_LIMITED;
             }
         }
+        if self.recovery_warmup_until_ms != 0
+            && self.recovery_warmup_max_concurrency.is_some_and(|c| c > 0)
+        {
+            f |= FLAG_RECOVERY_WARMUP;
+        }
         if !self.model_cooldowns.is_empty()
             || self.temp_unschedulable_until_ms.is_some()
             || self.temp_park_live_authoritative
             || !self.model_group_quotas.is_empty()
             || !self.model_group_cooldowns.is_empty()
+            || self
+                .gemini_health
+                .as_ref()
+                .is_some_and(|h| !h.groups.is_empty())
             || self.quota_override_live.is_some()
             || !self.model_allowlist_live.is_empty()
             || self.active_hours_window_live.is_some()
@@ -877,10 +795,23 @@ impl NodeMutable {
             || self.openai_degraded_restricted
             // The canary limit depends on the clock, which the packed word cannot hold.
             || self.canary_until_ms != 0
+            || self.recovery_warmup_until_ms != 0
         {
             f |= FLAG_COLD_INSPECT;
         }
         f
+    }
+
+    pub fn codex_degraded(&self) -> bool {
+        self.openai_degraded || self.openai_degraded_restricted
+    }
+
+    pub fn codex_weight_reset_ms(&self) -> Option<u64> {
+        if self.codex_degraded() {
+            return None;
+        }
+        self.quota_reset_7d_at_ms
+            .or(self.codex_weight_reset_7d_at_ms)
     }
 
     pub fn cached_effective_max_u16(&self) -> u16 {
@@ -896,7 +827,6 @@ impl NodeMutable {
         max_c.min(u16::MAX as u32) as u16
     }
 
-    /// Sync all non-`in_flight` fields to `AtomicNodeFast` (safe under `NodeMutable` lock).
     pub fn sync_fast(&self, fast: &AtomicNodeFast) {
         fast.store_upper(
             self.external_in_flight.min(u16::MAX as u32) as u16,
@@ -941,6 +871,8 @@ impl NodeMutable {
             .store(self.quota_reset_5h_at_ms.unwrap_or(0), Ordering::Release);
         fast.quota_reset_7d_at_ms
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
+        fast.codex_weight_reset_ms
+            .store(self.codex_weight_reset_ms().unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
         fast.kernel_full_until_ms
@@ -960,7 +892,6 @@ impl NodeMutable {
             .store(soonest.unwrap_or(0), Ordering::Release);
     }
 
-    /// Record a live sticky session sighting in O(1) bounded top-4 recent slots.
     pub fn record_recent_session(
         &mut self,
         key: &ScopedSessionKey,
@@ -1135,9 +1066,7 @@ impl NodeMutable {
                 }
             }
         } else if control_plane_only {
-            // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
-            // set the hard-unschedulable lock. A ControlPlane-written auth reason such as
-            // `oauth_revoked` must stay clearable by ControlPlane once credentials are re-imported.
+            // Lock out ControlPlane `schedulable=true` only when DataPlane set the lock; ControlPlane-set auth reasons stay clearable.
             let dp_locked = self.dataplane_locked_unschedulable;
             if let Some(v) = upd.schedulable {
                 if !v {
@@ -1285,8 +1214,6 @@ impl NodeMutable {
             }
             self.host_memory_pressure = v;
         }
-        // The rotation time is a control-plane fact about the slot's credential file; the data
-        // plane never reports it.
         if source != TelemetrySource::DataPlane
             && let Some(v) = upd.credential_rotated_at_ms
         {
@@ -1329,7 +1256,6 @@ impl NodeMutable {
                 .temp_unschedulable_reason
                 .as_ref()
                 .and_then(|o| o.as_deref());
-            // A kernel-local park protects itself only while it runs, and yields to a real park.
             let kernel_park_yields = self.temp_unschedulable_reason.as_deref()
                 == Some(crate::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE)
                 && (self
@@ -1393,18 +1319,51 @@ impl NodeMutable {
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
         }
+        if let Some(v) = upd.openai_degraded {
+            self.openai_degraded = v;
+        }
+        if let Some(ms) = upd.codex_weight_reset_7d_at_ms {
+            self.codex_weight_reset_7d_at_ms = (ms > 0).then_some(ms);
+        }
         if let Some(v) = upd.openai_degraded_restricted {
             if self.openai_degraded_restricted && !v {
                 became_freer = true;
             }
             self.openai_degraded_restricted = v;
         }
+        if let Some(warmup_opt) = &upd.openai_recovery_warmup {
+            let prev = (
+                self.recovery_warmup_max_concurrency,
+                self.recovery_warmup_until_ms,
+            );
+            match warmup_opt {
+                Some(w) if w.max_concurrency > 0 && w.until_ms > 0 => {
+                    self.recovery_warmup_max_concurrency = Some(w.max_concurrency);
+                    self.recovery_warmup_until_ms = w.until_ms;
+                    if prev.0.is_some_and(|p| w.max_concurrency > p)
+                        || (prev.1 > 0 && w.until_ms < prev.1)
+                    {
+                        became_freer = true;
+                    }
+                }
+                _ => {
+                    if self.recovery_warmup_until_ms > 0 && !self.codex_degraded() {
+                        became_freer = true;
+                    }
+                    self.recovery_warmup_max_concurrency = None;
+                    self.recovery_warmup_until_ms = 0;
+                }
+            }
+        }
+        if self.codex_degraded() {
+            self.recovery_warmup_max_concurrency = None;
+            self.recovery_warmup_until_ms = 0;
+        }
         if let Some(groups) = &upd.model_group_quotas {
             if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_model_group_quotas = true;
             }
             if !control_plane_only || !self.dataplane_reported_model_group_quotas {
-                // Merge/upsert per model group key so incremental telemetry updates do not wipe sibling groups.
                 for (group_key, quota) in groups {
                     let key = CompactString::from(group_key.as_str());
                     let was_blocked = self.model_group_quotas.get(&key).is_some_and(|prev| {
@@ -1426,7 +1385,6 @@ impl NodeMutable {
             || upd.codex_credits_expires_at_ms.is_some()
             || upd.codex_credits_balance.is_some()
         {
-            // Older tick producers only sent an expiry for spendable credits.
             let fetched = |expires: Option<u64>| {
                 expires.and_then(|ms| ms.checked_sub(scheduler_proto::CODEX_CREDITS_TTL_MS))
             };
@@ -1436,8 +1394,7 @@ impl NodeMutable {
                         .or_else(|| fetched(upd.codex_credits_expires_at_ms.flatten()))
                 })
                 .flatten();
-            // A heartbeat re-reads storage. Its first future stamp has no reliable
-            // ordering against an already observed data-plane answer.
+            // Heartbeat re-reads storage; its first future stamp cannot outrank an already-observed data-plane reading.
             let skewed_tick =
                 cp_raw.is_some_and(|at| at > now_ms) && self.dataplane_reported_codex_credits;
             let cp_credits_at =
@@ -1489,7 +1446,6 @@ impl NodeMutable {
         }
         if let Some(caps) = &upd.runtime_capabilities {
             let mut caps = caps.clone();
-            // A concurrent topology refresh may still describe the installed payload.
             caps.extend(self.worker_capability_overrides.clone());
             if caps
                 .iter()
@@ -1595,7 +1551,6 @@ impl NodeMutable {
         }
     }
 
-    // Called before adding a turn and after removing it, while holding the node lock.
     pub(crate) fn begin_root_turn(&mut self, root: &ScopedSessionKey) {
         if !self.has_online_root(root) {
             self.online_roots += 1;
@@ -1695,7 +1650,7 @@ impl NodeMutable {
         self.online_roots
     }
 
-    // Dry-run reads cannot prune. Only visit the expired prefix in that case.
+    // Dry-run reads cannot prune; only visit the expired prefix.
     fn expired_idle_count(&self, now_ms: u64) -> u32 {
         self.held_expiry
             .iter()
@@ -1762,9 +1717,6 @@ impl NodeMutable {
         }
     }
 
-    /// `overflow` as far as the running kernel can serve it. A kernel that still
-    /// runs with the old limit would only queue the extra requests. A Gemini host that
-    /// reports no kernel limit is an older one, which gives its kernels no extra room.
     pub fn usable_overflow(&self, node: &scheduler_proto::BackendNodeConfig) -> u32 {
         let cap = &node.capacity;
         self.runtime_max_concurrency
@@ -1778,20 +1730,26 @@ impl NodeMutable {
             })
     }
 
-    /// A waking node runs one request at a time, returning sessions included.
+    pub fn active_recovery_warmup_at(&self, now_ms: u64) -> Option<u32> {
+        if self.recovery_warmup_until_ms > now_ms {
+            self.recovery_warmup_max_concurrency.filter(|&c| c > 0)
+        } else {
+            None
+        }
+    }
+
     pub fn usable_overflow_at(
         &self,
         node: &scheduler_proto::BackendNodeConfig,
         now_ms: u64,
     ) -> u32 {
-        if self.canary_until_ms > now_ms {
+        if self.canary_until_ms > now_ms || self.active_recovery_warmup_at(now_ms).is_some() {
             0
         } else {
             self.usable_overflow(node)
         }
     }
 
-    /// Why `usable_overflow` is below the configured number.
     pub fn overflow_limit(
         &self,
         node: &scheduler_proto::BackendNodeConfig,
@@ -1814,7 +1772,6 @@ impl NodeMutable {
         })
     }
 
-    /// Log a change of `overflow_limit` once.
     pub fn log_overflow_limit(&mut self, node: &scheduler_proto::BackendNodeConfig) {
         let usable = self.usable_overflow(node);
         let state = self.overflow_limit(node).map(|limit| (usable, limit));
@@ -1838,14 +1795,15 @@ impl NodeMutable {
         }
     }
 
-    /// Same as `effective_max_concurrency`, additionally capping to `1` while a cold-node
-    /// canary wakeup window is active (`now_ms < canary_until_ms`).
     pub fn effective_max_concurrency_at(&self, cap: &NodeCapacityConfig, now_ms: u64) -> u32 {
-        let base = self.effective_max_concurrency(cap);
-        if base > 1 && self.canary_until_ms > now_ms {
+        let mut limit = self.effective_max_concurrency(cap);
+        if let Some(warmup_cap) = self.active_recovery_warmup_at(now_ms) {
+            limit = limit.min(warmup_cap);
+        }
+        if limit > 1 && self.canary_until_ms > now_ms {
             1
         } else {
-            base
+            limit
         }
     }
 
@@ -1949,14 +1907,11 @@ impl NodeMutable {
         self.compute_soonest_reset_at(0)
     }
 
-    /// `sink_seq` as ranking sees it at `now_ms` (an expired non-429 sink reads as `0`).
     #[inline]
     pub fn effective_sink_seq(&self, now_ms: u64) -> u64 {
         effective_sink_seq_at(self.sink_seq, self.sink_expires_at_ms, now_ms)
     }
 
-    /// The running worker's last probe decisions while that answer is still inside its health
-    /// window: `None` before the first answer and once it expired (no topology input).
     pub fn fresh_worker_capabilities(&self, now_ms: u64) -> Option<&BTreeMap<String, bool>> {
         (now_ms < self.worker_capability_overrides_until_ms)
             .then_some(&self.worker_capability_overrides)
@@ -2029,16 +1984,13 @@ impl NodeMutable {
     }
 }
 
-/// Per-node runtime state: lock-free `AtomicNodeFast` + fine-grained non-nested `Mutex<NodeMutable>`.
 #[derive(Debug, Default)]
 pub struct NodeRuntimeState {
     pub(crate) codex_order: crate::engine::CodexOrder,
     pub fast: AtomicNodeFast,
     pub inner: Mutex<NodeMutable>,
-    /// Local requests that could bring a root online while awaiting the board.
-    /// No session, lease or Redis grant is issued by this counter.
     pub(crate) pending_new_roots: AtomicU32,
-    /// A cancelled claim may never produce a Redis release event.
+    pub(crate) pending_balanced: AtomicU32,
     pub(crate) pending_root_wake: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>>,
 }
 
@@ -2088,15 +2040,31 @@ impl NodeRuntimeState {
             .unwrap_or(false)
     }
 
-    pub(crate) fn bind_codex_grant(&self, grant: scheduler_proto::CodexGrant) {
+    pub(crate) fn bind_codex_grant(
+        &self,
+        grant: &scheduler_proto::CodexGrant,
+        now: u64,
+        member_changed: bool,
+    ) -> bool {
         let mut st = self.inner.lock();
+        let mut refresh = false;
         if let Some(previous) = &st.codex_grant
             && (previous.version != grant.version
                 || (previous.account_key != grant.account_key
                     && quota_account(&previous.account_key).is_some()))
         {
-            // An empty seed is still a generation change. Keep the frame counter monotonic
-            // so an acknowledgement in flight can never match the new occupant's first frame.
+            refresh = grant.version > previous.version
+                && !member_changed
+                && grant.account_key == previous.account_key
+                && grant.account_key.starts_with("openai:")
+                && st.quota_util_7d_pct >= 100.0
+                && st.effective_quota_7d_reset_at_ms().is_some_and(|r| r > now);
+            st.codex_held_week_sample_ms = refresh.then(|| {
+                st.codex_held_week_sample_ms
+                    .or(st.quota_reading_sampled_ms[1])
+                    .unwrap_or(0)
+            });
+            // Keep the passive frame counter monotonic across empty seeds so an in-flight ACK never matches the new occupant.
             st.quota_samples = [None; 2];
             st.codex_5h_absent = false;
             st.quota_reading_sampled_ms = [None; 5];
@@ -2115,18 +2083,22 @@ impl NodeRuntimeState {
                 st.clear_credential_lock();
             }
             st.quota_util_5h_pct = 0.0;
-            st.quota_util_7d_pct = 0.0;
             st.quota_reset_5h_at_ms = None;
-            st.quota_reset_7d_at_ms = None;
             st.quota_5h_fallback_expires_at_ms = None;
-            st.quota_7d_fallback_expires_at_ms = None;
+            if !refresh {
+                st.quota_util_7d_pct = 0.0;
+                st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
+                st.quota_7d_fallback_expires_at_ms = None;
+            }
             st.has_spendable_credits_live = None;
             st.codex_credits_balance = None;
             st.codex_credits_expires_at_ms = None;
             st.dataplane_reported_codex_credits = false;
             st.sync_fast(&self.fast);
         }
-        st.codex_grant = Some(grant);
+        st.codex_grant = Some(grant.clone());
+        refresh
     }
 
     pub(crate) fn apply_telemetry_checked(
@@ -2139,8 +2111,7 @@ impl NodeRuntimeState {
         still_current: impl FnOnce(&NodeMutable) -> bool,
     ) -> Option<bool> {
         let mut st = self.inner.lock();
-        // A slot can be reassigned while a response waits for this lock. Validate
-        // against the live snapshot here, before changing any admission fields.
+        // Revalidate against live snapshot under lock; slot may have been reassigned while waiting.
         if !still_current(&st) {
             return None;
         }
@@ -2153,7 +2124,6 @@ impl NodeRuntimeState {
             && (codex || passive)
             && st.quota_sample_account.as_ref() != Some(account)
         {
-            // Learning a real account for an unkeyed slot retains its traffic history.
             switched = codex
                 && st
                     .quota_sample_account
@@ -2168,10 +2138,12 @@ impl NodeRuntimeState {
                 st.quota_reading_origin = [QuotaOrigin::Copy; 5];
             }
             if switched {
+                st.codex_held_week_sample_ms = None;
                 st.quota_util_5h_pct = 0.0;
                 st.quota_util_7d_pct = 0.0;
                 st.quota_reset_5h_at_ms = None;
                 st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
                 st.quota_5h_fallback_expires_at_ms = None;
                 st.quota_7d_fallback_expires_at_ms = None;
                 st.has_spendable_credits_live = None;
@@ -2219,13 +2191,34 @@ impl NodeRuntimeState {
             }
         }
         let mut skip = [false; 5];
+        if let Some(held) = st.codex_held_week_sample_ms {
+            // A reset-only response must neither retire nor extend a held spent week.
+            let fresh = stamps[1]
+                .map(|at| at.min(now_ms))
+                .filter(|&at| !control_plane_only && at > held)
+                .zip(upd.quota_util_7d_pct.filter(|p| (0.0..=100.0).contains(p)));
+            let expired = st.effective_quota_7d_pct(now_ms) < 100.0;
+            if expired || fresh.is_some_and(|(_, p)| p < 100.0) {
+                if expired {
+                    st.quota_util_7d_pct = 0.0;
+                }
+                st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
+                st.quota_7d_fallback_expires_at_ms = None;
+                st.codex_held_week_sample_ms = None;
+            } else {
+                if let Some((at, _)) = fresh {
+                    st.codex_held_week_sample_ms = Some(at);
+                }
+                skip[1] = present[1] || upd.quota_7d_fallback_expires_at_ms.is_some();
+                skip[4] = present[4];
+            }
+        }
         let mut frame_counted = false;
         for (i, stamp) in stamps.iter_mut().enumerate() {
-            if !present[i] {
+            if !present[i] || skip[i] {
                 continue;
             }
-            // Legacy probes describe a single window sample. A rejected utilization
-            // cannot supply its paired reset unless the producer dated it independently.
             if i >= 3 && official && upd.codex_reset_sampled_at_ms.is_none() && skip[i - 3] {
                 skip[i] = true;
                 continue;
@@ -2236,8 +2229,7 @@ impl NodeRuntimeState {
             } else {
                 FutureClamp::apply(&mut st.quota_future_clamps[i], raw, now_ms)
             };
-            // A cold start picks the committed reading on a tie. A seed replaces a held value of
-            // the same time only when its origin is at least as committed (#4680 review P1-3).
+            // Same-timestamp tie: a seed replaces a held value only when its origin is at least as committed.
             let field_order = match upd.codex_seed_origin {
                 Some(origin) if origin.seed_wins_tie(st.quota_reading_origin[i]) => {
                     scheduler_proto::codex_quota::SampleOrder::PassiveFrame
@@ -2304,11 +2296,8 @@ impl NodeRuntimeState {
             st.codex_credits_expires_at_ms =
                 Some(at.saturating_add(scheduler_proto::CODEX_CREDITS_TTL_MS));
         }
-        // Only timestamp the response at ingress. The same headers can be replayed
-        // at lease release, after a later official query has already completed.
-        // Official probe batches are admission facts, not traffic observations: keep them
-        // out of the passive sample cache (they would merge back into `unified.headers`,
-        // look newer than the probe itself, and suppress every later probe).
+        // Timestamp passive headers at ingress only (release may replay after a newer official query).
+        // Keep official probe batches out of the passive cache so they never suppress subsequent probes.
         if passive {
             let windows = [
                 (upd.quota_util_5h_pct, upd.quota_reset_5h_at_ms),
@@ -2336,8 +2325,6 @@ impl NodeRuntimeState {
         st.sync_fast(&self.fast);
     }
 
-    /// Apply authoritative control-plane node fields from a newer `ConfigSnapshot`,
-    /// clearing stale telemetry overrides so `bootstrap` / `sync_config` take effect immediately.
     pub fn apply_config_sync(&self, max_concurrency: u32) {
         let mut st = self.inner.lock();
         st.cached_cfg_max_concurrency = Some(max_concurrency);
@@ -2370,15 +2357,11 @@ impl NodeRuntimeState {
     }
 }
 
-/// Lock-free copyable snapshot used during tier ranking so `NodeMutable` is never held
-/// while acquiring `SwrrRound` locks.
+/// Copyable snapshot used during tier ranking so `NodeMutable` is never held while taking `SwrrRound` locks.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NodeMetricsSnapshot {
     pub in_flight: u32,
     pub max_concurrency: u32,
-    /// In-flight leases across every node sharing this node's upstream account, and the
-    /// configured `codex.quota.account_max_concurrency`. Both are `0` when the cap is off or
-    /// the node is not aggregated, which keeps every existing metric consumer unchanged.
     pub account_in_flight: u32,
     pub account_max_concurrency: u32,
     pub active_sessions: u32,
@@ -2405,15 +2388,11 @@ impl NodeMetricsSnapshot {
         self.quota_util_5h_pct.max(self.quota_util_7d_pct)
     }
 
-    /// True when the shared upstream account is at `codex.quota.account_max_concurrency`.
-    /// `account_max_concurrency == 0` means the cap is off.
     #[inline]
     pub fn account_saturated(&self) -> bool {
         self.account_max_concurrency > 0 && self.account_in_flight >= self.account_max_concurrency
     }
 
-    /// True when this node cannot take one more concurrent request because of its own
-    /// concurrency cap or the shared account cap.
     #[inline]
     pub fn concurrency_saturated(&self) -> bool {
         self.max_concurrency == 0
@@ -2421,8 +2400,6 @@ impl NodeMetricsSnapshot {
             || self.account_saturated()
     }
 
-    /// Same snapshot with every concurrency counter cleared: what the node would look like
-    /// with nothing in flight (used to ask "would waiting help?").
     #[inline]
     pub fn idle_copy(&self) -> Self {
         let mut idle = *self;
@@ -2444,16 +2421,6 @@ impl NodeMetricsSnapshot {
             && (self.max_rpm == 0 || self.recent_rpm < self.max_rpm)
     }
 
-    /// Per-condition saturation breakdown of `!has_free_slot()`: reports the exact
-    /// cause(s) so the panel can say WHY a node is saturated. Mirrors the
-    /// conjuncts of `has_free_slot()` one by one; a zero/unlimited cap means the
-    /// condition cannot saturate and is skipped. `max_concurrency == 0` means
-    /// "unconfigured" and saturates like `has_free_slot()` does (mirrored here)
-    /// because the node is not dispatchable in that state.
-    ///
-    /// One condition can hide another (e.g. `kernel_busy` with a full seat book):
-    /// all matching conditions are reported, same as the classifier would have
-    /// collapsed them into the single legacy `SeatsFull`.
     pub fn saturation_reasons(&self, out: &mut SmallVec<[RestrictReason; 4]>) {
         if self.kernel_busy || self.kernel_slots_full {
             out.push(RestrictReason::KernelBusy);
@@ -2477,14 +2444,11 @@ impl NodeMetricsSnapshot {
         }
     }
 
-    /// True when the node has both a free in-flight concurrency slot AND an unoccupied execution seat
-    /// (neither in-flight nor held by an idle sticky session).
     #[inline]
     pub fn has_free_seat(&self) -> bool {
         self.has_free_slot() && (self.max_sessions == 0 || self.occupied_seats < self.max_sessions)
     }
 
-    /// Load ratio in basis points (0..=10_000), combining concurrency & occupied execution seats.
     #[inline]
     pub fn load_ratio_bps(&self) -> u32 {
         let conc_bps = if self.max_concurrency == 0 {
@@ -2502,15 +2466,12 @@ impl NodeMetricsSnapshot {
         conc_bps.max(sess_bps)
     }
 
-    /// Weighted in-flight load score (`in_flight * 1_000_000 / sub_weight`).
     #[inline]
     pub fn weighted_load_score(&self, sub_weight: u32) -> u64 {
         let w = sub_weight.max(1) as u64;
         (self.in_flight as u64).saturating_mul(1_000_000) / w
     }
 
-    /// Weighted seat+concurrency load score (`max(in_flight, active_sessions) * 1_000_000 / sub_weight`)
-    /// for `Balanced` strategy. Idle sessions carry no load.
     #[inline]
     pub fn weighted_seat_load_score(&self, sub_weight: u32) -> u64 {
         let w = sub_weight.max(1) as u64;
@@ -2518,7 +2479,6 @@ impl NodeMetricsSnapshot {
         load.saturating_mul(1_000_000) / w
     }
 
-    /// Quota headroom in basis points (0..=10_000, higher is healthier).
     #[inline]
     pub fn quota_headroom_bps(&self) -> u32 {
         let used = (self.max_quota_pct().clamp(0.0, 100.0) * 100.0) as u32;
@@ -2526,11 +2486,6 @@ impl NodeMetricsSnapshot {
     }
 }
 
-/// Returns `true` when `schedulable = false` telemetry stems strictly from CRAGGemini-side
-/// readiness/auth status (e.g. `disabled`, `auth_unverified`, `auth_disabled`, `env_not_ready`,
-/// `oauth_runtime_issue`, `oauth_imported`, `crag_license_invalid`, `env_*`) rather than an
-/// explicit operator disable (`manual_off`, `schedulable_false`, `manual_disabled`), ban, or
-/// proxy failure.
 pub fn is_crag_side_unschedulable_reason(reason: Option<&str>) -> bool {
     let Some(raw) = reason else {
         return false;
@@ -2648,8 +2603,6 @@ mod official_probe_ordering_tests {
         )
     }
 
-    /// The probe sampled 30% before a traffic response reported 100%, and is pushed after it:
-    /// the newer traffic reading keeps the gate closed.
     #[test]
     fn an_older_probe_reading_does_not_overwrite_a_newer_traffic_reading() {
         let rt = NodeRuntimeState::new();
@@ -2660,7 +2613,6 @@ mod official_probe_ordering_tests {
         assert_eq!(reading(&rt), (100.0, 40.0, None));
     }
 
-    /// A probe sampled after the last traffic response wins.
     #[test]
     fn a_newer_probe_reading_replaces_an_older_traffic_reading() {
         let rt = NodeRuntimeState::new();
@@ -2671,7 +2623,6 @@ mod official_probe_ordering_tests {
         assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
     }
 
-    /// Windows are judged independently: only the window with a newer traffic sample is kept.
     #[test]
     fn only_the_window_with_a_newer_traffic_sample_is_kept() {
         let rt = NodeRuntimeState::new();
@@ -2695,7 +2646,6 @@ mod official_probe_ordering_tests {
         assert_eq!(u7, 12.0, "7d traffic sample is older than the probe");
     }
 
-    /// Traffic samples of a previous credential do not outrank a probe of the current one.
     #[test]
     fn traffic_samples_of_a_previous_account_do_not_block_the_probe() {
         let rt = NodeRuntimeState::new();
@@ -2706,8 +2656,6 @@ mod official_probe_ordering_tests {
         assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
     }
 
-    /// An official reading without a sample time (Claude probe push, restart seeds) keeps the
-    /// unconditional behaviour.
     #[test]
     fn a_probe_without_a_sample_time_applies_unconditionally() {
         let rt = NodeRuntimeState::new();
@@ -2734,8 +2682,6 @@ mod official_probe_ordering_tests {
         rt.inner.lock().has_spendable_credits_live
     }
 
-    /// A traffic response reported no spendable credits after the probe read `credits=true`:
-    /// the probe pushed later must not turn the credits back on (they would waive the gate).
     #[test]
     fn an_older_probe_credits_reading_does_not_overwrite_newer_traffic_credits() {
         let rt = NodeRuntimeState::new();
@@ -2754,8 +2700,6 @@ mod official_probe_ordering_tests {
         assert_eq!(reading(&rt), (100.0, 40.0, None));
     }
 
-    /// Credits are ordered on their own: a traffic response without credits headers leaves the
-    /// probe's newer credits reading in charge.
     #[test]
     fn probe_credits_apply_when_traffic_carried_no_credits() {
         let rt = NodeRuntimeState::new();
@@ -2781,9 +2725,6 @@ mod official_probe_ordering_tests {
         );
     }
 
-    /// The control-plane telemetry tick re-reads vm.json credits the refresh persisted
-    /// (`credits=true`, fetched before a traffic response said none are spendable): that older
-    /// reading must not turn the credits back on either.
     #[test]
     fn an_older_control_plane_credits_reading_does_not_overwrite_newer_traffic_credits() {
         let rt = NodeRuntimeState::new();
@@ -2797,8 +2738,6 @@ mod official_probe_ordering_tests {
         assert_eq!(spendable(&rt), Some(false));
     }
 
-    /// A control-plane credits reading fetched after the last traffic response still refreshes
-    /// the dataplane state (#4403).
     #[test]
     fn a_newer_control_plane_credits_reading_replaces_older_traffic_credits() {
         let rt = NodeRuntimeState::new();
@@ -2812,9 +2751,6 @@ mod official_probe_ordering_tests {
         assert_eq!(spendable(&rt), Some(true));
     }
 
-    /// The credits fields one control-plane tick writes for a slot whose vm.json / runtime row
-    /// credits were fetched at `fetched_at_ms`, decoded from the tick's JSON (the shape
-    /// `vm2_schedcfg::codex::codex_telemetry_update` emits).
     fn control_plane_credits(
         spendable: bool,
         fetched_at_ms: u64,
@@ -2827,9 +2763,6 @@ mod official_probe_ordering_tests {
         upd
     }
 
-    /// P1-2 (#4635 review): the control plane read a newer `credits=false` (fetched at t2) and
-    /// installed it first; the official `credits=true` sampled at t1 < t2 lands afterwards and
-    /// must not replace it. Sending the control-plane reading again keeps it.
     #[test]
     fn a_late_official_credits_reading_does_not_overwrite_newer_control_plane_credits() {
         let rt = NodeRuntimeState::new();
@@ -2860,9 +2793,6 @@ mod official_probe_ordering_tests {
         assert_eq!(spendable(&rt), Some(false));
     }
 
-    /// P1-2: the official `credits=true` (t1) is installed first; a control-plane tick then reads
-    /// the newer `credits=false` (t2 > t1). It has no expiry, but its fetch time is newer: it
-    /// replaces the official reading, and the next tick that sends it again keeps it.
     #[test]
     fn a_newer_control_plane_credits_false_replaces_an_older_official_true() {
         let rt = NodeRuntimeState::new();
@@ -2892,8 +2822,6 @@ mod official_probe_ordering_tests {
         assert_eq!(spendable(&rt), Some(false), "a repeated send keeps it");
     }
 
-    /// P2-2 (#4635 review): an official reading stamped a day ahead (skewed clock) must not keep
-    /// outranking the normal readings sampled after it.
     #[test]
     fn a_future_stamped_official_reading_does_not_block_later_readings() {
         let rt = NodeRuntimeState::new();
@@ -2910,8 +2838,6 @@ mod official_probe_ordering_tests {
         );
     }
 
-    /// P2-2: a control-plane credits reading stamped a day ahead must not block the official
-    /// reading sampled after it either.
     #[test]
     fn a_future_stamped_control_plane_credits_reading_does_not_block_later_ones() {
         let rt = NodeRuntimeState::new();
@@ -2931,8 +2857,6 @@ mod official_probe_ordering_tests {
         assert_eq!(spendable(&rt), Some(true));
     }
 
-    /// Two official readings pushed in reverse order (the first probe's answer arrives last, or a
-    /// deferred startup seed lands after a promotion seed): the newer sample stays.
     #[test]
     fn an_older_probe_reading_does_not_overwrite_a_newer_probe_reading() {
         let rt = NodeRuntimeState::new();
@@ -2944,7 +2868,6 @@ mod official_probe_ordering_tests {
         assert_eq!((u5, u7), (100.0, 40.0));
     }
 
-    /// The same two readings in send order: the newer one replaces the older one.
     #[test]
     fn a_newer_probe_reading_replaces_an_older_probe_reading() {
         let rt = NodeRuntimeState::new();
@@ -3007,7 +2930,6 @@ mod saturation_split_tests {
         out.into_vec()
     }
 
-    /// Free node: no saturation reasons at all (and `has_free_slot()` true).
     #[test]
     fn free_node_reports_nothing() {
         let m = MetricsSpec {
@@ -3021,8 +2943,6 @@ mod saturation_split_tests {
         assert!(reasons(&m).is_empty());
     }
 
-    /// The vm-24 panel case: concurrency saturated while the seat book is nearly empty.
-    /// The split names `ConcurrencyFull` instead of the legacy misleading `SeatsFull`.
     #[test]
     fn concurrency_only_names_concurrency_full() {
         let m = MetricsSpec {
@@ -3041,9 +2961,6 @@ mod saturation_split_tests {
         assert_eq!(reasons(&m), vec![RestrictReason::ConcurrencyFull]);
     }
 
-    /// Primary-session book full (active_primary_sessions at max_primary_sessions): the
-    /// one condition that legitimately reports `SeatsFull` (会话占位, not the physical
-    /// sticky seat book). Constructed realistic: primary <= total sessions <= cap.
     #[test]
     fn primary_sessions_full_names_seats_full() {
         let m = MetricsSpec {
@@ -3060,7 +2977,6 @@ mod saturation_split_tests {
         assert_eq!(reasons(&m), vec![RestrictReason::SeatsFull]);
     }
 
-    /// Session window full (active_sessions at max_sessions): `SessionsFull`.
     #[test]
     fn sessions_full_names_sessions_full() {
         let m = MetricsSpec {
@@ -3077,7 +2993,6 @@ mod saturation_split_tests {
         assert_eq!(reasons(&m), vec![RestrictReason::SessionsFull]);
     }
 
-    /// RPM cap reached: `RpmFull`.
     #[test]
     fn rpm_cap_names_rpm_full() {
         let m = MetricsSpec {
@@ -3096,7 +3011,6 @@ mod saturation_split_tests {
         assert_eq!(reasons(&m), vec![RestrictReason::RpmFull]);
     }
 
-    /// Wrap kernel self-reported busy: `KernelBusy` even with all books empty.
     #[test]
     fn kernel_busy_names_kernel_busy() {
         let m = MetricsSpec {
@@ -3111,7 +3025,6 @@ mod saturation_split_tests {
         assert_eq!(reasons(&m), vec![RestrictReason::KernelBusy]);
     }
 
-    /// `max_concurrency == 0` (unconfigured) is not free, mirroring `has_free_slot()`.
     #[test]
     fn zero_concurrency_cap_saturates_like_has_free_slot() {
         let m = MetricsSpec {
@@ -3124,8 +3037,6 @@ mod saturation_split_tests {
         assert_eq!(reasons(&m), vec![RestrictReason::ConcurrencyFull]);
     }
 
-    /// Multiple conditions at once: all are reported, in declaration order, so a
-    /// kernel_busy node with a full seat book shows both causes.
     #[test]
     fn multiple_conditions_all_reported() {
         let m = MetricsSpec {
@@ -3153,7 +3064,6 @@ mod saturation_split_tests {
         );
     }
 
-    /// Zero caps are skipped: unlimited sessions/primary/RPM never report as saturated.
     #[test]
     fn unlimited_caps_are_skipped() {
         let m = MetricsSpec {
@@ -3189,25 +3099,21 @@ mod fast_snapshot_quota_tests {
         };
         node.sync_fast(&fast);
 
-        // Both windows unexpired: keep reported usage and soonest 5h reset.
         let before = fast.snapshot_metrics_fast(&cap, 5_000);
         assert_eq!(before.quota_util_5h_pct, 82.5);
         assert_eq!(before.quota_util_7d_pct, 64.0);
         assert_eq!(before.soonest_reset_at_ms, Some(10_000));
 
-        // At 5h boundary (`reset_5h <= now_ms`), 5h usage decays to 0 and soonest advances to 7d.
         let at_5h_reset = fast.snapshot_metrics_fast(&cap, 10_000);
         assert_eq!(at_5h_reset.quota_util_5h_pct, 0.0);
         assert_eq!(at_5h_reset.quota_util_7d_pct, 64.0);
         assert_eq!(at_5h_reset.soonest_reset_at_ms, Some(50_000));
 
-        // Once 7d also expires (`reset_7d <= now_ms`), both windows decay and soonest clears.
         let after_both = fast.snapshot_metrics_fast(&cap, 50_000);
         assert_eq!(after_both.quota_util_5h_pct, 0.0);
         assert_eq!(after_both.quota_util_7d_pct, 0.0);
         assert_eq!(after_both.soonest_reset_at_ms, None);
 
-        // Missing reset timestamps (`0`) never trigger spurious expiry decay.
         let unset_resets = NodeMutable {
             quota_util_5h_pct: 45.0,
             quota_util_7d_pct: 30.0,
@@ -3218,5 +3124,29 @@ mod fast_snapshot_quota_tests {
         assert_eq!(unset.quota_util_5h_pct, 45.0);
         assert_eq!(unset.quota_util_7d_pct, 30.0);
         assert_eq!(unset.soonest_reset_at_ms, None);
+    }
+
+    #[test]
+    fn recovery_warmup_flag_is_isolated_from_canary_and_other_cold_inspect_states() {
+        let fast = AtomicNodeFast::default();
+        let canary = NodeMutable {
+            canary_until_ms: 99_000,
+            has_spendable_credits_live: Some(true),
+            ..Default::default()
+        };
+        canary.sync_fast(&fast);
+        let (_, _, _, flags_canary) = fast.load_packed();
+        assert_ne!(flags_canary & FLAG_COLD_INSPECT, 0);
+        assert_eq!(flags_canary & FLAG_RECOVERY_WARMUP, 0);
+
+        let warming = NodeMutable {
+            recovery_warmup_max_concurrency: Some(1),
+            recovery_warmup_until_ms: 99_000,
+            ..Default::default()
+        };
+        warming.sync_fast(&fast);
+        let (_, _, _, flags_warming) = fast.load_packed();
+        assert_ne!(flags_warming & FLAG_COLD_INSPECT, 0);
+        assert_ne!(flags_warming & FLAG_RECOVERY_WARMUP, 0);
     }
 }

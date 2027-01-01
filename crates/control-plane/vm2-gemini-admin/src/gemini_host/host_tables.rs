@@ -1,9 +1,3 @@
-//! Host error / stage tables of `src/lib/gemini/routes.mjs` (RUN_ERRORS + HOST_ERRORS,
-//! AUTH_STAGE_MESSAGES, AUTH_STAGE_CODES), generated from tests/golden/host_tables.json which
-//! the recorder evaluates out of the Node source. `tests/golden_host.rs` checks they still match.
-//! The Chinese messages are what the panel shows (G4); the host client only needs the codes.
-
-/// `HOST_ERRORS`: code -> (panel status, panel message).
 pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     (
         "gemini_oauth_required",
@@ -280,7 +274,7 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     (
         "gemini_payload_source_missing",
         503,
-        "缺少 Gemini 签名载荷，请配置已解包的安装源",
+        "尚未安装 CRAGGemini 内核，订阅后请前往「设置 → Gemini 维护」下载安装",
     ),
     (
         "gemini_payload_incomplete",
@@ -346,6 +340,16 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
         "gemini_sandbox_unavailable",
         503,
         "宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程；请前往「设置 → Gemini 维护」诊断宿主并检查宿主服务日志",
+    ),
+    (
+        "gemini_crag_host_dir_permission_denied",
+        503,
+        "宿主机 Gemini 沙箱无法访问 CRAGGemini 公共授权目录（权限不足或上级目录不可遍历）；请保持 data 与 private 目录私有权限，同步新版 Gemini 宿主脚本或前往「设置 → Gemini 维护」诊断修复",
+    ),
+    (
+        "gemini_crag_host_dir_missing",
+        503,
+        "宿主机 CRAGGemini 公共授权目录缺失或路径无效；请检查 Gemini 宿主配置与订阅存储目录，或前往「设置 → Gemini 维护」诊断修复",
     ),
     (
         "gemini_host_resource_exhausted",
@@ -480,7 +484,7 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     (
         "gemini_subscription_package_unready",
         409,
-        "宿主机尚未安装可信的 CRAGGemini 加密载荷，请前往「设置 → Gemini 维护」安装或修复后再试。",
+        "CRAGGemini 加密载荷或发行公钥未通过校验，请前往「设置 → Gemini 维护」修复后再试。",
     ),
     (
         "gemini_subscription_busy",
@@ -574,7 +578,6 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     ),
 ];
 
-/// `AUTH_STAGE_MESSAGES`: authorization/egress stage -> panel message.
 pub const AUTH_STAGE_MESSAGES: &[(&str, &str)] = &[
     (
         "network_prepare",
@@ -610,12 +613,13 @@ pub const AUTH_STAGE_MESSAGES: &[(&str, &str)] = &[
     ),
 ];
 
-/// `AUTH_STAGE_CODES`: host codes whose `stage` the panel client keeps.
 pub const AUTH_STAGE_CODES: &[&str] = &[
     "gemini_authorization_unavailable",
     "gemini_egress_setup_failed",
     "gemini_sandbox_apparmor_restricted",
     "gemini_sandbox_unavailable",
+    "gemini_crag_host_dir_permission_denied",
+    "gemini_crag_host_dir_missing",
 ];
 
 pub fn host_error(code: &str) -> Option<(u16, &'static str)> {

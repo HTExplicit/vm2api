@@ -83,6 +83,8 @@ Codex `/internal/v1/codex/responses` 不套用 Messages 校验。
 不能删除 tool_result、改 ID、清空防重放状态或换槽重发来规避。排查需要本轮末尾内容与原批次交付/认领记录；
 仅有截断的请求前缀不足以区分真实重放和内核误判。
 
+Claude 上游通过 HTTP 响应头或流内 `response_headers` 传回 `x-should-failover: false`，或在 HTTP 错误正文、SSE 错误事件中返回布尔值 `error.details.retryable: false` 时，网关停止本次请求的重发。即使还没向客户端提交首帧，也不换槽、不轮换子密钥、不自动修复后重发。此规则同时适用于原生 Messages、跨协议转换和非流式聚合。未携带禁止信号时沿用原有重试策略。
+
 ## 面板拥有整流：原生交接 v1
 
 仅当受管 CRAG 的认证 health 在 `capabilities` 中声明 `native_handoff_v1`，面板才在内部
@@ -181,7 +183,7 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 ABI 2 共享模式下的关键运行契约：
 
 - **凭据单写者**：OAuth 导入、手动刷新与 401 自动轮换全部委托共享 Rust 内核执行（`PUT /internal/v1/accounts/:ref/credential`、`POST /internal/v1/accounts/:ref/credential/refresh`）；控制面不直接改写 `codex-credentials.json` 或在进程内并发刷新 RT。
-- **确定性失效与防重放**：上游返回 `401 reauth_required` 时标记授权失效并摘出可调度池，不重写凭据；`409 account_generation_mismatch` 且 `x-kin-upstream-sent: 0` 时强制同步一次账号配置后重试；`x-kin-upstream-sent: unknown` 严禁同槽重试或跨槽 failover。
+- **确定性失效与防重放**：上游返回 `401 reauth_required` 时标记授权失效并摘出可调度池，同时落库一条 30 分钟的节点冷却，蓝绿切流或重启后仍排除该账号（重新导入凭据即作废），不重写凭据；`409 account_generation_mismatch` 且 `x-kin-upstream-sent: 0` 时强制同步一次账号配置后重试；`x-kin-upstream-sent: unknown` 严禁同槽重试或跨槽 failover。
 - **观测与健康**：`GET /api/panel/vms/:id` 的 `codex_kernel` 暴露 `mode`、`abi`、`registry_state`、`accounts` 与单账号 `account_health`；`GET /api/panel/database/metrics` 另附 `codex_kernel_shared` 守护快照。
 
 ## Rust 统一平铺归一化网关（`kin-gateway`）

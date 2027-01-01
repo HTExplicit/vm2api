@@ -1,8 +1,3 @@
-//! The panel refusal policy (core/refusal-guard.mjs): `refusalGuardPolicy` :1064,
-//! `isRefusalGuardEnabled` :287, `timedBanSteps` :1092, `banMinutesFor` :1107,
-//! `validateRiskPolicy` :1113, `normalizeRefusalSimilarity` :1186, `applyRefusalGuardPatch` :1192,
-//! and intercept-gate.mjs:196 `similarityRatio`.
-
 use crate::js::{Obj, vs};
 use vm2_jscompat::json::{Object, Value, to_number};
 use vm2_jscompat::regexp::Re;
@@ -26,7 +21,6 @@ const COPY_PRESETS: &[&str] = &[
     "bilingual",
 ];
 
-/// `DEFAULT_RISK_POLICY` (:273), in key order.
 pub fn default_risk_policy() -> Object {
     let Value::Object(o) = Obj::new()
         .set(
@@ -50,6 +44,8 @@ pub fn default_risk_policy() -> Object {
         .str("commercial_400_preset", DEFAULT_COMMERCIAL_400_PRESET)
         .bool("hard_rules_enabled", true)
         .bool("auto_backfill_enabled", true)
+        .bool("upstream_400_similarity_enabled", false)
+        .num("upstream_400_similarity_threshold", 95.0)
         .done()
     else {
         unreachable!("object literal")
@@ -57,9 +53,6 @@ pub fn default_risk_policy() -> Object {
     o
 }
 
-/// `timedBanSteps(steps)` over JS values: a non-array / empty list is the default ladder
-/// `[10, 30, 1440, 0]`; a trailing `0` denotes permanent ban and is preserved, while other
-/// non-positive or non-integer steps become the longest earlier step (or 60).
 pub fn timed_ban_steps(steps: Option<&Value>) -> Vec<i64> {
     let list: Vec<f64> = match steps {
         Some(Value::Array(a)) if !a.is_empty() => a.iter().map(to_number).collect(),
@@ -85,7 +78,6 @@ pub fn timed_ban_steps(steps: Option<&Value>) -> Vec<i64> {
         .collect()
 }
 
-/// `banMinutesFor(steps, violations)` (1-based; `0` means permanent ban).
 pub fn ban_minutes_for(steps: Option<&Value>, violations: f64) -> i64 {
     let timed = timed_ban_steps(steps);
     let v = if violations.is_nan() || violations == 0.0 {
@@ -97,21 +89,17 @@ pub fn ban_minutes_for(steps: Option<&Value>, violations: f64) -> i64 {
     timed[idx]
 }
 
-/// What the gate reads from `refusalGuardPolicy(readSetting)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RefusalPolicy {
     pub enabled: bool,
     pub similarity_enabled: bool,
-    /// 80 / 85 / 90 / 95.
     pub similarity: f64,
     pub device_block_enabled: bool,
-    /// The normalized `risk_audit` object (ban steps already timed).
     pub risk_audit: Object,
     pub session_block_enabled: bool,
 }
 
 impl RefusalPolicy {
-    /// `policy.risk_audit.ban_steps` as numbers.
     pub fn ban_steps(&self) -> Vec<f64> {
         match self.risk_audit.get("ban_steps") {
             Some(Value::Array(a)) => a.iter().map(to_number).collect(),
@@ -119,7 +107,6 @@ impl RefusalPolicy {
         }
     }
 
-    /// The Node object, in key order.
     pub fn to_value(&self) -> Value {
         Obj::new()
             .bool("enabled", self.enabled)
@@ -132,7 +119,6 @@ impl RefusalPolicy {
     }
 }
 
-/// `flagOn(value)`: everything except `false`, `0`, `'0'`, `'false'`.
 fn flag_on(v: Option<&Value>) -> bool {
     !matches!(v, Some(Value::Bool(false)))
         && !matches!(v, Some(Value::Number(n)) if *n == 0.0)
@@ -140,8 +126,6 @@ fn flag_on(v: Option<&Value>) -> bool {
         && !crate::js::is_str(v, "false")
 }
 
-/// `isRefusalGuardEnabled(readSetting)`: `VM2API_REFUSAL_GUARD || REFUSAL_GUARD || KIN_REFUSAL_GUARD`
-/// of `0` / `false` turns it off, then the `refusal_guard_enabled` setting.
 pub fn is_refusal_guard_enabled(
     env_flag: Option<&str>,
     read: &dyn Fn(&str) -> Option<Value>,
@@ -156,7 +140,6 @@ pub fn is_refusal_guard_enabled(
         || crate::js::is_str(Some(&v), "false"))
 }
 
-/// `process.env.VM2API_REFUSAL_GUARD || process.env.REFUSAL_GUARD || process.env.KIN_REFUSAL_GUARD`.
 pub fn refusal_guard_env_flag() -> Option<String> {
     ["VM2API_REFUSAL_GUARD", "REFUSAL_GUARD", "KIN_REFUSAL_GUARD"]
         .iter()
@@ -164,8 +147,6 @@ pub fn refusal_guard_env_flag() -> Option<String> {
         .find(|v| !v.is_empty())
 }
 
-/// `refusalGuardPolicy(readSetting)`. `read(key)` returns the stored setting (`None` when the key
-/// is missing, so the Node fallback applies).
 pub fn refusal_guard_policy(
     env_flag: Option<&str>,
     read: &dyn Fn(&str) -> Option<Value>,
@@ -218,7 +199,6 @@ pub fn refusal_guard_policy(
     }
 }
 
-/// intercept-gate.mjs:196 `similarityRatio(value)`.
 pub fn similarity_ratio(value: f64) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         0.9
@@ -229,13 +209,11 @@ pub fn similarity_ratio(value: f64) -> f64 {
     }
 }
 
-/// `normalizeRefusalSimilarity(value)`.
 pub fn normalize_refusal_similarity(value: Option<&Value>) -> Option<f64> {
     let n = value.map_or(f64::NAN, to_number);
     REFUSAL_SIMILARITY_CHOICES.contains(&n).then_some(n)
 }
 
-/// `normalizeSessionBlockCopyPreset(value)`.
 pub fn normalize_session_block_copy_preset(value: Option<&Value>) -> Option<&'static str> {
     let s = value.and_then(Value::as_str)?;
     let t = crate::js::rs(trim(s));
@@ -254,7 +232,6 @@ fn is_int(v: &Value) -> Option<f64> {
     }
 }
 
-/// `validateRiskPolicy(policy)`: the list of problems (empty when valid).
 pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
     let Value::Object(p) = policy else {
         return vec!["risk_audit 必须是对象".into()];
@@ -350,6 +327,16 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
             problems.push("auto_backfill_enabled 必须是布尔".into());
         }
     }
+    if let Some(v) = p.get("upstream_400_similarity_enabled") {
+        if !matches!(v, Value::Bool(_)) {
+            problems.push("upstream_400_similarity_enabled 必须是布尔".into());
+        }
+    }
+    if let Some(v) = p.get("upstream_400_similarity_threshold") {
+        if !matches!(is_int(v), Some(n) if (60.0..=100.0).contains(&n)) {
+            problems.push("upstream_400_similarity_threshold 必须是 60～100 的整数".into());
+        }
+    }
     if let Some(v) = p.get("hard_rules") {
         match v {
             Value::Object(hr) => {
@@ -360,6 +347,7 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
                     "rpm_enabled",
                     "concurrency_enabled",
                     "duplicate_enabled",
+                    "high_risk_rpm_enabled",
                 ] {
                     if let Some(flag) = hr.get(key) {
                         if !matches!(flag, Value::Bool(_)) {
@@ -372,11 +360,29 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
                     ("max_concurrency", 0.0, 100_000.0),
                     ("duplicate_window_sec", 0.0, 86_400.0),
                     ("duplicate_max_repeats", 0.0, 10_000.0),
+                    ("high_risk_max_rpm", 1.0, 100_000.0),
+                    ("high_risk_rpm_window_sec", 1.0, 3_600.0),
                 ] {
                     if let Some(num) = hr.get(key) {
                         if !matches!(is_int(num), Some(n) if (min..=max).contains(&n)) {
                             problems.push(format!("hard_rules.{key} 必须是 {min}～{max} 的整数"));
                         }
+                    }
+                }
+                if let Some(patterns) = hr.get("high_risk_rpm_patterns") {
+                    let patterns_ok = match patterns {
+                        Value::Array(list) if list.len() <= 32 => {
+                            !list.iter().any(|item| match item {
+                                Value::String(s) => trim(s).is_empty() || s.len() > 240,
+                                _ => true,
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !patterns_ok {
+                        problems.push(
+                            "hard_rules.high_risk_rpm_patterns 须为最多 32 条非空字符串".into(),
+                        );
                     }
                 }
             }
@@ -386,7 +392,6 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
     problems
 }
 
-/// `applyRefusalGuardPatch(settings, body)`: the settings writes in Node order, or the problems.
 pub fn apply_refusal_guard_patch(body: &Value) -> Result<Vec<(&'static str, Value)>, Vec<String>> {
     let b = body.as_object().cloned().unwrap_or_default();
     let mut problems = Vec::new();
@@ -458,6 +463,22 @@ pub fn apply_refusal_guard_patch(body: &Value) -> Result<Vec<(&'static str, Valu
                 Some(Value::Bool(false))
             )),
         );
+        out.set(
+            "upstream_400_similarity_enabled",
+            Value::Bool(matches!(
+                r.get("upstream_400_similarity_enabled"),
+                Some(Value::Bool(true))
+            )),
+        );
+        out.set(
+            "upstream_400_similarity_threshold",
+            Value::Number(
+                r.get("upstream_400_similarity_threshold")
+                    .and_then(is_int)
+                    .filter(|n| (60.0..=100.0).contains(n))
+                    .unwrap_or(95.0),
+            ),
+        );
         writes.push((RISK_AUDIT_SETTING, Value::Object(out)));
     }
     Ok(writes)
@@ -494,6 +515,95 @@ mod tests {
             pol.risk_audit.get("auto_backfill_enabled"),
             Some(&Value::Bool(true))
         );
+        assert_eq!(
+            pol.risk_audit.get("upstream_400_similarity_enabled"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            pol.risk_audit.get("upstream_400_similarity_threshold"),
+            Some(&Value::Number(95.0))
+        );
+    }
+
+    #[test]
+    fn validate_and_patch_accept_upstream_400_similarity_and_high_risk_rpm() {
+        let mut policy = default_risk_policy();
+        policy.set("upstream_400_similarity_enabled", Value::Bool(true));
+        policy.set("upstream_400_similarity_threshold", Value::Number(85.0));
+        policy.set(
+            "hard_rules",
+            Obj::new()
+                .bool("high_risk_rpm_enabled", true)
+                .num("high_risk_max_rpm", 20.0)
+                .num("high_risk_rpm_window_sec", 60.0)
+                .set(
+                    "high_risk_rpm_patterns",
+                    Value::Array(vec![vs("build_train_data"), vs("rvpack")]),
+                )
+                .done(),
+        );
+        let pv = Value::Object(policy);
+        assert!(
+            validate_risk_policy(&pv).is_empty(),
+            "{:?}",
+            validate_risk_policy(&pv)
+        );
+        let writes = apply_refusal_guard_patch(&Obj::new().set("risk_audit", pv).done())
+            .expect("valid patch");
+        let loaded = refusal_guard_policy(None, &|k| {
+            writes
+                .iter()
+                .find(|(wk, _)| *wk == k)
+                .map(|(_, v)| v.clone())
+        });
+        assert_eq!(
+            loaded.risk_audit.get("upstream_400_similarity_enabled"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            loaded.risk_audit.get("upstream_400_similarity_threshold"),
+            Some(&Value::Number(85.0))
+        );
+        let hr = loaded
+            .risk_audit
+            .get("hard_rules")
+            .expect("hard_rules preserved");
+        assert_eq!(hr.get("high_risk_rpm_enabled"), Some(&Value::Bool(true)));
+        assert_eq!(hr.get("high_risk_max_rpm"), Some(&Value::Number(20.0)));
+        assert_eq!(
+            hr.get("high_risk_rpm_window_sec"),
+            Some(&Value::Number(60.0))
+        );
+
+        for (field, bad_val) in [
+            ("upstream_400_similarity_enabled", vs("true")),
+            ("upstream_400_similarity_threshold", Value::Number(59.0)),
+            ("upstream_400_similarity_threshold", Value::Number(101.0)),
+            ("upstream_400_similarity_threshold", Value::Number(95.5)),
+        ] {
+            let mut bad = default_risk_policy();
+            bad.set(field, bad_val);
+            let errs = validate_risk_policy(&Value::Object(bad));
+            assert_eq!(errs.len(), 1, "field={field} errs={errs:?}");
+        }
+        for (field, bad_val) in [
+            ("high_risk_rpm_enabled", vs("false")),
+            ("high_risk_max_rpm", Value::Number(0.0)),
+            ("high_risk_max_rpm", Value::Number(100_001.0)),
+            ("high_risk_rpm_window_sec", Value::Number(0.0)),
+            ("high_risk_rpm_window_sec", Value::Number(3_601.0)),
+            ("high_risk_rpm_patterns", vs("not-an-array")),
+            ("high_risk_rpm_patterns", Value::Array(vec![vs("   ")])),
+            (
+                "high_risk_rpm_patterns",
+                Value::Array((0..33).map(|i| vs(&format!("p{i}"))).collect()),
+            ),
+        ] {
+            let mut bad = default_risk_policy();
+            bad.set("hard_rules", Obj::new().set(field, bad_val).done());
+            let errs = validate_risk_policy(&Value::Object(bad));
+            assert_eq!(errs.len(), 1, "hard_rules.{field} errs={errs:?}");
+        }
     }
 
     #[test]
@@ -554,7 +664,6 @@ mod tests {
         );
         assert!(loaded.risk_audit.get("hard_rules").is_some());
 
-        // Reject invalid hard_rules_enabled, auto_backfill_enabled, and invalid pool id
         let mut bad = default_risk_policy();
         bad.set("hard_rules_enabled", vs("yes"));
         bad.set("auto_backfill_enabled", vs("no"));

@@ -1,5 +1,3 @@
-//! Route table: 槽/虚拟机 (84 endpoints, inventory/panel-api.json).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[
@@ -82,6 +80,7 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/vms/:id/reset-fingerprint").done(),
     post("/api/panel/vms/:id/restart").done(),
     post("/api/panel/vms/:id/schedulable").done(),
+    post("/api/panel/vms/:id/siwc/enabled").done(),
     get("/api/panel/vms/:id/seed-settings").done(),
     put("/api/panel/vms/:id/seed-settings").done(),
     get("/api/panel/vms/:id/shell").ws().public().done(),
@@ -103,6 +102,15 @@ pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/vms/fleet-status").done(),
     post("/api/panel/vms/fleet-update").done(),
     post("/api/panel/vms/import").done(),
+    post("/api/panel/vms/account-import/auth-url")
+        .same_origin()
+        .done(),
+    post("/api/panel/vms/account-import/exchange")
+        .same_origin()
+        .done(),
+    post("/api/panel/vms/account-import/commit")
+        .same_origin()
+        .done(),
     post("/api/panel/vms/package").same_origin().done(),
     post("/api/panel/vms/pool-policy").done(),
     post("/api/panel/vms/reconcile-fingerprints").done(),

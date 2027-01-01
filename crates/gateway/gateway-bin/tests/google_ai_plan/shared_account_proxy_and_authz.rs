@@ -62,10 +62,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         }
     });
 
-    // Shared CRAGGemini accounts in FleetSnapshotStore:
-    // - `env-shared-proxied`: has inline HTTP proxy URL (Bug 1 + Bug 2).
-    // - `env-shared-bad-proxy`: has configured `proxy_id` with no PG (Bug 1 fail-closed).
-    // - `env-pin-target`: second shared account for Bug 3 `allowed_gemini_envs` pinning.
     let fleet = MutableTestFleet::new(
         routing,
         vec![
@@ -245,10 +241,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
     });
     let log_sink = Arc::new(TestLogSink::default());
 
-    // Build SchedulerEngine where `env-shared-proxied` has:
-    // - non-empty CRAGGemini `supported_models` OMITTING `gemini-3.5-flash-lite`
-    // - CRAG side DISABLED (`enabled = false` on node & virtual pool members)
-    // - higher priority (`weight_tier = 10`) than `env-pin-target` (`weight_tier = 5`)
     let build_shared_snapshot = |config_version: u64, shared_enabled: bool| -> ConfigSnapshot {
         let mk_node = |id: &str, tier: u16, enabled: bool, models: Vec<&str>| BackendNodeConfig {
             node_key: CompactString::from(format!("gemini_env:{id}")),
@@ -356,9 +348,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         ..Default::default()
     });
 
-    // Also mark `env-shared-proxied` CRAG seat unlicensed (`crag_license_ok = false`) AND
-    // CRAG-side disabled via telemetry (`schedulable = false, unschedulable_reason = "disabled"`),
-    // matching Node `src/lib/gemini/scheduler.mjs` telemetry for disabled/unauthenticated CRAG accounts!
     engine.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -372,8 +361,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
             }],
         },
     );
-    // Also set a live telemetry override on an unrelated node (`env-pin-target`) to verify
-    // `sync_standalone_envs_to_scheduler` NEVER wipes live telemetry on base nodes.
     engine.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -425,7 +412,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         .unwrap();
 
     let gap_client = GoogleAiPlanClient::new(Arc::clone(&gap_store), fleet.clone());
-    // Sync shared-account overlay augmentation WITHOUT bumping `config_version`.
     gap_store.sync_standalone_envs_to_scheduler(&engine);
     assert_eq!(
         engine.config_snapshot().config_version(),
@@ -487,15 +473,12 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
             base_url: Some("https://gw.example.test".to_owned()),
             rewrite_enabled: false,
         });
-    let app = build_gateway_router(state);
+    let router = build_gateway_router(state);
+    let app = tower::service_fn(move |request: Request<Body>| {
+        let response = router.clone().oneshot(request);
+        async move { tokio::spawn(response).await.expect("gateway request task") }
+    });
 
-    // ------------------------------------------------------------------------
-    // Bug 1 + Bug 2: Shared CRAGGemini account (`env-shared-proxied`) whose CRAG
-    // catalog omitted `gemini-3.5-flash-lite` AND whose CRAG side is disabled +
-    // unlicensed MUST schedule `gemini-3.5-flash-lite` via BOTH `/v1/google-ai-plan/*`
-    // and normal `/v1/chat/completions` (`transport_mode = google_ai_plan`), AND
-    // traffic MUST traverse its bound FleetSnapshotStore proxy (not direct IP)!
-    // ------------------------------------------------------------------------
     let proxy_before = proxy_hits.load(Ordering::SeqCst);
     let resp_gap_chat = app
         .clone()
@@ -533,9 +516,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         "shared CRAGGemini account request MUST traverse its FleetSnapshotStore proxy, never direct IP"
     );
 
-    // Also verify CRAG-side `auth_unverified` telemetry STILL allows Google AI Plan scheduling,
-    // AND model aliases (`gemini-3.5-flash-lite-high`, `models/gemini-3.5-flash-lite`,
-    // `google-ai-plan/gemini-4-hydrogen`) schedule cleanly without 503 ModelUnsupported!
     engine.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -592,8 +572,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         }
     }
 
-    // Verify `sync_standalone_envs_to_scheduler` preserved `env-pin-target`'s live `model_allowlist`
-    // (which allows `gemini-3.5-flash-lite` & `gemini-4-hydrogen` but NOT `gemini-4-neon`).
     let blocked_by_live_allowlist = app
         .clone()
         .oneshot(
@@ -620,8 +598,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         "overlay sync MUST NOT wipe live model_allowlist telemetry on base nodes"
     );
 
-    // Bug 4: `auto_fallback` MUST NOT fall back to CRAGGemini when the requested model
-    // (`gemini-3.5-flash-lite`) is only available via Google AI Plan overlay (omitted from CRAG catalog)!
     #[cfg(unix)]
     {
         gap_store
@@ -695,7 +671,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         gap_store.sync_standalone_envs_to_scheduler(&engine);
     }
 
-    // Also works on normal `/v1/chat/completions` when `transport_mode = google_ai_plan`!
     let proxy_before_2 = proxy_hits.load(Ordering::SeqCst);
     let resp_normal_chat = app
         .clone()
@@ -720,7 +695,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
     assert_eq!(resp_normal_chat.status(), StatusCode::OK);
     assert!(proxy_hits.load(Ordering::SeqCst) > proxy_before_2);
 
-    // Node `sync_config(config_version = 2)` MUST preserve monotonicity AND retain the overlay augmentation!
     let sync_res = engine.sync_config(ConfigSyncRequest {
         config_version: 2,
         config_snapshot: build_shared_snapshot(2, false),
@@ -737,8 +711,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
             .any(|m| m.as_str() == "gemini-3.5-flash-lite")
     );
 
-    // Bug 1 fail-closed: shared account with unresolvable `proxy_id` MUST fail closed and NEVER
-    // hit the mock Google server directly!
     let direct_hits_before = google_hits.lock().unwrap().len();
     let bad_px_resp = app
         .clone()
@@ -771,10 +743,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         "unresolvable proxy_id MUST NOT fall back to direct egress to Google"
     );
 
-    // ------------------------------------------------------------------------
-    // Bug 3: API key `group_type` platform isolation & `allowed_gemini_envs` pinning
-    // on `/v1/google-ai-plan/v1beta/interactions:createPerUserQuota` & `/v1/google-ai-plan/v1/models`
-    // ------------------------------------------------------------------------
     for forbidden_key in [
         "sk-anth-only",
         "sk-openai-only",
@@ -869,7 +837,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         );
     }
 
-    // Pool-bound Gemini pool key (even with `group_type: "anthropic"`) IS allowed via its Gemini pool!
     let pool_gem_models = app
         .clone()
         .oneshot(
@@ -893,8 +860,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
     assert!(pool_gem_ids.contains(&"gemini-helium"));
     let _ = PoolBindingMode::StrictPool; // keep import explicit
 
-    // `allowed_gemini_envs: ["env-pin-target"]` MUST bypass higher-tier `env-shared-proxied`
-    // and route strictly to `env-pin-target`!
     let pin_resp = app
         .clone()
         .oneshot(
@@ -925,7 +890,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         "Bearer tok-pin-target"
     );
 
-    // `permission_tier: "resource"` with empty `allowed_gemini_envs: []` MUST fail closed on BOTH routes!
     let empty_models = app
         .clone()
         .oneshot(
@@ -971,8 +935,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         "resource-tier key with empty allowed_gemini_envs MUST fail closed on native interactions"
     );
 
-    // Unbind `env-pin-target` OAuth while `env-shared-proxied` remains ready:
-    // `sk-pin-target` MUST now see zero models AND fail closed (never widening to `env-shared-proxied`)!
     gap_store.remove_credential("env-pin-target").await.unwrap();
     gap_store.sync_standalone_envs_to_scheduler(&engine);
 
@@ -1021,16 +983,10 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         "pinned key MUST NOT fall back to unpinned accounts when its pinned env is unready"
     );
 
-    // ------------------------------------------------------------------------
-    // Bug 2 manual disable check: Explicitly setting `schedulable = false` (via
-    // FleetSnapshotStore AND/OR scheduler telemetry) MUST still block `env-shared-proxied`
-    // even though Google AI Plan OAuth is ready and `transport_mode = google_ai_plan`!
-    // ------------------------------------------------------------------------
     gap_store
         .remove_credential("env-shared-bad-proxy")
         .await
         .unwrap();
-    // 1) FleetSnapshotStore manual `schedulable = false` removes `force_enable_if_disabled`
     fleet.set_vm(
         "gemini_env:env-shared-proxied",
         VmRuntimeRecord {
@@ -1071,7 +1027,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         "manual schedulable=false on VmRuntimeRecord MUST block Google AI Plan scheduling"
     );
 
-    // 2) Restore VmRuntimeRecord.schedulable = true, then manually disable via telemetry `schedulable=false`
     fleet.set_vm(
         "gemini_env:env-shared-proxied",
         VmRuntimeRecord {
@@ -1124,7 +1079,6 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         "manual schedulable=false telemetry MUST block Google AI Plan scheduling"
     );
 
-    // Pinned key whose pinned env is manually disabled via live telemetry MUST see 0 models!
     let pin_shared_models_disabled = app
         .clone()
         .oneshot(

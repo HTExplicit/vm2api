@@ -277,6 +277,9 @@ pub fn websocket(body: &Value) -> VResult {
             "invalid_codex_analytics",
         )?;
     }
+    if codex.contains_key("siwc") {
+        validate_enabled_toggle(codex.get("siwc"), "codex.siwc", "invalid_codex_siwc")?;
+    }
     if codex.contains_key("media") {
         let code = "invalid_codex_media";
         let Some(media) = plain_object(codex.get("media")) else {
@@ -417,6 +420,12 @@ pub fn websocket(body: &Value) -> VResult {
             if !allowed.contains(&k.as_str()) {
                 return Err(bad(code, format!("codex.{field}.{k} 不受支持")));
             }
+            if k == "warm_target" && v.as_u64() != Some(0) {
+                return Err(bad(
+                    code,
+                    "全局 WS 预热已停用，请在 OpenAI 套餐或单账号中设置",
+                ));
+            }
             if !v.is_u64() {
                 return Err(bad(code, format!("codex.{field}.{k} 必须是非负整数")));
             }
@@ -427,6 +436,7 @@ pub fn websocket(body: &Value) -> VResult {
         "ws_limits",
         "invalid_codex_ws_limits",
         &[
+            "warm_target",
             "global_connecting",
             "proxy_connecting",
             "proxy_retries_per_second",
@@ -1076,6 +1086,60 @@ pub fn anthropic(body: &Value) -> VResult {
     if let Some(raw) = an.get("thinking_signature_pool") {
         thinking_signature_pool_patch(raw, "anthropic.thinking_signature_pool")?;
     }
+    if an.contains_key("third_party_system_prompt_scrub")
+        && !is_bool(an.get("third_party_system_prompt_scrub"))
+    {
+        return Err(bad(
+            code,
+            "anthropic.third_party_system_prompt_scrub 必须是布尔值",
+        ));
+    }
+    if let Some(raw) = an.get("max_context_tokens") {
+        let max_tokens = vm2_core::routing::normalize::MAX_ANTHROPIC_MAX_CONTEXT_TOKENS;
+        let valid = raw.as_f64().is_some_and(|n| {
+            n.is_finite() && n.fract() == 0.0 && (0.0..=max_tokens as f64).contains(&n)
+        });
+        if !valid {
+            return Err(bad(
+                "invalid_anthropic_max_context_tokens",
+                format!("anthropic.max_context_tokens 必须是 0 到 {max_tokens} 之间的整数"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn context_limit(body: &Value) -> VResult {
+    let code = "invalid_context_limit";
+    let Some(b) = plain_object(Some(body)) else {
+        return Ok(());
+    };
+    let Some(raw) = b.get("context_limit") else {
+        return Ok(());
+    };
+    let Some(obj) = plain_object(Some(raw)) else {
+        return Err(bad(code, "上下文超限配置必须是对象"));
+    };
+    if let Some(v) = obj.get("action")
+        && !matches!(v.as_str(), Some("off" | "observe" | "block" | "compress"))
+    {
+        return Err(bad(
+            code,
+            "上下文超限处理方式必须是 off、observe、block 或 compress",
+        ));
+    }
+    if let Some(raw_th) = obj.get("threshold_tokens") {
+        let max_tokens = vm2_core::routing::normalize::MAX_ANTHROPIC_MAX_CONTEXT_TOKENS;
+        let valid = raw_th.as_f64().is_some_and(|n| {
+            n.is_finite() && n.fract() == 0.0 && (0.0..=max_tokens as f64).contains(&n)
+        });
+        if !valid {
+            return Err(bad(
+                code,
+                format!("上下文超限拦截线必须是 0 到 {max_tokens} 之间的整数"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1090,12 +1154,33 @@ pub fn thinking_signature_pool_patch(raw: &Value, p: &str) -> VResult {
         return Err(bad(code, format!("{p} 必须是对象")));
     };
     for k in keys(o) {
-        if !matches!(k.as_str(), "enabled" | "signatures" | "account_ids") {
+        if !matches!(
+            k.as_str(),
+            "enabled" | "mode" | "zero_inject_only" | "signatures" | "account_ids"
+        ) {
             return Err(bad(code, format!("{p}.{k} 不受支持")));
         }
     }
     if o.contains_key("enabled") && !is_bool(o.get("enabled")) {
         return Err(bad(code, format!("{p}.enabled 必须是布尔值")));
+    }
+    if let Some(mode_val) = o.get("mode") {
+        let Some(mode_str) = mode_val.as_str() else {
+            return Err(bad(
+                code,
+                format!("{p}.mode 必须是 \"always\" 或 \"compat\""),
+            ));
+        };
+        let normalized_mode = mode_str.trim().to_ascii_lowercase();
+        if !matches!(normalized_mode.as_str(), "always" | "compat") {
+            return Err(bad(
+                code,
+                format!("{p}.mode 必须是 \"always\" 或 \"compat\""),
+            ));
+        }
+    }
+    if o.contains_key("zero_inject_only") && !is_bool(o.get("zero_inject_only")) {
+        return Err(bad(code, format!("{p}.zero_inject_only 必须是布尔值")));
     }
     if let Some(sigs_val) = o.get("signatures") {
         let Some(items) = sigs_val.as_array() else {
@@ -1183,6 +1268,7 @@ pub fn brand_sanitizer_patch(raw: &Value, p: &str) -> VResult {
     };
     for k in [
         "enabled",
+        "scrub_third_party_agent_headers",
         "clean_competitor_brands",
         "clean_open_source_models",
         "sanitize_tools_description",
@@ -2234,9 +2320,14 @@ pub fn persona(body: &Value) -> Vec<String> {
             }
         }
     }
+    let cvg = c.get("client_version_gate");
+    if !is_nullish(cvg) {
+        p.extend(vm2_admission::validate_client_version_gate_config(cvg));
+    }
     bool_field(&mut p, "official_cc_passthrough");
     bool_field(&mut p, "crag_strict_passthrough");
     bool_field(&mut p, "preserve_pruned_tool_results");
+    bool_field(&mut p, "home_path_unify");
     if c.contains_key("preserve_thinking_signatures")
         && !is_bool(c.get("preserve_thinking_signatures"))
     {

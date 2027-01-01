@@ -1,7 +1,3 @@
-//! `gateway-platform` — Strongly-typed native outbound struct fillers (`PlatformBuilder`),
-//! symmetric upstream event decoders (`UpstreamEventDecoder`), and TTL-bounded feature
-//! downgrade memory (`UnfitFeatureCache`, default 30m TTL).
-
 pub mod api_direct;
 pub mod cc_native;
 pub mod codex_oauth;
@@ -17,13 +13,10 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-/// Default TTL for [`UnfitFeatureCache`] entries (30 minutes, preventing permanent downgrade).
 pub const DEFAULT_UNFIT_FEATURE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// Default capacity ceiling for [`UnfitFeatureCache`] to bound memory growth.
 pub const DEFAULT_UNFIT_CACHE_MAX_ENTRIES: usize = 8_192;
 
-/// True when the caller explicitly requested a forced tool call (`any`, `required`, or named `tool`).
 pub(crate) fn is_forced_tool_choice(tc: &gateway_ir::ToolChoice) -> bool {
     match tc {
         gateway_ir::ToolChoice::Any | gateway_ir::ToolChoice::Tool { .. } => true,
@@ -34,8 +27,7 @@ pub(crate) fn is_forced_tool_choice(tc: &gateway_ir::ToolChoice) -> bool {
     }
 }
 
-/// Sanitizes OpenAI API-Direct `service_tier`, ensuring Anthropic `"fast"` / `"standard"`
-/// NEVER leaks into OpenAI `service_tier`.
+/// Prevents Anthropic `"fast"` / `"standard"` from leaking into OpenAI `service_tier`.
 pub(crate) fn sanitize_openai_direct_service_tier(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -48,8 +40,6 @@ pub(crate) fn sanitize_openai_direct_service_tier(raw: Option<&str>) -> Option<S
     }
 }
 
-/// Folds a Responses `custom` tool's `format` (`syntax` / `definition` grammar) into `description`
-/// when translating to non-Responses targets (Anthropic, OpenAI Chat, Gemini).
 pub(crate) fn custom_tool_folded_description(tool: &gateway_ir::FlatToolDef) -> Option<String> {
     let base = tool.description.clone();
     if !tool.custom_tool {
@@ -100,8 +90,6 @@ pub(crate) fn custom_tool_folded_description(tool: &gateway_ir::FlatToolDef) -> 
     }
 }
 
-/// Extracts non-empty string enum values from canonical `response_format` (`{"type":"enum","values":[...]}`),
-/// matching Gemini `text/x.enum` IR (`gemini.rs:2495`).
 pub(crate) fn enum_response_format_values(rf: &serde_json::Value) -> Option<Vec<String>> {
     let obj = rf.as_object()?;
     if obj.get("type").and_then(serde_json::Value::as_str) != Some("enum") {
@@ -117,8 +105,6 @@ pub(crate) fn enum_response_format_values(rf: &serde_json::Value) -> Option<Vec<
     (!values.is_empty()).then_some(values)
 }
 
-/// Formats the canonical enum output constraint directive aligned with Node
-/// `formatResponseFormatDirective` (`gemini-convert.mjs:656-658`).
 pub(crate) fn format_enum_response_directive(values: &[String]) -> String {
     format!(
         "Respond with exactly one of the following values, without quotes, Markdown code fences or any other text:\n{}",
@@ -126,15 +112,28 @@ pub(crate) fn format_enum_response_directive(values: &[String]) -> String {
     )
 }
 
-/// Normalizes a tool's `input_schema` / `parameters` for Anthropic & OpenAI targets
-/// (aligned with `tool-input-schema.mjs:21-64`):
-/// - Flattens root single-branch `allOf`/`anyOf`/`oneOf` and mergeable object `allOf` branches
-///   into a canonical root `{"type": "object", ...}` schema.
-/// - Rejects irreducible multi-branch non-object root unions (`anyOf`/`oneOf` without root
-///   `"type": "object"`) with `BuildError::InvalidDraft` (HTTP 400).
+/// Flattens root `oneOf`/`allOf`/`anyOf` object unions so top-level schema unions never leak upstream.
 pub(crate) fn normalize_outbound_tool_input_schema(
     tool_name: &str,
     schema: &serde_json::Value,
+) -> Result<serde_json::Value, BuildError> {
+    normalize_outbound_tool_input_schema_inner(tool_name, schema, 0)
+}
+
+const MAX_TOOL_SCHEMA_NORMALIZE_DEPTH: usize = 8;
+
+fn is_object_like_schema_branch(branch: &serde_json::Value) -> bool {
+    branch.as_object().is_some_and(|bo| {
+        bo.get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|t| t.eq_ignore_ascii_case("object"))
+    })
+}
+
+fn normalize_outbound_tool_input_schema_inner(
+    tool_name: &str,
+    schema: &serde_json::Value,
+    depth: usize,
 ) -> Result<serde_json::Value, BuildError> {
     use serde_json::{Map, Value, json};
 
@@ -142,68 +141,97 @@ pub(crate) fn normalize_outbound_tool_input_schema(
         return Ok(json!({ "type": "object", "properties": {} }));
     };
 
-    let has_root_object_type = map
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("object"));
-
-    for kw in ["allOf", "anyOf", "oneOf"] {
-        if let Some(branches) = map.get(kw).and_then(Value::as_array) {
-            if branches.len() == 1 {
-                if let Some(branch_obj) = branches[0].as_object() {
-                    let mut merged = map.clone();
-                    merged.remove(kw);
-                    merge_object_schema_into(&mut merged, branch_obj);
-                    if !merged.contains_key("type") {
-                        merged.insert("type".to_owned(), Value::String("object".to_owned()));
-                    }
-                    if !merged.contains_key("properties") {
-                        merged.insert("properties".to_owned(), Value::Object(Map::new()));
-                    }
-                    return normalize_outbound_tool_input_schema(tool_name, &Value::Object(merged));
-                }
-            } else if kw == "allOf" && !branches.is_empty() {
-                let all_object_like = branches.iter().all(|b| {
-                    b.as_object().is_some_and(|bo| {
-                        let ty_ok = bo
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .is_none_or(|t| t.eq_ignore_ascii_case("object"));
-                        ty_ok && !bo.contains_key("anyOf") && !bo.contains_key("oneOf")
-                    })
-                });
-                if all_object_like {
-                    let mut merged = map.clone();
-                    merged.remove("allOf");
-                    for b in branches {
-                        if let Some(bo) = b.as_object() {
-                            merge_object_schema_into(&mut merged, bo);
-                        }
-                    }
-                    merged.insert("type".to_owned(), Value::String("object".to_owned()));
-                    if !merged.contains_key("properties") {
-                        merged.insert("properties".to_owned(), Value::Object(Map::new()));
-                    }
-                    return Ok(Value::Object(merged));
-                }
-            } else if (kw == "anyOf" || kw == "oneOf")
-                && branches.len() > 1
-                && !has_root_object_type
-            {
-                return Err(BuildError::InvalidDraft(format!(
-                    "tool `{tool_name}` input_schema has irreducible multi-branch root `{kw}` without root type \"object\""
-                )));
-            }
-        }
+    if let Some(ty) = map.get("type").and_then(Value::as_str)
+        && !ty.eq_ignore_ascii_case("object")
+    {
+        return Err(BuildError::InvalidDraft(format!(
+            "tool `{tool_name}` input_schema root type must be \"object\", got \"{ty}\""
+        )));
     }
 
-    if let Some(ty) = map.get("type").and_then(Value::as_str) {
-        if !ty.eq_ignore_ascii_case("object") {
+    for kw in ["allOf", "anyOf", "oneOf"] {
+        let Some(raw_val) = map.get(kw) else {
+            continue;
+        };
+        if depth >= MAX_TOOL_SCHEMA_NORMALIZE_DEPTH {
             return Err(BuildError::InvalidDraft(format!(
-                "tool `{tool_name}` input_schema root type must be \"object\", got \"{ty}\""
+                "tool `{tool_name}` input_schema exceeds maximum root `{kw}` nesting depth"
             )));
         }
-        return Ok(schema.clone());
+        if raw_val.is_null() {
+            let mut cleaned = map.clone();
+            cleaned.remove(kw);
+            return normalize_outbound_tool_input_schema_inner(
+                tool_name,
+                &Value::Object(cleaned),
+                depth + 1,
+            );
+        }
+        let Some(branches) = raw_val.as_array() else {
+            return Err(BuildError::InvalidDraft(format!(
+                "tool `{tool_name}` input_schema top-level `{kw}` must be an array"
+            )));
+        };
+        if branches.is_empty() {
+            let mut cleaned = map.clone();
+            cleaned.remove(kw);
+            return normalize_outbound_tool_input_schema_inner(
+                tool_name,
+                &Value::Object(cleaned),
+                depth + 1,
+            );
+        }
+
+        if branches.len() == 1 {
+            if !is_object_like_schema_branch(&branches[0]) {
+                return Err(BuildError::InvalidDraft(format!(
+                    "tool `{tool_name}` input_schema top-level `{kw}` branch must be an object schema"
+                )));
+            }
+            let normalized_branch =
+                normalize_outbound_tool_input_schema_inner(tool_name, &branches[0], depth + 1)?;
+            let mut merged = map.clone();
+            merged.remove(kw);
+            if let Some(branch_obj) = normalized_branch.as_object() {
+                merge_object_schema_into(&mut merged, branch_obj, true);
+            }
+            merged.insert("type".to_owned(), Value::String("object".to_owned()));
+            if !merged.contains_key("properties") {
+                merged.insert("properties".to_owned(), Value::Object(Map::new()));
+            }
+            return normalize_outbound_tool_input_schema_inner(
+                tool_name,
+                &Value::Object(merged),
+                depth + 1,
+            );
+        }
+
+        let all_object_like = branches.iter().all(is_object_like_schema_branch);
+        if !all_object_like {
+            return Err(BuildError::InvalidDraft(format!(
+                "tool `{tool_name}` input_schema has irreducible multi-branch root `{kw}` with non-object branch"
+            )));
+        }
+
+        let mut merged = map.clone();
+        merged.remove(kw);
+        let merge_required = kw == "allOf";
+        for branch in branches {
+            let normalized_branch =
+                normalize_outbound_tool_input_schema_inner(tool_name, branch, depth + 1)?;
+            if let Some(bo) = normalized_branch.as_object() {
+                merge_object_schema_into(&mut merged, bo, merge_required);
+            }
+        }
+        merged.insert("type".to_owned(), Value::String("object".to_owned()));
+        if !merged.contains_key("properties") {
+            merged.insert("properties".to_owned(), Value::Object(Map::new()));
+        }
+        return normalize_outbound_tool_input_schema_inner(
+            tool_name,
+            &Value::Object(merged),
+            depth + 1,
+        );
     }
 
     let mut out = map.clone();
@@ -217,6 +245,7 @@ pub(crate) fn normalize_outbound_tool_input_schema(
 fn merge_object_schema_into(
     target: &mut serde_json::Map<String, serde_json::Value>,
     src: &serde_json::Map<String, serde_json::Value>,
+    merge_required: bool,
 ) {
     use serde_json::{Map, Value};
     for (k, v) in src {
@@ -228,13 +257,29 @@ fn merge_object_schema_into(
                         .or_insert_with(|| Value::Object(Map::new()));
                     if let Some(t_props) = entry.as_object_mut() {
                         for (pk, pv) in src_props {
-                            t_props.insert(pk.clone(), pv.clone());
+                            if merge_required {
+                                t_props.insert(pk.clone(), pv.clone());
+                            } else {
+                                t_props.entry(pk.clone()).or_insert_with(|| pv.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            "$defs" | "definitions" => {
+                if let Some(src_defs) = v.as_object() {
+                    let entry = target
+                        .entry(k.clone())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(t_defs) = entry.as_object_mut() {
+                        for (dk, dv) in src_defs {
+                            t_defs.entry(dk.clone()).or_insert_with(|| dv.clone());
                         }
                     }
                 }
             }
             "required" => {
-                if let Some(src_req) = v.as_array() {
+                if merge_required && let Some(src_req) = v.as_array() {
                     let entry = target
                         .entry("required".to_owned())
                         .or_insert_with(|| Value::Array(Vec::new()));
@@ -247,10 +292,198 @@ fn merge_object_schema_into(
                     }
                 }
             }
+            "allOf" | "anyOf" | "oneOf" => {}
             _ => {
-                target.entry(k.clone()).or_insert_with(|| v.clone());
+                if merge_required {
+                    target.entry(k.clone()).or_insert_with(|| v.clone());
+                }
             }
         }
+    }
+}
+
+/// Ensures every assistant `tool_use.id` has a matching `tool_result` in the next `user` turn; downgrades orphans to text.
+pub(crate) fn repair_outbound_anthropic_tool_pairs(messages: &mut Vec<serde_json::Value>) {
+    use serde_json::{Map, Value, json};
+    use std::collections::HashSet;
+
+    const MISSING_TOOL_RESULT_PLACEHOLDER: &str = "[Tool result missing in conversation history]";
+
+    let mut idx = 0usize;
+    while idx < messages.len() {
+        let role = messages[idx]
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+
+        if role == "assistant" {
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            let mut tool_use_ids: Vec<String> = Vec::new();
+            if let Some(blocks) = messages[idx]
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+            {
+                blocks.retain(|blk| {
+                    if blk.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        return true;
+                    }
+                    let id = blk
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if id.is_empty() || !seen_ids.insert(id.to_owned()) {
+                        return false;
+                    }
+                    tool_use_ids.push(id.to_owned());
+                    true
+                });
+                if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": "." }));
+                }
+            }
+
+            if !tool_use_ids.is_empty() {
+                let next_is_user = messages
+                    .get(idx + 1)
+                    .and_then(|m| m.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("user");
+                if next_is_user {
+                    if let Some(next_blocks) = messages[idx + 1]
+                        .get_mut("content")
+                        .and_then(Value::as_array_mut)
+                    {
+                        let present: HashSet<String> = next_blocks
+                            .iter()
+                            .filter(|b| {
+                                b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            })
+                            .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
+                            .map(str::to_owned)
+                            .collect();
+                        let missing: Vec<Value> = tool_use_ids
+                            .iter()
+                            .filter(|id| !present.contains(id.as_str()))
+                            .map(|id| {
+                                json!({
+                                    "type": "tool_result",
+                                    "tool_use_id": id,
+                                    "content": MISSING_TOOL_RESULT_PLACEHOLDER,
+                                    "is_error": true,
+                                })
+                            })
+                            .collect();
+                        if !missing.is_empty() {
+                            let insert_at = next_blocks
+                                .iter()
+                                .take_while(|b| {
+                                    b.get("type").and_then(Value::as_str) == Some("tool_result")
+                                })
+                                .count();
+                            for (offset, synth) in missing.into_iter().enumerate() {
+                                next_blocks.insert(insert_at + offset, synth);
+                            }
+                        }
+                    }
+                } else {
+                    let synth_blocks: Vec<Value> = tool_use_ids
+                        .into_iter()
+                        .map(|id| {
+                            json!({
+                                "type": "tool_result",
+                                "tool_use_id": id,
+                                "content": MISSING_TOOL_RESULT_PLACEHOLDER,
+                                "is_error": true,
+                            })
+                        })
+                        .collect();
+                    messages.insert(
+                        idx + 1,
+                        json!({
+                            "role": "user",
+                            "content": synth_blocks,
+                        }),
+                    );
+                }
+            }
+        } else if role == "user" {
+            let expected_ids: HashSet<String> = if idx > 0
+                && messages[idx - 1].get("role").and_then(Value::as_str) == Some("assistant")
+            {
+                messages[idx - 1]
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                            .filter_map(|b| b.get("id").and_then(Value::as_str))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+
+            let mut downgraded_any = false;
+            let mut seen_result_ids: HashSet<String> = HashSet::new();
+            if let Some(blocks) = messages[idx]
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+            {
+                for blk in blocks.iter_mut() {
+                    if blk.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let tuid = blk
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !tuid.is_empty()
+                        && expected_ids.contains(&tuid)
+                        && seen_result_ids.insert(tuid.clone())
+                    {
+                        continue;
+                    }
+                    let text_summary = match blk.get("content") {
+                        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                        Some(Value::Array(parts)) => {
+                            let joined = parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .filter(|s| !s.trim().is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if joined.is_empty() {
+                                "[Prior tool result]".to_owned()
+                            } else {
+                                joined
+                            }
+                        }
+                        _ => "[Prior tool result]".to_owned(),
+                    };
+                    let cc = blk.get("cache_control").cloned();
+                    let mut text_obj = Map::new();
+                    text_obj.insert("type".to_owned(), Value::String("text".to_owned()));
+                    text_obj.insert("text".to_owned(), Value::String(text_summary));
+                    if let Some(cc_val) = cc {
+                        text_obj.insert("cache_control".to_owned(), cc_val);
+                    }
+                    *blk = Value::Object(text_obj);
+                    downgraded_any = true;
+                }
+                if downgraded_any {
+                    blocks.sort_by_key(|b| {
+                        usize::from(b.get("type").and_then(Value::as_str) != Some("tool_result"))
+                    });
+                }
+            }
+        }
+
+        idx += 1;
     }
 }
 
@@ -274,18 +507,14 @@ pub enum DecodeError {
     Unimplemented(&'static str),
 }
 
-/// Strongly-typed outbound request produced by [`PlatformBuilder::fill`].
 #[derive(Clone, Debug)]
 pub struct OutboundRequest<P> {
     pub payload: P,
     pub headers: HeaderMap,
     pub endpoint_path: CompactString,
-    /// Optional kernel UDS envelope metadata (e.g. `crag_prompt_spec` v1, `kin-codex-kernel`
-    /// `account{ref,env_generation}`, or `CRAGGemini` `system_prompt_mode`).
     pub transport_envelope: Option<Value>,
 }
 
-/// Step 4 strongly-typed platform filler (maps a clean [`AttemptDraft`] 1:1 into native structs).
 pub trait PlatformBuilder: Send + Sync {
     type NativePayload: Serialize + Send + Sync;
 
@@ -298,8 +527,6 @@ pub trait PlatformBuilder: Send + Sync {
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError>;
 }
 
-/// Step 5 upstream SSE / UDS event decoder (converts vendor stream frames into 17 canonical
-/// [`FlatStreamEvent`]s).
 pub trait UpstreamEventDecoder: Send {
     fn decoder_name(&self) -> &'static str;
 
@@ -315,8 +542,6 @@ pub trait UpstreamEventDecoder: Send {
         Ok(())
     }
 
-    /// Decodes a complete non-streaming upstream JSON response directly from `&serde_json::Value`
-    /// into canonical `FlatStreamEvent`s without `Value -> to_string -> re-parse` round-tripping.
     fn decode_json_events(
         &mut self,
         val: &serde_json::Value,
@@ -327,7 +552,6 @@ pub trait UpstreamEventDecoder: Send {
         self.finish(out)
     }
 
-    /// Decodes a complete non-streaming upstream JSON response directly into [`CollectedFlatResponse`].
     fn decode_json(
         &mut self,
         val: &serde_json::Value,
@@ -344,8 +568,6 @@ pub trait UpstreamEventDecoder: Send {
     }
 }
 
-/// Polymorphic Step 5 upstream decoder across all 5 upstream wire formats, supporting
-/// both incremental SSE decoding and direct non-streaming `decode_json(&Value)`.
 #[derive(Debug)]
 pub enum AnyUpstreamDecoder {
     Anthropic(cc_native::ClaudeUpstreamEventDecoder),
@@ -486,31 +708,32 @@ impl AnyUpstreamDecoder {
             _ => None,
         }
     }
+
+    pub fn gemini_raw_finish_reason(&self) -> Option<&str> {
+        match self {
+            Self::Gemini(d) => d.last_raw_finish_reason(),
+            _ => None,
+        }
+    }
 }
 
-/// Distinguishes retryable unknown-field / strict-schema capabilities (eligible for TTL caching)
-/// from caller value errors (which must be forwarded directly without poisoning the cache).
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum UnfitFeatureKey {
-    /// Upstream rejected an unknown parameter or beta field for `(target_scope, model)`.
     UnsupportedField {
         target_scope: CompactString,
         model: CompactString,
         field_name: CompactString,
     },
-    /// Codex / Responses upstream returned 400 `Unsatisfiable schema` -> retry with `strict: false`.
     UnsatisfiableToolSchema {
         target_scope: CompactString,
         tool_signature_hash: CompactString,
     },
-    /// Account/slot rejected a specific beta header/capability.
     RejectedBeta {
         target_scope: CompactString,
         beta_token: CompactString,
     },
 }
 
-/// Thread-safe, TTL-expiring capability downgrade memory (default 30m TTL).
 #[derive(Debug)]
 pub struct UnfitFeatureCache {
     ttl: Duration,
@@ -541,7 +764,6 @@ impl UnfitFeatureCache {
         self.ttl
     }
 
-    /// Marks `key` as unfit until `now + self.ttl`.
     pub fn mark_unfit_at(&self, key: UnfitFeatureKey, now: Instant) {
         if self.entries.len() >= self.max_entries {
             self.evict_expired_at(now);
@@ -558,7 +780,6 @@ impl UnfitFeatureCache {
         self.mark_unfit_at(key, Instant::now());
     }
 
-    /// Returns true if `key` is currently marked unfit and has not expired as of `now`.
     pub fn is_unfit_at(&self, key: &UnfitFeatureKey, now: Instant) -> bool {
         if let Some(entry) = self.entries.get(key) {
             if *entry.value() > now {

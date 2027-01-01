@@ -1,13 +1,8 @@
-//! Slots signed in with ChatGPT (SIWC): the account is onboarded and refreshable, but the slot
-//! never holds a Codex credential and never serves requests.
-
 use crate::jscompat_local::json::{JsObject, JsValue};
 use std::path::Path;
 
-/// `vms/<id>/siwc-credentials.json` (0600): the only place SIWC tokens are stored.
 pub const CREDENTIAL_FILE: &str = "siwc-credentials.json";
 
-/// The record carries SIWC sign-in metadata (`codex.siwc`, never a token).
 pub fn is_siwc_slot(vm: &JsObject) -> bool {
     matches!(
         vm.get("codex").and_then(|c| c.get("siwc")),
@@ -15,7 +10,14 @@ pub fn is_siwc_slot(vm: &JsObject) -> bool {
     )
 }
 
-/// The slot holds a SIWC account: metadata, or a credential file whose metadata write was lost.
+pub fn is_enabled(vm: &JsObject) -> bool {
+    vm.get("codex")
+        .and_then(|c| c.get("siwc"))
+        .and_then(|s| s.get("enabled"))
+        .and_then(JsValue::as_bool)
+        == Some(true)
+}
+
 pub fn holds_credential(slot_dir: &Path, vm: &JsObject) -> bool {
     is_siwc_slot(vm) || slot_dir.join(CREDENTIAL_FILE).symlink_metadata().is_ok()
 }

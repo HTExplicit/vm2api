@@ -10,27 +10,41 @@ import {
   AGGREGATED_STAGE_META,
   DYNAMIC_RULE_STATUS_META,
   PASS_REASONS,
+  buildSafeJevSavePayload,
   countActiveBans,
+  defaultBaseUrlForProvider,
+  defaultModelForProvider,
   defaultScopeCopy,
   evidenceOf,
   filterAggregatedClusters,
   formatBanStatusBadge,
   formatDynamicRuleCategory,
   formatDynamicRuleSource,
+  hasValidSafeJevConsent,
+  isSafeJevHost,
   jevKeyStatusTone,
+  jevProviderLabel,
   matchesAggregatedSource,
   riskSearch,
   scopeMatches,
+  validateJevProviderEndpoints,
 } from './model'
 import { endpointOptions, modelOptions, poolOptions } from './policy-options'
 import {
   DEFAULT_BAN_STEPS,
+  DEFAULT_HIGH_RISK_MAX_RPM,
+  DEFAULT_HIGH_RISK_RPM_WINDOW_SEC,
+  DEFAULT_UPSTREAM_400_SIMILARITY_THRESHOLD,
   UPSTREAM_400_CATEGORY_LABELS,
   formatBanReasonLabel,
   formatBanStepLabel,
   formatUpstream400ActionLabel,
+  resolveUpstream400SimilarityThreshold,
+  tier2DraftOf,
   upstream400CategoryLabel,
   validateBanSteps,
+  validateHighRiskRpmConfig,
+  validateUpstream400SimilarityThreshold,
 } from './upstream-400'
 
 describe('risk audit navigation', () => {
@@ -327,11 +341,75 @@ describe('risk audit target options', () => {
         max_concurrency: 16,
         duplicate_window_sec: 60,
         duplicate_max_repeats: 5,
+        high_risk_rpm_enabled: false,
+        high_risk_max_rpm: 20,
+        high_risk_rpm_window_sec: 60,
       },
       auto_backfill_enabled: true,
+      upstream_400_similarity_enabled: false,
+      upstream_400_similarity_threshold: 95,
     }
     expect(compatPolicy.hard_rules_enabled).toBe(false)
     expect(compatPolicy.auto_backfill_enabled).toBe(true)
+    expect(compatPolicy.upstream_400_similarity_enabled).toBe(false)
+    expect(compatPolicy.upstream_400_similarity_threshold).toBe(95)
+  })
+
+  it('defaults and validates upstream 400 similarity threshold and cluster high-risk RPM', () => {
+    expect(DEFAULT_UPSTREAM_400_SIMILARITY_THRESHOLD).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(undefined)).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(null)).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(59)).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(101)).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(80)).toBe(80)
+    expect(resolveUpstream400SimilarityThreshold(60)).toBe(60)
+    expect(resolveUpstream400SimilarityThreshold(100)).toBe(100)
+
+    expect(validateUpstream400SimilarityThreshold(59)).toBe(false)
+    expect(validateUpstream400SimilarityThreshold(60)).toBe(true)
+    expect(validateUpstream400SimilarityThreshold(95)).toBe(true)
+    expect(validateUpstream400SimilarityThreshold(100)).toBe(true)
+    expect(validateUpstream400SimilarityThreshold(101)).toBe(false)
+    expect(validateUpstream400SimilarityThreshold(95.5)).toBe(false)
+
+    expect(DEFAULT_HIGH_RISK_MAX_RPM).toBe(20)
+    expect(DEFAULT_HIGH_RISK_RPM_WINDOW_SEC).toBe(60)
+    expect(validateHighRiskRpmConfig(20, 60)).toBe(true)
+    expect(validateHighRiskRpmConfig(1, 1)).toBe(true)
+    expect(validateHighRiskRpmConfig(100_000, 3_600)).toBe(true)
+    expect(validateHighRiskRpmConfig(0, 60)).toBe(false)
+    expect(validateHighRiskRpmConfig(100_001, 60)).toBe(false)
+    expect(validateHighRiskRpmConfig(20, 0)).toBe(false)
+    expect(validateHighRiskRpmConfig(20, 3_601)).toBe(false)
+    expect(validateHighRiskRpmConfig(20.5, 60)).toBe(false)
+
+    const basePolicy: RiskAuditPolicy = {
+      ban_steps: [...DEFAULT_BAN_STEPS],
+      blocked_tools: [],
+      block_system_prompt_rewrite: true,
+      upstream_policy_phrases: [],
+      downgrade_pool: '',
+      downgrade_endpoint: '',
+      downgrade_model: '',
+      route_margin: 0.15,
+      model_margin: 0.05,
+    }
+    const defaultDraft = tier2DraftOf(basePolicy)
+    expect(defaultDraft.hard_rules.high_risk_rpm_enabled).toBe(false)
+    expect(defaultDraft.hard_rules.high_risk_max_rpm).toBe(20)
+    expect(defaultDraft.hard_rules.high_risk_rpm_window_sec).toBe(60)
+
+    const configuredDraft = tier2DraftOf({
+      ...basePolicy,
+      hard_rules: {
+        high_risk_rpm_enabled: true,
+        high_risk_max_rpm: 15,
+        high_risk_rpm_window_sec: 120,
+      },
+    })
+    expect(configuredDraft.hard_rules.high_risk_rpm_enabled).toBe(true)
+    expect(configuredDraft.hard_rules.high_risk_max_rpm).toBe(15)
+    expect(configuredDraft.hard_rules.high_risk_rpm_window_sec).toBe(120)
   })
 })
 
@@ -635,5 +713,145 @@ describe('risk account scope', () => {
     ['ep-1', 'ep-1'],
   ])('selects one account by %s', (want, id) => {
     expect(hits({ account_ids: [want] })).toEqual([id])
+  })
+})
+
+describe('Safe-JEV provider label and strict consent version', () => {
+  it('labels safe_jev clearly as testing and preserves existing defaults', () => {
+    expect(jevProviderLabel(undefined)).toBe('Jev (TypeSafe)')
+    expect(jevProviderLabel('jev')).toBe('Jev (TypeSafe)')
+    expect(jevProviderLabel('laya')).toBe('Laya')
+    expect(jevProviderLabel('modernbert')).toBe('ModernBERT')
+    expect(jevProviderLabel('safe_jev')).toBe('Safe-JEV（测试用）')
+  })
+
+  it('treats missing or mismatched consent_version as unconfirmed and always sends explicit consent_version', () => {
+    expect(
+      hasValidSafeJevConsent({
+        consent_accepted: true,
+        consent_version: '',
+        consent_required_version: 'safe-jev-test-v1',
+      })
+    ).toBe(false)
+    expect(
+      hasValidSafeJevConsent({
+        consent_accepted: true,
+        consent_version: 'stale-v0',
+        consent_required_version: 'safe-jev-test-v1',
+      })
+    ).toBe(false)
+    expect(
+      hasValidSafeJevConsent({
+        consent_accepted: true,
+        consent_version: 'safe-jev-test-v1',
+        consent_required_version: 'safe-jev-test-v1',
+      })
+    ).toBe(true)
+
+    expect(
+      buildSafeJevSavePayload(
+        {
+          consent_accepted: true,
+          consent_version: '',
+          consent_required_version: 'safe-jev-test-v1',
+          feedback_enabled: true,
+          feedback_api_key_ids: ['ak-1'],
+        },
+        true
+      )
+    ).toEqual({
+      consent_accepted: false,
+      consent_version: '',
+      feedback_enabled: false,
+      feedback_api_key_ids: ['ak-1'],
+    })
+
+    expect(
+      buildSafeJevSavePayload(
+        {
+          consent_accepted: true,
+          consent_version: 'safe-jev-test-v1',
+          consent_required_version: 'safe-jev-test-v1',
+          feedback_enabled: true,
+          feedback_api_key_ids: ['ak-1'],
+        },
+        true
+      )
+    ).toEqual({
+      consent_accepted: true,
+      consent_version: 'safe-jev-test-v1',
+      feedback_enabled: true,
+      feedback_api_key_ids: ['ak-1'],
+    })
+  })
+
+  it('rejects mixing Safe-JEV and other JEV providers in endpoint lists and bound keys', () => {
+    expect(isSafeJevHost('https://jevtest.tersemind.cn')).toBe(true)
+    expect(isSafeJevHost('https://jevtest.tersemind.cn/v1/systemone')).toBe(
+      true
+    )
+    expect(isSafeJevHost('https://api.typesafe.ai')).toBe(false)
+
+    expect(defaultBaseUrlForProvider('safe_jev')).toBe(
+      'https://jevtest.tersemind.cn'
+    )
+    expect(defaultBaseUrlForProvider('jev')).toBe('https://api.typesafe.ai')
+    expect(defaultModelForProvider('safe_jev')).toBe('M84')
+    expect(defaultModelForProvider('jev')).toBe('jev-latest')
+
+    // Valid single-provider configs
+    expect(
+      validateJevProviderEndpoints('safe_jev', [
+        { base_url: 'https://jevtest.tersemind.cn', keys: ['sk-sj-1'] },
+      ])
+    ).toBeNull()
+    expect(
+      validateJevProviderEndpoints('jev', [
+        { base_url: 'https://api.typesafe.ai', keys: ['sk-ts-1'] },
+        { base_url: 'https://api.us.typesafe.ai', keys: ['sk-ts-2'] },
+      ])
+    ).toBeNull()
+
+    // Invalid: Safe-JEV selected with non-Safe-JEV address
+    expect(
+      validateJevProviderEndpoints('safe_jev', [
+        { base_url: 'https://api.typesafe.ai', keys: ['sk-ts-1'] },
+      ])
+    ).toContain('Safe-JEV')
+
+    // Invalid: Safe-JEV selected with mixed addresses
+    expect(
+      validateJevProviderEndpoints('safe_jev', [
+        { base_url: 'https://jevtest.tersemind.cn', keys: ['sk-sj-1'] },
+        { base_url: 'https://api.typesafe.ai', keys: ['sk-ts-1'] },
+      ])
+    ).toContain('不能混用')
+
+    // Invalid: Safe-JEV selected with bound non-Safe-JEV key line
+    expect(
+      validateJevProviderEndpoints('safe_jev', [
+        {
+          base_url: 'https://jevtest.tersemind.cn',
+          keys: ['https://api.typesafe.ai sk-ts-1'],
+        },
+      ])
+    ).toContain('不能混用')
+
+    // Invalid: non-Safe-JEV selected with Safe-JEV address
+    expect(
+      validateJevProviderEndpoints('jev', [
+        { base_url: 'https://jevtest.tersemind.cn', keys: ['sk-sj-1'] },
+      ])
+    ).toContain('jevtest.tersemind.cn')
+
+    // Invalid: non-Safe-JEV selected with Safe-JEV bound key line
+    expect(
+      validateJevProviderEndpoints('laya', [
+        {
+          base_url: 'http://127.0.0.1:8000',
+          keys: ['https://jevtest.tersemind.cn sk-sj-1'],
+        },
+      ])
+    ).toContain('不能混用')
   })
 })

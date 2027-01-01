@@ -150,6 +150,10 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动；请执行「修复安装」或在宿主机运行 prepare-gemini',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，请检查宿主机 bubblewrap、内核 userns 配置与服务日志',
+  gemini_crag_host_dir_permission_denied:
+    '宿主机非特权沙箱无法访问 CRAGGemini 公共授权目录（上级目录或目录权限拒绝）；请保持 data/private 为 0700，同步最新 Gemini 宿主脚本并检查宿主挂载日志',
+  gemini_crag_host_dir_missing:
+    '宿主机 CRAGGemini 公共授权目录缺失或路径无效，请检查 Gemini 宿主配置与订阅存储目录',
   gemini_maintenance_sandbox_unverified: '尚未完成非特权沙箱（bwrap）实测检查',
   gemini_maintenance_apparmor_unavailable:
     '宿主机启用了 AppArmor userns 限制，但缺少 apparmor_parser、ABI 4.0 或 apparmor.service 未加载',
@@ -334,8 +338,6 @@ export function buildGeminiHostUpgradeCommand(
     .trim()
     .replace(/^v/, '')
   if (/^\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?$/.test(cleanVer)) {
-    // Source installs copy local scripts and may have fetched the release without tags.
-    // Only image installs can safely pin a stale or missing VERSION before prepare-gemini.
     return `sudo bash -c 'set -e
 cd ${dir}
 if [[ -e .git || -L .git ]]; then
@@ -355,11 +357,6 @@ bash ${dir}/deploy/install.sh prepare-gemini --dir ${dir}'`
   return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir ${dir}`
 }
 
-/**
- * The control plane's verdict on the host bundle; the panel never compares
- * versions itself. `outdated` refuses payload jobs, `update_available` does
- * not, `null` = no verdict.
- */
 export function geminiHostBundleState(
   snapshot: Pick<MaintenanceSnapshot, 'checks'>
 ): 'current' | 'update_available' | 'outdated' | null {
@@ -375,7 +372,6 @@ export type GeminiHostSyncText = {
   title: string
   detail: string
   code: string | null
-  /** Nobody has to do anything on the host; the command is only a fallback. */
   automatic: boolean
   active: boolean
   canSync: boolean
@@ -388,7 +384,6 @@ const SYNC_PHASE_LABELS: Record<string, string> = {
   installing: '下载、校验并替换维护组件',
 }
 
-/** What the panel says about the host component sync; `null` = nothing to say. */
 export function geminiHostSyncText(
   snapshot: Pick<MaintenanceSnapshot, 'host_sync'>
 ): GeminiHostSyncText | null {
@@ -463,7 +458,6 @@ export function geminiHostSyncText(
   }
 }
 
-/** A sync is running, or an update waits for one: no other job may start. */
 export function geminiHostSyncBusy(
   snapshot?: Pick<MaintenanceSnapshot, 'host_sync'>
 ) {
@@ -481,10 +475,6 @@ export type GeminiHostUpgradeHint =
   | { kind: 'syncing'; sync: GeminiHostSyncText | null }
   | { kind: 'unknown'; reason: 'service' | 'status' | 'version' }
 
-/**
- * What the panel upgrade result has to say about the Google host: nothing when
- * it is current or was never installed, and never "run this" on a guess.
- */
 export function geminiHostUpgradeHint(
   status: MaintenanceStatus | undefined,
   failed: boolean
@@ -492,8 +482,6 @@ export function geminiHostUpgradeHint(
   if (!status) return failed ? { kind: 'unknown', reason: 'status' } : null
   if (!status.available) {
     if (status.host_syncing) return { kind: 'syncing', sync: null }
-    // No field: an older control plane (rollback), or a failure other than a
-    // missing service on a host that does not say whether it was installed.
     if (status.host_installed === undefined) {
       return status.code === 'gemini_maintenance_unavailable' ||
         status.code === 'maintenance_endpoint_missing' ||
@@ -516,8 +504,6 @@ export function geminiHostUpgradeHint(
     return {
       kind: bundle,
       hostVersion: host ?? null,
-      // Without the real directory there is no command to copy. With it, an
-      // image install downloads the matching installer before running it.
       command: status.install_dir
         ? buildGeminiHostUpgradeCommand(control, status.install_dir)
         : null,
@@ -559,7 +545,6 @@ export type MaintenanceJobRequest =
 
 export type MaintenanceRequest =
   | MaintenanceJobRequest
-  // The control plane fills in the version; the browser never names one.
   | { action: 'sync_host'; release_id?: never; force?: never }
 
 export type MaintenanceRelease = {
@@ -619,17 +604,13 @@ export type MaintenanceStatus =
       available: false
       bootstrap_required: boolean
       code: string
-      /** Only with `gemini_maintenance_unavailable`; `null` = unreadable. */
       host_installed?: boolean | null
-      /** The service is away because a running sync is replacing it. */
       host_syncing?: boolean
     }
 
 export const maintenanceQueryOptions = queryOptions({
   queryKey: ['panel', 'gemini-maintenance'] as const,
   queryFn: async ({ signal }): Promise<MaintenanceStatus> => {
-    // The backend answers within its own 8s socket timeout; never let a
-    // stalled request leave the status view loading forever.
     const controller = new AbortController()
     const abort = () => controller.abort()
     const timer = setTimeout(abort, MAINTENANCE_STATUS_TIMEOUT_MS)
@@ -676,7 +657,6 @@ export const maintenanceQueryOptions = queryOptions({
       geminiHostSyncBusy(status)
     )
       return 1500
-    // The control plane acts on these by itself, at most once a minute.
     const sync = status.host_sync
     return sync?.state === 'pending' ||
       sync?.state === 'waiting_idle' ||
@@ -699,7 +679,6 @@ export async function startMaintenance({
     method: 'POST',
     body: JSON.stringify(payload),
   })
-  // Host syncs are not in `job`, and neither is an update that waits for one.
   const synced =
     action === 'sync_host' ||
     (action === 'update_native' && snapshot?.host_sync?.queued_update === true)

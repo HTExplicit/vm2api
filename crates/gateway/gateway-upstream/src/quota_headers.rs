@@ -15,8 +15,6 @@ pub struct PassiveQuotaHeaders {
     pub quota_reset_7d_at_ms: Option<u64>,
 }
 
-/// Parsed ChatGPT/Codex credits headers (`x-codex-credits-*`), aligned with
-/// `codexCreditsFromHeaders` in `legacy/node/src/lib/protocol/codex-usage.mjs:134-158`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodexCreditsHeaders {
     pub has_credits: bool,
@@ -42,19 +40,14 @@ impl CodexCreditsHeaders {
     }
 }
 
-/// Non-blocking snapshot emitted by the pure-Rust Codex dataplane for write-behind
-/// persistence into PG `codex_slot_runtime` (`P1-1`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodexRuntimePersistEvent {
     pub vm_id: CompactString,
     pub grant: scheduler_proto::CodexGrant,
     pub observed_at_ms: u64,
-    /// Indexed by [`scheduler_proto::codex_quota::QuotaField`]: a field the stream repeated from
-    /// an earlier frame instead of sampling it in this one. It fills a gap but never wins a tie.
+    /// Indexed by `QuotaField`: fields repeated from earlier frames fill gaps without winning ties.
     pub carried: scheduler_proto::codex_quota::Applied,
-    /// Indexed like `carried`: the scheduler node's passive frame counter value of the frame that
-    /// installed the field on the node (`QuotaOrigin::Local`), `0` when the node did not take it.
-    /// Once the write-behind committed the field, the node learns it is the committed row value.
+    /// Passive frame counter that installed each field locally (`0` if not taken).
     pub passive_gens: [u64; 5],
     pub extra_patch: serde_json::Map<String, serde_json::Value>,
     pub used_5h_pct: Option<f64>,
@@ -63,13 +56,9 @@ pub struct CodexRuntimePersistEvent {
     pub reset_7d_at_ms: Option<u64>,
     pub credits: Option<CodexCreditsHeaders>,
     pub limited_until_ms: Option<u64>,
-    /// True when the response represents a critical transition (quota exhaustion / 429 park / credits change).
     pub critical: bool,
 }
 
-/// One `anthropic-ratelimit-unified-<window>-*` reading exactly as upstream sent it: the raw
-/// utilization (ratio or percent, not rounded through the scheduler's `f32` percent), the
-/// reset header text and the status string verbatim.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnthropicQuotaWindowHeader {
     pub utilization: Option<f64>,
@@ -96,17 +85,11 @@ impl AnthropicQuotaWindowHeader {
     }
 }
 
-/// Passive Anthropic unified quota snapshot emitted by the Rust dataplane after every upstream
-/// response, for write-behind into `accounts.extra.unified.headers` (Node's
-/// `accountQuota.ingestHeaders`, `account-quota.mjs:1093`). `sampled_at_ms` is stamped at
-/// ingress so late or out-of-order deliveries can never overwrite a newer stored window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnthropicQuotaPersistEvent {
     pub vm_id: CompactString,
-    /// The scheduler node's `account_session_key` (the account row id) at dispatch time.
     pub account_id: CompactString,
     pub sampled_at_ms: u64,
-    /// The hop's request start (`checkResetWindowWrite`'s `startedAtMs`).
     pub request_started_at_ms: u64,
     pub http_status: u16,
     pub five_hour: Option<AnthropicQuotaWindowHeader>,
@@ -127,8 +110,6 @@ impl AnthropicQuotaPersistEvent {
     }
 }
 
-/// Extract the passive unified quota snapshot from an Anthropic upstream response; `None` when
-/// the response carries no `anthropic-ratelimit-unified-*` window, claim or overage header.
 pub fn extract_anthropic_quota_persist_event(
     vm_id: &str,
     account_id: &str,
@@ -166,7 +147,6 @@ pub fn extract_anthropic_quota_persist_event(
     .then_some(ev)
 }
 
-/// Extended passive telemetry & error classification extracted from an upstream response.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassiveUpstreamSignals {
     pub quota: PassiveQuotaHeaders,
@@ -184,7 +164,6 @@ pub struct PassiveUpstreamSignals {
     pub refusal: bool,
 }
 
-/// Retry/failover classification of an upstream HTTP response.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UpstreamHttpClassification {
     pub error_class: ErrorClass,
@@ -282,7 +261,6 @@ fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
     Some((hour, minute, second))
 }
 
-/// Parse an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `RFC 850`, or `asctime`) into Unix ms.
 pub(crate) fn parse_http_date_ms(input: &str) -> Option<u64> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -290,7 +268,6 @@ pub(crate) fn parse_http_date_ms(input: &str) -> Option<u64> {
     }
     if let Some((_weekday, rest)) = trimmed.split_once(',') {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
-        // IMF-fixdate: `21 Oct 2015 07:28:00 GMT`
         if tokens.len() == 5
             && (tokens[4].eq_ignore_ascii_case("GMT") || tokens[4].eq_ignore_ascii_case("UTC"))
         {
@@ -303,7 +280,6 @@ pub(crate) fn parse_http_date_ms(input: &str) -> Option<u64> {
             let (hour, minute, second) = parse_hms(tokens[3])?;
             return civil_to_unix_ms(year, month, day, hour, minute, second);
         }
-        // RFC 850: `06-Nov-94 08:49:37 GMT`
         if tokens.len() == 3
             && (tokens[2].eq_ignore_ascii_case("GMT") || tokens[2].eq_ignore_ascii_case("UTC"))
         {
@@ -322,7 +298,6 @@ pub(crate) fn parse_http_date_ms(input: &str) -> Option<u64> {
         return None;
     }
 
-    // asctime: `Sun Nov  6 08:49:37 1994`
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     if tokens.len() == 5 {
         let month = parse_http_month(tokens[1])?;
@@ -362,8 +337,6 @@ fn parse_explicit_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u6
     None
 }
 
-/// Parse `retry-after` / `retry-after-ms` header (numeric seconds/ms, RFC3339 timestamp,
-/// or RFC 9110 HTTP-date relative to `now_ms`), falling back to spent Codex window reset headers.
 pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
     if let Some(secs) = parse_explicit_retry_after_sec(headers, now_ms) {
         return Some(secs);
@@ -466,8 +439,6 @@ fn parse_unix_timestamp_ms_val(v: &serde_json::Value) -> Option<u64> {
     v.as_str().and_then(parse_rfc3339_ms)
 }
 
-/// Model tests can wait for the full quota window. Keep this separate from the
-/// worker's short Retry-After used by live requests and their failover policy.
 pub(crate) fn gemini_test_quota_reset_ms(body: &serde_json::Value, now_ms: u64) -> Option<u64> {
     let err = &body["error"];
     let mut delay = None;
@@ -501,7 +472,6 @@ pub(crate) fn gemini_test_quota_reset_ms(body: &serde_json::Value, now_ms: u64) 
     delay.map(|ms| now_ms.saturating_add(ms))
 }
 
-/// Extract `(retry_after_ms, resets_at_ms, failoverable)` from Codex / CRAGGemini JSON error bodies.
 pub fn parse_body_retry_and_reset_ms(
     body_snippet: Option<&str>,
     now_ms: u64,
@@ -619,7 +589,6 @@ pub fn parse_body_retry_and_reset_ms(
     (retry_ms, resets_at_ms, failoverable)
 }
 
-/// Read `x-should-failover` HTTP header or `CRAGGemini` `metadata.failoverable` boolean.
 pub fn should_failover_header_or_body(
     headers: &HeaderMap,
     body_snippet: Option<&str>,
@@ -635,7 +604,6 @@ pub fn should_failover_header_or_body(
     parse_body_retry_and_reset_ms(body_snippet, 0).2
 }
 
-/// Extract Codex passive rate-limit headers (`x-codex-{primary,secondary}-*`).
 pub fn parse_codex_ratelimit_headers(
     headers: &HeaderMap,
     now_ms: u64,
@@ -661,8 +629,7 @@ pub fn parse_codex_ratelimit_headers(
         if used_pct.is_none() && reset_ms.is_none() {
             continue;
         }
-        // A missing length takes the standard window the sibling leaves free. An explicit
-        // custom length is never a standard window, even when its role usually is.
+        // Missing length claims whichever standard window the sibling leaves free; custom lengths never map to standard windows.
         use scheduler_proto::codex_quota::QuotaField;
         let is_5h = match window_min {
             Some(minutes) => match QuotaField::window_from_minutes(minutes as i64) {
@@ -717,9 +684,6 @@ fn parse_codex_flag_header(headers: &HeaderMap, name: &str) -> Option<bool> {
     }
 }
 
-/// Extract Codex credits headers (`x-codex-credits-{has-credits,unlimited,balance}`).
-/// Both `has-credits` and `unlimited` flags are required, matching Codex CLI and
-/// `codexCreditsFromHeaders` in `legacy/node/src/lib/protocol/codex-usage.mjs:134-158`.
 pub fn parse_codex_credits_headers(
     headers: &HeaderMap,
     now_ms: u64,
@@ -745,7 +709,6 @@ fn unix_ms_to_iso(ms: u64) -> String {
     let hour = secs_of_day / 3600;
     let minute = (secs_of_day % 3600) / 60;
     let second = secs_of_day % 60;
-    // Howard Hinnant civil-from-days algorithm
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u32;
@@ -759,8 +722,6 @@ fn unix_ms_to_iso(ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-/// Extract a canonical `codex_slot_runtime` persistence event from a Codex upstream response,
-/// mirroring `extraFromCodexHeaders` + `ingestCodexHop` (`handle-codex.mjs:308-334`).
 pub fn extract_codex_runtime_persist_event(
     grant: &scheduler_proto::CodexGrant,
     vm_id: &str,
@@ -976,7 +937,6 @@ pub fn extract_codex_runtime_persist_event(
     })
 }
 
-/// Extract Anthropic passive unified rate-limit headers (`anthropic-ratelimit-unified-*`).
 pub fn parse_anthropic_ratelimit_headers(headers: &HeaderMap) -> Option<PassiveQuotaHeaders> {
     let q = PassiveQuotaHeaders {
         quota_util_5h_pct: parse_pct_header(headers, "anthropic-ratelimit-unified-5h-utilization"),
@@ -1001,12 +961,10 @@ pub fn parse_anthropic_ratelimit_headers(headers: &HeaderMap) -> Option<PassiveQ
     }
 }
 
-/// Convert passive quota headers to `scheduler_proto::QuotaHeaders` for failure/release reports.
 pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
     to_scheduler_quota_headers_with_context(headers, None, 0)
 }
 
-/// Body- and clock-aware quota extraction supporting Anthropic, Codex (`x-codex-*` & JSON), and Gemini (`RetryInfo` / `quotaResetTimeStamp`).
 pub fn to_scheduler_quota_headers_with_context(
     headers: &HeaderMap,
     body_snippet: Option<&str>,
@@ -1081,10 +1039,7 @@ pub fn to_scheduler_quota_headers_with_context(
         quota_reset_5h_at_ms: a.quota_reset_5h_at_ms.or(c.quota_reset_5h_at_ms),
         quota_reset_7d_at_ms: a.quota_reset_7d_at_ms.or(c.quota_reset_7d_at_ms),
     };
-    // Only turn a window's rolling reset into a cooldown `resets_at_ms` when THAT window is
-    // actually rejected/exhausted — never fall back to another window whose status is `allowed`
-    // (e.g. 5h=rejected without a 5h reset + 7d=allowed with a 6-day reset must leave
-    // `resets_at_ms` None so `Retry-After` governs cooldown) (#4590).
+    // Only use a window's reset as `resets_at_ms` when THAT window is rejected; never borrow an `allowed` sibling's reset.
     let rejected_5h_reset = rejected_5h.then_some(p.quota_reset_5h_at_ms).flatten();
     let rejected_7d_reset = rejected_7d.then_some(p.quota_reset_7d_at_ms).flatten();
     let mut resets_at_ms = if rejected_5h || rejected_7d {
@@ -1416,10 +1371,7 @@ fn auth_dead_classification_reason(raw: &str, text_lower: &str) -> CompactString
     }
 }
 
-/// Google's structured `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT` (often worded "Terms of service ...
-/// not supported by this client"): the calling client cannot present the account's terms. It is
-/// not a suspension, so it wins over the "terms of service" prose unless an explicit ban code
-/// (`TOS_VIOLATION`, `ACCOUNT_SUSPENDED`, ...) is present as well.
+/// Client cannot present Google terms (not a ban); beats generic TOS wording unless an explicit ban code is present.
 pub(crate) fn is_google_client_terms_rejection(text_lower: &str) -> bool {
     text_lower.contains("google_tos_not_supported_by_client")
         && !is_structured_permanent_ban_code(text_lower)
@@ -1499,9 +1451,6 @@ fn is_codex_token_expired_text(text_lower: &str) -> bool {
         || text_lower.contains("credential needs refresh")
 }
 
-/// Returns `true` when an upstream 401 indicates a refreshable expired access token
-/// (as opposed to an unrecoverable revocation, deactivated workspace, `reauth_required`,
-/// or `{"detail":"Unauthorized"}`).
 pub fn is_codex_token_expired_401(status: StatusCode, body_snippet: Option<&str>) -> bool {
     if status != StatusCode::UNAUTHORIZED {
         return false;
@@ -1528,8 +1477,6 @@ fn is_unconfirmed_auth_failure(text_lower: &str) -> bool {
         || is_codex_token_expired_text(text_lower)
 }
 
-/// OpenAI/Codex usage-limit body matcher, aligned with `CODEX_USAGE_LIMIT_MESSAGE_RE`
-/// and `/usage_limit_reached/` in `legacy/node/src/lib/pool/codex-slot-pool.mjs:207,358-370`.
 pub(crate) fn is_codex_usage_limit_text(text_lower: &str) -> bool {
     if text_lower.contains("subscription_sharing_usage_limit_exceeded") {
         return false;
@@ -1552,8 +1499,7 @@ pub(crate) fn is_plan_limit_text(text_lower: &str) -> bool {
         || is_codex_usage_limit_text(text_lower)
 }
 
-/// Codex also stamps the `usage_limit_reached` code on capacity rejections, so that code alone
-/// does not veto explicit capacity wording. Usage-limit wording still does.
+/// Codex reuses `usage_limit_reached` on capacity rejections, so that code alone must not veto capacity wording.
 pub(crate) fn is_single_model_capacity_body(text_lower: &str) -> bool {
     !is_plan_limit_text(&text_lower.replace("usage_limit_reached", ""))
         && scheduler_core::health::is_single_model_capacity_rate_limit_text(text_lower)
@@ -1589,13 +1535,7 @@ fn is_runtime_queue_full_text(text_lower: &str) -> bool {
     text_lower.contains("runtime_queue_full") || text_lower.contains("runtime queue is full")
 }
 
-/// The wrap kernel's own 503 when every process slot of the slot is taken (a finished session
-/// stays resident for `session_idle_ttl_seconds`): a local capacity limit of this slot, not an
-/// upstream overload. It arrives as a plain HTTP 503 with the kernel's `worker_error` kind and
-/// `no_capacity` code, for streaming and non-streaming requests alike. This classifier is not
-/// wrap-specific, so the wording alone is not enough: the body must be the kernel's JSON
-/// envelope, kind and code included. Without this the refusal sorts as `upstream_5xx`, which bans
-/// the node for 30s and burns same-account retries on a slot that has no room anyway.
+/// Wrap kernel's local 503 (`worker_error`/`no_capacity`): require full JSON envelope so it never bans the node as `upstream_5xx`.
 fn is_local_slot_capacity_body(raw: &str) -> bool {
     const WORDING: &str = "no compatible capacity is currently available";
     serde_json::from_str::<serde_json::Value>(raw)
@@ -1625,7 +1565,6 @@ fn has_short_window_zero(headers: &HeaderMap) -> bool {
         .any(|name| header_str(headers, name) == Some("0"))
 }
 
-/// Extract full passive quota + cooldown + auth-dead + overloaded signals from an upstream response.
 pub fn parse_passive_upstream_signals(
     status: StatusCode,
     headers: &HeaderMap,
@@ -1739,7 +1678,19 @@ pub fn parse_passive_upstream_signals(
     }
 }
 
-/// Classify an upstream HTTP status + headers + body snippet for `FailoverRunner` & `SchedulerEngine`.
+fn identity_drift_conflict(headers: &HeaderMap, raw: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let error = body.get("error").unwrap_or(&body);
+    error
+        .get("code")
+        .or_else(|| error.get("type"))
+        .and_then(|v| v.as_str())
+        == Some("principal_identity_drift")
+        || crate::codex_uds::installation_id_mismatch(headers, error)
+}
+
 pub fn classify_upstream_http_response(
     status: StatusCode,
     headers: &HeaderMap,
@@ -1927,7 +1878,7 @@ pub fn classify_upstream_http_response(
             retry_after_sec: signals.retry_after_sec,
             ..Default::default()
         },
-        409 if text_lower.contains("principal_identity_drift") => UpstreamHttpClassification {
+        409 if identity_drift_conflict(headers, raw) => UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
             retry_same_account: false,
@@ -2026,9 +1977,6 @@ pub fn classify_upstream_http_response(
         },
         500..=599 => {
             if text_lower.contains("acp_models_uninitialized") {
-                // CRAGGemini >= 0.6.18 already performs an in-process session/new retry plus a
-                // full agy worker respawn before returning `acp_models_uninitialized`; skip
-                // same-account retries and fail over immediately to another healthy account.
                 UpstreamHttpClassification {
                     error_class: ErrorClass::Server5xx,
                     retryable: true,
@@ -2117,11 +2065,6 @@ pub fn classify_upstream_http_response(
     }
 }
 
-/// Extract embedded Google / CRAGGemini retry delay (in seconds, rounded up, clamped to 30d)
-/// from error bodies such as:
-/// - `"retryDelay": "42s"` / `"retryDelay": "1500ms"` / `"retryDelay": "1.5s"`
-/// - `retry-after-ms=45000`
-/// - `Retry requires 12000ms wait` / `Provider requested 30000ms wait`
 pub fn parse_google_retry_after_sec(text: &str) -> Option<u64> {
     if text.is_empty() {
         return None;
@@ -2129,7 +2072,6 @@ pub fn parse_google_retry_after_sec(text: &str) -> Option<u64> {
     const MAX_RETRY_SEC: u64 = 30 * 86_400;
     let lower = text.to_ascii_lowercase();
 
-    // 1. `retry-after-ms=<N>` / `retry requires <N>ms wait` / `provider requested <N>ms wait`
     for marker in [
         "retry-after-ms=",
         "retry-after-ms = ",
@@ -2149,7 +2091,6 @@ pub fn parse_google_retry_after_sec(text: &str) -> Option<u64> {
         }
     }
 
-    // 2. JSON `"retryDelay": "42s"` or `"retryDelay": "1500ms"`
     if let Some(idx) = lower.find("\"retrydelay\"") {
         let rest = &lower[idx + "\"retrydelay\"".len()..];
         if let Some(colon) = rest.find(':') {
@@ -2207,7 +2148,8 @@ fn is_gemini_refusal_text(text_lower: &str) -> bool {
 }
 
 fn is_gemini_non_retryable_client_code(text_lower: &str) -> bool {
-    text_lower.contains("gemini_invalid_request")
+    text_lower.contains("unsupported_media_type")
+        || text_lower.contains("gemini_invalid_request")
         || text_lower.contains("gemini_unsupported_turn")
         || text_lower.contains("gemini_inference_bad_input")
         || text_lower.contains("gemini_inference_tool_blocked")
@@ -2242,8 +2184,7 @@ fn is_gemini_capacity_or_rate_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("too many requests")
 }
 
-/// ACP process failures carry worker stderr, so auth words in them are not account evidence.
-/// An explicit 401/403 or verification demand from the upstream still is.
+/// ACP process failures carry worker stderr; ignore auth words in stderr unless upstream explicitly rejected.
 fn is_acp_process_5xx_error(code: u16, raw: &str) -> bool {
     if code < 500 {
         return false;
@@ -2255,7 +2196,6 @@ fn is_acp_process_5xx_error(code: u16, raw: &str) -> bool {
         "acp_spawn_failed",
         "acp_stdio_error",
         "gemini_inference_invalid_output",
-        // Startup failures append the worker's stderr to their message.
         "slot_handshake_failed",
         "agy_spawn_failed",
         "acp_startup_failed",
@@ -2276,8 +2216,6 @@ fn is_acp_process_5xx_error(code: u16, raw: &str) -> bool {
                 )
             })
             || is_identity_verification_required(&raw.to_ascii_lowercase());
-        // The host keeps the ACP code in `worker_code`; a kernel stream frame keeps it in
-        // `error.details[].reason`.
         let details = error["details"].as_array().into_iter().flatten();
         return !upstream_rejected
             && [&val["code"], &val["worker_code"], &error["code"]]
@@ -2294,7 +2232,7 @@ fn is_acp_process_5xx_error(code: u16, raw: &str) -> bool {
     })
 }
 
-/// The host rewrites an ACP 401 to 502 and keeps the upstream verdict only in `upstream_status`.
+/// Host rewrites ACP 401 to 502 and preserves upstream status in `upstream_status`.
 fn is_acp_upstream_unauthorized(code: u16, raw: &str) -> bool {
     code >= 500
         && serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|val| {
@@ -2369,8 +2307,7 @@ fn is_gemini_proxy_or_transport_text(text_lower: &str) -> bool {
         || is_proxy_edge_403(text_lower)
 }
 
-// Google verification instructions may mention a CAPTCHA or ask the user to
-// disable a proxy. Only explicit transport evidence takes priority over them.
+// Google verification prompts can mention CAPTCHA/proxy; only explicit transport evidence overrides them.
 fn is_gemini_proxy_403(text_lower: &str) -> bool {
     is_edge_challenge(text_lower)
         || text_lower.contains("proxy error")
@@ -2425,8 +2362,6 @@ fn is_gemini_upstream_overload_503_text(text_lower: &str) -> bool {
 
 pub(crate) const IMAGE_GENERATION_BLOCKED: &str = "image_generation_blocked";
 
-/// Only for CRAGGemini. `/messages` requests Gemini-native ErrorInfo, while
-/// `/images/*` uses the raw envelope with a string `error` and top-level `code`.
 pub fn is_craggemini_image_blocked(status: u16, body: &serde_json::Value) -> bool {
     status == 400
         && (body["error"]["details"][0]["reason"] == IMAGE_GENERATION_BLOCKED
@@ -2448,7 +2383,6 @@ pub(crate) fn craggemini_image_error(
     })
 }
 
-/// Classify a CRAGGemini response. Direct providers cannot assert kernel reasons.
 pub fn classify_gemini_upstream_response(
     status: StatusCode,
     headers: &HeaderMap,
@@ -2473,8 +2407,7 @@ pub(crate) fn classify_gemini_provider_response(
     let retry_after_sec =
         parse_retry_after_sec(headers, now_ms).or_else(|| parse_google_retry_after_sec(raw));
 
-    // A proxy can echo an upstream credential error in its own 403 response.
-    // Never let that text install an account lock, including on the SSE path.
+    // Proxy 403s may echo upstream auth text; never install an account lock from them.
     if code == 403 && is_gemini_proxy_403(&text_lower) {
         return UpstreamHttpClassification {
             error_class: ErrorClass::Transport,
@@ -2538,7 +2471,6 @@ pub(crate) fn classify_gemini_provider_response(
     }
 
     if code == 403 && is_google_client_terms_rejection(&text_lower) {
-        // Recoverable: stop scheduling this account until the client is changed, never a ban.
         return UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
@@ -2766,9 +2698,7 @@ pub(crate) fn classify_gemini_provider_response(
     }
 
     let mut base = classify_upstream_http_response(status, headers, body_snippet, now_ms);
-    // The shared HTTP classifier treats PERMISSION_DENIED and Forbidden as
-    // auth_dead. On Gemini, only the explicit evidence handled above warrants
-    // reauthorization. Keep failover and let the timed penalty expire on its own.
+    // Shared classifier marks 403 Forbidden as `auth_dead`; on Gemini only explicit evidence above warrants reauth.
     if code == 403 && matches!(base.reason.as_str(), "upstream_403" | "auth_dead") {
         base.reason = CompactString::const_new("upstream_403");
         base.auth_dead = false;
@@ -2776,16 +2706,12 @@ pub(crate) fn classify_gemini_provider_response(
     if base.retry_after_sec.is_none() {
         base.retry_after_sec = retry_after_sec;
     }
-    // For Gemini 5xx / timeout / overloaded / 401 / 403 errors, prefer switching accounts immediately
-    // rather than burning retries on the failing Gemini account.
     if base.retryable && matches!(code, 401 | 403 | 408 | 429 | 500..=599) {
         base.retry_same_account = false;
     }
     base
 }
 
-/// Classify a decoded pre-commit Gemini SSE error (`status`, `code`, `message`) with optional
-/// raw JSON error frame via the same SSOT.
 pub fn classify_gemini_canonical_error_with_raw(
     status: u16,
     code: &str,
@@ -2802,7 +2728,7 @@ pub fn classify_gemini_canonical_error_with_raw(
     };
     let raw_trimmed = raw_json.map(str::trim).filter(|s| !s.is_empty());
     let classify_text = match (base.is_empty(), raw_trimmed) {
-        // An ACP 5xx is judged from its structured frame; a `code: message` prefix would hide it.
+        // Judge ACP 5xx from its raw JSON frame; a `code: message` prefix would hide it.
         (_, Some(raw))
             if is_acp_process_5xx_error(status, raw)
                 || is_acp_upstream_unauthorized(status, raw) =>
@@ -2839,7 +2765,6 @@ pub fn classify_gemini_canonical_error_with_raw(
     class
 }
 
-/// Classify a decoded pre-commit Gemini SSE error (`status`, `code`, `message`) via the same SSOT.
 pub fn classify_gemini_canonical_error(
     status: u16,
     code: &str,
@@ -2848,8 +2773,6 @@ pub fn classify_gemini_canonical_error(
     classify_gemini_canonical_error_with_raw(status, code, message, None)
 }
 
-/// Push parsed passive quota headers directly into the in-process `SchedulerEngine`
-/// under `TelemetrySource::DataPlane` (single-writer SSOT).
 pub fn apply_passive_quota_headers(
     engine: &SchedulerEngine,
     node_key: NodeKey,
@@ -2888,9 +2811,6 @@ pub fn apply_passive_quota_headers(
     ))
 }
 
-/// Push full passive upstream signals (5h/7d/fable utilization, resets, rejected windows,
-/// and `auth_dead` hard unschedulable lock) into the in-process `SchedulerEngine` under
-/// `TelemetrySource::DataPlane`.
 pub fn apply_upstream_response_telemetry(
     engine: &SchedulerEngine,
     node_key: NodeKey,
@@ -2911,10 +2831,6 @@ pub fn apply_upstream_response_telemetry(
     )
 }
 
-/// [`apply_upstream_response_telemetry`] for one upstream attempt that began at
-/// `attempt_started_at_ms`. The scheduler compares that start time with the slot's latest
-/// OAuth rotation to recognise an `auth_dead` observation that only reports the access token
-/// the rotation replaced (#4740).
 pub fn apply_upstream_attempt_response_telemetry(
     engine: &SchedulerEngine,
     node_key: NodeKey,
@@ -2938,7 +2854,6 @@ pub fn apply_upstream_attempt_response_telemetry(
 
 pub(crate) enum ResponseSample<'a> {
     Other,
-    /// A Claude attempt that began at the carried epoch ms.
     Attempt(u64),
     Codex(u64, &'a scheduler_proto::CodexGrant),
 }
@@ -2986,8 +2901,7 @@ pub(crate) fn apply_response_at(
     if suppress_wording_ban_lock || engine.uses_gemini_model_test(&node_key) {
         auth_dead_reason = None;
     } else if status == StatusCode::FORBIDDEN && node_key.starts_with("gemini_env:") {
-        // Passive telemetry precedes the release report. Use the same specific
-        // evidence here so that the first observation cannot install a reauth lock.
+        // Passive telemetry precedes release; reuse Gemini evidence rules so it never installs a premature reauth lock.
         let class = classify_gemini_upstream_response(status, headers, body_snippet, now_ms);
         auth_dead_reason = match class.reason.as_str() {
             _ if !class.auth_dead => None,
@@ -3016,11 +2930,7 @@ pub(crate) fn apply_response_at(
         return None;
     }
 
-    // When a rejected 5h/7d/7d_oi reading carries no valid future upstream window reset timestamp,
-    // attach a bounded fallback scheduling expiry (derived from `Retry-After` when present, or a
-    // 5-minute default cap) so a cold-started slot with `anthropic_quota` gating enabled and
-    // `usage_probe` disabled is never permanently bricked at 100% after its cooldown elapses.
-    // Real upstream future window resets are strictly preserved (#4590).
+    // Rejected windows without a future reset get a bounded fallback expiry so cold slots are never bricked at 100%.
     const NO_RESET_REJECT_DEFAULT_TTL_MS: u64 = 5 * 60_000;
     const NO_RESET_REJECT_MAX_TTL_MS: u64 = 3_600_000;
     let fallback_reject_expiry_ms = |rejected: bool, real_reset: Option<u64>| -> Option<u64> {
@@ -3046,8 +2956,6 @@ pub(crate) fn apply_response_at(
         node_key,
         schedulable: auth_dead_reason.as_ref().map(|_| false),
         unschedulable_reason: auth_dead_reason.map(Some),
-        // The scheduler reads this only on an `auth_dead` lock; the other updates carry it
-        // for uniformity and ignore it.
         attempt_started_at_ms: match sample {
             ResponseSample::Attempt(started_at_ms) => Some(started_at_ms),
             ResponseSample::Other | ResponseSample::Codex(..) => None,
@@ -3105,8 +3013,6 @@ mod tests {
         h
     }
 
-    /// #4016: the passive persist event keeps every unified window (5h / 7d / 7d_oi) verbatim:
-    /// raw ratios (zero included), reset header text and upstream status strings.
     #[test]
     fn anthropic_quota_persist_event_keeps_raw_5h_7d_and_7d_oi_windows() {
         let h = header_map(&[
@@ -3220,7 +3126,6 @@ mod tests {
 
     #[test]
     fn parse_retry_after_sec_supports_http_date_imf_fixdate_rfc850_and_asctime() {
-        // Wed, 21 Oct 2015 07:28:00 GMT == 1445412480000 ms
         let target_ms = 1_445_412_480_000u64;
         let now_ms = target_ms - 12_300; // 12.3s before target -> rounds up to 13s
 
@@ -3240,7 +3145,6 @@ mod tests {
             );
         }
 
-        // Single-digit day asctime + numeric + RFC3339 + invalid HTTP-date
         let mut h_asctime = HeaderMap::new();
         h_asctime.insert(
             "retry-after",
@@ -3340,7 +3244,6 @@ mod tests {
             );
         }
         let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
-        // 2026-12-12T00:00:00Z, not the earlier 5h reset that an account-level rejection would use.
         assert_eq!(qh.resets_at_ms, Some(1_797_033_600_000));
     }
 
@@ -3398,7 +3301,6 @@ mod tests {
                 "account_quota_exhausted",
                 "{rejected_window}"
             );
-            // The account-level reset (earliest of 5h/7d) still wins; 7d_oi must not stretch it.
             let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
             assert_eq!(
                 qh.resets_at_ms,
@@ -3477,6 +3379,39 @@ mod tests {
         assert!(!drift.retry_same_account);
         assert!(!drift.auth_dead);
         assert_eq!(drift.reason.as_str(), "principal_identity_drift");
+
+        let mut kernel = HeaderMap::new();
+        kernel.insert("x-kin-upstream-sent", "0".parse().unwrap());
+        let mismatch = r#"{"error":{"code":"account_generation_mismatch","message":"account vm-a: request installation_id differs from the registered account"}}"#;
+        for (status, headers, body) in [
+            (409, &headers, mismatch.to_owned()),
+            (
+                409,
+                &kernel,
+                mismatch.replace("installation_id", "telemetry_runtime"),
+            ),
+            (
+                409,
+                &kernel,
+                mismatch.replace("account_generation_mismatch", "credential_busy"),
+            ),
+            (
+                409,
+                &kernel,
+                r#"{"error":{"code":"conflict","message":"principal_identity_drift"}}"#.to_owned(),
+            ),
+            (401, &kernel, mismatch.to_owned()),
+            (429, &kernel, mismatch.to_owned()),
+            (503, &kernel, mismatch.to_owned()),
+        ] {
+            let class = classify_upstream_http_response(
+                StatusCode::from_u16(status).unwrap(),
+                headers,
+                Some(&body),
+                0,
+            );
+            assert_ne!(class.reason, "principal_identity_drift", "{status} {body}");
+        }
 
         let generic_409 = classify_upstream_http_response(
             StatusCode::CONFLICT,
@@ -3638,7 +3573,6 @@ mod tests {
     fn classify_gemini_upstream_response_switches_on_google_errors_and_stops_on_client_errors() {
         let headers = HeaderMap::new();
 
-        // 1. Model capacity / resource exhausted 429 -> switch account (not same-account retry)
         let cap = classify_gemini_upstream_response(
             StatusCode::TOO_MANY_REQUESTS,
             &headers,
@@ -3652,7 +3586,6 @@ mod tests {
         assert!(!cap.retry_same_account);
         assert_eq!(cap.retry_after_sec, Some(18));
 
-        // 2. Account-wide quota exhausted -> QuotaExhausted + switch account
         let quota = classify_gemini_upstream_response(
             StatusCode::TOO_MANY_REQUESTS,
             &headers,
@@ -3663,7 +3596,6 @@ mod tests {
         assert!(quota.retryable);
         assert!(!quota.retry_same_account);
 
-        // 3. Permanent ban / TOS disabled -> PermanentBan + switch account
         let ban = classify_gemini_upstream_response(
             StatusCode::FORBIDDEN,
             &headers,
@@ -3676,7 +3608,6 @@ mod tests {
         assert!(ban.retryable);
         assert!(ban.auth_dead);
 
-        // 4. Verification / location unsupported -> AuthError + switch account
         let loc = classify_gemini_upstream_response(
             StatusCode::BAD_REQUEST,
             &headers,
@@ -3689,7 +3620,6 @@ mod tests {
         assert!(loc.retryable);
         assert!(loc.auth_dead);
 
-        // 5. Busy / session conflict (even on 409/400) -> KernelBusy + switch account
         let busy = classify_gemini_upstream_response(
             StatusCode::CONFLICT,
             &headers,
@@ -3700,7 +3630,6 @@ mod tests {
         assert!(busy.retryable);
         assert!(!busy.retry_same_account);
 
-        // 6. Proxy / worker / model unavailable -> switch account
         let proxy = classify_gemini_upstream_response(
             StatusCode::BAD_GATEWAY,
             &headers,
@@ -3728,7 +3657,6 @@ mod tests {
         assert!(model_unavail.retryable);
         assert_eq!(model_unavail.reason.as_str(), "gemini_model_unavailable");
 
-        // 7. Terminal client / safety / context errors -> never switch
         let refusal = classify_gemini_upstream_response(
             StatusCode::BAD_REQUEST,
             &headers,
@@ -3756,7 +3684,6 @@ mod tests {
         assert_eq!(invalid.error_class, ErrorClass::Client4xx);
         assert!(!invalid.retryable);
 
-        // 8. Canonical SSE error path reuses the same SSOT
         let sse = classify_gemini_canonical_error(
             429,
             "RESOURCE_EXHAUSTED",
@@ -3770,8 +3697,6 @@ mod tests {
     #[test]
     fn classifies_wrap_kernel_slot_capacity_503_as_kernel_busy() {
         let headers = HeaderMap::new();
-        // The wrap kernel's refusal when every process slot of the slot is taken, as captured from
-        // a production slot: a plain 503 with this body, for streaming and non-streaming requests.
         const KERNEL_BODY: &str = r#"{"ok":false,"error":{"type":"worker_error","code":"no_capacity","message":"no compatible capacity is currently available","status":503}}"#;
         let classify = |status: StatusCode, body: Option<&str>| {
             classify_upstream_http_response(status, &headers, body, 0)
@@ -3782,7 +3707,6 @@ mod tests {
         assert!(!local.retry_same_account);
         assert_eq!(local.reason.as_str(), "kernel_no_capacity");
 
-        // The same wording from anything but the kernel's envelope is not this condition.
         for body in [
             r#"{"type":"error","error":{"type":"api_error","message":"no compatible capacity is currently available"}}"#,
             r#"{"ok":false,"error":{"type":"worker_error","code":"internal","message":"worker exited"}}"#,
@@ -3797,7 +3721,6 @@ mod tests {
             assert_eq!(other.reason.as_str(), "upstream_5xx", "{body}");
             assert!(other.retry_same_account, "{body}");
         }
-        // An upstream overload with that wording stays a provider overload.
         let overloaded = classify(
             StatusCode::SERVICE_UNAVAILABLE,
             Some(
@@ -3807,13 +3730,11 @@ mod tests {
         assert_eq!(overloaded.error_class, ErrorClass::Overloaded529);
         assert_eq!(overloaded.reason.as_str(), "provider_overloaded");
 
-        // Only on 503, and only with a body.
         let on_500 = classify(StatusCode::INTERNAL_SERVER_ERROR, Some(KERNEL_BODY));
         assert_eq!(on_500.error_class, ErrorClass::Server5xx);
         let no_body = classify(StatusCode::SERVICE_UNAVAILABLE, None);
         assert_eq!(no_body.error_class, ErrorClass::Server5xx);
 
-        // The runtime queue wording keeps its own reason.
         let queue = classify(
             StatusCode::SERVICE_UNAVAILABLE,
             Some(r#"{"error":{"code":"runtime_queue_full"}}"#),
@@ -3851,7 +3772,6 @@ mod tests {
     fn aligns_claude_400_codex_401_402_429_and_gemini_503_classifications() {
         let headers = HeaderMap::new();
 
-        // Claude 400 credit balance / verification required
         let cb = classify_upstream_http_response(
             StatusCode::BAD_REQUEST,
             &headers,
@@ -3876,7 +3796,6 @@ mod tests {
         assert!(iv.auth_dead);
         assert_eq!(iv.reason.as_str(), "verification_required");
 
-        // OpenAI 402 deactivated_workspace -> PermanentBan (not wording-only)
         let dw = classify_upstream_http_response(
             StatusCode::PAYMENT_REQUIRED,
             &headers,
@@ -3887,7 +3806,6 @@ mod tests {
         assert!(!dw.wording_only_ban);
         assert_eq!(dw.reason.as_str(), "deactivated_workspace");
 
-        // OpenAI 401 token_invalidated / {"detail":"Unauthorized"}
         let ti = classify_upstream_http_response(
             StatusCode::UNAUTHORIZED,
             &headers,
@@ -3908,7 +3826,6 @@ mod tests {
         assert!(!ud.wording_only_ban);
         assert_eq!(ud.reason.as_str(), "unauthorized_detail");
 
-        // Codex x-codex-primary-used-percent < 100 + body resets_at
         let mut h_codex = HeaderMap::new();
         h_codex.insert(
             "x-codex-primary-used-percent",
@@ -3938,7 +3855,6 @@ mod tests {
         );
         assert_eq!(r429_full.quota_exhausted_confirmed, Some(true));
 
-        // Gemini 503 MODEL_CAPACITY_EXHAUSTED -> Overloaded529 (group-level short backoff, never 30s TransientBan)
         let g503 = classify_gemini_upstream_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &headers,
@@ -3955,7 +3871,6 @@ mod tests {
             Some("MODEL_CAPACITY_EXHAUSTED")
         );
 
-        // Gemini 403 VALIDATION_REQUIRED URL extraction
         let g403 = classify_gemini_upstream_response(
             StatusCode::FORBIDDEN,
             &headers,
@@ -3969,7 +3884,6 @@ mod tests {
             Some("https://accounts.google.com/signin/continue?sarp=1")
         );
 
-        // Selected upstream account requires verification -> verification_required + VALIDATION_REQUIRED
         let req_verify_body = r#"{"error":{"code":"gemini_account_verification_required","message":"The selected upstream account requires verification."}}"#;
         let gverify = classify_gemini_upstream_response(
             StatusCode::FORBIDDEN,
@@ -3999,7 +3913,6 @@ mod tests {
             Some("verification_required")
         );
 
-        // CRAGGemini ACP `prompt_part_too_long` and `maxMessageTokens must be positive` classify as ContextTooLong
         for body in [
             r#"{"error":{"code":"prompt_part_too_long","message":"ACP systemPrompt.append length (4200000 bytes) exceeds limit"}}"#,
             r#"{"error":{"code":400,"message":"serializing trajectory: maxMessageTokens must be positive, got 0"}}"#,
@@ -4011,7 +3924,6 @@ mod tests {
             assert!(!cls.retryable);
         }
 
-        // Host maintenance draining MUST classify as KernelBusy (zero health/circuit/cooldown penalty).
         let maint = classify_gemini_upstream_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &headers,
@@ -4053,8 +3965,6 @@ mod tests {
     fn gemini_local_capacity_503_and_upstream_capacity_503_align_with_anthropic_ssot() {
         let empty = HeaderMap::new();
 
-        // 1. CRAGGemini local capacity / bridge / queue 503s classify as KernelBusy (zero cooldown/ban)
-        //    and are recognized by `is_zero_execution_slot_busy`.
         for code in [
             "acp_tool_conflict_worker_cap",
             "acp_worker_capacity_exhausted",
@@ -4088,7 +3998,6 @@ mod tests {
             ));
         }
 
-        // 2. Explicit `x-kernel-error-scope: local_capacity` header always maps to KernelBusy.
         let mut scoped_headers = HeaderMap::new();
         scoped_headers.insert(
             "x-kernel-error-scope",
@@ -4104,7 +4013,6 @@ mod tests {
         assert!(scoped.retryable);
         assert!(!scoped.retry_same_account);
 
-        // 3. Upstream 503 capacity / UNAVAILABLE classify as Overloaded529 (never Server5xx).
         for (body, expected_reason, expected_upstream) in [
             (
                 r#"{"error":{"status":"UNAVAILABLE","message":"MODEL_CAPACITY_EXHAUSTED"}}"#,
@@ -4139,7 +4047,6 @@ mod tests {
             assert_eq!(cls.upstream_reason.as_deref(), expected_upstream);
         }
 
-        // 4. gemini-host.py 503 envelopes and high-demand wording classify as Overloaded529.
         for (body, expected_reason, expected_upstream) in [
             (
                 r#"{"code":"gemini_upstream_unavailable","message":"The service is currently unavailable.","worker_code":"upstream_unavailable","upstream_status":503}"#,
@@ -4174,7 +4081,6 @@ mod tests {
             assert_eq!(cls.upstream_reason.as_deref(), expected_upstream);
         }
 
-        // 5. SSE canonical error classification preserves raw_json UNAVAILABLE / MODEL_CAPACITY_EXHAUSTED / retryDelay.
         let sse_unavail_raw = classify_gemini_canonical_error_with_raw(
             503,
             "UNAVAILABLE",
@@ -4211,7 +4117,6 @@ mod tests {
         );
         assert_eq!(sse_cap_raw.retry_after_sec, Some(7));
 
-        // 6. Counterexamples stay Server5xx.
         for (status, body) in [
             (
                 StatusCode::BAD_GATEWAY,
@@ -4317,7 +4222,6 @@ mod tests {
             Some(now_ms + scheduler_proto::CODEX_CREDITS_TTL_MS)
         );
 
-        // Missing required `x-codex-credits-unlimited` pair -> None (aligned with codex-usage.mjs:164-169).
         let mut incomplete = HeaderMap::new();
         incomplete.insert(
             "x-codex-credits-has-credits",
@@ -4464,7 +4368,6 @@ mod tests {
         assert_eq!(cls_401.error_class, ErrorClass::AuthError);
     }
 
-    /// Body `gemini-host.py` sends after `_map_worker_error` rewrites an ACP process failure.
     fn host_rewritten_acp_body(
         code: &str,
         worker_code: &str,
@@ -4514,7 +4417,6 @@ mod tests {
 
     #[test]
     fn host_rewritten_acp_body_with_upstream_401_403_stays_auth_dead() {
-        // Messages the kernel really sends; neither host body carries a gRPC status.
         for (upstream_status, message) in [
             (401, "You are not logged into Antigravity"),
             (403, "Verify your account to continue"),
@@ -4548,7 +4450,6 @@ mod tests {
     fn kernel_stream_error_frame_for_acp_failure_is_not_auth_dead() {
         use gateway_platform::UpstreamEventDecoder;
         use gateway_platform::gemini_native::GeminiUpstreamEventDecoder;
-        // CRAG kernel `format_gemini_error_body`: numeric `code`, ACP code in `details[].reason`.
         let classify = |code: u16, status: &str| {
             let frame = serde_json::json!({"error": {
                 "code": code,
@@ -4589,7 +4490,6 @@ mod tests {
     fn codex_capacity_wording_outranks_usage_limit_reached_code() {
         let now_ms = 1_700_000_000_000;
         let empty = HeaderMap::new();
-        // The two body shapes production recorded as quota_exhausted.
         let flat = r#"{"error":{"type":"api_error","code":"usage_limit_reached","message":"Codex is at capacity, please try again later"}}"#;
         let nested = r#"{"error":{"type":"api_error","code":"usage_limit_reached","message":"upstream status 429: {\"error\":{\"type\":\"rate_limit_error\",\"code\":\"turn_rate_limit_exceeded\",\"message\":\"Codex is at capacity, please try again later\"}}"}}"#;
         for (status, body) in [
@@ -4617,9 +4517,7 @@ mod tests {
                 "capacity must not persist account-wide codex_limited_until"
             );
         }
-        // Stream errors reach model scoping through this predicate.
         assert!(is_single_model_capacity_body(&flat.to_ascii_lowercase()));
-        // Only the structured code is ignored; usage-limit wording still means the account.
         for genuine in [
             "usage_limit_reached: you've hit your weekly limit; codex is at capacity",
             "the usage limit has been reached; codex is at capacity",
@@ -4633,7 +4531,6 @@ mod tests {
         let now_ms = 1_700_000_000_000;
         let capacity_body = r#"{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}"#;
 
-        // 1. Plain HTTP 429 without quota headers -> model-scoped RateLimit429, never QuotaExhausted.
         let empty = HeaderMap::new();
         let plain = classify_upstream_http_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -4662,9 +4559,6 @@ mod tests {
             "single-model capacity 429 must not persist account-wide codex_limited_until"
         );
 
-        // 2. Even if upstream echoes a 100% primary header on a single-model capacity 429 while
-        //    7d usage is healthy (5%), it must NOT escalate to QuotaExhausted, pull the 5h reset,
-        //    or overwrite the node's 5h quota meter.
         let h_100 = header_map(&[
             ("x-codex-primary-used-percent", "100"),
             ("x-codex-primary-window-minutes", "300"),
@@ -4705,7 +4599,6 @@ mod tests {
         assert_eq!(sched_q.quota_util_7d_pct, Some(5.0));
         assert_eq!(sched_q.resets_at_ms, None);
 
-        // 3. Explicit Retry-After on a single-model capacity 429 is still honored.
         let h_ra = header_map(&[("retry-after", "25")]);
         let with_ra = classify_upstream_http_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -4716,8 +4609,6 @@ mod tests {
         assert_eq!(with_ra.error_class, ErrorClass::RateLimit429);
         assert_eq!(with_ra.retry_after_sec, Some(25));
 
-        // 4. Control: genuine whole-account quota exhaustion (5h=100% generic 429 or explicit
-        //    `usage_limit_reached`) still classifies as QuotaExhausted and persists limited_until.
         let generic_100 = classify_upstream_http_response(
             StatusCode::TOO_MANY_REQUESTS,
             &h_100,

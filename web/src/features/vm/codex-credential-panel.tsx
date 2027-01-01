@@ -111,7 +111,6 @@ export function CodexCredentialPanel({
   const [browserOpen, setBrowserOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const [picked, setMode] = useState<CodexImportMode>('oauth')
-  // 一槽一号：已用 SIWC 上号的槽要先清除凭证，才能换别的方式。
   const mode = vm.siwc ? 'siwc' : picked
   const [text, setText] = useState('')
   const [code, setCode] = useState('')

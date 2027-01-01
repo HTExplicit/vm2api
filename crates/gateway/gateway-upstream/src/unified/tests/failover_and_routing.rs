@@ -1,5 +1,3 @@
-//! Scenario tests for `unified::tests` (failover_and_routing).
-
 use super::super::*;
 use super::support::{
     QaAllowAllGate, QaTestAuthStore, QaTestFleetStore, QaTestLogSink, StubFleetStore,
@@ -50,7 +48,6 @@ pub(super) fn collect_model_gated_nodes_checks_denied_states_and_allowlist() {
         ],
     };
 
-    // `claude-opus-5` allowlist must NOT match `claude-opus-5-5` (exact parity with slot-model-gate.mjs).
     let gated = collect_model_gated_nodes_for_request(
         &fleet,
         "claude-opus-5-5",
@@ -67,7 +64,6 @@ pub(super) fn collect_model_gated_nodes_checks_denied_states_and_allowlist() {
         ]
     );
 
-    // Dotted Claude alias `claude-opus-5.5` must match canonical `claude-opus-5-5` gates & allowlist.
     let gated_dotted = collect_model_gated_nodes_for_request(
         &fleet,
         "claude-opus-5.5",
@@ -77,7 +73,6 @@ pub(super) fn collect_model_gated_nodes_checks_denied_states_and_allowlist() {
     );
     assert_eq!(gated_dotted, gated);
 
-    // Explicit admin pin skips model-gate exclusion on the pinned node.
     let pin = NodeKey::from("claude_vm:vm-denied");
     let gated_with_pin = collect_model_gated_nodes_for_request(
         &fleet,
@@ -119,7 +114,6 @@ pub(super) fn anthropic_large_cold_estimation() {
         let raw_len = serde_json::to_vec(body).unwrap().len();
         estimate_anthropic_large_cold(raw_len, Some(body), &routing_default)
     };
-    // The first turn writes the prefix; it cannot assume a previous cache read.
     let first = estimate(&body);
     assert!(first.for_attempt(1).0);
     body["messages"] = json!([
@@ -190,7 +184,6 @@ pub(super) fn resolve_legacy_allowed_node_keys_filters_api_endpoints_by_protocol
         ),
         vec![NodeKey::from("api_endpoint:gem-1")]
     );
-    // Cross-protocol OpenAI wire -> Claude model routes strictly to Anthropic endpoint.
     assert_eq!(
         resolve_legacy_allowed_node_keys_for_request(
             &api_key,
@@ -201,7 +194,6 @@ pub(super) fn resolve_legacy_allowed_node_keys_filters_api_endpoints_by_protocol
         ),
         vec![NodeKey::from("api_endpoint:anth-1")]
     );
-    // Unknown model falls back to inbound_proto.
     assert_eq!(
         resolve_legacy_allowed_node_keys_for_request(
             &api_key,
@@ -212,7 +204,6 @@ pub(super) fn resolve_legacy_allowed_node_keys_filters_api_endpoints_by_protocol
         ),
         vec![NodeKey::from("api_endpoint:gem-1")]
     );
-    // Model alias + prefix filtering fails closed when model is not allowed.
     assert_eq!(
         resolve_legacy_allowed_node_keys_for_request(
             &api_key,
@@ -234,7 +225,6 @@ pub(super) fn resolve_legacy_allowed_node_keys_filters_api_endpoints_by_protocol
         vec![NodeKey::from(NO_ELIGIBLE_NODE_SENTINEL)]
     );
 
-    // `all` category with explicit pins filters out mismatched protocol endpoints.
     api_key.tier_policy = Some(json!({
         "category": "all",
         "allowed_endpoints": ["anth-1", "gem-1"]
@@ -284,7 +274,6 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
                     )))
                     .unwrap()
             } else {
-                // CRAG's principal cooldown gate (6.0.46): a 429 that never went upstream.
                 http::Response::builder()
                     .status(429)
                     .header("content-type", "application/json")
@@ -417,9 +406,6 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
         device_id: None,
     };
 
-    // 1) Non-switched single-node 429 (`max_account_switches = 0`): must release lease with
-    //    `retry_after_sec = Some(2)` + `quota_headers`, enter timed cooldown (no sink), and
-    //    answer the client with the pool-busy 429 (`client_canonical`) plus Retry-After.
     let out1 = runner.execute_unified(req_ctx("req-429-a")).await.unwrap();
     let plain_429_body = match &out1 {
         UnifiedExecutionOutcome::Immediate(resp) => resp.body.clone(),
@@ -454,10 +440,7 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
     assert_eq!(view_cooling.sink_seq, 0);
     assert!((view_cooling.quota_util_5h_pct - 72.0).abs() < 0.01);
 
-    // Also test `switch_to` path (`max_account_switches = 1`): advance past first cooldown,
-    // hit 429 on attempt 1, `switch_to` passes Retry-After: 2 to `health.rs`, then cools again.
     clock.advance_ms(2_100);
-    // Swap routing to enable switching on the next fleet store.
     let fleet_switch = Arc::new(QaTestFleetStore {
         routing: json!({
             "failover": { "max_account_switches": 1 }
@@ -502,7 +485,6 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
     assert_eq!(view_after_switch.restriction_until_ms, Some(14_100));
     assert_eq!(view_after_switch.sink_seq, 0);
 
-    // 2) Advance clock past `Retry-After`: endpoint immediately clears restriction and recovers to 200 OK.
     clock.advance_ms(2_100);
     let snap_recovered = engine.live_snapshot();
     let view_recovered = snap_recovered
@@ -525,8 +507,6 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
         other => panic!("expected Immediate 200 after cooldown recovery, got {other:?}"),
     }
 
-    // 3) A CRAG local-gate 429 gets the same client reply and the same scheduler cooldown as the
-    //    plain upstream 429 above; only the attempt log keeps the gate's fields.
     let log_sink = Arc::new(super::support::CaptureLogSink::new());
     let runner_logged = FailoverRunner::new(
         Arc::clone(&engine),
@@ -577,6 +557,14 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
     assert_eq!(details["error_scope"], "principal_cooldown");
     assert_eq!(details["cooldown_source"], "crag_local_gate");
     assert_eq!(details["cooldown_remaining_sec"], 2);
+    let usage_rows = log_sink.take_usage_rows();
+    assert_eq!(usage_rows.len(), 1);
+    let usage_details: Value =
+        serde_json::from_str(usage_rows[0].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(usage_details["error_scope"], "principal_cooldown");
+    assert_eq!(usage_details["cooldown_source"], "crag_local_gate");
+    assert_eq!(usage_details["cooldown_remaining_sec"], 2);
+    assert_eq!(usage_details["cooldown_until"], "1970-01-01T00:00:16.200Z");
     srv_handle.abort();
 }
 
@@ -591,9 +579,6 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_
 
     let home_hits = Arc::new(AtomicUsize::new(0));
     let other_hits = Arc::new(AtomicUsize::new(0));
-    // What `anth-home` answers next: 200, a plain 500, `runtime_queue_full` (503), the wrap
-    // kernel's own no-capacity envelope (503), or that envelope marked
-    // `x-should-failover: false` (503; any mode value but the ones named here).
     const KERNEL_NO_CAPACITY_MODE: u16 = 1;
     const KERNEL_NO_FAILOVER_MODE: u16 = 2;
     let home_status_mode = Arc::new(AtomicU16::new(503));
@@ -789,7 +774,6 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_
         device_id: None,
     };
 
-    // Prime session stick onto `api_endpoint:anth-home` (first turn committed 200 OK).
     home_status_mode.store(200, Ordering::SeqCst);
     let prime = runner.execute_unified(mk_ctx("req-prime")).await.unwrap();
     match prime {
@@ -804,8 +788,6 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_
         .clone()
         .expect("stable scheduler session");
 
-    // A) Continuing turn with `runtime_queue_full` retries `anth-home`, never touches `anth-other`,
-    //    and returns 429 `pool_overloaded` / `session_home_slot_busy` after `max_wait_ms`.
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(503, Ordering::SeqCst);
     let out_busy = runner.execute_unified(mk_ctx("req-busy")).await.unwrap();
@@ -834,10 +816,6 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_
         "keep_session_home must NEVER switch to backup node"
     );
 
-    // B) The wrap kernel's own no-capacity envelope is `KernelBusy` too, so it follows the same
-    //    home policy as `runtime_queue_full`: waits on `anth-home`, never touches `anth-other`,
-    //    and ends with the home-busy 429 instead of the kernel's body. (Before C: a 5xx bans
-    //    `anth-home` for 30s, which would send the next turn to `anth-other`.)
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(KERNEL_NO_CAPACITY_MODE, Ordering::SeqCst);
     let out_kernel = runner.execute_unified(mk_ctx("req-kernel")).await.unwrap();
@@ -868,8 +846,6 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_
         "keep_session_home must NEVER switch to backup node"
     );
 
-    // B2) The same envelope marked `x-should-failover: false` is not retried, and the client
-    //     still gets the pool-busy 429 with a Retry-After, never the kernel's body.
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(KERNEL_NO_FAILOVER_MODE, Ordering::SeqCst);
     let out_no_failover = runner
@@ -896,10 +872,6 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_
     assert_eq!(home_hits.load(Ordering::SeqCst), 1);
     assert_eq!(other_hits.load(Ordering::SeqCst), 0);
 
-    // B3) With the default wait (`home_slot_busy_max_wait_ms = 0`: wait until the deadline), a
-    //     wait that uses up the whole budget ends as the home-busy 429. It must not dispatch
-    //     once more into an expired deadline: that times out and charges the home node a
-    //     timeout failure for a slot that is merely busy.
     let fleet_short = Arc::new(QaTestFleetStore {
         routing: json!({
             "failover": {
@@ -954,11 +926,8 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_
         "a busy home slot must not be banned by the wait"
     );
 
-    // C) Continuing turn with non-slot-busy `500` retries `anth-home` once (`max_same_account_retries = 1`)
-    //    and stops with home node's error without touching `anth-other`.
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(500, Ordering::SeqCst);
-    // A genuine FIFO wait must be charged once, even when the same lease is retried.
     let gate_key = scheduler_proto::ScopedSessionKey::for_api_key(
         "__virtual_claude__",
         ModelFamily::Claude,
@@ -1010,10 +979,7 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
     };
     use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
-    // The wrap kernel's refusal when every process slot of the slot is taken, as captured from
-    // a production slot.
     const KERNEL_BODY: &str = r#"{"ok":false,"error":{"type":"worker_error","code":"no_capacity","message":"no compatible capacity is currently available","status":503}}"#;
-    // What a node answers next: 200, the kernel envelope (503), or a plain upstream 500.
     const KERNEL: u16 = 503;
     const PLAIN_500: u16 = 500;
 
@@ -1126,7 +1092,6 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         ..Default::default()
     });
 
-    // `keep_session_home` stays off: the ordinary path for a busy slot.
     let fleet = Arc::new(QaTestFleetStore {
         routing: json!({
             "failover": {
@@ -1179,7 +1144,6 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         until_ms > engine.now_ms()
     };
 
-    // 1) First turn commits on `anth-home`.
     let prime = runner
         .execute_unified(mk_ctx("req-kc-prime"))
         .await
@@ -1191,8 +1155,6 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
     assert_eq!(home_hits.load(Ordering::SeqCst), 1);
     assert_eq!(other_hits.load(Ordering::SeqCst), 0);
 
-    // 2) The kernel's own no-capacity 503 on `anth-home`: no same-account retry on a slot that
-    //    has no room, no ban, straight to `anth-other`.
     home_mode.store(KERNEL, Ordering::SeqCst);
     let switched = runner
         .execute_unified(mk_ctx("req-kc-switch"))
@@ -1218,8 +1180,6 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         "kernel no-capacity must not count as a node failure"
     );
 
-    // 3) No other node has room either: the client gets the pool-busy 429 with a
-    //    Retry-After, never the kernel's body, and still no ban.
     other_mode.store(KERNEL, Ordering::SeqCst);
     let exhausted = runner
         .execute_unified(mk_ctx("req-kc-exhausted"))
@@ -1245,9 +1205,6 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
     assert!(!banned("anth-home"));
     assert!(!banned("anth-other"));
 
-    // 4) Contrast: a plain upstream 500 does count as a node failure and bans the node it hit.
-    //    A runner that may not switch, so the request fails on one node only (a request that
-    //    fails with the same 5xx on two nodes is rolled back as poisoned, bans included).
     let fleet_no_switch = Arc::new(QaTestFleetStore {
         routing: json!({ "failover": { "max_account_switches": 0 } }),
         endpoints: vec![
@@ -1301,7 +1258,6 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
 }
 
 pub(super) fn kernel_no_capacity_terminal_is_desensitized() {
-    // What the plain-HTTP path builds for the wrap kernel's local capacity refusal.
     let pending = |code: &str| PendingAttemptFailure {
         scheduler_signature: None,
         canonical: CanonicalStreamError {
@@ -1313,6 +1269,7 @@ pub(super) fn kernel_no_capacity_terminal_is_desensitized() {
         },
         error_class: ErrorClass::KernelBusy,
         retry_after_sec: None,
+        client_retry_after_sec: None,
         quota_headers: None,
         cooldown_scope: None,
         retry_same_account: false,
@@ -1332,8 +1289,6 @@ pub(super) fn kernel_no_capacity_terminal_is_desensitized() {
             .to_owned()
     };
 
-    // Every candidate answered with the kernel's local capacity refusal: the client gets the
-    // pool wording and a Retry-After, not the kernel's text.
     let rendered = render_pending_terminal_response(
         WireProtocol::Anthropic,
         &pending("kernel_no_capacity"),
@@ -1351,7 +1306,6 @@ pub(super) fn kernel_no_capacity_terminal_is_desensitized() {
     );
     assert!(!String::from_utf8_lossy(&rendered.body).contains("no compatible capacity"));
 
-    // Panel diagnostics keep the kernel's own wording.
     let diagnostics = render_pending_terminal_response(
         WireProtocol::Anthropic,
         &pending("kernel_no_capacity"),
@@ -1361,7 +1315,6 @@ pub(super) fn kernel_no_capacity_terminal_is_desensitized() {
     assert_eq!(code_of(&diagnostics), "kernel_no_capacity");
     assert!(diagnostics.headers.get(http::header::RETRY_AFTER).is_none());
 
-    // The sibling runtime-queue reason is untouched.
     let queue = render_pending_terminal_response(
         WireProtocol::Anthropic,
         &pending("runtime_queue_full"),
@@ -1380,7 +1333,6 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
         retryable: false,
         is_context_length_exceeded: false,
     };
-    // A pre-first-frame SSE auth error arrives non-retryable; it is about the account.
     let revoked = PendingAttemptFailure::from_canonical(
         mk(
             401,
@@ -1395,7 +1347,6 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     assert_eq!(shown.status, 429);
     assert_eq!(shown.code.as_str(), "pool_overloaded");
     assert_eq!(shown.message, CLIENT_POOL_BUSY_MESSAGE);
-    // The raw text is still what failure reports carry.
     assert!(revoked.canonical.message.contains("revoked"));
 
     let limited = PendingAttemptFailure::from_canonical(
@@ -1451,7 +1402,6 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     };
     assert_eq!(license.client_canonical().status, 429);
 
-    // Request-side failures pass through untouched.
     let bad_request = PendingAttemptFailure::from_canonical(
         mk(400, "invalid_request_error", "messages: field required"),
         None,
@@ -1469,9 +1419,6 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     );
     assert_eq!(overloaded.client_canonical().message, "Overloaded");
 
-    // An explicit content-policy refusal judges the prompt, not the account: even when it arrives as a
-    // 403 `permission_error` (status-only `AuthError`), it must not fail over to other accounts and the
-    // client keeps seeing the refusal text.
     let policy_refusal = PendingAttemptFailure::from_canonical(
         mk(
             403,
@@ -1489,7 +1436,6 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
             .message
             .contains("content filtering policy")
     );
-    // Only the policy wording protects it: the same 403 code without it is still account-side.
     let plain_403 = PendingAttemptFailure::from_canonical(
         mk(
             403,
@@ -1501,7 +1447,6 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     );
     assert!(plain_403.canonical.retryable);
     assert_eq!(plain_403.client_canonical().status, 429);
-    // A disabled organization is an account fault too.
     let disabled_org = PendingAttemptFailure::from_canonical(
         mk(
             403,
@@ -1513,8 +1458,6 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     );
     assert!(disabled_org.canonical.retryable);
     assert_eq!(disabled_org.client_canonical().status, 429);
-    // A 400 that the refusal classifier labels (billing, not policy) is account-side as well: only a
-    // policy verdict opts out, not any verdict.
     let no_credit = PendingAttemptFailure::from_canonical(
         mk(
             400,
@@ -1568,7 +1511,6 @@ pub(super) async fn session_home_node_gives_up_the_home_on_every_account_side_fa
         is_context_length_exceeded: false,
     };
     let cfg = FailoverConfig::default();
-    // A rate-limited or revoked home account is left for another one, like a banned one.
     for (status, code, message) in [
         (
             429,
@@ -1590,7 +1532,6 @@ pub(super) async fn session_home_node_gives_up_the_home_on_every_account_side_fa
             "{status} on the home node must switch accounts"
         );
     }
-    // A request-side 400 is returned to the client as is.
     let bad_request = PendingAttemptFailure::from_canonical(
         mk(400, "invalid_request_error", "messages: field required"),
         None,
@@ -1650,13 +1591,11 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
     };
     const WORDING: &str = "not supported when using Codex with a ChatGPT account";
 
-    // Wire shape 1: the upstream JSON error, reduced to `error.message`.
     let plain = codex(mk(
         400,
         "model_not_found",
         "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.",
     ));
-    // Wire shape 2: the same condition wrapped by the slot kernel.
     let wrapped = codex(mk(
         400,
         "upstream_400",
@@ -1665,14 +1604,12 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
 
     for pending in [&plain, &wrapped] {
         assert!(pending.canonical.retryable);
-        // The account is alive: the class stays `Client4xx`, never auth-dead or banned.
         assert_eq!(pending.error_class, ErrorClass::Client4xx);
         assert!(!pending.auth_dead);
         assert_eq!(
             pending.scheduler_signature.as_deref(),
             Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE)
         );
-        // The scheduler sees the upstream message and the distinct signature.
         let report = pending.to_failure_report(None);
         assert_eq!(report.http_status, 400);
         assert_eq!(report.error_class, ErrorClass::Client4xx);
@@ -1686,7 +1623,6 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
                 .as_deref()
                 .is_some_and(|m| m.contains(WORDING))
         );
-        // A sticky home node and a plain failover both switch to another node.
         assert!(matches!(
             action(pending, true, 1, 0).await,
             UnifiedAttemptFailureAction::SwitchToNextNode
@@ -1695,7 +1631,6 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
             action(pending, false, 1, 0).await,
             UnifiedAttemptFailureAction::SwitchToNextNode
         ));
-        // No other node can serve the request: the client still gets the original 400.
         let UnifiedAttemptFailureAction::ReturnImmediate(rendered) =
             action(pending, false, 4, 0).await
         else {
@@ -1708,9 +1643,6 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
                 .as_str()
                 .is_some_and(|m| m.contains(WORDING))
         );
-        // A second distinct account answered the same wording: the model is missing pool-wide
-        // (retired or bare id), so stop the failover even with switch budget left and hand the
-        // client its 400 instead of re-uploading the prompt to every remaining slot.
         let UnifiedAttemptFailureAction::ReturnImmediate(rendered) =
             action(pending, false, 1, 1).await
         else {
@@ -1723,14 +1655,12 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
                 .as_str()
                 .is_some_and(|m| m.contains(WORDING))
         );
-        // Home node, second distinct hit: same stop rule.
         assert!(matches!(
             action(pending, true, 1, 1).await,
             UnifiedAttemptFailureAction::ReturnImmediate(_)
         ));
     }
 
-    // The match ignores case.
     let upper = codex(mk(
         400,
         "model_not_found",
@@ -1738,7 +1668,6 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
     ));
     assert!(upper.canonical.retryable);
 
-    // A generic 400 stays request-scoped and non-retryable.
     let generic = codex(mk(400, "invalid_request_error", "messages: field required"));
     assert!(!generic.canonical.retryable);
     assert_eq!(generic.scheduler_signature, None);
@@ -1747,7 +1676,6 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
         UnifiedAttemptFailureAction::ReturnImmediate(_)
     ));
 
-    // The wording is Codex-specific: the same text on a Claude channel stays request-scoped.
     let claude = PendingAttemptFailure::from_canonical(
         mk(
             400,
@@ -1878,7 +1806,6 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
             .error_class
     };
 
-    // The kernel's own queue saturation is not a node fault, whatever status the decoder gave it.
     assert_eq!(
         class_of(503, "api_error", "CRAG runtime queue is full", false),
         ErrorClass::KernelBusy
@@ -1887,24 +1814,19 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
         class_of(502, "runtime_queue_full", "busy", false),
         ErrorClass::KernelBusy
     );
-    // A 503 without that text is still an ordinary upstream failure.
     assert_eq!(
         class_of(503, "api_error", "backend unavailable", false),
         ErrorClass::Server5xx
     );
-    // The text match ignores case, like `classify_upstream_http_response`.
     assert_eq!(
         class_of(503, "api_error", "CRAG Runtime Queue Is Full", false),
         ErrorClass::KernelBusy
     );
-    // `408 | 504` is decided first, as on the HTTP path: a gateway timeout that happens to
-    // mention a full queue is still a timeout, not kernel saturation.
     assert_eq!(
         class_of(504, "api_error", "upstream runtime queue is full", false),
         ErrorClass::Timeout
     );
 
-    // 408 / 504 are timeouts (same mapping as `classify_upstream_http_response`).
     assert_eq!(
         class_of(504, "timeout_error", "deadline", false),
         ErrorClass::Timeout
@@ -1918,8 +1840,6 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
         ErrorClass::Server5xx
     );
 
-    // An upstream overload arriving in-stream sorts like the HTTP 5xx overload body
-    // (`classify_upstream_http_response` -> `Overloaded529`), not as a generic 5xx.
     assert_eq!(
         class_of(502, "server_is_overloaded", "busy", false),
         ErrorClass::Overloaded529
@@ -1937,8 +1857,6 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
         class_of(503, "overloaded_error", "Overloaded", false),
         ErrorClass::Overloaded529
     );
-    // Only 5xx carries that meaning in-stream, as on the HTTP path: a 4xx that merely
-    // mentions overload stays a client error, and a queue-full 503 stays kernel saturation.
     assert_eq!(
         class_of(400, "api_error", "model overloaded", false),
         ErrorClass::Client4xx
@@ -1953,7 +1871,6 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
         ErrorClass::KernelBusy
     );
 
-    // A prompt-too-long failure is the request's fault and must not penalise the node.
     assert_eq!(
         class_of(400, "invalid_request_error", "bad input", true),
         ErrorClass::ContextTooLong
@@ -1972,7 +1889,6 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
         ErrorClass::Client4xx
     );
 
-    // Existing mappings are unchanged.
     assert_eq!(
         class_of(529, "overloaded_error", "overloaded", false),
         ErrorClass::Overloaded529
@@ -2008,9 +1924,6 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
         ErrorClass::Client4xx
     );
 
-    // Single-model Codex capacity error (`turn_rate_limit_exceeded` / `"Codex is at capacity"`)
-    // classifies as model-scoped RateLimit429 and refuses frame-observation upgrade to
-    // account-wide QuotaExhausted.
     let single_model_cap = PendingAttemptFailure::from_canonical(
         CanonicalStreamError {
             code: CompactString::const_new("turn_rate_limit_exceeded"),
@@ -2042,7 +1955,6 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
     assert_eq!(after_obs.error_class, ErrorClass::RateLimit429);
     assert_eq!(after_obs.retry_after_sec, None);
 
-    // Control: a non-model-capacity 429 still upgrades to account-wide QuotaExhausted on rejected_5h.
     let generic_429 = PendingAttemptFailure::from_canonical(
         CanonicalStreamError {
             code: CompactString::const_new("rate_limit_exceeded"),
@@ -2059,9 +1971,6 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
     assert_eq!(generic_429.retry_after_sec, Some(18_000));
 }
 
-/// R4/R5: a ban-triggered switch is queued for `slot_switch_enqueue_buffer_ms` and the new slot
-/// only receives the request after the full slot-switch sanitize (foreign reasoning blob and
-/// stale turn state stripped, session headers re-synced).
 pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
     use http_body_util::BodyExt;
     use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -2258,6 +2167,7 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         },
         ..Default::default()
     });
+    super::session_identity_and_codex::prefer_codex_slot_a(&eng);
     let vm = |id: &str, acct: &str, url: &str| gateway_store::VmRuntimeRecord {
         vm_id: CompactString::from(id),
         node_key: CompactString::from(format!("codex_vm:{id}")),
@@ -2336,7 +2246,6 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         }
     };
 
-    // Turn 1 lands on cvm-a and records `enc_owner_a_sq_1 -> acct-codex-a`.
     let out_t1 = runner
         .execute_unified(turn(
             "req-sq-t1",
@@ -2346,7 +2255,6 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         .unwrap();
     assert!(drain(out_t1).await.contains("A_OK"));
 
-    // Turn 2: cvm-a answers 503 -> 30s ban -> switch ticket -> buffer -> sanitize -> cvm-b.
     let out_t2 = runner
         .execute_unified(turn(
             "req-sq-t2",
@@ -2755,7 +2663,6 @@ pub(super) async fn pre_ttfb_lease_heartbeat_keeps_short_ttl_lease_alive_past_ex
 
     let mut hb_guard =
         ActiveLeaseHeartbeatGuard::spawn(Arc::clone(&eng), acq.lease_id.clone(), None);
-    // Sleep longer than 2x lease_ttl_ms (280ms > 120ms) while running reap_expired()
     for _ in 0..7 {
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
@@ -2767,7 +2674,6 @@ pub(super) async fn pre_ttfb_lease_heartbeat_keeps_short_ttl_lease_alive_past_ex
     }
     hb_guard.stop();
 
-    // After heartbeat stops and TTL elapses, reap_expired reclaims the lease cleanly.
     tokio::time::sleep(Duration::from_millis(160)).await;
     assert_eq!(eng.reap_expired(), 1);
     assert_eq!(eng.node_inflight("claude_vm:vm1"), 0);
@@ -3052,8 +2958,6 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
         }
     };
 
-    // 1) First hit: upstream returns tool_pair_broken 400 -> client receives localized copy,
-    //    raw message stays in UsageLogRow, and session is banned for 1 minute (60_000 ms).
     let res1 = runner
         .execute_unified(make_req("req-400-1", "sess-copy-1"))
         .await
@@ -3090,7 +2994,6 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
     assert_eq!(details1["ban_reason"], "upstream_400:tool_pair_broken");
     assert_eq!(details1["upstream_status"], 400);
 
-    // 2) Repeat hit on same banned session: pre-dispatch blocks with dynamic copy, not generic string
     let res2 = runner
         .execute_unified(make_req("req-400-2", "sess-copy-1"))
         .await
@@ -3117,8 +3020,6 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
     assert_eq!(details2["ban_scope"], "session");
     assert_eq!(details2["ban_reason"], "upstream_400:tool_pair_broken");
 
-    // 3) Clear active ban and trigger 200 non-stream refusal: HTTP 200 must NOT record a ban
-    //    (only genuine upstream HTTP 400 responses may ban a session).
     *risk_store.active_ban.lock().unwrap() = None;
     let _res3 = runner
         .execute_unified(make_req("req-re-3", "sess-copy-2"))
@@ -3641,9 +3542,6 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
         }
     };
 
-    // 1) Stalled risk store (timeout) with session_id + session blocking enabled (default):
-    //    background task will still write the session ban, so copy MUST treat session as blocked
-    //    instead of telling the user to retry in the same session.
     let gate_open = Arc::new(AtomicBool::new(false));
     let gate_notify = Arc::new(tokio::sync::Notify::new());
     let recorded_bans = Arc::new(Mutex::new(Vec::new()));
@@ -3688,7 +3586,6 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
         &["sess-stalled-1:upstream_400:tool_pair_broken".to_owned()]
     );
 
-    // 2) Confirmed unblocked (upstream 400 session block disabled) with commercial notice OFF:
     let mut unblocked_off_snap = RefusalPolicySnapshot::default();
     unblocked_off_snap
         .settings
@@ -3711,7 +3608,6 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     let UnifiedExecutionOutcome::Immediate(imm_unblocked_off) = res_unblocked_off else {
         panic!("expected immediate 400 on unblocked refusal");
     };
-    // Nothing was blocked, so the caller sees the upstream's own error, not `refusal_guard`.
     let assert_upstream_error = |body: &[u8]| {
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_ne!(body["error"]["code"], "refusal_guard", "{body}");
@@ -3724,7 +3620,6 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     };
     assert_upstream_error(&imm_unblocked_off.body);
 
-    // 3) Confirmed unblocked with commercial notice ON:
     let mut unblocked_on_snap = RefusalPolicySnapshot::default();
     unblocked_on_snap
         .settings
@@ -3752,8 +3647,6 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     };
     assert_upstream_error(&imm_unblocked_on.body);
 
-    // 4) Stalled risk store (timeout) with commercial notice ON and session blocking enabled:
-    //    background write will persist the session ban, so commercial copy MUST keep blocked wording.
     let comm_gate_open = Arc::new(AtomicBool::new(false));
     let comm_gate_notify = Arc::new(tokio::sync::Notify::new());
     let comm_recorded_bans = Arc::new(Mutex::new(Vec::new()));
@@ -3798,9 +3691,6 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
         &["sess-stalled-comm:upstream_400:tool_pair_broken".to_owned()]
     );
 
-    // 5) Timed-out gate when policy has upstream 400 session blocking disabled:
-    //    fallback respects policy intent (`upstream_400_session_block_enabled == false`) and
-    //    keeps unblocked copy.
     struct StalledBlockDisabledGate {
         gate_open: Arc<AtomicBool>,
         gate_notify: Arc<tokio::sync::Notify>,
@@ -3941,14 +3831,449 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     srv_handle.abort();
 }
 
-/// CRAG's local-gate 429 takes the whole slot out until the gate lifts, so other models move to
-/// another slot without being penalised; a real upstream Fable 429 still cools only Fable.
-pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request() {
+#[test]
+fn claude_retry_veto_survives_both_sse_decoders() {
+    use gateway_platform::UpstreamEventDecoder;
+    let data = json!({"type":"error", "error":{
+        "type":"api_error", "status":503, "retryable":true,
+        "message":"interrupted", "details":{"retryable":false}
+    }})
+    .to_string();
+    let native = assemble_native_anthropic_message_from_sse_with_id_map(
+        &[(Some("error".into()), data.clone())],
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect_err("native error frame");
+    let mut events = Vec::new();
+    ClaudeUpstreamEventDecoder::new()
+        .decode_chunk(None, &data, &mut events)
+        .unwrap();
+    let [FlatStreamEvent::Error(converted)] = events.as_slice() else {
+        panic!("expected one converted error");
+    };
+    assert_eq!((native.status, converted.status), (503, 503));
+    assert_eq!((native.retryable, converted.retryable), (false, false));
+}
+
+#[tokio::test]
+async fn claude_retry_veto_before_first_sse_frame() {
+    use super::thinking_signature_repair::exec_anthropic_json_or_sse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for veto in ["none", "header", "response_headers"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let server = tokio::spawn(async move {
+            let header = if veto == "header" {
+                "x-should-failover: false\r\n"
+            } else {
+                ""
+            };
+            let mut body = ": ping\n\n".to_owned();
+            if veto == "response_headers" {
+                let frame = json!({"type":"response_headers", "headers":{
+                    "X-Should-Failover":"False", "x-padding":"a".repeat(65536)
+                }});
+                body.push_str(&format!("data: {frame}\n\n"));
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + 200
+            );
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 16384];
+                if socket.read(&mut buf).await.unwrap() != 0 {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+            }
+        });
+        let (runner, _) = claude_slot_pair(
+            url.clone(),
+            url,
+            json!({"failover":{"max_account_switches":1}}),
+        );
+        let (status, _) = exec_anthropic_json_or_sse(
+            &runner,
+            "req-disconnect",
+            json!({
+                "model":"claude-sonnet-4-6", "stream":true,"max_tokens":128000,
+                "messages":[{"role":"user", "content":"hello"}]
+            }),
+        )
+        .await;
+        server.abort();
+        assert!(status >= 400);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            if veto == "none" { 2 } else { 1 },
+            "veto={veto}"
+        );
+    }
+}
+
+async fn claude_error_dispatches(
+    endpoint_kind: &InboundEndpointKind,
+    path: &str,
+    request: Bytes,
+    http_status: u16,
+    body: Bytes,
+    header_veto: bool,
+) -> (usize, usize, String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let slot = |index: usize| {
+        let hits = hits.clone();
+        let body = body.clone();
+        spawn_qa_mock_server(move |_| {
+            hits[index].fetch_add(1, Ordering::SeqCst);
+            let mut reply = http::Response::builder().status(http_status).header(
+                "content-type",
+                if http_status == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            );
+            if header_veto {
+                reply = reply.header("x-should-failover", "false");
+            }
+            let response = reply.body(http_body_util::Full::new(body.clone())).unwrap();
+            async move { response }
+        })
+    };
+    let (a, primary) = slot(0).await;
+    let (b, backup) = slot(1).await;
+    let (runner, _) = claude_slot_pair(
+        a,
+        b,
+        json!({
+            "failover":{"max_account_switches":1, "signature_repair":true},
+            "compatibility":{"preserve_thinking_signatures":true}
+        }),
+    );
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "req-veto".into(),
+            method: "POST".into(),
+            path: path.into(),
+            endpoint_kind: endpoint_kind.clone(),
+            headers: HeaderMap::new(),
+            raw_body: request,
+            api_key: ApiKeyAuthRecord {
+                id: "ak-veto".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({"category":"api"})),
+                allowed_pool_ids: vec!["__virtual_claude__".into()],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    match outcome {
+        UnifiedExecutionOutcome::Stream(mut response) => {
+            while let Some(chunk) = response.body_rx.recv().await {
+                output.extend_from_slice(&chunk);
+            }
+        }
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert!(response.status.is_client_error() || response.status.is_server_error());
+            if http_status == 409 {
+                assert_eq!(response.status, StatusCode::CONFLICT);
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    primary.abort();
+    backup.abort();
+    (
+        hits[0].load(Ordering::SeqCst),
+        hits[1].load(Ordering::SeqCst),
+        String::from_utf8_lossy(&output).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn claude_retry_veto_counts_dispatches() {
+    const PARTIAL: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_a\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[]}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial-answer\"}}\n\n",
+    );
+    const SIGNATURE: &str = "messages.1.content.0: Invalid `signature` in `thinking` block";
+    const BETA: &str =
+        "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header.";
+    const ADVISOR: &str = "Advisor tool result content could not be processed";
+    let mut failures = Vec::new();
+    let messages = json!({"model":"claude-sonnet-4-6", "max_tokens":128000,
+        "messages":[{"role":"user", "content":"hello"}]});
+    let responses = json!({"model":"claude-sonnet-4-6", "input":"hello"});
+    for (kind, message, http_status, partial) in [
+        ("api_error", "interrupted", 200, false),
+        ("authentication_error", "expired", 200, false),
+        ("rate_limit_error", "slow down", 200, false),
+        ("api_error", "interrupted", 200, true),
+        ("api_error", "interrupted", 503, false),
+        ("invalid_request_error", SIGNATURE, 200, false),
+        ("invalid_request_error", SIGNATURE, 400, false),
+        ("invalid_request_error", ADVISOR, 400, false),
+        ("invalid_request_error", BETA, 400, false),
+        (
+            "partial_provider_output_nonretryable",
+            "interrupted",
+            409,
+            false,
+        ),
+    ] {
+        for (endpoint_kind, path, request) in [
+            (
+                InboundEndpointKind::AnthropicMessages,
+                "/v1/messages",
+                &messages,
+            ),
+            (
+                InboundEndpointKind::OpenAiChatCompletions,
+                "/v1/chat/completions",
+                &messages,
+            ),
+            (
+                InboundEndpointKind::OpenAiResponsesHttp,
+                "/v1/responses",
+                &responses,
+            ),
+        ] {
+            if path != "/v1/messages" && (http_status != 200 || message == SIGNATURE) {
+                continue;
+            }
+            for stream in [false, true] {
+                if http_status != 200 && stream {
+                    continue;
+                }
+                let mut request = request.clone();
+                request["stream"] = json!(stream);
+                for veto in ["none", "body", "header", "response_headers"] {
+                    if veto == "response_headers" && http_status != 200 {
+                        continue;
+                    }
+                    let mut error =
+                        json!({"type":"error", "error":{"type":kind,"message":message}});
+                    if veto == "body" {
+                        error["error"]["details"] = json!({"retryable":false});
+                    }
+                    let mut body = if http_status == 200 {
+                        let prefix = if partial { PARTIAL } else { "" };
+                        if kind == "authentication_error" {
+                            format!("data: {error}")
+                        } else {
+                            format!("{prefix}event: error\ndata: {error}\n\n")
+                        }
+                    } else {
+                        error.to_string()
+                    };
+                    if veto == "response_headers" {
+                        body.insert_str(0, "event: response_headers\ndata: {\"type\":\"response_headers\",\"headers\":{\"x-should-failover\":\"false\"}}\n\n");
+                    }
+                    let (first, backup, output) = claude_error_dispatches(
+                        &endpoint_kind,
+                        path,
+                        Bytes::from(request.to_string()),
+                        http_status,
+                        Bytes::from(body),
+                        veto == "header",
+                    )
+                    .await;
+                    let counts = (first, backup);
+                    let expected = if veto != "none" || http_status == 409 || (partial && stream) {
+                        (1, 0)
+                    } else if kind == "invalid_request_error" {
+                        (2, 0)
+                    } else {
+                        (1, 1)
+                    };
+                    let case = format!(
+                        "{path} stream={stream} partial={partial} {http_status} {kind} {message} {veto}"
+                    );
+                    if counts != expected {
+                        failures.push(format!("{case}: {counts:?} expected {expected:?}"));
+                    }
+                    if stream && partial {
+                        assert!(output.contains("partial-answer"), "{case}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn claude_slot_pair(
+    a_url: String,
+    b_url: String,
+    routing: Value,
+) -> (FailoverRunner, Arc<scheduler_core::ManualClock>) {
     use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
     use scheduler_proto::{
         BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
         PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
     };
+
+    struct SlotFleet(Vec<gateway_store::VmRuntimeRecord>, Value);
+    impl FleetSnapshotStore for SlotFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: self.1.clone(),
+                ..Default::default()
+            })
+        }
+        fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            self.0
+                .iter()
+                .find(|v| v.vm_id.as_str() == id)
+                .cloned()
+                .map(Arc::new)
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            self.0.iter().cloned().map(Arc::new).collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Ok(Arc::from("slot-tok"))
+        }
+    }
+
+    struct SlotLicense;
+    impl gateway_risk::CragLicenseVerifier for SlotLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let clock = Arc::new(ManualClock::new(10_000));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    let slots = [("vm-a", MemberRole::Active), ("vm-b", MemberRole::Standby)];
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-gate"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: slots
+                .iter()
+                .map(|(id, _)| BackendNodeConfig {
+                    node_key: NodeKey::from(format!("claude_vm:{id}")),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::from(*id),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                })
+                .collect(),
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, role))| PoolMemberConfig {
+                        node_key: NodeKey::from(format!("claude_vm:{id}")),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::from(*id),
+                        enabled: true,
+                        member_role: *role,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: (i + 1) as i32,
+                    })
+                    .collect(),
+                queue_wait_ms: 10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let fleet = Arc::new(SlotFleet(
+        [("vm-a", &a_url, "a"), ("vm-b", &b_url, "b")]
+            .into_iter()
+            .map(|(id, url, n)| gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::from(id),
+                node_key: CompactString::from(format!("claude_vm:{id}")),
+                account_id: Some(CompactString::from(format!(
+                    "11111111-1111-4111-8111-00000000000{n}"
+                ))),
+                dataplane: CompactString::const_new("http_mock"),
+                proxy_url: Some(url.clone()),
+                persona_preset: Some("official_full".to_owned()),
+                ..Default::default()
+            })
+            .collect(),
+        routing,
+    ));
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(SlotLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    (runner, clock)
+}
+
+pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request() {
     use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
     const OK: u16 = 200;
@@ -4014,47 +4339,6 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
         .await
     }
 
-    struct SlotFleet(Vec<gateway_store::VmRuntimeRecord>);
-    impl FleetSnapshotStore for SlotFleet {
-        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
-            Arc::new(gateway_store::RoutingSnapshot {
-                raw: json!({ "failover": { "max_account_switches": 1 } }),
-                ..Default::default()
-            })
-        }
-        fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
-            self.0
-                .iter()
-                .find(|v| v.vm_id.as_str() == id)
-                .cloned()
-                .map(Arc::new)
-        }
-        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
-            self.0.iter().cloned().map(Arc::new).collect()
-        }
-        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
-            None
-        }
-        fn read_token_cached(
-            &self,
-            _: &std::path::Path,
-        ) -> Result<Arc<str>, gateway_store::StoreError> {
-            Ok(Arc::from("slot-tok"))
-        }
-    }
-
-    struct SlotLicense;
-    impl gateway_risk::CragLicenseVerifier for SlotLicense {
-        fn check_slot(
-            &self,
-            _: &std::path::Path,
-            _: &gateway_store::VmRuntimeRecord,
-            _: i64,
-        ) -> gateway_risk::CragLicenseVerdict {
-            gateway_risk::CragLicenseVerdict::Allowed
-        }
-    }
-
     let a_mode = Arc::new(AtomicU16::new(OK));
     let b_mode = Arc::new(AtomicU16::new(OK));
     let a_hits = Arc::new(AtomicUsize::new(0));
@@ -4063,107 +4347,12 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
     let (b_url, b_srv) = slot(Arc::clone(&b_mode), Arc::clone(&b_hits)).await;
     let hits = || (a_hits.load(Ordering::SeqCst), b_hits.load(Ordering::SeqCst));
 
-    let clock = Arc::new(ManualClock::new(10_000));
-    let engine = Arc::new(SchedulerEngine::with_clock(
-        EngineOptions::default(),
-        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
-    ));
-    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
-    let slots = [("vm-a", MemberRole::Active), ("vm-b", MemberRole::Standby)];
-    engine.bootstrap(BootstrapRequest {
-        controller_epoch: CompactString::const_new("ep-gate"),
-        role: Role::Leader,
-        config_version: Some(1),
-        config_snapshot: ConfigSnapshot {
-            config_version: 1,
-            nodes: slots
-                .iter()
-                .map(|(id, _)| BackendNodeConfig {
-                    node_key: NodeKey::from(format!("claude_vm:{id}")),
-                    node_type: NodeType::ClaudeVm,
-                    node_id: CompactString::from(*id),
-                    provider: Provider::Anthropic,
-                    protocol: Some(CompactString::const_new("anthropic")),
-                    owner_id: None,
-                    plan_tier: None,
-                    weight_tier_mode: WeightTierMode::Manual,
-                    weight_tier: 1,
-                    auto_weight_tier: None,
-                    sub_weight: 10,
-                    supported_models: vec![],
-                    capacity: NodeCapacityConfig {
-                        max_concurrency: 4,
-                        ..Default::default()
-                    },
-                    enabled: true,
-                    temp_unschedulable_until_ms: None,
-                    temp_unschedulable_reason: None,
-                    quota_override: None,
-                    model_allowlist: vec![],
-                    active_hours_window: None,
-                    account_session_key: None,
-                    has_spendable_credits: None,
-                    codex_credits_expires_at_ms: None,
-                    codex_credits_balance: None,
-                })
-                .collect(),
-            pools: vec![PoolConfig {
-                id: CompactString::const_new("__virtual_claude__"),
-                members: slots
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (id, role))| PoolMemberConfig {
-                        node_key: NodeKey::from(format!("claude_vm:{id}")),
-                        node_type: NodeType::ClaudeVm,
-                        node_id: CompactString::from(*id),
-                        enabled: true,
-                        member_role: *role,
-                        weight_tier_override: None,
-                        sub_weight_override: None,
-                        prompt_mask_override: None,
-                        member_order: (i + 1) as i32,
-                    })
-                    .collect(),
-                // Short, so requests that find every slot parked give up quickly.
-                queue_wait_ms: 10,
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-
-    let fleet = Arc::new(SlotFleet(
-        [("vm-a", &a_url, "a"), ("vm-b", &b_url, "b")]
-            .into_iter()
-            .map(|(id, url, n)| gateway_store::VmRuntimeRecord {
-                vm_id: CompactString::from(id),
-                node_key: CompactString::from(format!("claude_vm:{id}")),
-                account_id: Some(CompactString::from(format!(
-                    "11111111-1111-4111-8111-00000000000{n}"
-                ))),
-                dataplane: CompactString::const_new("http_mock"),
-                proxy_url: Some(url.clone()),
-                persona_preset: Some("official_full".to_owned()),
-                ..Default::default()
-            })
-            .collect(),
-    ));
-    let runner = FailoverRunner::new(
-        Arc::clone(&engine),
-        Arc::new(QaTestAuthStore),
-        fleet.clone(),
-        Arc::new(QaTestLogSink),
-        Arc::new(QaAllowAllGate),
-        Arc::new(crate::crag_uds::CragUdsClient::new(
-            std::path::PathBuf::from("/virtual"),
-            fleet,
-            Arc::new(SlotLicense),
-        )),
-        Arc::new(crate::api_direct::ApiDirectClient::new(
-            Duration::from_secs(5),
-        )),
+    let (runner, clock) = claude_slot_pair(
+        a_url,
+        b_url,
+        json!({ "failover": { "max_account_switches": 1 } }),
     );
+    let engine = runner.engine();
     let sent = AtomicUsize::new(0);
     let send = async |session: &'static str, model: &str| {
         let n = sent.fetch_add(1, Ordering::SeqCst);
@@ -4196,7 +4385,6 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
             client_ip: None,
             device_id: None,
         };
-        // Status and Retry-After, either rendered or still as the scheduler's error.
         match runner.execute_unified(ctx).await {
             Ok(UnifiedExecutionOutcome::Immediate(resp)) => (
                 resp.status.as_u16(),
@@ -4230,7 +4418,6 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
     assert_eq!(send(sibling, "claude-sonnet-4-6").await, ok);
     assert_eq!(hits(), (2, 0));
 
-    // The pinned slot's gate closes: the same request is answered by the other slot.
     a_mode.store(LOCAL_GATE, Ordering::SeqCst);
     assert_eq!(send(sticky, "claude-opus-5-5").await, ok);
     assert_eq!(hits(), (3, 1));
@@ -4242,28 +4429,20 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
     assert_eq!(parked.sink_seq, 0);
     assert_eq!(parked.consecutive_failures, 0);
 
-    // No further request reaches the parked slot, although it would answer now.
-    // Sessions pinned to it, and new ones, go straight to the other slot.
     a_mode.store(OK, Ordering::SeqCst);
     for (session, b_total) in [(sticky, 2), (sibling, 3), (second, 4)] {
         assert_eq!(send(session, "claude-opus-5-5").await, ok);
         assert_eq!(hits(), (3, b_total));
     }
 
-    // Both slots parked: the client gets a 429 and no slot is tried again.
     clock.advance_ms(20_000);
     b_mode.store(LOCAL_GATE, Ordering::SeqCst);
-    // The request that discovers b's gate has nowhere left to go. The client-facing Retry-After
-    // keeps the existing 60s ceiling for pool-busy replies.
     assert_eq!(send(second, "claude-sonnet-4-6").await, (429, Some(60)));
     assert_eq!(hits(), (3, 5));
-    // Later requests are refused without touching a slot. The scheduler error carries the nearest
-    // expiry; the HTTP layer renders it as the same pool-busy 429.
     assert_eq!(send(third, "claude-sonnet-4-6").await, (503, Some(100)));
     assert_eq!(hits(), (3, 5));
     b_mode.store(OK, Ordering::SeqCst);
 
-    // At expiry the slot serves again, and the session goes back to it.
     clock.advance_ms(100_000);
     assert_eq!(send(sticky, "claude-opus-5-5").await, ok);
     assert_eq!(hits(), (4, 5));
@@ -4284,7 +4463,6 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
         "only Fable may cool: {:?}",
         cooled.model_cooldowns
     );
-    // The Fable-only cooldown still leaves slot a serving Opus: it takes over when b refuses.
     a_mode.store(OK, Ordering::SeqCst);
     b_mode.store(UPSTREAM_429, Ordering::SeqCst);
     assert_eq!(send(second, "claude-opus-5-5").await, ok);
@@ -4294,8 +4472,6 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
     b_srv.abort();
 }
 
-/// Two policy refusals within ten minutes pause the whole account only when
-/// `failover.refusal_account_cooldown` is on.
 pub(super) async fn upstream_refusals_pause_the_account_only_when_switched_on() {
     use super::thinking_signature_repair::{
         build_single_anthropic_runner, exec_anthropic_json_or_sse,

@@ -1,32 +1,20 @@
-//! Panel views of proxy rows: `publicProxy`, `snapshot`, `panelSnapshot`, `getConfig`
-//! (`vm/proxy-pool.mjs:732-739,1160-1302`) and the panel annotations of `vm/local-proxy-nodes.mjs`
-//! (`canRevealClusterNodes`, `nodeNameOf`, `annotateProbeSites`, `annotatePublicLocalProxy`).
-
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{obj_to_serde, to_serde};
 use vm2_slot::naming::{is_local_egress_proxy, local_egress_node_id};
-use vm2_slot::proxy_pool::{normalize_latency_value, sanitize_latency_error};
+use vm2_slot::proxy_pool::{bind_limit_of, normalize_latency_value, sanitize_latency_error};
 use vm2_slot::socks::{proxy_blocked_reason, socks_proxy_family};
 
 pub const LATENCY_KIND_HTTPS: &str = "https_ttfb";
 pub const LATENCY_KIND_DIRECT: &str = "direct";
 pub const LATENCY_TARGET_DEFAULT: &str = "https://www.gstatic.com/generate_204";
-const BIND_LIMIT_MIN: f64 = 1.0;
-const BIND_LIMIT_MAX: f64 = 32.0;
-const MAX_VMS_PER_PROXY: f64 = 5.0;
-
-/// Facts about the slots the view needs (`vmNodeOf`, owners from `listVms`).
 pub struct SlotFacts<'a> {
-    /// `listVms` views (owner, node).
     pub vms: &'a [Value],
-    /// Cluster nodes (`clusterManager.list()`): `{ id, label, ... }`.
     pub nodes: &'a [Value],
 }
 
 impl SlotFacts<'_> {
-    /// `vmNodeOf(vmId)`: `None` = no such slot, `Some(None)` = control plane.
     fn node_of(&self, vm_id: &str) -> Option<Option<String>> {
         let vm = self
             .vms
@@ -72,45 +60,14 @@ fn truthy(v: Option<&JsValue>) -> bool {
     v.is_some_and(JsValue::truthy)
 }
 
-/// `x || null`.
 fn or_null(v: Option<&JsValue>) -> Value {
     if truthy(v) { js(v) } else { Value::Null }
-}
-
-/// `Number(value)`.
-fn js_number(v: Option<&JsValue>) -> f64 {
-    vm2_slot::proxy_pool::js_number(v)
-}
-
-/// `clampBindLimit(value, fallback)`.
-pub fn clamp_bind_limit(v: Option<&JsValue>, fallback: f64) -> f64 {
-    let n = js_number(v);
-    if !n.is_finite() || n.fract() != 0.0 {
-        return fallback;
-    }
-    n.clamp(BIND_LIMIT_MIN, BIND_LIMIT_MAX)
-}
-
-/// `clampBindLimitCodex` / `clampBindLimitGemini`: integer 0..=32 else 1.
-pub fn clamp_bind_limit_small(v: Option<&JsValue>) -> f64 {
-    let empty = matches!(v, None | Some(JsValue::Null))
-        || matches!(v, Some(JsValue::String(s)) if s.is_empty());
-    if empty {
-        return 1.0;
-    }
-    let n = js_number(v);
-    if n.is_finite() && n.fract() == 0.0 && (0.0..=BIND_LIMIT_MAX).contains(&n) {
-        n
-    } else {
-        1.0
-    }
 }
 
 fn num(n: f64) -> Value {
     to_serde(&JsValue::Number(n))
 }
 
-/// `boundVmIdsOf(p)`.
 pub fn bound_ids(p: &JsObject) -> Vec<String> {
     vm2_slot::exit::bound_vm_ids_of(p)
 }
@@ -137,7 +94,6 @@ fn owner_of(p: &JsObject) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
-/// `normalizeOwnerId(vm.owner_user_id)` for a `listVms` view.
 pub fn vm_owner(vm: &Value) -> Option<String> {
     let s = match vm.get("owner_user_id") {
         None | Some(Value::Null) => String::new(),
@@ -147,7 +103,6 @@ pub fn vm_owner(vm: &Value) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
-/// `latencyViewOf(p)` (five fields, in order).
 fn latency_view(p: &JsObject, out: &mut Map<String, Value>) {
     if is_local(p) {
         out.insert("latency_ms".into(), json!(0));
@@ -192,7 +147,6 @@ fn latency_view(p: &JsObject, out: &mut Map<String, Value>) {
     );
 }
 
-/// `proxyGeoOf` / `proxyGeoV6Of`.
 fn geo_of(p: &JsObject, prefix: &str) -> Value {
     let k = |s: &str| format!("{prefix}{s}");
     if !truthy(p.get(&k("checked_at"))) && !truthy(p.get(&k("ip"))) && !truthy(p.get(&k("error"))) {
@@ -211,7 +165,6 @@ fn geo_of(p: &JsObject, prefix: &str) -> Value {
     })
 }
 
-/// `_rowSiteOf(p, site, vmIds)`.
 fn row_site(p: &JsObject, site: &str, vm_ids: &[String]) -> Value {
     let st = p.get("status").and_then(JsValue::as_str).unwrap_or("");
     let status = match st {
@@ -240,8 +193,6 @@ fn row_site(p: &JsObject, site: &str, vm_ids: &[String]) -> Value {
     })
 }
 
-/// `_nodeSiteOf(nodeId, vmIds, undefined)`: no node measurement is kept by the Rust panel
-/// (node probes run in the cluster package; none has run in a fresh process).
 fn node_site(node_id: &str, vm_ids: &[String]) -> Value {
     json!({
         "site": node_id,
@@ -257,14 +208,12 @@ fn node_site(node_id: &str, vm_ids: &[String]) -> Value {
 }
 
 fn consecutive_failures(p: &JsObject) -> Value {
-    // `p.consecutive_failures || 0`
     match p.get("consecutive_failures") {
         Some(v) if v.truthy() => js(Some(v)),
         _ => json!(0),
     }
 }
 
-/// `_probeSitesOf(p)` (production always has `nodeLatencyProbe` and `vmNodeOf`).
 fn probe_sites(p: &JsObject, facts: &SlotFacts<'_>) -> Value {
     let ids = bound_ids(p);
     if is_local(p) {
@@ -293,7 +242,6 @@ fn probe_sites(p: &JsObject, facts: &SlotFacts<'_>) -> Value {
     } else {
         sites.push(node_site("control", &[]));
     }
-    // `_measuringNodes`: cluster nodes, then nodes hosting a slot of the row (Set order).
     let mut measuring: Vec<String> = facts.node_ids();
     for (n, _) in &nodes {
         if !measuring.contains(n) {
@@ -318,7 +266,6 @@ fn str_of(v: Option<&JsValue>) -> String {
     }
 }
 
-/// `publicProxy(p)`; `anthropic` is the in-memory api.anthropic.com result (never persisted).
 pub fn public_proxy(
     p: &JsObject,
     config: &JsObject,
@@ -326,8 +273,7 @@ pub fn public_proxy(
     anthropic: Option<&Value>,
 ) -> Value {
     let ids = bound_ids(p);
-    let limit = clamp_bind_limit(config.get("bind_limit"), MAX_VMS_PER_PROXY);
-    let codex_limit = clamp_bind_limit_small(config.get("bind_limit_codex"));
+    let limit = bind_limit_of(config);
     let local = is_local(p);
     let family = socks_proxy_family(Some(&JsValue::Object(p.clone())));
     let mut o = Map::new();
@@ -369,7 +315,8 @@ pub fn public_proxy(
     o.insert("bound_codex_count".into(), json!(codex_ids.len()));
     o.insert("bound_codex_vm_ids".into(), json!(codex_ids));
     o.insert("bind_limit".into(), num(limit));
-    o.insert("bind_limit_codex".into(), num(codex_limit));
+    o.insert("bind_limit_codex".into(), num(limit));
+    o.insert("bind_limit_gemini".into(), num(limit));
     o.insert("consecutive_failures".into(), consecutive_failures(p));
     latency_view(p, &mut o);
     o.insert("node_latency".into(), Value::Null);
@@ -386,7 +333,6 @@ pub fn public_proxy(
     };
     o.insert("kind".into(), scheme.clone());
     if local {
-        // `node_id: localEgressNodeId(p.id)` — `undefined` (dropped by JSON) for other rows.
         o.insert(
             "node_id".into(),
             local_egress_node_id(&str_of(p.get("id"))).map_or(Value::Null, Value::String),
@@ -410,37 +356,21 @@ pub fn public_proxy(
     Value::Object(o)
 }
 
-/// `{ ...config, bind_limit, bind_limit_codex, bind_limit_gemini }` (snapshot) or without the codex
-/// key (`getConfig`).
-pub fn public_config(config: &JsObject, with_codex: bool) -> Map<String, Value> {
+/// Always overwrite legacy aliases, including on the standalone config endpoint.
+pub fn public_config(config: &JsObject) -> Map<String, Value> {
     let mut c = obj_to_serde(config);
-    c.insert(
-        "bind_limit".into(),
-        num(clamp_bind_limit(
-            config.get("bind_limit"),
-            MAX_VMS_PER_PROXY,
-        )),
-    );
-    if with_codex {
-        c.insert(
-            "bind_limit_codex".into(),
-            num(clamp_bind_limit_small(config.get("bind_limit_codex"))),
-        );
+    let limit = bind_limit_of(config);
+    for key in ["bind_limit", "bind_limit_codex", "bind_limit_gemini"] {
+        c.insert(key.into(), num(limit));
     }
-    c.insert(
-        "bind_limit_gemini".into(),
-        num(clamp_bind_limit_small(config.get("bind_limit_gemini"))),
-    );
     c
 }
 
-/// `canRevealClusterNodes(role)`.
 pub fn can_reveal_cluster_nodes(role: &str) -> bool {
     let r = role.trim().to_lowercase();
     r == "admin" || r == "super"
 }
 
-/// `nodeNameOf(nodes, nodeId)` → `clusterNodeDisplayName`.
 pub fn node_name_of(nodes: &[Value], node_id: &str) -> Value {
     if node_id.is_empty() {
         return Value::Null;
@@ -460,7 +390,6 @@ pub fn node_name_of(nodes: &[Value], node_id: &str) -> Value {
     if t.is_empty() { Value::Null } else { json!(t) }
 }
 
-/// `annotateProbeSites(sites, { reveal, nodes, ownerVmIds })`.
 fn annotate_probe_sites(
     sites: &Value,
     reveal: bool,
@@ -503,8 +432,6 @@ fn value_string(v: &Value) -> String {
     vm2_store::jscompat_local::to_js_string(v)
 }
 
-/// `annotatePublicLocalProxy(proxy, { reveal, nodes, ownerVmIds })`; `None` = dropped (a tenant's
-/// local row with none of its slots).
 fn annotate_public_local_proxy(
     proxy: Value,
     reveal: bool,
@@ -531,7 +458,6 @@ fn annotate_public_local_proxy(
         }
         return Some(Value::Object(out));
     }
-    // boundIdsOf(proxy)
     let mut ids: Vec<String> = match proxy.get("bound_vm_ids").and_then(Value::as_array) {
         Some(a) if !a.is_empty() => a
             .iter()
@@ -605,21 +531,16 @@ fn annotate_public_local_proxy(
     Some(Value::Object(out))
 }
 
-/// Everything `panelSnapshot` reads.
 pub struct SnapshotInput<'a> {
     pub rows: &'a [JsObject],
     pub config: &'a JsObject,
     pub facts: SlotFacts<'a>,
-    /// `this._probing` (a pool-wide probe in flight).
     pub probing: bool,
-    /// In-memory api.anthropic.com results by proxy id.
     pub anthropic: &'a dyn Fn(&JsObject) -> Option<Value>,
 }
 
-/// `snapshot({ ownerUserId })`: `owner` = `None` for every row, `Some(o)` for one owner's rows.
 fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<String, Value> {
-    let limit = clamp_bind_limit(input.config.get("bind_limit"), MAX_VMS_PER_PROXY);
-    let codex_limit = clamp_bind_limit_small(input.config.get("bind_limit_codex"));
+    let limit = bind_limit_of(input.config);
     let proxies: Vec<&JsObject> = match owner {
         None => input.rows.iter().collect(),
         Some(o) => input
@@ -672,10 +593,7 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
     }
     let total = proxies.len();
     let mut out = Map::new();
-    out.insert(
-        "config".into(),
-        Value::Object(public_config(input.config, true)),
-    );
+    out.insert("config".into(), Value::Object(public_config(input.config)));
     out.insert(
         "totals".into(),
         json!({
@@ -690,9 +608,10 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
             "slots_used": slots_used,
             "slots_cap": num(total as f64 * limit),
             "codex_slots_used": codex_slots_used,
-            "codex_slots_cap": num(total as f64 * codex_limit),
+            "codex_slots_cap": num(total as f64 * limit),
             "bind_limit": num(limit),
-            "bind_limit_codex": num(codex_limit),
+            "bind_limit_codex": num(limit),
+            "bind_limit_gemini": num(limit),
         }),
     );
     out.insert(
@@ -707,13 +626,10 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
     out
 }
 
-/// `proxyPool.snapshot()` (every row, no panel annotation): what the slot views' `snapshotPool`
-/// hands `enrichVm` (panel-api.mjs:846).
 pub fn pool_snapshot(input: &SnapshotInput<'_>) -> Map<String, Value> {
     snapshot(input, None)
 }
 
-/// `panelSnapshot({ role, ownerUserId, vms, nodes })`.
 pub fn panel_snapshot(
     input: &SnapshotInput<'_>,
     role: &str,
@@ -774,7 +690,6 @@ pub fn panel_snapshot(
         })
         .collect();
     snap.insert("proxies".into(), Value::Array(proxies));
-    // `_machinesFor`
     let mut ids: Vec<String> = vec!["control".into()];
     ids.extend(input.facts.node_ids());
     if let Some(o) = owner.as_ref() {

@@ -1,5 +1,3 @@
-//! Session-scoped state stores (`PreviousResponseStore`, Gemini preset/tool continuation stores, outbound epoch & last message IDs).
-
 use super::{
     Arc, AttemptDraft, BTreeMap, BTreeSet, CollectedFlatResponse, CompactString, DirectivePos,
     DirectiveRole, Duration, FlatBlock, FlatItem, FlatRole, FlatToolDef, FlatUsage,
@@ -17,6 +15,147 @@ pub(super) const MAX_PREV_RESPONSE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PREV_RESPONSES_PER_SESSION: usize = 2;
 
 pub(super) const PREV_RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
+
+pub(super) const MAX_SESSION_HOME_PATHS: usize = 8_192;
+
+pub(super) const SESSION_HOME_PATH_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Clone, Debug)]
+struct SessionHomePathEntry {
+    state: Arc<gateway_ir::HomePathSessionState>,
+    updated_at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct SessionHomePathStore {
+    inner: Mutex<HashMap<String, SessionHomePathEntry>>,
+}
+
+impl SessionHomePathStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lookup(
+        &self,
+        key: &str,
+        target_slot_home: &str,
+    ) -> Option<Arc<gateway_ir::HomePathSessionState>> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || target_slot_home.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        let entry = guard.get(trimmed)?;
+        if now.duration_since(entry.updated_at) > SESSION_HOME_PATH_TTL {
+            guard.remove(trimmed);
+            return None;
+        }
+        if entry.state.target_slot_home != target_slot_home {
+            return None;
+        }
+        Some(Arc::clone(&entry.state))
+    }
+
+    pub fn record(&self, key: String, state: gateway_ir::HomePathSessionState) {
+        self.record_shared(key, Arc::new(state));
+    }
+
+    pub fn record_shared(&self, key: String, state: Arc<gateway_ir::HomePathSessionState>) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || state.target_slot_home.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !guard.contains_key(trimmed) && guard.len() >= MAX_SESSION_HOME_PATHS {
+            guard.retain(|_, v| now.duration_since(v.updated_at) <= SESSION_HOME_PATH_TTL);
+            if guard.len() >= MAX_SESSION_HOME_PATHS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            trimmed.to_owned(),
+            SessionHomePathEntry {
+                state,
+                updated_at: now,
+            },
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SessionBrandEntry {
+    state: Arc<gateway_ir::BrandSessionState>,
+    updated_at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct SessionBrandStore {
+    inner: Mutex<HashMap<String, SessionBrandEntry>>,
+}
+
+impl SessionBrandStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lookup(&self, key: &str) -> Option<Arc<gateway_ir::BrandSessionState>> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        let entry = guard.get(trimmed)?;
+        if now.duration_since(entry.updated_at) > SESSION_HOME_PATH_TTL {
+            guard.remove(trimmed);
+            return None;
+        }
+        Some(Arc::clone(&entry.state))
+    }
+
+    pub fn record_shared(&self, key: String, state: Arc<gateway_ir::BrandSessionState>) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !guard.contains_key(trimmed) && guard.len() >= MAX_SESSION_HOME_PATHS {
+            guard.retain(|_, v| now.duration_since(v.updated_at) <= SESSION_HOME_PATH_TTL);
+            if guard.len() >= MAX_SESSION_HOME_PATHS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            trimmed.to_owned(),
+            SessionBrandEntry {
+                state,
+                updated_at: now,
+            },
+        );
+    }
+}
 
 struct CountingWriter(usize);
 
@@ -58,7 +197,6 @@ pub(super) fn estimate_turn_bytes(
 pub struct CodexResponseOwner {
     pub node_key: CompactString,
     pub account_id: Option<CompactString>,
-    /// The exact ABI2 generation sent on the successful hop. Dedicated slots have no ABI2 account.
     pub kernel_account: Option<gateway_platform::codex_oauth::CodexKernelAccount>,
 }
 
@@ -66,8 +204,6 @@ pub struct CodexResponseOwner {
 pub struct ResponseMetadata {
     pub api_key_id: CompactString,
     pub root_session_id: Option<CompactString>,
-    /// Root session of a child thread whose own key is `root_session_id`. Continuations that
-    /// drop the child markers restore the child key, `subagent` source and this parent.
     pub subagent_parent: Option<CompactString>,
     pub codex_owner: Option<CodexResponseOwner>,
     pub input_audio: bool,
@@ -140,9 +276,6 @@ impl Default for PreviousResponseStoreState {
 }
 
 impl PreviousResponseStoreState {
-    // Per-session eviction and direct expiry can remove an entry in the middle
-    // of the FIFO. Leaving its id behind both retains memory behind a fresh
-    // head and makes a later insertion of that id inherit the old position.
     fn remove_id(&mut self, id: &str) -> bool {
         if !self.remove_turn(id) {
             return false;
@@ -153,7 +286,6 @@ impl PreviousResponseStoreState {
         true
     }
 
-    // FIFO consumers already popped the id and need no linear scan.
     fn remove_turn(&mut self, id: &str) -> bool {
         let Some(prev) = self.map.remove(id) else {
             return false;
@@ -392,7 +524,6 @@ impl PreviousResponseStore {
             return;
         }
         metadata.root_session_id = metadata.root_session_id.filter(|s| !s.trim().is_empty());
-        // Local WS warmups have no upstream owner but can still contribute audio.
         metadata.input_audio |= items.iter().any(|item| {
             matches!(&item.block, FlatBlock::Media(media) if media.kind == gateway_ir::MediaKind::Audio)
         });
@@ -414,7 +545,6 @@ impl PreviousResponseStore {
         guard.record_metadata(&id, &metadata, now);
         guard.remove_id(&id);
 
-        // A delta following a raw upstream ID is never a complete replay snapshot.
         let Some(estimated_bytes) =
             estimated_bytes.filter(|n| *n <= guard.max_entry_bytes && *n <= guard.max_bytes)
         else {
@@ -503,9 +633,6 @@ impl PreviousResponseStore {
         self.metadata(response_id)?.root_session_id
     }
 
-    /// Returns any `image_generation`/`image_gen` tool `model` values cached on a non-expired
-    /// previous Responses turn so continuation turns that omit `tools` still honor
-    /// `gpt_model_policy.image_tools`.
     pub fn lookup_image_tool_models(&self, response_id: &str) -> Vec<String> {
         let trimmed = response_id.trim();
         if trimmed.is_empty() {
@@ -538,7 +665,6 @@ impl PreviousResponseStore {
         None
     }
 
-    /// Expands `req.passthrough.previous_response_id` in-place if cached in memory.
     pub fn expand_into_request(&self, req: &mut NormalizedFlatRequest) -> bool {
         self.expand_if(req, |_| true)
     }
@@ -577,8 +703,6 @@ impl PreviousResponseStore {
         let Some(mut prev_turn) = prev_turn else {
             return false;
         };
-        // Only the current input uses indices relative to the new turn. Move its
-        // leading messages behind history before after_parse classifies them.
         let offset = prev_turn.items.len();
         let instructions = req
             .passthrough
@@ -601,8 +725,6 @@ impl PreviousResponseStore {
                 DirectivePos::Leading => {}
             }
         }
-        // Only generate=false warmups retain a pending system prompt. An explicit
-        // empty string overrides it just like a replacement prompt.
         let inherited_top_level =
             prev_turn.directives.iter().any(is_leading_system) && instructions.is_none();
         if prev_turn.directives.iter().any(is_leading_system) {
@@ -651,16 +773,12 @@ impl PreviousResponseStore {
         }
         prev_turn.items.append(&mut req.items);
         req.items = prev_turn.items;
-        // Clear `previous_response_id` once materialized into full flat items so cross-protocol
-        // targets (Anthropic / Gemini / Chat) receive the complete conversation without error.
         req.passthrough.previous_response_id = None;
         req.passthrough.responses_prev_expanded = true;
         req.after_parse();
         true
     }
 
-    /// Expands `req.passthrough.previous_response_id` in-place if cached in memory, then
-    /// guarantees `req.after_parse()` invariants are enforced on the resulting request.
     pub fn expand_and_finalize(&self, req: &mut NormalizedFlatRequest) -> bool {
         if self.expand_into_request(req) {
             return true;
@@ -674,8 +792,6 @@ pub(super) fn is_leading_system(dir: &SystemDirective) -> bool {
     dir.position == DirectivePos::Leading && dir.role_hint == DirectiveRole::System
 }
 
-// Completed turns carry input messages only. As in the Responses parser, mark
-// input system messages as developer when sharing a prefix with instructions.
 pub(super) fn response_history_directives(req: &NormalizedFlatRequest) -> Vec<SystemDirective> {
     let has_top = req
         .passthrough
@@ -749,10 +865,6 @@ pub(super) fn append_collected_blocks_to_items(items: &mut Vec<FlatItem>, blocks
     }
 }
 
-// ============================================================================
-// Gemini Tool-Continuation Binding Store (`tool_call_id` & `conversation_id`)
-// ============================================================================
-
 pub(super) const GEMINI_TOOL_CONTINUATION_TTL: Duration = Duration::from_secs(30 * 60);
 
 pub(super) const GEMINI_TOOL_CONTINUATION_MAX: usize = 2048;
@@ -776,9 +888,6 @@ pub(super) fn normalize_frozen_gemini_preset(raw: Option<&str>) -> CompactString
     }
 }
 
-/// ACP capabilities (`acp_admission_v1` / `acp_custom_agent_v1`) negotiated with the target
-/// CRAGGemini worker on a session's first zero-mode turn, frozen per `account_id`.
-/// `caps: None` is itself a frozen decision (probe failed / worker declared nothing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeminiSessionAcp {
     pub account_id: CompactString,
@@ -857,7 +966,6 @@ impl GeminiSessionPresetInner {
         Some((preset, acp))
     }
 
-    /// Insert/refresh `key`. `acp: None` keeps any ACP decision already frozen on the entry.
     pub(super) fn upsert(
         &mut self,
         key: String,
@@ -881,13 +989,6 @@ impl GeminiSessionPresetInner {
     }
 }
 
-/// Per-session frozen CRAGGemini prompt preset (`"official_full"` vs `"zero"`).
-/// Turn 1 freezes the active global preset so in-flight sessions keep their original mode
-/// across multi-turn chats & tool continuations when the operator toggles the global mode,
-/// while brand-new sessions pick up the latest global mode. The worker ACP capabilities
-/// negotiated on the first zero-mode turn are frozen alongside ([`GeminiSessionAcp`]), so a
-/// session never switches onto / off the custom agent mid-conversation when a later probe
-/// succeeds, fails or the worker's capabilities change.
 #[derive(Default)]
 pub struct GeminiSessionPresetStore {
     pub(super) inner: Mutex<GeminiSessionPresetInner>,
@@ -898,7 +999,6 @@ impl GeminiSessionPresetStore {
         Self::default()
     }
 
-    /// Resolve a previously frozen preset for `(session_key, conv_id)` or freeze `default_preset`.
     pub fn resolve_or_freeze(
         &self,
         session_key: Option<&str>,
@@ -935,9 +1035,6 @@ impl GeminiSessionPresetStore {
         chosen
     }
 
-    /// ACP decision frozen for `(session_key, conv_id)` on `account_id`, if any. The outer
-    /// `None` means "not frozen yet" (negotiate with the worker); a session that moved to a
-    /// different account/worker is treated as not frozen.
     pub fn frozen_acp(
         &self,
         session_key: Option<&str>,
@@ -955,8 +1052,6 @@ impl GeminiSessionPresetStore {
             .map(|acp| acp.caps)
     }
 
-    /// Freeze the first negotiated ACP decision for `(session_key, conv_id)` on `account_id`
-    /// (first writer wins for the same account) and return the decision the session must use.
     pub fn freeze_acp(
         &self,
         session_key: Option<&str>,
@@ -993,12 +1088,10 @@ impl GeminiSessionPresetStore {
         frozen.caps
     }
 
-    /// Mirror a turn's frozen preset onto a newly reported upstream `conversation_id`.
     pub fn remember_conv_id(&self, conv_id: &str, preset: Option<&str>) {
         self.remember_conv_id_with_acp(conv_id, preset, None);
     }
 
-    /// Mirror a turn's frozen preset and ACP decision onto an upstream `conversation_id`.
     pub fn remember_conv_id_with_acp(
         &self,
         conv_id: &str,
@@ -1022,10 +1115,6 @@ impl GeminiSessionPresetStore {
     }
 }
 
-/// Sticky tool-continuation binding recorded when CRAGGemini emits tool call(s)
-/// with `awaiting_tool_results: true`. Lets subsequent zero-token local tool-drain
-/// turns reuse the exact account/conversation and fold back into `parent_request_id`
-/// (SSOT parity with `src/lib/gemini/scheduler.mjs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeminiToolContinuationEntry {
     pub account_id: CompactString,
@@ -1033,8 +1122,6 @@ pub struct GeminiToolContinuationEntry {
     pub session_id: Option<CompactString>,
     pub parent_request_id: String,
     pub pending_tool_calls: Vec<GeminiObservedToolCall>,
-    /// Calls this live conversation already received results for. Some proxies merge those
-    /// earlier results into the next batch, which CRAGGemini accepts.
     pub resolved_call_ids: Arc<HashSet<String>>,
     pub updated_at: Instant,
 }
@@ -1318,10 +1405,6 @@ impl GeminiToolContinuationStore {
     }
 }
 
-/// Extracts trailing tool-result call IDs (after the last assistant/model turn) across all
-/// 4 client wire protocols, plus `trailing_result_count` (> 0 even when a Gemini
-/// `functionResponse` omits an explicit `id` so `by_conv_id` fallback still activates and
-/// gateway-side ID restoration can verify the raw inbound batch size).
 pub(super) fn extract_trailing_tool_result_call_ids(
     proto: WireProtocol,
     body: &Value,
@@ -1452,6 +1535,73 @@ pub(super) fn extract_trailing_tool_result_call_ids(
     (out, trailing_result_count)
 }
 
+const CC_USER_INTERJECTION_MARKER: &str = "The user sent a new message while you were working";
+
+fn is_new_user_text(text: &str) -> bool {
+    text.contains(CC_USER_INTERJECTION_MARKER)
+        || !gateway_risk::strip_sdk_wrapper_boilerplate(text).is_empty()
+}
+
+fn is_new_user_content(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::String(text)) => is_new_user_text(text),
+        Some(Value::Array(blocks)) => blocks.iter().any(is_new_user_block),
+        _ => false,
+    }
+}
+
+fn is_new_user_block(block: &Value) -> bool {
+    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+        "text" | "input_text" => block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(is_new_user_text),
+        "image" | "document" | "search_result" | "container_upload" | "image_url"
+        | "input_audio" | "file" | "input_image" | "input_file" => true,
+        _ => false,
+    }
+}
+
+pub(super) fn trailing_turn_has_new_user_content(proto: WireProtocol, body: &Value) -> bool {
+    let is_user = |v: &Value| v.get("role").and_then(Value::as_str) == Some("user");
+    let entries = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .rev()
+    };
+    match proto {
+        WireProtocol::Anthropic | WireProtocol::OpenAiChat => entries("messages")
+            .take_while(|m| m.get("role").and_then(Value::as_str) != Some("assistant"))
+            .any(|m| is_user(m) && is_new_user_content(m.get("content"))),
+        WireProtocol::OpenAiResponses => entries("input")
+            .take_while(|item| {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                item.get("role").and_then(Value::as_str) != Some("assistant")
+                    && !item_type.ends_with("_call")
+                    && item_type != "reasoning"
+            })
+            .any(|item| {
+                (is_user(item) && is_new_user_content(item.get("content")))
+                    || is_new_user_block(item)
+            }),
+        WireProtocol::Gemini => entries("contents")
+            .take_while(|turn| turn.get("role").and_then(Value::as_str) != Some("model"))
+            .filter_map(|turn| turn.get("parts").and_then(Value::as_array))
+            .flatten()
+            .any(|part| {
+                ["inlineData", "inline_data", "fileData", "file_data"]
+                    .iter()
+                    .any(|key| part.get(key).is_some())
+                    || part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_new_user_text)
+            }),
+    }
+}
+
 pub(super) fn is_idless_or_synthetic_gemini_call_id(call_id: &str) -> bool {
     let trimmed = call_id.trim();
     trimmed.is_empty() || gateway_proto::wire::gemini::is_synthetic_auto_call_id(trimmed)
@@ -1468,20 +1618,6 @@ pub(super) fn gemini_tool_names_match(candidate: &str, pending: &str) -> bool {
             == gateway_proto::wire::gemini::strip_gemini_tool_transport_prefixes(p)
 }
 
-/// Restores exact upstream CRAGGemini `call_id`s onto id-less trailing Gemini tool calls
-/// and tool results when a client (e.g. New API / Google GenAI Go SDK) strips `functionCall.id`
-/// and `functionResponse.id` on continuation turns.
-///
-/// Strictly fail-open (leaves `draft` untouched) unless ALL invariants hold:
-/// - `inbound_continuation_call_ids` is empty (never masks partial-ID malformed batches),
-/// - `trailing_result_count == binding.pending_tool_calls.len()` (never masks missing/extra
-///   results or `flush_unpaired_calls` synthetic error stubs),
-/// - every `pending_tool_call` carries a unique, non-empty, non-synthetic `raw_call_id` whose
-///   `draft.id_map.to_upstream_tool_id` mapping is identity,
-/// - every trailing `ToolResult` in `draft` is id-less or carries a synthetic `call_auto_*` ID,
-/// - trailing `ToolResult`s (and their paired preceding `Assistant` `ToolCall`s, when synthetic)
-///   match `binding.pending_tool_calls` 1:1 by tool name (FIFO for duplicate names, preserving
-///   exact `call_auto_*` pairing across reordered results).
 pub(crate) fn restore_gemini_idless_continuation_call_ids(
     draft: &mut AttemptDraft,
     binding: &GeminiToolContinuationEntry,
@@ -1723,9 +1859,6 @@ fn tool_call_has_id(tc: &GeminiObservedToolCall, id: &str) -> bool {
     tc.call_id.trim() == id || tc.raw_call_id.as_deref().map(str::trim) == Some(id)
 }
 
-/// Verifies whether an inbound trailing tool-result batch actually matches a
-/// candidate `by_conv_id` continuation entry so unrelated tabs/branches sharing
-/// the same `X-Session-Id` never bind to or fold into another turn's pending tools.
 pub(super) fn continuation_binding_matches_inbound(
     binding: &GeminiToolContinuationEntry,
     continuation_call_ids: &[String],
@@ -2381,10 +2514,6 @@ fn validate_flat_items_tool_history(items: &[FlatItem]) -> DraftToolHistoryValid
     }
 }
 
-/// Validates both raw inbound JSON (before `gateway-ir` `invariants.rs` repairs
-/// missing/orphan tool results!) and post-expansion / post-sanitizer `AttemptDraft`
-/// items so reactive 400 retry and branch isolation never mask genuinely broken
-/// client tool histories or unresolved `previous_response_id` references.
 pub(crate) fn validate_gemini_tool_history_strictly_paired(
     inbound_proto: WireProtocol,
     raw_body: Option<&Value>,
@@ -2429,10 +2558,6 @@ pub(crate) fn validate_gemini_tool_history_strictly_paired(
         DraftToolHistoryValidation::CleanNoTools
     }
 }
-
-// ============================================================================
-// Gemini Conversation Lineage Store (Stateful Branch Isolation & Continuity)
-// ============================================================================
 
 pub(super) const GEMINI_CONVERSATION_LINEAGE_TTL: Duration = Duration::from_secs(60 * 60);
 
@@ -2479,10 +2604,6 @@ fn hash_len_prefixed(hasher: &mut sha2::Sha256, tag: &str, data: &str) {
     hasher.update(b";");
 }
 
-/// Computes a canonical SHA-256 digest over contiguous role-merged non-thinking
-/// substantive blocks (`Text`, `ToolCall`, `ToolResult`, `Media`, `InlineToolOp`)
-/// so Turn N's settled head digest matches Turn N+1's `items[..=last_assistant_idx]`
-/// prefix digest even when clients drop `Thinking` blocks or re-serialize JSON keys.
 pub(crate) fn compute_gemini_items_lineage_digest(items: &[FlatItem]) -> Option<String> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
@@ -2628,8 +2749,6 @@ pub(crate) fn compute_gemini_prefix_through_last_assistant_digest(
     compute_gemini_items_lineage_digest(&items[..=last_assistant_idx])
 }
 
-/// Derives a deterministic isolated branch `conversation_id` (`cs_<24hex>`) that
-/// satisfies `is_valid_gemini_conversation_id` without resetting shared `base_conv_id`.
 pub(crate) fn derive_branched_gemini_conversation_id(
     base_conv_id: &str,
     branch_seed: &str,
@@ -2647,9 +2766,6 @@ pub(crate) fn derive_branched_gemini_conversation_id(
     format!("cs_{}", &digest[..24])
 }
 
-/// Derives a deterministic `call_<32hex>` ID scoped to an isolated branch `conversation_id`
-/// so cold-seeded trailing tool batches never collide with a suspended sibling conversation's
-/// `call_id` ownership table on the same CRAGGemini account.
 pub(crate) fn derive_isolated_branch_tool_call_id(
     branch_conv_id: &str,
     orig_call_id: &str,
@@ -2664,12 +2780,6 @@ pub(crate) fn derive_isolated_branch_tool_call_id(
     format!("call_{}", &digest[..32])
 }
 
-/// Rewrites ONLY the trailing 1:1-paired `(Assistant ToolCall <-> User ToolResult)` batch
-/// onto `branch_conv_id`-scoped `call_<32hex>` IDs without touching `draft.id_map`, so newly
-/// emitted `functionCall`s in the branch response keep normal client-ID mapping.
-///
-/// Strictly fail-open (returns `0` and leaves `draft` untouched) unless the trailing batch
-/// forms an exact bijection of unique, non-empty, non-synthetic call IDs.
 pub(crate) fn isolate_trailing_branch_tool_call_ids(
     draft: &mut AttemptDraft,
     branch_conv_id: &str,
@@ -3429,7 +3539,6 @@ pub(super) fn evaluate_gemini_tool_continuation(
         .and_then(|m| m.provider_model_version.as_deref())
         .is_some_and(|s| !s.trim().is_empty());
 
-    // Exact SSOT parity with `src/lib/gemini/scheduler.mjs:6562-6575` (#2435 included).
     let is_local_tool_drain = effective_binding
         .as_ref()
         .is_some_and(|b| b.account_id.as_str() == account_id)
@@ -3590,20 +3699,6 @@ pub(super) fn finalize_gemini_tool_continuation(
     plan.action
 }
 
-// ============================================================================
-// Upstream Stream Abstraction & Non-Streaming JSON -> FlatStreamEvent Bridge
-// ============================================================================
-
-/// Compute the stable monotonic outbound session epoch generation for an acquired lease.
-///
-/// `scheduler-core` treats `reset_generation` as a one-shot watermark signal (`> 0` on the
-/// first attempt after a fault/reset unbind, then `0` once committed at `sticky_generation`),
-/// while `sticky_generation` stays monotonically pinned across all settled turns on the new
-/// slot. Deriving the outbound epoch generation from
-/// `sticky_generation.saturating_sub(1).max(reset_generation)` keeps `outbound_epoch` and
-/// `X-Claude-Code-Session-Id` identical across `B1`, `B2`, and auxiliary follow-ups on the
-/// switched slot, while keeping `0` on fresh `gen=1` sessions and bumping cleanly on every
-/// switch or reset.
 pub(super) fn resolve_stable_outbound_epoch_generation(
     sticky_generation: u64,
     reset_generation: u64,
@@ -3736,13 +3831,6 @@ impl GeminiSystemPrefixAffinityInner {
     }
 }
 
-/// Bounded in-memory affinity ledger mapping `(api_key_id, canonical_model, system_prefix_fp)`
-/// to the most recently committed Gemini scheduler `session_id`.
-///
-/// Used as a secondary `legacy_session_id` sticky hint for rolling-window or varied-first-user
-/// Gemini traffic that shares a long static `systemInstruction` (>= 2048 chars) without an
-/// explicit caller session ID. Keeping distinct primary `session_id`s preserves concurrent
-/// `SessionGate` parallelism while steering requests onto the warm Gemini account.
 pub struct GeminiSystemPrefixAffinityStore {
     inner: Mutex<GeminiSystemPrefixAffinityInner>,
     ttl: Duration,
@@ -3834,6 +3922,725 @@ impl GeminiSystemPrefixAffinityStore {
     }
 }
 
+const NON_RESUMABLE_TOOL_ID_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_NON_RESUMABLE_TOOL_IDS: usize = 16_384;
+const MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN: usize = 64;
+const TOOL_CONTINUATION_BREAKER_WINDOW: Duration = Duration::from_secs(5 * 60);
+const TOOL_CONTINUATION_BREAKER_STRIKE_THRESHOLD: u32 = 2;
+const MAX_TOOL_CONTINUATION_BREAKER_SESSIONS: usize = 4_096;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ToolContinuationBlockReason {
+    NonResumableToolId { tool_use_id: String },
+    SessionCircuitOpen { retry_after_sec: u64 },
+}
+
+#[derive(Clone, Debug)]
+struct SessionContinuationStrike {
+    strikes: u32,
+    first_strike_at: Instant,
+    blocked_until: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BlockedToolId {
+    stored_at: Instant,
+    remaining_grace: u8,
+}
+
+#[derive(Debug)]
+struct NonResumableToolContinuationState {
+    blocked_tool_ids: HashMap<String, BlockedToolId>,
+    tool_id_order: VecDeque<String>,
+    session_strikes: HashMap<String, SessionContinuationStrike>,
+    session_order: VecDeque<String>,
+    tool_id_ttl: Duration,
+    max_tool_ids: usize,
+    breaker_window: Duration,
+    max_sessions: usize,
+}
+
+impl Default for NonResumableToolContinuationState {
+    fn default() -> Self {
+        Self {
+            blocked_tool_ids: HashMap::new(),
+            tool_id_order: VecDeque::new(),
+            session_strikes: HashMap::new(),
+            session_order: VecDeque::new(),
+            tool_id_ttl: NON_RESUMABLE_TOOL_ID_TTL,
+            max_tool_ids: MAX_NON_RESUMABLE_TOOL_IDS,
+            breaker_window: TOOL_CONTINUATION_BREAKER_WINDOW,
+            max_sessions: MAX_TOOL_CONTINUATION_BREAKER_SESSIONS,
+        }
+    }
+}
+
+fn is_high_entropy_tool_id(id: &str) -> bool {
+    if id.len() < 16 {
+        return false;
+    }
+    let tail = id.rsplit_once('_').map_or(id, |(_, t)| t);
+    if tail.len() < 10 || tail.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut seen = [false; 128];
+    let mut distinct = 0u8;
+    for b in tail.bytes() {
+        if b.is_ascii() && !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct = distinct.saturating_add(1);
+            if distinct >= 6 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scoped_tool_id_key(
+    api_key_id: &str,
+    session_scope: Option<&str>,
+    raw_id: &str,
+) -> Option<String> {
+    let id = raw_id.trim();
+    if id.is_empty() || id.len() > 256 {
+        return None;
+    }
+    let key = api_key_id.trim();
+    let tenant = if key.is_empty() { "anon" } else { key };
+    if is_high_entropy_tool_id(id) {
+        return Some(format!("{tenant}\0{id}"));
+    }
+    let scope = session_scope.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{tenant}\0s:{scope}\0{id}"))
+}
+
+impl NonResumableToolContinuationState {
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(front) = self.tool_id_order.front() {
+            match self.blocked_tool_ids.get(front) {
+                None => {
+                    self.tool_id_order.pop_front();
+                }
+                Some(entry) if now.duration_since(entry.stored_at) > self.tool_id_ttl => {
+                    if let Some(oldest) = self.tool_id_order.pop_front() {
+                        self.blocked_tool_ids.remove(&oldest);
+                    }
+                }
+                Some(_) => break,
+            }
+        }
+        while let Some(front) = self.session_order.front() {
+            match self.session_strikes.get(front) {
+                None => {
+                    self.session_order.pop_front();
+                }
+                Some(entry) => {
+                    let window_expired =
+                        now.duration_since(entry.first_strike_at) > self.breaker_window;
+                    let block_expired = entry.blocked_until.is_none_or(|until| now >= until);
+                    if window_expired && block_expired {
+                        if let Some(oldest) = self.session_order.pop_front() {
+                            self.session_strikes.remove(&oldest);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_tool_id(
+        &mut self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        raw_id: &str,
+        remaining_grace: u8,
+        now: Instant,
+    ) {
+        let entry = BlockedToolId {
+            stored_at: now,
+            remaining_grace,
+        };
+        let Some(scoped_key) = scoped_tool_id_key(api_key_id, session_scope, raw_id) else {
+            return;
+        };
+        if let Some(existing) = self.blocked_tool_ids.get_mut(&scoped_key) {
+            *existing = entry;
+            return;
+        }
+        while self.blocked_tool_ids.len() >= self.max_tool_ids {
+            let Some(oldest) = self.tool_id_order.pop_front() else {
+                break;
+            };
+            self.blocked_tool_ids.remove(&oldest);
+        }
+        self.tool_id_order.push_back(scoped_key.clone());
+        self.blocked_tool_ids.insert(scoped_key, entry);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct NonResumableToolContinuationStore {
+    inner: parking_lot::Mutex<NonResumableToolContinuationState>,
+}
+
+impl NonResumableToolContinuationStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_limits(
+        tool_id_ttl: Duration,
+        max_tool_ids: usize,
+        breaker_window: Duration,
+        max_sessions: usize,
+    ) -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(NonResumableToolContinuationState {
+                tool_id_ttl,
+                max_tool_ids: max_tool_ids.max(1),
+                breaker_window,
+                max_sessions: max_sessions.max(1),
+                ..NonResumableToolContinuationState::default()
+            }),
+        }
+    }
+
+    pub fn record_non_resumable_tool_ids<I, S>(
+        &self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        remaining_grace: u8,
+        tool_ids: I,
+    ) where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut iter = tool_ids
+            .into_iter()
+            .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
+            .peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let mut state = self.inner.lock();
+        state.prune_expired(now);
+        for id in iter {
+            state.insert_tool_id(api_key_id, session_scope, id.as_ref(), remaining_grace, now);
+        }
+    }
+
+    pub fn record_unauthorized_continuation_400(
+        &self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        trailing_tool_ids: &[String],
+    ) -> bool {
+        let now = Instant::now();
+        let mut state = self.inner.lock();
+        state.prune_expired(now);
+        for id in trailing_tool_ids
+            .iter()
+            .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
+        {
+            state.insert_tool_id(api_key_id, session_scope, id, 0, now);
+        }
+        let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let breaker_window = state.breaker_window;
+        if let Some(entry) = state.session_strikes.get_mut(scope) {
+            if now.duration_since(entry.first_strike_at) > breaker_window
+                && entry.blocked_until.is_none_or(|u| now >= u)
+            {
+                entry.strikes = 1;
+                entry.first_strike_at = now;
+                entry.blocked_until = None;
+            } else {
+                entry.strikes = entry.strikes.saturating_add(1);
+                if entry.strikes >= TOOL_CONTINUATION_BREAKER_STRIKE_THRESHOLD {
+                    entry.blocked_until = Some(now + breaker_window);
+                }
+            }
+            return entry.blocked_until.is_some_and(|u| u > now);
+        }
+        while state.session_strikes.len() >= state.max_sessions {
+            let Some(oldest) = state.session_order.pop_front() else {
+                break;
+            };
+            state.session_strikes.remove(&oldest);
+        }
+        let entry = SessionContinuationStrike {
+            strikes: 1,
+            first_strike_at: now,
+            blocked_until: None,
+        };
+        state.session_order.push_back(scope.to_owned());
+        state.session_strikes.insert(scope.to_owned(), entry);
+        false
+    }
+
+    pub fn check_blocked(
+        &self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        trailing_tool_ids: &[String],
+    ) -> Option<ToolContinuationBlockReason> {
+        let now = Instant::now();
+        let mut state = self.inner.lock();
+        state.prune_expired(now);
+        let mut recoverable_keys = Vec::new();
+        for id in trailing_tool_ids {
+            let trimmed = id.trim();
+            if let Some(scoped_key) = scoped_tool_id_key(api_key_id, session_scope, trimmed)
+                && let Some(entry) = state.blocked_tool_ids.get(&scoped_key)
+                && now.duration_since(entry.stored_at) <= state.tool_id_ttl
+            {
+                if entry.remaining_grace == 0 {
+                    return Some(ToolContinuationBlockReason::NonResumableToolId {
+                        tool_use_id: trimmed.to_owned(),
+                    });
+                }
+                recoverable_keys.push(scoped_key);
+            }
+        }
+        if let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(entry) = state.session_strikes.get(scope)
+            && let Some(until) = entry.blocked_until
+            && until > now
+        {
+            let retry_after_sec = until.duration_since(now).as_secs().max(1);
+            return Some(ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec });
+        }
+        for key in recoverable_keys {
+            if let Some(entry) = state.blocked_tool_ids.get_mut(&key) {
+                entry.remaining_grace = entry.remaining_grace.saturating_sub(1);
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn tool_continuation_session_scope(
+    api_key_id: &str,
+    effective_pre_session_id: Option<&str>,
+    facts_session_key: Option<&str>,
+) -> Option<String> {
+    let sid = effective_pre_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| facts_session_key.map(str::trim).filter(|s| !s.is_empty()))?;
+    let key = api_key_id.trim();
+    if key.is_empty() {
+        Some(sid.to_owned())
+    } else {
+        Some(format!("{key}:{sid}"))
+    }
+}
+
+pub(crate) fn is_unauthorized_tool_continuation_error(
+    status: u16,
+    code: Option<&str>,
+    message: &str,
+) -> bool {
+    if !matches!(status, 400 | 409 | 422) {
+        return false;
+    }
+    if let Some(c) = code {
+        let cl = c.trim().to_ascii_lowercase();
+        if cl == "tool_continuation_not_authorized" || cl.contains("did_not_authorize_tool") {
+            return true;
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("did not authorize tool continuation")
+        || lower.contains("tool continuation not authorized")
+        || lower.contains("tool_continuation_not_authorized")
+        || (lower.contains("tool") && lower.contains("not resumable"))
+}
+
+pub(crate) fn stop_reason_denies_tool_continuation(
+    stop_reason: Option<&str>,
+    ended_as_refusal: bool,
+) -> bool {
+    if ended_as_refusal {
+        return true;
+    }
+    stop_reason
+        .and_then(|sr| sr.trim().split(':').next())
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("refusal"))
+}
+
+pub(crate) fn refusal_recovery_grace(
+    stop_details_category: Option<&str>,
+    has_incomplete_tool_use: bool,
+) -> u8 {
+    let recoverable = has_incomplete_tool_use
+        || stop_details_category
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("reasoning_extraction"));
+    u8::from(recoverable)
+}
+
+#[cfg(test)]
+mod non_resumable_tool_continuation_tests {
+    use super::*;
+
+    #[test]
+    fn proactive_and_reactive_continuation_breaker_blocks_retries_without_locking_normal_turns() {
+        let store = NonResumableToolContinuationStore::with_limits(
+            Duration::from_secs(60),
+            8,
+            Duration::from_secs(60),
+            4,
+        );
+
+        assert!(!stop_reason_denies_tool_continuation(
+            Some("tool_use"),
+            false
+        ));
+        assert!(!stop_reason_denies_tool_continuation(None, false));
+        for stop in ["refusal", " Refusal ", "REFUSAL:cyber"] {
+            assert!(
+                stop_reason_denies_tool_continuation(Some(stop), false),
+                "{stop}"
+            );
+        }
+        for stop in [
+            "end_turn",
+            "max_tokens",
+            "stop_sequence",
+            "pause_turn",
+            "refusals",
+            "",
+        ] {
+            assert!(
+                !stop_reason_denies_tool_continuation(Some(stop), false),
+                "{stop}"
+            );
+        }
+        assert!(stop_reason_denies_tool_continuation(Some("tool_use"), true));
+
+        assert!(is_unauthorized_tool_continuation_error(
+            400,
+            Some("invalid_request_error"),
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"provider stop did not authorize tool continuation"}}"#
+        ));
+        assert!(!is_unauthorized_tool_continuation_error(
+            500,
+            Some("internal_error"),
+            "provider stop did not authorize tool continuation"
+        ));
+        assert!(!is_unauthorized_tool_continuation_error(
+            400,
+            Some("invalid_request_error"),
+            "messages.0.content: field required"
+        ));
+
+        store.record_non_resumable_tool_ids("key1", Some("key1:sess1"), 0, ["call_1"]);
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess1"), &["call_1".to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: "call_1".to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess2"), &["call_1".to_owned()]),
+            None,
+            "short deterministic tool IDs must be isolated per session on shared relay API keys"
+        );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess1"), &["call_1".to_owned()]),
+            None,
+            "blocked tool_use_ids must be isolated per API key"
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess1"), &["toolu_other_ok".to_owned()]),
+            None
+        );
+
+        store.record_non_resumable_tool_ids("key1", None, 0, ["call_9"]);
+        assert_eq!(
+            store.check_blocked("key1", None, &["call_9".to_owned()]),
+            None
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess2"), &["call_9".to_owned()]),
+            None
+        );
+
+        let high_entropy_id = "toolu_01AbCdEfGhIjKlMnOpQrSt";
+        store.record_non_resumable_tool_ids("key1", None, 0, [high_entropy_id]);
+        assert_eq!(
+            store.check_blocked("key1", None, &[high_entropy_id.to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: high_entropy_id.to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess2"), &[high_entropy_id.to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: high_entropy_id.to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess2"), &[high_entropy_id.to_owned()]),
+            None
+        );
+
+        assert!(!store.record_unauthorized_continuation_400(
+            "key1",
+            Some("key1:sess_spam"),
+            &["toolu_spam_1".to_owned()]
+        ));
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess_spam"), &["toolu_spam_1".to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: "toolu_spam_1".to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked(
+                "key1",
+                Some("key1:sess_other"),
+                &["toolu_spam_1".to_owned()]
+            ),
+            None,
+            "reactive short tool_use_id must not leak across sessions on the same shared API key"
+        );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess_spam"), &["toolu_spam_1".to_owned()]),
+            None
+        );
+        assert!(store.record_unauthorized_continuation_400(
+            "key1",
+            Some("key1:sess_spam"),
+            &["toolu_spam_2".to_owned()]
+        ));
+        assert!(matches!(
+            store.check_blocked("key1", Some("key1:sess_spam"), &["toolu_mutated_3".to_owned()]),
+            Some(ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec })
+                if retry_after_sec >= 1
+        ));
+        assert_eq!(
+            store.check_blocked(
+                "key2",
+                Some("key2:sess_spam"),
+                &["toolu_mutated_3".to_owned()]
+            ),
+            None
+        );
+
+        for i in 0..12 {
+            store.record_non_resumable_tool_ids(
+                "key1",
+                Some("key1:sess_cap"),
+                0,
+                [format!("toolu_cap_{i}")],
+            );
+        }
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess_cap"), &["toolu_cap_0".to_owned()]),
+            None
+        );
+        assert!(
+            store
+                .check_blocked("key1", Some("key1:sess_cap"), &["toolu_cap_11".to_owned()])
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn recoverable_refusal_passes_once_and_hard_refusal_never() {
+        for (category, incomplete, grace) in [
+            (Some("Reasoning_Extraction"), false, 1),
+            (Some("cyber"), true, 1),
+            (None, true, 1),
+            (Some("cyber"), false, 0),
+            (Some("cryptanalysis"), false, 0),
+            (None, false, 0),
+        ] {
+            assert_eq!(
+                refusal_recovery_grace(category, incomplete),
+                grace,
+                "{category:?} {incomplete}"
+            );
+        }
+
+        let store = NonResumableToolContinuationStore::new();
+        let scope = Some("k:s");
+        let blocked = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+            store.check_blocked("k", scope, &ids)
+        };
+        let blocked_id = |id: &str| {
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: id.to_owned(),
+            })
+        };
+
+        store.record_non_resumable_tool_ids("k", scope, 1, ["soft_a", "soft_b"]);
+        store.record_non_resumable_tool_ids("k", scope, 0, ["hard"]);
+        assert_eq!(blocked(&["hard"]), blocked_id("hard"));
+        assert_eq!(blocked(&["soft_a", "hard"]), blocked_id("hard"));
+        assert_eq!(blocked(&["soft_a", "soft_b", "unrecorded"]), None);
+        assert_eq!(blocked(&["soft_a"]), blocked_id("soft_a"));
+        assert_eq!(blocked(&["soft_b"]), blocked_id("soft_b"));
+
+        store.record_non_resumable_tool_ids("k", scope, 1, ["soft_c"]);
+        store.record_unauthorized_continuation_400("k", scope, &["soft_c".to_owned()]);
+        assert_eq!(blocked(&["soft_c"]), blocked_id("soft_c"));
+    }
+
+    #[test]
+    fn new_user_content_is_told_apart_from_bare_tool_results() {
+        use WireProtocol::{Anthropic, Gemini, OpenAiChat, OpenAiResponses};
+        use serde_json::json;
+
+        let anthropic = |tail: Value| {
+            json!({"messages": [
+                {"role": "user", "content": "earlier text must not count"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]},
+                {"role": "user", "content": tail},
+            ]})
+        };
+        let result = json!({"type": "tool_result", "tool_use_id": "t", "content": "ok"});
+        let text = |t: &str| json!([result, {"type": "text", "text": t}]);
+        let chat = |tail: Value| {
+            json!({"messages": [
+                {"role": "user", "content": "earlier"},
+                {"role": "assistant", "tool_calls": []},
+                {"role": "tool", "tool_call_id": "t", "content": "ok"},
+                tail,
+            ]})
+        };
+        let responses = |tail: Value| {
+            json!({"input": [
+                {"role": "user", "content": "earlier"},
+                {"type": "function_call", "call_id": "t"},
+                {"type": "function_call_output", "call_id": "t", "output": "ok"},
+                tail,
+            ]})
+        };
+        let gemini = |tail: Value| {
+            json!({"contents": [
+                {"role": "user", "parts": [{"text": "earlier"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "f"}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "f", "response": {}}}, tail]},
+            ]})
+        };
+
+        for (proto, body, expected) in [
+            (Anthropic, anthropic(json!([result])), false),
+            (Anthropic, anthropic(text("  \n")), false),
+            (
+                Anthropic,
+                anthropic(text(
+                    "<system-reminder>\ntodo list\n</system-reminder>\n<system-reminder>x</system-reminder>\n",
+                )),
+                false,
+            ),
+            (
+                Anthropic,
+                anthropic(text("<system-reminder>todo</system-reminder>\nstop, do X")),
+                true,
+            ),
+            (
+                Anthropic,
+                anthropic(text(
+                    "<environment_details>\nsrc/main.rs\n</environment_details>",
+                )),
+                false,
+            ),
+            (
+                Anthropic,
+                anthropic(text(
+                    "stop\n<environment_details>\nx\n</environment_details>",
+                )),
+                true,
+            ),
+            (
+                Anthropic,
+                anthropic(text(
+                    "<system-reminder>\nThe user sent a new message while you were working:\nstop\n</system-reminder>",
+                )),
+                true,
+            ),
+            (Anthropic, anthropic(text("stop, do X")), true),
+            (Anthropic, anthropic(json!("plain string turn")), true),
+            (
+                Anthropic,
+                anthropic(json!([result, {"type": "image", "source": {}}])),
+                true,
+            ),
+            (
+                Anthropic,
+                anthropic(json!([result, {"type": "document", "source": {}}])),
+                true,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "tool", "tool_call_id": "u", "content": "ok"})),
+                false,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "user", "content": " "})),
+                false,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "system", "content": "injected"})),
+                false,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "user", "content": "stop"})),
+                true,
+            ),
+            (
+                OpenAiChat,
+                chat(json!({"role": "user", "content": [{"type": "image_url", "image_url": {}}]})),
+                true,
+            ),
+            (
+                OpenAiResponses,
+                responses(json!({"type": "function_call_output", "call_id": "u", "output": "ok"})),
+                false,
+            ),
+            (
+                OpenAiResponses,
+                responses(
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "stop"}]}),
+                ),
+                true,
+            ),
+            (
+                OpenAiResponses,
+                responses(json!({"type": "input_text", "text": "stop"})),
+                true,
+            ),
+            (
+                OpenAiResponses,
+                responses(json!({"type": "input_image", "image_url": "u"})),
+                true,
+            ),
+            (Gemini, gemini(json!({"text": ""})), false),
+            (Gemini, gemini(json!({"text": "stop"})), true),
+            (Gemini, gemini(json!({"inlineData": {}})), true),
+        ] {
+            assert_eq!(
+                trailing_turn_has_new_user_content(proto, &body),
+                expected,
+                "{proto:?} {body}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod gemini_system_prefix_affinity_tests {
     use super::*;
@@ -3851,14 +4658,12 @@ mod gemini_system_prefix_affinity_tests {
         assert_eq!(store.lookup("key_2", "gemini-4-carbon", "fp_a"), None);
         assert_eq!(store.lookup("key_1", "gemini-4-neon", "fp_a"), None);
 
-        // Overwriting advances to the latest warm session ID without inflating capacity.
         store.record("key_1", "gemini-4-carbon", "fp_a", "sess_2");
         assert_eq!(
             store.lookup("key_1", "gemini-4-carbon", "fp_a").as_deref(),
             Some("sess_2")
         );
 
-        // Exceeding max_entries (2) evicts the oldest entry.
         store.record("key_1", "gemini-4-carbon", "fp_b", "sess_b");
         store.record("key_1", "gemini-4-carbon", "fp_c", "sess_c");
         assert_eq!(store.lookup("key_1", "gemini-4-carbon", "fp_a"), None);
@@ -3934,7 +4739,6 @@ mod prev_response_store_memory_tests {
         let sess_a = Some(CompactString::from("sess-a"));
         let sess_b = Some(CompactString::from("sess-b"));
 
-        // 4 turns in sess-a must only retain the newest 2 turns (breaking O(T^2) hoarding).
         for idx in 1..=4 {
             store.record_with_session(
                 format!("resp_a_{idx}"),
@@ -3948,7 +4752,6 @@ mod prev_response_store_memory_tests {
         assert!(store.contains_fresh("resp_a_3"));
         assert!(store.contains_fresh("resp_a_4"));
 
-        // Oversized single entry must be rejected without evicting existing sessions.
         store.record_with_session(
             "resp_giant",
             Vec::new(),
@@ -3958,7 +4761,6 @@ mod prev_response_store_memory_tests {
         assert!(!store.contains_fresh("resp_giant"));
         assert!(store.contains_fresh("resp_a_4"));
 
-        // Filling past max_bytes evicts oldest entries globally and keeps total_bytes <= max_bytes.
         for idx in 1..=8 {
             store.record_with_session(
                 format!("resp_b_{idx}"),
@@ -3997,7 +4799,6 @@ mod prev_response_store_memory_tests {
         );
         let bytes_before = store.total_bytes();
 
-        // Turn exceeding `max_entry_bytes` drops full items but keeps lightweight id -> root_session_id.
         let seed_turn = parse_responses(json!({
             "model": "gpt-5.4",
             "instructions": "keep sticky",
@@ -4019,7 +4820,6 @@ mod prev_response_store_memory_tests {
         assert!(store.contains_fresh("resp_normal"));
         assert_eq!(store.total_bytes(), bytes_before);
 
-        // Expansion failure matches missing/expired behavior: previous_response_id stays intact.
         let mut req_oversized = parse_responses(json!({
             "model": "gpt-5.4",
             "previous_response_id": "resp_oversized_1",
@@ -4040,7 +4840,6 @@ mod prev_response_store_memory_tests {
         assert_eq!(req_oversized.items.len(), req_missing.items.len());
         assert_eq!(req_oversized.directives.len(), req_missing.directives.len());
 
-        // Chained oversized turns collapse back to the same root session.
         let chained_root = store.lookup_session_root("resp_oversized_1");
         store.record_with_session(
             "resp_oversized_2",
@@ -4053,8 +4852,6 @@ mod prev_response_store_memory_tests {
             Some("sess-sticky")
         );
 
-        // Overwriting an existing normal turn with an oversized turn evicts its stale payload
-        // while keeping the updated lightweight root_session_id mapping.
         store.record_with_session(
             "resp_normal",
             Vec::new(),
@@ -4069,7 +4866,6 @@ mod prev_response_store_memory_tests {
         );
         assert_eq!(store.total_bytes(), 0);
 
-        // Lightweight session_roots table itself stays bounded by max_items (4).
         for idx in 1..=6 {
             store.record_with_session(
                 format!("resp_over_cap_{idx}"),
@@ -4084,7 +4880,6 @@ mod prev_response_store_memory_tests {
             Some("sess-cap-6")
         );
 
-        // Expired lightweight session_root entries are cleaned up by prune_expired / lookup.
         if let Some(expired_at) =
             Instant::now().checked_sub(PREV_RESPONSE_TTL + Duration::from_secs(1))
         {

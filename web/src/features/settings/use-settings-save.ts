@@ -9,6 +9,7 @@ import {
   GEMINI_CONFIG_KEY,
   GOOGLE_AI_PLAN_STATUS_KEY,
   backupConfigQueryOptions,
+  clientReleasesQueryOptions,
   geminiDaemonStatusQueryOptions,
   healthProbeQueryOptions,
   notifyQueryOptions,
@@ -30,7 +31,6 @@ import {
   type SavedPart,
 } from './settings-model'
 
-/** 单独接口的保存。返回要让用户知道的话。 */
 const SAVE_OWN: Record<OwnSource, (body: Obj) => Promise<string[]>> = {
   gemini: async (body) => {
     const wanted = body.telemetry_enabled === true
@@ -71,7 +71,6 @@ const SAVE_OWN: Record<OwnSource, (body: Obj) => Promise<string[]>> = {
   },
 }
 
-/** 按前缀刷新：遥测开关和转发设置也显示在 Google 账号列表里。 */
 const OWN_KEYS: Record<OwnSource, readonly (readonly unknown[])[]> = {
   gemini: [GEMINI_CONFIG_KEY, ['panel', 'gemini-environments']],
   forward: [GOOGLE_AI_PLAN_STATUS_KEY],
@@ -105,7 +104,6 @@ export function useSettingsSave({
   onSaved,
   onCapacitySaved,
 }: {
-  /** 每存成一部分就调用一次，后面的失败不影响已存下的。 */
   onSaved: (scope: ScopeId, saved: Record<string, unknown>) => void
   onCapacitySaved: (scope: ScopeId) => void
 }) {
@@ -121,11 +119,10 @@ export function useSettingsSave({
   const put = async (body: Obj): Promise<RoutingReceipt> => {
     const receipt = await updatePanelRouting(body)
     const { queryKey } = routingQueryOptions()
-    // 正在路上的旧读取不能盖掉刚保存的值。
     await qc.cancelQueries({ queryKey })
     const {
-      // 回执的 applied 含这一家的宿主同步结果，不代表其他厂牌。
       applied: _applied,
+      ws_warm_reload: _warm,
       gemini_sync: _sync,
       kernel_persona: _persona,
       telemetry_sync: _telemetry,
@@ -143,7 +140,12 @@ export function useSettingsSave({
       routingQueryOptions().queryKey,
       dashboardQueryOptions().queryKey,
     ]
-    if (has('compatibility.')) keys.push(outboundProfileQueryOptions().queryKey)
+    if (has('compatibility.')) {
+      keys.push(
+        outboundProfileQueryOptions().queryKey,
+        clientReleasesQueryOptions().queryKey
+      )
+    }
     if (has('notify.')) keys.push(notifyQueryOptions().queryKey)
     if (has('health_probe.')) keys.push(healthProbeQueryOptions().queryKey)
     if (has('gemini.') || has('vendors.google.')) {
@@ -183,7 +185,6 @@ export function useSettingsSave({
     setResults((all) => ({ ...all, [scope]: undefined }))
     let failure: SaveFailure | undefined
     try {
-      // 一项一项来：回执各自对应自己的请求。
       for (const kind of ['routing', 'capacity'] as const) {
         const body = requests[kind]
         if (!body) continue
@@ -198,7 +199,6 @@ export function useSettingsSave({
     } catch (error) {
       failure = { message: failureText(error), savedCount: done.length }
     }
-    // 先读回服务器的值再报结果；容量冲突（409）时也要换成最新的。
     await refresh(done)
     setSaving(null)
     if (failure) {
@@ -213,14 +213,10 @@ export function useSettingsSave({
     if (requests.capacity && outcome.kind === 'applied') onCapacitySaved(scope)
   }
 
-  /**
-   * 没生效时重新读一次网关。Google 宿主有没有同步，读取接口不说，
-   * 只能把同样的值再交一次，看新的回执。
-   */
   const recheck = async (scope: ScopeId) => {
     const result = results[scope]
     if (!result) return
-    if (result.outcome.kind === 'partial') {
+    if (scope === 'google' && result.outcome.kind === 'partial') {
       const { routing, capacity } = result.requests
       await save(
         scope,
@@ -242,16 +238,33 @@ export function useSettingsSave({
     }
     setSaving(scope)
     try {
-      const receipt = await qc.fetchQuery({
-        ...routingQueryOptions(),
-        staleTime: 0,
-      })
+      const receipt =
+        scope === 'openai' &&
+        (result.outcome.kind === 'partial' ||
+          result.parts.some((part) => part.receipt.ws_warm_reload))
+          ? await put({
+              ws_warm_sync: true,
+              ...(result.requests.capacity ? { accounts: true } : {}),
+            })
+          : await qc.fetchQuery({
+              ...routingQueryOptions(),
+              staleTime: 0,
+            })
       const parts = result.parts.map((part) => ({
         ...part,
-        // 读取接口不返回账号统计，沿用保存时的。
         receipt: {
           ...receipt,
-          capacity_stats: part.receipt.capacity_stats,
+          capacity_stats:
+            part.receipt.capacity_stats &&
+            scope === 'openai' &&
+            'ws_warm_reload' in receipt
+              ? {
+                  ...part.receipt.capacity_stats,
+                  ws_warm_status:
+                    (receipt as RoutingReceipt).ws_warm_reload?.status ??
+                    'failed',
+                }
+              : part.receipt.capacity_stats,
         },
       }))
       const outcome = saveOutcome(scope, parts, result.ownNotes)

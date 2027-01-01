@@ -43,7 +43,6 @@ impl RedisCircuitState {
         match self.open_until {
             Some(until) if until > now => true,
             Some(_) => {
-                // Cooldown elapsed: transition to half-open.
                 self.open_until = None;
                 false
             }
@@ -55,8 +54,11 @@ impl RedisCircuitState {
         self.open_until.and_then(|u| u.checked_duration_since(now))
     }
 
-    /// Returns `(tripped_now, cooldown)` if this error opened/re-opened the circuit.
     fn record_failure(&mut self, now: Instant) -> Option<Duration> {
+        // In-flight errors count but cannot defer an already-open probe window.
+        if self.is_open_now(now) {
+            return None;
+        }
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= self.failure_threshold {
             let idx = (self.trip_count as usize).min(self.cooldowns.len().saturating_sub(1));
@@ -69,7 +71,6 @@ impl RedisCircuitState {
         None
     }
 
-    /// Returns `true` if the circuit recovered from a prior disconnect/open state.
     fn record_success(&mut self) -> bool {
         let recovered = self.had_disconnect;
         self.consecutive_failures = 0;
@@ -192,7 +193,6 @@ impl RedisSlot {
         cb.remaining_cooldown(Instant::now())
     }
 
-    /// Cooldown expiry only permits a probe. A retained manager can still be offline.
     pub(super) fn recovery_pending(&self) -> bool {
         self.circuit.lock().had_disconnect
     }
@@ -269,7 +269,7 @@ impl RedisSlot {
             return false;
         }
         let recovered = cb.record_success();
-        // Publish the fast path under the same lock so a later trip cannot be lost.
+        // Publish `circuit_open_flag` under the same lock so a later trip cannot be lost.
         self.circuit_open_flag.store(false, Ordering::Release);
         if recovered {
             self.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -349,6 +349,26 @@ impl RedisSlot {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn concurrent_failures_preserve_the_first_cooldown_until_a_failed_probe() {
+    let mut circuit = RedisCircuitState::new(3, &[5_000, 10_000, 30_000]);
+    let start = Instant::now();
+    assert_eq!(circuit.record_failure(start), None);
+    assert_eq!(circuit.record_failure(start), None);
+    assert_eq!(circuit.record_failure(start), Some(Duration::from_secs(5)));
+    let late = start + Duration::from_secs(4);
+    assert_eq!(circuit.record_failure(late), None);
+    assert_eq!(
+        circuit.remaining_cooldown(late),
+        Some(Duration::from_secs(1))
+    );
+    let probe = start + Duration::from_secs(5);
+    assert_eq!(circuit.record_failure(probe), Some(Duration::from_secs(10)));
+    assert!(circuit.record_success());
+    assert_eq!(circuit.record_failure(probe), None);
 }
 
 #[cfg(test)]

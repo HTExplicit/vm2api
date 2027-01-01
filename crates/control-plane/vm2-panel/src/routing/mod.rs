@@ -35,6 +35,7 @@ pub struct Applied {
     pub rpm: Value,
     pub kernel_persona: Value,
     pub kernel_reload: Value,
+    pub ws_warm_reload: Value,
     pub telemetry_sync: Value,
     pub gemini_sync: Value,
 }
@@ -54,6 +55,9 @@ pub struct TelemetryChange {
 /// "nothing to do" values.
 #[async_trait]
 pub trait RoutingHooks: Send + Sync {
+    async fn ws_warm_reload(&self, _routing: &Value) -> Value {
+        json!({"status":"failed"})
+    }
     async fn capacity_slots(&self, _routing: &Value, _vendor: &str, _apply: bool) -> Value {
         json!({"updated":0,"skipped":0,"failed":0})
     }
@@ -65,6 +69,8 @@ pub trait RoutingHooks: Send + Sync {
     fn quota_cooldown_revalidation(&self, _cfg: &Value) {}
     /// `getWarmup()?.setConfig(warmup)`.
     fn warmup(&self, _cfg: &Value) {}
+    /// `clientReleaseTracker.start(cfg.refresh_minutes)` when `compatibility.client_version_gate` is saved.
+    fn client_version_gate(&self, _cfg: &Value) {}
     /// `configureSlotCapacity(slot_capacity)`.
     fn slot_capacity(&self, _cfg: &Value) {}
     /// `stickyRouter.reloadConfig` + `accountQuota.reloadConfig` + `dailySessionGate.reloadConfig`
@@ -334,6 +340,10 @@ impl RoutingRuntime {
             "gemini": vm2_core::routing::normalize::normalize_gemini_routing(g("gemini")),
             "gemini_waf_catalog": Value::Object(waf),
             "anthropic": vm2_core::routing::normalize::normalize_anthropic_routing(g("anthropic")),
+            "context_limit": vm2_core::routing::normalize::normalize_context_limit_config(
+                g("context_limit"),
+                g("anthropic"),
+            ),
             "anthropic_brand_catalog": catalogs().get("anthropic_brand").cloned().unwrap_or(Value::Null),
             "official_cc": config::normalize_official_cc(g("official_cc")),
             "oauth": { "captcha_solver": config::public_captcha_solver(prop(g("oauth"), "captcha_solver")) },
@@ -472,6 +482,14 @@ impl RoutingRuntime {
         }
         let _turn = self.queue.lock().await;
         let cur = self.current();
+        // Retry against current intent, never replay an older tab's saved patch.
+        let retry_accounts = body == json!({"ws_warm_sync":true,"accounts":true});
+        if retry_accounts || body == json!({"ws_warm_sync":true}) {
+            let mut data = config::public_routing_config(&cur);
+            data["ws_warm_reload"] = self.hooks.ws_warm_reload(&cur).await;
+            self.receipt(&mut data, &cur, true).await;
+            return Ok(data);
+        }
         if body.get("capacity_action").is_some() {
             return self.capacity_action(&cur, &body).await;
         }
@@ -485,6 +503,7 @@ impl RoutingRuntime {
             validate::websocket(&body)?;
             validate::gemini(&body)?;
             validate::anthropic(&body)?;
+            validate::context_limit(&body)?;
             validate::quota(&body, prop(Some(&cur), "quota"))?;
             validate::logging(&body, prop(Some(&cur), "logging"))?;
             validate::evidence(&body)?;
@@ -539,6 +558,9 @@ impl RoutingRuntime {
             .as_object()
             .cloned()
             .unwrap_or_default();
+        if !applied.ws_warm_reload.is_null() {
+            data.insert("ws_warm_reload".into(), applied.ws_warm_reload);
+        }
         data.insert("applied_rpm".into(), applied.rpm);
         data.insert("kernel_persona".into(), applied.kernel_persona);
         data.insert("telemetry_sync".into(), applied.telemetry_sync);
@@ -624,6 +646,7 @@ impl RoutingRuntime {
         validate::websocket(body)?;
         validate::gemini(body)?;
         validate::anthropic(body)?;
+        validate::context_limit(body)?;
         validate::quota(body, prop(c, "quota"))?;
         validate::logging(body, prop(c, "logging"))?;
         validate::evidence(body)?;
@@ -762,6 +785,13 @@ impl RoutingRuntime {
                     set(&mut nc, key, Value::Object(merge2(base, Some(patch))));
                 }
             }
+            if cpm.contains_key("client_version_gate") {
+                let merged_gate = vm2_admission::merge_client_version_gate_patch(
+                    prop(prev_c.as_ref(), "client_version_gate"),
+                    cpm.get("client_version_gate"),
+                );
+                set(&mut nc, "client_version_gate", merged_gate);
+            }
             nc.shift_remove("persona_rules");
             nc.shift_remove("persona_leak_append");
             if cpm.contains_key("persona_preset") && !cpm.contains_key("crag_persona_preset") {
@@ -790,6 +820,10 @@ impl RoutingRuntime {
             if cpm.contains_key("preserve_pruned_tool_results") {
                 let v = is_true(nc.get("preserve_pruned_tool_results"));
                 set(&mut nc, "preserve_pruned_tool_results", Value::Bool(v));
+            }
+            if cpm.contains_key("home_path_unify") || is_nullish(nc.get("home_path_unify")) {
+                let v = not_false(nc.get("home_path_unify"));
+                set(&mut nc, "home_path_unify", Value::Bool(v));
             }
             if cpm.contains_key("preserve_thinking_signatures") {
                 let v = is_true(nc.get("preserve_thinking_signatures"));
@@ -855,7 +889,43 @@ impl RoutingRuntime {
         }
         if let Some(v) = prop(b, "anthropic").filter(|v| truthy(Some(v))) {
             let m = config::merge_anthropic_routing(draft.get("anthropic"), Some(v));
+            let normalized_max = m.get("max_context_tokens").cloned();
             draft.insert("anthropic".into(), m);
+            if prop(b, "context_limit").is_none()
+                && prop(Some(v), "max_context_tokens").is_some()
+                && let Some(th) = normalized_max
+            {
+                let mut cl_patch = serde_json::Map::new();
+                cl_patch.insert("threshold_tokens".into(), th.clone());
+                if th.as_u64() == Some(0) {
+                    cl_patch.insert("action".into(), Value::String("off".into()));
+                } else if prop(draft.get("context_limit"), "action").and_then(Value::as_str)
+                    == Some("off")
+                {
+                    cl_patch.insert("action".into(), Value::String("block".into()));
+                }
+                let merged_cl = config::merge_context_limit_routing(
+                    draft.get("context_limit"),
+                    draft.get("anthropic"),
+                    Some(&Value::Object(cl_patch)),
+                );
+                draft.insert("context_limit".into(), merged_cl);
+            }
+        }
+        if let Some(v) = prop(b, "context_limit").filter(|v| truthy(Some(v))) {
+            let m = config::merge_context_limit_routing(
+                draft.get("context_limit"),
+                draft.get("anthropic"),
+                Some(v),
+            );
+            if let Some(th) = m.get("threshold_tokens").cloned() {
+                let mut ant = config::merge_anthropic_routing(draft.get("anthropic"), None);
+                if let Some(obj) = ant.as_object_mut() {
+                    obj.insert("max_context_tokens".into(), th);
+                }
+                draft.insert("anthropic".into(), ant);
+            }
+            draft.insert("context_limit".into(), m);
         }
         if let Some(v) = prop(b, "vm").filter(|v| truthy(Some(v))) {
             let prevv = draft.get("vm").filter(|v| is_objlike(Some(v))).cloned();
@@ -1093,6 +1163,13 @@ impl RoutingRuntime {
             h.warmup(&r["warmup"]);
             self.record("warmup", r["warmup"].clone());
         }
+        if plain_object(prop(b, "compatibility"))
+            .is_some_and(|m| m.contains_key("client_version_gate"))
+        {
+            let gate_cfg = vm2_admission::client_version_gate_from_routing(Some(r));
+            h.client_version_gate(&gate_cfg);
+            self.record("client_version_gate", gate_cfg);
+        }
         if present("notify") {
             if let Some(n) = &self.notify {
                 n.set_config(&r["notify"]);
@@ -1110,6 +1187,23 @@ impl RoutingRuntime {
         let pool_cfg = pool_scheduler_config(r);
         h.scheduler_reload(r, &pool_cfg);
         self.record("scheduler_reload", pool_cfg);
+        // Never use the Claude projection or a sparse patch as the effective OpenAI policy.
+        let ws_warm_reload = if [
+            "/codex/ws_limits/warm_target",
+            "/codex/upstream_transport",
+            "/codex/quota/max_sessions",
+            "/vendors/openai/session",
+            "/vendors/openai/scheduler/max_primary_sessions",
+            "/vendors/openai/scheduler/account_max_concurrency",
+            "/vendors/openai/scheduler/websocket_enabled",
+        ]
+        .iter()
+        .any(|p| body.pointer(p).is_some())
+        {
+            h.ws_warm_reload(r).await
+        } else {
+            Value::Null
+        };
         let anthropic = vendors::project(r, "anthropic");
         let idle_changed = vm2_core::config::stream_idle_timeout_ms(
             Some(&anthropic),
@@ -1279,6 +1373,7 @@ impl RoutingRuntime {
             rpm,
             kernel_persona,
             kernel_reload,
+            ws_warm_reload,
             telemetry_sync,
             gemini_sync,
         }
@@ -1401,6 +1496,8 @@ fn present_compatibility(compat: Js<'_>) -> Value {
     set(&mut out, "auto_compact_window", wv);
     let p = is_true(out.get("preserve_pruned_tool_results"));
     set(&mut out, "preserve_pruned_tool_results", Value::Bool(p));
+    let home_path_unify = not_false(out.get("home_path_unify"));
+    set(&mut out, "home_path_unify", Value::Bool(home_path_unify));
     let preserve_sigs = is_true(out.get("preserve_thinking_signatures"));
     set(
         &mut out,
@@ -1907,10 +2004,21 @@ mod tests {
             json!("coding-agent")
         );
         // Thinking signature defaults: inbound preserve = false, on-switch preserve = false.
+        // `home_path_unify` defaults to `true` when omitted or null (matching `cch_enabled` and
+        // `materialize_remote_images`).
         let default_compat = present_compatibility(Some(&json!({})));
         assert_eq!(default_compat["preserve_thinking_signatures"], json!(false));
         assert_eq!(
             default_compat["preserve_thinking_signatures_on_switch"],
+            json!(false)
+        );
+        assert_eq!(default_compat["home_path_unify"], json!(true));
+        assert_eq!(
+            present_compatibility(Some(&json!({ "home_path_unify": Value::Null })))["home_path_unify"],
+            json!(true)
+        );
+        assert_eq!(
+            present_compatibility(Some(&json!({ "home_path_unify": false })))["home_path_unify"],
             json!(false)
         );
         assert_eq!(
@@ -1928,7 +2036,7 @@ mod tests {
             json!(true)
         );
 
-        // GET view projects both effective booleans when omitted on disk.
+        // GET view projects effective booleans when omitted on disk.
         let initial_view = rt.view().await;
         assert_eq!(
             initial_view["data"]["compatibility"]["preserve_thinking_signatures"],
@@ -1937,6 +2045,10 @@ mod tests {
         assert_eq!(
             initial_view["data"]["compatibility"]["preserve_thinking_signatures_on_switch"],
             json!(false)
+        );
+        assert_eq!(
+            initial_view["data"]["compatibility"]["home_path_unify"],
+            json!(true)
         );
 
         // Partial PUT persists each toggle independently and rejects non-boolean values with 400.
@@ -1963,6 +2075,11 @@ mod tests {
         assert_eq!(
             rec1["compatibility"]["preserve_thinking_signatures_on_switch"],
             json!(false)
+        );
+        assert_eq!(rec1["compatibility"]["home_path_unify"], json!(true));
+        assert_eq!(
+            rt.current()["compatibility"]["home_path_unify"],
+            json!(true)
         );
         let rec2 = rt
             .put(json!({ "compatibility": { "preserve_thinking_signatures_on_switch": true } }))
@@ -2407,6 +2524,138 @@ mod tests {
         assert!(
             unrelated["anthropic"]["brand_sanitizer"].is_object(),
             "unrelated PUT receipt must project normalized brand_sanitizer when omitted on disk"
+        );
+        assert_eq!(
+            unrelated["anthropic"]["brand_sanitizer"]["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            unrelated["anthropic"]["third_party_system_prompt_scrub"],
+            json!(false)
+        );
+        assert_eq!(unrelated["anthropic"]["max_context_tokens"], json!(970_000));
+        assert_eq!(
+            unrelated["context_limit"],
+            json!({ "action": "block", "threshold_tokens": 970_000 })
+        );
+
+        let scrub_rec = rt_partial
+            .put(json!({
+                "anthropic": {
+                    "third_party_system_prompt_scrub": true,
+                    "max_context_tokens": 0
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            scrub_rec["anthropic"]["brand_sanitizer"]["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            scrub_rec["anthropic"]["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(true)
+        );
+        assert_eq!(
+            scrub_rec["anthropic"]["third_party_system_prompt_scrub"],
+            json!(true)
+        );
+        assert_eq!(scrub_rec["anthropic"]["max_context_tokens"], json!(0));
+        assert_eq!(
+            scrub_rec["context_limit"],
+            json!({ "action": "off", "threshold_tokens": 0 })
+        );
+
+        let cl_rec = rt_partial
+            .put(json!({
+                "context_limit": {
+                    "action": "observe",
+                    "threshold_tokens": 950_000
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cl_rec["context_limit"],
+            json!({ "action": "observe", "threshold_tokens": 950_000 })
+        );
+        assert_eq!(cl_rec["anthropic"]["max_context_tokens"], json!(950_000));
+
+        for bad_patch in [
+            json!({ "anthropic": { "third_party_system_prompt_scrub": "yes" } }),
+            json!({
+                "anthropic": {
+                    "brand_sanitizer": { "scrub_third_party_agent_headers": 1 }
+                }
+            }),
+            json!({ "anthropic": { "max_context_tokens": -1 } }),
+            json!({ "anthropic": { "max_context_tokens": 1.5 } }),
+            json!({ "anthropic": { "max_context_tokens": 100_000_001 } }),
+            json!({ "context_limit": { "action": "bogus" } }),
+            json!({ "context_limit": { "threshold_tokens": -1 } }),
+            json!({ "context_limit": { "threshold_tokens": 100_000_001 } }),
+        ] {
+            let err = rt_partial.put(bad_patch).await.unwrap_err();
+            assert_eq!(err.status, 400);
+        }
+
+        // `mode: "compat"` and `zero_inject_only: true` validation, partial PUT preservation,
+        // and reset back to default `"always"` / `false`.
+        assert!(
+            rt_partial
+                .put(json!({
+                    "anthropic": { "thinking_signature_pool": { "mode": "bogus" } }
+                }))
+                .await
+                .is_err()
+        );
+        assert!(
+            rt_partial
+                .put(json!({
+                    "anthropic": { "thinking_signature_pool": { "zero_inject_only": "yes" } }
+                }))
+                .await
+                .is_err()
+        );
+        let compat_rec = rt_partial
+            .put(json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "mode": "compat",
+                        "zero_inject_only": true
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            compat_rec["anthropic"]["thinking_signature_pool"],
+            json!({
+                "enabled": true,
+                "mode": "compat",
+                "zero_inject_only": true,
+                "signatures": ["sig_disk_only"],
+                "account_ids": []
+            })
+        );
+        let reset_rec = rt_partial
+            .put(json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "mode": "always",
+                        "zero_inject_only": false
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            reset_rec["anthropic"]["thinking_signature_pool"],
+            json!({
+                "enabled": true,
+                "signatures": ["sig_disk_only"],
+                "account_ids": []
+            })
         );
 
         std::fs::remove_dir_all(dir).unwrap();

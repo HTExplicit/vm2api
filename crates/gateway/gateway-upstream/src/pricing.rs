@@ -1,7 +1,3 @@
-//! Three-layer USD pricing engine SSOT (`override > models.dev > builtin`) & quota sync-flush
-//! policy aligned 1:1 with `src/lib/admin/{builtin-rates,price-catalog,pricing}.mjs`
-//! (`BUILTIN_PRICE_VERSION` identifies the built-in rate table).
-
 use crate::error::parse_rfc3339_ms;
 use arc_swap::ArcSwap;
 use gateway_proto::CacheTtl;
@@ -19,9 +15,8 @@ pub use image_billing::*;
 pub const UNPRICED_MODEL: &str = "unpriced";
 pub const SETTINGS_KEY_MODELS_DEV: &str = "price_catalog_modelsdev";
 pub const SETTINGS_KEY_OVERRIDES: &str = "model_price_overrides";
-/// Default GPT Image pricing model when `image.model` is omitted (`pricing.mjs:483`).
 pub const IMAGE_DEFAULT_PRICE_ID: &str = "gpt-image-2.6-flare";
-/// `Date.parse('2027-03-01T00:00:00-08:00')` — GPT-6.2 Ultrafast 3× introductory promotion cutoff.
+/// `2027-03-01T00:00:00-08:00` — GPT-6.2 Ultrafast 3x promo cutoff.
 pub const ULTRAFAST_PROMOTION_END_MS: i64 = 1_803_888_000_000;
 
 const WEB_SEARCH_DEFAULT_USD: f64 = 0.01;
@@ -33,7 +28,6 @@ const MODE_NAMES: [&str; 4] = ["fast", "flex", "priority", "ultrafast"];
 const WINDOW_5H_MS: u64 = 5 * 3_600_000;
 const WINDOW_1D_MS: u64 = 24 * 3_600_000;
 const WINDOW_7D_MS: u64 = 7 * 24 * 3_600_000;
-/// Trigger synchronous billing flush when an active rolling window reaches >= 95% of its limit.
 const WINDOW_SYNC_FLUSH_RATIO: f64 = 0.95;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,7 +69,6 @@ const fn band(
     }
 }
 
-/// Official Anthropic list-price snapshot (USD / 1M tokens) matching `builtin-rates.mjs`.
 const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     AnthropicModelPrice {
         id: "claude-fable-5",
@@ -116,7 +109,7 @@ const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     AnthropicModelPrice {
         id: "claude-opus-5-6",
         standard: band(4.0, 20.0, 0.2, 5.0, 8.0),
-        // Fast is Google Cloud only. This table has no channel discriminator.
+        // Fast is Google Cloud only; this table has no channel discriminator.
         fast: None,
         long_tier: None,
     },
@@ -251,7 +244,6 @@ const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     },
 ];
 
-/// `BUILTIN_ALIASES` table matching `builtin-rates.mjs`.
 const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("fable", "claude-fable-5"),
     ("mythos", "claude-mythos-5"),
@@ -314,7 +306,6 @@ pub fn lookup_builtin_alias(id: &str) -> Option<&'static str> {
         .find_map(|&(k, v)| (k == id).then_some(v))
 }
 
-/// Optional detailed usage breakdown (explicit 5m/1h cache split & speed mode).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AnthropicPricingInput {
     pub input_tokens: u64,
@@ -327,7 +318,6 @@ pub struct AnthropicPricingInput {
     pub fast_mode: bool,
 }
 
-/// Computed USD breakdown for one Anthropic request, aligned with `UsageLogRow` and `BillingDelta`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnthropicCostBreakdown {
     pub known: bool,
@@ -378,8 +368,6 @@ fn has_ag_vendor_prefix_target(rest: &str) -> bool {
                 .is_some_and(|b| (b'1'..=b'9').contains(b)))
 }
 
-/// Strip vendor prefix (`/`), trailing `[...]` bracket tags, `-fast`, and `ag-` prefix
-/// (`price-catalog.mjs:82-94`). Also returns whether a `-fast` suffix was stripped.
 fn strip_model_decorations(raw: &str) -> (String, bool) {
     let last_seg = raw.split('/').rfind(|s| !s.is_empty()).unwrap_or("");
     let mut no_bracket = last_seg;
@@ -415,7 +403,6 @@ fn strip_model_decorations(raw: &str) -> (String, bool) {
 }
 
 fn strip_preview_suffix(s: &str) -> &str {
-    // Match `/-preview(?:-\d{2}-\d{2})?$/`
     let bytes = s.as_bytes();
     if bytes.len() >= 14 {
         let tb = &bytes[bytes.len() - 14..];
@@ -435,7 +422,6 @@ fn strip_preview_suffix(s: &str) -> &str {
     s
 }
 
-/// Strip Antigravity thinking/effort variants (dash or parenthesized) and `-preview(-MM-DD)?` up to 3 passes (`price-catalog.mjs:116-124`).
 fn strip_antigravity_variants(id: &str) -> String {
     let mut cur = id.to_owned();
     for _ in 0..3 {
@@ -488,7 +474,6 @@ fn strip_antigravity_variants(id: &str) -> String {
     cur
 }
 
-/// Apply `.replace(/-\d{8}$/, '').replace(/-latest$/, '')` (`price-catalog.mjs:129-130`).
 fn strip_claude_date_and_latest(id: &str) -> &str {
     let bytes = id.as_bytes();
     let after_date = if bytes.len() > 9
@@ -554,12 +539,6 @@ fn split_cache_creation_tokens(
     (cache_5m, cache_1h)
 }
 
-/// Calculate official USD list cost and rate-multiplied `actual_cost` for an Anthropic request.
-///
-/// Matches `src/lib/admin/pricing.mjs:calculateSingleModelCost`:
-/// - `input_tokens` is disjoint from cache read / cache creation tokens.
-/// - Unsplit `cache_creation_tokens` defaults to `5m` unless `cache_ttl == Some(CacheTtl::OneHour)`.
-/// - `effective_rate_multiplier` defaults to `1.0` if non-finite or `<= 0.0`.
 pub fn calculate_anthropic_cost(
     model: &str,
     usage: &AnthropicPricingInput,
@@ -658,15 +637,10 @@ fn active_window_used(win: &WindowQuotaState, duration_ms: u64, now_ms: u64) -> 
     win.used
 }
 
-/// Determine whether `BillingDelta::force_sync_flush` must be set to prevent quota oversell:
-/// - Total `quota_limit > 0 && quota_used + cost_usd >= quota_limit`;
-/// - Request-count quota `quota_requests > 0 && quota_requests_used + requests >= quota_requests`; OR
-/// - Any active rolling spend window (`5h`, `1d`, `7d`) with `limit > 0` reaches >= 95% of `limit`.
 pub fn should_force_sync_flush(api_key: &ApiKeyAuthRecord, cost_usd: f64, now_ms: u64) -> bool {
     should_force_sync_flush_for_request(api_key, cost_usd, 1, now_ms)
 }
 
-/// Request-aware variant of [`should_force_sync_flush`] accounting for `quota_requests` caps.
 pub fn should_force_sync_flush_for_request(
     api_key: &ApiKeyAuthRecord,
     cost_usd: f64,
@@ -708,11 +682,6 @@ pub fn should_force_sync_flush_for_request(
     }
     false
 }
-
-// ============================================================================
-// Three-layer pricing engine SSOT (override > models.dev > builtin)
-// Aligned with `src/lib/admin/{builtin-rates,price-catalog,pricing}.mjs`.
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -801,7 +770,6 @@ pub struct ResolvedModelPrice {
     pub id: String,
     pub platform: PricingPlatform,
     pub price: ModelPriceSpec,
-    /// `"override" | "models.dev" | "builtin"`
     pub source: String,
     pub version: Option<String>,
 }
@@ -822,7 +790,6 @@ pub struct AdvisorIterationUsage {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImageUsageInput {
     pub model: Option<String>,
-    /// True for dedicated Images endpoint rows (no text-model token cost).
     pub only: bool,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -830,21 +797,29 @@ pub struct ImageUsageInput {
     pub text_input_tokens: Option<u64>,
     pub image_input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_split: Option<(u64, u64)>,
     pub output_text_tokens: Option<u64>,
     pub output_image_tokens: Option<u64>,
 }
 
 impl ImageUsageInput {
-    fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
-        self.checked_inputs_with_cache(None)
+    /// Omitted cache count bills at full input rate but is tracked separately from an explicit upstream zero.
+    pub fn cache_count_omitted(usage: &Value) -> bool {
+        let details = &usage["input_tokens_details"];
+        usage["input_tokens"].as_u64().is_some_and(|n| n > 0)
+            && ["cached_tokens", "cached_tokens_details"]
+                .iter()
+                .all(|key| usage[*key].is_null() && details[*key].is_null())
     }
 
-    fn checked_inputs_with_cache(&self, split: Option<(u64, u64)>) -> Option<(u64, u64, u64, u64)> {
+    pub(crate) fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
+        let split = self.cached_split;
         let input = self.input_tokens;
         let output = self.output_tokens;
         let text = self.text_input_tokens?;
         let img_in = self.image_input_tokens?;
-        let cached = self.cached_input_tokens.unwrap_or(0);
+        let cached = self.cached_input_tokens?;
 
         if text.checked_add(img_in) != Some(input) || cached > input {
             return None;
@@ -882,9 +857,6 @@ impl ImageUsageInput {
         Some((text, img_in, cached_text, cached_image))
     }
 
-    /// Parse an OpenAI `tool_usage.image_gen` or Images endpoint `usage` JSON object
-    /// (`pricing.mjs:494-520`). Returns an unpriceable sentinel (`text_input_tokens: None`)
-    /// when required fields are non-integer or negative so `image_cost_from_usage` fails closed.
     pub fn from_usage_json(usage: &Value, model: Option<String>, only: bool) -> Self {
         let Some(obj) = usage.as_object() else {
             return Self {
@@ -928,9 +900,30 @@ impl ImageUsageInput {
         let in_details = obj.get("input_tokens_details").and_then(Value::as_object);
         let text_input_tokens = in_details.and_then(|d| json_safe_u64(d.get("text_tokens")));
         let image_input_tokens = in_details.and_then(|d| json_safe_u64(d.get("image_tokens")));
-        let cached_input_tokens = match in_details.and_then(|d| d.get("cached_tokens")) {
-            None | Some(Value::Null) => Some(0),
-            Some(v) => json_safe_u64(Some(v)),
+        // Responses puts `cached_tokens` beside `input_tokens_details`; accept legacy nested shape as fallback, never sum both.
+        let cache = obj
+            .get("cached_tokens")
+            .filter(|v| !v.is_null())
+            .or_else(|| in_details?.get("cached_tokens"));
+        let parts = obj
+            .get("cached_tokens_details")
+            .filter(|v| !v.is_null())
+            .or_else(|| in_details?.get("cached_tokens_details"))
+            .filter(|v| !v.is_null());
+        let cached_split = parts.and_then(|v| {
+            Some((
+                json_safe_u64(v.get("cached_text_tokens").or_else(|| v.get("text_tokens")))?,
+                json_safe_u64(
+                    v.get("cached_image_tokens")
+                        .or_else(|| v.get("image_tokens")),
+                )?,
+            ))
+        });
+        let cached_input_tokens = match cache {
+            _ if parts.is_some() && cached_split.is_none() => None,
+            Some(v) if !v.is_null() => json_safe_u64(Some(v)),
+            _ if cached_split.is_some() => cached_split.and_then(|(a, b)| a.checked_add(b)),
+            _ => Some(0),
         };
         if cached_input_tokens.is_none() {
             return Self {
@@ -947,7 +940,7 @@ impl ImageUsageInput {
             Some(v) => {
                 if let Some(od) = v.as_object() {
                     let img_tok = json_safe_u64(od.get("image_tokens"));
-                    // Codex omits the zero text split when image tokens exhaust the output.
+                    // Codex omits zero `text_tokens` when `image_tokens` exhausts `output_tokens`.
                     let txt_tok = match od.get("text_tokens") {
                         None if img_tok == Some(output_tokens) => Some(0),
                         value => json_safe_u64(value),
@@ -973,6 +966,7 @@ impl ImageUsageInput {
             text_input_tokens,
             image_input_tokens,
             cached_input_tokens,
+            cached_split,
             output_text_tokens,
             output_image_tokens,
         }
@@ -1000,11 +994,10 @@ pub struct UnifiedPricingInput {
     pub advisor_usage: Vec<AdvisorIterationUsage>,
     pub image: Option<ImageUsageInput>,
     pub channel: PricingChannelContext,
+    pub openai_write: Option<gateway_ir::OpenAiCacheWrite>,
 }
 
 impl UnifiedPricingInput {
-    /// Normalize a wire `usage` JSON object (Anthropic disjoint OR OpenAI inclusive `prompt_tokens` /
-    /// `input_tokens_details`) into disjoint `UnifiedPricingInput` (`pricing.mjs:136-183`).
     pub fn from_wire_usage_json(usage: &Value) -> Self {
         let Some(obj) = usage
             .get("usage")
@@ -1061,7 +1054,12 @@ impl UnifiedPricingInput {
 
         let is_openai_wire = is_openai_wire_usage_map(obj);
         let cache_read_tokens = cache_read_opt.unwrap_or(0);
-        let cache_creation_tokens = cache_create_opt.unwrap_or(0);
+        let openai_write = is_openai_wire
+            .then(|| gateway_ir::OpenAiCacheWrite::from_details(details, cache_create_opt))
+            .flatten();
+        let cache_creation_tokens = cache_create_opt
+            .or_else(|| openai_write.and_then(|w| w.sum()))
+            .unwrap_or(0);
         let input_tokens = if is_openai_wire {
             raw_input
                 .saturating_sub(cache_read_tokens)
@@ -1110,6 +1108,7 @@ impl UnifiedPricingInput {
             advisor_usage,
             image: None,
             channel: PricingChannelContext::default(),
+            openai_write,
         }
     }
 }
@@ -1142,7 +1141,6 @@ pub struct UnifiedCostBreakdown {
 }
 
 impl UnifiedCostBreakdown {
-    /// Returns the persisted `usage_logs.pricing_model` value (`UNPRICED_MODEL` when `!known`).
     pub fn db_pricing_model(&self) -> &str {
         if self.known {
             self.pricing_model.as_deref().unwrap_or(UNPRICED_MODEL)
@@ -1152,7 +1150,6 @@ impl UnifiedCostBreakdown {
     }
 }
 
-/// Result of `PriceCatalog::image_cost_from_usage`, aligned with `pricing.mjs:imageCostFromUsage`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageCostResult {
     pub known: bool,
@@ -1164,7 +1161,6 @@ pub struct ImageCostResult {
     pub price_version: Option<String>,
 }
 
-/// Persisted `usage_logs` cost columns aligned 1:1 with `pricing.mjs:costColumnsFromUsage`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PersistedCostColumns {
     pub input_cost: Option<f64>,
@@ -1183,7 +1179,6 @@ pub struct PersistedCostColumns {
     pub long_context: Option<u8>,
 }
 
-/// Admin catalog entry aligned with `price-catalog.mjs:makeEntry`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PriceCatalogEntry {
     pub platform: PricingPlatform,
@@ -1201,7 +1196,6 @@ pub struct PriceCatalogEntry {
     pub diff: bool,
 }
 
-/// Parsed model row from `models.dev` snapshot (`price-catalog.mjs:parseModelsDev`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelsDevModelRow {
     pub name: Option<String>,
@@ -1209,7 +1203,6 @@ pub struct ModelsDevModelRow {
     pub price: Option<ModelPriceSpec>,
 }
 
-/// Parsed `settings['price_catalog_modelsdev']` or raw `models.dev/api.json` payload.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedModelsDevSnapshot {
     pub fetched_at: Option<String>,
@@ -1224,8 +1217,6 @@ impl ParsedModelsDevSnapshot {
     }
 }
 
-/// Hot-swappable DB snapshot of `settings['model_price_overrides']` and
-/// `settings['price_catalog_modelsdev']`.
 #[derive(Clone, Debug, Default)]
 pub struct PriceCatalogSnapshot {
     pub overrides_raw: BTreeMap<String, serde_json::Value>,
@@ -1244,7 +1235,6 @@ struct StoredOverride {
 struct CompiledCatalog {
     raw: Arc<PriceCatalogSnapshot>,
     models_dev: ParsedModelsDevSnapshot,
-    /// Pre-validated overrides per resolved target `PricingPlatform`.
     overrides_by_target: [BTreeMap<String, StoredOverride>; 3],
 }
 
@@ -1305,10 +1295,6 @@ impl CompiledCatalog {
             || has_builtin_model(platform, id)
     }
 }
-
-// ============================================================================
-// Builtin 3-Platform Rate Tables (Anthropic 28 + OpenAI 59 + Google 20)
-// ============================================================================
 
 #[derive(Clone, Copy, Default)]
 struct OpenAiExtra {
@@ -1419,8 +1405,6 @@ fn openai_from(
     base
 }
 
-// https://developers.openai.com/api/docs/pricing.md (2026-12-26)
-// Fast doubles each context band. Only models in the Flex table get the half-rate band.
 fn openai_gpt6(input: f64, output: f64, cache_read: f64, flex: bool) -> ModelPriceSpec {
     openai_from(
         input,
@@ -2026,7 +2010,6 @@ fn openai_builtin_map() -> &'static BTreeMap<&'static str, ModelPriceSpec> {
 fn google_builtin_map() -> &'static BTreeMap<&'static str, ModelPriceSpec> {
     static MAP: OnceLock<BTreeMap<&'static str, ModelPriceSpec>> = OnceLock::new();
     MAP.get_or_init(|| {
-        // Google Standard, 2026-12-19. No published cache rate for these image models.
         let banana = |input, output, image_output| ModelPriceSpec {
             image: Some(ImageRateBand {
                 input,
@@ -2092,9 +2075,6 @@ fn is_ultrafast_model(id: &str) -> bool {
     )
 }
 
-/// Resolve the builtin price spec for `(platform, id)` at `at_ms`, synthesizing the `ultrafast`
-/// mode band (`3×` promotional rate on `gpt-6.2-*` before `ULTRAFAST_PROMOTION_END_MS`, `6×` otherwise)
-/// matching `builtin-rates.mjs:425-434`.
 pub fn builtin_rate(platform: PricingPlatform, id: &str, at_ms: i64) -> Option<ModelPriceSpec> {
     let mut price = builtin_map_for(platform).get(id)?.clone();
     if platform == PricingPlatform::OpenAi && is_ultrafast_model(id) {
@@ -2134,7 +2114,6 @@ pub fn builtin_rate(platform: PricingPlatform, id: &str, at_ms: i64) -> Option<M
     Some(price)
 }
 
-/// Detect model platform matching `price-catalog.mjs:platformOfModel`.
 pub fn platform_of_model(raw: &str) -> Option<PricingPlatform> {
     let (id, _) = strip_model_decorations(raw);
     if id.is_empty() {
@@ -2184,7 +2163,6 @@ pub fn platform_of_model(raw: &str) -> Option<PricingPlatform> {
     None
 }
 
-/// Build ordered canonical ID candidates matching `price-catalog.mjs:catalogIdCandidates`.
 pub fn catalog_id_candidates(raw: &str, platform: Option<PricingPlatform>) -> Vec<String> {
     let (id, _) = strip_model_decorations(raw);
     if id.is_empty() {
@@ -2215,10 +2193,6 @@ pub fn catalog_id_candidates(raw: &str, platform: Option<PricingPlatform>) -> Ve
     }
     out
 }
-
-// ============================================================================
-// Validation, FillLeaf, FillPrice, Models.dev & Override Parsing
-// ============================================================================
 
 #[inline]
 fn is_rate(v: Option<&Value>) -> Option<f64> {
@@ -2288,8 +2262,6 @@ fn parse_cache_ttl_value(v: Option<&Value>) -> Option<CacheTtl> {
     }
 }
 
-/// Extract per-model `advisor_message` usage from `usage.iterations` or persisted `usage.advisor_usage`
-/// (`pricing.mjs:70-130`).
 pub fn advisor_usage_from_iterations_json(usage: &Value) -> Vec<AdvisorIterationUsage> {
     let Some(obj) = usage
         .get("usage")
@@ -2543,7 +2515,6 @@ fn fill_price_map(obj: &Map<String, Value>, platform: Option<PricingPlatform>) -
     }
 }
 
-/// Validate and normalize a raw JSON price specification (`price-catalog.mjs:validatePrice`).
 pub fn validate_price_json(
     price: &Value,
     platform: Option<PricingPlatform>,
@@ -2751,8 +2722,6 @@ fn parse_models_dev_cost(cost: &Value, platform: PricingPlatform) -> Option<Mode
     validate_price_json(&Value::Object(raw), Some(platform)).ok()
 }
 
-/// Parse either a persisted `settings['price_catalog_modelsdev']` snapshot OR a raw
-/// `https://models.dev/api.json` payload (`price-catalog.mjs:parseModelsDev`).
 pub fn parse_models_dev_json(json: &Value) -> ParsedModelsDevSnapshot {
     let mut out = ParsedModelsDevSnapshot::default();
     let Some(root) = json.as_object() else {
@@ -2774,8 +2743,6 @@ pub fn parse_models_dev_json(json: &Value) -> ParsedModelsDevSnapshot {
         let Some(plat_obj) = root.get(plat.as_str()).and_then(Value::as_object) else {
             continue;
         };
-        // Raw `models.dev/api.json` nests models under `plat_obj["models"]`, whereas
-        // persisted `settings['price_catalog_modelsdev']` stores `{ "<id>": { name, context, price } }`.
         let is_raw_api_shape = plat_obj.get("models").is_some_and(Value::is_object)
             && !plat_obj
                 .get("models")
@@ -2851,8 +2818,7 @@ fn fill_gaps(
         if price.image.is_none() && b.image.is_some() {
             price.image = b.image;
         }
-        // Do not backfill builtin.tiers onto models.dev or admin overrides:
-        // omitting tiers in those layers represents flat pricing (`price-catalog.mjs:470-471`).
+        // Never backfill `builtin.tiers` onto models.dev or overrides: omitted tiers mean flat pricing.
     }
     for m in MODE_NAMES {
         if price.modes.contains_key(m) {
@@ -2896,8 +2862,6 @@ fn prices_differ(a: Option<&ModelPriceSpec>, b: Option<&ModelPriceSpec>) -> bool
     false
 }
 
-/// Request/response `service_tier` -> canonical OpenAI tier (`pricing.mjs:normalizeOpenaiServiceTier`).
-/// Unknown tiers return `None` (unpriced).
 pub fn normalize_openai_service_tier(raw: Option<&str>) -> Option<&'static str> {
     let t = raw.unwrap_or("").trim().to_ascii_lowercase();
     match t.as_str() {
@@ -2909,9 +2873,6 @@ pub fn normalize_openai_service_tier(raw: Option<&str>) -> Option<&'static str> 
     }
 }
 
-/// Channel-specific billing multiplier (`pricing.mjs:channelBillingMultiplier`).
-/// Gemini OAuth (`via == "craggemini" || via == "gemini-images" || auth_method == "oauth"`)
-/// bills `gemini-4-carbon` at `3×`.
 pub fn channel_billing_multiplier(pricing_key: &str, channel: &PricingChannelContext) -> f64 {
     let via = channel.via.as_deref().unwrap_or("").trim();
     let auth = channel.auth_method.as_deref().unwrap_or("").trim();
@@ -3056,7 +3017,6 @@ fn snapshot_from_settings_json(
     }
 }
 
-/// Thread-safe three-layer price catalog (`override > models.dev > builtin`).
 pub struct PriceCatalog {
     compiled: ArcSwap<CompiledCatalog>,
     refresh_seq: AtomicU64,
@@ -3082,8 +3042,7 @@ impl PriceCatalog {
         }
     }
 
-    /// Serialize panel and models.dev read-modify-write operations across the PG await.
-    /// Readers still use the last committed catalog without waiting for the writer.
+    /// Serialize PG settings read-modify-write; readers stay lock-free on the last committed catalog.
     pub async fn lock_settings_writer(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.settings_writer.lock().await
     }
@@ -3099,13 +3058,11 @@ impl PriceCatalog {
         Arc::clone(&self.compiled.load().raw)
     }
 
-    /// Reserve a monotonic refresh sequence token before an async DB read so an older
-    /// overlapping refresh cannot clobber a newer `PriceCatalog` snapshot.
+    /// Monotonic token so an older overlapping DB refresh cannot clobber a newer catalog snapshot.
     pub fn begin_refresh(&self) -> u64 {
         self.refresh_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Commit settings JSON read for `seq` if no newer refresh or manual update superseded it.
     pub fn commit_settings_json(
         &self,
         seq: u64,
@@ -3144,7 +3101,6 @@ impl PriceCatalog {
             .models_dev
             .get(platform, id)
             .and_then(|r| r.price.as_ref());
-        // Ordinary keys retain the original Google text price layers.
         let builtin = builtin_rate(platform, id, at_ms)
             .filter(|p| platform != PricingPlatform::Google || p.image.is_none());
 
@@ -3179,8 +3135,6 @@ impl PriceCatalog {
         ))
     }
 
-    /// Resolve effective three-layer model price together with per-mode source attribution
-    /// (`"override" | "models.dev" | "builtin"`).
     pub fn resolve_price_with_mode_sources(
         &self,
         raw_model: &str,
@@ -3197,8 +3151,7 @@ impl PriceCatalog {
             None => &PricingPlatform::ALL,
         };
 
-        // Settle canonical ID before layering so `provider/*` does not bind to a dated alias and
-        // lose canonical builtin modes/tiers, while an exact override on any candidate wins first.
+        // Settle canonical ID before layering so `provider/*` does not bind to a dated alias and drop builtin modes/tiers.
         for &p in plats {
             let picked = candidates
                 .iter()
@@ -3216,14 +3169,11 @@ impl PriceCatalog {
         None
     }
 
-    /// Resolve the effective three-layer model price (`override > models.dev > builtin`)
-    /// with gap-filling from builtin `per_call`, `image`, `tiers`, and `modes`.
     pub fn resolve_price(&self, raw_model: &str, at_ms: i64) -> Option<ResolvedModelPrice> {
         self.resolve_price_with_mode_sources(raw_model, at_ms)
             .map(|(resolved, _)| resolved)
     }
 
-    /// List all catalog entries sorted by `(platform.as_str(), id)` (`price-catalog.mjs:listPriceCatalog`).
     pub fn list_catalog(&self, at_ms: i64) -> Vec<PriceCatalogEntry> {
         let compiled = self.compiled.load();
         let mut seen: BTreeSet<(PricingPlatform, String)> = BTreeSet::new();
@@ -3299,8 +3249,6 @@ impl PriceCatalog {
         entries
     }
 
-    /// Compute image generation usage cost (`pricing.mjs:imageCostFromUsage`).
-    /// Fail-closed: inconsistent or incomplete splits stay unpriced (`known: false`).
     pub fn image_cost_from_usage(&self, image: &ImageUsageInput, at_ms: i64) -> ImageCostResult {
         let unknown = ImageCostResult {
             known: false,
@@ -3375,6 +3323,14 @@ impl PriceCatalog {
             };
         };
 
+        let openai_write = input
+            .openai_write
+            .filter(|_| resolved.platform == PricingPlatform::OpenAi);
+        let (cache_5m, cache_1h) = if openai_write.is_some() {
+            (0, 0)
+        } else {
+            (cache_5m, cache_1h)
+        };
         let req_speed = billed_speed_str(input.speed.as_deref());
         let (mode, service_tier): (&'static str, Option<String>) =
             if resolved.platform == PricingPlatform::OpenAi {
@@ -3416,6 +3372,11 @@ impl PriceCatalog {
             .input_tokens
             .saturating_add(input.cache_read_tokens)
             .saturating_add(cache_5m)
+            .saturating_add(if openai_write.is_some() {
+                input.cache_creation_tokens
+            } else {
+                0
+            })
             .saturating_add(cache_1h);
 
         let selected = select_band(&resolved.price, mode, prompt_tokens);
@@ -3466,7 +3427,15 @@ impl PriceCatalog {
         let cache_read_cost = usd(input.cache_read_tokens, rates.cache_read);
         let cache_5m_cost = usd(cache_5m, rates.cache_5m);
         let cache_1h_cost = usd(cache_1h, rates.cache_1h);
-        let cache_creation_cost = cache_5m_cost + cache_1h_cost;
+        let cache_creation_cost = if let Some(w) = openai_write {
+            let (short, long, unsplit) = w.split(input.cache_creation_tokens);
+            // Only the unclassified remainder uses the catalog's legacy single write price.
+            usd(short, rates.input * 1.25)
+                + usd(long, rates.input * 2.5)
+                + usd(unsplit, rates.cache_5m)
+        } else {
+            cache_5m_cost + cache_1h_cost
+        };
         let web_search_rate = resolved
             .price
             .per_call
@@ -3509,7 +3478,6 @@ impl PriceCatalog {
         }
     }
 
-    /// Compute full USD cost breakdown across Anthropic / OpenAI / Gemini + `web_search` / `advisor` / `image`.
     pub fn calculate_cost(
         &self,
         model: &str,
@@ -3523,7 +3491,6 @@ impl PriceCatalog {
             1.0
         };
 
-        // Dedicated Images endpoint row (`image.only == true`, `pricing.mjs:556-573`):
         if let Some(ref img_in) = input.image {
             if img_in.only {
                 let img = self.image_cost_from_usage(img_in, at_ms);
@@ -3583,7 +3550,6 @@ impl PriceCatalog {
             ..Default::default()
         };
 
-        // Advisor per-model iterations (`pricing.mjs:395-469`):
         if !input.advisor_usage.is_empty() {
             let grouped = group_advisor_usage(&input.advisor_usage);
             let mut adv_known = true;
@@ -3619,7 +3585,6 @@ impl PriceCatalog {
             base.total_cost = round8(base.total_cost + adv_cost);
         }
 
-        // Mixed Responses image generation tool usage (`image.only == false`, `pricing.mjs:574-591`):
         if let Some(ref img_in) = input.image {
             let img = self.image_cost_from_usage(img_in, at_ms);
             if !base.known || !img.known {
@@ -3636,7 +3601,6 @@ impl PriceCatalog {
         base
     }
 
-    /// Compute nullable DB persistence columns matching `pricing.mjs:costColumnsFromUsage`.
     pub fn cost_columns_from_usage(
         &self,
         model: &str,
@@ -3735,6 +3699,7 @@ mod tests {
             text_input_tokens: Some(100),
             image_input_tokens: Some(200),
             cached_input_tokens: Some(0),
+            cached_split: None,
             output_text_tokens: Some(0),
             output_image_tokens: Some(1000),
         }
@@ -3772,7 +3737,6 @@ mod tests {
         }
         assert!(cat.resolve_price("gemini-3.1-flash-image", 0).is_none());
 
-        // Family & dated aliases + vendor/bracket/ag-/variant/preview decorations
         assert_eq!(cat.resolve_price("fable", 0).unwrap().id, "claude-fable-5");
         assert_eq!(
             cat.resolve_price("mythos", 0).unwrap().id,
@@ -3837,7 +3801,6 @@ mod tests {
         assert_eq!(b.version.as_deref(), Some(BUILTIN_PRICE_VERSION));
         close(b.price.cache_read, 0.1);
 
-        // Layer 2: models.dev (both raw API shape and persisted DB snapshot shape)
         let md_raw_api = json!({
             "fetched_at": "2026-12-07T00:00:00.000Z",
             "anthropic": {
@@ -3881,7 +3844,6 @@ mod tests {
             Some("2026-12-07T00:00:00.000Z")
         );
         close(from_dev.price.cache_read, 9.0);
-        // Missing 5m/1h filled as 1.25× / 2× input on Anthropic; per_call filled from builtin
         close(from_dev.price.cache_5m, 2.5);
         close(from_dev.price.cache_1h, 4.0);
         assert_eq!(
@@ -3892,7 +3854,6 @@ mod tests {
             })
         );
 
-        // Gap-filling: models.dev Opus 5.5 without `fast` mode inherits builtin `fast`
         let (opus_dev, opus_modes) = cat
             .resolve_price_with_mode_sources("claude-opus-5-5", 0)
             .unwrap();
@@ -3901,14 +3862,12 @@ mod tests {
         close(opus_dev.price.modes["fast"].input, 8.0);
         close(opus_dev.price.modes["fast"].output, 40.0);
 
-        // Context tier parsed from models.dev `tier: { type: "context", size: 100000 }`
         let haiku_dev = cat.resolve_price("claude-haiku-5-5", 0).unwrap();
         assert_eq!(haiku_dev.price.tiers.len(), 1);
         assert_eq!(haiku_dev.price.tiers[0].above, 100_000);
         close(haiku_dev.price.tiers[0].cache_5m, 0.625);
         close(haiku_dev.price.tiers[0].cache_1h, 1.0);
 
-        // Layer 1 override precedence: `anthropic/<id>` > `anthropic/*` > `*/<id>` > `models.dev` > `builtin`
         let full = |cr: f64| {
             json!({
                 "input": 9.0,
@@ -3933,7 +3892,6 @@ mod tests {
             Some(&md_raw_api),
         );
         close(cat.resolve_price(id, 0).unwrap().price.cache_read, 2.0);
-        // `anthropic/*` on dated `claude-opus-5-5-20261001` resolves canonical `claude-opus-5-5` & keeps builtin `fast`!
         let (dated_opus, dated_modes) = cat
             .resolve_price_with_mode_sources("claude-opus-5-5-20261001", 0)
             .unwrap();
@@ -3948,19 +3906,16 @@ mod tests {
                 "anthropic/*": full(2.0),
                 "anthropic/claude-sonnet-5-5": full(1.0),
                 "anthropic/claude-haiku-4-5": full(4.5),
-                // Partial invalid override is ignored (falls back cleanly)
                 "openai/gpt-5.5": { "output": 1.0, "cache_read": 0.0 }
             })),
             Some(&md_raw_api),
         );
         close(cat.resolve_price(id, 0).unwrap().price.cache_read, 1.0);
-        // Canonical override `anthropic/claude-haiku-4-5` wins over dated `models.dev` snapshot!
         let dated_haiku = cat.resolve_price("claude-haiku-4-5-20251001", 0).unwrap();
         assert_eq!(dated_haiku.source, "override");
         close(dated_haiku.price.input, 9.0);
         assert_eq!(cat.resolve_price("gpt-5.5", 0).unwrap().source, "builtin");
 
-        // Persisted DB `settings['price_catalog_modelsdev']` shape (`{ platform: { id: { price } } }`)
         let persisted_md = json!({
             "fetched_at": "2026-12-07T02:00:00.000Z",
             "status": "ok",
@@ -3993,7 +3948,6 @@ mod tests {
 
     #[test]
     fn gpt6_modes_fill_catalog_gaps_across_the_272k_boundary() {
-        // Standard USD at 272000 and 272001 prompt tokens, including 100k cache reads.
         for (model, short, long, flex) in [
             ("gpt-6.3-astra", 1.456, 2.892016, false),
             ("gpt-6-sol", 0.374, 0.743004, true),
@@ -4046,7 +4000,6 @@ mod tests {
         let during_promo = ULTRAFAST_PROMOTION_END_MS - 1;
         let after_promo = ULTRAFAST_PROMOTION_END_MS;
 
-        // Ultrafast 3× promo vs 6× post-promo on `gpt-6.2-sol`, always 6× on `gpt-6.1-sol`, unpriced on `gpt-6-luna`
         let uf_in = UnifiedPricingInput {
             input_tokens: 100_000,
             output_tokens: 100_000,
@@ -4070,7 +4023,6 @@ mod tests {
                 .known
         );
 
-        // Ultrafast >272K long-context selection (prompt = uncached + cached)
         let uf_at_272k = UnifiedPricingInput::from_wire_usage_json(&json!({
             "input_tokens": 272_000,
             "output_tokens": 100_000,
@@ -4093,9 +4045,6 @@ mod tests {
         close(long_uf.cache_read_cost, 0.06);
         close(long_uf.output_cost, 4.5);
 
-        // `service_tier: "priority"` maps `service_tier="fast"`, `mode="priority"`;
-        // `gpt-5.5` above 272K on `priority` is unpriced; `gpt-5.6-cyber` above 272K is unpriced;
-        // `gpt-6.2-sol` on `flex` has no published band -> unpriced!
         let prio_100k = UnifiedPricingInput {
             input_tokens: 100_000,
             output_tokens: 100_000,
@@ -4153,7 +4102,6 @@ mod tests {
             .known
         );
 
-        // GPT-5.6-sol fast long context keeps 1.25× cache write on long-fast input
         let g56_long_fast = UnifiedPricingInput::from_wire_usage_json(&json!({
             "input_tokens": 400_000,
             "output_tokens": 0,
@@ -4165,6 +4113,44 @@ mod tests {
         close(c56.input_cost, 4.0);
         close(c56.cache_read_cost, 0.2);
         close(c56.cache_creation_cost, 2.5);
+    }
+
+    #[test]
+    fn openai_write_ttls_are_disjoint_and_use_the_inclusive_context_band() {
+        let cat = PriceCatalog::new();
+        for n in [271999, 272000, 272001] {
+            for (tier, boost) in [("default", 1.), ("priority", 2.)] {
+                let mut u = json!({"input_tokens":n,"output_tokens":100,"service_tier":tier,
+                    "input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,
+                    "cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}});
+                for detailed in [true, false] {
+                    let usage = UnifiedPricingInput::from_wire_usage_json(&u);
+                    let c = cat.calculate_cost("gpt-6.3-astra", &usage, 1.5, 0);
+                    assert!(c.known);
+                    assert_eq!(c.long_context, n > 272000);
+                    let (p, out, r) = if n > 272000 {
+                        (16., 60., 0.8)
+                    } else {
+                        (8., 40., 0.4)
+                    };
+                    let write = if detailed { 13750. } else { 8750. };
+                    close(c.cache_creation_cost, write * p * boost / 1e6);
+                    close(
+                        c.actual_cost,
+                        ((n as f64 - 11000. + write) * p + out * 100. + r * 4000.) * boost * 1.5
+                            / 1e6,
+                    );
+                    assert_eq!(
+                        (c.cache_creation_5m_tokens, c.cache_creation_1h_tokens),
+                        (0, 0)
+                    );
+                    u["input_tokens_details"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("cache_write_tokens_details");
+                }
+            }
+        }
     }
 
     #[test]
@@ -4204,7 +4190,6 @@ mod tests {
         close(carbon_oauth.total_cost, 84.6);
         close(carbon_oauth.actual_cost, round8(84.6 * 1.5));
 
-        // Non-carbon Gemini stays 1× on OAuth; `gemini-3-pro` >200K activates long tier
         let long_g3 = cat.calculate_cost(
             "gemini-3-pro",
             &UnifiedPricingInput {
@@ -4223,7 +4208,6 @@ mod tests {
         close(long_g3.input_cost, 1.2);
         close(long_g3.cache_creation_cost, 0.4);
 
-        // Gemini 4 Neon/Argon/Hydrogen are flat-priced (no >200K tiers) and stay 1× on OAuth
         let flat_neon = cat.calculate_cost(
             "gemini-4-neon",
             &UnifiedPricingInput {
@@ -4247,7 +4231,6 @@ mod tests {
     fn pricing_web_search_advisor_and_image_surcharges_and_fail_closed() {
         let cat = PriceCatalog::new();
 
-        // 1. Anthropic web_search ($0.01/call) + advisor_message per-model iterations
         let wire_adv = json!({
             "input_tokens": 1000,
             "output_tokens": 200,
@@ -4294,7 +4277,6 @@ mod tests {
         close(with_adv.total_cost, round8(plain_sonnet + expected_adv));
         close(with_adv.actual_cost, round8(with_adv.total_cost * 2.0));
 
-        // Advisor fail-closed on unknown/missing advisor model
         let bad_adv = UnifiedPricingInput::from_wire_usage_json(&json!({
             "input_tokens": 1000,
             "output_tokens": 200,
@@ -4310,14 +4292,12 @@ mod tests {
         assert_eq!(bad_cols.total_cost, None);
         assert_eq!(bad_cols.pricing_model, UNPRICED_MODEL);
 
-        // 2. Image pricing: mixed Responses row, dedicated `only: true` row, cached split, and fail-closed
         let img = sample_image_usage();
         let img_res = cat.image_cost_from_usage(&img, 0);
         assert!(img_res.known);
         assert_eq!(img_res.pricing_key.as_deref(), Some("gpt-image-2.6-flare"));
         close(img_res.image_cost.unwrap(), 0.0321);
 
-        // Mixed Responses row (`gpt-6-luna` + `gpt-image-2.5-flare`)
         let mixed_in = UnifiedPricingInput {
             input_tokens: 1000,
             output_tokens: 100,
@@ -4335,7 +4315,6 @@ mod tests {
             round8(usd(1000, 0.1) + usd(100, 0.5) + 0.0321),
         );
 
-        // Ambiguous mixed text+image partial cache -> fail-closed across whole row!
         let mut ambiguous_img = sample_image_usage();
         ambiguous_img.cached_input_tokens = Some(50);
         assert!(!cat.image_cost_from_usage(&ambiguous_img, 0).known);
@@ -4352,7 +4331,6 @@ mod tests {
         assert_eq!(bad_mixed_cols.pricing_model, UNPRICED_MODEL);
         assert_eq!(bad_mixed_cols.total_cost, None);
 
-        // Unambiguous all-cached mixed input (`cached == input`) succeeds
         let mut all_cached_img = sample_image_usage();
         all_cached_img.cached_input_tokens = Some(300);
         close(
@@ -4362,7 +4340,6 @@ mod tests {
             (100.0 * 1.25 + 200.0 * 2.0 + 1000.0 * 30.0) / 1e6,
         );
 
-        // Dedicated Images endpoint (`only: true`)
         let mut only_img = sample_image_usage();
         only_img.only = true;
         only_img.model = Some("gpt-image-2.5-sunburst".to_owned());
@@ -4469,7 +4446,6 @@ mod tests {
             "quota_requests": 3,
             "quota_requests_used": 2,
         }));
-        // Even on $0.00 / unpriced requests, hitting `quota_requests` must force a synchronous flush.
         assert!(should_force_sync_flush(&rec, 0.0, 1_700_000_000_000));
     }
 
@@ -4559,7 +4535,6 @@ mod tests {
     fn pricing_fill_gaps_never_backfills_builtin_tiers_onto_models_dev_or_override() {
         let cat = PriceCatalog::new();
 
-        // 1. models.dev flat entry for a model that has builtin tiers (`gemini-3-pro` >200K)
         let md_flat = json!({
             "fetched_at": "2026-12-17T00:00:00.000Z",
             "status": "ok",
@@ -4596,8 +4571,6 @@ mod tests {
         close(md_cost.input_cost, round8(usd(300_000, 2.5)));
         close(md_cost.output_cost, round8(usd(100_000, 12.5)));
 
-        // 2. Admin flat override on `claude-haiku-5-5` (builtin has >100K tier + web_search per_call)
-        // must stay flat (no tiers backfilled) while STILL inheriting `per_call`.
         cat.update_from_settings_json(
             Some(&json!({
                 "anthropic/claude-haiku-5-5": {
@@ -4653,7 +4626,6 @@ mod tests {
         assert_eq!(std_cost.service_tier.as_deref(), Some("standard"));
         close(std_cost.total_cost, round8(0.81));
 
-        // `-fast` suffix with omitted service_tier bills at OpenAI priority (2.5x on gpt-5.5).
         for alias in ["gpt-5.5-fast", "openai/gpt-5.5-fast"] {
             let fast_cost = cat.calculate_cost(alias, &usage, 1.0, 0);
             assert!(fast_cost.known, "{alias} must be known");
@@ -4666,7 +4638,6 @@ mod tests {
             close(fast_cost.total_cost, round8(2.025));
         }
 
-        // Explicit service_tier (e.g. flex) is still respected when provided directly.
         let flex_usage = UnifiedPricingInput {
             service_tier: Some("flex".to_owned()),
             ..usage

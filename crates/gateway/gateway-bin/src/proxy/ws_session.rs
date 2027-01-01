@@ -1,8 +1,8 @@
 use super::large_body::{self, LargeBody};
 use super::ws_codec::{
-    RESPONSES_WS_QUEUE_LIMIT, RESPONSES_WS_REPLAY_MAX_BYTES, RESPONSES_WS_REPLAY_MAX_ITEMS,
-    WS_UPGRADE_SCOPED_SESSION_HEADERS, WsConnectionReplay, WsTurnKind, WsTurnObserver,
-    codex_upstream_transport_is_http, decode_ws_response_create_frame,
+    CodexWindow, RESPONSES_WS_QUEUE_LIMIT, RESPONSES_WS_REPLAY_MAX_BYTES,
+    RESPONSES_WS_REPLAY_MAX_ITEMS, WS_UPGRADE_SCOPED_SESSION_HEADERS, WsConnectionReplay,
+    WsTurnKind, WsTurnObserver, codex_upstream_transport_is_http, decode_ws_response_create_frame,
     interrupt_target_response_id, is_responses_websocket_enabled, peek_ws_control_frame_kind,
     response_interrupt_accepted_frame, ws_error_frame, ws_error_frame_value,
     ws_extract_request_defaults, ws_frame_body_session_fields, ws_frame_body_session_id,
@@ -33,6 +33,7 @@ use gateway_upstream::{
 };
 use serde_json::json;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::tungstenite::{Message as WsMessage, Utf8Bytes, protocol::CloseFrame};
 use tracing::warn;
@@ -116,7 +117,7 @@ pub(super) fn resolve_ws_turn_replay(
         let used_prev_store_fallback = if metadata.siwc || kind == WsTurnKind::LocalCompaction {
             replay.restore_live_parent(&id, &metadata, body_map, kind)?
         } else {
-            true
+            !(implicit.is_some() && replay.is_codex_replacement(body_map))
         };
         if (implicit.is_some() || metadata.siwc) && used_prev_store_fallback {
             body_map.insert("previous_response_id".into(), json!(id));
@@ -156,13 +157,13 @@ pub(super) fn remember_ws_turn_replay(
     request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
     ws_chain_session_id: Option<String>,
     is_warmup: bool,
+    window: Option<CodexWindow>,
     metadata: ResponseMetadata,
 ) {
-    // A turn admitted via `PreviousResponseStore` fallback keeps its raw delta `input` and
-    // omits prior defaults (`tools`, etc.) in `body_map` because `execute_unified` expands them
-    // in Flat IR. Recording that unexpanded delta into `WsConnectionReplay` would cause Turn 3
-    // to hit the truncated connection snapshot, strip `previous_response_id`, and silently drop
-    // Turn 1 history/defaults. Advance the implicit chain using only the global reference.
+    // Commit the window only when its response is recorded, never on a failed request.
+    replay.last_codex_window = if is_warmup { None } else { window };
+    // Never record an unexpanded PreviousResponseStore fallback delta into local replay:
+    // Turn 3 would hit the truncated local snapshot and silently drop Turn 1 history/defaults.
     if used_prev_store_fallback {
         replay.remember_global(
             id.into(),
@@ -238,8 +239,7 @@ async fn handle_ws_incoming_message(
         }
         Some(Ok(WsMessage::Pong(_))) => WsIngressAction::Continue,
         Some(Ok(WsMessage::Close(_))) => {
-            // Tungstenite queued the reply while reading Close. Dropping the
-            // socket here without driving the sink makes peers observe 1006.
+            // Flush queued Close reply before dropping the socket so peers do not observe 1006.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), socket.flush()).await;
             WsIngressAction::Closed
         }
@@ -555,7 +555,7 @@ pub(super) async fn handle_responses_websocket(
                 raw_token,
                 rate_limiter,
                 max_body_bytes,
-                inflight,
+                Arc::new(inflight),
             )
             .await;
         },
@@ -574,7 +574,7 @@ async fn run_responses_ws_session(
     raw_token: String,
     rate_limiter: Option<GatewayRateLimiter>,
     max_body_bytes: usize,
-    inflight: InflightGuard,
+    inflight: Arc<InflightGuard>,
 ) {
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
@@ -808,6 +808,7 @@ async fn run_responses_ws_session(
             }
         }
 
+        let turn_window = CodexWindow::from_frame(&body_map);
         let turn_session_fields = ws_frame_body_session_fields(&body_map);
         let turn_request_defaults = ws_extract_request_defaults(&body_map);
         let vendor = gateway_upstream::request_vendor(
@@ -864,9 +865,6 @@ async fn run_responses_ws_session(
         let turn_input_snapshot = body_map.remove("input").unwrap_or_else(|| json!([]));
         drop(body_map);
 
-        // Handle `"generate": false` warmup frame (`store !== true`): synthesize bare JSON warmup
-        // events and store warmup directives/items in both `PreviousResponseStore` and connection
-        // `WsConnectionReplay` for Turn 2 continuation.
         if is_warmup {
             let mut parsed = match OpenAiResponsesWireParser.parse(&normalized_bytes, &turn_headers)
             {
@@ -946,6 +944,7 @@ async fn run_responses_ws_session(
                 turn_request_defaults,
                 ws_chain_session_id,
                 true,
+                turn_window,
                 metadata,
             );
             let mut send_failed = false;
@@ -1042,7 +1041,7 @@ async fn run_responses_ws_session(
             ingress,
             None,
             None,
-            Some(std::sync::Arc::new(large.clone())),
+            Some(std::sync::Arc::new((Arc::clone(&inflight), large.clone()))),
             None,
             metadata,
         ));
@@ -1146,8 +1145,6 @@ async fn run_responses_ws_session(
                                             && let Some(tok) = stream_resp.cancel_token.as_ref()
                                         {
                                             tok.cancel();
-                                            // Keep reading upstream terminal frame (with real usage)
-                                            // until the pump finishes or our safety ceiling expires.
                                             cancel_deadline = Some(
                                                 tokio::time::Instant::now()
                                                     + std::time::Duration::from_millis(
@@ -1260,6 +1257,7 @@ async fn run_responses_ws_session(
                             turn_request_defaults,
                             ws_chain_session_id,
                             false,
+                            turn_window,
                             stream_resp.response_metadata,
                         );
                         if interrupted_siwc {

@@ -408,14 +408,12 @@ fn responses_video_callbacks_survive_json_sse_and_websocket_once_in_order() {
                 let read_done = if mode == "compact" {
                     read.clone()
                 } else {
-                    // The terminal envelope supplies the missing call_id and read options.
                     json!({"type":"video_read_call","status":"completed"})
                 };
                 frames.extend([
                     json!({"type":"response.output_item.added","output_index":0,"item":metadata}),
                     json!({"type":"response.output_item.added","output_index":1,
                         "item":{"type":"video_read_call","id":"vr_1","status":"in_progress"}}),
-                    // A later message can arrive before either video callback completes.
                     json!({"type":"response.output_item.done","output_index":2,"item":message}),
                     json!({"type":"response.output_item.done","item_id":"vr_1","item":read_done}),
                     json!({"type":"response.output_item.done","output_index":0,
@@ -880,7 +878,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
         },
     ];
 
-    // User -> Assistant (sealed reasoning + text + tool_call) -> User (tool_result with image!) -> MidTurn -> User
     req.items = vec![
         FlatItem::user_text(0, "Take screenshot and check status"),
         FlatItem {
@@ -935,6 +932,7 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 }],
                 is_error: false,
                 loaded_tools: Vec::new(),
@@ -948,7 +946,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
         FlatItem::user_text(2, "What is on the screen?"),
     ];
 
-    // Caller set sampling & token limits that Codex OAuth MUST hard-omit (C2)
     req.params.temperature = Some(0.7);
     req.params.max_tokens = Some(16384);
     req.params.effort = Some(CompactString::const_new("xhigh"));
@@ -962,7 +959,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
     req.passthrough.previous_response_id = Some("resp_prev_1".to_owned());
     req.after_parse();
 
-    // Mark `screenshot` schema as unsatisfiable in `UnfitFeatureCache` -> must downgrade to `strict: false`
     let cache = Arc::new(UnfitFeatureCache::default());
     mark_unsatisfiable_tool_schema(
         &cache,
@@ -1009,7 +1005,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-7");
     let outbound = builder.fill(&draft, &ctx).unwrap();
 
-    // 1) Fast alias mapped to base model + `service_tier: "priority"`, stream=true, store=false
     assert_eq!(outbound.payload.model, "openai/gpt-5.4");
     assert_eq!(outbound.payload.service_tier.as_deref(), Some("priority"));
     assert!(outbound.payload.stream);
@@ -1022,14 +1017,11 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
     assert_eq!(outbound.payload.tool_choice, Some(json!("required")));
     assert_eq!(outbound.payload.tools[0]["strict"], json!(false));
 
-    // 2) Serialized JSON strictly omits temperature & max_*tokens
     let serialized = serde_json::to_string(&outbound.payload).unwrap();
     assert!(!serialized.contains("temperature"));
     assert!(!serialized.contains("max_tokens"));
     assert!(!serialized.contains("max_output_tokens"));
 
-    // 3) `input` is a flat array preserving reasoning encrypted_content, function_call,
-    //    mid-turn developer item, function_call_output, and promoted image in following user message!
     assert_eq!(outbound.payload.input[0]["role"], "user");
     assert_eq!(outbound.payload.input[1]["type"], "reasoning");
     assert_eq!(
@@ -1049,7 +1041,6 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
         "What is on the screen?"
     );
 
-    // 4) `kin-codex-kernel` UDS envelope contract verified
     assert_eq!(
         outbound.endpoint_path.as_str(),
         "/internal/v1/codex/responses"
@@ -1110,9 +1101,6 @@ fn native_responses_preserves_persistent_effort_in_codex_kernel_envelope() {
 
 #[test]
 fn converted_dialects_still_omit_reasoning_when_thinking_is_disabled() {
-    // Only the native Responses dialect carries the persistent tier. A converted request
-    // whose thinking is disabled must keep omitting `reasoning` even when a stray
-    // `reasoning.effort: "disabled"` rides along in the passthrough extras.
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-8");
     for proto in [
         WireProtocol::Anthropic,
@@ -1212,7 +1200,6 @@ fn responses_generated_artifacts_survive_stream_and_aggregate() {
                 .count(),
             1
         );
-        // Cross-protocol safety: OpenAI Responses annotations must not leak into Anthropic wire output.
         use gateway_proto::wire::ClientStreamEncoder;
         use gateway_proto::wire::anthropic::{AnthropicResponseRenderer, AnthropicStreamEncoder};
         let mut ant_enc = AnthropicStreamEncoder::new();
@@ -1333,12 +1320,10 @@ fn responses_decoder_streams_sealed_reasoning_tools_usage_and_guards_mismatch() 
 
     assert_eq!(collected.message_id, "resp_abc");
     assert_eq!(collected.stop_reason, FlatStopReason::ToolUse);
-    // Iron Rule 6: 500 inclusive input - 300 cached = 200 uncached input_tokens!
     assert_eq!(collected.usage.input_tokens, Some(200));
     assert_eq!(collected.usage.cache_read_input_tokens, Some(300));
     assert_eq!(collected.usage.output_tokens, Some(80));
     assert_eq!(collected.usage.reasoning_tokens, Some(30));
-    // Visible thinking + sealed encrypted_content merged into one block, plus text and tool_call!
     assert_eq!(collected.blocks.len(), 3);
     assert!(matches!(
         &collected.blocks[0],
@@ -1353,7 +1338,6 @@ fn responses_decoder_streams_sealed_reasoning_tools_usage_and_guards_mismatch() 
         } if t == "Step 1" && id == "rs_1" && enc == "cipher_xyz"
     ));
 
-    // Now test `tool_arguments_mismatch` protocol guard!
     let mut bad_dec = ResponsesUpstreamEventDecoder::new();
     let mut bad_events = Vec::new();
     bad_dec
@@ -1383,8 +1367,6 @@ fn responses_decoder_streams_sealed_reasoning_tools_usage_and_guards_mismatch() 
         FlatStreamEvent::Error(err) if err.code == "tool_arguments_mismatch"
     )));
 
-    // Regression (#41 P0-1): `response.output_item.added` carrying non-empty `arguments` followed
-    // by `.delta` + `.done` MUST NOT double-emit arguments or trigger `tool_arguments_mismatch`!
     let mut replay_dec = ResponsesUpstreamEventDecoder::new();
     let mut replay_events = Vec::new();
     for ev_json in [
@@ -1414,9 +1396,6 @@ fn responses_decoder_streams_sealed_reasoning_tools_usage_and_guards_mismatch() 
         gateway_ir::FlatBlock::ToolCall { args_json, .. } if args_json == "{\"cmd\":\"pwd\"}"
     ));
 
-    // Regression (#43 P0-1 & P1-2): User-side `SealedBlob::Opaque(OpenAiResponses)` (`tool_search_output`,
-    // `item_reference`) round-trips intact in `build_responses_instructions_and_input`, and `serde_json`
-    // `preserve_order` retains non-alphabetical JSON object key ordering!
     let ordered_val: Value =
         serde_json::from_str(r#"{"success":true,"repositories":[{"z":1,"a":2}]}"#).unwrap();
     assert_eq!(
@@ -1568,8 +1547,6 @@ fn responses_decoder_streams_sequential_multi_tool_calls_immediately_after_outpu
             "item_id": "fc_0",
             "arguments": "{\"path\":\"a.rs\"}"
         }),
-        // OpenAI emits `output_item.done` immediately after `function_call_arguments.done`;
-        // this must NOT re-pin `open_tool_slot` to the already-closed slot 0.
         json!({
             "type": "response.output_item.done",
             "output_index": 0,
@@ -1595,7 +1572,6 @@ fn responses_decoder_streams_sequential_multi_tool_calls_immediately_after_outpu
     );
 
     out.clear();
-    // Second tool call must stream immediately BEFORE `response.completed` arrives.
     for chunk in [
         json!({
             "type": "response.output_item.added",
@@ -1645,7 +1621,6 @@ fn responses_decoder_streams_sequential_multi_tool_calls_immediately_after_outpu
 
 #[test]
 fn resolve_codex_fast_alias_handles_multibyte_utf8_without_panicking() {
-    // `'型'` spans bytes 7..10 in `"gpt-模型abc"` (len = 13 -> 13 - 5 = 8 mid-codepoint).
     assert_eq!(
         resolve_codex_fast_alias("openai/gpt-模型abc"),
         ("openai/gpt-模型abc".to_owned(), None)
@@ -1656,10 +1631,6 @@ fn resolve_codex_fast_alias_handles_multibyte_utf8_without_panicking() {
     );
 }
 
-/// Issue #4128 + official Codex `AudioReference` (`codex-rs/protocol/src/models.rs`):
-/// inline audio is `{type: input_audio, audio_url: data:<canonical>;base64,..}` and uploaded
-/// audio is `{type: input_audio, file_id}`; the Chat-style `{input_audio: {data, format}}`
-/// shape is not what Codex Responses accepts.
 #[test]
 fn flat_media_audio_renders_as_official_codex_input_audio() {
     let audio = |media_type: &str, source: MediaSource| FlatMedia {
@@ -1672,9 +1643,9 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         citations: None,
         video_metadata: None,
         media_resolution: None,
+        media_options: None,
     };
 
-    // 1) Inline base64 WAV -> canonical `audio_url` data URL; no Chat-style nested object.
     let wav = flat_media_to_responses_part(&audio(
         "audio/x-wav",
         MediaSource::Base64 {
@@ -1685,7 +1656,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     assert_eq!(wav["audio_url"], "data:audio/wav;base64,UklGRg==");
     assert!(wav.get("input_audio").is_none());
 
-    // 2) The `data:` header MIME wins and is canonicalized (`audio/mp3` -> `audio/mpeg`).
     let mp3 = flat_media_to_responses_part(&audio(
         "application/octet-stream",
         MediaSource::Base64 {
@@ -1707,7 +1677,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         assert_eq!(part["audio_url"], format!("data:{canonical};base64,AAAA"));
     }
 
-    // 3) Formats outside the official five become the official text placeholder.
     let flac = flat_media_to_responses_part(&audio(
         "audio/flac",
         MediaSource::Base64 {
@@ -1716,7 +1685,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     ));
     assert_eq!(flac["type"], "input_text");
     assert_eq!(flac["text"], CODEX_UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER);
-    // ...and a malformed base64 payload never reaches upstream as `input_audio`.
     let broken = flat_media_to_responses_part(&audio(
         "audio/wav",
         MediaSource::Base64 {
@@ -1725,7 +1693,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     ));
     assert_eq!(broken["text"], CODEX_AUDIO_PROCESSING_ERROR_PLACEHOLDER);
 
-    // 4) Uploaded audio keeps `input_audio` with `file_id` (not the `input_file` fallback).
     let uploaded = flat_media_to_responses_part(&audio(
         "audio/wav",
         MediaSource::FileId {
@@ -1737,7 +1704,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         json!({"type": "input_audio", "file_id": "file_abc"})
     );
 
-    // 5) Remote audio URLs have no `input_audio` form; they keep the `input_file` shape.
     let remote = flat_media_to_responses_part(&audio(
         "audio/wav",
         MediaSource::Url {
@@ -1747,7 +1713,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     assert_eq!(remote["type"], "input_file");
     assert_eq!(remote["file_url"], "https://e.test/a.wav");
 
-    // 6) Video has no Responses `input_video`; inline video rides `input_file` with a name.
     let video = flat_media_to_responses_part(&FlatMedia {
         kind: MediaKind::Video,
         ..audio(
@@ -1761,7 +1726,6 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
     assert_eq!(video["filename"], "video.mov");
     assert_eq!(video["file_data"], "data:video/quicktime;base64,AAAA");
 
-    // 5) Images and documents are untouched by this arm.
     let img = flat_media_to_responses_part(&FlatMedia {
         kind: MediaKind::Image,
         media_type: CompactString::const_new("image/png"),
@@ -1774,6 +1738,7 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         citations: None,
         video_metadata: None,
         media_resolution: None,
+        media_options: None,
     });
     assert_eq!(img["type"], "input_image");
     let doc = flat_media_to_responses_part(&FlatMedia {
@@ -1788,14 +1753,11 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         citations: None,
         video_metadata: None,
         media_resolution: None,
+        media_options: None,
     });
     assert_eq!(doc["type"], "input_file");
 }
 
-/// Production entry (wire parser -> `CodexOAuthBuilder::fill`) for every inbound audio form:
-/// official Codex Responses `{audio_url}` / `{file_id}` in a user message and inside
-/// `function_call_output`, legacy Chat-style `{input_audio: {data, format}}`, and OpenAI Chat
-/// `input_audio` / `audio` alias / `file` audio attachments.
 #[test]
 fn codex_oauth_audio_round_trips_official_shapes_from_responses_and_chat_wire() {
     use gateway_proto::wire::InboundParser;
@@ -1908,7 +1870,6 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
     let draft = AttemptDraft::from_shared(Arc::new(req));
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-1");
 
-    // Header supplied via `extra_fields["inbound_headers"]` preserves explicit `false`.
     let builder = CodexOAuthBuilder::new();
     let out = builder.fill(&draft, &ctx).unwrap();
     assert_eq!(out.payload.tools.len(), 0);
@@ -1920,7 +1881,6 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
         Some("true")
     );
 
-    // Header supplied via `envelope_config.inbound_headers` also preserves explicit `false`.
     let mut req_http = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::OpenAiResponses,
         "gpt-5.4",
@@ -1939,7 +1899,6 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
         .unwrap();
     assert_eq!(out_http.payload.parallel_tool_calls, Some(false));
 
-    // Without the lite header (or when `parallel_tool_calls: true`), empty tools still omits it.
     let mut req_plain = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::OpenAiResponses,
         "gpt-5.4",
@@ -1967,6 +1926,38 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
         .fill(&AttemptDraft::from_shared(Arc::new(req_lite_true)), &ctx)
         .unwrap();
     assert_eq!(out_lite_true.payload.parallel_tool_calls, None);
+}
+
+#[test]
+fn responses_failed_usage_precedes_error_and_does_not_mark_output_started() {
+    for kind in [
+        "response.failed",
+        "response.error",
+        "response.completed",
+        "response.incomplete",
+        "response.done",
+        "error",
+    ] {
+        let mut decoder = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        let frame = json!({"type":kind,"response":{
+            "status":"failed","error":{"code":"server_error","message":"synthetic error"},
+            "usage":{"input_tokens":90,"input_tokens_details":{"cached_tokens":60},
+                     "output_tokens":12,"output_tokens_details":{"reasoning_tokens":5}}
+        }});
+        decoder
+            .decode_chunk(None, &frame.to_string(), &mut events)
+            .unwrap();
+        decoder.finish(&mut events).unwrap();
+        let [FlatStreamEvent::Usage(usage), FlatStreamEvent::Error(_)] = events.as_slice() else {
+            panic!("{kind} must retain reported usage before the terminal error");
+        };
+        assert_eq!(usage.input_tokens, Some(30));
+        assert_eq!(usage.cache_read_input_tokens, Some(60));
+        assert_eq!(usage.output_tokens, Some(12));
+        assert_eq!(usage.reasoning_tokens, Some(5));
+        assert!(!decoder.has_started_output());
+    }
 }
 
 #[test]
@@ -2021,8 +2012,6 @@ fn codex_response_failed_classifies_input_codes_without_message_matching() {
 
 #[test]
 fn responses_decoder_finish_fails_closed_on_truncated_stream_without_terminal_event() {
-    // Clean EOF after partial output without `response.completed` / `incomplete` / `failed`
-    // must return `Err(DecodeError::MalformedFrame(_))` without fabricating `Stop`.
     let mut trunc = ResponsesUpstreamEventDecoder::new();
     let mut events = Vec::new();
     trunc
@@ -2050,12 +2039,10 @@ fn responses_decoder_finish_fails_closed_on_truncated_stream_without_terminal_ev
             .any(|e| matches!(e, FlatStreamEvent::Stop { .. }))
     );
 
-    // Empty stream with no activity returns `Ok(())`.
     let mut empty = ResponsesUpstreamEventDecoder::new();
     let mut empty_events = Vec::new();
     empty.finish(&mut empty_events).unwrap();
 
-    // Stream terminated by `response.failed` returns `Ok(())` (error already emitted).
     let mut failed = ResponsesUpstreamEventDecoder::new();
     let mut failed_events = Vec::new();
     failed
@@ -2150,7 +2137,6 @@ fn codex_oauth_preserves_custom_tools_tool_choice_history_and_decodes_custom_too
     let draft = AttemptDraft::from_shared(Arc::new(norm.clone()));
     let outbound = builder.fill(&draft, &ctx).unwrap();
 
-    // 1. Outbound tools preserve freeform `"type": "custom"` (without bogus `parameters` / `strict`).
     assert_eq!(
         outbound.payload.tools[0],
         json!({ "type": "custom", "name": "exec" })
@@ -2166,7 +2152,6 @@ fn codex_oauth_preserves_custom_tools_tool_choice_history_and_decodes_custom_too
     );
     assert_eq!(outbound.payload.tools[2]["type"], "function");
 
-    // 2. Outbound `tool_choice` preserves `"type": "custom"` (and inside `allowed_tools`).
     assert_eq!(
         outbound.payload.tool_choice,
         Some(json!({ "type": "custom", "name": "exec" }))
@@ -2191,8 +2176,6 @@ fn codex_oauth_preserves_custom_tools_tool_choice_history_and_decodes_custom_too
         }))
     );
 
-    // 3. Outbound `input` history preserves `custom_tool_call` + `custom_tool_call_output`,
-    // even on a later turn where `tools` is omitted.
     assert_eq!(
         outbound.payload.input[1],
         json!({
@@ -2228,8 +2211,6 @@ fn codex_oauth_preserves_custom_tools_tool_choice_history_and_decodes_custom_too
         "custom_tool_call_output"
     );
 
-    // 4. End-to-end upstream Codex SSE `custom_tool_call` -> `ResponsesUpstreamEventDecoder`
-    // -> `OpenAiResponsesStreamEncoder` & `OpenAiResponsesResponseRenderer`.
     let upstream_frames = [
         json!({
             "type": "response.created",
@@ -2470,7 +2451,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     let norm = OpenAiResponsesWireParser
         .parse_normalized(&raw_req, &HeaderMap::new())
         .unwrap();
-    // Flat qualified tool names remain intact for cross-protocol upstreams (Anthropic/Chat/Gemini).
     assert_eq!(norm.tools[0].name, "collaboration__spawn_agent");
     assert_eq!(norm.tools[1].name, "collaboration__list_agents");
     assert_eq!(norm.tools[2].name, "clock__sleep");
@@ -2498,7 +2478,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
         .fill(&AttemptDraft::from_shared(Arc::new(norm.clone())), &ctx)
         .unwrap();
 
-    // 1. Outbound `text` config preserves both `verbosity` and `format` (`json_schema`).
     let text_cfg = outbound
         .payload
         .text
@@ -2509,7 +2488,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(text_cfg["format"]["name"], "risk_verdict");
     assert_eq!(text_cfg["format"]["strict"], true);
 
-    // 2. Outbound `tools` preserves `type: "namespace"` grouping + `description` + unqualified inner names.
     assert_eq!(outbound.payload.tools.len(), 3);
     assert_eq!(outbound.payload.tools[0]["type"], "namespace");
     assert_eq!(outbound.payload.tools[0]["name"], "collaboration");
@@ -2530,7 +2508,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(outbound.payload.tools[2]["type"], "function");
     assert_eq!(outbound.payload.tools[2]["name"], "read_file");
 
-    // 3. Outbound `tool_choice` preserves `namespace` + unqualified `name` (direct and allowed_tools).
     assert_eq!(
         outbound.payload.tool_choice,
         Some(json!({
@@ -2562,8 +2539,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
         }))
     );
 
-    // 4. Outbound `input` preserves `message.phase`, keeps distinct phases separate, and
-    // preserves `function_call.namespace` even when `tools` is omitted on follow-up turns.
     assert_eq!(outbound.payload.input[1]["type"], "message");
     assert_eq!(outbound.payload.input[1]["phase"], "commentary");
     assert_eq!(outbound.payload.input[2]["type"], "function_call");
@@ -2583,7 +2558,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(toolless_out.payload.input[2]["name"], "spawn_agent");
     assert_eq!(toolless_out.payload.input[2]["namespace"], "collaboration");
 
-    // 5. Upstream Responses SSE -> decoder -> downstream SSE/WS/JSON + cross-protocol renderers.
     let real_rs_id = "rs_0a1b2c3d4e5f67890123456789abcdef0123456789abcdef01";
     let upstream_frames = [
         json!({
@@ -2669,7 +2643,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
             "item_id": "fc_up_1",
             "delta": "{\"message\":\"run\"}"
         }),
-        // Intentionally omit `namespace` on `.done` to verify it does not clobber qualified slot name.
         json!({
             "type": "response.function_call_arguments.done",
             "output_index": 2,
@@ -2690,7 +2663,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
                 "status": "completed"
             }
         }),
-        // Phase delivered only on `output_item.done` (not `output_item.added`).
         json!({
             "type": "response.output_item.added",
             "output_index": 3,
@@ -2752,7 +2724,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
         }
     }
 
-    // Single merged reasoning item with real upstream `rs_*` ID on added + done + completed!
     let reasoning_added: Vec<&Value> = frames
         .iter()
         .filter(|f| f["type"] == "response.output_item.added" && f["item"]["type"] == "reasoning")
@@ -2792,14 +2763,12 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(out_items[3]["type"], "message");
     assert_eq!(out_items[3]["phase"], "final_answer");
 
-    // Commentary phase also present on `output_item.added`.
     let msg_added: Vec<&Value> = frames
         .iter()
         .filter(|f| f["type"] == "response.output_item.added" && f["item"]["type"] == "message")
         .collect();
     assert_eq!(msg_added[0]["item"]["phase"], "commentary");
 
-    // Function call namespace also present on `output_item.added`.
     let fc_added = frames
         .iter()
         .find(|f| f["type"] == "response.output_item.added" && f["item"]["type"] == "function_call")
@@ -2807,7 +2776,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(fc_added["item"]["name"], "spawn_agent");
     assert_eq!(fc_added["item"]["namespace"], "collaboration");
 
-    // Non-streaming Responses renderer preserves all 4 items identically.
     let collected = col.finish().unwrap();
     let rendered = OpenAiResponsesResponseRenderer
         .render_with_responses_context(&collected, &BTreeSet::new(), &ns_map)
@@ -2827,8 +2795,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
     assert_eq!(r_out[3]["type"], "message");
     assert_eq!(r_out[3]["phase"], "final_answer");
 
-    // Cross-protocol Anthropic & Gemini non-streaming renderers still keep visible thinking
-    // summary text when `FlatBlock::Thinking` merges `text` + `ResponsesEncryptedContent`.
     let anth_rendered = AnthropicResponseRenderer.render(&collected).unwrap();
     let anth_body: Value = serde_json::from_slice(&anth_rendered.body).unwrap();
     assert_eq!(anth_body["content"][0]["type"], "thinking");
@@ -2845,8 +2811,6 @@ fn openai_responses_phase_namespace_text_and_single_reasoning_roundtrip() {
         "Step 1. Step 2."
     );
 
-    // Cross-protocol upstream (e.g. Claude/Gemini returning flat `collaboration__spawn_agent`
-    // without `namespace`) still restores `name` + `namespace` on Responses downstream!
     let mut cross_enc = OpenAiResponsesStreamEncoder::new_websocket().with_namespaced_tools(ns_map);
     let mut cross_frames: Vec<Value> = Vec::new();
     for ev in [
@@ -2931,7 +2895,6 @@ fn unsatisfiable_schema_mark_and_lookup_use_matching_normalized_per_tool_hash() 
     let cache = Arc::new(UnfitFeatureCache::default());
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-9");
 
-    // Targeted error mentioning `bad_tool` must downgrade ONLY `bad_tool` to `strict: false`.
     let marked = mark_unsatisfiable_tools_for_draft(
         &cache,
         "codex-slot-9",
@@ -2943,7 +2906,6 @@ fn unsatisfiable_schema_mark_and_lookup_use_matching_normalized_per_tool_hash() 
     let builder = CodexOAuthBuilder::new().with_unfit_cache(Arc::clone(&cache));
     let outbound = builder.fill(&draft, &ctx).unwrap();
     assert_eq!(outbound.payload.tools.len(), 2);
-    // P0-10: normalized parameters (no root `allOf`) must be emitted!
     assert!(
         outbound.payload.tools[0]["parameters"]
             .get("allOf")
@@ -2954,11 +2916,9 @@ fn unsatisfiable_schema_mark_and_lookup_use_matching_normalized_per_tool_hash() 
         outbound.payload.tools[0]["parameters"]["properties"]["q"]["type"],
         "string"
     );
-    // P0-9: `bad_tool` downgraded to `strict: false`, `good_tool` remains `strict: true`.
     assert_eq!(outbound.payload.tools[0]["strict"], json!(false));
     assert_eq!(outbound.payload.tools[1]["strict"], json!(true));
 
-    // Generic error without tool name marks all strict tools.
     let marked_all = mark_unsatisfiable_tools_for_draft(
         &cache,
         "codex-slot-9",
@@ -3011,7 +2971,6 @@ fn codex_kernel_options_runtime_policy_fields_and_empty_omission() {
     let draft = AttemptDraft::from_shared(Arc::new(req));
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-opt");
 
-    // Empty options must serialize as `None` (omitted from envelope JSON).
     let empty_builder = CodexOAuthBuilder::new();
     let empty_payload = empty_builder.fill(&draft, &ctx).unwrap().payload;
     let empty_env = empty_builder.build_kernel_envelope(&draft, &ctx, empty_payload);
@@ -3019,7 +2978,6 @@ fn codex_kernel_options_runtime_policy_fields_and_empty_omission() {
     let empty_json = serde_json::to_value(&empty_env).unwrap();
     assert!(empty_json.get("options").is_none());
 
-    // Populated runtime policy options serialize accurately.
     let policy_builder = CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
         options: CodexKernelOptions {
             upstream_transport: Some("http".to_owned()),
@@ -3097,7 +3055,6 @@ fn responses_instructions_kept_preserves_leading_developer_without_folding() {
     );
     assert_eq!(outbound.payload.input[1]["role"], "user");
 
-    // When only top-level `instructions` is present (no leading developer), keep it in `instructions`.
     let solo_body = json!({
         "model": "gpt-5.4",
         "instructions": "Only top-level.",
@@ -3118,8 +3075,6 @@ fn responses_instructions_kept_preserves_leading_developer_without_folding() {
     );
     assert_eq!(solo_out.payload.input[0]["role"], "user");
 
-    // Consecutive leading `developer` messages without top-level `instructions` must remain
-    // separate items in wire order (matching Codex CLI 0.178.0 input shape).
     let multi_dev_body = json!({
         "model": "gpt-5.4",
         "input": [
@@ -3198,7 +3153,6 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
         ..CodexKernelEnvelopeConfig::default()
     });
     let out = builder.fill(&draft, &slot_ctx).unwrap();
-    // Translated Chat -> Codex omits service_tier="auto".
     assert!(out.payload.service_tier.is_none());
     let env: CodexKernelEnvelope =
         serde_json::from_value(out.transport_envelope.expect("codex envelope")).unwrap();
@@ -3217,7 +3171,6 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
             .and_then(Value::as_str),
         Some("x86_64")
     );
-    // Managed downstream headers stripped, x-codex-turn-metadata installation_id rewritten.
     assert!(!env.headers.contains_key("x-codex-installation-id"));
     assert!(!env.headers.contains_key("chatgpt-account-id"));
     assert!(!env.headers.contains_key("cookie"));
@@ -3250,7 +3203,6 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
     );
     assert!(!ws_hdrs.iter().any(|(_, v)| v == "caller-spoofed-id"));
 
-    // Compatibility normalizer strips unreferenced item_ id and reasoning.status/content.
     let mut items = vec![
         json!({"type": "message", "id": "item_unreferenced", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}),
         json!({"type": "reasoning", "status": "completed", "encrypted_content": "enc", "content": [{"type": "reasoning_text", "text": "redundant"}]}),
@@ -3260,7 +3212,6 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
     assert!(items[1].get("status").is_none());
     assert!(items[1].get("content").is_none());
 
-    // Decoder handles image_generation_call events and image input/output tokens.
     let mut dec = ResponsesUpstreamEventDecoder::default();
     let mut events = Vec::new();
     dec.decode_chunk(
@@ -3276,7 +3227,7 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
     .unwrap();
     dec.decode_chunk(
         Some("response.completed"),
-        r#"{"type":"response.completed","response":{"id":"resp_img_1","model":"gpt-5.4","usage":{"input_tokens":100,"output_tokens":60,"input_tokens_details":{"image_tokens":40},"output_tokens_details":{"image_tokens":55}}}}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_img_1","model":"gpt-5.4","tool_usage":{"image_gen":{"input_tokens":80,"output_tokens":140,"cached_tokens":20,"cached_tokens_details":{"cached_text_tokens":5,"cached_image_tokens":15}}},"usage":{"input_tokens":100,"output_tokens":60,"input_tokens_details":{"image_tokens":40},"output_tokens_details":{"image_tokens":55}}}}"#,
         &mut events,
     )
     .unwrap();
@@ -3293,6 +3244,15 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
         })
         .expect("usage event");
     assert_eq!(usage_ev.image_input_tokens, Some(40));
+    assert_eq!(
+        usage_ev
+            .image_tool
+            .unwrap()
+            .cached_tokens_details
+            .unwrap()
+            .cached_image_tokens,
+        15
+    );
     assert_eq!(usage_ev.image_output_tokens, Some(55));
 }
 
@@ -3390,9 +3350,23 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     );
 
     let env_json = out.transport_envelope.expect("codex envelope");
+    let payload = builder.fill_payload(&draft, &ctx).unwrap();
+    let typed = builder.build_kernel_envelope(&draft, &ctx, payload);
+    assert_eq!(serde_json::to_value(&typed).unwrap(), env_json);
+    assert_eq!(
+        serde_json::to_vec(&typed.body).unwrap(),
+        serde_json::to_vec(&out.payload).unwrap()
+    );
+    let mut legacy = out.payload;
+    let mut direct = builder.fill_payload(&draft, &ctx).unwrap();
+    for payload in [&mut legacy, &mut direct] {
+        payload.set_prompt_cache_key(Some("isolated-session".to_owned()), true);
+    }
+    let wire = |payload| {
+        serde_json::to_vec(&builder.build_kernel_envelope(&draft, &ctx, payload)).unwrap()
+    };
+    assert_eq!(wire(direct), wire(legacy));
     let body = &env_json["body"];
-    // Native passthrough preserves 4 separate developer messages, additional_tools,
-    // configuration_update, 2 unmerged user messages, top-level tools: [], and tool_choice: "auto".
     assert!(body.get("instructions").is_none());
     assert_eq!(body["tools"], json!([]));
     assert_eq!(body["tool_choice"], json!("auto"));
@@ -3406,7 +3380,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert_eq!(input[6]["role"], "user");
     assert_eq!(input[7]["role"], "user");
 
-    // client_metadata preserved, cross-account key scrubbed, installation IDs rewritten.
     let cm = body["client_metadata"].as_object().unwrap();
     assert!(!cm.contains_key("chatgpt-account-id"));
     assert_eq!(cm["x-codex-installation-id"], slot_uuid);
@@ -3420,8 +3393,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert!(nested_tm.contains(slot_uuid));
     assert!(!nested_tm.contains(down_uuid));
 
-    // Headers: Responses Lite preserved, empty x-codex-exclude opt-out preserved,
-    // x-codex-turn-metadata ASCII-escaped, subagent promoted, options.client_environment not stomped.
     let hdrs = env_json["headers"].as_object().unwrap();
     assert_eq!(hdrs["x-openai-internal-codex-responses-lite"], "true");
     assert_eq!(hdrs["x-codex-exclude"], "");
@@ -3437,7 +3408,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert!(env_json["options"].get("telemetry_runtime").is_none());
     assert!(env_json["options"].get("user_agent").is_none());
 
-    // Outbound header assembly respects explicit empty x-codex-exclude opt-out.
     let env: CodexKernelEnvelope = serde_json::from_value(env_json).unwrap();
     let assembled = assemble_codex_outbound_headers(&env, Some("tok"), Some("acct"), false);
     assert!(!assembled.iter().any(|(k, _)| k == "x-codex-exclude"));
@@ -3453,7 +3423,6 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
             .any(|(k, v)| k == "version" && v == "0.180.0")
     );
 
-    // On slot_switched, traceparent/x-codex-turn-id are stripped and x-codex-guardian omits routing hint.
     let mut sw_ctx = ctx.clone();
     sw_ctx.slot_switched = true;
     let mut guardian_headers = inbound_headers.clone();
@@ -3533,9 +3502,6 @@ fn ir_rebuilt_body_strips_contradictory_responses_lite_header_and_preserves_tool
     let draft = AttemptDraft::from_shared(Arc::new(req));
     let ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-ir");
 
-    // No raw_inbound_body -> IR rebuild hoists tools and sets top-level instructions, so
-    // `x-openai-internal-codex-responses-lite` MUST be stripped to avoid header-body mismatch,
-    // while explicit `tool_choice: "auto"` and `client_metadata` are preserved!
     let out = CodexOAuthBuilder::new()
         .with_envelope_config(CodexKernelEnvelopeConfig {
             inbound_headers,
@@ -3722,8 +3688,6 @@ fn native_passthrough_strips_reserved_internal_and_spoof_keys_from_raw_body() {
     assert!(!cm.contains_key("ws_request_header_authorization"));
     assert_eq!(cm.get("x-openai-subagent"), Some(&json!("review")));
 
-    // Contradictory responses-lite header stripped when raw_passthrough carries instructions/tools;
-    // x-codex-parent-thread-id stripped on slot switch.
     let out_hdrs = env["headers"].as_object().unwrap();
     assert!(!out_hdrs.contains_key("x-openai-internal-codex-responses-lite"));
     assert!(!out_hdrs.contains_key("x-codex-parent-thread-id"));
@@ -3734,7 +3698,6 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
     use gateway_proto::wire::InboundParser as _;
     use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
 
-    // Shape sent by official Codex (`core/src/responses_metadata.rs`), non-ASCII path included.
     let turn = json!({
         "turn_id": "turn-1",
         "workspaces": {
@@ -3796,7 +3759,6 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
         .collect::<Vec<_>>()
     };
 
-    // Off: every copy goes out exactly as the client wrote it.
     let off = build(false, false);
     assert!(off.payload.is_raw_passthrough());
     assert_eq!(off.headers["x-codex-turn-metadata"], turn_text);
@@ -3805,7 +3767,6 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
         assert_eq!(off["body"][field], raw[field]);
     }
 
-    // On: the native passthrough stays, and so does everything that is not workspace metadata.
     let on = build(true, false);
     assert!(on.payload.is_raw_passthrough());
     let env = on.transport_envelope.unwrap();
@@ -3827,12 +3788,10 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
             "x-openai-subagent": "review"
         })
     );
-    // The gateway's own upstream WebSocket handshake reads the same envelope.
     let env: CodexKernelEnvelope = serde_json::from_value(env).unwrap();
     let handshake = assemble_codex_outbound_headers(&env, None, None, true);
     assert!(handshake.contains(&("x-codex-turn-metadata".to_owned(), clean_text.clone())));
 
-    // Redaction rebuilds the request instead of passing it through; the switch works there too.
     let rebuilt = build(true, true);
     assert!(!rebuilt.payload.is_raw_passthrough());
     let rebuilt = rebuilt.transport_envelope.unwrap();
@@ -4027,7 +3986,6 @@ fn responses_decoder_to_encoder_preserves_upstream_item_ids_logprobs_and_summary
     }
     decoder.finish(&mut events).unwrap();
 
-    // 1) Streaming SSE encoder preserves all 5 real item IDs, output_text.logprobs, revised_prompt, and summary parts.
     let mut sse_enc = OpenAiResponsesStreamEncoder::new_sse();
     let mut sse_buf = BytesMut::new();
     let mut collector = FlatResultCollector::new();
@@ -4062,7 +4020,6 @@ fn responses_decoder_to_encoder_preserves_upstream_item_ids_logprobs_and_summary
     assert_eq!(out[4]["id"], ig_id);
     assert_eq!(out[4]["revised_prompt"], "a clean diagram");
 
-    // 2) Non-streaming renderer preserves the exact same IDs, logprobs, revised_prompt, and summary parts.
     let rendered = OpenAiResponsesResponseRenderer
         .render(&collector.finish().unwrap())
         .unwrap();
@@ -4077,4 +4034,1478 @@ fn responses_decoder_to_encoder_preserves_upstream_item_ids_logprobs_and_summary
     assert_eq!(ns_out[3]["id"], ctc_id);
     assert_eq!(ns_out[4]["id"], ig_id);
     assert_eq!(ns_out[4]["revised_prompt"], "a clean diagram");
+}
+
+#[test]
+fn quota_and_metadata_frames_leave_the_responses_stream_replayable() {
+    let mut decoder = ResponsesUpstreamEventDecoder::new();
+    let mut events = Vec::new();
+    for frame in [
+        r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+        r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":37}}}"#,
+        r#"{"type":"codex.response.metadata","headers":{"x-codex-turn-state":"s"}}"#,
+        r#"{"type":"response.metadata","metadata":{}}"#,
+    ] {
+        decoder
+            .decode_chunk(Some("response"), frame, &mut events)
+            .unwrap();
+        assert!(!decoder.has_started_output(), "{frame}");
+    }
+    let text = r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#;
+    decoder
+        .decode_chunk(Some("response"), text, &mut events)
+        .unwrap();
+    assert!(decoder.has_started_output());
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CodexClientItem {
+    Message {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        role: String,
+        content: Vec<CodexClientContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
+    },
+    Reasoning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        summary: Vec<CodexClientReasoningPart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<Vec<CodexClientReasoningPart>>,
+        encrypted_content: Option<String>,
+    },
+    FunctionCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        arguments: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_function_args: Option<Vec<String>>,
+        call_id: String,
+    },
+    CustomToolCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        call_id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        input: String,
+    },
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CodexClientContent {
+    OutputText {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        annotations: Option<Vec<Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logprobs: Option<Vec<Value>>,
+    },
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CodexClientReasoningPart {
+    SummaryText { text: String },
+    ReasoningText { text: String },
+}
+
+fn codex_history_fields(item: &Value) -> Value {
+    let kind = item["type"].as_str().unwrap();
+    let fields: &[&str] = match kind {
+        "message" => &[
+            "encrypted_content",
+            "status",
+            "id",
+            "role",
+            "content",
+            "phase",
+        ],
+        "reasoning" => &["id", "summary", "content", "encrypted_content"],
+        "function_call" => &[
+            "encrypted_content",
+            "status",
+            "id",
+            "name",
+            "namespace",
+            "arguments",
+            "encrypted_function_args",
+            "call_id",
+        ],
+        "custom_tool_call" => &[
+            "encrypted_content",
+            "id",
+            "status",
+            "call_id",
+            "name",
+            "namespace",
+            "input",
+        ],
+        other => panic!("unexpected item {other}"),
+    };
+    let or_empty = |value: &Value| match value {
+        Value::Null => json!([]),
+        value => value.clone(),
+    };
+    let mut out = json!({ "type": kind });
+    for field in fields {
+        out[*field] = match (kind, *field, &item[*field]) {
+            (_, "status", status) if kind != "reasoning" && status == "completed" => Value::Null,
+            ("message", "content", parts) => parts
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| {
+                    json!({
+                        "type": part["type"],
+                        "text": part["text"],
+                        "annotations": or_empty(&part["annotations"]),
+                        "logprobs": or_empty(&part["logprobs"]),
+                    })
+                })
+                .collect(),
+            ("reasoning", "content", content) => or_empty(content),
+            (_, _, value) => value.clone(),
+        };
+    }
+    out
+}
+
+fn codex_item_frames(index: usize, item: &Value) -> Vec<Value> {
+    let id = &item["id"];
+    let mut added = item.clone();
+    let added_obj = added.as_object_mut().unwrap();
+    added_obj.remove("encrypted_content");
+    added_obj.remove("encrypted_function_args");
+    let mut frames = Vec::new();
+    let deltas = |frames: &mut Vec<Value>, event: &str, part: usize, text: &str| {
+        let mid = text
+            .char_indices()
+            .nth(text.chars().count() / 2)
+            .map_or(0, |(at, _)| at);
+        for piece in [&text[..mid], &text[mid..]] {
+            if !piece.is_empty() {
+                frames.push(json!({"type": event, "output_index": index, "item_id": id,
+                    "content_index": part, "summary_index": part, "delta": piece}));
+            }
+        }
+    };
+    match item["type"].as_str().unwrap() {
+        "message" => {
+            added["content"] = json!([]);
+            added["status"] = json!("in_progress");
+            for (n, part) in item["content"].as_array().unwrap().iter().enumerate() {
+                let at = |event: &str| json!({"type": event, "output_index": index, "item_id": id, "content_index": n});
+                let text = part["text"].as_str().unwrap();
+                let mut opened = at("response.content_part.added");
+                opened["part"] = json!({"type": "output_text", "text": "", "annotations": []});
+                frames.push(opened);
+                deltas(&mut frames, "response.output_text.delta", n, text);
+                let mut text_done = at("response.output_text.done");
+                text_done["text"] = json!(text);
+                frames.push(text_done);
+                let mut part_done = at("response.content_part.done");
+                part_done["part"] = part.clone();
+                frames.push(part_done);
+            }
+        }
+        "reasoning" => {
+            added["summary"] = json!([]);
+            for (field, event) in [
+                ("content", "response.reasoning_text"),
+                ("summary", "response.reasoning_summary_text"),
+            ] {
+                for (n, part) in item[field].as_array().into_iter().flatten().enumerate() {
+                    let at = |event: &str| {
+                        json!({"type": event, "output_index": index, "item_id": id,
+                        "content_index": n, "summary_index": n})
+                    };
+                    let is_summary = field == "summary";
+                    if is_summary {
+                        let mut opened = at("response.reasoning_summary_part.added");
+                        opened["part"] = json!({"type": "summary_text", "text": ""});
+                        frames.push(opened);
+                    }
+                    let text = part["text"].as_str().unwrap();
+                    deltas(&mut frames, &format!("{event}.delta"), n, text);
+                    let mut text_done = at(&format!("{event}.done"));
+                    text_done["text"] = json!(text);
+                    frames.push(text_done);
+                    if is_summary {
+                        let mut part_done = at("response.reasoning_summary_part.done");
+                        part_done["part"] = part.clone();
+                        frames.push(part_done);
+                    }
+                }
+            }
+        }
+        kind => {
+            let (field, event) = if kind == "custom_tool_call" {
+                ("input", "response.custom_tool_call_input")
+            } else {
+                ("arguments", "response.function_call_arguments")
+            };
+            let raw = item[field].as_str().unwrap();
+            added[field] = json!("");
+            added["status"] = json!("in_progress");
+            deltas(&mut frames, &format!("{event}.delta"), 0, raw);
+            frames.push(
+                json!({"type": format!("{event}.done"), "output_index": index,
+                "item_id": id, (field): raw}),
+            );
+        }
+    }
+    frames.insert(
+        0,
+        json!({"type": "response.output_item.added", "output_index": index, "item": added}),
+    );
+    frames.push(json!({"type": "response.output_item.done", "output_index": index, "item": item}));
+    frames
+}
+
+fn codex_turn_frames(items: &[Value], terminal_output: Value) -> Vec<Value> {
+    let mut frames = vec![json!({"type": "response.created",
+        "response": {"id": "resp_replay", "model": "gpt-6.3-astra"}})];
+    for (index, item) in items.iter().enumerate() {
+        frames.extend(codex_item_frames(index, item));
+    }
+    frames.push(json!({"type": "response.completed", "response": {
+        "id": "resp_replay", "status": "completed", "output": terminal_output}}));
+    frames
+}
+
+fn overlap_codex_calls(frames: &mut [Value]) {
+    let done = |id: &str| {
+        frames
+            .iter()
+            .position(|f| f["type"] == "response.output_item.done" && f["item"]["id"] == id)
+            .unwrap()
+    };
+    let (first, second) = (done("fc_sealed_args"), done("fc_plain_args"));
+    frames[first..second].rotate_left(1);
+}
+
+fn codex_responses_client_frames(account: &str, frames: &[Value]) -> Vec<Vec<Value>> {
+    use gateway_proto::wire::{
+        ClientStreamEncoder as _, openai_responses::OpenAiResponsesStreamEncoder,
+    };
+    let mut decoder = ResponsesUpstreamEventDecoder::for_codex(account);
+    let mut encoder = OpenAiResponsesStreamEncoder::new_sse();
+    frames
+        .iter()
+        .map(|frame| {
+            let mut events = Vec::new();
+            decoder
+                .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
+                .unwrap();
+            let mut sse = bytes::BytesMut::new();
+            for event in events {
+                encoder.encode(event, &mut sse).unwrap();
+            }
+            std::str::from_utf8(&sse)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+fn codex_client_history(client_frames: &[Vec<Value>]) -> Vec<Value> {
+    client_frames
+        .iter()
+        .flatten()
+        .filter(|frame| frame["type"] == "response.output_item.done")
+        .map(|frame| {
+            let item: CodexClientItem = serde_json::from_value(frame["item"].clone()).unwrap();
+            serde_json::to_value(item).unwrap()
+        })
+        .collect()
+}
+
+fn codex_next_turn(history: &[Value], ctx: &SlotContext) -> Result<Value, BuildError> {
+    codex_next_turn_with_tools(history, ctx, json!([]))
+}
+
+fn codex_next_turn_with_tools(
+    history: &[Value],
+    ctx: &SlotContext,
+    tools: Value,
+) -> Result<Value, BuildError> {
+    use gateway_proto::wire::{InboundParser as _, openai_responses::OpenAiResponsesWireParser};
+    let mut input = vec![json!({"type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "go"}]})];
+    input.extend(history.iter().cloned());
+    for item in history {
+        let output_kind = match item["type"].as_str() {
+            Some("function_call") => "function_call_output",
+            Some("custom_tool_call") => "custom_tool_call_output",
+            _ => continue,
+        };
+        let answers = |i: &Value| i["type"] == output_kind && i["call_id"] == item["call_id"];
+        if !history.iter().any(answers) {
+            input.push(json!({"type": output_kind, "call_id": item["call_id"], "output": "ok"}));
+        }
+    }
+    let body = json!({"model": "gpt-6.3-astra", "input": input, "tools": tools, "store": false,
+        "stream": true});
+    let request = OpenAiResponsesWireParser
+        .parse_normalized(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let out = CodexOAuthBuilder::new()
+        .with_envelope_config(CodexKernelEnvelopeConfig {
+            raw_inbound_body: Some(body),
+            ..CodexKernelEnvelopeConfig::default()
+        })
+        .fill(&AttemptDraft::from_shared(Arc::new(request)), ctx)?;
+    assert_eq!(out.payload.is_raw_passthrough(), !ctx.redaction_enabled);
+    Ok(out.transport_envelope.unwrap())
+}
+
+fn codex_next_turn_input(history: &[Value], ctx: &SlotContext) -> Vec<Value> {
+    let sent = codex_next_turn(history, ctx).unwrap();
+    sent["body"]["input"].as_array().unwrap().clone()
+}
+
+fn codex_slot(account: &str) -> SlotContext {
+    let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "replay-slot");
+    ctx.account_id = account.into();
+    ctx
+}
+
+fn codex_replay_items(tag: &str) -> Vec<Value> {
+    let sealed = |kind: &str| format!("gAAAAA-{tag}-{kind}");
+    vec![
+        json!({"type": "reasoning", "id": "rs_sealed", "encrypted_content": sealed("reasoning"),
+            "summary": [{"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": "Check"}]}),
+        json!({"type": "message", "id": "msg_parts", "role": "assistant", "status": "completed",
+        "phase": "commentary", "encrypted_content": sealed("message"),
+        "content": [
+            {"type": "output_text", "text": "第一段。", "annotations": [], "logprobs": []},
+            {"type": "output_text", "text": "Second part",
+                "annotations": [
+                    {"type": "url_citation", "start_index": 0, "end_index": 6, "url": "https://example.com", "title": "t"},
+                    {"type": "future_citation", "index": 3}
+                ],
+                "logprobs": [{"token": "Second", "logprob": -0.1, "bytes": [83], "top_logprobs": []}]}
+        ]}),
+        json!({"type": "function_call", "id": "fc_sealed_args", "call_id": "call_1", "status": "completed",
+            "namespace": "collaboration", "name": "send_message",
+            "arguments": json!({"target": "worker", "message": sealed("args")}).to_string(),
+            "encrypted_function_args": ["message"], "encrypted_content": sealed("function")}),
+        json!({"type": "function_call", "id": "fc_plain_args", "call_id": "call_2", "status": "completed",
+            "namespace": "collaboration", "name": "send_message",
+            "arguments": "{\"target\":\"worker\",\"message\":\"hi\"}", "encrypted_function_args": []}),
+        json!({"type": "function_call", "id": "fc_no_field", "call_id": "call_3", "status": "completed",
+            "name": "lookup", "arguments": "{\"q\": 1}"}),
+        json!({"type": "custom_tool_call", "id": "ctc_sealed", "call_id": "call_4", "status": "completed",
+            "name": "exec", "input": "echo \"hi\"\n", "encrypted_content": sealed("custom")}),
+    ]
+}
+
+fn assert_codex_history_matches(upstream: &[Value], sent: &[Value], case: &str) {
+    let mismatches: Vec<String> = upstream
+        .iter()
+        .filter_map(|item| {
+            let want = codex_history_fields(item);
+            let got = sent
+                .iter()
+                .find(|sent| sent["id"] == item["id"])
+                .map_or(Value::Null, codex_history_fields);
+            (got != want).then(|| format!("{}\n  upstream {want}\n  replayed {got}", item["id"]))
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{case}: replayed history differs from what the upstream produced:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn codex_output_items_replay_with_every_field_the_kernel_compares() {
+    let items = codex_replay_items("replay");
+    for (case, terminal_output, overlap) in [
+        ("empty terminal output", json!([]), false),
+        ("terminal output repeats every item", json!(items), false),
+        ("parallel calls overlap", json!([]), true),
+    ] {
+        let mut frames = codex_turn_frames(&items, terminal_output);
+        if overlap {
+            overlap_codex_calls(&mut frames);
+        }
+        let client = codex_responses_client_frames("acct-replay", &frames);
+        let history = codex_client_history(&client);
+        let ids: Vec<&Value> = history.iter().map(|item| &item["id"]).collect();
+        let upstream_ids: Vec<&Value> = items.iter().map(|item| &item["id"]).collect();
+        assert_eq!(ids, upstream_ids, "{case}");
+        let sent = codex_next_turn_input(&history, &codex_slot("acct-replay"));
+        assert_codex_history_matches(&items, &sent, case);
+        let completed = client.last().unwrap().last().unwrap();
+        let output = completed["response"]["output"].as_array().unwrap();
+        assert_codex_history_matches(&items, output, case);
+    }
+}
+
+#[test]
+fn codex_output_items_replay_unusual_but_valid_shapes() {
+    let items = [
+        json!({"type": "function_call", "id": "fc_empty", "call_id": "call_empty",
+            "status": "completed", "name": "ping", "arguments": ""}),
+        json!({"type": "function_call", "id": "fc_cut", "call_id": "call_cut",
+            "status": "incomplete", "name": "ping", "arguments": "{\"a\":"}),
+        json!({"type": "custom_tool_call", "id": "ctc_cut", "call_id": "call_cut",
+            "status": "incomplete", "name": "exec", "input": ""}),
+        json!({"type": "message", "id": "msg_cut", "role": "assistant", "status": "incomplete",
+            "content": [{"type": "output_text", "text": "cut", "annotations": []}]}),
+        json!({"type": "reasoning", "id": "rs_open", "summary": [
+            {"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": "Check"}]}),
+        json!({"type": "reasoning", "id": "rs_blank", "encrypted_content": "gAAAAA-blank-part",
+            "summary": [{"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": ""}]}),
+    ];
+    let mut replayed = Vec::new();
+    for item in &items {
+        let frames = codex_turn_frames(std::slice::from_ref(item), json!([]));
+        let history = codex_client_history(&codex_responses_client_frames("acct-shapes", &frames));
+        replayed.extend(codex_next_turn_input(&history, &codex_slot("acct-shapes")));
+    }
+    assert_codex_history_matches(&items, &replayed, "unusual shapes");
+}
+
+#[test]
+fn codex_raw_reasoning_text_never_returns_as_reasoning_content() {
+    let raw = json!({"type": "reasoning", "id": "rs_raw", "encrypted_content": "gAAAAA-raw-reasoning",
+        "summary": [{"type": "summary_text", "text": "Short"}],
+        "content": [{"type": "reasoning_text", "text": "Long"}]});
+    let mut unsealed = raw.clone();
+    unsealed
+        .as_object_mut()
+        .unwrap()
+        .remove("encrypted_content");
+    let mut switched = codex_slot("acct-other");
+    switched.slot_switched = true;
+    for item in [raw, unsealed] {
+        let frames = codex_turn_frames(std::slice::from_ref(&item), json!([]));
+        let history = codex_client_history(&codex_responses_client_frames("acct-raw", &frames));
+        assert_eq!(
+            history[0]["summary"],
+            json!([{"type": "summary_text", "text": "LongShort"}])
+        );
+        for ctx in [codex_slot("acct-raw"), switched.clone()] {
+            let sent = codex_next_turn_input(&history, &ctx);
+            let sent = sent.iter().find(|i| i["id"] == "rs_raw").unwrap();
+            assert!(sent.get("content").is_none(), "{sent}");
+        }
+    }
+}
+
+#[test]
+fn codex_items_whose_text_changed_on_the_way_out_keep_the_rebuilt_shape() {
+    use gateway_proto::wire::{
+        ClientStreamEncoder as _, openai_responses::OpenAiResponsesStreamEncoder,
+    };
+    let item = |raw: Value| {
+        let mut raw = raw;
+        raw["encrypted_content"] = json!("gAAAAA-covers-secret");
+        raw
+    };
+    let mut frames = codex_turn_frames(
+        &[
+            item(
+                json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "a secret"}, {"type": "output_text", "text": "b"}]}),
+            ),
+            item(
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "send",
+                "arguments": "{\"message\":\"secret\"}", "encrypted_function_args": ["message"]}),
+            ),
+            item(
+                json!({"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_2", "name": "exec",
+                "input": "secret"}),
+            ),
+        ],
+        json!([]),
+    );
+    let unseen = json!({"type": "response.output_item.done", "output_index": 3, "item": {
+        "type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Plan"}],
+        "content": [{"type": "reasoning_text", "text": "secret"}]}});
+    frames.insert(frames.len() - 1, unseen);
+
+    let mut decoder = ResponsesUpstreamEventDecoder::for_codex("acct-masked");
+    let mut events = Vec::new();
+    for frame in &frames {
+        let mut frame = frame.clone();
+        if frame["type"].as_str().unwrap().ends_with(".delta") {
+            continue;
+        }
+        if let Some(added) = frame
+            .get_mut("item")
+            .filter(|item| item["status"] == "in_progress")
+        {
+            added["encrypted_content"] = Value::Null;
+        }
+        decoder
+            .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
+            .unwrap();
+    }
+    let mut encoder = OpenAiResponsesStreamEncoder::new_sse();
+    let mut sse = bytes::BytesMut::new();
+    for mut event in events {
+        match &mut event {
+            FlatStreamEvent::TextDelta { text, .. } => *text = text.replace("secret", "***"),
+            FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } => {
+                *partial_json = partial_json.replace("secret", "***");
+            }
+            _ => {}
+        }
+        encoder.encode(event, &mut sse).unwrap();
+    }
+    let sse = std::str::from_utf8(&sse).unwrap();
+    assert_eq!(sse.matches("event: response.output_item.done").count(), 4);
+    assert!(sse.contains("a ***b"));
+    for hidden in ["secret", "gAAAAA", "encrypted_function_args"] {
+        assert!(!sse.contains(hidden), "{hidden} in {sse}");
+    }
+}
+
+#[test]
+fn codex_finished_call_still_reaches_the_client_when_the_turn_fails() {
+    let items = codex_replay_items("failed");
+    let mut frames = codex_turn_frames(&items[2..3], json!([]));
+    frames.truncate(frames.len() - 2);
+    assert_eq!(
+        frames.last().unwrap()["type"],
+        "response.function_call_arguments.done"
+    );
+    frames.push(json!({"type": "response.failed",
+        "response": {"error": {"code": "server_error", "message": "boom"}}}));
+    let client = codex_responses_client_frames("acct-failed", &frames);
+    let tail: Vec<&Value> = client.last().unwrap().iter().map(|f| &f["type"]).collect();
+    assert_eq!(tail, ["response.output_item.done", "response.failed"]);
+    assert_eq!(
+        codex_client_history(&client)[0]["arguments"],
+        items[2]["arguments"]
+    );
+}
+
+#[test]
+fn codex_deltas_reach_the_client_before_their_item_is_done() {
+    let items = codex_replay_items("live");
+    let frames = codex_turn_frames(&items, json!([]));
+    let client = codex_responses_client_frames("acct-live", &frames);
+    let kinds: Vec<&str> = client
+        .iter()
+        .flatten()
+        .filter_map(|frame| frame["type"].as_str())
+        .collect();
+    let mut from = 0;
+    for item in &items {
+        let index = frames
+            .iter()
+            .position(|f| {
+                f["type"] == "response.output_item.added" && f["item"]["id"] == item["id"]
+            })
+            .unwrap();
+        let first_delta = (index..)
+            .find(|&at| frames[at]["type"].as_str().unwrap().ends_with(".delta"))
+            .unwrap();
+        let live = client[first_delta].last().unwrap();
+        assert_eq!(
+            live["delta"], frames[first_delta]["delta"],
+            "{}",
+            item["id"]
+        );
+        assert_eq!(live["item_id"], item["id"]);
+        let delta = from
+            + kinds[from..]
+                .iter()
+                .position(|k| k.ends_with(".delta"))
+                .unwrap();
+        let done = from
+            + kinds[from..]
+                .iter()
+                .position(|k| *k == "response.output_item.done")
+                .unwrap();
+        assert!(delta < done, "{}: {kinds:?}", item["id"]);
+        from = done + 1;
+    }
+}
+
+fn codex_item_lifecycle<'a>(frames: impl IntoIterator<Item = &'a Value>) -> Vec<(String, String)> {
+    frames
+        .into_iter()
+        .filter_map(|frame| {
+            let id = match frame["type"].as_str()? {
+                "response.output_item.added" | "response.output_item.done" => &frame["item"]["id"],
+                "response.function_call_arguments.done"
+                | "response.custom_tool_call_input.done" => &frame["item_id"],
+                _ => return None,
+            };
+            Some((frame["type"].as_str()?.to_owned(), id.as_str()?.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn codex_items_open_and_close_in_upstream_order() {
+    let mut frames = codex_turn_frames(&codex_replay_items("order"), json!([]));
+    for overlap in [false, true] {
+        if overlap {
+            overlap_codex_calls(&mut frames);
+        }
+        let client = codex_responses_client_frames("acct-order", &frames);
+        assert_eq!(
+            codex_item_lifecycle(client.iter().flatten()),
+            codex_item_lifecycle(&frames),
+            "overlap={overlap}"
+        );
+    }
+}
+
+#[test]
+fn codex_terminal_replay_neither_repeats_nor_replaces_finished_items() {
+    let mut items = codex_replay_items("terminal");
+    items.push(
+        json!({"type": "message", "id": "msg_last", "role": "assistant", "status": "completed",
+        "phase": "final_answer", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}),
+    );
+    let skipped = json!({"type": "code_interpreter_call", "id": "ci_1", "status": "completed"});
+    let mut upstream = items.clone();
+    upstream.insert(2, skipped);
+    let mut frames = vec![json!({"type": "response.created",
+        "response": {"id": "resp_replay", "model": "gpt-6.3-astra"}})];
+    for (index, item) in upstream.iter().enumerate() {
+        if item["type"] == "code_interpreter_call" {
+            frames.push(
+                json!({"type": "response.output_item.done", "output_index": index, "item": item}),
+            );
+        } else {
+            frames.extend(codex_item_frames(index, item));
+        }
+    }
+    let mut repeated = upstream.clone();
+    for item in &mut repeated {
+        item["encrypted_content"] = json!("gAAAAA-terminal-differs");
+    }
+    frames.push(json!({"type": "response.completed", "response": {
+        "id": "resp_replay", "status": "completed", "output": repeated}}));
+
+    let client = codex_responses_client_frames("acct-terminal", &frames);
+    let history = codex_client_history(&client);
+    assert_eq!(history.len(), items.len());
+    assert_codex_history_matches(&items, &history, "terminal replay");
+}
+
+fn codex_inseparable_ciphertext(tag: &str) -> Vec<(&'static str, String, Vec<Value>)> {
+    let call = |kind: &str| {
+        json!({"type": kind, "id": "call_item", "call_id": "call_1", "name": "lookup",
+            "arguments": "{\"q\": 1}", "input": "q"})
+    };
+    let output = |kind: &str, blob: &str| {
+        json!({"type": kind, "call_id": "call_1", "output": [
+            {"type": "input_text", "text": "visible result"},
+            {"type": "encrypted_content", "encrypted_content": blob}]})
+    };
+    let compacted =
+        |kind: &str, blob: &str| json!({"type": kind, "id": "cmp_1", "encrypted_content": blob});
+    [
+        "argument",
+        "agent message",
+        "function output",
+        "custom output",
+        "compaction",
+        "compaction_summary",
+        "context_compaction",
+    ]
+    .into_iter()
+    .map(|kind| {
+        let blob = format!("gAAAAA-{tag}-{kind}");
+        let items = match kind {
+            "argument" => vec![json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "namespace": "collaboration", "name": "send_message",
+                "arguments": format!(r#"{{ "target":"worker", "n":12345678901234567890123, "message":"{blob}" }}"#),
+                "encrypted_function_args": ["message"]})],
+            "agent message" => vec![json!({"type": "agent_message", "id": "amsg_1", "author": "/root",
+                "recipient": "/root/worker", "content": [
+                    {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": blob}]})],
+            "function output" => vec![call("function_call"), output("function_call_output", &blob)],
+            "custom output" => vec![call("custom_tool_call"), output("custom_tool_call_output", &blob)],
+            _ => vec![compacted(kind, &blob)],
+        };
+        (kind, blob, items)
+    })
+    .collect()
+}
+
+fn codex_slots(account: &str, rebuilt: bool) -> [(&'static str, SlotContext); 3] {
+    ["same session", "switched slot", "purified session"].map(|case| {
+        let mut ctx = codex_slot(account);
+        ctx.redaction_enabled = rebuilt;
+        ctx.slot_switched = case == "switched slot";
+        ctx.session_purified = case == "purified session";
+        (case, ctx)
+    })
+}
+
+#[test]
+fn codex_compaction_trigger_survives_session_rebuild() {
+    let trigger = json!({"type": "compaction_trigger"});
+    let history = [
+        json!({"type": "custom_tool_call", "name": "sample", "call_id": "call_1", "input": "go"}),
+        json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "done"}),
+        trigger.clone(),
+    ];
+    for (session, ctx) in codex_slots("acct-compact", true) {
+        let sent = codex_next_turn_input(&history, &ctx);
+        assert_eq!(sent.last(), Some(&trigger), "{session}");
+        assert_eq!(sent.iter().filter(|item| **item == trigger).count(), 1);
+    }
+}
+
+#[test]
+fn codex_compaction_trigger_does_not_carry_replay_state_across_sessions() {
+    let mut ctx = codex_slot("acct-compact");
+    ctx.session_purified = true;
+    ctx.redaction_enabled = true;
+    let history = [
+        json!({"type": "item_reference", "id": "item_prior"}),
+        json!({"type": "compaction_trigger", "id": "item_prior"}),
+    ];
+    let sent = codex_next_turn_input(&history, &ctx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["role"], "user");
+}
+
+fn codex_replay_fault(history: &[Value], sent: Result<Value, BuildError>) -> Option<String> {
+    let sent = match sent {
+        Ok(sent) => sent,
+        Err(err) => return Some(format!("refused: {err}")),
+    };
+    let input = sent["body"]["input"].as_array().unwrap();
+    let missing = history.iter().find(|item| !input.contains(item))?;
+    Some(format!("changed: {missing}"))
+}
+
+fn assert_codex_refusal(sent: Result<Value, BuildError>, case: &str, faults: &mut Vec<String>) {
+    match sent {
+        Ok(sent) => {
+            let leaked = sent.to_string().contains("gAAAAA-");
+            faults.push(format!(
+                "{case}: not refused, ciphertext on the wire: {leaked}"
+            ));
+        }
+        Err(err) => {
+            let err = err.to_string();
+            assert!(err.contains("start a new conversation"), "{case}: {err}");
+            assert!(!err.contains("gAAAAA"), "{case}: {err}");
+        }
+    }
+}
+
+#[test]
+fn codex_inseparable_ciphertext_reaches_only_the_account_that_issued_it() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    let mut faults = Vec::new();
+    for (kind, blob, history) in codex_inseparable_ciphertext("known") {
+        record_codex_encrypted_content_owner(&blob, "acct-cipher-a");
+        let mut bare = history.clone();
+        bare[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("encrypted_function_args");
+        for (label, history) in [("", &history), (", label gone", &bare)] {
+            for (session, ctx) in codex_slots("acct-cipher-a", false) {
+                if let Some(fault) = codex_replay_fault(history, codex_next_turn(history, &ctx)) {
+                    faults.push(format!("{kind}{label}, own account, {session}: {fault}"));
+                }
+            }
+            for (session, ctx) in codex_slots("acct-cipher-b", false) {
+                let case = format!("{kind}{label}, other account, {session}");
+                assert_codex_refusal(codex_next_turn(history, &ctx), &case, &mut faults);
+            }
+            for (session, ctx) in codex_slots("acct-cipher-b", true) {
+                let case = format!("{kind}{label}, rebuilt, other account, {session}");
+                let sent = codex_next_turn(history, &ctx);
+                if kind == "argument" {
+                    assert_codex_refusal(sent, &case, &mut faults);
+                } else if sent.unwrap().to_string().contains(&blob) {
+                    faults.push(format!("{case}: ciphertext on the wire"));
+                }
+            }
+        }
+    }
+    let (_, _, history) = codex_inseparable_ciphertext("known").remove(0);
+    for (session, ctx) in codex_slots("acct-cipher-a", true) {
+        let sent = codex_next_turn_input(&history, &ctx);
+        let call = sent.iter().find(|i| i["type"] == "function_call").unwrap();
+        assert_eq!(call["arguments"], history[0]["arguments"], "{session}");
+        assert!(call.get("encrypted_function_args").is_none(), "{session}");
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn codex_inseparable_ciphertext_with_unknown_owner_does_not_follow_a_switch() {
+    let mut faults = Vec::new();
+    for rebuilt in [false, true] {
+        let tag = |session: &str| format!("unknown-{rebuilt}-{}", session.len());
+        for (session, ctx) in codex_slots("acct-unknown-b", rebuilt) {
+            for (kind, blob, history) in codex_inseparable_ciphertext(&tag(session)) {
+                let case = format!("{kind}, rebuilt={rebuilt}, {session}");
+                let sent = codex_next_turn(&history, &ctx);
+                let refused = ctx.slot_switched || ctx.session_purified;
+                if rebuilt && kind != "argument" {
+                    if refused && sent.unwrap().to_string().contains(&blob) {
+                        faults.push(format!("{case}: ciphertext on the wire"));
+                    }
+                } else if refused {
+                    assert_codex_refusal(sent, &case, &mut faults);
+                } else if !rebuilt && let Some(fault) = codex_replay_fault(&history, sent) {
+                    faults.push(format!("{case}: {fault}"));
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn codex_refused_history_continues_on_the_account_it_came_from() {
+    for (kind, _, history) in codex_inseparable_ciphertext("recover") {
+        let [home, home_retry, home_later] = codex_slots("acct-recover-a", false);
+        let others = codex_slots("acct-recover-b", false);
+        let before = history.clone();
+        let sent = codex_next_turn(&history, &home.1);
+        assert_eq!(codex_replay_fault(&history, sent), None, "{kind}");
+        for (session, ctx) in &others {
+            assert!(codex_next_turn(&history, ctx).is_err(), "{kind}, {session}");
+        }
+        for (session, ctx) in [home_retry, home_later] {
+            let sent = codex_next_turn(&history, &ctx);
+            assert_eq!(
+                codex_replay_fault(&history, sent),
+                None,
+                "{kind}, {session}"
+            );
+        }
+        assert_eq!(history, before, "{kind}");
+        let fresh = [json!({"type": "message", "id": "msg_new", "role": "user",
+            "content": [{"type": "input_text", "text": "new conversation"}]})];
+        let sent = codex_next_turn(&fresh, &others[1].1);
+        assert_eq!(codex_replay_fault(&fresh, sent), None, "{kind}");
+    }
+}
+
+#[test]
+fn codex_moved_session_keeps_working_on_its_new_account() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    let reasoning = |owner: &str| {
+        let blob = format!("gAAAAA-moved-{owner}");
+        record_codex_encrypted_content_owner(&blob, owner);
+        json!({"type": "reasoning", "id": format!("rs_{owner}"), "encrypted_content": blob,
+            "summary": [{"type": "summary_text", "text": "Plan"}]})
+    };
+    let (old, new) = (reasoning("acct-moved-a"), reasoning("acct-moved-b"));
+    let mut faults = Vec::new();
+    for (case, recorded, lives_here) in [
+        ("moved here", vec![&old, &new], true),
+        ("moved away", vec![&new, &old], false),
+        ("nothing on record", vec![], false),
+    ] {
+        for rebuilt in [false, true] {
+            for (session, ctx) in codex_slots("acct-moved-b", rebuilt) {
+                let tag = format!("moved-{case}-{rebuilt}-{session}");
+                for (kind, _, items) in codex_inseparable_ciphertext(&tag) {
+                    if rebuilt && kind != "argument" {
+                        continue;
+                    }
+                    let mut history: Vec<Value> = recorded.iter().map(|i| (*i).clone()).collect();
+                    history.extend(items.iter().cloned());
+                    let case = format!("{kind}, {tag}");
+                    let sent = codex_next_turn(&history, &ctx);
+                    let unmarked = session == "same session" && recorded.is_empty();
+                    if !(unmarked || lives_here && !ctx.slot_switched) {
+                        assert_codex_refusal(sent, &case, &mut faults);
+                    } else if rebuilt {
+                        faults.extend(sent.err().map(|err| format!("{case}: refused: {err}")));
+                    } else if let Some(fault) = codex_replay_fault(&items, sent) {
+                        faults.push(format!("{case}: {fault}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn codex_ciphertext_claims_stay_within_marked_items() {
+    use gateway_proto::wire::openai_responses::mark_codex_encrypted_content_invalid;
+    let call = |label: Value| {
+        [
+            json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "lookup",
+            "arguments": r#"{"path":"/srv/shared/readme"}"#, "encrypted_function_args": label}),
+        ]
+    };
+    let [(_, first), ..] = codex_slots("acct-claim-a", false);
+    let [(_, second), ..] = codex_slots("acct-claim-b", false);
+    assert!(codex_next_turn(&call(json!(["path"])), &first).is_ok());
+    assert!(codex_next_turn(&call(json!(["path"])), &second).is_err());
+    for label in [json!([]), Value::Null] {
+        assert!(codex_next_turn(&call(label), &second).is_ok());
+    }
+
+    let compaction =
+        [json!({"type": "compaction", "encrypted_content": "gAAAAA-claim-compaction"})];
+    assert!(codex_next_turn(&compaction, &first).is_ok());
+    assert!(codex_next_turn(&compaction, &second).is_err());
+    mark_codex_encrypted_content_invalid("gAAAAA-claim-compaction");
+    assert!(codex_next_turn(&compaction, &second).is_ok());
+}
+
+#[test]
+fn codex_ciphertext_names_the_one_account_on_record() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    let ask = |items: &[&Value], home: Option<&str>| {
+        codex_ciphertext_account(&json!({"input": items}), "", || home.map(Into::into))
+    };
+    let summary = |blob: &str| json!({"type": "compaction", "encrypted_content": blob});
+    let [a, b, new] = ["a", "b", "new"].map(|name| summary(&format!("gAAAAA-named-{name}")));
+    record_codex_encrypted_content_owner("gAAAAA-named-a", "acct-a");
+    record_codex_encrypted_content_owner("gAAAAA-named-b", "acct-b");
+    let plain = json!({"type": "message", "role": "user", "content": "gAAAAA-named-a"});
+    assert_eq!(ask(&[&plain], Some("acct-b")), None);
+    assert_eq!(
+        ask(&[&a, &new], Some("acct-b")),
+        Some(Some("acct-a".into()))
+    );
+    assert_eq!(ask(&[&a, &b], Some("acct-b")), Some(None));
+    assert_eq!(ask(&[&new], None), Some(None));
+    assert_eq!(ask(&[&new], Some("acct-b")), Some(Some("acct-b".into())));
+    assert_eq!(ask(&[&new], None), Some(Some("acct-b".into())));
+}
+
+#[test]
+fn codex_rebuilt_compactions_stay_with_the_account_they_were_sent_to() {
+    let holds = |blob: &str, ctx: &SlotContext| {
+        let history = [json!({"type": "compaction", "id": "cmp_1", "encrypted_content": blob})];
+        let sent = codex_next_turn(&history, ctx).unwrap().to_string();
+        sent.contains(blob)
+    };
+    let own = codex_slots("acct-rebuilt-a", true);
+    let other = codex_slots("acct-rebuilt-b", true);
+    assert!(!holds("gAAAAA-rebuilt-1", &other[1].1));
+    for (session, ctx) in &own {
+        assert!(holds("gAAAAA-rebuilt-1", ctx), "{session}");
+    }
+    for (session, ctx) in &other {
+        assert!(!holds("gAAAAA-rebuilt-1", ctx), "{session}");
+    }
+}
+
+#[test]
+fn codex_upstream_refusal_does_not_make_a_history_foreign() {
+    use gateway_proto::wire::openai_responses::mark_codex_encrypted_content_invalid;
+    for (kind, blob, history) in codex_inseparable_ciphertext("refused") {
+        mark_codex_encrypted_content_invalid(&blob);
+        let sent = codex_next_turn(&history, &codex_slot("acct-refused"));
+        assert_eq!(codex_replay_fault(&history, sent), None, "{kind}");
+    }
+}
+
+#[test]
+fn codex_declared_encrypted_parameters_do_not_follow_a_switch() {
+    let send_message = json!({"type": "function", "name": "send_message", "parameters": {
+        "type": "object", "properties": {"target": {"type": "string"},
+            "message": {"type": "string", "encrypted": true}}}});
+    let namespaced = json!({"type": "namespace", "name": "collaboration", "tools": [send_message]});
+    let mut faults = Vec::new();
+    for (shape, namespace, tool) in [
+        ("namespaced", json!("collaboration"), &namespaced),
+        ("flat", Value::Null, &send_message),
+    ] {
+        for (case, name, param, label, sealed) in [
+            ("label gone", "send_message", "message", None, true),
+            (
+                "plain by label",
+                "send_message",
+                "message",
+                Some(json!([])),
+                false,
+            ),
+            ("other parameter", "send_message", "target", None, false),
+            ("other tool", "lookup", "message", None, false),
+        ] {
+            for rebuilt in [false, true] {
+                for (session, ctx) in codex_slots("acct-declared", rebuilt) {
+                    let case = format!("{shape}, {case}, rebuilt={rebuilt}, {session}");
+                    let arguments = json!({(param): format!("gAAAAA-{case}")}).to_string();
+                    let mut call = json!({"type": "function_call", "id": "fc_1",
+                        "call_id": "call_1", "name": name, "arguments": arguments});
+                    if !namespace.is_null() {
+                        call["namespace"] = namespace.clone();
+                    }
+                    if let Some(label) = &label {
+                        call["encrypted_function_args"] = label.clone();
+                    }
+                    let sent = codex_next_turn_with_tools(&[call], &ctx, json!([tool]));
+                    if sealed && (ctx.slot_switched || ctx.session_purified) {
+                        assert_codex_refusal(sent, &case, &mut faults);
+                        continue;
+                    }
+                    let sent = sent.unwrap();
+                    let input = sent["body"]["input"].as_array().unwrap();
+                    let call = input.iter().find(|i| i["type"] == "function_call").unwrap();
+                    assert_eq!(call["arguments"], arguments, "{case}");
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn codex_sealed_arguments_that_cannot_be_located_stay_with_their_account() {
+    let mut faults = Vec::new();
+    for (case, arguments, refused) in [
+        (
+            "missing parameter",
+            r#"{"target":"w","msg":"gAAAAA-lost"}"#,
+            true,
+        ),
+        ("cut short", r#"{"target":"w","message":"gAAAAA-lo"#, true),
+        ("not an object", r#"["gAAAAA-lost"]"#, true),
+        ("nothing in it", "{}", false),
+    ] {
+        let history = [
+            json!({"type": "function_call", "id": "fc_lost", "call_id": "call_lost",
+            "name": "send_message", "arguments": arguments, "encrypted_function_args": ["message"]}),
+        ];
+        for rebuilt in [false, true] {
+            for (session, ctx) in codex_slots("acct-lost", rebuilt) {
+                let case = format!("{case}, rebuilt={rebuilt}, {session}");
+                let sent = codex_next_turn(&history, &ctx);
+                if refused && (ctx.slot_switched || ctx.session_purified) {
+                    assert_codex_refusal(sent, &case, &mut faults);
+                } else {
+                    assert!(sent.is_ok(), "{case}");
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn codex_recorded_argument_is_found_under_a_wrong_label() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    record_codex_encrypted_content_owner("gAAAAA-mislabelled", "acct-label-a");
+    let history = [
+        json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+        "name": "send_message", "arguments": r#"{"msg":"gAAAAA-mislabelled"}"#,
+        "encrypted_function_args": ["message"]}),
+    ];
+    let mut faults = Vec::new();
+    for rebuilt in [false, true] {
+        for (session, ctx) in codex_slots("acct-label-b", rebuilt) {
+            let case = format!("rebuilt={rebuilt}, {session}");
+            assert_codex_refusal(codex_next_turn(&history, &ctx), &case, &mut faults);
+        }
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn codex_unrecorded_ciphertext_follows_the_rest_of_its_history() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    record_codex_encrypted_content_owner("gAAAAA-rest-known", "acct-rest-a");
+    let reasoning = json!({"type": "reasoning", "id": "rs_rest", "encrypted_content": "gAAAAA-rest-known",
+        "summary": [{"type": "summary_text", "text": "Plan"}]});
+    let mut faults = Vec::new();
+    for rebuilt in [false, true] {
+        for (kind, _, items) in codex_inseparable_ciphertext(&format!("rest-{rebuilt}")) {
+            if rebuilt && kind != "argument" {
+                continue;
+            }
+            let mut history = vec![reasoning.clone()];
+            history.extend(items);
+            let mut ctx = codex_slot("acct-rest-b");
+            ctx.redaction_enabled = rebuilt;
+            let case = format!("{kind}, rebuilt={rebuilt}");
+            assert_codex_refusal(codex_next_turn(&history, &ctx), &case, &mut faults);
+            ctx.account_id = "acct-rest-a".into();
+            assert!(codex_next_turn(&history, &ctx).is_ok(), "{case}");
+        }
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn codex_summaries_written_by_the_gateway_are_no_ciphertext() {
+    use gateway_proto::wire::openai_responses::encode_compaction_summary;
+    let history = [json!({"type": "compaction", "id": "cmp_own",
+        "encrypted_content": encode_compaction_summary("Checkpoint")})];
+    for (session, mut ctx) in codex_slots("acct-own-summary", false) {
+        ctx.account_id = format!("acct-own-summary, {session}").into();
+        let sent = codex_next_turn(&history, &ctx);
+        assert_eq!(codex_replay_fault(&history, sent), None, "{session}");
+    }
+}
+
+fn codex_separable_ciphertext(tag: &str) -> Vec<Value> {
+    let mut items = codex_replay_items(tag);
+    items.retain(|item| item["type"] != "reasoning" && item.get("encrypted_content").is_some());
+    for item in &mut items {
+        let item = item.as_object_mut().unwrap();
+        if item.remove("encrypted_function_args").is_some() {
+            item.insert("arguments".to_owned(), json!("{\"q\": 1}"));
+        }
+    }
+    items.extend([
+        json!({"type": "web_search_call", "id": "ws_1", "status": "completed",
+            "action": {"type": "search", "query": "weather"}, "encrypted_content": format!("gAAAAA-{tag}-search")}),
+        json!({"type": "tool_search_call", "id": "ts_1", "call_id": "call_ts", "status": "completed",
+            "execution": "server", "arguments": {}, "encrypted_content": format!("gAAAAA-{tag}-tools")}),
+        json!({"type": "image_generation_call", "id": "ig_1", "status": "completed", "result": "aGk=",
+            "encrypted_content": format!("gAAAAA-{tag}-image")}),
+        json!({"type": "local_shell_call", "id": "ls_1", "call_id": "call_ls", "status": "completed",
+            "action": {"type": "exec", "command": ["ls"]}, "encrypted_content": format!("gAAAAA-{tag}-shell")}),
+    ]);
+    items
+}
+
+#[test]
+fn codex_separable_ciphertext_is_all_a_foreign_account_misses() {
+    let mut faults = Vec::new();
+    for (owner, tag) in [("recorded", "sep-known"), ("unknown", "sep-unknown")] {
+        let items = codex_separable_ciphertext(tag);
+        assert_eq!(items.len(), 7);
+        if owner == "recorded" {
+            let mut decoder = ResponsesUpstreamEventDecoder::for_codex("acct-sep-a");
+            for (index, item) in items.iter().enumerate() {
+                let done = json!({"type": "response.output_item.done", "output_index": index, "item": item});
+                decoder
+                    .decode_chunk(None, &done.to_string(), &mut Vec::new())
+                    .unwrap();
+            }
+        }
+        let bare: Vec<Value> = items
+            .iter()
+            .map(|item| {
+                let mut item = item.clone();
+                item.as_object_mut().unwrap().remove("encrypted_content");
+                item
+            })
+            .collect();
+        for (account, session, ctx) in ["acct-sep-a", "acct-sep-b"]
+            .into_iter()
+            .flat_map(|account| codex_slots(account, false).map(|(case, ctx)| (account, case, ctx)))
+        {
+            let kept = match owner {
+                "recorded" => account == "acct-sep-a",
+                _ => session == "same session",
+            };
+            for (item, bare) in items.iter().zip(&bare) {
+                let sent = codex_next_turn_input(std::slice::from_ref(item), &ctx);
+                if !sent.contains(if kept { item } else { bare }) {
+                    let id = &item["id"];
+                    faults.push(format!(
+                        "{owner}, {account}, {session}: {id}: kept={kept} but sent {sent:?}"
+                    ));
+                }
+            }
+        }
+    }
+    let mut empty = json!({"type": "message", "id": "msg_empty", "role": "assistant",
+        "content": [], "encrypted_content": "gAAAAA-unknown-empty"});
+    let [_, (_, switched), _] = codex_slots("acct-sep-b", false);
+    let sent = codex_next_turn_input(std::slice::from_ref(&empty), &switched);
+    assert!(sent.iter().all(|item| item["id"] != "msg_empty"));
+    empty["content"] = json!([{"type": "output_text", "text": "kept"}]);
+    let sent = codex_next_turn_input(std::slice::from_ref(&empty), &switched);
+    assert!(sent.iter().any(|item| item["id"] == "msg_empty"));
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn codex_finished_turn_returns_whole_or_not_at_all() {
+    let items = codex_replay_items("owner");
+    let client = codex_responses_client_frames("acct-owner", &codex_turn_frames(&items, json!([])));
+    let mut history = codex_client_history(&client);
+    for (session, ctx) in codex_slots("acct-owner", false) {
+        let sent = codex_next_turn_input(&history, &ctx);
+        assert_codex_history_matches(&items, &sent, session);
+    }
+    for (session, ctx) in codex_slots("acct-other", false) {
+        assert!(codex_next_turn(&history, &ctx).is_err(), "{session}");
+    }
+    history.retain(|item| item["id"] != "fc_sealed_args");
+    for (session, ctx) in codex_slots("acct-other", false) {
+        let sent = codex_next_turn_input(&history, &ctx);
+        assert!(!json!(sent).to_string().contains("gAAAAA-"), "{session}");
+        let find = |id: &str| sent.iter().find(|item| item["id"] == id).unwrap();
+        assert_eq!(find("fc_plain_args")["encrypted_function_args"], json!([]));
+        assert_eq!(find("msg_parts")["content"], history[1]["content"]);
+        for call in ["call_2", "call_3", "call_4"] {
+            let kinds = sent.iter().filter(|item| item["call_id"] == call).count();
+            assert_eq!(kinds, 2, "{call}");
+        }
+    }
+}
+
+#[test]
+fn codex_item_fidelity_leaves_other_client_protocols_unchanged() {
+    use gateway_proto::wire::ClientStreamEncoder;
+    use gateway_proto::wire::anthropic::AnthropicStreamEncoder;
+    use gateway_proto::wire::gemini::GeminiStreamEncoder;
+    use gateway_proto::wire::openai_chat::OpenAiChatStreamEncoder;
+
+    let items = codex_replay_items("protocols");
+    let mut frames = codex_turn_frames(&items, json!(items));
+    overlap_codex_calls(&mut frames);
+
+    let run = |mut decoder: ResponsesUpstreamEventDecoder,
+               encoder: &mut dyn ClientStreamEncoder|
+     -> Vec<Vec<Value>> {
+        frames
+            .iter()
+            .map(|frame| {
+                let mut events = Vec::new();
+                decoder
+                    .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
+                    .unwrap();
+                let mut sse = bytes::BytesMut::new();
+                for event in events {
+                    encoder.encode(event, &mut sse).unwrap();
+                }
+                std::str::from_utf8(&sse)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                    .map(|mut value| {
+                        value.as_object_mut().unwrap().remove("created");
+                        value
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let encoders: [fn() -> Box<dyn ClientStreamEncoder>; 3] = [
+        || Box::new(OpenAiChatStreamEncoder::new()),
+        || Box::new(AnthropicStreamEncoder::new()),
+        || Box::new(GeminiStreamEncoder::new(true)),
+    ];
+    for make in encoders {
+        let codex = run(
+            ResponsesUpstreamEventDecoder::for_codex("acct-protocols"),
+            make().as_mut(),
+        );
+        let direct = run(ResponsesUpstreamEventDecoder::new(), make().as_mut());
+        assert!(codex.iter().flatten().count() > items.len());
+        assert_eq!(codex, direct);
+    }
+
+    let mut direct = ResponsesUpstreamEventDecoder::new().with_account_id("acct-protocols");
+    let mut events = Vec::new();
+    for frame in &frames {
+        direct
+            .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
+            .unwrap();
+    }
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        FlatStreamEvent::ItemMeta {
+            upstream_item: Some(_),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn responses_local_tool_callbacks_promote_stop_reason_to_tool_use_unless_answered() {
+    for (call_type, out_type, payload_field) in [
+        (
+            "shell_call",
+            "shell_call_output",
+            json!({"action": {"commands": ["ls"]}}),
+        ),
+        (
+            "local_shell_call",
+            "local_shell_call_output",
+            json!({"action": {"type": "exec", "command": ["ls"]}}),
+        ),
+        (
+            "apply_patch_call",
+            "apply_patch_call_output",
+            json!({"operation": {"type": "update_file", "path": "a.rs", "diff": "+x"}}),
+        ),
+    ] {
+        let mut call_item = json!({
+            "type": call_type,
+            "id": "item_1",
+            "call_id": "call_local_1",
+            "status": "completed",
+        });
+        for (k, v) in payload_field.as_object().unwrap() {
+            call_item[k] = v.clone();
+        }
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_local_cb",
+                "status": "completed",
+                "model": "gpt-5.4",
+                "output": [call_item]
+            }
+        });
+        let mut dec = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        dec.decode_json_events(&completed, &mut events).unwrap();
+        let mut col = FlatResultCollector::new();
+        col.extend_events(events);
+        let collected = col.finish().unwrap();
+        assert_eq!(
+            collected.stop_reason,
+            FlatStopReason::ToolUse,
+            "unanswered {call_type} must promote stop_reason to ToolUse"
+        );
+
+        let mut paired = completed.clone();
+        paired["response"]["output"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "type": out_type,
+                "id": "out_1",
+                "call_id": "call_local_1",
+                "status": "completed",
+                "output": "ok"
+            }));
+        let mut dec2 = ResponsesUpstreamEventDecoder::new();
+        let mut events2 = Vec::new();
+        dec2.decode_json_events(&paired, &mut events2).unwrap();
+        let mut col2 = FlatResultCollector::new();
+        col2.extend_events(events2);
+        let collected2 = col2.finish().unwrap();
+        assert_eq!(
+            collected2.stop_reason,
+            FlatStopReason::EndTurn,
+            "answered {call_type} + {out_type} must remain EndTurn"
+        );
+    }
+
+    let orig = json!({
+        "type": "local_shell_call",
+        "id": "lsh_orig",
+        "call_id": "call_sh_orig",
+        "status": "completed",
+        "action": {"type": "exec", "command": ["ls"]},
+        "encrypted_content": "gAAAAA-original"
+    });
+    let mut mutated = orig.clone();
+    mutated["encrypted_content"] = json!("gAAAAA-terminal-differs");
+    let frames = vec![
+        json!({"type": "response.created", "response": {"id": "resp_lsh", "model": "gpt-5.4"}}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": orig}),
+        json!({"type": "response.completed", "response": {
+            "id": "resp_lsh",
+            "status": "completed",
+            "output": [mutated]
+        }}),
+    ];
+    let client = codex_responses_client_frames("acct-lsh-replay", &frames);
+    let done_items: Vec<Value> = client
+        .into_iter()
+        .flatten()
+        .filter(|f| f["type"] == "response.output_item.done")
+        .map(|f| f["item"].clone())
+        .collect();
+    assert_eq!(done_items, vec![orig]);
+}
+
+#[test]
+fn codex_decoder_records_nested_encrypted_content_parts_owner() {
+    use gateway_proto::wire::openai_responses::codex_encrypted_content_owner;
+
+    let agent_blob = "gAAAAA-decoder-nested-agent-msg-a";
+    let output_blob = "gAAAAA-decoder-nested-tool-output-a";
+    let agent_item = json!({
+        "type": "agent_message",
+        "id": "am_nested_1",
+        "author": "/root",
+        "recipient": "/root/w",
+        "content": [
+            {"type": "input_text", "text": "Payload:\n"},
+            {"type": "encrypted_content", "encrypted_content": agent_blob}
+        ]
+    });
+    let output_item = json!({
+        "type": "function_call_output",
+        "id": "fco_nested_1",
+        "call_id": "call_nested_1",
+        "output": [
+            {"type": "input_text", "text": "visible"},
+            {"type": "encrypted_content", "encrypted_content": output_blob}
+        ]
+    });
+    let mut dec = ResponsesUpstreamEventDecoder::for_codex("acct-nested-a");
+    let mut events = Vec::new();
+    for (idx, item) in [&agent_item, &output_item].into_iter().enumerate() {
+        let frame = json!({
+            "type": "response.output_item.done",
+            "output_index": idx,
+            "item": item,
+        });
+        dec.decode_chunk(
+            Some("response.output_item.done"),
+            &frame.to_string(),
+            &mut events,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        codex_encrypted_content_owner(agent_blob).as_deref(),
+        Some("acct-nested-a")
+    );
+    assert_eq!(
+        codex_encrypted_content_owner(output_blob).as_deref(),
+        Some("acct-nested-a")
+    );
+
+    let history = [agent_item, output_item];
+    let mut own_switched = codex_slot("acct-nested-a");
+    own_switched.slot_switched = true;
+    own_switched.session_purified = true;
+    assert!(
+        codex_next_turn(&history, &own_switched).is_ok(),
+        "issuing account must still accept its own nested encrypted_content parts"
+    );
+
+    let other = codex_slot("acct-nested-b");
+    let err = codex_next_turn(&history, &other).unwrap_err().to_string();
+    assert!(err.contains("start a new conversation"), "{err}");
 }

@@ -1,15 +1,3 @@
-//! Schedule-state and bookkeeping routes of a slot: they only rewrite record fields, on the slot's
-//! serial queue, through vm2-slot's schedule helpers (`schedule_state`), plus scheduler / account
-//! notifications through [`SlotSchedRuntime`].
-//!
-//! * `POST /vms/:id/schedulable` (panel-routes.mjs:7356) — `setScheduleOff`
-//! * `POST /vms/schedule/hold` / `resume` (:7332 / :7347) — maintenance hold on every schedulable slot
-//! * `POST /vms/:id/auto-stop/cancel` (:9858) — `buildAutoStopCancelled`
-//! * `PATCH /vms/:id/owner` (:6302) — `persistVmOwner`
-//! * `POST /vms/:id/activate` / `deactivate` (:7450 / :7465) — legacy active pointer
-//! * `POST /vms/:id/cooldown/clear` (:7425, panel-api.mjs:392) and `circuit/reset` (:7438, :507)
-//! * `GET /vms/fleet-status` (:5477) — vm2-slot `fleet::fleet_status`
-
 use super::js::{or, string_or_empty, trim, truthy};
 use super::lifecycle::no_lifecycle;
 use super::list::{service, unavailable};
@@ -32,48 +20,37 @@ use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::to_serde;
 use vm2_slot::lifecycle::SlotLifecycle;
 use vm2_slot::schedule_state::{
-    apply_clear_hold, apply_hold, apply_schedule_off, migrate_schedule_record,
+    apply_clear_hold, apply_schedule_off, migrate_schedule_record, runtime_hold_tag,
 };
 use vm2_slot::vm_file::Patch;
 
-/// Scheduler / account side effects of the schedule routes (vm2d glue).
+mod drain;
+pub use drain::recover_pending_drains;
+
 #[async_trait]
 pub trait SlotSchedRuntime: Send + Sync {
     async fn lock_codex_schedule(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>>;
     fn owns_codex(&self, vm: &Value) -> bool;
     fn unrest_codex(&self, vm: &Value, clear_ban: bool) -> bool;
-    /// `schedulerRuntime.unrestNode(formatNodeKey('claude_vm', id))`.
     async fn unrest_node(&self, vm_id: &str);
-    /// `schedulerRuntime.unrestNode(formatNodeKey(nodeType, id), { clearBan })`.
     async fn unrest_node_with_options(&self, vm_id: &str, clear_ban: bool) {
         let _ = clear_ban;
         self.unrest_node(vm_id).await;
     }
-    /// A person enabled this slot or lifted its ban: automatic stops made before now are undone
-    /// and only newer evidence may stop it again.
     async fn manual_enabled(&self, vm_id: &str) {
         let _ = vm_id;
     }
-    /// `poolScheduler.notifyCapacity(key)`.
     fn notify_capacity(&self, key: &str);
-    /// `waitForSlotDrain(poolScheduler, ids)` → `(drained, inflight)`.
     async fn wait_drained(&self, ids: &[String]) -> (bool, f64);
-    /// `clearVmCooldown`'s runtime part: clear account cooldowns / usage 429 flags / stale header
-    /// blocks for these keys, release sticky sessions → `(runtime_cleared, usage_flag_cleared, headers_refreshed)`.
     async fn clear_account_cooldowns(
         &self,
         vm: &Value,
         keys: &[String],
     ) -> Result<(u32, u32, u32), StatusCode>;
-    /// `panelUsers.getById(id)` exists.
     fn user_exists(&self, id: &str) -> bool;
-    /// `afoBackendModeStore.getConfig().allow_external_owner_ids`.
     fn allow_external_owner_ids(&self) -> bool;
-    /// `supplierTagStore.get('vm', id)`.
     fn supplier_tag(&self, vm_id: &str) -> Option<Value>;
-    /// `accountQuota.ensure(...)` + `reloadActiveVm` after the active pointer moved.
     fn active_changed(&self, vm_id: Option<&str>);
-    /// `lifecycleTracker.recordEvent` / `onCredentialStateChange` (camelCase Node payloads).
     fn lifecycle_event(&self, kind: &str, event: Value);
 }
 
@@ -137,6 +114,87 @@ fn now_ms(lc: &SlotLifecycle) -> i64 {
     lc.deps.clock.now_ms()
 }
 
+pub async fn siwc_enabled(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = seg4(&meta.path);
+    let body = read_json_body_or_empty(body, 8192).await;
+    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+        return json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": { "code": "siwc_enabled_required", "message": "enabled required" } }),
+        );
+    };
+    if enabled {
+        return json(
+            StatusCode::CONFLICT,
+            &json!({"ok":false,"error":{"code":"siwc_keepalive_only","message":"独立 SIWC 仅用于保活"}}),
+        );
+    }
+    let id2 = id.clone();
+    let lc2 = lc.clone();
+    let rt = svc.sched_runtime.clone();
+    let out = lc
+        .exec
+        .run(&id, move || async move {
+            let Some(current) = lc2.deps.store.read(&id2).ok().flatten() else {
+                return vm_not_found_make();
+            };
+            let cur = obj_value(&current);
+            if !cur
+                .pointer("/codex/siwc")
+                .is_some_and(Value::is_object)
+            {
+                return json(
+                    StatusCode::CONFLICT,
+                    &json!({ "ok": false, "error": { "code": "siwc_not_configured", "message": "槽位没有 SIWC 凭据" } }),
+                );
+            }
+            let _guard = lock_schedule(rt.as_deref(), &id2, true).await;
+            let saved = match lc2.deps.store.patch(&id2, |vm| {
+                let mut codex = match vm.get("codex") {
+                    Some(JsValue::Object(value)) => value.clone(),
+                    _ => return Patch::Skip,
+                };
+                let mut siwc = match codex.get("siwc") {
+                    Some(JsValue::Object(value)) => value.clone(),
+                    _ => return Patch::Skip,
+                };
+                siwc.set("enabled", enabled);
+                codex.set("siwc", siwc);
+                vm.set("codex", codex);
+                vm.set(
+                    "updated_at",
+                    vm2_store::jscompat_local::iso_from_ms(now_ms(&lc2)),
+                );
+                Patch::Mutated
+            }) {
+                Ok(Some(saved)) => saved,
+                Ok(None) => return vm_not_found_make(),
+                Err(_) => return crate::response::internal_error(),
+            };
+            if let Some(r) = rt.as_ref() {
+                r.notify_capacity(&id2);
+            }
+            let stored = obj_value(&saved);
+            json(
+                StatusCode::OK,
+                &json!({ "ok": true, "data": {
+                    "id": id2,
+                    "enabled": stored.pointer("/codex/siwc/enabled").and_then(Value::as_bool).unwrap_or(false),
+                }}),
+            )
+        })
+        .await;
+    out.unwrap_or_else(|e| busy(&e.to_string()))
+}
+
 static RECOVERABLE_DEAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(?i)oauth_revoked|oauth_invalid_grant|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|credential_refresh_failed").expect("re")
 });
@@ -145,7 +203,6 @@ static CREDENTIAL_FAILURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLo
     regex::Regex::new(r"(?i)oauth_revoked|oauth_invalid_grant|invalid_grant|refresh_token_missing|token has been revoked|token_revoked|invalidated oauth token").expect("re")
 });
 
-/// `POST /api/panel/vms/:id/schedulable`.
 pub async fn schedulable(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -178,6 +235,8 @@ pub async fn schedulable(
                 || rt.as_ref().is_some_and(|r| !r.owns_codex(&cur))) {
                 return changed_grant();
             }
+            let watchdog = lc2.deps.watchdog.clone();
+            let mut active_runtime_hold = false;
             let refresh_err = if is_codex {
                 or(&[
                     cur.get("refresh_error"),
@@ -210,9 +269,23 @@ pub async fn schedulable(
             let mut before = None;
             let saved = lc2.deps.store.patch(&id2, |vm| {
                 if is_codex && !same_grant(&cur, vm) { return Patch::Skip; }
+                if on && is_slot_runtime_maintenance_hold(vm) && watchdog.is_held(&id2) {
+                    active_runtime_hold = true;
+                    return Patch::Skip;
+                }
                 if is_codex && on { before = Some(vm.clone()); }
                 migrate_schedule_record(vm);
                 let pending = vm2_slot::lifecycle::pending_auto_stop(vm);
+                if on && should_clear_runtime_hold_for_schedulable(vm, watchdog.is_held(&id2)) {
+                    let tag = vm
+                        .get("schedule_hold")
+                        .and_then(|h| h.get("detail"))
+                        .and_then(|d| d.get("tag"))
+                        .and_then(JsValue::as_str);
+                    if let Some(tag) = tag {
+                        apply_clear_hold(vm, "maintenance", Some(&JsValue::from(tag)), now);
+                    }
+                }
                 apply_schedule_off(vm, !on, reason.as_deref(), now, true);
                 if on && pending.is_some() && vm2_slot::lifecycle::pending_auto_stop(vm).is_none() {
                     cancelled = pending;
@@ -222,6 +295,12 @@ pub async fn schedulable(
             let Some(saved) = saved.ok().flatten() else {
                 return vm_not_found_make();
             };
+            if active_runtime_hold {
+                return json(
+                    StatusCode::CONFLICT,
+                    &json!({ "ok": false, "error": { "code": "maintenance_in_progress", "message": "槽位正在维护中，请等待维护操作完成" }, "data": { "id": id2, "schedulable": false } }),
+                );
+            }
             if is_codex && !same_grant(&cur, &saved) { return changed_grant(); }
             let summary = summarize_vm(&obj_value(&saved), now as f64);
             let clear_ban = body.get("clear_ban").and_then(Value::as_bool).unwrap_or(false);
@@ -333,40 +412,57 @@ fn is_maintenance_hold(vm: &JsObject, tag: &str) -> bool {
         && vm.get("schedule_disabled_reason").and_then(JsValue::as_str) == Some(tag)
 }
 
-async fn hold_one(lc: &Arc<SlotLifecycle>, id: &str, tag: &str) -> bool {
-    let (lc2, id2, tag2) = (lc.clone(), id.to_owned(), tag.to_owned());
-    lc.exec
-        .run(id, move || async move {
-            let now = now_ms(&lc2);
-            lc2.deps
-                .store
-                .patch(&id2, |vm| {
-                    migrate_schedule_record(vm);
-                    let mut d = JsObject::new();
-                    d.set("tag", tag2.clone());
-                    let _ = apply_hold(vm, "maintenance", Some(JsValue::Object(d)), now);
-                    Patch::Mutated
-                })
-                .ok()
-                .flatten()
-                .is_some()
-        })
-        .await
-        .unwrap_or(false)
+fn is_slot_runtime_maintenance_hold(vm: &JsObject) -> bool {
+    vm.get("schedule_hold").and_then(runtime_hold_tag).is_some()
 }
 
-async fn resume_one(lc: &Arc<SlotLifecycle>, id: &str, tag: &str) -> bool {
+fn is_resume_candidate(vm: &JsObject, requested_tag: &str, active: bool) -> bool {
+    if active {
+        return false;
+    }
+    if let Some(operation) = vm.get("kernel_operation").and_then(|op| op.get("id"))
+        && vm
+            .get("schedule_hold")
+            .and_then(|h| h.get("detail"))
+            .and_then(|d| d.get("tag"))
+            == Some(operation)
+    {
+        return false;
+    }
+    (requested_tag == "maintenance" && is_slot_runtime_maintenance_hold(vm))
+        || is_maintenance_hold(vm, requested_tag)
+}
+
+fn should_clear_runtime_hold_for_schedulable(vm: &JsObject, active: bool) -> bool {
+    is_slot_runtime_maintenance_hold(vm) && !active
+}
+
+fn maintenance_clear_tag(vm: &JsObject, requested_tag: &str) -> JsValue {
+    if requested_tag == "maintenance"
+        && let Some(tag) = vm.get("schedule_hold").and_then(runtime_hold_tag)
+    {
+        return JsValue::from(tag);
+    }
+    JsValue::from(requested_tag)
+}
+
+async fn resume_one(
+    lc: &Arc<SlotLifecycle>,
+    id: &str,
+    tag: &str,
+    expected: Option<JsValue>,
+) -> bool {
     let (lc2, id2, tag2) = (lc.clone(), id.to_owned(), tag.to_owned());
     lc.exec
         .run(id, move || async move {
-            let Some(vm) = lc2.deps.store.read(&id2).ok().flatten() else {
-                return false;
-            };
-            if !is_maintenance_hold(&vm, &tag2) {
-                return false;
-            }
             let now = now_ms(&lc2);
+            let mut cleared = false;
             let saved = lc2.deps.store.patch(&id2, |vm| {
+                if vm.get("schedule_hold") != expected.as_ref()
+                    || !is_resume_candidate(vm, &tag2, lc2.deps.watchdog.is_held(&id2))
+                {
+                    return Patch::Skip;
+                }
                 migrate_schedule_record(vm);
                 if vm
                     .get("schedule_hold")
@@ -376,19 +472,21 @@ async fn resume_one(lc: &Arc<SlotLifecycle>, id: &str, tag: &str) -> bool {
                 {
                     return Patch::Skip;
                 }
-                apply_clear_hold(vm, "maintenance", Some(&JsValue::from(tag2.clone())), now);
+                let clear_tag = maintenance_clear_tag(vm, &tag2);
+                apply_clear_hold(vm, "maintenance", Some(&clear_tag), now);
+                cleared = vm.get("schedule_hold").is_none();
                 Patch::Mutated
             });
-            saved
-                .ok()
-                .flatten()
-                .is_some_and(|v| v.get("schedulable") != Some(&JsValue::Bool(false)))
+            cleared
+                && saved
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v.get("schedulable") != Some(&JsValue::Bool(false)))
         })
         .await
         .unwrap_or(false)
 }
 
-/// `POST /api/panel/vms/schedule/hold`.
 pub async fn schedule_hold(State(state): State<PanelState>, body: Body) -> Response {
     let (svc, lc) = match ctx(&state) {
         Ok(v) => v,
@@ -396,38 +494,52 @@ pub async fn schedule_hold(State(state): State<PanelState>, body: Body) -> Respo
     };
     let body = read_json_body_or_empty(body, 8192).await;
     let tag = hold_reason(&body);
-    let mut held = Vec::new();
-    for (id, vm) in vm2_slot::vm_file::scan_vm_records(&lc.deps.store.vms_dir()).0 {
-        if vm.get("schedulable") == Some(&JsValue::Bool(false)) {
-            continue;
+    let success = |paused: usize| {
+        json(
+            StatusCode::OK,
+            &json!({ "ok": true, "data": { "paused": paused, "inflight": 0, "drained": true } }),
+        )
+    };
+    let mut candidates = vm2_slot::vm_file::scan_vm_records(&lc.deps.store.vms_dir())
+        .0
+        .into_iter()
+        .filter(|(_, vm)| vm.get("schedulable") != Some(&JsValue::Bool(false)))
+        .peekable();
+    if candidates.peek().is_none() {
+        return success(0);
+    }
+    let mut pending = match drain::PendingDrain::begin(lc.deps.store.clone()) {
+        Ok(pending) => pending,
+        Err(e) => {
+            tracing::warn!(kind = ?e.kind(), "[slots] cannot start panel drain");
+            return crate::response::internal_error();
         }
-        if hold_one(&lc, &id, &tag).await {
-            held.push(id);
+    };
+    for (id, _) in candidates {
+        if pending.hold(&lc, id, &tag).await.is_err() {
+            tracing::warn!("[slots] failed to acquire panel hold, rolling back batch");
+            return crate::response::internal_error();
         }
     }
+    let paused = pending.ids().len();
     let (drained, inflight) = match svc.sched_runtime.as_ref() {
-        Some(r) => r.wait_drained(&held).await,
+        Some(r) => r.wait_drained(pending.ids()).await,
         None => (true, 0.0),
     };
     if !drained {
-        let mut restored = 0;
-        for id in &held {
-            if resume_one(&lc, id, &tag).await {
-                restored += 1;
-            }
-        }
+        let restored = pending.rollback();
         return json(
             StatusCode::CONFLICT,
-            &json!({ "ok": false, "error": { "code": "slots_busy", "message": "在途请求未结束，已恢复调度" }, "data": { "paused": held.len(), "restored": restored, "inflight": inflight, "drained": false } }),
+            &json!({ "ok": false, "error": { "code": "slots_busy", "message": "在途请求未结束，已恢复调度" }, "data": { "paused": paused, "restored": restored, "inflight": inflight, "drained": false } }),
         );
     }
-    json(
-        StatusCode::OK,
-        &json!({ "ok": true, "data": { "paused": held.len(), "inflight": 0, "drained": true } }),
-    )
+    if let Err(e) = pending.commit() {
+        tracing::warn!(kind = ?e.kind(), "[slots] cannot commit panel drain");
+        return crate::response::internal_error();
+    }
+    success(paused)
 }
 
-/// `POST /api/panel/vms/schedule/resume`.
 pub async fn schedule_resume(State(state): State<PanelState>, body: Body) -> Response {
     let (_svc, lc) = match ctx(&state) {
         Ok(v) => v,
@@ -437,10 +549,10 @@ pub async fn schedule_resume(State(state): State<PanelState>, body: Body) -> Res
     let tag = hold_reason(&body);
     let mut restored = 0;
     for (id, vm) in vm2_slot::vm_file::scan_vm_records(&lc.deps.store.vms_dir()).0 {
-        if !is_maintenance_hold(&vm, &tag) {
+        if !is_resume_candidate(&vm, &tag, lc.deps.watchdog.is_held(&id)) {
             continue;
         }
-        if resume_one(&lc, &id, &tag).await {
+        if resume_one(&lc, &id, &tag, vm.get("schedule_hold").cloned()).await {
             restored += 1;
         }
     }
@@ -450,7 +562,6 @@ pub async fn schedule_resume(State(state): State<PanelState>, body: Body) -> Res
     )
 }
 
-/// `POST /api/panel/vms/:id/auto-stop/cancel`.
 pub async fn auto_stop_cancel(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -477,8 +588,6 @@ pub async fn auto_stop_cancel(
                     &json!({ "ok": true, "data": { "cancelled": false, "auto_stop": summarize_auto_stop(cur.get("auto_stop").map(to_serde).as_ref(), now as f64) } }),
                 );
             };
-            // buildAutoStopCancelled: `{ ...sanitizeAutoStop(existing), state: 'cancelled', cancelled_at,
-            // cancelled_by, cancel_reason }` (dead-slot-reaper.mjs:380).
             let cur_v = obj_value(&cur);
             let mut rec = match super::summary::sanitize_auto_stop(cur_v.get("auto_stop")) {
                 Some(Value::Object(m)) => m,
@@ -525,7 +634,6 @@ pub async fn auto_stop_cancel(
     out.unwrap_or_else(|e| busy(&e.to_string()))
 }
 
-/// `PATCH /api/panel/vms/:id/owner`.
 pub async fn owner(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -626,7 +734,6 @@ fn active_id(lc: &SlotLifecycle) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `POST /api/panel/vms/:id/activate`.
 pub async fn activate(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -644,7 +751,6 @@ pub async fn activate(
         &vm2_slot::json_bridge::from_serde(&json!({ "active_vm": id, "updated_at": at })),
     );
     let path = active_path(&lc);
-    // P1-6 (N2): Hold shared `active.json` pointer lock across atomic write AND runtime notification
     // so concurrent D3 stale-pointer cleanup can never race and remove a newly activated live slot.
     let write_ok = vm2_slot::vm_file::with_active_pointer_lock(&path, |_| {
         if !lc.deps.store.exists(&id) {
@@ -675,7 +781,6 @@ fn remove_active_pointer_locked(locked_path: &std::path::Path) -> std::io::Resul
     }
 }
 
-/// `POST /api/panel/vms/:id/deactivate`.
 pub async fn deactivate(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -781,7 +886,6 @@ pub async fn clear_cooldown_for_vm(
     Ok((refreshed, counts))
 }
 
-/// `POST /api/panel/vms/:id/cooldown/clear` (`clearVmCooldown`, panel-api.mjs:392).
 pub async fn cooldown_clear(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -869,7 +973,6 @@ pub async fn cooldown_clear(
     out.unwrap_or_else(|e| busy(&e.to_string()))
 }
 
-/// `POST /api/panel/vms/:id/circuit/reset` (`resetVmCircuit`, panel-api.mjs:507).
 pub async fn circuit_reset(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -931,7 +1034,6 @@ pub async fn circuit_reset(
 
 /// Request body of [`maintain`]: switches only. Sizes are decided on the record inside the
 /// command, never taken from the caller's preview. Only an explicit `"dry_run": false` changes
-/// anything: the command stops slots and rewrites disks.
 fn maintain_options(body: &Value) -> Option<vm2_slot::maintain::Options> {
     let body = body.as_object()?;
     let flag = |k: &str| match body.get(k) {
@@ -965,8 +1067,6 @@ fn maintain_options(body: &Value) -> Option<vm2_slot::maintain::Options> {
     })
 }
 
-/// `POST /api/panel/vms/:id/maintain`: the per-slot part of `vm-maintain`, run inside the
-/// gateway so that record writes and disk expansion are serialized with the slot's other work.
 pub async fn maintain(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1003,7 +1103,6 @@ pub async fn maintain(
     }
 }
 
-/// `GET /api/panel/vms/fleet-status`.
 pub async fn fleet_status(State(state): State<PanelState>) -> Response {
     let (_svc, lc) = match ctx(&state) {
         Ok(v) => v,
@@ -1019,7 +1118,6 @@ pub async fn fleet_status(State(state): State<PanelState>) -> Response {
     )
 }
 
-/// Remove recoverable cooldown / temporary-park fields from both Claude and Codex VM records.
 fn strip_vm_record_cooldown_fields(r: &mut vm2_slot::jscompat_local::json::JsObject) {
     if let Some(JsValue::Object(c)) = r.get_mut("claude") {
         c.remove("temp_unschedulable_until");
@@ -1087,14 +1185,11 @@ mod p1_5_deactivate_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(tmp.join("active.json/nested")).unwrap();
-        // Unlinking a directory fails (EISDIR / EPERM) — MUST propagate as Err, never Ok!
         assert!(
             remove_active_pointer_locked(&tmp.join("active.json")).is_err(),
             "P1-5: non-NotFound unlink error must propagate"
         );
-        // Missing file succeeds idempotently.
         assert!(remove_active_pointer_locked(&tmp.join("missing.json")).is_ok());
-        // Regular file is removed cleanly.
         let regular = tmp.join("ok.json");
         std::fs::write(&regular, b"{}").unwrap();
         assert!(remove_active_pointer_locked(&regular).is_ok());
@@ -1153,5 +1248,449 @@ mod cooldown_clear_tests {
             out.pointer("/codex/extra/codex_7d_reset_at"),
             Some(&json!("2026-12-25T00:00:00.000Z"))
         );
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use crate::handlers::slots::credw::refresh::admin_refresh_tests::test_lifecycle;
+    use crate::handlers::slots::{ListInputs, SlotDataSource, SlotsService};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    #[derive(Default)]
+    struct Drain {
+        entered: Notify,
+        result: parking_lot::Mutex<Option<bool>>,
+    }
+
+    #[async_trait]
+    impl SlotDataSource for Drain {
+        async fn records(&self) -> Vec<Value> {
+            unreachable!()
+        }
+        async fn inputs(&self, _: &[Value], _: bool) -> ListInputs {
+            unreachable!()
+        }
+    }
+
+    #[async_trait]
+    impl SlotSchedRuntime for Drain {
+        async fn wait_drained(&self, ids: &[String]) -> (bool, f64) {
+            if ids.is_empty() {
+                return (true, 0.0);
+            }
+            assert_eq!(ids, ["vm-a", "vm-b"]);
+            if let Some(drained) = *self.result.lock() {
+                return (drained, if drained { 0.0 } else { 1.0 });
+            }
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+        async fn lock_codex_schedule(&self, _: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+            unreachable!()
+        }
+        fn owns_codex(&self, _: &Value) -> bool {
+            unreachable!()
+        }
+        fn unrest_codex(&self, _: &Value, _: bool) -> bool {
+            unreachable!()
+        }
+        async fn unrest_node(&self, _: &str) {
+            unreachable!()
+        }
+        fn notify_capacity(&self, _: &str) {
+            unreachable!()
+        }
+        async fn clear_account_cooldowns(
+            &self,
+            _: &Value,
+            _: &[String],
+        ) -> Result<(u32, u32, u32), StatusCode> {
+            unreachable!()
+        }
+        fn user_exists(&self, _: &str) -> bool {
+            unreachable!()
+        }
+        fn allow_external_owner_ids(&self) -> bool {
+            unreachable!()
+        }
+        fn supplier_tag(&self, _: &str) -> Option<Value> {
+            unreachable!()
+        }
+        fn active_changed(&self, _: Option<&str>) {
+            unreachable!()
+        }
+        fn lifecycle_event(&self, _: &str, _: Value) {
+            unreachable!()
+        }
+    }
+
+    struct Fixture {
+        lc: Arc<SlotLifecycle>,
+        drain: Arc<Drain>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(vm2_slot::lifecycle::power::uuid_v4());
+            std::fs::create_dir_all(root.join("vms")).unwrap();
+            let lc = test_lifecycle(&root);
+            for id in ["vm-a", "vm-b"] {
+                let mut vm = JsObject::new();
+                vm.set("id", id);
+                vm.set("schedulable", true);
+                lc.deps.store.write(id, &vm).unwrap();
+            }
+            Self {
+                lc,
+                drain: Arc::default(),
+            }
+        }
+
+        fn state(&self) -> PanelState {
+            let mut slots = SlotsService::new(self.drain.clone(), Arc::new(|| 0))
+                .with_lifecycle(self.lc.clone());
+            slots.sched_runtime = Some(self.drain.clone());
+            crate::state::PanelStateBuilder::new(
+                crate::config::PanelConfig::from_env(crate::config::Env::from_pairs([(
+                    "VM2API_ADMIN_USER",
+                    "admin",
+                )])),
+                Arc::new(crate::store::MemorySettings::new()),
+                Arc::new(crate::store::MemoryUsers::new()),
+                Arc::new(crate::store::MemorySessions::new()),
+            )
+            .slots(Arc::new(slots))
+            .build()
+        }
+
+        fn records(&self) -> [Value; 2] {
+            ["vm-a", "vm-b"].map(|id| obj_value(&self.lc.deps.store.read(id).unwrap().unwrap()))
+        }
+
+        async fn draining(&self) -> tokio::task::JoinHandle<Response> {
+            let task = tokio::spawn(schedule_hold(State(self.state()), Body::empty()));
+            timeout(Duration::from_secs(3), self.drain.entered.notified())
+                .await
+                .unwrap();
+            task
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(self.lc.deps.store.project_root()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_drain_restores_both_slots() {
+        let f = Fixture::new();
+        let path = "/api/panel/vms/schedule/hold";
+        let app = axum::Router::new()
+            .route(path, axum::routing::post(schedule_hold))
+            .with_state(f.state());
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), f.drain.entered.notified())
+            .await
+            .unwrap();
+        for vm in f.records() {
+            assert_eq!(vm["schedulable"], false);
+            assert_eq!(vm["schedule_disabled_reason"], "maintenance");
+        }
+        drop(client);
+        let restored = timeout(Duration::from_secs(3), async {
+            while f
+                .records()
+                .iter()
+                .any(|vm| vm["schedulable"] != true || vm.get("schedule_hold").is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        server.abort();
+        assert!(restored.is_ok(), "after disconnect: {:?}", f.records());
+    }
+
+    async fn data(response: Response, status: StatusCode) -> Value {
+        assert_eq!(response.status(), status);
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["data"].take()
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_only_an_interrupted_drain() {
+        const CHILD_DIR: &str = "VM2_PANEL_TEST_DRAIN_DIR";
+        if let Ok(dir) = std::env::var(CHILD_DIR) {
+            assert!(dir.len() == 36 && dir.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'));
+            let f = std::mem::ManuallyDrop::new(Fixture {
+                lc: test_lifecycle(&std::env::temp_dir().join(dir)),
+                drain: Arc::default(),
+            });
+            let _task = f.draining().await;
+            std::process::exit(0);
+        }
+        let f = Fixture::new();
+        let store = &f.lc.deps.store;
+        let task = f.draining().await;
+        let active = f.records();
+        recover_pending_drains(store).unwrap();
+        assert_eq!(f.records(), active);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{}::restart_recovers_only_an_interrupted_drain",
+                    module_path!().split_once("::").unwrap().1
+                ),
+            ])
+            .env(
+                CHILD_DIR,
+                std::path::Path::new(store.project_root())
+                    .file_name()
+                    .unwrap(),
+            )
+            .status()
+            .await
+            .unwrap();
+        assert!(child.success());
+        assert!(f.records().iter().all(|vm| vm["schedulable"] == false));
+        recover_pending_drains(store).unwrap();
+        assert!(f.records().iter().all(|vm| vm["schedulable"] == true));
+        *f.drain.result.lock() = Some(true);
+        let response = schedule_hold(State(f.state()), Body::from(r#"{"reason":"custom"}"#)).await;
+        assert_eq!(data(response, StatusCode::OK).await["paused"], 2);
+        recover_pending_drains(store).unwrap();
+        for vm in f.records() {
+            assert_eq!(vm["schedule_hold"]["detail"]["tag"], "custom");
+            assert_eq!(vm["schedulable"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_restores_only_held_slots_and_preserves_manual_pause() {
+        let f = Fixture::new();
+        *f.drain.result.lock() = Some(false);
+        let result = schedule_hold(State(f.state()), Body::empty()).await;
+        assert_eq!(
+            data(result, StatusCode::CONFLICT).await,
+            json!({"paused":2,"restored":2,"drained":false,"inflight":1.0})
+        );
+        assert!(f.records().iter().all(|vm| vm["schedulable"] == true));
+        *f.drain.result.lock() = None;
+        let task = f.draining().await;
+        f.lc.deps
+            .store
+            .patch("vm-a", |vm| {
+                apply_schedule_off(vm, true, Some("manual"), 100, true);
+                Patch::Mutated
+            })
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let [a, b] = f.records();
+        assert!(a.get("schedule_hold").is_none());
+        assert_eq!(a["schedule_disabled_reason"], "manual");
+        assert_eq!(a["schedulable"], false);
+        assert_eq!(b["schedulable"], true);
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_and_stale_resume_leave_same_tag_success_intact() {
+        let f = Fixture::new();
+        let old = f.draining().await;
+        let snapshot =
+            f.lc.read_record("vm-a")
+                .unwrap()
+                .get("schedule_hold")
+                .cloned();
+        let resume = || schedule_resume(State(f.state()), Body::empty());
+        assert_eq!(data(resume().await, StatusCode::OK).await["restored"], 2);
+        *f.drain.result.lock() = Some(true);
+        let held = schedule_hold(State(f.state()), Body::empty()).await;
+        assert_eq!(data(held, StatusCode::OK).await["paused"], 2);
+        let current = f.records();
+        assert!(!resume_one(&f.lc, "vm-a", KERNEL_UPDATE_HOLD, snapshot).await);
+        old.abort();
+        assert!(old.await.unwrap_err().is_cancelled());
+        recover_pending_drains(&f.lc.deps.store).unwrap();
+        assert_eq!(f.records(), current);
+        assert_eq!(data(resume().await, StatusCode::OK).await["restored"], 2);
+    }
+
+    #[tokio::test]
+    async fn overlapping_holds_recheck_the_slot_after_queueing() {
+        let f = Fixture::new();
+        *f.drain.result.lock() = Some(true);
+        let (first, second) = tokio::join!(
+            biased;
+            schedule_hold(State(f.state()), Body::empty()),
+            schedule_hold(State(f.state()), Body::from(r#"{"reason":"other"}"#)),
+        );
+        assert_eq!(data(first, StatusCode::OK).await["paused"], 2);
+        assert_eq!(data(second, StatusCode::OK).await["paused"], 0);
+        for vm in f.records() {
+            assert_eq!(vm["schedule_hold"]["detail"]["tag"], KERNEL_UPDATE_HOLD);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_while_queued_does_not_allow_a_late_hold() {
+        let f = Fixture::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let queue = f.lc.exec.clone();
+        let blocker = tokio::spawn(async move {
+            queue
+                .run("vm-b", || async move { rx.await.unwrap() })
+                .await
+                .unwrap()
+        });
+        let task = tokio::spawn(schedule_hold(State(f.state()), Body::empty()));
+        timeout(Duration::from_secs(3), async {
+            while f.lc.exec.pending("vm-b") < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.records()[0]["schedulable"], false);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tx.send(()).unwrap();
+        blocker.await.unwrap();
+        f.lc.exec.run("vm-b", || async {}).await.unwrap();
+        assert!(
+            f.records()
+                .iter()
+                .all(|vm| vm["schedulable"] == true && vm.get("schedule_hold").is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_cleanup_restores_a_committed_panel_hold_even_after_restart() {
+        let f = Fixture::new();
+        *f.drain.result.lock() = Some(true);
+        let held = schedule_hold(State(f.state()), Body::empty()).await;
+        assert_eq!(data(held, StatusCode::OK).await["paused"], 2);
+        let before = f.records();
+        let (tag, prev) = f.lc.maintenance_enter("vm-a").await.unwrap();
+        f.lc.maintenance_leave("vm-a", &tag, prev).await;
+        f.lc.maintenance_enter("vm-b").await.unwrap();
+        let orphan =
+            schedule_resume(State(f.state()), Body::from(r#"{"reason":"maintenance"}"#)).await;
+        assert_eq!(data(orphan, StatusCode::OK).await["restored"], 0);
+        for (after, original) in f.records().iter().zip(before) {
+            assert_eq!(after["schedule_hold"], original["schedule_hold"]);
+            assert_eq!(after["schedulable"], false);
+            assert!(after.get("suspended_panel_hold").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_during_runtime_and_install_does_not_resurrect_a_hold() {
+        use vm2_slot::lifecycle::kernel_op::{begin_journal, clear_install_hold};
+        let f = Fixture::new();
+        let task = f.draining().await;
+        let (tag, previous) = f.lc.maintenance_enter("vm-a").await.unwrap();
+        f.lc.deps
+            .store
+            .patch("vm-b", |vm| {
+                begin_journal(vm, KERNEL_UPDATE_HOLD, &Default::default(), false, 100);
+                Patch::Mutated
+            })
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let resumed = schedule_resume(State(f.state()), Body::empty()).await;
+        assert_eq!(data(resumed, StatusCode::OK).await["restored"], 0);
+        let [a, b] = f.records();
+        assert_eq!(a["schedule_hold"]["detail"]["tag"], tag);
+        assert_eq!(b["schedule_hold"]["detail"]["tag"], KERNEL_UPDATE_HOLD);
+        f.lc.maintenance_leave("vm-a", &tag, previous).await;
+        f.lc.deps
+            .store
+            .patch("vm-b", |vm| {
+                clear_install_hold(vm, 200);
+                Patch::Mutated
+            })
+            .unwrap();
+        assert!(
+            f.records()
+                .iter()
+                .all(|vm| vm["schedulable"] == true && vm.get("schedule_hold").is_none())
+        );
+    }
+}
+
+#[cfg(test)]
+mod orphan_maintenance_lock_tests {
+    use super::*;
+
+    fn hold(reason: &str, tag: &str) -> JsObject {
+        let mut detail = JsObject::new();
+        detail.set("tag", tag);
+        let mut h = JsObject::new();
+        h.set("reason", reason);
+        h.set("detail", detail);
+        h
+    }
+
+    #[test]
+    fn maintenance_resume_reclaims_only_inactive_runtime_holds() {
+        let orphan = {
+            let mut vm = JsObject::new();
+            vm.set("schedule_hold", hold("maintenance", "slot-runtime:orphan"));
+            vm
+        };
+        assert!(is_resume_candidate(&orphan, "maintenance", false));
+        assert!(!is_resume_candidate(&orphan, "maintenance", true));
+        assert!(is_resume_candidate(&orphan, "slot-runtime:orphan", false));
+        assert!(!is_resume_candidate(&orphan, "slot-runtime:other", false));
+        let clear_tag = maintenance_clear_tag(&orphan, "maintenance");
+        let mut resumed = orphan.clone();
+        apply_clear_hold(&mut resumed, "maintenance", Some(&clear_tag), 0);
+        assert!(resumed.get("schedule_hold").is_none());
+
+        let non_maintenance = {
+            let mut vm = JsObject::new();
+            vm.set("schedule_hold", hold("proxy", "slot-runtime:orphan"));
+            vm
+        };
+        assert!(!is_resume_candidate(&non_maintenance, "maintenance", false));
+    }
+
+    #[test]
+    fn schedulable_recovery_reports_active_runtime_holds_and_clears_orphans() {
+        let mut vm = JsObject::new();
+        vm.set("schedule_hold", hold("maintenance", "slot-runtime:orphan"));
+        assert!(should_clear_runtime_hold_for_schedulable(&vm, false));
+        assert!(!should_clear_runtime_hold_for_schedulable(&vm, true));
+
+        vm.set(
+            "schedule_hold",
+            hold("kernel_update", "slot-runtime:orphan"),
+        );
+        assert!(!should_clear_runtime_hold_for_schedulable(&vm, false));
     }
 }

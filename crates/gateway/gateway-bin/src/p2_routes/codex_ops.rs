@@ -1,7 +1,5 @@
-//! Codex account-op retry chains (unary JSON and SSE stream, kept independent) and `POST /v1/alpha/search`.
-
 use super::{
-    ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES,
+    ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES, QueueBudget,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
     build_action_acquire_request, build_sanitized_codex_op_headers, classify_action_failed_node,
     codex_account_ref, codex_billing_account_id, codex_workspace_privacy_enabled,
@@ -45,7 +43,6 @@ pub(super) struct CodexAccountOpSpec<'a> {
     pub(super) action_deadline: tokio::time::Instant,
 }
 
-/// Finds the account holding the files `body` references and narrows `exclude` to it.
 async fn pin_referenced_files(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -113,19 +110,23 @@ pub(super) async fn execute_codex_account_op_with_failover(
         exclude_nodes,
         action_deadline,
     } = spec;
-    let (fb_timeout, idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    let (mut fb_timeout, mut idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    if protocol == "openai.images" {
+        fb_timeout = gateway_upstream::effective_image_timeout(fb_timeout);
+        idle_timeout = gateway_upstream::effective_image_timeout(idle_timeout);
+    }
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
 
     let mut hard_exclude_nodes = exclude_nodes;
     let file = pin_referenced_files(dp, api_key, outbound_body, &mut hard_exclude_nodes).await?;
-    // Only the account holding the files can serve them.
     let max_attempts = if file.is_some() { 1 } else { max_attempts };
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
         std::collections::HashMap::new();
     let mut queue_recovered = false;
+    let mut queue = QueueBudget::new(protocol);
     let mut active_lease: Option<LeaseGuard> = None;
     let mut last_outcome: Option<(
         StatusCode,
@@ -158,12 +159,13 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 jev_downgrade_pool_id: risk.downgrade_pool_id(),
                 exclude_nodes: hard_exclude_nodes.clone(),
                 transient_tried_nodes: transient_tried_nodes.clone(),
-                force_no_queue: queue_recovered,
+                force_no_queue: queue_recovered || queue.spent(),
                 session_id_override: session_override.clone(),
-                max_wait_ms: Some(attempt_rem_ms),
+                max_wait_ms: Some(queue.wait_ms(attempt_rem_ms)),
             },
         )
         .map_err(IntoResponse::into_response)?;
+        let queued = tokio::time::Instant::now();
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let (st_code, fail_code, fail_msg, ra, prev_qh) = last_outcome
                 .as_ref()
@@ -226,16 +228,20 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 .await
             {
                 Ok(acq) => {
-                    active_lease = Some(LeaseGuard::with_node(
-                        Arc::clone(&dp.engine),
-                        acq.lease_id.clone(),
-                        acq.selected_node.node_key.clone(),
-                    ));
+                    active_lease = Some(
+                        LeaseGuard::with_node(
+                            Arc::clone(&dp.engine),
+                            acq.lease_id.clone(),
+                            acq.selected_node.node_key.clone(),
+                        )
+                        .renewing(),
+                    );
                     acq
                 }
                 Err(sched_err) => return Err(schedule_error_to_response(sched_err)),
             }
         };
+        queue.charge(queued);
 
         if !risk
             .review(dp, &acquired, &mut active_lease, action_deadline)
@@ -441,7 +447,6 @@ pub(super) async fn execute_codex_account_op_with_failover(
                         None
                     };
 
-                    // ABI 1 (`per-slot`) Codex ops 401 `token_expired` refresh + single same-slot replay (`P0-15`).
                     if !replayed_401_refresh
                         && gateway_upstream::quota_headers::is_codex_token_expired_401(
                             resp.status,
@@ -552,8 +557,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
                                 if resp.status.is_success() {
                                     guard.commit_images(payload_image_count(&parsed));
                                 } else {
-                                    // Non-failoverable 4xx (e.g. prompt policy 400) proves the
-                                    // slot is healthy without generating any images.
+                                    // Non-failoverable 4xx proves the slot is healthy without generating images.
                                     guard.commit_images(0);
                                 }
                             } else {
@@ -685,8 +689,6 @@ pub(super) async fn execute_codex_account_op_with_failover(
     }
 }
 
-/// Both image stream outcomes share the grant captured by acquisition. A success
-/// hands the body to the caller immediately, so only its opening headers are sampled.
 pub(crate) fn observe_image_response(
     engine: &scheduler_core::SchedulerEngine,
     hook: Option<&gateway_upstream::CodexRuntimePersistHook>,
@@ -730,19 +732,23 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
         exclude_nodes,
         action_deadline,
     } = spec;
-    let (fb_timeout, idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    let (mut fb_timeout, mut idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    if protocol == "openai.images" {
+        fb_timeout = gateway_upstream::effective_image_timeout(fb_timeout);
+        idle_timeout = gateway_upstream::effective_image_timeout(idle_timeout);
+    }
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
 
     let mut hard_exclude_nodes = exclude_nodes;
     let file = pin_referenced_files(dp, api_key, outbound_body, &mut hard_exclude_nodes).await?;
-    // Only the account holding the files can serve them.
     let max_attempts = if file.is_some() { 1 } else { max_attempts };
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
         std::collections::HashMap::new();
     let mut queue_recovered = false;
+    let mut queue = QueueBudget::new(protocol);
     let mut active_lease: Option<LeaseGuard> = None;
     let mut last_err_resp: Option<Response> = None;
     let mut attempts_done: u32;
@@ -768,12 +774,13 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
                 jev_downgrade_pool_id: risk.downgrade_pool_id(),
                 exclude_nodes: hard_exclude_nodes.clone(),
                 transient_tried_nodes: transient_tried_nodes.clone(),
-                force_no_queue: queue_recovered,
+                force_no_queue: queue_recovered || queue.spent(),
                 session_id_override: session_override.clone(),
-                max_wait_ms: Some(attempt_rem_ms),
+                max_wait_ms: Some(queue.wait_ms(attempt_rem_ms)),
             },
         )
         .map_err(IntoResponse::into_response)?;
+        let queued = tokio::time::Instant::now();
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let prev_exit_id = prev_guard.exit_id().map(str::to_owned);
             let fail = action_failure_report(
@@ -818,16 +825,20 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
                 .await
             {
                 Ok(acq) => {
-                    active_lease = Some(LeaseGuard::with_node(
-                        Arc::clone(&dp.engine),
-                        acq.lease_id.clone(),
-                        acq.selected_node.node_key.clone(),
-                    ));
+                    active_lease = Some(
+                        LeaseGuard::with_node(
+                            Arc::clone(&dp.engine),
+                            acq.lease_id.clone(),
+                            acq.selected_node.node_key.clone(),
+                        )
+                        .renewing(),
+                    );
                     acq
                 }
                 Err(sched_err) => return Err(schedule_error_to_response(sched_err)),
             }
         };
+        queue.charge(queued);
 
         if !risk
             .review(dp, &acquired, &mut active_lease, action_deadline)
@@ -1292,7 +1303,6 @@ async fn handle_alpha_search_inner(
     }
     if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
         scope.body(&mut outbound);
-        // The search `id` is the conversation it belongs to.
         if let Some(Value::String(id)) = outbound.get_mut("id")
             && !id.trim().is_empty()
         {

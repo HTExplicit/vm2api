@@ -238,6 +238,13 @@
   },
   {
    "method": "GET",
+   "path": "/api/usage/token",
+   "aliases": [],
+   "group": "inference",
+   "status": "ported"
+  },
+  {
+   "method": "GET",
    "path": "/v1/me/quota",
    "aliases": [],
    "group": "inference",
@@ -470,6 +477,20 @@
   {
    "method": "DELETE",
    "path": "/api/panel/users/:id/2fa",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/quota-reconciliation",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/quota-reconciliation",
    "aliases": [],
    "group": "panel",
    "status": "ported"
@@ -848,6 +869,20 @@
   {
    "method": "GET",
    "path": "/api/panel/outbound-profile",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/client-releases",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/client-releases/refresh",
    "aliases": [],
    "group": "panel",
    "status": "ported"
@@ -1305,6 +1340,27 @@
    "path": "/admin/intercept/rules",
    "aliases": [],
    "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/siwc/terms",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/siwc/terms/accept",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/:id/siwc/enabled",
+   "aliases": [],
+   "group": "vm_cluster",
    "status": "ported"
   },
   {
@@ -2066,6 +2122,27 @@
   {
    "method": "POST",
    "path": "/api/panel/vms/import",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/account-import/auth-url",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/account-import/exchange",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/account-import/commit",
    "aliases": [],
    "group": "vm_cluster",
    "status": "ported"

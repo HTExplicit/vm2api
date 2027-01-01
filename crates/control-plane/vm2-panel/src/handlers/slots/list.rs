@@ -1,11 +1,3 @@
-//! `GET /api/panel/vms` (panel-routes.mjs:5390-5448 + panel-api.mjs:1126-1227 `buildVmList`).
-//!
-//! The handler reads one [`ListInputs`] snapshot from the [`SlotDataSource`] port (vm.json records +
-//! the live stores), projects every visible slot with [`super::view::enrich_vm`], stamps the cost
-//! columns, and caches the whole response per (role, owner) with SWR + ETag, exactly like Node's
-//! `getOrSetSWRWithMeta('panel', { ep:'vms', scope, project, role, ownerUserId })`. The admin
-//! `owner_user_id` / `supplier_id` filters are applied to the cached list with a derived ETag.
-
 use super::cache::{Built, ListCache, derive_etag, matches_etag};
 use super::js::{num, number, string, trim, truthy};
 use super::summary::normalize_owner;
@@ -24,32 +16,22 @@ use http::{HeaderValue, StatusCode, header};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
-/// Live data behind the slot views (implemented by vm2d over vm2-slot / vm2-store / the scheduler).
 #[async_trait]
 pub trait SlotDataSource: Send + Sync {
-    /// Raw vm.json records in listing order (`listVms` reads `readdirSync(vms/)`), `id == file name`.
     async fn records(&self) -> Vec<Value>;
-    /// Best-effort panel rows plus whether the source could enumerate every slot.
     async fn records_snapshot(&self) -> (Vec<Value>, bool) {
         (self.records().await, true)
     }
-    /// The live inputs of one list/detail build. `bypass` = `?refresh=1` (fresh reads).
     async fn inputs(&self, records: &[Value], bypass: bool) -> ListInputs;
-    /// The inputs of the detail drawer (`buildVmDetail`). rev69 PANEL-7: Node probes the slot's
-    /// live credential fresh there (panel-api.mjs:1270 `collectLivePanelCredentials(..., {
-    /// cacheMs: 0 })`) while the list / dashboard read the 3 s cache; a source with a live
-    /// credential cache overrides this, the default is the list's inputs.
     async fn detail_inputs(&self, records: &[Value], bypass: bool) -> ListInputs {
         self.inputs(records, bypass).await
     }
-    /// `getVm(projectRoot, id)` (raw record; `None` when the file is missing).
     async fn record(&self, id: &str) -> Option<Value> {
         self.records()
             .await
             .into_iter()
             .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
     }
-    /// Live facts of the detail drawer (`buildVmDetail`).
     async fn detail_facts(
         &self,
         id: &str,
@@ -59,10 +41,6 @@ pub trait SlotDataSource: Send + Sync {
         let _ = (id, record, bypass);
         super::detail::DetailFacts::default()
     }
-    /// PANELSLOT: `buildAccountBilling`'s `requestLog` reads (panel-api.mjs:3833-3846 + :3768) for
-    /// the slot's [`super::detail::BillingScope`]: `costByModel({ vmId, accountId })`,
-    /// `vmUsageStats({ vmId, days: 30 })` and `costBetween` per closed window, written into
-    /// `facts` (`cost_by_model` / `usage_stats` / `prev_window_costs`). Default: no request log.
     async fn detail_usage(
         &self,
         scope: &super::detail::BillingScope,
@@ -70,68 +48,54 @@ pub trait SlotDataSource: Send + Sync {
     ) {
         let _ = (scope, facts);
     }
-    /// The proxy pool row bound to a slot's exit (`proxyPool.ensureBoundToVm` result view: `status`,
-    /// `enabled`, ...); read-only — the exit itself is the record's and never changes here.
+    async fn billing_since_change(
+        &self,
+        records: &[Value],
+        inputs: &ListInputs,
+        bypass: bool,
+    ) -> Option<Value> {
+        let _ = (records, inputs, bypass);
+        None
+    }
     async fn exit_row(&self, vm_id: &str, proxy_id: &str) -> Option<Value> {
         let _ = (vm_id, proxy_id);
         None
     }
-    /// `supplierTagStore.get('vm', id)`.
     async fn supplier_tag(&self, id: &str) -> Option<Value> {
         let _ = id;
         None
     }
-    /// A lifecycle tracker is wired (`lifecycleTracker` truthy).
     fn has_lifecycle_tracker(&self) -> bool {
         false
     }
-    /// `cacheScopeOf(db)` (part of the SWR key).
     fn cache_scope(&self) -> String {
         "pg".into()
     }
-    /// `cfg.paths.project` (part of the SWR key).
     fn project(&self) -> Option<String> {
         None
     }
-    /// Current routing document for `summarize_vm_with_routing` (default: none).
     fn routing(&self) -> Option<Value> {
         None
     }
 }
 
-/// No data source wired: the list routes answer 503 `slot_data_unavailable`.
 pub struct NoSlotData;
 
-/// The P6 service handles (data source + caches), stored in the panel state's extension slot.
 pub struct SlotsService {
     pub data: Arc<dyn SlotDataSource>,
     pub list_cache: Arc<ListCache>,
     pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
-    /// The S6 lifecycle orchestrator (`None`: lifecycle routes answer 503).
     pub lifecycle: Option<Arc<vm2_slot::lifecycle::SlotLifecycle>>,
-    /// Runtime effects of `PATCH /vms/:id` beyond record writes.
     pub patch_runtime: Option<Arc<dyn super::patch::SlotPatchRuntime>>,
-    /// Execution layer of engine policy switches (`applySlotPolicyWithRuntime`).
     pub switch_runtime: Option<Arc<dyn vm2_slot::lifecycle::kernel_switch::KernelSwitchRuntime>>,
-    /// Scheduler / account side effects of the schedule routes.
     pub sched_runtime: Option<Arc<dyn super::sched::SlotSchedRuntime>>,
-    /// Execution / store seams of the package and fleet routes.
     pub fleet_runtime: Option<Arc<dyn super::fleet::SlotFleetRuntime>>,
-    /// Live services of the remaining slot routes (ops.rs).
     pub ops_runtime: Option<Arc<dyn super::ops::SlotOpsRuntime>>,
-    /// S9c: the test-schedule store and the health monitor (preferred over `ops_runtime` for those
-    /// routes, so they work without the rest of the ops services).
     pub monitor_runtime: Option<Arc<dyn super::ops::MonitorRuntime>>,
-    /// vm2d side of `POST /vms/create` (record factory, quotas, supplier tags).
     pub create_runtime: Option<Arc<dyn super::create::SlotCreateRuntime>>,
-    /// Execution side of the credential-writing and seed routes (P6b, credw/).
     pub cred_runtime: Option<Arc<dyn super::credw::port::SlotCredRuntime>>,
-    /// vm2-oauth's credential single writer (imports and refreshes go only through it).
     pub oauth: Option<Arc<vm2_oauth::refresh::RefreshCoordinator>>,
-    /// Pause between credential import attempts of the import commit (Node: 100 ms).
     pub import_retry_ms: u64,
-    /// `/specs` hand-filled specs and user computer databases (`None`: those routes answer 503
-    /// and `create-options` lists none). Same directory the create path pins from.
     pub computer_specs: Option<Arc<vm2_slot::identity::custom_spec::ComputerSpecStore>>,
 }
 
@@ -156,7 +120,6 @@ impl SlotsService {
         }
     }
 
-    /// P6b: the credential / seed routes' runtime and vm2-oauth's single writer.
     pub fn with_cred_runtime(
         mut self,
         rt: Arc<dyn super::credw::port::SlotCredRuntime>,
@@ -178,7 +141,6 @@ impl SlotsService {
         self
     }
 
-    /// The kernel-switch context of a request (`bindSubscription` = same-origin admin session).
     pub fn switch_ctx(
         &self,
         meta: &RequestMeta,
@@ -202,7 +164,6 @@ impl SlotsService {
             routing,
             bind_subscription: bind,
             release_binding: None,
-            // A per-slot switch takes its own maintenance hold and projects the license itself.
             maintenance: false,
             crag_license_projected: false,
         })
@@ -214,7 +175,6 @@ impl SlotsService {
     }
 }
 
-/// `summarizeProxyPool(proxyPool)`.
 pub fn summarize_proxy_pool(snap: Option<&Value>) -> Value {
     let Some(s) = snap else {
         return json!({
@@ -241,7 +201,6 @@ pub fn summarize_proxy_pool(snap: Option<&Value>) -> Value {
     })
 }
 
-/// `filterVmsForPanel(vms, { role, userId })` on raw records.
 pub fn filter_for_role<'a>(
     records: &'a [Value],
     role: PanelRole,
@@ -260,7 +219,33 @@ pub fn filter_for_role<'a>(
         .collect()
 }
 
-/// `buildVmList(...)` → the `panel.ok({...})` payload.
+async fn narrow_to_tenant(
+    data: &dyn SlotDataSource,
+    role: PanelRole,
+    records: &[&Value],
+    inputs: &mut ListInputs,
+    bypass: bool,
+) {
+    if matches!(role, PanelRole::Admin | PanelRole::Super) {
+        return;
+    }
+    let id = |r: &Value| string(r.get("id"));
+    if inputs.lifecycles.is_none() && data.has_lifecycle_tracker() {
+        // Missing lifecycle data fails closed: treat every slot as potentially having changed tenants.
+        inputs.billing_restarted = records.iter().map(|r| (id(r), None)).collect();
+    }
+    let changed: Vec<Value> = records
+        .iter()
+        .filter(|r| inputs.billing_restarted.contains_key(&id(r)))
+        .map(|r| (*r).clone())
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let since = data.billing_since_change(&changed, inputs, bypass).await;
+    inputs.billing_since_change = Some(since.unwrap_or(Value::Null));
+}
+
 pub fn build_vm_list(
     records: &[Value],
     inputs: &ListInputs,
@@ -274,8 +259,7 @@ pub fn build_vm_list(
         let summary = super::summary::summarize_vm_with_routing(raw, now, Some(&inputs.routing));
         enrich_vm(&summary, inputs, role_s, now)
     };
-    // Pre-build shared lookup indices once before fan-out so scoped workers probe O(1) maps
-    // instead of racing on OnceLock initialization or scanning proxies/accounts per slot.
+    // Pre-build lookup indices before parallel fan-out so workers avoid OnceLock races and O(n) scans.
     if let Some(accs) = inputs
         .account_snapshot
         .as_ref()
@@ -296,7 +280,6 @@ pub fn build_vm_list(
             .proxy_index
             .get_or_init(|| super::view::ProxyIndex::new(proxies));
     }
-    // Each slot's view is independent: project medium/large lists on scoped threads (order kept).
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -317,6 +300,7 @@ pub fn build_vm_list(
         listed.iter().map(project).collect()
     };
     super::billing::stamp_vm_billing(&mut items, inputs.billing.as_ref(), now);
+    super::billing::stamp_billing_since_change(&mut items, inputs, now);
     let pq = inputs.pool.get("pool_queue");
     let mut pool_queue = Map::new();
     pool_queue.insert(
@@ -394,7 +378,6 @@ pub(crate) fn query_param(search: &str, name: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// `sendCachedJson(req, res, 200, payload, { etag, cacheStatus })` with pre-serialized bytes.
 fn send_cached(meta: &RequestMeta, body: bytes::Bytes, etag: &str, cache_status: &str) -> Response {
     let inm = meta.headers.get("if-none-match");
     if inm.is_some_and(|v| !v.is_empty() && matches_etag(v, etag)) {
@@ -446,7 +429,6 @@ pub(crate) fn unavailable() -> Response {
     )
 }
 
-/// `GET /api/panel/vms`.
 pub async fn list_vms(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -503,7 +485,6 @@ pub async fn list_vms(
     send_cached(&meta, filtered.body, &etag, status)
 }
 
-/// The SWR key of one `/vms` list (`{ ep:'vms', scope, project, role, ownerUserId }`).
 fn list_key(svc: &SlotsService, role: PanelRole, owner_user_id: Option<&str>) -> String {
     let key_params = json!({
         "ep": "vms",
@@ -515,11 +496,8 @@ fn list_key(svc: &SlotsService, role: PanelRole, owner_user_id: Option<&str>) ->
     super::cache::stable_stringify(&key_params)
 }
 
-/// A cold `/vms` build slower than this logs its phase timings (PANELGAPS: production saw a
-/// 4.5 s first open; the log names the slow input without changing what is built).
 const SLOW_BUILD_MS: u128 = 1_000;
 
-/// `getOrSetSWRWithMeta('panel', { ep:'vms', ... }, () => buildVmList(...))`.
 async fn load_list(
     svc: &Arc<SlotsService>,
     role: PanelRole,
@@ -540,9 +518,10 @@ async fn load_list(
                 let t0 = std::time::Instant::now();
                 let (records, complete) = data.records_snapshot().await;
                 let t_records = t0.elapsed();
-                let inputs = data.inputs(&records, bypass).await;
+                let mut inputs = data.inputs(&records, bypass).await;
+                let mine = filter_for_role(&records, role, owner_user_id.as_deref());
+                narrow_to_tenant(data.as_ref(), role, &mine, &mut inputs, bypass).await;
                 let t_inputs = t0.elapsed();
-                // PANELPERF: per-input timings for the slow-build log (`lifecycles=12 ...`).
                 let phases = inputs
                     .phase_ms
                     .iter()
@@ -599,10 +578,6 @@ async fn load_list(
         .await
 }
 
-/// PANELGAPS: build the admin `/vms` list into its SWR entry (the same key and loader as the
-/// route, `bypass` off), so the first panel open after a start is served from the cache under
-/// the route's own freshness rules (5 s fresh, stale-while-revalidate to 15 s). Returns whether
-/// the build succeeded.
 pub async fn prewarm_admin_list(svc: &Arc<SlotsService>) -> bool {
     load_list(svc, PanelRole::Admin, None, false).await.is_ok()
 }
@@ -637,11 +612,9 @@ fn filter_built(built: &Built, owner: Option<&str>, supplier: Option<&str>) -> B
     Built::new(v)
 }
 
-/// The detail build task panicked or was cancelled.
 #[derive(Debug)]
 pub struct DetailBuildFailed;
 
-/// `buildVmDetail` for `id` as `(status, body)` (used by the drawer and PATCH's answer).
 pub async fn detail_response(
     _state: &PanelState,
     svc: &Arc<SlotsService>,
@@ -669,13 +642,11 @@ async fn detail_inner(
     let tracker = svc.data.has_lifecycle_tracker();
     let (inputs, facts) = match &raw {
         Some(r) => {
-            // The list inputs and the drawer's own facts are independent reads (Node awaits them
-            // one after another; together they bound the drawer's latency).
-            let (inputs, mut facts) = tokio::join!(
+            let (mut inputs, mut facts) = tokio::join!(
                 svc.data.detail_inputs(std::slice::from_ref(r), bypass),
                 svc.data.detail_facts(&id, r, bypass)
             );
-            // PANELSLOT: the usage-log reads need the matched account (billing scope).
+            narrow_to_tenant(svc.data.as_ref(), role, &[r], &mut inputs, bypass).await;
             let scope = super::detail::detail_billing_scope(
                 r,
                 &inputs,
@@ -716,7 +687,6 @@ async fn detail_inner(
     })
 }
 
-/// `GET /api/panel/vms/:id` (panel-routes.mjs:6416-6441).
 pub async fn get_vm(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -738,6 +708,50 @@ pub async fn get_vm(
 mod tests {
     use super::*;
     use crate::handlers::slots::detail::{DetailFacts, build_vm_detail};
+
+    #[test]
+    fn codex_warm_policy_shows_plan_target_and_tightest_limit() {
+        let inputs = ListInputs {
+            routing: json!({"codex":{"ws_limits":{"warm_target":30},"quota":{"max_sessions":5}}}),
+            ..Default::default()
+        };
+        for (own, requested, effective) in [(None, 15, 5), (Some(9), 9, 5), (Some(0), 0, 0)] {
+            let raw = json!({"id":"vm-test","platform":"openai","codex":{"plan_type":"promax"},"policy":{"wsWarmTarget":own}});
+            let list = build_vm_list(
+                std::slice::from_ref(&raw),
+                &inputs,
+                PanelRole::Admin,
+                None,
+                0.,
+            );
+            let detail = build_vm_detail(
+                "vm-test",
+                Some(&raw),
+                &[],
+                &inputs,
+                &DetailFacts::default(),
+                "admin",
+                None,
+                false,
+                0.,
+            )
+            .unwrap();
+            for vm in [&list["data"]["items"][0], &detail["data"]["vm"]] {
+                assert_eq!(vm["scheduling_inherited"]["ws_warm_target"], 15);
+                assert_eq!(vm["ws_warm_target_override"], own.is_some());
+                assert_eq!(vm["ws_warm_target"], requested);
+                assert_eq!(vm["ws_warm_effective"], effective);
+                assert_eq!(
+                    vm["ws_warm_reasons"],
+                    if effective == 5 {
+                        json!(["quota_sessions"])
+                    } else {
+                        json!([])
+                    }
+                );
+            }
+        }
+    }
 
     #[test]
     fn list_and_detail_report_the_saved_warmup_even_when_auto_start_is_off() {
@@ -802,5 +816,183 @@ mod tests {
         record["platform"] = json!("anthropic");
         record["policy"] = json!({});
         check(&record, one_hour, &Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_is_shown_only_what_their_slots_spent_since_they_changed_hands() {
+        use crate::handlers::slots::detail::BillingScope;
+        type Log<T> = std::sync::Mutex<Vec<T>>;
+
+        const NOW: i64 = 1_800_000_003_000; // 2027-01-15T08:00:03Z
+        const LATE: i64 = NOW - 3_600_000;
+        const EARLY: i64 = NOW - 86_400_000;
+
+        struct Fleet {
+            lifecycles_read: bool,
+            since_read: bool,
+            asked: Log<Vec<String>>,
+            scopes: Log<Option<Option<i64>>>,
+        }
+        fn billing(cost: impl Fn(&str) -> i64) -> Value {
+            let rows = ["kept", "late", "early", "unknown", "empty", "other"].map(|id| {
+                let c = cost(id);
+                json!({"account_id": format!("acct-{id}"), "vm_id": id, "total_cost": c,
+                    "today_cost": c, "today_requests": c, "requests": c, "window_5h_cost": c,
+                    "window_5h_start": "2027-01-15T05:00:00.000Z", "window_7d_cost": c,
+                    "health_24h": [[c, 0]]})
+            });
+            json!({"accounts": rows, "log_coverage_start": "2026-12-01T00:00:00.000Z"})
+        }
+        #[async_trait]
+        impl SlotDataSource for Fleet {
+            async fn records(&self) -> Vec<Value> {
+                ["kept", "late", "early", "unknown", "empty", "other"]
+                    .map(|id| {
+                        json!({"id": id, "owner_user_id": if id == "other" { "a" } else { "b" },
+                            "claude": {"has_access": id != "empty", "account_uuid": format!("acct-{id}")}})
+                    })
+                    .into()
+            }
+            async fn inputs(&self, records: &[Value], _: bool) -> ListInputs {
+                let accounts: Vec<Value> = records
+                    .iter()
+                    .map(|r| {
+                        json!({"account_id": r["claude"]["account_uuid"], "vm_id": r["id"],
+                            "requests": 900, "tokens_in": 900, "tokens_out": 900,
+                            "last_probe": {"ok": true},
+                            "unified": {"headers": {"5h": {"utilization": 0.5, "sampled_at": NOW - 1_000,
+                                "reset": "2027-01-15T10:00:00Z"}}}})
+                    })
+                    .collect();
+                ListInputs {
+                    account_snapshot: Some(json!({ "accounts": accounts })),
+                    billing: Some(billing(|_| 100)),
+                    lifecycles: self.lifecycles_read.then(Default::default),
+                    billing_restarted: if self.lifecycles_read {
+                        [
+                            ("late".to_owned(), Some(LATE)),
+                            ("early".to_owned(), Some(EARLY)),
+                            ("unknown".to_owned(), None),
+                            ("empty".to_owned(), Some(LATE)),
+                            ("other".to_owned(), Some(LATE)),
+                        ]
+                        .into()
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                }
+            }
+            async fn detail_usage(&self, scope: &BillingScope, _: &mut DetailFacts) {
+                self.scopes.lock().unwrap().push(scope.owner_change);
+            }
+            async fn billing_since_change(
+                &self,
+                records: &[Value],
+                inputs: &ListInputs,
+                _: bool,
+            ) -> Option<Value> {
+                let ids: Vec<String> = records.iter().map(|r| string(r.get("id"))).collect();
+                self.asked.lock().unwrap().push(ids.clone());
+                let mut out = billing(|_| 7);
+                out["accounts"].as_array_mut().unwrap().retain(|r| {
+                    let id = string(r.get("vm_id"));
+                    ids.contains(&id) && inputs.billing_restarted[&id].is_some()
+                });
+                self.since_read.then_some(out)
+            }
+            fn has_lifecycle_tracker(&self) -> bool {
+                true
+            }
+        }
+
+        let all = ["kept", "late", "early", "unknown", "empty"];
+        let changed = ["late", "early", "unknown", "empty"];
+        let shared = [100, 100, 100, 100, 0];
+        for (role, lifecycles_read, since_read, costs, asked) in [
+            (PanelRole::Admin, true, true, shared, &[][..]),
+            (PanelRole::Super, true, true, shared, &[]),
+            (PanelRole::Admin, false, true, shared, &[]),
+            (PanelRole::User, true, true, [100, 7, 7, 0, 0], &changed),
+            (PanelRole::User, true, false, [100, 0, 0, 0, 0], &changed),
+            (PanelRole::User, false, true, [0; 5], &all),
+        ] {
+            let case = format!("{role:?} {lifecycles_read} {since_read}");
+            let fleet = Arc::new(Fleet {
+                lifecycles_read,
+                since_read: since_read && lifecycles_read,
+                asked: Default::default(),
+                scopes: Default::default(),
+            });
+            let svc = Arc::new(SlotsService::new(fleet.clone(), Arc::new(|| NOW)));
+            let auth = AuthContext {
+                kind: AuthKind::Session,
+                role: Some(role.as_str().to_owned()),
+                user_id: Some("b".to_owned()),
+                ..AuthContext::master()
+            };
+            let (list, _) = load_list(&svc, role, auth.user_id.clone(), true)
+                .await
+                .unwrap();
+            let expected: Vec<Vec<String>> = if asked.is_empty() {
+                vec![]
+            } else {
+                vec![asked.iter().map(|s| s.to_string()).collect()]
+            };
+            assert_eq!(*fleet.asked.lock().unwrap(), expected, "{case}");
+            for (id, cost) in all.into_iter().zip(costs) {
+                fleet.asked.lock().unwrap().clear();
+                fleet.scopes.lock().unwrap().clear();
+                let (_, detail) = detail_inner(&svc, id.to_owned(), role, &auth, true)
+                    .await
+                    .unwrap();
+                let own = asked.contains(&id);
+                assert_eq!(
+                    fleet.asked.lock().unwrap().len(),
+                    usize::from(own),
+                    "{case}"
+                );
+                let at = match id {
+                    _ if !own => None,
+                    "late" | "empty" if lifecycles_read => Some(Some(LATE)),
+                    "early" if lifecycles_read => Some(Some(EARLY)),
+                    _ => Some(None),
+                };
+                assert_eq!(*fleet.scopes.lock().unwrap(), [at], "{case} {id}");
+                let items = list.value["data"]["items"].as_array().unwrap();
+                let item = items.iter().find(|v| v["id"] == id).unwrap();
+                for vm in [item, &detail["data"]["vm"]] {
+                    for k in [
+                        "total_cost",
+                        "today_cost",
+                        "today_requests",
+                        "window_5h_cost",
+                        "window_7d_cost",
+                    ] {
+                        assert_eq!(vm[k], json!(cost), "{case} {id} {k}");
+                    }
+                    let health = if cost == 0 {
+                        Value::Null
+                    } else {
+                        json!([[cost, 0]])
+                    };
+                    assert_eq!(vm["health_24h"], health, "{case} {id}");
+                    let counted = if own { 0 } else { 900 };
+                    assert_eq!(vm["requests"], counted, "{case} {id}");
+                    assert_eq!(vm["utilization_5h"], 0.5, "{case} {id}");
+                    let estimate = match (id, cost) {
+                        ("late", 7) | (_, 0) => "log_gap",
+                        _ => "ok",
+                    };
+                    assert_eq!(vm["estimate_5h"]["status"], estimate, "{case} {id}");
+                }
+                let billing = &detail["data"]["billing"];
+                assert_eq!(
+                    billing["total_cost"].as_i64().unwrap_or(0),
+                    cost,
+                    "{case} {id}: {billing}"
+                );
+            }
+        }
     }
 }

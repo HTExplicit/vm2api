@@ -1,8 +1,3 @@
-//! `createGeminiCragSubscription` (gemini/subscription.mjs:494-1963): storage, Authority calls with
-//! credential recovery, status, sync, recover, expired-quota refresh, redemption, seat binding /
-//! release / auto-ensure, deferred releases, orders, claim by order, migration, identity rebuild
-//! and upgrade.
-
 use super::tokens::{
     HostClaims, PRODUCT, effective_granted_slots, is_hex64, parse_machine_code, sha256_hex,
     valid_vm_id, valid_voucher, verify_host_entitlement, verify_slot_permit,
@@ -56,7 +51,6 @@ pub const RECOVERABLE_SEAT_CODES: &[&str] = &[
     "license_format_superseded",
 ];
 
-/// The trusted package authority (`readCragGeminiPackageAuthority` result).
 #[derive(Clone, Debug)]
 pub struct PackageAuthority {
     pub public_key: VerifyingKey,
@@ -64,13 +58,9 @@ pub struct PackageAuthority {
     pub payload_key_id: String,
 }
 
-/// Package trust + capability probes (payload.mjs, `probeCragGeminiCapabilities`); the payload
-/// install is package S6b's.
 #[async_trait]
 pub trait PackageTrust: Send + Sync {
-    /// `packageAuthority()`: `Err` = `gemini_subscription_package_unready`.
     fn authority(&self) -> GResult<PackageAuthority>;
-    /// `probeSupportsWrapV2()`.
     async fn supports_wrap_v2(&self) -> bool {
         false
     }
@@ -78,7 +68,6 @@ pub trait PackageTrust: Send + Sync {
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// A local entitlement (`{ hostId, code, claims }`).
 #[derive(Clone, Debug)]
 pub struct Local {
     pub host_id: String,
@@ -86,7 +75,6 @@ pub struct Local {
     pub claims: HostClaims,
 }
 
-/// Files under `<data>/crag-gemini-subscription/{public,private}`.
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub public_dir: PathBuf,
@@ -94,7 +82,6 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// `cragGeminiSubscriptionPublicDirectory(projectRoot, dataDir)` + siblings.
     pub fn new(data_dir: &Path) -> Self {
         let public = data_dir.join("crag-gemini-subscription").join("public");
         let private = data_dir.join("crag-gemini-subscription").join("private");
@@ -120,7 +107,6 @@ impl Paths {
     }
 }
 
-/// `readOptionalFile(file, limit)`: `Ok(None)` when missing.
 fn read_optional(file: &Path, limit: usize) -> GResult<Option<String>> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
@@ -165,7 +151,6 @@ fn libc_nonblock() -> i32 {
     }
 }
 
-/// `publishFile(file, value, mode, createOnly)`: temp file + fsync + rename (or link).
 fn publish(file: &Path, value: &str, mode: u32, create_only: bool) -> GResult<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -200,7 +185,6 @@ fn remove(file: &Path) {
     let _ = std::fs::remove_file(file);
 }
 
-/// `GeminiCragSubscription`.
 pub struct GeminiCragSubscription {
     paths: Paths,
     origin: String,
@@ -213,9 +197,9 @@ pub struct GeminiCragSubscription {
     auto_bind_backoff: Mutex<HashMap<String, i64>>,
     deferred_flush_backoff_until: Mutex<i64>,
     last_expiry_refresh: Mutex<Option<(String, i64)>>,
+    last_credential_recovery: Mutex<Option<(String, String)>>,
 }
 
-/// What `syncFromAuthorityLocked` returns.
 struct Synced {
     host_id: String,
     local: Option<Local>,
@@ -236,7 +220,6 @@ fn with_request_id(mut e: PanelError, id: Option<String>) -> PanelError {
     e
 }
 
-/// `resolveOrigin(origin)`.
 pub fn resolve_origin(origin: Option<&str>) -> GResult<String> {
     let value = origin.map(str::to_owned).unwrap_or_else(|| {
         std::env::var("KIN_CRAG_GEMINI_AUTHORITY_URL")
@@ -287,6 +270,7 @@ impl GeminiCragSubscription {
             auto_bind_backoff: Mutex::new(HashMap::new()),
             deferred_flush_backoff_until: Mutex::new(0),
             last_expiry_refresh: Mutex::new(None),
+            last_credential_recovery: Mutex::new(None),
         })
     }
 
@@ -320,7 +304,6 @@ impl GeminiCragSubscription {
         Ok(())
     }
 
-    /// `resolveHostId(create)`.
     fn resolve_host_id(&self, create: bool) -> GResult<String> {
         if create {
             self.ensure_storage()?;
@@ -362,7 +345,6 @@ impl GeminiCragSubscription {
         Ok(derived)
     }
 
-    /// `resolveCredential(hostId, initialize)`.
     fn resolve_credential(&self, host_id: &str, initialize: bool) -> GResult<String> {
         self.ensure_storage()?;
         if let Some(saved) = read_optional(&self.paths.credential(), 128)? {
@@ -400,14 +382,12 @@ impl GeminiCragSubscription {
         valid_voucher(&format!("CRAGR1.{t}")).then_some(t)
     }
 
-    /// `packageAuthority()`.
     fn package_authority(&self) -> GResult<PackageAuthority> {
         self.trust
             .authority()
             .map_err(|_| gfail("gemini_subscription_package_unready", 409))
     }
 
-    /// `ensurePackageAuthority()`: one `ensure-payload` host call when the package is not ready.
     async fn ensure_package_authority(&self) -> GResult<PackageAuthority> {
         match self.package_authority() {
             Ok(a) => Ok(a),
@@ -425,7 +405,41 @@ impl GeminiCragSubscription {
         }
     }
 
-    /// `readLocalEntitlement(authority)`.
+    fn record_credential_recovery(&self, host_id: &str, recovery: Option<&str>) {
+        let mut slot = self.last_credential_recovery.lock();
+        match recovery.filter(|r| !r.is_empty() && *r != "unavailable") {
+            Some(r) => *slot = Some((host_id.to_owned(), r.to_owned())),
+            None => {
+                if slot.as_ref().is_some_and(|(h, _)| h == host_id) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn remembered_credential_recovery(&self, host_id: &str) -> Option<String> {
+        self.last_credential_recovery
+            .lock()
+            .as_ref()
+            .filter(|(h, _)| h == host_id)
+            .map(|(_, r)| r.clone())
+    }
+
+    fn can_auto_rebuild_for_auth_rejection(
+        &self,
+        previous: Option<&Local>,
+        err: &PanelError,
+    ) -> bool {
+        previous.is_none()
+            && !self.paths.entitlement().exists()
+            && err.code() == "auth_forbidden"
+            && err.status() == Some(403)
+            && matches!(
+                err.recovery.as_deref(),
+                Some("host_id_collision" | "not_activated")
+            )
+    }
+
     fn read_local(&self, authority: &PackageAuthority) -> GResult<Option<Local>> {
         let host = read_optional(&self.paths.host_id(), 128)?
             .map(|s| trim(&s).to_owned())
@@ -448,7 +462,6 @@ impl GeminiCragSubscription {
         }))
     }
 
-    /// `callAuthority(action, hostId, credential, body, { extraHeaders })`.
     async fn call_authority(
         &self,
         action: &str,
@@ -523,7 +536,6 @@ impl GeminiCragSubscription {
         ))
     }
 
-    /// `callAuthorityWithRecovery(...)`.
     async fn call_authority_recovering(
         &self,
         action: &str,
@@ -718,7 +730,6 @@ impl GeminiCragSubscription {
         }
     }
 
-    /// `withLock(fn)`: one subscription operation at a time (`gemini_subscription_busy`).
     fn lock(&self) -> GResult<BusyGuard<'_>> {
         if self.busy.swap(true, Ordering::AcqRel) {
             return Err(gfail("gemini_subscription_busy", 409));
@@ -726,7 +737,6 @@ impl GeminiCragSubscription {
         Ok(BusyGuard(&self.busy))
     }
 
-    /// `canAutoBindLocal()`.
     fn can_auto_bind_local(&self) -> bool {
         if self.has_sync_marker() {
             return false;
@@ -755,7 +765,6 @@ impl GeminiCragSubscription {
         }
     }
 
-    /// `needsAutoSeatBind(env, { payloadMode })`.
     pub fn needs_auto_seat_bind(env: &Value, payload_mode: Option<&str>) -> bool {
         if env
             .get("id")
@@ -785,7 +794,6 @@ impl GeminiCragSubscription {
         true
     }
 
-    /// `formatStatus({ hostId, authority, local, remote, credentialRecovery })`.
     fn format_status(
         &self,
         host_id: Option<&str>,
@@ -897,7 +905,6 @@ impl GeminiCragSubscription {
         })
     }
 
-    /// `syncFromAuthorityLocked(authority)`.
     async fn sync_locked(&self, authority: &PackageAuthority) -> GResult<Synced> {
         let host_id = self.resolve_host_id(false)?;
         let mut local = self.read_local(authority).ok().flatten();
@@ -982,17 +989,20 @@ impl GeminiCragSubscription {
                 let c = self.resolve_credential(&host_id, true)?;
                 let mut b = Map::new();
                 b.insert("entitlement".into(), Value::from(l.code.as_str()));
-                if self
+                if let Err(e) = self
                     .call_authority("recover", &host_id, Some(&c), b, false)
                     .await
-                    .is_err()
                 {
+                    let recovery = recovery_of(&e);
+                    if let Some(r) = recovery.as_deref() {
+                        self.record_credential_recovery(&host_id, Some(r));
+                    }
                     return Ok(Synced {
                         host_id,
                         local,
                         remote: None,
                         cleared_orphan: false,
-                        credential_recovery: None,
+                        credential_recovery: recovery,
                     });
                 }
                 cred = Some(c);
@@ -1083,8 +1093,6 @@ impl GeminiCragSubscription {
         }
     }
 
-    /// `flushDeferredReleasesLocked(authority, {...})` best-effort -> (host, local, remote,
-    /// recovery, released, remaining).
     async fn flush_deferred_locked(
         &self,
         authority: &PackageAuthority,
@@ -1236,7 +1244,6 @@ impl GeminiCragSubscription {
         (host, local, remote, recovery, released)
     }
 
-    /// `recover()`.
     pub async fn recover(&self) -> GResult<Value> {
         let idle = || {
             crate::answer::obj([
@@ -1268,6 +1275,7 @@ impl GeminiCragSubscription {
             )
             .await;
         let recovery = rec.or(synced.credential_recovery.clone());
+        self.record_credential_recovery(&host, recovery.as_deref());
         let status = self.format_status(
             Some(&host),
             Some(&authority),
@@ -1290,7 +1298,6 @@ impl GeminiCragSubscription {
         Ok(Value::Object(m))
     }
 
-    /// `refreshExpiredEntitlement()`.
     pub async fn refresh_expired_entitlement(&self) -> GResult<Value> {
         let no = || crate::answer::obj([("refreshed", Value::Bool(false))]);
         if self.busy.load(Ordering::Acquire)
@@ -1324,6 +1331,7 @@ impl GeminiCragSubscription {
             return Ok(no());
         }
         let synced = self.sync_locked(&authority).await?;
+        self.record_credential_recovery(&synced.host_id, synced.credential_recovery.as_deref());
         let status = self.format_status(
             Some(&synced.host_id),
             Some(&authority),
@@ -1342,7 +1350,6 @@ impl GeminiCragSubscription {
         ]))
     }
 
-    /// `status({ sync })`.
     pub async fn status(&self, sync: bool) -> GResult<Value> {
         let authority = if sync {
             self.ensure_package_authority().await
@@ -1370,6 +1377,7 @@ impl GeminiCragSubscription {
                 )
                 .await;
             let recovery = rec.or(synced.credential_recovery.clone());
+            self.record_credential_recovery(&host, recovery.as_deref());
             return Ok(self.format_status(
                 Some(&host),
                 Some(&authority),
@@ -1380,12 +1388,34 @@ impl GeminiCragSubscription {
         }
         let host = self.resolve_host_id(false)?;
         let local = self.read_local(&authority)?;
-        Ok(self.format_status(Some(&host), Some(&authority), local.as_ref(), None, None))
+        let mut recovery = self.remembered_credential_recovery(&host);
+        if local.is_none() && !self.has_sync_marker() && !self.busy.load(Ordering::Acquire) {
+            if let Some(cred) = self.stored_credential() {
+                match self
+                    .call_authority("status", &host, Some(&cred), Map::new(), false)
+                    .await
+                {
+                    Ok(_) => {
+                        self.record_credential_recovery(&host, None);
+                        recovery = None;
+                    }
+                    Err(e) if e.code() == "auth_forbidden" => {
+                        self.record_credential_recovery(&host, Some("host_id_collision"));
+                        recovery = Some("host_id_collision".to_owned());
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(self.format_status(
+            Some(&host),
+            Some(&authority),
+            local.as_ref(),
+            None,
+            recovery.as_deref(),
+        ))
     }
 
-    /// Fetch the host's rights from the Authority and store them. `Ok` only when the Authority
-    /// answered and this host holds its active rights: `status(true)` also answers when it did
-    /// not, from what is stored here.
     pub async fn sync_credit(&self) -> GResult<()> {
         let authority = self.ensure_package_authority().await?;
         let _g = self.lock()?;
@@ -1419,7 +1449,6 @@ impl GeminiCragSubscription {
         Ok(())
     }
 
-    /// `redeem(redemptionCode)`.
     pub async fn redeem(&self, code: Option<&Value>) -> GResult<Value> {
         let code = code
             .and_then(Value::as_str)
@@ -1431,24 +1460,60 @@ impl GeminiCragSubscription {
         }
         let _g = self.lock()?;
         let authority = self.ensure_package_authority().await?;
-        let host = self.resolve_host_id(true)?;
-        let cred = self.resolve_credential(&host, true)?;
-        let previous = self.read_local(&authority)?;
+        let mut host = self.resolve_host_id(true)?;
+        let mut cred = self.resolve_credential(&host, true)?;
+        let mut previous = self.read_local(&authority)?;
         publish(&self.paths.sync_marker(), "pending\n", 0o644, false)?;
-        let res: GResult<Value> = async {
-            let mut body = Map::new();
-            body.insert("redemption_code".into(), Value::from(code.as_str()));
-            body.insert(
+        let body = |a: &PackageAuthority| {
+            let mut m = Map::new();
+            m.insert("redemption_code".into(), Value::from(code.as_str()));
+            m.insert(
                 "issuer_public_key_id".into(),
-                Value::from(authority.issuer_id.as_str()),
+                Value::from(a.issuer_id.as_str()),
             );
-            body.insert(
+            m.insert(
                 "payload_key_id".into(),
-                Value::from(authority.payload_key_id.as_str()),
+                Value::from(a.payload_key_id.as_str()),
             );
-            let data = self
-                .call_authority_recovering("redeem", &host, &cred, body, previous.as_ref())
-                .await?;
+            m
+        };
+        let res: GResult<Value> = async {
+            let mut identity_rebuilt = false;
+            let data = match self
+                .call_authority_recovering(
+                    "redeem",
+                    &host,
+                    &cred,
+                    body(&authority),
+                    previous.as_ref(),
+                )
+                .await
+            {
+                Ok(d) => d,
+                Err(e) if self.can_auto_rebuild_for_auth_rejection(previous.as_ref(), &e) => {
+                    host = self.rebuild_local_identity()?;
+                    previous = None;
+                    identity_rebuilt = true;
+                    cred = self.resolve_credential(&host, true)?;
+                    publish(&self.paths.sync_marker(), "pending\n", 0o644, false)?;
+                    self.call_authority("redeem", &host, Some(&cred), body(&authority), false)
+                        .await
+                        .inspect_err(|retry_err| {
+                            if retry_err.code() == "auth_forbidden" {
+                                self.record_credential_recovery(&host, Some("host_id_collision"));
+                            }
+                        })?
+                }
+                Err(e) => {
+                    if e.code() == "auth_forbidden" {
+                        self.record_credential_recovery(
+                            &host,
+                            e.recovery.as_deref().or(Some("host_id_collision")),
+                        );
+                    }
+                    return Err(e);
+                }
+            };
             let ent = data
                 .get("entitlement")
                 .and_then(Value::as_str)
@@ -1463,13 +1528,19 @@ impl GeminiCragSubscription {
             }
             publish(&self.paths.entitlement(), &format!("{ent}\n"), 0o644, false)?;
             remove(&self.paths.sync_marker());
+            self.record_credential_recovery(&host, None);
             self.auto_bind_backoff.lock().clear();
             let l = Local {
                 host_id: host.clone(),
                 code: ent.to_owned(),
                 claims,
             };
-            Ok(self.format_status(Some(&host), Some(&authority), Some(&l), Some(&data), None))
+            let mut status =
+                self.format_status(Some(&host), Some(&authority), Some(&l), Some(&data), None);
+            if identity_rebuilt && let Some(o) = status.as_object_mut() {
+                o.insert("identity_rebuilt".into(), Value::Bool(true));
+            }
+            Ok(status)
         }
         .await;
         if let Err(e) = &res
@@ -1480,7 +1551,6 @@ impl GeminiCragSubscription {
         res
     }
 
-    /// `bindEnvironment(envId)` (under the lock).
     async fn bind_locked(&self, env_id: &str) -> GResult<Value> {
         let env = self
             .host
@@ -1607,13 +1677,11 @@ impl GeminiCragSubscription {
         res
     }
 
-    /// `bindEnvironment(envId)`.
     pub async fn bind_environment(&self, env_id: &str) -> GResult<Value> {
         let _g = self.lock()?;
         self.bind_locked(env_id).await
     }
 
-    /// `ensureEnvironmentSeat(envId, { env, payloadMode })` -> `bound`.
     pub async fn ensure_environment_seat(
         &self,
         env_id: &str,
@@ -1680,7 +1748,6 @@ impl GeminiCragSubscription {
         }
     }
 
-    /// `flushDeferredReleases({ bestEffort })`.
     async fn flush_deferred(&self, _best_effort: bool) -> GResult<()> {
         if !self.has_deferred_releases() {
             return Ok(());
@@ -1703,7 +1770,6 @@ impl GeminiCragSubscription {
         Ok(())
     }
 
-    /// `releaseEnvironment(envId, { ignoreMissing, deferOnFailure })`.
     pub async fn release_environment(
         &self,
         env_id: &str,
@@ -1857,8 +1923,6 @@ impl GeminiCragSubscription {
         ]))
     }
 
-    /// The background half of [`Self::reconcile_environment_seats`]: seats for the bound Google
-    /// OAuth environments that lack one, without anyone opening the environment list.
     pub async fn reconcile_seats(&self) -> GResult<Vec<String>> {
         if !self.can_auto_bind_local() {
             return Ok(Vec::new());
@@ -1880,8 +1944,6 @@ impl GeminiCragSubscription {
             .await)
     }
 
-    /// `reconcileEnvironmentSeats(environments, { payloadMode })` -> bound ids. The environment
-    /// connected first is served first: the seats may not be enough for all.
     pub async fn reconcile_environment_seats(
         &self,
         envs: &[Value],
@@ -1904,7 +1966,6 @@ impl GeminiCragSubscription {
             .collect();
         waiting.sort_by_key(|env| {
             let at = |k: &str| env.get(k).and_then(Value::as_str).unwrap_or("");
-            // ISO timestamps of one writer sort as text; an unknown one goes last.
             (at("created_at").is_empty(), at("created_at"), at("id"))
         });
         let mut bound = Vec::new();
@@ -1935,7 +1996,6 @@ impl GeminiCragSubscription {
         bound
     }
 
-    /// `environmentStatus(envId)`.
     pub async fn environment_status(&self, env_id: &str) -> GResult<Value> {
         let id_payload = || crate::answer::obj([("id", Value::from(env_id))]);
         let env = self.host.call("get", id_payload()).await?;
@@ -1964,7 +2024,6 @@ impl GeminiCragSubscription {
         Ok(Value::Object(m))
     }
 
-    /// `activateEnvironment(envId, code)`.
     pub async fn activate_environment(&self, env_id: &str, code: Option<&Value>) -> GResult<Value> {
         let t = code
             .and_then(Value::as_str)
@@ -1998,12 +2057,17 @@ impl GeminiCragSubscription {
 }
 
 impl GeminiCragSubscription {
-    /// `rebuildLocalIdentity()`.
     fn rebuild_local_identity(&self) -> GResult<String> {
         self.ensure_storage()?;
-        let mut b = [0u8; 16];
-        let _ = getrandom::getrandom(&mut b);
-        let next = sha256_hex(format!("{HOST_DOMAIN}{}", hex::encode(b)).as_bytes());
+        let previous = self.resolve_host_id(false).ok();
+        let next = loop {
+            let mut b = [0u8; 16];
+            let _ = getrandom::getrandom(&mut b);
+            let candidate = sha256_hex(format!("{HOST_DOMAIN}{}", hex::encode(b)).as_bytes());
+            if previous.as_deref() != Some(candidate.as_str()) {
+                break candidate;
+            }
+        };
         for f in [
             self.paths.entitlement(),
             self.paths.sync_marker(),
@@ -2016,10 +2080,10 @@ impl GeminiCragSubscription {
         self.auto_bind_backoff.lock().clear();
         *self.deferred_flush_backoff_until.lock() = 0;
         *self.last_expiry_refresh.lock() = None;
+        *self.last_credential_recovery.lock() = None;
         Ok(next)
     }
 
-    /// `orders({ limit, offset })`.
     pub async fn orders(&self, limit: i64, offset: i64) -> GResult<Value> {
         let limit = if (1..=200).contains(&limit) {
             limit
@@ -2111,7 +2175,6 @@ impl GeminiCragSubscription {
         Ok(Value::Object(m))
     }
 
-    /// `claimByOrder(orderId)`.
     pub async fn claim_by_order(&self, order_id: Option<&Value>) -> GResult<Value> {
         static ORDER: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"^[0-9a-zA-Z_-]{1,64}$").expect("re"));
@@ -2143,6 +2206,7 @@ impl GeminiCragSubscription {
             m
         };
         let res: GResult<Value> = async {
+            let mut identity_rebuilt = false;
             let data = match self
                 .call_authority_recovering(
                     "claim-by-order",
@@ -2154,13 +2218,10 @@ impl GeminiCragSubscription {
                 .await
             {
                 Ok(d) => d,
-                Err(e)
-                    if e.code() == "auth_forbidden"
-                        && e.recovery.as_deref() == Some("host_id_collision")
-                        && previous.is_none() =>
-                {
+                Err(e) if self.can_auto_rebuild_for_auth_rejection(previous.as_ref(), &e) => {
                     host = self.rebuild_local_identity()?;
                     previous = None;
+                    identity_rebuilt = true;
                     cred = self.resolve_credential(&host, true)?;
                     publish(&self.paths.sync_marker(), "pending\n", 0o644, false)?;
                     self.call_authority(
@@ -2170,9 +2231,22 @@ impl GeminiCragSubscription {
                         body(&authority),
                         false,
                     )
-                    .await?
+                    .await
+                    .inspect_err(|retry_err| {
+                        if retry_err.code() == "auth_forbidden" {
+                            self.record_credential_recovery(&host, Some("host_id_collision"));
+                        }
+                    })?
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if e.code() == "auth_forbidden" {
+                        self.record_credential_recovery(
+                            &host,
+                            e.recovery.as_deref().or(Some("host_id_collision")),
+                        );
+                    }
+                    return Err(e);
+                }
             };
             let ent = data
                 .get("entitlement")
@@ -2189,13 +2263,19 @@ impl GeminiCragSubscription {
             }
             publish(&self.paths.entitlement(), &format!("{ent}\n"), 0o644, false)?;
             remove(&self.paths.sync_marker());
+            self.record_credential_recovery(&host, None);
             self.auto_bind_backoff.lock().clear();
             let l = Local {
                 host_id: host.clone(),
                 code: ent,
                 claims,
             };
-            Ok(self.format_status(Some(&host), Some(&authority), Some(&l), Some(&data), None))
+            let mut status =
+                self.format_status(Some(&host), Some(&authority), Some(&l), Some(&data), None);
+            if identity_rebuilt && let Some(o) = status.as_object_mut() {
+                o.insert("identity_rebuilt".into(), Value::Bool(true));
+            }
+            Ok(status)
         }
         .await;
         if let Err(e) = &res
@@ -2206,7 +2286,6 @@ impl GeminiCragSubscription {
         res
     }
 
-    /// `migrate(fromHostInput, proofInput)`.
     pub async fn migrate(&self, from: Option<&Value>, proof: &Value) -> GResult<Value> {
         static ORDER: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"^[0-9a-zA-Z_-]{1,64}$").expect("re"));
@@ -2337,7 +2416,6 @@ impl GeminiCragSubscription {
         Ok(Value::Object(m))
     }
 
-    /// `rebuildIdentity()`.
     pub async fn rebuild_identity(&self) -> GResult<Value> {
         let _g = self.lock()?;
         let next = self.rebuild_local_identity()?;
@@ -2345,7 +2423,6 @@ impl GeminiCragSubscription {
         Ok(self.format_status(Some(&next), authority.as_ref(), None, None, None))
     }
 
-    /// `upgrade()`.
     pub async fn upgrade(&self) -> GResult<Value> {
         let _g = self.lock()?;
         let authority = self.ensure_package_authority().await?;
@@ -2391,12 +2468,10 @@ impl GeminiCragSubscription {
         res
     }
 
-    /// `purchaseDeviceId()`.
     pub fn purchase_device_id(&self) -> GResult<String> {
         self.resolve_host_id(true)
     }
 
-    /// `renewalProof()` (gemini/subscription.mjs:1409, the Gemini shop's renewal quote; G7).
     pub async fn renewal_proof(&self) -> GResult<String> {
         let authority = self.ensure_package_authority().await?;
         let host_id = self.resolve_host_id(false)?;
@@ -2426,7 +2501,6 @@ impl GeminiCragSubscription {
         Ok(proof.to_owned())
     }
 
-    /// `checkAdmission(environment, { payloadMode })` (the data plane's seat gate, G3).
     pub fn check_admission(environment: &Value, payload_mode: Option<&str>) -> Value {
         if environment.is_null()
             || environment.get("auth_method").and_then(Value::as_str) == Some("api_key")
@@ -2471,8 +2545,12 @@ impl GeminiCragSubscription {
                 "宿主机文件描述符耗尽（EMFILE/ENFILE），Gemini 许可进程无法启动；请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。",
             );
         }
-        if let Some(c @ ("gemini_sandbox_apparmor_restricted" | "gemini_sandbox_unavailable")) =
-            code
+        if let Some(
+            c @ ("gemini_sandbox_apparmor_restricted"
+            | "gemini_sandbox_unavailable"
+            | "gemini_crag_host_dir_permission_denied"
+            | "gemini_crag_host_dir_missing"),
+        ) = code
         {
             let m = crate::gemini_host::host_tables::host_error(c).map_or("", |(_, m)| m);
             return deny(503, c, m);
@@ -2504,11 +2582,23 @@ impl Drop for BusyGuard<'_> {
 #[async_trait]
 impl crate::collab::GeminiSubscriptionApi for GeminiCragSubscription {
     async fn ensure_environment_seat(&self, env_id: &str, env: &Value) -> bool {
+        self.ensure_environment_seat_detail(env_id, env).await.0
+    }
+
+    async fn ensure_environment_seat_detail(
+        &self,
+        env_id: &str,
+        env: &Value,
+    ) -> (bool, Option<String>) {
         let env = if env.is_null() { None } else { Some(env) };
-        GeminiCragSubscription::ensure_environment_seat(self, env_id, env, None)
-            .await
-            .get("bound")
-            == Some(&Value::Bool(true))
+        let res = GeminiCragSubscription::ensure_environment_seat(self, env_id, env, None).await;
+        let bound = res.get("bound") == Some(&Value::Bool(true));
+        let error_code = res
+            .get("error_code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        (bound, error_code)
     }
 
     async fn release_environment(

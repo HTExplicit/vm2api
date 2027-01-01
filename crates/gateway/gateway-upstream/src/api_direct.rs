@@ -11,18 +11,16 @@ use reqwest::redirect::Policy;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{NodeKey, NodeTelemetryUpdate, TelemetryBatchRequest, TelemetrySource};
 use std::collections::HashSet;
+use std::io::{self, BufRead, Read};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
-// A credential partition can go quiet while its host is busy. Evict
-// sockets before a short (5s) peer keep-alive closes them during a POST.
-// This does not change the deadline or idle limit of an active stream.
+const SIWC_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
-/// TLS verification mode included in the `ApiDirectClient` connection pool key.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum UpstreamTlsMode {
     #[default]
@@ -78,9 +76,41 @@ fn credential_partition_key(endpoint: &ApiEndpointRecord, selected: &SelectedSub
 type BoxedReqwestStream =
     Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
-/// Streaming HTTP body returned by `ApiDirectClient` with per-chunk idle timeout.
+#[derive(Default)]
+struct GzipInput {
+    chunk: Bytes,
+    eof: bool,
+}
+
+impl BufRead for GzipInput {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.chunk.is_empty() && !self.eof {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(&self.chunk)
+    }
+
+    fn consume(&mut self, n: usize) {
+        bytes::Buf::advance(&mut self.chunk, n);
+    }
+}
+
+impl Read for GzipInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.fill_buf()?.read(buf)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+struct GzipStream {
+    decoder: flate2::bufread::MultiGzDecoder<GzipInput>,
+    output: Box<[u8]>,
+}
+
 pub struct ApiDirectBodyStream {
     inner: BoxedReqwestStream,
+    gzip: Option<Box<GzipStream>>,
     idle_timeout: Duration,
     finished: bool,
 }
@@ -89,6 +119,7 @@ impl ApiDirectBodyStream {
     pub(crate) fn from_reqwest_response(resp: reqwest::Response, idle_timeout: Duration) -> Self {
         Self {
             inner: Box::pin(resp.bytes_stream()),
+            gzip: None,
             idle_timeout,
             finished: false,
         }
@@ -99,6 +130,7 @@ impl ApiDirectBodyStream {
             Box::pin(futures_util::stream::once(async move { Ok(bytes) }));
         Self {
             inner: stream,
+            gzip: None,
             idle_timeout: Duration::ZERO,
             finished: false,
         }
@@ -109,6 +141,23 @@ impl ApiDirectBodyStream {
             return None;
         }
         loop {
+            if let Some(gzip) = &mut self.gzip {
+                match gzip.decoder.read(&mut gzip.output) {
+                    Ok(0) => {
+                        self.finished = true;
+                        return None;
+                    }
+                    Ok(n) => return Some(Ok(Bytes::copy_from_slice(&gzip.output[..n]))),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        self.finished = true;
+                        return Some(Err(UpstreamStreamError::new(
+                            UpstreamTransportKind::InvalidResponse,
+                            format!("invalid upstream gzip stream ({:?})", e.kind()),
+                        )));
+                    }
+                }
+            }
             let fut = self.inner.next();
             let item = if self.idle_timeout.is_zero() {
                 fut.await
@@ -129,7 +178,9 @@ impl ApiDirectBodyStream {
             };
             match item {
                 Some(Ok(bytes)) => {
-                    if !bytes.is_empty() {
+                    if let Some(gzip) = &mut self.gzip {
+                        gzip.decoder.get_mut().chunk = bytes;
+                    } else if !bytes.is_empty() {
                         return Some(Ok(bytes));
                     }
                 }
@@ -137,10 +188,13 @@ impl ApiDirectBodyStream {
                     self.finished = true;
                     return Some(Err(classify_reqwest_error(&err)));
                 }
-                None => {
-                    self.finished = true;
-                    return None;
-                }
+                None => match &mut self.gzip {
+                    Some(gzip) => gzip.decoder.get_mut().eof = true,
+                    None => {
+                        self.finished = true;
+                        return None;
+                    }
+                },
             }
         }
     }
@@ -175,7 +229,24 @@ pub struct ApiDirectResponse {
     pub selected_key_id: Option<String>,
 }
 
-/// Selected sub-key credentials and per-key proxy override for an API-Direct attempt.
+impl ApiDirectResponse {
+    pub(crate) fn decode_caller_gzip(&mut self) {
+        if !self
+            .headers
+            .get(http::header::CONTENT_ENCODING)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"))
+        {
+            return;
+        }
+        self.headers.remove(http::header::CONTENT_ENCODING);
+        self.headers.remove(http::header::CONTENT_LENGTH);
+        self.body.gzip = Some(Box::new(GzipStream {
+            decoder: flate2::bufread::MultiGzDecoder::new(GzipInput::default()),
+            output: vec![0; 32 * 1024].into_boxed_slice(),
+        }));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedSubKey {
     pub key_id: Option<String>,
@@ -183,9 +254,6 @@ pub struct SelectedSubKey {
     pub proxy_url: Option<String>,
 }
 
-/// Direct HTTP/2 + SOCKS5 connection pool absorbing `kin-api-kernel` (zero UDS hops).
-/// Caches one `reqwest::Client` per `(normalized_proxy_url, tls_mode)` key and maintains
-/// per-endpoint sub-key round-robin cursors, sub-key cooldowns, and multi-target alias cursors.
 pub struct ApiDirectClient {
     clients: DashMap<PoolKey, reqwest::Client>,
     connect_timeout: Duration,
@@ -195,6 +263,8 @@ pub struct ApiDirectClient {
     sub_key_cooldowns: DashMap<String, u64>,
     model_cursors: DashMap<String, usize>,
     runtime_view: Option<Arc<RuntimeViewStore>>,
+    #[cfg(test)]
+    siwc_endpoint_override: std::sync::RwLock<Option<String>>,
 }
 
 impl Default for ApiDirectClient {
@@ -214,6 +284,8 @@ impl ApiDirectClient {
             sub_key_cooldowns: DashMap::new(),
             model_cursors: DashMap::new(),
             runtime_view: None,
+            #[cfg(test)]
+            siwc_endpoint_override: std::sync::RwLock::new(None),
         }
     }
 
@@ -227,6 +299,11 @@ impl ApiDirectClient {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_siwc_endpoint_override(&self, endpoint: impl Into<String>) {
+        *self.siwc_endpoint_override.write().unwrap() = Some(endpoint.into());
+    }
+
     pub fn now_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -238,10 +315,6 @@ impl ApiDirectClient {
         self.sub_key_cooldowns.get(key_id).map(|v| *v)
     }
 
-    /// Return all ready sub-keys for `endpoint` at `now_ms`, excluding `excluded_key_ids`.
-    /// When `api_key_entries` is non-empty and none are ready, returns empty (never falls back
-    /// to legacy `endpoint.api_key`). When `api_key_entries` is empty, preserves legacy single-key
-    /// or unauthenticated local mock/bridge dispatch.
     pub fn ready_sub_keys(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -275,7 +348,6 @@ impl ApiDirectClient {
             .collect()
     }
 
-    /// Select the next sub-key for `endpoint` using per-endpoint round-robin parity with Node `subKeyCursor`.
     pub fn select_sub_key(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -310,8 +382,6 @@ impl ApiDirectClient {
             .is_empty()
     }
 
-    /// Cool down a sub-key on 401, non-refusal 403, or 429 (parity with `handle-protocol.mjs:3561-3576`),
-    /// updating both the in-process overlay map and `RuntimeViewStore` (SQLite/PG + memory cache).
     pub async fn mark_sub_key_cooldown(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -341,8 +411,6 @@ impl ApiDirectClient {
         Some(until_ms)
     }
 
-    /// Resolve upstream target model using `prefix` stripping, `model_aliases` pool round-robin,
-    /// and `model_map` fallback.
     pub fn select_upstream_model(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -372,10 +440,6 @@ impl ApiDirectClient {
         build_api_endpoint_telemetry_update(endpoint, now_ms, Some(&self.sub_key_cooldowns))
     }
 
-    /// Build a DataPlane telemetry update without pinning `schedulable = false` when
-    /// all enabled sub-keys are merely in a bounded cooldown window (`all_api_keys_cooling`).
-    /// Keeps the endpoint `Restricted` during cooldown so it recovers automatically once
-    /// `Retry-After` expires instead of staying permanently `Unavailable` ("offline").
     pub fn build_dataplane_endpoint_telemetry_update(
         &self,
         endpoint: &ApiEndpointRecord,
@@ -396,8 +460,6 @@ impl ApiDirectClient {
         upd
     }
 
-    /// Cool down `key_id` and sync bounded `DataPlane` telemetry into `engine` when
-    /// all enabled sub-keys of `endpoint` enter cooldown.
     #[allow(clippy::too_many_arguments)]
     pub async fn mark_sub_key_cooldown_and_sync(
         &self,
@@ -483,8 +545,6 @@ impl ApiDirectClient {
         Ok(client)
     }
 
-    /// Generic multi-protocol HTTP/2 + SOCKS5 dispatch for Anthropic, OpenAI (Chat & Responses),
-    /// and Google Gemini API-Direct endpoints, as well as local `cli-replay serve` HTTP mocks.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_typed_http(
         &self,
@@ -511,7 +571,112 @@ impl ApiDirectClient {
         .await
     }
 
-    /// Same as `dispatch_typed_http`, additionally excluding sub-key IDs already tried in this request.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_siwc_http(
+        &self,
+        proxy_url: &str,
+        access_token: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        #[cfg(test)]
+        let endpoint = self
+            .siwc_endpoint_override
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| SIWC_RESPONSES_URL.to_owned());
+        #[cfg(not(test))]
+        let endpoint = SIWC_RESPONSES_URL.to_owned();
+        self.dispatch_siwc_http_at(
+            &endpoint,
+            proxy_url,
+            access_token,
+            upstream_model,
+            body_bytes,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_siwc_http_at(
+        &self,
+        endpoint_url: &str,
+        proxy_url: &str,
+        access_token: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        let proxy_url = proxy_url.trim();
+        if proxy_url.is_empty() || access_token.trim().is_empty() {
+            return Err(UpstreamStreamError::new(
+                UpstreamTransportKind::Proxy,
+                "SIWC requires a slot proxy and access credential",
+            ));
+        }
+        let client = self
+            .client_for_proxy_with_tls_and_partition(
+                Some(proxy_url),
+                UpstreamTlsMode::Default,
+                Some("siwc"),
+            )
+            .map_err(|e| UpstreamStreamError::new(UpstreamTransportKind::Proxy, e.to_string()))?;
+        let bearer =
+            HeaderValue::from_str(&format!("Bearer {}", access_token.trim())).map_err(|_| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::Protocol,
+                    "SIWC access credential is not a valid header value",
+                )
+            })?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(AUTHORIZATION, bearer);
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("text/event-stream, application/json"),
+        );
+        let send_fut = send_direct(
+            client.post(endpoint_url).headers(headers).body(body_bytes),
+            false,
+        );
+        let resp = if first_byte_timeout.is_zero() {
+            send_fut.await.map_err(|e| classify_reqwest_error(&e))?
+        } else {
+            match tokio::time::timeout(first_byte_timeout, send_fut).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(err)) => return Err(classify_reqwest_error(&err)),
+                Err(_) => {
+                    return Err(UpstreamStreamError::new(
+                        UpstreamTransportKind::Timeout,
+                        format!(
+                            "SIWC first-byte timeout after {}ms",
+                            first_byte_timeout.as_millis()
+                        ),
+                    ));
+                }
+            }
+        };
+        let status = resp.status();
+        let mut resp_headers = HeaderMap::new();
+        for (key, value) in resp.headers() {
+            resp_headers.insert(key.clone(), value.clone());
+        }
+        Ok(ApiDirectResponse {
+            status,
+            headers: resp_headers,
+            body: ApiDirectBodyStream::from_reqwest_response(resp, stream_idle_timeout),
+            upstream_url: endpoint_url.to_owned(),
+            upstream_model,
+            selected_key_id: None,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_typed_http_with_sub_key(
         &self,
@@ -548,7 +713,6 @@ impl ApiDirectClient {
         .await
     }
 
-    /// Forward a typed HTTP request using an explicit caller-selected [`SelectedSubKey`].
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_typed_http_with_selected_key(
         &self,
@@ -673,16 +837,10 @@ impl ApiDirectClient {
         for (k, v) in resp.headers() {
             resp_headers.insert(k.clone(), v.clone());
         }
-        let stream = Box::pin(resp.bytes_stream());
-
         Ok(ApiDirectResponse {
             status,
             headers: resp_headers,
-            body: ApiDirectBodyStream {
-                inner: stream,
-                idle_timeout: stream_idle_timeout,
-                finished: false,
-            },
+            body: ApiDirectBodyStream::from_reqwest_response(resp, stream_idle_timeout),
             upstream_url: url,
             upstream_model,
             selected_key_id: selected.key_id.clone(),
@@ -700,7 +858,6 @@ fn resolve_effective_endpoint_for_sub_key(
     cloned
 }
 
-/// Public request name used by both the endpoint catalog and the panel price fallback.
 pub fn api_endpoint_model_id(prefix: &str, alias: &str) -> String {
     let alias = alias.trim();
     match prefix.trim() {
@@ -709,7 +866,6 @@ pub fn api_endpoint_model_id(prefix: &str, alias: &str) -> String {
     }
 }
 
-/// Strip an optional `<prefix>/` namespace from `model` (parity with `api-scheduler.mjs:stripPrefix`).
 pub fn strip_model_prefix(model: &str, prefix: Option<&str>) -> String {
     let raw = model.trim();
     let Some(p) = prefix.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -736,8 +892,6 @@ fn push_unique_model_target(out: &mut Vec<String>, seen: &mut HashSet<String>, c
     }
 }
 
-/// Resolve ordered upstream target model names for `requested_model` using `prefix` stripping,
-/// `model_aliases` (multi-target pool), and `model_map` fallback.
 pub fn resolve_upstream_pool(endpoint: &ApiEndpointRecord, requested_model: &str) -> Vec<String> {
     let stripped = strip_model_prefix(requested_model, endpoint.prefix.as_deref());
     if stripped.is_empty() {
@@ -791,7 +945,6 @@ pub fn resolve_upstream_pool(endpoint: &ApiEndpointRecord, requested_model: &str
     out
 }
 
-/// Check sub-key readiness parity with `api-scheduler.mjs:keyReady`.
 pub fn is_sub_key_ready(
     key: &ApiEndpointKeyRecord,
     now_ms: u64,
@@ -813,7 +966,6 @@ pub fn is_sub_key_ready(
     effective_cooldown.is_none_or(|until| until <= now_ms)
 }
 
-/// Client-facing reason when every key of `endpoint` is bound to a proxy that cannot be used.
 pub fn unusable_proxies_message(endpoint: &ApiEndpointRecord) -> Option<String> {
     let mut reasons: Vec<&'static str> = Vec::new();
     for key in endpoint.api_key_entries.iter().filter(|k| !k.disabled) {
@@ -831,8 +983,6 @@ pub fn unusable_proxies_message(endpoint: &ApiEndpointRecord) -> Option<String> 
     })
 }
 
-/// Check whether an upstream error snippet represents a content/usage policy refusal
-/// (parity with `handle-protocol.mjs:isApiContentPolicyFailure`).
 pub fn is_api_content_policy_error_text(body_text: &str) -> bool {
     let lower = body_text.to_ascii_lowercase();
     lower.contains("refusal_guard")
@@ -845,8 +995,6 @@ pub fn is_api_content_policy_error_text(body_text: &str) -> bool {
         || lower.contains("violate our usage policy")
 }
 
-/// Build scheduler telemetry update reflecting sub-key health & earliest cooldown expiry
-/// (parity with `api-scheduler.mjs:buildApiEndpointTelemetryUpdate`).
 pub fn build_api_endpoint_telemetry_update(
     endpoint: &ApiEndpointRecord,
     now_ms: u64,
@@ -918,7 +1066,6 @@ pub fn build_api_endpoint_telemetry_update(
     }
 }
 
-/// Normalize an endpoint base URL (matching `src/lib/pool/api-presets.mjs:trimBaseUrl`).
 pub fn trim_base_url(base_url: &str) -> &str {
     let trimmed = base_url.trim().trim_end_matches('/');
     if let Some(stripped) = strip_suffix_ignore_ascii_case(trimmed, "/v1beta") {
@@ -954,9 +1101,6 @@ fn transport_io_kind(err: &reqwest::Error) -> Option<std::io::ErrorKind> {
     None
 }
 
-// Only retry a failed direct connect that could not have delivered a
-// request. No redirects, proxy negotiation, response errors or ambiguous
-// socket writes. Both attempts share the caller's original header timeout.
 async fn send_direct(
     request: reqwest::RequestBuilder,
     direct: bool,
@@ -1004,7 +1148,6 @@ pub fn classify_reqwest_error(err: &reqwest::Error) -> UpstreamStreamError {
     } else if err.is_connect() {
         UpstreamTransportKind::Connect
     } else {
-        // Generic send failures do not establish whether bytes were sent.
         UpstreamTransportKind::StreamReset
     };
     UpstreamStreamError::new(kind, msg)
@@ -1014,9 +1157,361 @@ pub fn classify_reqwest_error(err: &reqwest::Error) -> UpstreamStreamError {
 mod tests {
     use super::*;
     use compact_str::CompactString;
+    use gateway_platform::UpstreamEventDecoder;
+    use http::{Request, Response};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use serde_json::Value;
     use std::collections::BTreeMap;
+    use std::collections::VecDeque;
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    async fn spawn_fake_siwc_responses_service(
+        replies: Vec<(StatusCode, &'static str, &'static str)>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_server = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let queue = Arc::clone(&queue);
+                let captured = Arc::clone(&captured_for_server);
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let queue = Arc::clone(&queue);
+                        let captured = Arc::clone(&captured);
+                        async move {
+                            let uri = request.uri().to_string();
+                            let authorization = request
+                                .headers()
+                                .get(AUTHORIZATION)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned();
+                            let body = request.into_body().collect().await.unwrap().to_bytes();
+                            captured
+                                .lock()
+                                .unwrap()
+                                .push((uri, authorization, body.to_vec()));
+                            let request_json = serde_json::from_slice::<Value>(&body).ok();
+                            if request_json.as_ref().and_then(|body| body.get("store"))
+                                != Some(&Value::Bool(false))
+                                || request_json.as_ref().and_then(|body| body.get("stream"))
+                                    != Some(&Value::Bool(true))
+                            {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from_static(
+                                            br#"{"error":{"code":"invalid_request"}}"#,
+                                        )))
+                                        .unwrap(),
+                                );
+                            }
+                            let (status, content_type, response_body) = queue
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .expect("fake Responses reply queue is exhausted");
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header("content-type", content_type)
+                                    .body(Full::new(Bytes::from(response_body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}"), captured, server)
+    }
+
+    fn decode_sse_body(
+        body: &[u8],
+        decoder: &mut gateway_platform::codex_oauth::ResponsesUpstreamEventDecoder,
+    ) {
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        for frame in text.split("\n\n") {
+            let mut event = None;
+            let mut data = String::new();
+            for line in frame.lines() {
+                if let Some(value) = line.strip_prefix("event: ") {
+                    event = Some(value.to_owned());
+                } else if let Some(value) = line.strip_prefix("data: ") {
+                    data.push_str(value);
+                }
+            }
+            if !data.is_empty() {
+                let mut events = Vec::new();
+                decoder
+                    .decode_chunk(event.as_deref(), &data, &mut events)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_siwc_service_rejects_non_stream_requests() {
+        let (proxy_url, _captured, server) = spawn_fake_siwc_responses_service(vec![(
+            StatusCode::OK,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"status\":\"completed\"}}\n\n",
+        )])
+        .await;
+
+        let response = ApiDirectClient::default()
+            .dispatch_siwc_http_at(
+                "http://siwc.test/v1/responses",
+                &proxy_url,
+                "fixture-access-credential",
+                "gpt-6.3-astra".to_owned(),
+                Bytes::from_static(
+                    br#"{"model":"gpt-6.3-astra","input":[],"store":false,"stream":false}"#,
+                ),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn siwc_http_uses_the_slot_proxy_and_decodes_fake_responses_lifecycle() {
+        let (proxy_url, captured, server) = spawn_fake_siwc_responses_service(vec![
+            (
+                StatusCode::OK,
+                "text/event-stream",
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-stream\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-stream\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}}\n\n",
+            ),
+            (
+                StatusCode::OK,
+                "text/event-stream",
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-json\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-json\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1,\"total_tokens\":5}}}\n\n",
+            ),
+            (
+                StatusCode::OK,
+                "text/event-stream",
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-cut\"}}\n\n",
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "application/json",
+                "{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\"}}",
+            ),
+        ])
+        .await;
+        let client = ApiDirectClient::default();
+        let endpoint = "http://siwc.test/v1/responses";
+        let credential = "fixture-access-credential";
+
+        let mut stream_response = client
+            .dispatch_siwc_http_at(
+                endpoint,
+                &proxy_url,
+                credential,
+                "gpt-6.3-astra".to_owned(),
+                Bytes::from_static(
+                    br#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"stream"}],"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"store":false,"stream":true}"#,
+                ),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_response.status, StatusCode::OK);
+        let mut stream_body = Vec::new();
+        while let Some(chunk) = stream_response.body.next_chunk().await {
+            stream_body.extend_from_slice(&chunk.unwrap());
+        }
+        let mut decoder =
+            gateway_platform::codex_oauth::ResponsesUpstreamEventDecoder::for_codex("siwc-test");
+        decode_sse_body(&stream_body, &mut decoder);
+        assert!(decoder.has_emitted_stop());
+
+        let mut aggregated_response = client
+            .dispatch_siwc_http_at(
+                endpoint,
+                &proxy_url,
+                credential,
+                "gpt-6.3-astra".to_owned(),
+                Bytes::from_static(
+                    br#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"full history"}],"store":false,"stream":true}"#,
+                ),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let aggregated_body = aggregated_response
+            .body
+            .collect_bounded(4096)
+            .await
+            .unwrap();
+        let mut aggregated_decoder =
+            gateway_platform::codex_oauth::ResponsesUpstreamEventDecoder::for_codex("siwc-test");
+        decode_sse_body(&aggregated_body, &mut aggregated_decoder);
+        assert!(aggregated_decoder.has_emitted_stop());
+
+        let mut cut_response = client
+            .dispatch_siwc_http_at(
+                endpoint,
+                &proxy_url,
+                credential,
+                "gpt-6.3-astra".to_owned(),
+                Bytes::from_static(
+                    br#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"disconnect"}],"store":false,"stream":true}"#,
+                ),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let cut_body = cut_response.body.collect_bounded(4096).await.unwrap();
+        let mut cut_decoder =
+            gateway_platform::codex_oauth::ResponsesUpstreamEventDecoder::for_codex("siwc-test");
+        decode_sse_body(&cut_body, &mut cut_decoder);
+        assert!(
+            !cut_decoder.has_emitted_stop(),
+            "fake disconnect lacked completion"
+        );
+
+        let mut limited = client
+            .dispatch_siwc_http_at(
+                endpoint,
+                &proxy_url,
+                credential,
+                "gpt-6.3-astra".to_owned(),
+                Bytes::from_static(
+                    br#"{"model":"gpt-6.3-astra","input":[],"store":false,"stream":true}"#,
+                ),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+        let limited_body = limited.body.collect_bounded(4096).await.unwrap();
+        assert!(
+            limited_body
+                .windows(b"subscription_sharing_usage_limit_exceeded".len())
+                .any(|window| window == b"subscription_sharing_usage_limit_exceeded")
+        );
+
+        let captured = captured.lock().unwrap().clone();
+        assert_eq!(captured.len(), 4);
+        for (uri, authorization, body) in &captured {
+            assert!(uri.ends_with("/v1/responses"));
+            assert_eq!(authorization, "Bearer fixture-access-credential");
+            let body: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(body["store"], false);
+        }
+        let first_body: Value = serde_json::from_slice(&captured[0].2).unwrap();
+        assert_eq!(first_body["tools"][0]["type"], "function");
+        assert_eq!(first_body["stream"], true);
+        let second_body: Value = serde_json::from_slice(&captured[1].2).unwrap();
+        assert_eq!(second_body["stream"], true);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn siwc_http_requires_a_proxy_before_any_request() {
+        let result = ApiDirectClient::default()
+            .dispatch_siwc_http(
+                "",
+                "fixture-access-credential",
+                "gpt-6.3-astra".to_owned(),
+                Bytes::from_static(br#"{"model":"gpt-6.3-astra"}"#),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await;
+        match result {
+            Err(error) => assert_eq!(error.kind, UpstreamTransportKind::Proxy),
+            Ok(_) => panic!("SIWC must reject a request without the slot proxy"),
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_native_boundary_gzip_members_and_integrity() {
+        use std::io::Write;
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let plain = vec![b'x'; 80 * 1024];
+        encoder.write_all(&plain).unwrap();
+        let member = encoder.finish().unwrap();
+        let mut corrupt = member.clone();
+        let crc = corrupt.len() - 8;
+        corrupt[crc] ^= 1;
+        for (wire, valid) in [
+            ([member.as_slice(), member.as_slice()].concat(), true),
+            (member[..member.len() - 1].to_vec(), false),
+            (corrupt, false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-encoding", HeaderValue::from_static("gzip"));
+            headers.insert("content-length", wire.len().into());
+            let mut response = ApiDirectResponse {
+                status: StatusCode::OK,
+                headers,
+                body: ApiDirectBodyStream {
+                    inner: Box::pin(futures_util::stream::iter(
+                        wire.into_iter().map(|b| Ok(Bytes::from(vec![b]))),
+                    )),
+                    idle_timeout: Duration::ZERO,
+                    finished: false,
+                    gzip: None,
+                },
+                upstream_url: String::new(),
+                upstream_model: String::new(),
+                selected_key_id: None,
+            };
+            response.decode_caller_gzip();
+            assert!(response.headers.is_empty());
+            let mut received = Vec::new();
+            let mut failed = false;
+            while let Some(next) = response.body.next_chunk().await {
+                match next {
+                    Ok(chunk) => {
+                        assert!(chunk.len() <= 32 * 1024);
+                        received.extend_from_slice(&chunk);
+                    }
+                    Err(err) => {
+                        assert_eq!(err.kind, UpstreamTransportKind::InvalidResponse);
+                        failed = true;
+                    }
+                }
+            }
+            assert_eq!(failed, !valid);
+            if valid {
+                assert_eq!(received.len(), plain.len() * 2);
+                assert!(received.iter().all(|b| *b == b'x'));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn only_direct_refused_connect_is_eligible() {
@@ -1122,7 +1617,6 @@ mod tests {
         assert_eq!(first.key_id.as_deref(), Some("k3"));
         assert_eq!(first.api_key, "sk-3");
 
-        // When disable_cooling = true, k2 is also eligible and rotates with k3 (k1 still skipped).
         ep.disable_cooling = true;
         let a = client.select_sub_key(&ep, &excluded, now).unwrap();
         let b = client.select_sub_key(&ep, &excluded, now).unwrap();
@@ -1130,7 +1624,6 @@ mod tests {
         assert!(matches!(a.key_id.as_deref(), Some("k2") | Some("k3")));
         assert!(matches!(b.key_id.as_deref(), Some("k2") | Some("k3")));
 
-        // When api_key_entries is non-empty and none are ready, NEVER fall back to legacy api_key.
         ep.disable_cooling = false;
         ep.api_key_entries[2].cooldown_until_ms = Some(now + 30_000);
         assert!(client.select_sub_key(&ep, &excluded, now).is_none());
@@ -1172,7 +1665,6 @@ mod tests {
             None
         );
 
-        // A key whose proxy is gone is skipped; the others keep serving.
         ep.api_key_entries[0].proxy_unavailable = Some(gateway_store::ProxyUnavailable::Deleted);
         let ready = client.ready_sub_keys(&ep, &HashSet::new(), 1);
         assert_eq!(ready.len(), 1);
@@ -1195,7 +1687,6 @@ mod tests {
         };
         let client = ApiDirectClient::default();
 
-        // Refusal 403 does NOT cool the key.
         assert_eq!(
             client
                 .mark_sub_key_cooldown(
@@ -1210,7 +1701,6 @@ mod tests {
             None
         );
 
-        // Non-refusal 403 cools for 60s default.
         assert_eq!(
             client
                 .mark_sub_key_cooldown(
@@ -1225,7 +1715,6 @@ mod tests {
             Some(now + 60_000)
         );
 
-        // 429 honors retry_after_sec.
         assert_eq!(
             client
                 .mark_sub_key_cooldown(
@@ -1387,7 +1876,6 @@ mod tests {
 
     #[test]
     fn strip_model_prefix_handles_multibyte_utf8_without_panicking() {
-        // `needle = "openrouter/"` (len = 11), while `'型'` spans bytes 9..12 in `"测试模型名称"`.
         assert_eq!(
             strip_model_prefix("测试模型名称", Some("openrouter")),
             "测试模型名称"
@@ -1429,7 +1917,6 @@ mod tests {
             ""
         );
 
-        // Pooling deduplicates socks5:// and socks5h:// onto one reqwest client.
         let client = ApiDirectClient::default();
         client
             .client_for_proxy(Some("socks5://user:pass@127.0.0.1:1080"))
@@ -1439,7 +1926,6 @@ mod tests {
             .expect("socks5h proxy client reuses pool entry");
         assert_eq!(client.clients.len(), 1);
 
-        // Credential partitioning keeps HTTP/2 connections isolated across distinct accounts/sub-keys.
         client
             .client_for_proxy_with_tls_and_partition(
                 Some("socks5://user:pass@127.0.0.1:1080"),

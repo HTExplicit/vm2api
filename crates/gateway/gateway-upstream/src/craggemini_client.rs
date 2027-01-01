@@ -1,6 +1,3 @@
-//! `CragGeminiClient` — UDS and HTTP client for `CRAGGemini` (`/internal/v1/messages` &
-//! `/internal/v1/accounts/<id>/messages`), plus optional raw Gemini HTTP mock bridge.
-
 use crate::api_direct::{ApiDirectClient, UpstreamTlsMode};
 use crate::cluster_direct::{
     ClusterDirectDialer, DirectSlotDialOutcome, GATE_DIAL_TIMEOUT_MS, GateDialError, GateSocketKind,
@@ -8,8 +5,12 @@ use crate::cluster_direct::{
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_MAX_REQUEST_BYTES};
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
-use crate::gemini_turn::{CANCEL_LIMIT, GeminiBody, TurnPool, TurnTarget, blocked, digest};
+use crate::gemini_turn::{
+    CANCEL_LIMIT, GeminiBody, TurnAbortOutcome, TurnPool, TurnSessionBusyInfo, TurnTarget, blocked,
+    digest,
+};
 use bytes::Bytes;
+use compact_str::CompactString;
 use gateway_platform::OutboundRequest;
 use gateway_platform::gemini_native::GeminiNativePayload;
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, VmRuntimeRecord};
@@ -24,14 +25,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UnixStream;
 
-/// Node SSOT default Gemini host control Unix socket (`src/lib/gemini/host-client.mjs`).
 pub const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
-/// Fallback native worker runtime root when `socket_path.parent()/d` exceeds 96-byte sun_path
-/// (`scripts/gemini-host.py::NATIVE_RUNTIME_ROOT`).
 const NATIVE_RUNTIME_ROOT: &str = "/run/vm2api-gemini-native";
 const HEADER_ACCOUNT_ID: HeaderName = HeaderName::from_static("x-account-id");
 const DIRECT_SCAN_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -47,26 +46,25 @@ const MAX_MAINTENANCE_RETRY_WINDOW_MS: u64 = 30_000;
 const DEFAULT_MAINTENANCE_RETRY_DELAYS_MS: &[u64] = &[300, 500, 800, 1200, 1500];
 const MAX_MAINTENANCE_RETRY_ATTEMPTS: usize = 30;
 
-/// TTL for worker `/internal/health` capability probes on non-`/infer-target` paths.
 const WORKER_CAPS_TTL: Duration = Duration::from_secs(30);
-/// Short negative-cache TTL after a failed capability probe (avoid probing on every request).
 const WORKER_CAPS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const WORKER_CAPS_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const MAX_WORKER_HEALTH_BYTES: usize = 256 * 1024;
 const MAX_CACHED_WORKER_CAPS: usize = 256;
 
-/// Whitelisted ACP capabilities advertised by the target CRAGGemini worker (`/infer-target`
-/// `capabilities` / `protocol_capabilities`, or worker `/internal/health`). `None` means the
-/// worker did not declare the flag; mirrors Node `normalizeTargetCapabilities`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkerAcpCapabilities {
     pub acp_admission_v1: Option<bool>,
     pub acp_custom_agent_v1: Option<bool>,
+    pub native_pdf_v1: Option<bool>,
+    pub native_pdf_runtime_ready: Option<bool>,
+    pub native_office_documents_v1: Option<bool>,
+    pub native_office_documents_runtime_ready: Option<bool>,
+    pub native_media_options_v1: Option<bool>,
+    pub native_media_options_runtime_ready: Option<bool>,
 }
 
 impl WorkerAcpCapabilities {
-    /// Parse `capabilities: [..]` + `protocol_capabilities: {..}` exactly like Node
-    /// `normalizeTargetCapabilities` (`pc.X === true || capabilities.includes(X)`).
     pub fn from_worker_json(capabilities: Option<&Value>, protocol: Option<&Value>) -> Self {
         let list_has = |name: &str| {
             capabilities
@@ -84,11 +82,26 @@ impl WorkerAcpCapabilities {
         Self {
             acp_admission_v1: flag("acp_admission_v1"),
             acp_custom_agent_v1: flag("acp_custom_agent_v1"),
+            native_pdf_v1: flag("native_pdf_v1"),
+            native_pdf_runtime_ready: flag("native_pdf_runtime_ready"),
+            native_office_documents_v1: flag("native_office_documents_v1")
+                .or_else(|| flag("supports_office_documents")),
+            native_office_documents_runtime_ready: flag("native_office_documents_runtime_ready"),
+            native_media_options_v1: flag("native_media_options_v1")
+                .or_else(|| flag("supports_media_options")),
+            native_media_options_runtime_ready: flag("native_media_options_runtime_ready"),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.acp_admission_v1.is_none() && self.acp_custom_agent_v1.is_none()
+        self.acp_admission_v1.is_none()
+            && self.acp_custom_agent_v1.is_none()
+            && self.native_pdf_v1.is_none()
+            && self.native_pdf_runtime_ready.is_none()
+            && self.native_office_documents_v1.is_none()
+            && self.native_office_documents_runtime_ready.is_none()
+            && self.native_media_options_v1.is_none()
+            && self.native_media_options_runtime_ready.is_none()
     }
 }
 
@@ -125,7 +138,6 @@ struct UdsDispatchPlan {
     from_host_daemon: bool,
     maintenance_draining: bool,
     single_env_cold: bool,
-    /// Worker capabilities carried by `/infer-target` (None for other resolution paths).
     caps: Option<WorkerAcpCapabilities>,
 }
 
@@ -185,10 +197,6 @@ struct InferTargetResponse {
     protocol_capabilities: Option<Value>,
 }
 
-/// Blocked code for a submitted CRAGGemini turn that produced no first byte in time (local UDS
-/// first-byte timeout or the kernel's own `504 first_byte_timeout`). The turn is cancelled and
-/// the account is excluded for the rest of this request, but unlike `gemini_submission_uncertain`
-/// this is not an account fault: it carries no transient ban or cooldown.
 pub const GEMINI_FIRST_BYTE_TIMEOUT_CODE: &str = "first_byte_timeout";
 
 fn gemini_first_byte_timeout(message: String) -> GatewayError {
@@ -199,21 +207,195 @@ fn gemini_first_byte_timeout(message: String) -> GatewayError {
     }
 }
 
-/// Whether a dispatch error is the local first-byte timer firing.
 fn is_local_first_byte_timeout(err: &GatewayError) -> bool {
     matches!(err, GatewayError::UpstreamTimeout(msg) if msg.contains("first-byte timeout"))
 }
 
-/// Whether a kernel error body says its own first-byte deadline elapsed.
 fn is_kernel_first_byte_timeout_body(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body).to_ascii_lowercase();
     text.contains("\"first_byte_timeout\"") || text.contains("native first byte timed out")
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GeminiUncertainOriginError {
+    pub http_status: u16,
+    pub code: CompactString,
+    pub message: String,
+    pub is_timeout: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GeminiTurnDispatchMeta {
+    pub session_turn_busy: Option<TurnSessionBusyInfo>,
+    pub abort_outcome: Option<TurnAbortOutcome>,
+    pub original_error: Option<GeminiUncertainOriginError>,
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+async fn extract_uncertain_origin_error(
+    result: Result<CragGeminiResponse, GatewayError>,
+) -> GeminiUncertainOriginError {
+    match result {
+        Ok(mut resp) => {
+            let status = resp.status;
+            let status_u16 = status.as_u16();
+            let default_code = match status_u16 {
+                408 | 504 => "upstream_timeout",
+                502 => "upstream_bad_gateway",
+                _ => "upstream_error",
+            };
+            let default_msg = format!(
+                "CRAGGemini returned HTTP {status_u16}{}",
+                status
+                    .canonical_reason()
+                    .map(|r| format!(" {r}"))
+                    .unwrap_or_default()
+            );
+            let bytes = match tokio::time::timeout(
+                Duration::from_millis(250),
+                resp.body.collect_bounded(MAX_MAINTENANCE_BODY_SNIFF_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(b)) => b,
+                _ => Bytes::new(),
+            };
+            let (code, message) = if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                let err_obj = val.get("error");
+                let extracted_code = err_obj
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
+                    .or_else(|| {
+                        err_obj
+                            .and_then(|e| e.get("type"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        val.get("code").and_then(Value::as_str).filter(|s| {
+                            !s.trim().is_empty() && !s.chars().all(|c| c.is_ascii_digit())
+                        })
+                    })
+                    .or_else(|| {
+                        err_obj
+                            .and_then(|e| e.get("status"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or(default_code);
+                let extracted_msg = err_obj
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        val.get("message")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        err_obj
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .map(|s| truncate_utf8_prefix(s.trim(), 512))
+                    .unwrap_or(default_msg);
+                (CompactString::new(extracted_code.trim()), extracted_msg)
+            } else {
+                let text = String::from_utf8_lossy(&bytes);
+                let trimmed = text.trim();
+                let msg = if trimmed.is_empty() {
+                    default_msg
+                } else {
+                    truncate_utf8_prefix(trimmed, 512)
+                };
+                (CompactString::const_new(default_code), msg)
+            };
+            GeminiUncertainOriginError {
+                http_status: status_u16,
+                code,
+                message,
+                is_timeout: matches!(status_u16, 408 | 504),
+            }
+        }
+        Err(GatewayError::UpstreamTimeout(msg)) => GeminiUncertainOriginError {
+            http_status: 504,
+            code: CompactString::const_new("upstream_timeout"),
+            message: truncate_utf8_prefix(&msg, 512),
+            is_timeout: true,
+        },
+        Err(GatewayError::Upstream(msg)) => GeminiUncertainOriginError {
+            http_status: 502,
+            code: CompactString::const_new("upstream_connect_error"),
+            message: truncate_utf8_prefix(&msg, 512),
+            is_timeout: false,
+        },
+        Err(GatewayError::Blocked {
+            http_status,
+            code,
+            message,
+        }) => GeminiUncertainOriginError {
+            http_status,
+            code,
+            message: truncate_utf8_prefix(&message, 512),
+            is_timeout: matches!(http_status, 408 | 504),
+        },
+        Err(err) => GeminiUncertainOriginError {
+            http_status: err.http_status(),
+            code: CompactString::const_new("upstream_error"),
+            message: truncate_utf8_prefix(&err.to_string(), 512),
+            is_timeout: err.is_timeout(),
+        },
+    }
 }
 
 pub struct CragGeminiResponse<Body = CodexBodyStream> {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Body,
+}
+
+struct InFlightUdsRequest<F> {
+    _sender: http1::SendRequest<Full<Bytes>>,
+    response: Pin<Box<F>>,
+}
+
+struct DeferDropOnAbort<T: Send + 'static> {
+    target: Option<TurnTarget>,
+    resource: Option<T>,
+}
+
+impl<T: Send + 'static> DeferDropOnAbort<T> {
+    fn new(target: Option<TurnTarget>, resource: T) -> Self {
+        Self {
+            target,
+            resource: Some(resource),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.target = None;
+    }
+}
+
+impl<T: Send + 'static> Drop for DeferDropOnAbort<T> {
+    fn drop(&mut self) {
+        if let (Some(target), Some(resource)) = (self.target.take(), self.resource.take())
+            && target.submitted()
+        {
+            target.defer_drop_until_cancelled(resource);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -229,8 +411,7 @@ impl AdmissionBackoff {
         if self.blocked_until.is_none_or(|until| now >= until) {
             return true;
         }
-        // Allow one recovery check halfway through the window. A cancelled
-        // check cannot extend the original deadline.
+        // Allow one mid-window recovery probe; a cancelled probe must not extend the deadline.
         if self.probe_after.is_some_and(|at| now >= at) {
             self.probe_after = None;
             return true;
@@ -247,11 +428,10 @@ impl AdmissionBackoff {
 
     fn record(&mut self, generation: u64, started: Instant, timeout: bool) {
         let now = Instant::now();
-        // A check that began before a valid reply cannot reopen the recovered host.
+        // A check started before recovery must not reopen the backoff window.
         if self.generation != generation || self.blocked_until.is_some_and(|until| until > now) {
             return;
         }
-        // Allow a second full admission budget plus scheduling before suppressing checks.
         let repeated = self
             .last_failure
             .is_some_and(|last| now.duration_since(last) < Duration::from_secs(3));
@@ -293,8 +473,6 @@ pub fn inventory_withdrawn(
         && engine.config_snapshot().raw.gemini_inventory_unavailable
 }
 
-/// One budget across inventory loss, maintenance and admission retries. Leave
-/// time to render the actual 503 before the outer ingress timeout fires.
 #[derive(Default)]
 pub struct GeminiHostWait {
     until: Option<Instant>,
@@ -330,7 +508,6 @@ impl GeminiHostWait {
                 let delay = DEFAULT_MAINTENANCE_RETRY_DELAYS_MS
                     [attempt.min(DEFAULT_MAINTENANCE_RETRY_DELAYS_MS.len() - 1)];
                 if engine.config_snapshot().raw.gemini_inventory_unavailable {
-                    // Only the topology owner may republish authorized members.
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     attempt += 1;
                     continue;
@@ -347,12 +524,9 @@ impl GeminiHostWait {
                 if probe.is_err_and(is_host_block) {
                     continue;
                 }
-                // Even an account refusal proves the host answered. The next
-                // scheduled dispatch must still perform its own admission check.
                 *last_probe = Some(Instant::now());
                 break;
             }
-            // Pace the backlog instead of waking all waiters against one socket.
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         let recovered =
@@ -384,8 +558,7 @@ pub struct CragGeminiClient {
     maintenance_retry_delays_ms: Option<Vec<u64>>,
     maintenance_observed_until: Mutex<Option<Instant>>,
     admission_backoff: Mutex<AdmissionBackoff>,
-    // One FIFO of request-owned probes per control socket. Dropping the waiting
-    // request also drops its probe and immediately lets the next waiter lead.
+    // One request-owned probe FIFO per socket: dropping a waiter drops its probe and hands off immediately.
     host_recovery: tokio::sync::Mutex<Option<Instant>>,
     turns: TurnPool,
 }
@@ -487,18 +660,21 @@ impl CragGeminiClient {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_turn_ttl_for_test(self, ttl: Duration) -> Self {
+        self.turns.set_ttl_for_test(ttl);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_lease_loss_after_for_test(&self, after: Option<Duration>) {
+        self.turns.set_local_lease_loss_after_for_test(after);
+    }
+
     pub fn direct_dialer(&self) -> Option<&Arc<ClusterDirectDialer>> {
         self.direct_dialer.as_ref()
     }
 
-    /// Automatic ACP capability negotiation for the worker this request will be dispatched to
-    /// (matching Node `targetSupportsAcpCustomAgent` / `targetSupportsAcpAdmission`):
-    /// 1. host-managed `/infer-target` targets carry `capabilities` / `protocol_capabilities`;
-    /// 2. every other path (`KIN_CRAGGEMINI_URL`, HTTP dataplane, explicit/legacy/kernel.json
-    ///    sockets) probes the worker `GET /internal/health` with a TTL cache.
-    ///
-    /// Returns `None` when the worker cannot be probed or declares no ACP flags, so callers
-    /// must never emit `custom_agent_profile` in that case.
     pub async fn resolve_target_capabilities(
         &self,
         vm: Option<&VmRuntimeRecord>,
@@ -593,7 +769,6 @@ impl CragGeminiClient {
         caps
     }
 
-    /// Test hook: forget every TTL-cached worker capability probe result.
     #[cfg(test)]
     pub(crate) fn clear_worker_caps_cache(&self) {
         self.worker_caps_cache.lock().clear();
@@ -634,14 +809,16 @@ impl CragGeminiClient {
         binding: Option<&scheduler_proto::GeminiTurnBinding>,
         session: Option<&str>,
     ) -> Result<CragGeminiResponse<GeminiBody>, GatewayError> {
+        let sessions: Vec<String> = session.into_iter().map(str::to_owned).collect();
         self.dispatch_turn_with_maintenance(
             vm,
             outbound,
             first_byte_timeout,
             stream_idle_timeout,
             binding,
-            session,
+            &sessions,
             false,
+            None,
         )
         .await
     }
@@ -654,19 +831,35 @@ impl CragGeminiClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
         binding: Option<&scheduler_proto::GeminiTurnBinding>,
-        session: Option<&str>,
+        sessions: &[String],
         defer_maintenance: bool,
+        mut turn_meta: Option<&mut GeminiTurnDispatchMeta>,
     ) -> Result<CragGeminiResponse<GeminiBody>, GatewayError> {
+        if let Some(meta) = turn_meta.as_deref_mut() {
+            *meta = GeminiTurnDispatchMeta::default();
+        }
         let mut turn = if binding.is_some_and(|entry| entry.api_key) {
             None
         } else {
             extract_target_env_id(vm, &outbound.endpoint_path, &outbound.headers)
                 .ok_or_else(|| blocked("gemini_environment_required"))?;
-            Some(
-                self.turns
-                    .claim_scoped(Vec::new(), session.map(digest))
-                    .await?,
-            )
+            let session_keys: Vec<String> = sessions.iter().map(|s| digest(s)).collect();
+            let mut busy_info = None;
+            match self
+                .turns
+                .claim_session_keys_with_info(session_keys, Some(&mut busy_info))
+                .await
+            {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    if matches!(&err, GatewayError::Blocked { code, .. } if code == "gemini_operation_busy")
+                        && let Some(meta) = turn_meta
+                    {
+                        meta.session_turn_busy = Some(busy_info.unwrap_or_default());
+                    }
+                    return Err(err);
+                }
+            }
         };
         let request_id = format!("gem_{}", uuid::Uuid::new_v4().simple());
         if let Some(envelope) = outbound
@@ -699,7 +892,10 @@ impl CragGeminiClient {
                 biased;
                 _ = &mut guard.lost => {
                     if let Some(guard) = turn.take() {
-                        guard.abort_for_failover().await;
+                        let outcome = guard.abort_for_failover().await;
+                        if let Some(meta) = turn_meta {
+                            meta.abort_outcome = Some(outcome);
+                        }
                     }
                     return Err(blocked("gemini_turn_state_unavailable"));
                 }
@@ -709,24 +905,32 @@ impl CragGeminiClient {
         };
         let mut result = result;
         if turn.as_ref().is_some_and(|guard| guard.target.submitted()) {
-            // An explicit first-byte timeout (local timer, or the kernel's `504
-            // first_byte_timeout`) is a slow turn, not an uncertain submission: cancel it and keep
-            // the account out of this request, without the 5xx transient ban.
-            // `(message, kernel_ended_turn)`: the kernel's own `504 first_byte_timeout` reply
-            // proves its turn is over (it already cancelled it), so the session is released at
-            // once; after a local timer the turn may still be running and must be cancelled and
-            // confirmed first.
+            // `(msg, kernel_ended_turn)`: kernel 504 `first_byte_timeout` already ended the turn; local timeout requires confirmed `/cancel`.
             let first_byte_timeout = match &mut result {
                 Err(err) if is_local_first_byte_timeout(err) => Some((err.to_string(), false)),
                 Ok(response) if response.status == StatusCode::GATEWAY_TIMEOUT => {
-                    let mut body =
-                        std::mem::replace(&mut response.body, CodexBodyStream::Buffered(None));
-                    let bytes = body.collect_bounded(64 * 1024).await.unwrap_or_default();
-                    if is_kernel_first_byte_timeout_body(&bytes) {
-                        Some((String::from_utf8_lossy(&bytes).into_owned(), true))
-                    } else {
-                        response.body = CodexBodyStream::Buffered(Some(bytes));
-                        None
+                    match tokio::time::timeout(
+                        Duration::from_millis(250),
+                        response.body.collect_bounded(64 * 1024),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => {
+                            if is_kernel_first_byte_timeout_body(&bytes) {
+                                Some((String::from_utf8_lossy(&bytes).into_owned(), true))
+                            } else {
+                                response.body = CodexBodyStream::Buffered(Some(bytes));
+                                None
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            response.body = CodexBodyStream::Buffered(None);
+                            None
+                        }
+                        Err(_) => {
+                            // Keep `response.body` alive until `/cancel` finishes so EOF never races ahead of cancellation.
+                            None
+                        }
                     }
                 }
                 _ => None,
@@ -736,7 +940,10 @@ impl CragGeminiClient {
                     if kernel_ended_turn {
                         guard.complete().await;
                     } else {
-                        guard.abort_for_failover().await;
+                        let outcome = guard.abort_for_failover().await;
+                        if let Some(meta) = turn_meta {
+                            meta.abort_outcome = Some(outcome);
+                        }
                     }
                 }
                 return Err(gemini_first_byte_timeout(message));
@@ -768,8 +975,15 @@ impl CragGeminiClient {
                         );
                     }
                 }
-                if let Some(guard) = turn.take() {
-                    guard.abort_for_failover().await;
+                // Keep open response stream alive until `/cancel` finishes so EOF never races ahead of cancellation.
+                let abort_outcome = if let Some(guard) = turn.take() {
+                    Some(guard.abort_for_failover().await)
+                } else {
+                    None
+                };
+                if let Some(meta) = turn_meta {
+                    meta.abort_outcome = abort_outcome;
+                    meta.original_error = Some(extract_uncertain_origin_error(result).await);
                 }
                 return Err(blocked("gemini_submission_uncertain"));
             }
@@ -807,8 +1021,6 @@ impl CragGeminiClient {
             .clone()
             .unwrap_or_else(|| "gemini-2.5-pro".to_owned());
 
-        // 1. Optional raw Gemini HTTP mock URL (`KIN_GEMINI_MOCK_HTTP_URL`), e.g. `cli-replay serve`
-        //    capturing sanitized `GeminiNativePayload` on `/v1beta/models/<model>:streamGenerateContent?alt=sse`.
         if let Ok(raw_mock) = std::env::var("KIN_GEMINI_MOCK_HTTP_URL") {
             let trimmed = raw_mock.trim();
             if !trimmed.is_empty() {
@@ -850,7 +1062,6 @@ impl CragGeminiClient {
                         stream_idle_timeout,
                     )
                     .await?;
-                // The raw Google mock never receives an authenticated kernel request.
                 resp.headers
                     .remove(gateway_platform::gemini_native::KERNEL_PROMPT_MASK_HEADER);
                 return Ok(CragGeminiResponse {
@@ -886,8 +1097,6 @@ impl CragGeminiClient {
         .await
     }
 
-    /// Dispatch Gemini / Antigravity Images (`POST /internal/v1/accounts/<id>/images/{generations,edits}`)
-    /// matching `CragGemini` & `src/lib/gemini/handle-images.mjs`.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_images(
         &self,
@@ -961,7 +1170,6 @@ impl CragGeminiClient {
                     .map(|s| Arc::from(s.trim()))
             });
 
-        // 2. Check if `CRAGGemini` (or `cli-replay acp-mock`) is configured over HTTP URL.
         let http_env_url = std::env::var("KIN_CRAGGEMINI_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -1053,12 +1261,6 @@ impl CragGeminiClient {
             });
         }
 
-        // 3. Default UDS dispatch to `CRAGGemini` socket (resolving explicit overrides,
-        //    Node SSOT `KIN_GEMINI_HOST_SOCKET` / `/run/vm2api-gemini/control.sock` +
-        //    `/run/vm2api-gemini/d/<slot>/kernel.sock` + `POST /infer-target`, and legacy
-        //    `data/run/craggemini.sock` fallback), with bounded pre-TTFB maintenance wait-and-retry.
-        // The caller waits for host recovery without a lease. Keep the observation
-        // window and the shorter single-worker warmup independent of that handoff.
         let credential_generation = binding.and_then(|b| b.credential_generation.as_deref());
         let scheduled_host = defer_maintenance && binding.is_some();
         let observation_window = self.effective_maintenance_retry_window();
@@ -1086,8 +1288,7 @@ impl CragGeminiClient {
 
             if plan.maintenance_draining {
                 let effective_window = if plan.single_env_cold {
-                    // A sibling socket can survive a host restart. Verify the control
-                    // plane before attributing the missing worker to this account.
+                    // A sibling socket can survive a host restart; verify the control plane before blaming this account.
                     if scheduled_host
                         && maintenance_attempts == 0
                         && let Err(code) = self
@@ -1142,8 +1343,6 @@ impl CragGeminiClient {
                 )
                 .await;
 
-            // If a cached host-daemon target failed pre-connect (worker restarted/rotated dir) or
-            // rejected auth with 401 (rotated `internal_token`), invalidate cache and re-resolve once.
             let should_retry_fresh = plan.from_cache
                 && match &attempt {
                     Err((_, pre_connect_failed)) if *pre_connect_failed => true,
@@ -1171,7 +1370,6 @@ impl CragGeminiClient {
                     )
                     .await;
                 if refreshed.maintenance_draining {
-                    // Re-enter the same cold-account / host decision without the stale target.
                     bypass_cache = true;
                     continue;
                 }
@@ -1232,8 +1430,7 @@ impl CragGeminiClient {
                     return Ok(resp);
                 }
                 Err((err, pre_connect_failed)) => {
-                    // A stale worker socket can still be discoverable during a restart.
-                    // Only probe before submission, never on an ambiguous send/reset.
+                    // Only probe/invalidate on pre-connect failure, never after an ambiguous send/reset.
                     if scheduled_host && plan.from_host_daemon && pre_connect_failed {
                         self.invalidate_target_cache(plan.account_id.as_deref());
                         let id = extract_target_env_id(vm, endpoint_path, extra_headers);
@@ -1250,7 +1447,11 @@ impl CragGeminiClient {
                     }
                     let is_connect_or_reset = matches!(&err, GatewayError::Upstream(_));
                     let in_maint = saw_maintenance || self.in_observed_maintenance_window();
-                    if is_connect_or_reset && in_maint && !maintenance_window.is_zero() {
+                    if pre_connect_failed
+                        && is_connect_or_reset
+                        && in_maint
+                        && !maintenance_window.is_zero()
+                    {
                         if let Some((submission, _)) = target {
                             submission.rejected();
                         }
@@ -1275,7 +1476,6 @@ impl CragGeminiClient {
                         }
                         return Err(blocked("gemini_maintenance_draining"));
                     }
-                    // The host admission check reported draining: wait out the same window.
                     if matches!(&err, GatewayError::Blocked { code, .. }
                         if code == "gemini_maintenance_draining")
                     {
@@ -1343,9 +1543,7 @@ impl CragGeminiClient {
             .await
             .map_err(|e| (e, true))?;
 
-        // For host-managed CRAGGemini daemons (`d/<slot>/kernel.json` or `/infer-target`), each
-        // worker has its own per-process `internal_token`, which must take precedence over any
-        // global fallback token.
+        // Host-managed daemons have per-worker `internal_token`s that must take precedence over any global fallback.
         let effective_token = if plan.from_host_daemon {
             plan.token.as_deref().or(fallback_token)
         } else {
@@ -1409,7 +1607,7 @@ impl CragGeminiClient {
                 )
             })?;
 
-        if let Some((submission, request_id)) = target {
+        let prepared_cancel = if let Some((submission, request_id)) = target {
             let path = cancel_path(&plan.endpoint_path).map_err(|err| (err, false))?;
             let payload = cancel_payload(request_id).map_err(|err| (err, false))?;
             let mut request = Request::builder()
@@ -1436,6 +1634,26 @@ impl CragGeminiClient {
                     vm.cloned(),
                 )
             });
+            Some((submission, cancel, socket, remote))
+        } else {
+            None
+        };
+        // Authorize after dialing so stale snapshots never admit; arm cancel only after admission so disconnects never cancel unsent turns.
+        if credential_generation.is_some()
+            || plan.from_host_daemon
+            || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:"))
+        {
+            let id = extract_target_env_id(vm, &plan.endpoint_path, extra_headers)
+                .or_else(|| plan.account_id.clone());
+            if let Err(code) = self
+                .host_admission(id.as_deref(), credential_generation)
+                .await
+            {
+                self.invalidate_target_cache(id.as_deref());
+                return Err((blocked(code), false));
+            }
+        }
+        if let Some((submission, cancel, socket, remote)) = prepared_cancel {
             submission
                 .arm(async move {
                     match remote {
@@ -1454,40 +1672,46 @@ impl CragGeminiClient {
                                 {
                                     send_cancel(stream, cancel).await
                                 }
-                                _ => false,
+                                _ => {
+                                    tracing::debug!(
+                                        "Gemini remote kernel cancel dial did not connect to target node"
+                                    );
+                                    false
+                                }
                             }
                         }
                         Some(_) => false,
-                        None => match UnixStream::connect(socket).await {
+                        None => match UnixStream::connect(&socket).await {
                             Ok(stream) => send_cancel(stream, cancel).await,
-                            Err(_) => false,
+                            Err(err) => {
+                                tracing::debug!(
+                                    socket = %socket.display(),
+                                    error_kind = ?err.kind(),
+                                    "Gemini cancel UDS connect failed"
+                                );
+                                false
+                            }
                         },
                     }
                 })
                 .map_err(|err| (err, false))?;
         }
-        // Discovery and cached sockets identify a worker, never an authorization. Check
-        // after dialing (including retries) so a stale scheduler snapshot cannot admit it.
-        if credential_generation.is_some()
-            || plan.from_host_daemon
-            || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:"))
-        {
-            let id = extract_target_env_id(vm, &plan.endpoint_path, extra_headers)
-                .or_else(|| plan.account_id.clone());
-            if let Err(code) = self
-                .host_admission(id.as_deref(), credential_generation)
-                .await
-            {
-                self.invalidate_target_cache(id.as_deref());
-                if let Some((submission, _)) = target {
-                    submission.rejected();
-                }
-                return Err((blocked(code), false));
-            }
-        }
         let send_fut = sender.send_request(http_req);
+        let mut in_flight = DeferDropOnAbort::new(
+            target.map(|(submission, _)| submission.clone()),
+            InFlightUdsRequest {
+                _sender: sender,
+                response: Box::pin(send_fut),
+            },
+        );
+        let response_fut = in_flight
+            .resource
+            .as_mut()
+            .expect("in_flight initialized")
+            .response
+            .as_mut();
         let resp = if first_byte_timeout.is_zero() {
-            send_fut.await.map_err(|e| {
+            response_fut.await.map_err(|e| {
                 (
                     GatewayError::from(UpstreamStreamError::new(
                         UpstreamTransportKind::Connect,
@@ -1497,7 +1721,7 @@ impl CragGeminiClient {
                 )
             })?
         } else {
-            match tokio::time::timeout(first_byte_timeout, send_fut).await {
+            match tokio::time::timeout(first_byte_timeout, response_fut).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
                     return Err((
@@ -1522,6 +1746,7 @@ impl CragGeminiClient {
                 }
             }
         };
+        in_flight.disarm();
 
         let (parts, incoming) = resp.into_parts();
         Ok(CragGeminiResponse {
@@ -1571,9 +1796,7 @@ impl CragGeminiClient {
         host_socket_env: Option<&str>,
         craggemini_socket_env: Option<&str>,
     ) -> UdsDispatchPlan {
-        // 1. Explicit local `vm.kernel_socket` if it actually exists on disk.
-        //    Synthesized non-existent `vms/<id>/run/kernel.sock` paths from `runtime_view`
-        //    are skipped so host-managed Gemini daemons still resolve cleanly.
+        // Skip synthesized non-existent `kernel_socket` paths so host-managed daemons still resolve.
         if let Some(sock) = vm.and_then(|v| v.kernel_socket.as_ref()) {
             if is_existing_uds_socket(sock) {
                 let sibling_token = read_sibling_kernel_json_token(sock);
@@ -1592,7 +1815,6 @@ impl CragGeminiClient {
             }
         }
 
-        // 2. Explicit `KIN_CRAGGEMINI_SOCKET` override.
         let explicit_craggemini_sock = self.craggemini_socket_override.clone().or_else(|| {
             craggemini_socket_env
                 .map(str::trim)
@@ -1622,12 +1844,6 @@ impl CragGeminiClient {
             .join("craggemini.sock");
         let legacy_exists = is_existing_uds_socket(&legacy_sock);
 
-        // 3. Node SSOT Gemini host socket resolution (`KIN_GEMINI_HOST_SOCKET` or default
-        //    `/run/vm2api-gemini/control.sock`):
-        //    a) Per-slot / sharded daemon discovery under `<host_socket_dir>/d/*/kernel.json`
-        //       + `kernel.sock` (and fallback `/run/vm2api-gemini-native` when unset).
-        //    b) `POST /infer-target` on `<host_socket>` when `vm` supplies `proxy_id` + `proxy_url`
-        //       (covers cold workers or non-root `0711`/`0600` directories).
         let (host_socket, is_explicit_host) =
             resolve_gemini_host_socket_path(self.host_socket_override.as_deref(), host_socket_env);
         let direct_root = direct_runtime_root_for_host_socket(&host_socket);
@@ -1725,8 +1941,6 @@ impl CragGeminiClient {
                 {
                     warming = true;
                 }
-                // A scheduled host binding survives the control socket during a restart.
-                // Do not require a prior drain observation or infer ownership from a path.
                 if resolved.is_none() && !legacy_exists && target_env_id.is_some() {
                     let bound =
                         scheduled_host && vm.is_none_or(|v| v.node_key.starts_with("gemini_env:"));
@@ -1790,7 +2004,6 @@ impl CragGeminiClient {
             }
         }
 
-        // 4. Legacy `data/run/craggemini.sock` fallback (or remote cluster direct-gate path).
         if legacy_exists {
             return UdsDispatchPlan {
                 sock_path: legacy_sock,
@@ -1847,10 +2060,6 @@ impl CragGeminiClient {
         }
     }
 
-    /// Asks the Gemini host whether `id` may start a turn; `Err` is the blocked code. Only the
-    /// host's own refusal is `gemini_environment_conflict`. A draining or busy host keeps its
-    /// code, and a host with no usable answer within the budget is `gemini_admission_unavailable`:
-    /// neither is a verdict on the account.
     async fn host_admission(
         &self,
         id: Option<&str>,
@@ -1891,7 +2100,7 @@ impl CragGeminiClient {
             let (status, reply) = read("/infer-admit").await.ok_or(UNAVAILABLE)?;
             match status {
                 StatusCode::OK => {
-                    // A host replacement can commit before the next topology refresh.
+                    // Reject stale `credential_generation` when a host replacement commits ahead of topology refresh.
                     if reply["credential_generation"].as_str() != credential_generation {
                         return Err(DENIED);
                     }
@@ -1901,7 +2110,7 @@ impl CragGeminiClient {
                         None => Err(UNAVAILABLE),
                     };
                 }
-                // Only the legacy control socket's unknown-operation reply permits fallback.
+                // Only legacy control socket's empty-object 404 permits fallback.
                 StatusCode::NOT_FOUND if reply.as_object().is_some_and(|o| o.is_empty()) => {}
                 _ => return Err(host_failure(status, &reply)),
             }
@@ -1916,8 +2125,7 @@ impl CragGeminiClient {
             {
                 return Err(DENIED);
             }
-            // /get bypasses draining. This read-only lookup runs under the legacy host's
-            // maintenance lock and checks maintenance.pending without releasing a seat.
+            // `/get` bypasses draining; this read-only lookup checks `maintenance.pending` under the host lock without taking a seat.
             let (status, candidate) = read("/license-release-candidate")
                 .await
                 .ok_or(UNAVAILABLE)?;
@@ -1948,8 +2156,6 @@ impl CragGeminiClient {
                 .lock()
                 .record(generation, started, result.is_err());
         } else {
-            // A valid response (including an explicit refusal) proves the host
-            // is responsive, even when another in-flight check opened backoff.
             self.admission_backoff.lock().recovered();
         }
         result.unwrap_or(Err(UNAVAILABLE))
@@ -2286,13 +2492,21 @@ async fn send_cancel<Stream>(stream: Stream, request: Request<Full<Bytes>>) -> b
 where
     Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok((mut sender, connection)) = http1::Builder::new().handshake(TokioIo::new(stream)).await
-    else {
-        return false;
+    let (mut sender, connection) = match http1::Builder::new().handshake(TokioIo::new(stream)).await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::debug!(error = %err, "Gemini cancel HTTP/1 handshake failed");
+            return false;
+        }
     };
     let read = async move {
-        let Ok(response) = sender.send_request(request).await else {
-            return false;
+        let response = match sender.send_request(request).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::debug!(error = %err, "Gemini cancel HTTP/1 request failed");
+                return false;
+            }
         };
         confirmed_cancel(
             response.status(),
@@ -2313,15 +2527,36 @@ where
 
 async fn confirmed_cancel(status: StatusCode, mut body: CodexBodyStream) -> bool {
     if status != StatusCode::OK {
+        tracing::debug!(
+            status = status.as_u16(),
+            "Gemini cancel returned non-200 status"
+        );
         return false;
     }
-    let Ok(bytes) = body.collect_bounded(4097).await else {
-        return false;
+    let bytes = match body.collect_bounded(4097).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::debug!(error = %err, "Gemini cancel response body read failed");
+            return false;
+        }
     };
-    bytes.len() <= 4096
-        && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
-            value.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true)
-        })
+    if bytes.len() > 4096 {
+        tracing::debug!("Gemini cancel response exceeded size limit");
+        return false;
+    }
+    let confirmed = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
+        value.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true)
+    });
+    if !confirmed {
+        let cancelled = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.get("cancelled").cloned());
+        tracing::debug!(
+            ?cancelled,
+            "Gemini cancel response did not confirm cancellation"
+        );
+    }
+    confirmed
 }
 
 fn v_is_http_dataplane(vm: Option<&VmRuntimeRecord>, url: &str) -> bool {
@@ -2333,9 +2568,6 @@ fn v_is_http_dataplane(vm: Option<&VmRuntimeRecord>, url: &str) -> bool {
         })
 }
 
-/// Resolve the Gemini host control socket matching Node SSOT (`src/lib/gemini/host-client.mjs`):
-/// explicit override -> `KIN_GEMINI_HOST_SOCKET` -> `/run/vm2api-gemini/control.sock`.
-/// Returns `(socket_path, is_explicit)`.
 pub(crate) fn resolve_gemini_host_socket_path(
     override_path: Option<&Path>,
     env_val: Option<&str>,
@@ -2349,8 +2581,6 @@ pub(crate) fn resolve_gemini_host_socket_path(
     (PathBuf::from(DEFAULT_GEMINI_HOST_SOCKET), false)
 }
 
-/// Derive the per-slot / sharded direct daemon root `<host_socket_dir>/d` matching
-/// `scripts/gemini-host.py::_direct_runtime_root()`.
 pub(crate) fn direct_runtime_root_for_host_socket(host_socket: &Path) -> Option<PathBuf> {
     host_socket
         .parent()
@@ -2737,7 +2967,6 @@ mod tests {
             cert_sha256: pin,
         });
 
-        // Relay socket path `<socket_dir>/<node_id>/slots/<vm_id>/kernel.sock` resolves `node-gem-1`!
         let relay_sock_path =
             PathBuf::from("/virtual/cluster/node-gem-1/slots/gem-vm-1/kernel.sock");
         let vm = VmRuntimeRecord {
@@ -3213,7 +3442,6 @@ mod tests {
         )
         .with_host_socket(host_sock);
 
-        // Live ph24 / claudeify path: `vm` is `None`, env ID is carried in `endpoint_path`.
         let mut outbound =
             sample_gemini_outbound(&format!("/internal/v1/accounts/{env1}/messages"));
         outbound
@@ -3232,7 +3460,6 @@ mod tests {
         let body = resp.body.collect_bounded(4096).await.unwrap();
         assert!(std::str::from_utf8(&body).unwrap().contains("\"slot\":1"));
 
-        // Verify strict account isolation: slot0 received 0 hits, slot1 received 1 hit with exact token & headers.
         assert!(cap0.lock().is_empty());
         let hits1 = cap1.lock().clone();
         assert_eq!(hits1.len(), 1);
@@ -3248,7 +3475,6 @@ mod tests {
         assert_eq!(hits1[0].content_type_count, 1);
         assert_eq!(hits1[0].limits, ["100663296"]);
 
-        // Gemini Images dispatch with `vm = None` and `x-account-id` rewrites to pool-mode account route.
         let mut img_hdrs = HeaderMap::new();
         img_hdrs.insert(HEADER_ACCOUNT_ID, HeaderValue::from_str(env0).unwrap());
         let img_payload = serde_json::json!({"model": "gemini-3.1-flash-image", "prompt": "cat"});
@@ -3306,7 +3532,6 @@ mod tests {
         )
         .unwrap();
 
-        // Warm cache against old shard (returns 200 on first call).
         let (cap_old, srv_old) = spawn_mock_craggemini_uds(
             &shard_old.join("kernel.sock"),
             StatusCode::OK,
@@ -3339,7 +3564,6 @@ mod tests {
         );
         assert_eq!(cap_old.lock().len(), 1);
 
-        // Simulate worker rotation: old socket dies, new shard directory appears with fresh token.
         srv_old.abort();
         let _ = std::fs::remove_dir_all(&shard_old);
         let shard_new = tmp.path.join("d").join("sh-shard-0-222222222222");
@@ -3404,7 +3628,6 @@ mod tests {
         )
         .await;
 
-        // Mock `gemini-host.py` `/infer-target` over `control.sock`
         let ctrl_listener = tokio::net::UnixListener::bind(&host_sock).unwrap();
         let ctrl_hits = Arc::new(AtomicUsize::new(0));
         let ctrl_hits_srv = Arc::clone(&ctrl_hits);
@@ -3463,7 +3686,6 @@ mod tests {
         let vm = VmRuntimeRecord {
             vm_id: CompactString::new(env_id),
             node_key: CompactString::new(format!("gemini_env:{env_id}")),
-            // Synthesized non-existent `vms/<id>/run/kernel.sock` must be skipped!
             kernel_socket: Some(
                 tmp.path
                     .join("vms")
@@ -3508,7 +3730,6 @@ mod tests {
         );
         assert_eq!(hits[0].token.as_deref(), Some(worker_tok));
 
-        // Second call hits cache (no second `/infer-target` call).
         let mut cached = client
             .dispatch_gemini(
                 Some(&vm),
@@ -3520,7 +3741,6 @@ mod tests {
             .expect("cached infer-target dispatch should succeed");
         cached.body.collect_bounded(4096).await.unwrap();
         assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
-        // Reauthorization after a cache hit denies the next turn even with a live socket.
         assert!(
             client
                 .dispatch_gemini(
@@ -3563,7 +3783,6 @@ mod tests {
         )
         .await;
 
-        // 1. Explicit `KIN_CRAGGEMINI_SOCKET` override wins over host socket and legacy fallback.
         let client_explicit = CragGeminiClient::new(
             tmp.path.clone(),
             Arc::new(DummyFleet),
@@ -3587,7 +3806,6 @@ mod tests {
         assert_eq!(cap_explicit.lock().len(), 1);
         assert!(cap_legacy.lock().is_empty());
 
-        // 2. Explicit existing `vm.kernel_socket` wins when present on disk.
         let host_sock = tmp.path.join("control.sock");
         let (_, _host) =
             spawn_mock_craggemini_uds(&host_sock, StatusCode::OK, br#"{"allowed":true}"#).await;
@@ -3616,7 +3834,6 @@ mod tests {
         assert!(std::str::from_utf8(&body2).unwrap().contains("explicit"));
         assert_eq!(cap_explicit.lock().len(), 2);
 
-        // 3. Legacy `data/run/craggemini.sock` fallback when no host daemon matches (both messages & images).
         let mut resp3 = client_vm
             .dispatch_gemini(
                 None,
@@ -3772,8 +3989,6 @@ mod tests {
         )
         .await;
 
-        // Mock `gemini-host.py` control socket: `mode` is the `/infer-admit` reply. 404 `{}` is
-        // the legacy host's unknown-operation answer; its `/get` fallback never answers here.
         let mode = Arc::new(Mutex::new((StatusCode::OK, r#"{"allowed":true}"#)));
         let mode_srv = Arc::clone(&mode);
         let admits = Arc::new(AtomicUsize::new(0));
@@ -3818,7 +4033,6 @@ mod tests {
         .with_craggemini_socket(worker_sock)
         .with_maintenance_retry_window(Duration::from_millis(100))
         .with_maintenance_retry_delays_ms(vec![20]);
-        // Keep the stalled-host case short.
         client.connect_timeout = Duration::from_millis(300);
         let vm = VmRuntimeRecord {
             vm_id: CompactString::const_new("env-admit"),
@@ -3828,7 +4042,6 @@ mod tests {
         };
         let outbound = sample_gemini_outbound("/internal/v1/accounts/env-admit/messages");
 
-        // A single stalled lookup must leave the next environment eligible.
         *mode.lock() = (StatusCode::NOT_FOUND, "{}");
         assert_eq!(
             client.host_admission(Some("first"), None).await,
@@ -3837,7 +4050,6 @@ mod tests {
         *mode.lock() = (StatusCode::OK, r#"{"allowed":true}"#);
         assert_eq!(client.host_admission(Some("second"), None).await, Ok(()));
 
-        // Two older checks stall on the legacy fallback while another env recovers.
         admits.store(0, Ordering::SeqCst);
         *mode.lock() = (StatusCode::NOT_FOUND, "{}");
         let recovery = async {
@@ -3860,8 +4072,6 @@ mod tests {
             Ok(())
         );
 
-        // Cancelling the leader must release the queue without a detached probe.
-        // Concurrent followers share one successful host check.
         admits.store(0, Ordering::SeqCst);
         let engine = scheduler_core::SchedulerEngine::new(Default::default());
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -3885,8 +4095,6 @@ mod tests {
         assert_eq!(tokio::join!(wait("a"), wait("b")), (true, true));
         assert_eq!(admits.load(Ordering::SeqCst), 1);
 
-        // Only the host's own refusal is `gemini_environment_conflict`; a draining, failing or
-        // stalled host is not a verdict on the account.
         let cases = [
             (
                 StatusCode::CONFLICT,
@@ -3925,7 +4133,6 @@ mod tests {
                 ),
                 "{status} {body}: expected {expected}, got {err:?}"
             );
-            // A draining host is waited out like any other maintenance answer; the rest fail fast.
             let draining = expected == "gemini_maintenance_draining";
             assert_eq!(
                 admits.load(Ordering::SeqCst) > 1,
@@ -4147,7 +4354,6 @@ mod tests {
         .with_maintenance_retry_window(Duration::from_millis(200))
         .with_maintenance_retry_delays_ms(vec![15, 20, 25]);
 
-        // 1) `/infer-target` returning `reason="warming"` then `409 gemini_operation_busy` polls cleanly.
         let vm = VmRuntimeRecord {
             vm_id: CompactString::const_new("env-warm1"),
             node_key: CompactString::const_new("gemini_env:env-warm1"),
@@ -4172,8 +4378,6 @@ mod tests {
         assert_eq!(host_calls.load(Ordering::SeqCst), 3);
         assert_eq!(worker_cap.lock().len(), 1);
 
-        // 2) Host-managed `gemini_env` (`vm == None`, no `legacy_sock`, empty `d/`) returns
-        //    503 `gemini_maintenance_draining` instead of 502 ENOENT on dead `legacy_sock`.
         let cold_outbound =
             sample_gemini_outbound("/internal/v1/accounts/env-cold-unmatched/messages");
         let err = client
@@ -4226,8 +4430,9 @@ mod tests {
                     limit,
                     limit,
                     Some(&binding),
-                    None,
+                    &[],
                     true,
+                    None,
                 )
                 .await
                 .err()
@@ -4281,8 +4486,6 @@ mod tests {
         );
     }
 
-    /// Spawn a mock worker answering `GET /internal/health` with `health` (token-gated) and
-    /// counting probes; every other path returns 404.
     async fn spawn_mock_worker_health_uds(
         sock_path: &Path,
         token: &'static str,
@@ -4335,8 +4538,6 @@ mod tests {
         (hits, handle)
     }
 
-    /// Shape of craggemini 0.6.40 `/internal/health`: `acp_admission_v1` only in
-    /// `protocol_capabilities`, `acp_custom_agent_v1` only in the `capabilities` array.
     fn craggemini_0640_health() -> serde_json::Value {
         serde_json::json!({
             "ok": true,
@@ -4358,8 +4559,53 @@ mod tests {
         );
         assert_eq!(caps.acp_admission_v1, Some(true));
         assert_eq!(caps.acp_custom_agent_v1, Some(true));
+        assert_eq!(caps.native_pdf_v1, None);
 
-        // Older worker: no custom agent anywhere -> None (never emit custom_agent_profile).
+        let native_pdf = WorkerAcpCapabilities::from_worker_json(
+            Some(&serde_json::json!(["native_pdf_v1"])),
+            Some(&serde_json::json!({
+                "native_pdf_v1": true,
+                "supports_pdf": true
+            })),
+        );
+        assert_eq!(native_pdf.native_pdf_v1, Some(true));
+
+        let runtime_off = WorkerAcpCapabilities::from_worker_json(
+            None,
+            Some(&serde_json::json!({"native_pdf_runtime_ready": false})),
+        );
+        assert_eq!(runtime_off.native_pdf_runtime_ready, Some(false));
+
+        let native_office = WorkerAcpCapabilities::from_worker_json(
+            Some(&serde_json::json!(["native_office_documents_v1"])),
+            Some(&serde_json::json!({
+                "native_office_documents_runtime_ready": true,
+                "supports_office_documents": true
+            })),
+        );
+        assert_eq!(native_office.native_office_documents_v1, Some(true));
+        assert_eq!(
+            native_office.native_office_documents_runtime_ready,
+            Some(true)
+        );
+        let native_media_options = WorkerAcpCapabilities::from_worker_json(
+            Some(&serde_json::json!(["supports_media_options"])),
+            Some(&serde_json::json!({
+                "native_media_options_runtime_ready": true,
+                "native_media_options_v1": true
+            })),
+        );
+        assert_eq!(native_media_options.native_media_options_v1, Some(true));
+        assert_eq!(
+            native_media_options.native_media_options_runtime_ready,
+            Some(true)
+        );
+        let office_disabled = WorkerAcpCapabilities::from_worker_json(
+            None,
+            Some(&serde_json::json!({"native_office_documents_v1": false})),
+        );
+        assert_eq!(office_disabled.native_office_documents_v1, Some(false));
+
         let old = WorkerAcpCapabilities::from_worker_json(
             Some(&serde_json::json!(["streaming"])),
             Some(&serde_json::json!({ "acp_admission_v1": true })),
@@ -4367,7 +4613,6 @@ mod tests {
         assert_eq!(old.acp_admission_v1, Some(true));
         assert_eq!(old.acp_custom_agent_v1, None);
 
-        // Explicit protocol false is preserved; array membership still wins like Node.
         let off = WorkerAcpCapabilities::from_worker_json(
             None,
             Some(&serde_json::json!({ "acp_custom_agent_v1": false })),
@@ -4375,7 +4620,6 @@ mod tests {
         assert_eq!(off.acp_custom_agent_v1, Some(false));
         assert!(WorkerAcpCapabilities::from_worker_json(None, None).is_empty());
 
-        // `/infer-target` passthrough.
         let target = parse_valid_infer_target(InferTargetResponse {
             direct: true,
             reason: None,
@@ -4393,6 +4637,12 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: Some(true),
+                native_pdf_v1: None,
+                native_pdf_runtime_ready: None,
+                native_office_documents_v1: None,
+                native_office_documents_runtime_ready: None,
+                native_media_options_v1: None,
+                native_media_options_runtime_ready: None,
             })
         );
     }
@@ -4473,10 +4723,15 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: Some(true),
+                native_pdf_v1: None,
+                native_pdf_runtime_ready: None,
+                native_office_documents_v1: None,
+                native_office_documents_runtime_ready: None,
+                native_media_options_v1: None,
+                native_media_options_runtime_ready: None,
             })
         );
         assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
-        // Second resolution reuses the cached `/infer-target` target (same TTL as dispatch).
         let again = client
             .resolve_target_capabilities(Some(&vm), &path, "gemini-4-neon")
             .await;
@@ -4504,7 +4759,6 @@ mod tests {
             dataplane: CompactString::const_new("crag"),
             ..Default::default()
         };
-        // 1. Direct `KIN_CRAGGEMINI_SOCKET`-style worker WITHOUT a token: 401 -> None, cached short.
         let client_no_tok = CragGeminiClient::new(
             tmp.path.join("project"),
             Arc::new(DummyFleet),
@@ -4522,7 +4776,6 @@ mod tests {
             None
         );
 
-        // 2. Same worker with sibling `kernel.json` token: auto-negotiates both ACP flags.
         std::fs::write(
             tmp.path.join("kernel.json"),
             serde_json::json!({ "internal_token": tok }).to_string(),
@@ -4547,9 +4800,14 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: Some(true),
+                native_pdf_v1: None,
+                native_pdf_runtime_ready: None,
+                native_office_documents_v1: None,
+                native_office_documents_runtime_ready: None,
+                native_media_options_v1: None,
+                native_media_options_runtime_ready: None,
             })
         );
-        // TTL cache: the second resolution does not re-probe the worker.
         let _ = client
             .resolve_target_capabilities(
                 Some(&vm),
@@ -4582,7 +4840,6 @@ mod tests {
                                     == Some("tok-http-caps");
                             hits.fetch_add(1, Ordering::SeqCst);
                             let body = if ok {
-                                // Older worker: admission only, NO custom agent.
                                 serde_json::json!({
                                     "capabilities": ["streaming"],
                                     "protocol_capabilities": { "acp_admission_v1": true }
@@ -4657,6 +4914,12 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: None,
+                native_pdf_v1: None,
+                native_pdf_runtime_ready: None,
+                native_office_documents_v1: None,
+                native_office_documents_runtime_ready: None,
+                native_media_options_v1: None,
+                native_media_options_runtime_ready: None,
             })
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -4783,5 +5046,500 @@ mod tests {
 
         worker_srv.abort();
         ctrl_srv.abort();
+    }
+
+    struct StatefulCragServer {
+        confirmed_cancels: Arc<std::sync::atomic::AtomicUsize>,
+        unconfirmed_cancels: Arc<std::sync::atomic::AtomicUsize>,
+        hold_messages: Arc<std::sync::atomic::AtomicBool>,
+        registered: Arc<tokio::sync::Notify>,
+        in_flight_count: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn spawn_stateful_craggemini_uds(
+        sock_path: &Path,
+        send_headers_first: bool,
+    ) -> StatefulCragServer {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let _ = std::fs::remove_file(sock_path);
+        let listener = UnixListener::bind(sock_path).unwrap();
+        let in_flight: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let confirmed_cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unconfirmed_cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hold_messages = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let registered = Arc::new(tokio::sync::Notify::new());
+        let in_flight_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let in_flight_ref = Arc::clone(&in_flight);
+        let confirmed_ref = Arc::clone(&confirmed_cancels);
+        let unconfirmed_ref = Arc::clone(&unconfirmed_cancels);
+        let hold_ref = Arc::clone(&hold_messages);
+        let reg_ref = Arc::clone(&registered);
+        let count_ref = Arc::clone(&in_flight_count);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let in_flight = Arc::clone(&in_flight_ref);
+                let confirmed = Arc::clone(&confirmed_ref);
+                let unconfirmed = Arc::clone(&unconfirmed_ref);
+                let hold = Arc::clone(&hold_ref);
+                let reg = Arc::clone(&reg_ref);
+                let count = Arc::clone(&count_ref);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let path = header_str
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    let content_len = header_str
+                        .lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let body_start = header_end + 4;
+                    while buf.len() < body_start + content_len {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body_json: serde_json::Value =
+                        serde_json::from_slice(&buf[body_start..body_start + content_len])
+                            .unwrap_or_default();
+                    let request_id = body_json
+                        .get("request_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+
+                    if path.ends_with("/cancel") {
+                        let tx = in_flight.lock().remove(&request_id);
+                        let payload = if let Some(tx) = tx {
+                            let _ = tx.send(());
+                            confirmed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            r#"{"cancelled":true}"#
+                        } else {
+                            unconfirmed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            r#"{"cancelled":false}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+
+                    if !hold.load(std::sync::atomic::Ordering::SeqCst) {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+
+                    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                    in_flight.lock().insert(request_id.clone(), cancel_tx);
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    reg.notify_one();
+
+                    if send_headers_first {
+                        let chunk = "data: {\"partial\":1}\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
+                            chunk.len(),
+                            chunk
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            in_flight.lock().remove(&request_id);
+                            return;
+                        }
+                    }
+
+                    let mut eof_buf = [0u8; 16];
+                    tokio::select! {
+                        _ = cancel_rx => {}
+                        _ = stream.read(&mut eof_buf) => {
+                            in_flight.lock().remove(&request_id);
+                        }
+                    }
+                });
+            }
+        });
+
+        StatefulCragServer {
+            confirmed_cancels,
+            unconfirmed_cancels,
+            hold_messages,
+            registered,
+            in_flight_count,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_dropped_stream_cancels_before_closing_uds_messages_socket() {
+        let tmp = TestTempDir::new("cg-cancel-race-stream");
+        let socket = tmp.path.join("mock.sock");
+        let srv = spawn_stateful_craggemini_uds(&socket, true).await;
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket);
+        let limit = Duration::from_secs(2);
+        let mut first = sample_gemini_outbound("/internal/v1/accounts/slot-s/messages");
+        let mut resp = client
+            .dispatch_turn(None, &mut first, limit, limit, None, Some("sess-race-1"))
+            .await
+            .unwrap();
+        let chunk = resp.body.next_chunk().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&chunk).contains("partial"));
+
+        drop(resp);
+        tokio::time::timeout(limit, async {
+            while srv
+                .confirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expected confirmed cancel while /messages UDS socket remained open");
+        assert_eq!(
+            srv.unconfirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        srv.hold_messages
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(limit, async {
+            loop {
+                let mut next = sample_gemini_outbound("/internal/v1/accounts/slot-s/messages");
+                match client
+                    .dispatch_turn(None, &mut next, limit, limit, None, Some("sess-race-1"))
+                    .await
+                {
+                    Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy" => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    result => {
+                        assert_eq!(
+                            result.unwrap().body.collect_bounded(32).await.unwrap(),
+                            "ok"
+                        );
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("confirmed cancel must release session lock promptly");
+        srv.task.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_local_first_byte_timeout_cancels_before_closing_uds_messages_socket() {
+        let tmp = TestTempDir::new("cg-cancel-race-fb");
+        let socket = tmp.path.join("mock.sock");
+        let srv = spawn_stateful_craggemini_uds(&socket, false).await;
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket);
+        let mut first = sample_gemini_outbound("/internal/v1/accounts/slot-fb/messages");
+        let err = client
+            .dispatch_turn(
+                None,
+                &mut first,
+                Duration::from_millis(80),
+                Duration::from_secs(2),
+                None,
+                Some("sess-race-fb"),
+            )
+            .await
+            .err()
+            .expect("expected local first-byte timeout");
+        assert!(
+            matches!(
+                &err,
+                GatewayError::Blocked {
+                    http_status: 504,
+                    code,
+                    ..
+                } if code == GEMINI_FIRST_BYTE_TIMEOUT_CODE
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(
+            srv.confirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "local first-byte timeout must keep /messages open until /cancel is confirmed"
+        );
+        assert_eq!(
+            srv.unconfirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        srv.hold_messages
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut next = sample_gemini_outbound("/internal/v1/accounts/slot-fb-2/messages");
+        let mut next_resp = client
+            .dispatch_turn(
+                None,
+                &mut next,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                None,
+                Some("sess-race-fb"),
+            )
+            .await
+            .expect("immediate retry after confirmed local first-byte timeout must not see busy");
+        assert_eq!(next_resp.body.collect_bounded(32).await.unwrap(), "ok");
+        srv.task.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_pre_ttfb_client_cancel_keeps_uds_messages_socket_open_until_cancelled() {
+        let tmp = TestTempDir::new("cg-cancel-race-pre");
+        let socket = tmp.path.join("mock.sock");
+        let srv = spawn_stateful_craggemini_uds(&socket, false).await;
+        let client = Arc::new(
+            CragGeminiClient::new(
+                tmp.path.clone(),
+                Arc::new(DummyFleet),
+                Arc::new(ApiDirectClient::default()),
+            )
+            .with_craggemini_socket(socket),
+        );
+        let limit = Duration::from_secs(2);
+        let client_clone = Arc::clone(&client);
+        let dispatch_task = tokio::spawn(async move {
+            let mut outbound = sample_gemini_outbound("/internal/v1/accounts/slot-pre/messages");
+            let _ = client_clone
+                .dispatch_turn(
+                    None,
+                    &mut outbound,
+                    limit,
+                    limit,
+                    None,
+                    Some("sess-race-pre"),
+                )
+                .await;
+        });
+
+        tokio::time::timeout(limit, async {
+            while srv
+                .in_flight_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                srv.registered.notified().await;
+            }
+        })
+        .await
+        .expect("server never observed pre-TTFB /messages request");
+
+        dispatch_task.abort();
+        let _ = dispatch_task.await;
+
+        tokio::time::timeout(limit, async {
+            while srv
+                .confirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pre-TTFB abort must keep /messages open until /cancel is confirmed");
+        assert_eq!(
+            srv.unconfirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        srv.hold_messages
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(limit, async {
+            loop {
+                let mut next = sample_gemini_outbound("/internal/v1/accounts/slot-pre/messages");
+                match client
+                    .dispatch_turn(None, &mut next, limit, limit, None, Some("sess-race-pre"))
+                    .await
+                {
+                    Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy" => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    result => {
+                        assert_eq!(
+                            result.unwrap().body.collect_bounded(32).await.unwrap(),
+                            "ok"
+                        );
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("confirmed pre-TTFB cancel must release session lock promptly");
+        srv.task.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_s1_post_send_uds_reset_in_maint_window_cancels_without_duplicate() {
+        let tmp = TestTempDir::new("cg-post-send-reset-maint");
+        let socket = tmp.path.join("mock.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let sent_count = Arc::new(AtomicUsize::new(0));
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+        let srv_sent = Arc::clone(&sent_count);
+        let srv_cancel = Arc::clone(&cancel_count);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let srv_sent = Arc::clone(&srv_sent);
+                let srv_cancel = Arc::clone(&srv_cancel);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp_buf = [0u8; 4096];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match stream.read(&mut tmp_buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp_buf[..n]),
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let path = header_str
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    let content_len = header_str
+                        .lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let body_start = header_end + 4;
+                    while buf.len() < body_start + content_len {
+                        match stream.read(&mut tmp_buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp_buf[..n]),
+                        }
+                    }
+
+                    if path.ends_with("/cancel") {
+                        srv_cancel.fetch_add(1, Ordering::SeqCst);
+                        let payload = r#"{"cancelled":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+
+                    srv_sent.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                });
+            }
+        });
+
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket)
+        .with_maintenance_retry_window(Duration::from_secs(5))
+        .with_maintenance_retry_delays_ms(vec![10, 10]);
+        client.note_maintenance_observed(Duration::from_secs(15));
+
+        let mut outbound = sample_gemini_outbound("/internal/v1/accounts/env-reset/messages");
+        let err = client
+            .dispatch_turn(
+                None,
+                &mut outbound,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                None,
+                Some("sess-reset-maint"),
+            )
+            .await
+            .err()
+            .expect("post-send UDS reset must fail");
+
+        srv.abort();
+        assert!(
+            matches!(
+                &err,
+                GatewayError::Blocked {
+                    http_status: 503,
+                    code,
+                    ..
+                } if code == "gemini_submission_uncertain"
+            ),
+            "expected gemini_submission_uncertain, got: {err:?}"
+        );
+        assert_eq!(
+            sent_count.load(Ordering::SeqCst),
+            1,
+            "post-send UDS reset must not retry duplicate inference"
+        );
+        assert_eq!(
+            cancel_count.load(Ordering::SeqCst),
+            1,
+            "post-send UDS reset must keep /cancel armed and confirm cancellation"
+        );
     }
 }

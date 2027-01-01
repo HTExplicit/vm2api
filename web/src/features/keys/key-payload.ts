@@ -1,16 +1,16 @@
 import type { ApiKeyItem, ImagePolicy, KeyScope } from '@/types/panel-keys'
 import { keyScopeOf, scopeIsEmpty } from './key-scope'
+import type { VmPin } from './key-vm-selection'
 
 export const KEY_ALLOWED_MODELS_MAX = 200
 
 export type KeyDraft = {
   name: string
-  /** null = 旧配置，不动范围。 */
   scope: KeyScope | null
   openai_speed_policy?: ApiKeyItem['openai_speed_policy']
+  vmPins?: VmPin[]
   image?: ImagePolicy
   imageVersion?: string
-  /** null = 跟随系统默认，仅创建时可选。 */
   max_concurrency: number | null
   quota_requests: number
   quota_usd: number
@@ -18,13 +18,9 @@ export type KeyDraft = {
   rate_limit_5h: number
   rate_limit_1d: number
   rate_limit_7d: number
-  /** 从现在起的天数，0 = 永不过期，null = 保持不变（仅编辑）。 */
   expires_in_days: number | null
-  /** 计费分组。undefined = 没有改动。 */
   group_id?: number
-  /** untrusted = 中转密钥，不参与设备封禁（仅管理员可配）。 */
   device_id_trust: 'trusted' | 'untrusted'
-  /** 逗号、空格或换行分隔；留空不限。 */
   allowed_models: string
 }
 
@@ -37,7 +33,6 @@ const AMOUNTS = [
   ['rpm', '每分钟请求'],
 ] as const
 
-/** 拆成模型名列表：去空白，按不分大小写去重，保留第一次的写法。 */
 export function parseModelList(text: string): string[] {
   const seen = new Set<string>()
   const out: string[] = []
@@ -79,7 +74,6 @@ export function keyDraftOf(
   }
 }
 
-/** 范围的比较键，不计选择的先后。 */
 export function scopeKey(scope: KeyScope | null): string {
   return JSON.stringify(
     scope && [
@@ -92,10 +86,6 @@ export function scopeKey(scope: KeyScope | null): string {
   )
 }
 
-/**
- * 创建提交完整配置；编辑（传 initial）只提交改过的字段。
- * 旧密钥一旦提交任何范围字段就会转成新规则，所以没动过范围时绝不能带上它们。
- */
 export function keyPayload(
   draft: KeyDraft,
   options: { isAdmin: boolean; initial?: ApiKeyItem | null }
@@ -163,7 +153,19 @@ export function keyPayload(
   }
 
   if (!initial && !draft.scope) throw new Error('请选择密钥能用什么')
-  if (
+  // 新版范围字段会让后端清空 allowed_vms，两种请求必须互斥。
+  if (draft.vmPins !== undefined) {
+    if (initial) throw new Error('仅新建密钥时可以选择可用 VM')
+    const pins = draft.vmPins
+    if (!pins.length || pins.some((pin) => !pin.id.trim()))
+      throw new Error('至少选择一台 VM')
+    if (pins.some((pin) => pin.group !== pins[0].group))
+      throw new Error('请选择同一平台的 VM')
+    body.category = 'oauth'
+    body.group_type = pins[0].group
+    body.allowed_vms = [...new Set(pins.map((pin) => pin.id))]
+    if (isAdmin) body.owner_id = draft.scope?.owner_id ?? null
+  } else if (
     draft.scope &&
     (!before || scopeKey(draft.scope) !== scopeKey(before.scope))
   ) {

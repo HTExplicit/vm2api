@@ -431,6 +431,36 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
     expect(recoverBtn).not.toContain('disabled=""')
   })
 
+  it('allows disabling scheduled probing independently while keeping passive detection and manual probes active', () => {
+    const html = renderPage({
+      ...detail,
+      enabled: true,
+      next_scheduled_run_at: null,
+      config: {
+        ...cfg,
+        scheduled_probe_enabled: false,
+        passive_detect_enabled: true,
+      },
+      slots: slots.map((s) => ({ ...s, next_scheduled_probe_at: null })),
+    })
+    expect(html).toContain('插件已启用')
+    expect(html).toContain('实时被动检测已开')
+    expect(html).toContain('定时检测已关')
+    const schedSwitch = html.match(
+      /<button[^>]*id="scheduled-probe-switch"[^>]*>/
+    )?.[0]
+    expect(schedSwitch).toContain('aria-checked="false"')
+    expect(html).toMatch(/data-slot="next-scheduled-run"[^>]*>已关闭</)
+
+    const degRow = rowOf(html, 'vm-deg')
+    expect(degRow).toContain('定时已停用')
+    const probeBtn = degRow.match(
+      /<button[^>]*data-slot-action="probe"[^>]*>/
+    )?.[0]
+    expect(probeBtn).toBeDefined()
+    expect(probeBtn).not.toContain('disabled=""')
+  })
+
   it('keeps the raw records and every proxy switch in the expanded detail', () => {
     const at = '2026-12-24T19:11:55.025Z'
     const html = detailOf(
@@ -585,13 +615,25 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     )
 
     const call = vi.mocked(api)
-    // The list changed elsewhere since the page loaded: px-new must survive.
-    call.mockResolvedValueOnce({ degraded_pool_ids: ['px-v6', 'px-new'] })
+    call.mockClear()
+    call.mockResolvedValueOnce({ degraded_pool_ids: ['px-new', 'px-a'] })
     await changeDegradedPool({ add: ['px-a'], remove: ['px-v6'] })
-    expect(call).toHaveBeenLastCalledWith('/api/panel/proxies/config', {
-      method: 'PUT',
-      body: JSON.stringify({ degraded_pool_ids: ['px-new', 'px-a'] }),
-    })
+    // Only the change is sent, so a node someone else just added survives.
+    expect(call.mock.calls).toEqual([
+      [
+        '/api/panel/proxies/config',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            degraded_pool_add: ['px-a'],
+            degraded_pool_remove: ['px-v6'],
+          }),
+        },
+      ],
+    ])
+    // The server trims, drops blanks and repeats, and adds after removing.
+    call.mockResolvedValueOnce({ degraded_pool_ids: ['px-a'] })
+    await changeDegradedPool({ add: [' px-a ', 'px-a', ' '], remove: ['px-a'] })
     await importToDegradedPool('[2001:db8::2]:1080', 'socks5')
     expect(call).toHaveBeenLastCalledWith('/api/panel/proxies/import', {
       method: 'POST',
@@ -709,6 +751,21 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     expect(captured.toast.error).toHaveBeenLastCalledWith(
       '保存名单失败：节点 192.0.2.1:1080 已从代理池删除，请重新选择'
     )
+
+    // An older server answers ok without applying the change.
+    for (const { answer, ...edit } of [
+      { add: ['px-a'], answer: { degraded_pool_ids: ['px-b'] } },
+      { remove: [' px-b '], answer: { degraded_pool_ids: ['px-b'] } },
+      { remove: ['px-b'], answer: {} },
+    ]) {
+      vi.mocked(api).mockResolvedValueOnce(answer)
+      const error = await changeDegradedPool(edit).catch((e: unknown) => e)
+      captured.toast.error.mockClear()
+      await settle(change.onError, error)
+      expect(captured.toast.error).toHaveBeenLastCalledWith(
+        '保存名单失败：返回的名单和这次修改不一致，请刷新页面后重试'
+      )
+    }
   })
 
   it('counts unreadable lines apart from repeated ones and keeps the dialog for them', () => {
@@ -771,5 +828,52 @@ describe('/plugins openai-degraded probe audio', () => {
     expect(item(html, 'custom')).not.toContain('disabled=""')
     expect(html).toContain('mine.wav · 1.0 秒')
     expect(html).toContain('试听自定义音频')
+  })
+})
+
+describe('/plugins openai-degraded recovery warmup', () => {
+  it('renders warmup config inputs and displays active warmup in slot list and detail', () => {
+    mounted.tabs = ['config', 'slots']
+    const warmingUntil = '2099-01-01T12:00:00.000Z'
+    const warmSlot = slot({
+      vm_id: 'vm-warming',
+      status: 'normal',
+      restricted: false,
+      warmup_max_concurrency: 1,
+      warmup_until: warmingUntil,
+      warmup_until_ms: Date.parse(warmingUntil),
+    })
+    const html = renderPage({
+      ...detail,
+      config: {
+        ...cfg,
+        recovery_warmup_concurrency: 1,
+        recovery_warmup_hours: 24,
+      },
+      slots: [warmSlot],
+    })
+    expect(html).toContain('id="cfg-recovery-warmup-concurrency"')
+    expect(html).toContain('id="cfg-recovery-warmup-hours"')
+    expect(html).toContain('恢复预热中')
+    expect(html).toContain('并发 1')
+
+    const detailHtml = renderToStaticMarkup(
+      <SlotDetail
+        slot={warmSlot}
+        probe={probeText(warmSlot)}
+        labels={{ state: null, weight: 'auto', proxy: '未绑定' }}
+        clock={() => '01-01 12:00:00'}
+        max={3}
+        config={{
+          ...cfg,
+          recovery_warmup_concurrency: 1,
+          recovery_warmup_hours: 24,
+        }}
+        enabled={true}
+        now={Date.parse('2099-01-01T00:00:00.000Z')}
+      />
+    )
+    expect(detailHtml).toContain('恢复预热')
+    expect(detailHtml).toContain('并发上限 1')
   })
 })

@@ -1,8 +1,8 @@
 import type { Vm, VmCodexCredits } from '@/types/panel-vm'
 import { expiresAtToMs } from '@/lib/fable-status'
 import { fmtAgo } from '@/lib/format'
+import { isCodexVm } from '@/lib/vm-kind'
 
-/** Matches backend `CODEX_CREDITS_TTL_MS` in `scheduler-proto/src/config.rs`. */
 export const CODEX_CREDITS_TTL_MS = 10 * 60_000
 
 export type OpenaiQuotaPayload = {
@@ -38,10 +38,6 @@ export type CodexCreditsView = {
   agoText: string
 }
 
-/**
- * Format credit balance string/number with thousands separators while preserving
- * arbitrary decimal precision (never round long decimals through IEEE-754 float).
- */
 export function formatCodexCreditBalance(
   balance: string | number | null | undefined
 ): string | null {
@@ -81,15 +77,39 @@ function isUpstreamRateLimited(vm: Vm, now: number): boolean {
   return true
 }
 
+export function hasCodexQuota(vm: Vm) {
+  return !vm.gemini && !vm.siwc && isCodexVm(vm)
+}
+
+export function codexCreditSnapshot(vm: Vm) {
+  const credits = vm.codex_credits
+  if (
+    credits?.unlimited ||
+    credits?.has_credits != null ||
+    credits?.balance != null
+  )
+    return credits
+  return null
+}
+
+export function resetCreditsText(vm: Vm) {
+  const count = vm.reset_credits?.available_count
+  return count == null ? '未查询' : `${count} 张`
+}
+
+export function codexCreditsFresh(fetchedAtMs: number | null, now: number) {
+  return fetchedAtMs != null && now - fetchedAtMs <= CODEX_CREDITS_TTL_MS
+}
+
 export function describeCodexCredits(
   vm: Vm,
   now: number = Date.now()
 ): CodexCreditsView {
-  const credits = vm.codex_credits ?? null
+  const credits = codexCreditSnapshot(vm)
   const formattedBalance = formatCodexCreditBalance(credits?.balance)
   const priorSpendable =
     credits?.unlimited === true || credits?.has_credits === true
-  const fetchedAtMs = expiresAtToMs(credits?.fetched_at)
+  const fetchedAtMs = expiresAtToMs(credits?.fetched_at) || null
   const agoText =
     fetchedAtMs != null ? fmtAgo(new Date(fetchedAtMs).toISOString(), now) : ''
 

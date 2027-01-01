@@ -58,7 +58,7 @@ describe('P2: statistics overview & active-sessions queries propagate AbortSigna
       .fetchQuery(usageOverviewQueryOptions('Asia/Shanghai'))
       .catch(() => undefined)
     const activeSessionsPromise = queryClient
-      .fetchQuery(activeSessionsQueryOptions(5, 12))
+      .fetchQuery(activeSessionsQueryOptions())
       .catch(() => undefined)
 
     await vi.waitFor(() => {
@@ -83,7 +83,7 @@ describe('P2: statistics overview & active-sessions queries propagate AbortSigna
 
     const statsOverview = usageOverviewQueryOptions('Asia/Shanghai')
     const logsOverview = usageLogsOverviewQueryOptions('Asia/Shanghai', 15_000)
-    const statsActive = activeSessionsQueryOptions(5, 12)
+    const statsActive = activeSessionsQueryOptions()
     const logsActive = logsActiveSessionsQueryOptions(true, 5000)
 
     expect(statsOverview.queryKey).not.toEqual(logsOverview.queryKey)
@@ -107,7 +107,6 @@ describe('P2: statistics overview & active-sessions queries propagate AbortSigna
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    // 1. Start signal-less queries from /logs first
     const logsOverviewP = queryClient
       .fetchQuery(logsOverview)
       .catch(() => undefined)
@@ -119,7 +118,6 @@ describe('P2: statistics overview & active-sessions queries propagate AbortSigna
       expect(fetchMock).toHaveBeenCalledTimes(2)
     })
 
-    // 2. Switch to /statistics: must NOT reuse the signal-less logs cache entries
     const statsOverviewP = queryClient
       .fetchQuery(statsOverview)
       .catch(() => undefined)
@@ -134,7 +132,6 @@ describe('P2: statistics overview & active-sessions queries propagate AbortSigna
     clearSession()
     await resetPanelQuerySession(queryClient)
     await Promise.all([statsOverviewP, statsActiveP])
-    // Avoid dangling promises in test cleanup
     void logsOverviewP
     void logsActiveP
 

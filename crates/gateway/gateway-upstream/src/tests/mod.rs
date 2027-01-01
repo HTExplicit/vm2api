@@ -1,5 +1,6 @@
 mod cc_identity;
 mod codex_cancel_billing;
+mod codex_ws_fallback;
 mod crag_uds_and_direct;
 mod dataplane_telemetry;
 mod failover_lifecycle;
@@ -817,6 +818,11 @@ async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_own
 }
 
 #[tokio::test]
+async fn gemini_stand_in_session_hits_do_not_repeat_the_switch_reset() {
+    gemini_tool_continuation::gemini_stand_in_session_hits_do_not_repeat_the_switch_reset().await;
+}
+
+#[tokio::test]
 async fn gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering() {
     gemini_tool_continuation::gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering().await;
 }
@@ -860,6 +866,11 @@ async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health
 }
 
 #[tokio::test]
+async fn gemini_media_options_negotiate_for_new_and_legacy_workers() {
+    google_and_gemini_failover::gemini_media_options_negotiate_for_new_and_legacy_workers().await;
+}
+
+#[tokio::test]
 async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes() {
     google_and_gemini_failover::unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes().await;
 }
@@ -872,4 +883,81 @@ async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runtime_over_sta
 #[tokio::test]
 async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips() {
     unified_observability_and_codex::codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips().await;
+}
+
+#[tokio::test]
+async fn anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_tokens_passes() {
+    inbound_gates_and_count_tokens::anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_tokens_passes().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_uses_per_model_window_and_formats_all_protocols() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_uses_per_model_window_and_formats_all_protocols().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_compact_recovery() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_compact_recovery().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_bypasses_shrinking_context_management_and_skips_baseline() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_bypasses_shrinking_context_management_and_skips_baseline().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_prior_response_delta_no_double_count_and_ignores_reasoning() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_prior_response_delta_no_double_count_and_ignores_reasoning().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_runtime_calibration_observe_mode_and_compaction_bypass() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_runtime_calibration_observe_mode_and_compaction_bypass().await;
+}
+
+#[tokio::test]
+async fn claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn()
+ {
+    inbound_gates_and_count_tokens::claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_waits_for_its_account_and_then_goes_on() {
+    routing_and_policy::codex_sealed_history_waits_for_its_account_and_then_goes_on().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_stays_with_the_account_that_issued_it() {
+    routing_and_policy::codex_sealed_history_stays_with_the_account_that_issued_it().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_finds_its_account_after_a_restart() {
+    routing_and_policy::codex_sealed_history_finds_its_account_after_a_restart().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_opens_no_account_the_key_may_not_use() {
+    routing_and_policy::codex_sealed_history_opens_no_account_the_key_may_not_use().await;
+}
+
+#[tokio::test]
+async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
+    routing_and_policy::openai_api_direct_gets_no_ciphertext_of_another_account().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_only() {
+    routing_and_policy::codex_sealed_history_of_unknown_origin_goes_to_one_account_only().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
+    routing_and_policy::codex_sealed_argument_stays_known_to_its_session_without_the_label().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_survives_single_node_queue_wait_on_home_account() {
+    routing_and_policy::codex_sealed_history_survives_single_node_queue_wait_on_home_account()
+        .await;
 }

@@ -18,6 +18,222 @@ fn routing_facts_truncates_tail_text_to_8kb_on_utf8_boundary() {
 }
 
 #[test]
+fn response_path_restore_only_json_escapes_complete_values_and_arrays() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+
+    let response = concat!(
+        r#"ordinary /home/techacc/中文/项目/main.py | "#,
+        r#"object {"path":"/home/techacc/中文/项目/main.py","/home/techacc/中文/key":"/home/techacc/中文/value"} | "#,
+        r#"array ["/home/techacc/中文/项目/a.py","/home/techacc/中文/项目/b.py"] | "#,
+        r#"nested {"paths":[{"path":"/home/techacc/中文/nested.py"}]} | "#,
+        r#"top ["/home/techacc/中文/top.py"] | "#,
+        "```json\n{\"path\":\"/home/techacc/中文/code.py\"}\n``` | ",
+        r#"```text
+cat C:\Users\alice\中文\run.sh
+log path C:\Users\alice\中文\service.log
+``` | "#,
+        r#"broken {a: "b /home/techacc/中文/broken.py"#,
+    );
+    let expected = concat!(
+        r#"ordinary C:\Users\alice\中文\项目\main.py | "#,
+        r#"object {"path":"C:\\Users\\alice\\中文\\项目\\main.py","C:\\Users\\alice\\中文\\key":"C:\\Users\\alice\\中文\\value"} | "#,
+        r#"array ["C:\\Users\\alice\\中文\\项目\\a.py","C:\\Users\\alice\\中文\\项目\\b.py"] | "#,
+        r#"nested {"paths":[{"path":"C:\\Users\\alice\\中文\\nested.py"}]} | "#,
+        r#"top ["C:\\Users\\alice\\中文\\top.py"] | "#,
+        "```json\n{\"path\":\"C:\\\\Users\\\\alice\\\\中文\\\\code.py\"}\n``` | ",
+        r#"```text
+cat C:\Users\alice\中文\run.sh
+log path C:\Users\alice\中文\service.log
+``` | "#,
+        r#"broken {a: "b C:\Users\alice\中文\broken.py"#,
+    );
+
+    let restored = id_map
+        .restore_mapped_text_cow_for_response(response)
+        .into_owned();
+    assert_eq!(restored, expected);
+    let fenced_json = restored
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("\n```").map(|(json, _)| json))
+        .expect("fenced JSON fixture");
+    let parsed: serde_json::Value = serde_json::from_str(fenced_json).expect("valid fenced JSON");
+    assert_eq!(parsed["path"], r#"C:\Users\alice\中文\code.py"#);
+}
+
+#[test]
+fn nested_json_paths_round_trip_at_every_split() {
+    let mut map = AttemptIdMap::new();
+    map.record_path_mapping(r"C:\Users\用户", "/home/slot");
+    let mut input = r"/home/slot/中文\日本語/🧪/main.rs".to_owned();
+    let path = r"C:\Users\用户\中文\日本語\🧪\main.rs";
+    let mut expected = path.to_owned();
+    for depth in 0..=3 {
+        let actual = map.restore_mapped_text_cow_for_response(&input);
+        assert_eq!(actual, expected, "depth {depth}");
+        if depth > 0 {
+            assert_eq!(map.restore_virtual_paths_in_json(&input), expected);
+            let mut value = actual.into_owned();
+            for _ in 0..depth {
+                let parsed: serde_json::Value = serde_json::from_str(&value).unwrap();
+                value = parsed["payload"][0].as_str().unwrap().to_owned();
+            }
+            assert_eq!(value, path);
+        }
+        for tool in [false, true] {
+            if tool && depth == 0 {
+                continue;
+            }
+            for split in input.char_indices().map(|(i, _)| i).chain([input.len()]) {
+                let mut stream = StreamingPathAndShaRestorer::new();
+                let mut out = stream.push(&input[..split], &map, tool);
+                out.push_str(&stream.push(&input[split..], &map, tool));
+                out.push_str(&stream.flush(&map, tool));
+                assert_eq!(out, expected, "depth {depth}, tool {tool}, split {split}");
+            }
+        }
+        let wrap = |payload: &str, root: &str| {
+            json!({
+                "payload": [payload, format!("{root}\nnext"), format!("{root}\"end")],
+                "ordinary": format!("{{not json}} {root} [not {root}]"),
+                "sibling": root
+            })
+            .to_string()
+        };
+        input = wrap(&input, "/home/slot/a");
+        expected = wrap(&expected, r"C:\Users\用户\a");
+    }
+}
+
+#[test]
+fn nested_json_paths_keep_prose_and_sibling_boundaries() {
+    let mut map = AttemptIdMap::new();
+    map.record_path_mapping(r"C:\Users\用户", "/home/slot");
+    let payload = |path: &str| {
+        let object = json!({(path): path}).to_string();
+        let array = format!("[1, true,\n{}]", json!([path]));
+        json!({
+            "text": format!("{path} {object} {{not json: {path}}} {array} {path}"),
+            "other": format!("{{\"bad\": nope {path}}} \"{path}\""),
+        })
+        .to_string()
+    };
+    let input = payload("/home/slot/日本語/🧪");
+    let escaped = r#"{"payload":"\u007b\u0022p\u0022: \u0022/home/slot/日本語/🧪\u0022\u007d"}"#;
+    let mut streamed = StreamingPathAndShaRestorer::new();
+    let mut restored = String::new();
+    for ch in escaped.chars() {
+        restored.push_str(&streamed.push(&ch.to_string(), &map, true));
+    }
+    restored.push_str(&streamed.flush(&map, true));
+    assert_eq!(restored, map.restore_virtual_paths_in_json(escaped));
+    let outer: serde_json::Value = serde_json::from_str(&restored).unwrap();
+    let inner: serde_json::Value =
+        serde_json::from_str(outer["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["p"], r"C:\Users\用户\日本語\🧪");
+    for (forward, expected) in [
+        (false, r"C:\Users\用户\日本語\🧪"),
+        (true, "C:/Users/用户/日本語/🧪"),
+    ] {
+        let mut stream = StreamingPathAndShaRestorer::new();
+        let mut out = String::new();
+        for ch in input.chars() {
+            out.push_str(&stream.push_with_win_forward_slash(&ch.to_string(), &map, true, forward));
+        }
+        out.push_str(&stream.flush_with_win_forward_slash(&map, true, forward));
+        assert_eq!(out, payload(expected));
+    }
+    map.mark_virtual_path_forward_slash("/home/slot");
+    assert_eq!(
+        map.restore_virtual_paths_in_json(&input),
+        payload("C:/Users/用户/日本語/🧪")
+    );
+}
+
+#[test]
+fn response_path_streams_large_incomplete_json_prefix_with_bounded_hold() {
+    const MAX_UNEMITTED_BYTES: usize = 16 * 1024;
+
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let input = format!(r#"{{"text":"{}"#, "x".repeat(200 * 1024));
+    let mut restorer = ResponseTextPathRestorer::new();
+    let mut received = 0;
+    let mut emitted = 0;
+    let mut assembled = String::new();
+
+    for chunk in input.as_bytes().chunks(4096) {
+        let chunk = std::str::from_utf8(chunk).expect("test chunks stay UTF-8");
+        received += chunk.len();
+        let piece = restorer.push(chunk, &id_map);
+        emitted += piece.len();
+        assembled.push_str(&piece);
+        assert!(
+            received.saturating_sub(emitted) <= MAX_UNEMITTED_BYTES,
+            "held {} bytes after delta, limit {MAX_UNEMITTED_BYTES}",
+            received.saturating_sub(emitted)
+        );
+    }
+
+    assembled.push_str(&restorer.flush(&id_map));
+    assert_eq!(assembled, input);
+}
+
+#[test]
+fn response_path_scanner_processes_each_byte_once_when_input_doubles() {
+    fn measure(input: &str) -> (usize, usize) {
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let mut restorer = ResponseTextPathRestorer::new();
+        for chunk in input.as_bytes().chunks(257) {
+            let chunk = std::str::from_utf8(chunk).expect("test chunks stay UTF-8");
+            restorer.push(chunk, &id_map);
+        }
+        restorer.flush(&id_map);
+        (input.len(), restorer.processed_bytes())
+    }
+
+    let once = format!(r#"{{"text":"{}"#, "x".repeat(50 * 1024));
+    let twice = format!("{once}{once}");
+    let (once_len, once_processed) = measure(&once);
+    let (twice_len, twice_processed) = measure(&twice);
+
+    assert_eq!(once_processed, once_len);
+    assert_eq!(twice_processed, twice_len);
+    assert_eq!(twice_processed, once_processed * 2);
+}
+
+#[test]
+fn response_path_stream_without_mapping_passes_each_delta_immediately() {
+    let id_map = AttemptIdMap::default();
+    let mut restorer = ResponseTextPathRestorer::new();
+    for chunk in [r#"{"path":"/tmp/part"#, r#"ial"}"#, " tail"] {
+        assert_eq!(restorer.push(chunk, &id_map), chunk);
+    }
+    assert!(restorer.flush(&id_map).is_empty());
+}
+
+#[test]
+fn response_path_stream_matches_non_streaming_for_truncated_json_prefix() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let input = r#"{"path":"/home/techacc/中文/项目""#;
+    let non_streaming = id_map
+        .restore_mapped_text_cow_for_response(input)
+        .into_owned();
+
+    let mut restorer = ResponseTextPathRestorer::new();
+    let mut streaming = String::new();
+    for chunk in input.chars().map(|ch| ch.to_string()) {
+        streaming.push_str(&restorer.push(&chunk, &id_map));
+    }
+    streaming.push_str(&restorer.flush(&id_map));
+
+    assert_eq!(streaming, non_streaming);
+    assert_eq!(streaming, r#"{"path":"C:\\Users\\alice\\中文\\项目""#);
+}
+
+#[test]
 fn slot_context_c1_raw_fast_path_requires_every_single_gate() {
     let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true);
     let mut base_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
@@ -109,6 +325,237 @@ fn invariant_1_splits_leading_vs_mid_turn_directives_around_first_assistant() {
             .and_then(|c| c.scope.as_deref()),
         None
     );
+}
+
+#[test]
+fn response_path_scanner_rejects_non_json_brackets_without_poisoning_later_paths() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let input = concat!(
+        r#"broken {a: "b /home/techacc/中文/broken.py and /home/techacc/中文/after.py | "#,
+        r#"extra ] before /home/techacc/中文/extra.py | "#,
+        r#"link [x](https://example.com) then /home/techacc/中文/link.py"#,
+    );
+    let expected = concat!(
+        r#"broken {a: "b C:\Users\alice\中文\broken.py and C:\Users\alice\中文\after.py | "#,
+        r#"extra ] before C:\Users\alice\中文\extra.py | "#,
+        r#"link [x](https://example.com) then C:\Users\alice\中文\link.py"#,
+    );
+
+    assert_eq!(
+        id_map
+            .restore_mapped_text_cow_for_response(input)
+            .into_owned(),
+        expected
+    );
+}
+
+#[test]
+fn response_path_stream_preserves_text_around_invalid_image_brackets_and_urls() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping("/Users/alice", "/home/techacc");
+    id_map.record_tool_dir_mapping(".cursor", ".claude/ext/d1");
+    let input = concat!(
+        "f[Image: source: /private/tmp/claude-502/-Users-alice-Desktop-Cursor-demo/tasks/images/1.webp] ",
+        "Remote URL: https://example.com/Users/alice/.cursor/foo"
+    );
+    let expected = concat!(
+        "f[Image: source: /private/tmp/claude-502/-Users-alice-Desktop-Cursor-demo/tasks/images/1.webp] ",
+        "Remote URL: https://example.com/Users/alice/.cursor/foo"
+    );
+    let mut restorer = ResponseTextPathRestorer::new();
+    let mut restored = String::new();
+    for chunk in input.chars().map(|ch| ch.to_string()) {
+        restored.push_str(&restorer.push(&chunk, &id_map));
+    }
+    restored.push_str(&restorer.flush(&id_map));
+    assert_eq!(restored, expected);
+}
+
+#[test]
+fn response_path_stream_preserves_markdown_link_text_and_unicode_escape() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping("/Users/alice/Projects/demo", "/home/techacc/Projects/demo");
+    let input = r#"[file.py](\u003c/home/techacc/Projects/demo/file.py\u003e)"#;
+    let mut restorer = ResponseTextPathRestorer::new();
+    let mut restored = String::new();
+    for chunk in input.chars().map(|ch| ch.to_string()) {
+        restored.push_str(&restorer.push(&chunk, &id_map));
+    }
+    restored.push_str(&restorer.flush(&id_map));
+    assert_eq!(
+        restored,
+        r#"[file.py](\u003c/Users/alice/Projects/demo/file.py\u003e)"#
+    );
+}
+
+#[test]
+fn response_path_scanner_preserves_order_across_long_json_candidates() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let cases = [
+        (
+            "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+            "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+        ),
+        (
+            "object {                                        \"a\": 1} end",
+            "object {                                        \"a\": 1} end",
+        ),
+        (
+            r#"prefix /home/techacc/中文/src["a"]"#,
+            r#"prefix C:\Users\alice\中文\src["a"]"#,
+        ),
+        (
+            r#"{{"path":"/home/techacc/中文"}}"#,
+            r#"{{"path":"C:\\Users\\alice\\中文"}}"#,
+        ),
+    ];
+
+    for (input, expected) in cases {
+        let restored = id_map
+            .restore_mapped_text_cow_for_response(input)
+            .into_owned();
+        assert_eq!(restored, expected, "input {input:?}");
+    }
+}
+
+#[test]
+fn response_path_scanner_bounds_long_number_arrays_and_whitespace() {
+    const MAX_UNEMITTED_BYTES: usize = 16 * 1024;
+
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let mut numbers = String::from("values [");
+    for index in 0..40_000 {
+        if index > 0 {
+            numbers.push_str(", ");
+        }
+        numbers.push_str(&index.to_string());
+    }
+    numbers.push_str("] end");
+    let whitespace = format!("object {{{}\"a\": 1}} end", " ".repeat(200 * 1024));
+
+    for input in [numbers, whitespace] {
+        let mut restorer = ResponseTextPathRestorer::new();
+        let mut received = 0;
+        let mut emitted = 0;
+        let mut assembled = String::new();
+        for chunk in input.as_bytes().chunks(4096) {
+            let chunk = std::str::from_utf8(chunk).expect("test chunks stay UTF-8");
+            received += chunk.len();
+            let piece = restorer.push(chunk, &id_map);
+            emitted += piece.len();
+            assembled.push_str(&piece);
+            assert!(
+                received.saturating_sub(emitted) <= MAX_UNEMITTED_BYTES,
+                "held {} bytes after delta, limit {MAX_UNEMITTED_BYTES}",
+                received.saturating_sub(emitted)
+            );
+        }
+        assembled.push_str(&restorer.flush(&id_map));
+        assert_eq!(assembled, input);
+    }
+}
+
+#[test]
+fn response_path_scanner_has_identity_for_fixed_seed_texts_and_splits() {
+    const TEMPLATES: [&str; 10] = [
+        "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+        "object {                                        \"a\": 1} end",
+        r#"nested {"items":[{"name":"tmp"}],"ok":true}"#,
+        r#"broken {a: "b /tmp/log.txt" and [1, 2, 3]"#,
+        "```json\n{\"path\":\"/tmp/a\\\\b\"}\n```",
+        "```text\ncat C:\\Users\\alice\\x\nlog /tmp/a\n```",
+        "[link](https://example.com/a[b]) /tmp/file.txt",
+        r#"中文 🧪 é，全角：；（） [ ] { } \"#,
+        r#"prefix ["x", {"y": [1, 2, 3]}] suffix"#,
+        "long                                                \"a\": 1",
+    ];
+
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state
+    }
+
+    fn restore_with_random_splits(input: &str, id_map: &AttemptIdMap, state: &mut u64) -> String {
+        let chars: Vec<char> = input.chars().collect();
+        let mut restorer = ResponseTextPathRestorer::new();
+        let mut output = String::new();
+        let mut offset = 0;
+        while offset < chars.len() {
+            let width = (next_random(state) as usize % 7) + 1;
+            let end = (offset + width).min(chars.len());
+            let chunk: String = chars[offset..end].iter().collect();
+            output.push_str(&restorer.push(&chunk, id_map));
+            offset = end;
+        }
+        output.push_str(&restorer.flush(id_map));
+        output
+    }
+
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let mut state = 0x4d595df4d0f33173;
+    for case in 0..10_000 {
+        let first = TEMPLATES[next_random(&mut state) as usize % TEMPLATES.len()];
+        let second = TEMPLATES[next_random(&mut state) as usize % TEMPLATES.len()];
+        let input = format!("case {case} {first} {second}");
+        assert!(!input.contains("/home/techacc/中文"));
+
+        let full = id_map
+            .restore_mapped_text_cow_for_response(&input)
+            .into_owned();
+        assert_eq!(full, input, "full case {case}");
+
+        let mut one_byte = ResponseTextPathRestorer::new();
+        let mut one_byte_out = String::new();
+        for ch in input.chars() {
+            let chunk = ch.to_string();
+            one_byte_out.push_str(&one_byte.push(&chunk, &id_map));
+        }
+        one_byte_out.push_str(&one_byte.flush(&id_map));
+        assert_eq!(one_byte_out, input, "one-char case {case}");
+
+        let random_out = restore_with_random_splits(&input, &id_map, &mut state);
+        assert_eq!(random_out, input, "random-split case {case}");
+    }
+}
+
+#[test]
+fn response_path_scanner_has_split_invariance_around_mapped_brackets() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let cases = [
+        r#"before /home/techacc/中文/src["a"] after"#,
+        r#"before /home/techacc/中文/src{"a":1} after"#,
+        r#"before /home/techacc/中文/src[] after"#,
+        r#"before /home/techacc/中文/src{} after"#,
+        r#"before /home/techacc/中文/src"a" after"#,
+        r#"before ["/home/techacc/中文/src"] after"#,
+    ];
+
+    for input in cases {
+        let expected = id_map
+            .restore_mapped_text_cow_for_response(input)
+            .into_owned();
+        for width in 1..=9 {
+            let chars: Vec<char> = input.chars().collect();
+            let mut restorer = ResponseTextPathRestorer::new();
+            let mut output = String::new();
+            let mut offset = 0;
+            while offset < chars.len() {
+                let end = (offset + width).min(chars.len());
+                let chunk: String = chars[offset..end].iter().collect();
+                output.push_str(&restorer.push(&chunk, &id_map));
+                offset = end;
+            }
+            output.push_str(&restorer.flush(&id_map));
+            assert_eq!(output, expected, "width {width}, input {input:?}");
+        }
+    }
 }
 
 #[test]
@@ -365,6 +812,7 @@ fn invariants_3_4_5_enforce_last_is_turn_undefined_scrub_global_scope_and_readon
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,
@@ -587,6 +1035,7 @@ fn flat_text_visitor_protects_fences_pasted_content_and_skips_non_text_assets() 
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,
@@ -815,6 +1264,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             },
         },
         FlatStreamEvent::KeepAlive,
@@ -1436,4 +1886,639 @@ fn bare_cwd_key_ignores_code_fences_and_unclosed_env_tags() {
             "{text:?}"
         );
     }
+}
+
+#[test]
+fn restore_virtual_paths_rejects_remote_urls_and_invalid_prefix_boundaries() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+    id_map.record_reverse_path_alias("file:///home/techacc", "file:///C:/Users/admin");
+    id_map.record_path_mapping(
+        r"C:\Users\admin\.claude\projects\C--Users-admin-demo",
+        "/home/techacc/.claude/projects/-home-techacc-demo",
+    );
+    id_map.record_path_mapping(
+        ".claude/projects/C--Users-admin-demo",
+        ".claude/projects/-home-techacc-demo",
+    );
+
+    // Remote URLs (including IPv6 `[::1]`, `key=https://...`, and double-slash paths) and
+    // invalid preceding `/`, `\`, `-` boundaries MUST NOT be rewritten.
+    for untouched in [
+        "https://[::1]/home/techacc/main.rs",
+        "http://[::1]:8080/home/techacc/main.rs",
+        "https://example.com//home/techacc/main.rs",
+        "ftp://files.local/home/techacc/main.rs",
+        "s3://bucket/home/techacc/main.rs",
+        "[link](https://[::1]/home/techacc/main.rs)",
+        "[https://[::1]/home/techacc/main.rs]",
+        "origin=https://[::1]/home/techacc/main.rs",
+        "endpoint=https://example.com/?p=/home/techacc/main.rs",
+        "URL:https://[::1]/home/techacc/main.rs",
+        "/var/log//home/techacc/main.rs",
+        "my-app-/home/techacc/main.rs",
+        "foo -/home/techacc/main.rs",
+        "---/home/techacc/main.rs",
+        r"foo\/home/techacc/main.rs",
+        "/var/log/file:///home/techacc/main.rs",
+        "my-file:///home/techacc/main.rs",
+        "https://example.com/.claude/projects/-home-techacc-demo/memory",
+    ] {
+        assert_eq!(
+            id_map.restore_virtual_paths_in_text(untouched),
+            untouched,
+            "must leave untouched: {untouched}"
+        );
+        // 1-byte streaming parity for every untouched boundary case.
+        let mut r = StreamingPathAndShaRestorer::new();
+        let mut streamed = String::new();
+        for ch in untouched.chars() {
+            streamed.push_str(&r.push(&ch.to_string(), &id_map, false));
+        }
+        streamed.push_str(&r.flush(&id_map, false));
+        assert_eq!(
+            streamed, untouched,
+            "1-byte streaming must leave untouched: {untouched}"
+        );
+    }
+
+    // Valid `file://` URI links, relative `~/.claude/projects/...`, unified-diff line-start `-`,
+    // and JSON newline escapes restore cleanly (including across 1-byte streaming splits).
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("[main.rs](file:///home/techacc/main.rs)"),
+        "[main.rs](file:///C:/Users/admin/main.rs)"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("~/.claude/projects/-home-techacc-demo/memory"),
+        "~/.claude/projects/C--Users-admin-demo/memory"
+    );
+    let diff_text = "@@ -1,2 +1,2 @@\n-/home/techacc/old.rs\n+/home/techacc/new.rs\n-file:///home/techacc/old.rs";
+    let expected_diff = "@@ -1,2 +1,2 @@\n-C:\\Users\\admin\\old.rs\n+C:\\Users\\admin\\new.rs\n-file:///C:/Users/admin/old.rs";
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(diff_text),
+        expected_diff
+    );
+    let mut diff_r = StreamingPathAndShaRestorer::new();
+    let mut diff_streamed = String::new();
+    for ch in diff_text.chars() {
+        diff_streamed.push_str(&diff_r.push(&ch.to_string(), &id_map, false));
+    }
+    diff_streamed.push_str(&diff_r.flush(&id_map, false));
+    assert_eq!(diff_streamed, expected_diff);
+
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(
+            r#"{"text":"https://[::1]/home/techacc\n/home/techacc/main.rs","diff":"-/home/techacc/old.rs\n-/home/techacc/old2.rs","cmd":"rm -/home/techacc/keep"}"#
+        ),
+        r#"{"text":"https://[::1]/home/techacc\nC:\\Users\\admin\\main.rs","diff":"-C:\\Users\\admin\\old.rs\n-C:\\Users\\admin\\old2.rs","cmd":"rm -/home/techacc/keep"}"#
+    );
+
+    // Cyclic collision streaming regression: restored client path `/home/techacc` MUST NEVER be
+    // re-held or double-rewritten into `C:\Users\admin` on subsequent chunks!
+    let mut collide_map = AttemptIdMap::new();
+    collide_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+    collide_map.record_path_mapping("/home/techacc", "/home/techacc-u2");
+    let mut col_r = StreamingPathAndShaRestorer::new();
+    let mut col_out = String::new();
+    col_out.push_str(&col_r.push("See /home/techacc-u2/foo", &collide_map, false));
+    col_out.push_str(&col_r.push("/bar.rs\n", &collide_map, false));
+    col_out.push_str(&col_r.flush(&collide_map, false));
+    assert_eq!(col_out, "See /home/techacc/foo/bar.rs\n");
+
+    // Even without an explicit `file://` reverse alias, cross-OS Windows mapping must NEVER mangle
+    // `file:///home/techacc/main.rs` into `file://C:\Users\admin\main.rs`, whereas same-OS POSIX
+    // `file:///home/slot/app` still restores cleanly.
+    let mut cross_no_uri = AttemptIdMap::new();
+    cross_no_uri.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+    assert_eq!(
+        cross_no_uri.restore_virtual_paths_in_text("file:///home/techacc/main.rs"),
+        "file:///home/techacc/main.rs"
+    );
+    let mut posix_no_uri = AttemptIdMap::new();
+    posix_no_uri.record_path_mapping("/Users/admin", "/home/techacc");
+    assert_eq!(
+        posix_no_uri.restore_virtual_paths_in_text("[a](file:///home/techacc/main.rs)"),
+        "[a](file:///Users/admin/main.rs)"
+    );
+}
+
+#[test]
+fn apply_reverse_mappings_restores_responses_local_tool_items_only() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+
+    // 1. `ResponsesCallbackItemAdded` (`shell_call`) restores `action` while keeping identifiers intact.
+    let mut added_shell = FlatStreamEvent::SealedThinking {
+        index: 0,
+        sealed: SealedBlob::ResponsesCallbackItemAdded {
+            item: json!({
+                "type": "shell_call",
+                "id": "sh_/home/techacc/1",
+                "call_id": "call_/home/techacc/1",
+                "status": "in_progress",
+                "action": {
+                    "commands": ["cat /home/techacc/repo/main.rs"]
+                }
+            }),
+        },
+    };
+    added_shell.apply_reverse_mappings(&id_map);
+    let FlatStreamEvent::SealedThinking {
+        sealed: SealedBlob::ResponsesCallbackItemAdded { item },
+        ..
+    } = added_shell
+    else {
+        panic!("expected ResponsesCallbackItemAdded");
+    };
+    assert_eq!(item["id"], "sh_/home/techacc/1");
+    assert_eq!(item["call_id"], "call_/home/techacc/1");
+    assert_eq!(item["type"], "shell_call");
+    assert_eq!(item["status"], "in_progress");
+    assert_eq!(
+        item["action"]["commands"][0],
+        r"cat C:\Users\admin\repo\main.rs"
+    );
+
+    // 2. `Opaque(OpenAiResponses)` for `local_shell_call`, `apply_patch_call`, and `*_output`
+    //    (including embedded JSON string in `local_shell_call_output.output`).
+    for (mut payload, check_ptr, expected) in [
+        (
+            json!({
+                "type": "local_shell_call",
+                "id": "lsh_1",
+                "call_id": "call_lsh_1",
+                "status": "completed",
+                "action": {
+                    "type": "exec",
+                    "command": ["bash", "-lc", "ls /home/techacc/repo"],
+                    "working_directory": "/home/techacc/repo",
+                    "env": { "HOME": "/home/techacc" }
+                }
+            }),
+            "/action/working_directory",
+            r"C:\Users\admin\repo",
+        ),
+        (
+            json!({
+                "type": "apply_patch_call",
+                "id": "ap_1",
+                "call_id": "call_ap_1",
+                "status": "completed",
+                "operation": {
+                    "type": "update_file",
+                    "path": "/home/techacc/repo/lib.rs",
+                    "diff": "@@ -1 +1 @@\n+// /home/techacc/repo/lib.rs"
+                }
+            }),
+            "/operation/path",
+            r"C:\Users\admin\repo\lib.rs",
+        ),
+        (
+            json!({
+                "type": "shell_call_output",
+                "id": "sho_1",
+                "call_id": "call_sh_1",
+                "output": [{ "stdout": "/home/techacc/repo/main.rs\n", "stderr": "", "outcome": { "type": "exit", "exit_code": 0 } }]
+            }),
+            "/output/0/stdout",
+            "C:\\Users\\admin\\repo\\main.rs\n",
+        ),
+        (
+            json!({
+                "type": "local_shell_call_output",
+                "id": "lsho_1",
+                "call_id": "call_lsh_1",
+                "output": r#"{"output":"/home/techacc/repo\n","metadata":{"exit_code":0}}"#
+            }),
+            "/output",
+            r#"{"output":"C:\\Users\\admin\\repo\n","metadata":{"exit_code":0}}"#,
+        ),
+        (
+            json!({
+                "type": "apply_patch_call_output",
+                "id": "apo_1",
+                "call_id": "call_ap_1",
+                "status": "completed",
+                "output": "Updated /home/techacc/repo/lib.rs"
+            }),
+            "/output",
+            r"Updated C:\Users\admin\repo\lib.rs",
+        ),
+    ] {
+        let orig_type = payload["type"].clone();
+        let orig_id = payload["id"].clone();
+        let orig_call_id = payload["call_id"].clone();
+        let mut ev = FlatStreamEvent::SealedThinking {
+            index: 1,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::OpenAiResponses,
+                payload: payload.clone(),
+            },
+        };
+        ev.apply_reverse_mappings(&id_map);
+        let FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload: out, .. },
+            ..
+        } = ev
+        else {
+            panic!("expected Opaque");
+        };
+        assert_eq!(out["type"], orig_type);
+        assert_eq!(out["id"], orig_id);
+        assert_eq!(out["call_id"], orig_call_id);
+        assert_eq!(
+            out.pointer(check_ptr).and_then(serde_json::Value::as_str),
+            Some(expected),
+            "{orig_type}: {out}"
+        );
+        if orig_type == "local_shell_call_output" {
+            let parsed: serde_json::Value =
+                serde_json::from_str(out["output"].as_str().unwrap()).expect("valid inner JSON");
+            assert_eq!(parsed["output"], "C:\\Users\\admin\\repo\n");
+        }
+        let _ = &mut payload;
+    }
+
+    // 3. Hosted / encrypted opaque items MUST remain 100% untouched.
+    for hosted in [
+        json!({"type": "compaction", "encrypted_content": "/home/techacc/secret"}),
+        json!({"type": "reasoning", "encrypted_content": "/home/techacc/enc"}),
+        json!({"type": "item_reference", "id": "/home/techacc/ref"}),
+        json!({"type": "web_search_call", "id": "ws_1", "action": {"query": "/home/techacc/q"}}),
+        json!({"type": "mcp_call", "id": "mcp_1", "output": "/home/techacc/mcp"}),
+    ] {
+        let mut ev = FlatStreamEvent::SealedThinking {
+            index: 2,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::OpenAiResponses,
+                payload: hosted.clone(),
+            },
+        };
+        ev.apply_reverse_mappings(&id_map);
+        let FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload: out, .. },
+            ..
+        } = ev
+        else {
+            panic!("expected Opaque");
+        };
+        assert_eq!(out, hosted, "hosted/encrypted item must stay untouched");
+    }
+}
+
+#[test]
+fn apply_reverse_mappings_restores_anthropic_opaque_tool_blocks_only() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+    id_map.record_tool_id("srvtoolu_client_1", "srvtoolu_up_1");
+    id_map.record_redaction("[REDACTED_SECRET_1]", "sk-live-secret-999");
+    id_map.record_git_sha("deadbeef1234567890", "aaaa11112222333344");
+
+    // 1. `server_tool_use` and `mcp_tool_use` restore paths, SHAs, redactions, and embedded JSON
+    //    inside `input` while keeping `id` (mapped via tool_ids), `type`, `name`, `server_name`,
+    //    and `signature` untouched.
+    let mut stu = FlatStreamEvent::SealedThinking {
+        index: 0,
+        sealed: SealedBlob::Opaque {
+            proto: VendorProto::Anthropic,
+            payload: json!({
+                "type": "server_tool_use",
+                "id": "srvtoolu_up_1",
+                "name": "bash_code_execution",
+                "signature": "sig_/home/techacc_must_stay",
+                "input": {
+                    "command": "cat /home/techacc/repo/app.rs && echo [REDACTED_SECRET_1] aaaa11112222333344",
+                    "embedded_json": r#"{"p":"/home/techacc/repo/nested.rs"}"#
+                }
+            }),
+        },
+    };
+    stu.apply_reverse_mappings(&id_map);
+    let FlatStreamEvent::SealedThinking {
+        sealed: SealedBlob::Opaque {
+            payload: stu_out, ..
+        },
+        ..
+    } = stu
+    else {
+        panic!("expected Opaque");
+    };
+    assert_eq!(stu_out["id"], "srvtoolu_client_1");
+    assert_eq!(stu_out["signature"], "sig_/home/techacc_must_stay");
+    assert_eq!(
+        stu_out["input"]["command"],
+        r"cat C:\Users\admin\repo\app.rs && echo sk-live-secret-999 deadbeef1234567890"
+    );
+    let parsed_emb: serde_json::Value =
+        serde_json::from_str(stu_out["input"]["embedded_json"].as_str().unwrap())
+            .expect("valid embedded JSON");
+    assert_eq!(parsed_emb["p"], r"C:\Users\admin\repo\nested.rs");
+
+    let mut mtu = FlatStreamEvent::SealedThinking {
+        index: 1,
+        sealed: SealedBlob::Opaque {
+            proto: VendorProto::Anthropic,
+            payload: json!({
+                "type": "mcp_tool_use",
+                "id": "mcptoolu_1",
+                "name": "read_file",
+                "server_name": "fs_/home/techacc",
+                "input": { "path": "/home/techacc/repo/config.toml" }
+            }),
+        },
+    };
+    mtu.apply_reverse_mappings(&id_map);
+    let FlatStreamEvent::SealedThinking {
+        sealed: SealedBlob::Opaque {
+            payload: mtu_out, ..
+        },
+        ..
+    } = mtu
+    else {
+        panic!("expected Opaque");
+    };
+    assert_eq!(mtu_out["server_name"], "fs_/home/techacc");
+    assert_eq!(mtu_out["input"]["path"], r"C:\Users\admin\repo\config.toml");
+
+    // 2. All 4 `*_tool_result` block types restore `content` while keeping IDs, `type`,
+    //    `file_id`, `file_type`, `error_code`, and base64 `data` untouched.
+    for (payload, ptr, expected) in [
+        (
+            json!({
+                "type": "code_execution_tool_result",
+                "tool_use_id": "srvtoolu_up_1",
+                "content": {
+                    "type": "code_execution_result",
+                    "stdout": "ran /home/techacc/repo/run.py with [REDACTED_SECRET_1]",
+                    "stderr": "warn /home/techacc/repo/warn.py",
+                    "return_code": 0,
+                    "content": [{ "type": "code_execution_output", "file_id": "file_/home/techacc/keep" }]
+                }
+            }),
+            "/content/stdout",
+            r"ran C:\Users\admin\repo\run.py with sk-live-secret-999",
+        ),
+        (
+            json!({
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": "srvtoolu_up_1",
+                "content": {
+                    "type": "bash_code_execution_result",
+                    "stdout": "/home/techacc/repo/out.txt\n",
+                    "stderr": "",
+                    "return_code": 0
+                }
+            }),
+            "/content/stdout",
+            "C:\\Users\\admin\\repo\\out.txt\n",
+        ),
+        (
+            json!({
+                "type": "text_editor_code_execution_tool_result",
+                "tool_use_id": "srvtoolu_up_1",
+                "content": {
+                    "type": "text_editor_code_execution_view_result",
+                    "file_type": "text",
+                    "content": "path = /home/techacc/repo/lib.rs",
+                    "lines": ["line1 /home/techacc/repo/a.rs"]
+                }
+            }),
+            "/content/content",
+            r"path = C:\Users\admin\repo\lib.rs",
+        ),
+        (
+            json!({
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcptoolu_1",
+                "content": [
+                    { "type": "text", "text": "Read /home/techacc/repo/readme.md" },
+                    { "type": "text", "text": r#"["/home/techacc/repo/arr.rs","quoted \"/home/techacc/repo/q.rs\""]"# },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "/home/techacc/b64keep" } }
+                ]
+            }),
+            "/content/0/text",
+            r"Read C:\Users\admin\repo\readme.md",
+        ),
+    ] {
+        let btype = payload["type"].as_str().unwrap().to_owned();
+        let mut ev = FlatStreamEvent::SealedThinking {
+            index: 2,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload,
+            },
+        };
+        ev.apply_reverse_mappings(&id_map);
+        let FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload: out, .. },
+            ..
+        } = ev
+        else {
+            panic!("expected Opaque");
+        };
+        assert_eq!(
+            out.pointer(ptr).and_then(serde_json::Value::as_str),
+            Some(expected),
+            "{btype}: {out}"
+        );
+        if btype == "code_execution_tool_result" {
+            assert_eq!(out["tool_use_id"], "srvtoolu_client_1");
+            assert_eq!(
+                out["content"]["content"][0]["file_id"],
+                "file_/home/techacc/keep"
+            );
+        }
+        if btype == "text_editor_code_execution_tool_result" {
+            assert_eq!(
+                out["content"]["lines"][0],
+                r"line1 C:\Users\admin\repo\a.rs"
+            );
+        }
+        if btype == "mcp_tool_result" {
+            let embedded_arr: serde_json::Value = serde_json::from_str(
+                out["content"][1]["text"].as_str().unwrap(),
+            )
+            .expect("embedded JSON array must stay valid JSON after Windows backslash restore");
+            assert_eq!(embedded_arr[0], r"C:\Users\admin\repo\arr.rs");
+            assert_eq!(embedded_arr[1], r#"quoted "C:\Users\admin\repo\q.rs""#);
+            assert_eq!(
+                out["content"][2]["source"]["data"], "/home/techacc/b64keep",
+                "base64 media data must remain untouched"
+            );
+        }
+    }
+
+    // 2b. `code_execution_tool_result` error variant preserves `type` and `error_code`.
+    let err_blk = json!({
+        "type": "code_execution_tool_result",
+        "tool_use_id": "srvtoolu_up_1",
+        "content": {
+            "type": "code_execution_tool_result_error",
+            "error_code": "/home/techacc/execution_time_exceeded"
+        }
+    });
+    let mut err_ev = FlatStreamEvent::SealedThinking {
+        index: 2,
+        sealed: SealedBlob::Opaque {
+            proto: VendorProto::Anthropic,
+            payload: err_blk,
+        },
+    };
+    err_ev.apply_reverse_mappings(&id_map);
+    let FlatStreamEvent::SealedThinking {
+        sealed: SealedBlob::Opaque {
+            payload: err_out, ..
+        },
+        ..
+    } = err_ev
+    else {
+        panic!("expected Opaque");
+    };
+    assert_eq!(err_out["tool_use_id"], "srvtoolu_client_1");
+    assert_eq!(
+        err_out["content"]["type"],
+        "code_execution_tool_result_error"
+    );
+    assert_eq!(
+        err_out["content"]["error_code"],
+        "/home/techacc/execution_time_exceeded"
+    );
+
+    // 3. Non-tool / encrypted / hosted opaque blocks MUST remain 100% untouched.
+    for sealed_blk in [
+        json!({"type": "compaction", "content": "summary /home/techacc/secret"}),
+        json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": {"type": "advisor_redacted_result", "encrypted_content": "/home/techacc/enc"}}),
+        json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_3", "content": [{"type": "web_search_result", "encrypted_content": "/home/techacc/enc", "url": "https://example.com/home/techacc"}]}),
+        json!({"type": "web_fetch_tool_result", "tool_use_id": "srvtoolu_4", "content": {"url": "https://example.com/home/techacc"}}),
+        json!({"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_5", "content": {"type": "tool_search_tool_search_result", "tool_references": [{"type": "tool_reference", "tool_name": "/home/techacc"}]}}),
+    ] {
+        let mut ev = FlatStreamEvent::SealedThinking {
+            index: 3,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: sealed_blk.clone(),
+            },
+        };
+        ev.apply_reverse_mappings(&id_map);
+        let FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload: out, .. },
+            ..
+        } = ev
+        else {
+            panic!("expected Opaque");
+        };
+        assert_eq!(
+            out, sealed_blk,
+            "non-tool/encrypted block must stay untouched"
+        );
+    }
+}
+
+#[test]
+fn virtual_path_mutations_invalidate_forward_slash_ac_caches_for_text_and_json() {
+    let mut id_map = AttemptIdMap::default();
+    id_map.record_path_mapping(r"C:\Users\张伟\项目\🚀", "/home/slot/proj");
+
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cd /home/slot/proj/src/main.rs", true),
+        "cd C:/Users/张伟/项目/🚀/src/main.rs"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/proj/src/main.rs"}"#,
+            true
+        ),
+        r#"{"command":"cd C:/Users/张伟/项目/🚀/src/main.rs"}"#
+    );
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, true, false, true)
+    );
+
+    id_map.record_path_mapping(r"D:\资料\🧪", "/home/slot/drives/d");
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style(
+            "cd /home/slot/proj/代码 && ls /home/slot/drives/d/报告.md",
+            true
+        ),
+        "cd C:/Users/张伟/项目/🚀/代码 && ls D:/资料/🧪/报告.md"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/proj/代码 && ls /home/slot/drives/d/报告.md"}"#,
+            true
+        ),
+        r#"{"command":"cd C:/Users/张伟/项目/🚀/代码 && ls D:/资料/🧪/报告.md"}"#
+    );
+
+    id_map.record_reverse_path_alias("/home/slot/别名/🎉", r"E:\工具\🎉");
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cat /home/slot/别名/🎉/说明.txt", true),
+        "cat E:/工具/🎉/说明.txt"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cat /home/slot/别名/🎉/说明.txt"}"#,
+            true
+        ),
+        r#"{"command":"cat E:/工具/🎉/说明.txt"}"#
+    );
+
+    id_map.record_path_mapping("F:", "/home/slot/drives/f");
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("cd /home/slot/drives/f/文档/🔥"),
+        r"cd F:\文档\🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(r#"{"path":"/home/slot/drives/f/文档/🔥"}"#),
+        r#"{"path":"F:\\文档\\🔥"}"#
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cd /home/slot/drives/f/文档/🔥", true),
+        "cd F:/文档/🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/drives/f/文档/🔥"}"#,
+            true
+        ),
+        r#"{"command":"cd F:/文档/🔥"}"#
+    );
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (true, true, true, true)
+    );
+
+    id_map.mark_virtual_path_forward_slash("/home/slot/drives/f");
+    assert_eq!(
+        id_map.cached_virtual_path_tables(),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("cd /home/slot/drives/f/文档/🔥"),
+        "cd F:/文档/🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(r#"{"path":"/home/slot/drives/f/文档/🔥"}"#),
+        r#"{"path":"F:/文档/🔥"}"#
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text_with_style("cd /home/slot/drives/f/文档/🔥", true),
+        "cd F:/文档/🔥"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json_with_style(
+            r#"{"command":"cd /home/slot/drives/f/文档/🔥"}"#,
+            true
+        ),
+        r#"{"command":"cd F:/文档/🔥"}"#
+    );
 }

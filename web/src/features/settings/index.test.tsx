@@ -28,7 +28,6 @@ type Dialog = {
   handleConfirm: () => void
 }
 
-/** 没有浏览器环境：自己保存 useState 的值，重新渲染就是重新画一遍。 */
 const ui = vi.hoisted(() => ({
   tab: '',
   values: [] as unknown[],
@@ -166,7 +165,11 @@ vi.mock('@/lib/api', async (importOriginal) => ({
   api,
 }))
 
-const plan = (n: number) => ({ max_concurrency: n, max_sessions: n })
+const plan = (n: number) => ({
+  max_concurrency: n,
+  max_sessions: n,
+  ws_warm_target: 2,
+})
 const vendor = () => ({
   scheduler: { strategy: 'balanced', queue_max: 50, queue_timeout_ms: 30000 },
   session: { enabled: true, session_ttl_seconds: 86400 },
@@ -187,7 +190,6 @@ const SERVER = {
 }
 
 let client: QueryClient
-/** SettingsPage 和保存流程自己的状态数；换页时其余的随页面重新开始。 */
 const PAGE_STATES = 6
 
 function render(tab = ui.tab): string {
@@ -221,7 +223,6 @@ const bodies = () =>
     .filter(([, init]) => init?.method === 'PUT')
     .map(([url, init]) => [url, JSON.parse(init.body)])
 
-/** 按请求改好整份配置再回，和真实接口一样。 */
 function reply(extra: Record<string, unknown> = {}) {
   api.mockImplementation(async (_url: string, init?: { body?: string }) => {
     const doc = structuredClone(
@@ -310,6 +311,38 @@ describe('SettingsPage', () => {
     }
   })
 
+  it('toggles and saves compatibility.home_path_unify under Anthropic access settings', async () => {
+    const name = '统一家目录路径'
+    client.setQueryData(routingQueryOptions().queryKey, {
+      ...structuredClone(SERVER),
+      compatibility: { home_path_unify: true },
+    })
+    const before = render('anthropic-access')
+    expect(before).toContain(`data-switch="${name}" data-on="true"`)
+    expect(before).toContain('付费 API 直连与官方转发不受影响')
+
+    ui.switches.get(name)!(false)
+    render()
+    const disabled = await press('保存 Anthropic')
+    expect(bodies()).toEqual([
+      ['/api/panel/routing', { compatibility: { home_path_unify: false } }],
+    ])
+    expect(disabled).toContain(`data-switch="${name}" data-on="false"`)
+
+    ui.switches.get(name)!(true)
+    render()
+    const reenabled = await press('保存 Anthropic')
+    expect(bodies()).toEqual([
+      ['/api/panel/routing', { compatibility: { home_path_unify: false } }],
+      ['/api/panel/routing', { compatibility: { home_path_unify: true } }],
+    ])
+    expect(reenabled).toContain(`data-switch="${name}" data-on="true"`)
+
+    for (const tab of ['openai-access', 'google-access']) {
+      expect(render(tab)).not.toContain(name)
+    }
+  })
+
   it('keeps unsaved edits when switching vendors and only guards leaving settings', () => {
     render('openai-scheduler')
     expect(ui.leave?.('/overview')).toBe(false)
@@ -342,7 +375,6 @@ describe('SettingsPage', () => {
     expect(reloaded).toContain('最近保存的设置还没有生效')
     expect(reloaded).toContain('重新检查')
 
-    // Google 宿主没同步是 Google 自己的事，不能写进三家共用的读取结果。
     client.setQueryData(key, structuredClone(SERVER))
     reply({ applied: false, gemini_sync: { ok: false } })
     render('google-scheduler')
@@ -365,7 +397,6 @@ describe('SettingsPage', () => {
     expect(html).toContain('2 个进程中有 1 个已更新。')
     reply({ applied: true, gemini_sync: { ok: true } })
     expect(await press('重新同步')).toContain('Google 已生效')
-    // 重新同步交的是同样的内容。
     expect(bodies()[1]).toEqual(bodies()[0])
   })
 
@@ -393,11 +424,18 @@ describe('SettingsPage', () => {
     expect(render('openai-scheduler')).toMatch(
       /aria-checked="true"[^>]*>标准<\/button>/
     )
+    expect(render()).toContain('每账号 WS 预热数')
+    expect(render()).not.toContain('WebSocket 预热目标')
     button('高并发').run()
     expect(render()).toContain('OpenAI · 改了 2 项')
     reply({
       capacity_defaults: { openai_plus: plan(6) },
-      capacity_stats: { updated: 3, skipped: 1, failed: 0 },
+      capacity_stats: {
+        updated: 3,
+        skipped: 1,
+        failed: 0,
+        ws_warm_status: 'applied',
+      },
     })
     await press('保存 OpenAI')
     expect(bodies()).toEqual([
@@ -413,7 +451,7 @@ describe('SettingsPage', () => {
     ])
     expect(dialog()).toMatchObject({
       title: '同步到现有 3 个 OpenAI 账号？',
-      desc: '跟随默认值的账号已改用新上限，同步只更新账号记录。单独改过的账号保留自己的上限。',
+      desc: '跟随默认值的账号已改用新上限，同步更新账号记录和已注册账号的内核上限。单独改过的账号保留自己的上限。',
       cancelBtnText: '先不同步',
       confirmText: '立即同步',
     })
@@ -449,7 +487,6 @@ describe('SettingsPage', () => {
     const html = render('openai-access')
     expect(html).toContain('没有读到')
     expect(html).not.toContain('data-switch="开放 OpenAI 模型"')
-    // 其他厂牌没有的能力不出现。
     expect(render('google-probe')).not.toContain('没有可用账号时直接报错')
   })
 
@@ -544,7 +581,6 @@ describe('SettingsPage', () => {
       button('观察').run()
       button('配置 Mixed 的外来会话策略').run()
       render()
-      // 全局策略和弹窗共用选项文字，只点击弹窗里的按钮。
       const poolOptions = (ui.clicks as Click[]).slice(
         (ui.clicks as Click[]).findIndex((item) => item.text === '继承全局')
       )
@@ -581,10 +617,8 @@ describe('SettingsPage', () => {
     )
     const lockHint =
       '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
-    // 缺省两项均为剥离且随机替换关闭，签名报错自动修复初始为锁定。
     expect(initial).toContain(lockHint)
 
-    // 开启「随机替换思考签名」后，即使两项均为剥离，签名报错自动修复也会解锁。
     ui.switches.get('随机替换思考签名')?.(true)
     const poolUnlocked = render()
     expect(poolUnlocked).not.toContain(lockHint)
@@ -592,7 +626,6 @@ describe('SettingsPage', () => {
     const relocked = render()
     expect(relocked).toContain(lockHint)
 
-    // 把入站请求与切换槽位都改为「不剥离」，签名报错自动修复解锁。
     const keepButtons = (ui.clicks as Click[]).filter(
       (item) => item.text === '不剥离'
     )
@@ -693,7 +726,6 @@ describe('SettingsPage', () => {
     expect(emptyWarn).toContain('识别并添加')
     expect(emptyWarn).toContain('指纹库为空时不会执行替换')
 
-    // 1. Add a single thinking fingerprint block via textarea + click `识别并添加`.
     const textarea = ui.inputs.find((item) => item.tag === 'textarea')
     expect(textarea?.onChange).toBeDefined()
     textarea!.onChange!({
@@ -716,7 +748,6 @@ describe('SettingsPage', () => {
     expect(afterTextAdd).toContain('已识别并添加 1 条指纹')
     expect(afterTextAdd).not.toContain('指纹库为空时不会执行替换')
 
-    // 2. Import valid JSON file via `<input type="file">`.
     const fileInput = ui.inputs.find(
       (item) => item.tag === 'input' && item.type === 'file'
     )
@@ -744,7 +775,6 @@ describe('SettingsPage', () => {
     expect(afterFileImport).toContain('跳过 1 条重复')
     expect(afterFileImport).toContain('当前 3 / 2048 条')
 
-    // 3. Reject invalid JSON file and oversized (>64 MiB) file without mutating pool.
     const badFile = {
       size: 16,
       text: vi.fn().mockResolvedValue('{bad json'),
@@ -771,7 +801,6 @@ describe('SettingsPage', () => {
     expect(hugeFile.text).not.toHaveBeenCalled()
     expect(renderPool(true)).toContain('64 MiB')
 
-    // 4. Delete single item, export JSON (with deferred revokeObjectURL), then clear all.
     const delFirst = (ui.clicks as Click[]).find(
       (item) => item.label === '删除第 1 条指纹'
     )
@@ -818,7 +847,6 @@ describe('SettingsPage', () => {
     expect(currentSignatures).toEqual([])
     expect(renderPool(true)).toContain('已清空思考指纹库')
 
-    // 5. Large pool (>100 items) paginates initial DOM rows and expands via `显示更多`.
     currentSignatures = Array.from({ length: 135 }, (_, i) => `EpMCCos_P_${i}`)
     ui.values.length = 0
     const paged = renderPool(true)

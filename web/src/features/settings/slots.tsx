@@ -40,6 +40,11 @@ const OutboundReference = lazy(() =>
     default: m.OutboundReference,
   }))
 )
+const ClientReleasesReference = lazy(() =>
+  import('./client-releases-reference').then((m) => ({
+    default: m.ClientReleasesReference,
+  }))
+)
 const TelemetryInstances = lazy(() =>
   import('./telemetry-instances').then((m) => ({
     default: m.TelemetryInstances,
@@ -89,6 +94,8 @@ function SlotContent({ row, disabled }: { row: SlotRow; disabled: boolean }) {
       return <QuotaAccounts />
     case 'outbound-profile':
       return <OutboundReference />
+    case 'client-releases':
+      return <ClientReleasesReference />
     case 'telemetry-instances':
       return <TelemetryInstances />
     case 'forward-accounts':
@@ -112,7 +119,6 @@ export function SlotLoading() {
   )
 }
 
-/** 值就是一份名单的几种，按钮旁直接说有多少。 */
 const LISTS: Partial<Record<SlotRow['slot'], { edit: string; unit: string }>> =
   {
     'redaction-rules': { edit: '编辑', unit: '条' },
@@ -147,7 +153,6 @@ export function SettingSlot({
 
   const value = store.value(row.path)
   const count = Array.isArray(value) ? value.length : 0
-  // 「探测全部模型」打开时，名单不起作用。
   const everything =
     row.slot === 'probe-models' &&
     store.value(row.path.replace(/models$/, 'all_models')) === true

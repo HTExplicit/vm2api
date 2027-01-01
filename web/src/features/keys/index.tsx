@@ -83,22 +83,19 @@ import { ICON, KeyPlatformIcon, RowIcon } from './key-icons'
 import type { KeyDraft } from './key-payload'
 import { KeyRevealDialog, type RevealedKey } from './key-reveal-dialog'
 import { KEY_PLATFORM_LABELS, keyScopeView } from './key-scope'
+import { QuotaReminder } from './quota-reconciliation'
 
-// 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载。
 const KeyStatsDialog = lazy(() =>
   import('./key-stats-dialog').then((m) => ({ default: m.KeyStatsDialog }))
 )
 
-// 编辑窗口只在点开时加载。
 const KeyLimitsDialog = lazy(() =>
   import('./key-limits-dialog').then((m) => ({ default: m.KeyLimitsDialog }))
 )
 
 type Editor = {
-  /** 每次打开换一个，让窗口重新挂载，不留上次的草稿。 */
   seq: number
   open: boolean
-  /** 打开时的快照；null = 创建。 */
   item: ApiKeyItem | null
   image: boolean
   name: string
@@ -131,7 +128,6 @@ async function payload(
   return JSON.stringify(keyPayload(draft, { isAdmin, initial }))
 }
 
-/** 一把密钥能做的操作。表格行和手机面板用的是同一份。 */
 export type KeyActions = {
   busy: boolean
   copying: boolean
@@ -151,7 +147,6 @@ export type KeysView = {
   error: Error | null
   onRetry: () => void
   isAdmin: boolean
-  /** 还没筛选时有几把。 */
   total: number
   shown: ApiKeyItem[]
   search: string
@@ -162,7 +157,6 @@ export type KeysView = {
   actionsFor: (item: ApiKeyItem) => KeyActions
 }
 
-/** `view` 换掉整页的排版，数据、操作和弹窗不变。 */
 export function KeysPage({
   view: View,
 }: { view?: ComponentType<KeysView> } = {}) {
@@ -175,7 +169,6 @@ export function KeysPage({
   const [filter, setFilter] = useState<ScopeFilter>('any')
   const [disableId, setDisableId] = useState('')
   const [statsId, setStatsId] = useState('')
-  // 首次打开后保持挂载，关闭动画照常播放。
   const [statsOpened, setStatsOpened] = useState(false)
   if (statsId && !statsOpened) setStatsOpened(true)
   const [rotateId, setRotateId] = useState('')
@@ -212,10 +205,9 @@ export function KeysPage({
       else next.delete(id)
       return next
     })
-  // 密钥列表本身不展示单台 VM 名称，仅在打开密钥统计弹窗时按需拉取 VM 列表（§4.6 ⑤）。
   const vms = useQuery({
     ...vmsListQueryOptions(),
-    enabled: !!statsId,
+    enabled: !!statsId || !!editor?.open,
   })
   const vmItems = vms.data?.items || []
   const keys = q.data?.keys || []
@@ -383,7 +375,7 @@ export function KeysPage({
         toast.warning('浏览器拦截了自动复制，请在弹层中点「复制」或手动选中')
       }
     } catch {
-      /* onError 已 toast */
+      // ignore
     } finally {
       setRowFlag(setBusyIds, k.id, false)
       if (copy) setRowFlag(setCopyIds, k.id, false)
@@ -473,6 +465,10 @@ export function KeysPage({
             defaultConcurrency={q.data?.default_key_concurrency}
             pending={create.isPending || edit.isPending}
             saveError={editor.item ? edit.error : create.error}
+            vms={vmItems}
+            vmsReady={!vms.isPending && !vms.isError}
+            vmsError={vms.isError}
+            onRetryVms={() => void vms.refetch()}
             onSubmit={(draft) =>
               editor.item
                 ? edit.mutate({ item: editor.item, draft })
@@ -529,6 +525,7 @@ export function KeysPage({
           }
         >
           <KeyStatsDialog
+            isAdmin={isAdmin}
             item={keys.find((k) => k.id === statsId) || null}
             vms={vmItems}
             vmsLoading={Boolean(statsId) && vms.isPending && !vms.data}
@@ -634,6 +631,7 @@ export function KeysPage({
       description={KEYS_DESCRIPTION}
       extra={
         <>
+          {isAdmin && <QuotaReminder onDemand />}
           {isAdmin ? (
             <Button
               variant='outline'
@@ -774,7 +772,6 @@ export function KeyResults({
   )
 }
 
-/** 两端都以剩余量画条，避免额度用完反而显示满格。 */
 export function KeyQuota({ item }: { item: ApiKeyItem }) {
   const used = keyQuotaPct(item)
   if (used == null)

@@ -9,10 +9,6 @@ use crate::models::{RequestAttemptRow, RequestDebugRow, UsageLogRow};
 use std::collections::HashSet;
 use tokio_postgres::types::ToSql;
 
-// ============================================================================
-// PostgreSQL 18 UNNEST batch writer with SAVEPOINT debug isolation & poison-row fallback
-// ============================================================================
-
 pub(crate) async fn exec_usage_unnest_pg(
     client: &impl deadpool_postgres::GenericClient,
     rows: &[UsageLogRow],
@@ -577,8 +573,7 @@ pub(super) async fn flush_batch_pg(
     let mut committed_row_ids: Vec<String> = Vec::new();
     let mut committed_row_seen: HashSet<String> = HashSet::new();
 
-    // Fast recycling does not reset transactions. Drop queues ROLLBACK before any
-    // subsequent borrower can issue a query, including on cancellation or early return.
+    // Fast recycle does not reset txs; `Transaction::drop` queues ROLLBACK on cancel/early return.
     let client = match connection.transaction().await {
         Ok(tx) => tx,
         Err(err) => {
@@ -586,28 +581,19 @@ pub(super) async fn flush_batch_pg(
             return PgBatchFlushOutcome::uncommitted(1);
         }
     };
-    if !synchronous_commit {
-        if let Err(err) = client
-            .batch_execute("SET LOCAL synchronous_commit = off")
-            .await
-        {
-            tracing::warn!(error = %err, "pg log sink SET LOCAL failed");
-            return PgBatchFlushOutcome::uncommitted(1);
-        }
-    } else if let Err(err) = client
-        .batch_execute("SET LOCAL synchronous_commit = on")
-        .await
-    {
-        tracing::warn!(error = %err, "pg log sink SET LOCAL failed");
+    // Set `synchronous_commit` before SAVEPOINT so poison-row rollback preserves it.
+    let setup = match (synchronous_commit, usage_rows.is_empty()) {
+        (false, false) => "SET LOCAL synchronous_commit = off; SAVEPOINT sp_usage",
+        (true, false) => "SET LOCAL synchronous_commit = on; SAVEPOINT sp_usage",
+        (false, true) => "SET LOCAL synchronous_commit = off",
+        (true, true) => "SET LOCAL synchronous_commit = on",
+    };
+    if let Err(err) = client.batch_execute(setup).await {
+        tracing::warn!(error = %err, "pg log sink transaction setup failed");
         return PgBatchFlushOutcome::uncommitted(1);
     }
 
-    // 1. usage_logs inside SAVEPOINT so poison-row fallback preserves remaining tables.
     if !usage_rows.is_empty() {
-        if let Err(err) = client.batch_execute("SAVEPOINT sp_usage").await {
-            tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_usage failed");
-            return PgBatchFlushOutcome::uncommitted(errors + 1);
-        }
         match exec_usage_unnest_pg(&client, usage_rows).await.map(|_| ()) {
             Ok(()) => {
                 if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_usage").await {
@@ -683,7 +669,6 @@ pub(super) async fn flush_batch_pg(
         }
     }
 
-    // 2. request_attempts inside SAVEPOINT.
     if !attempt_rows.is_empty() {
         if let Err(err) = client.batch_execute("SAVEPOINT sp_attempts").await {
             tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_attempts failed");
@@ -755,7 +740,7 @@ pub(super) async fn flush_batch_pg(
         }
     }
 
-    // 3. request_log_debug strictly isolated inside SAVEPOINT so debug errors never abort usage/attempts.
+    // Isolate `request_log_debug` in SAVEPOINT so debug errors never abort usage/attempts.
     if !debug_rows.is_empty() {
         let plain_debug: Vec<RequestDebugRow> = debug_rows.iter().map(|d| d.row.clone()).collect();
         if let Err(err) = client.batch_execute("SAVEPOINT sp_debug").await {
@@ -830,7 +815,6 @@ pub(super) async fn flush_batch_pg(
         }
     }
 
-    // 4. Gemini tool-continuation merges isolated inside per-item SAVEPOINTs.
     for merge in merge_items {
         if client
             .batch_execute("SAVEPOINT sp_merge_row")

@@ -1,17 +1,3 @@
-//! Wave 4.2 remaining `inference` routes in native Rust:
-//! - `POST /v1/completions` (and `/completions`): legacy OpenAI text completions bridged cleanly
-//!   through the unified Rust dataplane (`handle_unified_http`) with 1:1 `text_completion` JSON
-//!   and SSE rendering (`src/lib/protocol/convert.mjs:470, 1534-1579`).
-//! - `POST /v1/gemini/sessions/:sessionId`: strict `parseGeminiSessionInbound` validation +
-//!   sticky session binding + unified Gemini dataplane execution + 1:1 `gemini-session` JSON
-//!   response (`src/lib/gemini/routes.mjs:8565-10012`, `gemini-convert.mjs:3881-3927, 6344-6360`).
-//!
-//! - `POST /v1/audio/transcriptions`: OpenAI multipart transcription served by a Gemini model
-//!   through the same unified dataplane.
-//!
-//! (`POST /v1/models/{model}:generateContent`, `POST /v1/models/{model}:streamGenerateContent`,
-//! and `GET /v1/gemini/sessions` are handled directly by `proxy.rs` + `p2_routes.rs`.)
-
 use super::codex_media::{MediaCall, MediaOperation};
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
@@ -63,8 +49,6 @@ fn now_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Parse `/v1/gemini/sessions/:sessionId` matching Node regex
-/// `^/v1/gemini/sessions/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$`.
 pub fn parse_gemini_session_path(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/v1/gemini/sessions/")?;
     if rest.is_empty() || rest.len() > 128 || rest.contains('/') {
@@ -92,12 +76,6 @@ fn is_valid_gemini_model_name(model: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
 }
 
-// ============================================================================
-// 1. Legacy OpenAI `POST /v1/completions` (and `/completions`)
-// ============================================================================
-
-/// Convert legacy OpenAI `/v1/completions` body into a canonical `/v1/chat/completions` body
-/// (`src/lib/protocol/convert.mjs:470-485` + `src/lib/protocol/codex-convert.mjs:322-335`).
 fn completions_body_to_chat_body(raw: &Map<String, Value>) -> Value {
     let prompt_text = match raw.get("prompt") {
         None | Some(Value::Null) => String::new(),
@@ -312,7 +290,6 @@ fn spawn_completions_sse_bridge(resp_body: Body, cmpl_id: String, fallback_model
     Body::from_stream(out_stream)
 }
 
-/// Native Rust handler for `POST /v1/completions` (and alias `/completions`).
 pub async fn handle_openai_completions_http(
     state: &GatewayHttpState,
     req: Request,
@@ -414,8 +391,6 @@ pub async fn handle_openai_completions_http(
     let chat_body = completions_body_to_chat_body(obj);
     let chat_bytes = serde_json::to_vec(&chat_body).unwrap_or_default();
 
-    // Keep the authenticated request path so protocol policy can distinguish
-    // legacy Completions while the wire parser consumes the converted Chat body.
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
         header::CONTENT_TYPE,
@@ -474,10 +449,6 @@ pub async fn handle_openai_completions_http(
     );
     Response::from_parts(resp_parts, Body::from(body_bytes))
 }
-
-// ============================================================================
-// 2. Gemini Sessions `POST /v1/gemini/sessions/:sessionId`
-// ============================================================================
 
 fn gemini_session_error(status: StatusCode, code: &str, message: &str) -> Response {
     let mut resp = (
@@ -592,8 +563,6 @@ fn gemini_json_to_session_response(raw: &Value, session_id: &str, requested_mode
     Value::Object(out)
 }
 
-/// Native Rust handler for `POST /v1/gemini/sessions/:sessionId`
-/// (`src/lib/gemini/routes.mjs:8565-10012`).
 pub async fn handle_gemini_session_post(
     state: &GatewayHttpState,
     session_id: &str,
@@ -613,7 +582,6 @@ pub async fn handle_gemini_session_post(
 
     let (mut parts, body) = req.into_parts();
 
-    // 1. Authenticate & enforce Gemini / all-access key check (`routes.mjs:8469-8496`)
     let api_key = match authenticate_and_peek_quota(
         dp,
         state.rate_limiter.as_ref(),
@@ -654,7 +622,6 @@ pub async fn handle_gemini_session_post(
         }
     }
 
-    // 2. Bounded body read (256 KiB, `routes.mjs:8604`) + strict `parseGeminiSessionInbound`
     let raw_bytes = match axum::body::to_bytes(body, MAX_GEMINI_SESSION_BODY_BYTES).await {
         Ok(b) => b,
         Err(_) => {
@@ -742,7 +709,6 @@ pub async fn handle_gemini_session_post(
         }
     };
 
-    // 3. Build canonical non-streaming Gemini `generateContent` request with sticky `x-session-id`
     let encoded_model: String = url::form_urlencoded::byte_serialize(model.as_bytes()).collect();
     let target_path = format!("/v1beta/models/{encoded_model}:generateContent");
     if let Ok(parsed_uri) = target_path.parse::<Uri>() {
@@ -812,16 +778,9 @@ pub async fn handle_gemini_session_post(
     Response::from_parts(resp_parts, Body::from(out_bytes))
 }
 
-// ============================================================================
-// 3. OpenAI `POST /v1/audio/transcriptions` (and `/audio/transcriptions`)
-// ============================================================================
-
-/// OpenAI's own upload ceiling for transcription files.
 pub const MAX_TRANSCRIPTION_FILE_BYTES: usize = 25 * 1024 * 1024;
-/// Gemini model that serves the OpenAI transcription aliases (`whisper-1`, `gpt-4o-*-transcribe`).
-pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gemini-3.8-flash";
+pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gemini-3-flash";
 const DEFAULT_TRANSCRIPTION_INSTRUCTION: &str = "Generate a transcript of the speech.";
-/// Room left in the inbound body limit for the JSON envelope around the base64 audio.
 const TRANSCRIPTION_ENVELOPE_RESERVE_BYTES: usize = 64 * 1024;
 const MAX_TRANSCRIPTION_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_TRANSCRIPTION_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -829,7 +788,6 @@ const TRANSCRIPTION_FILE_EXTENSIONS: &[&str] = &[
     "flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "oga", "opus", "wav", "webm", "aac",
     "aiff", "aif",
 ];
-/// Short replies containing one of these mean the model never read the audio attachment.
 const TRANSCRIPTION_REFUSAL_PHRASES: &[&str] = &[
     "please provide me with the audio",
     "please provide the audio",
@@ -874,8 +832,6 @@ pub(crate) struct TranscriptionForm {
     pub temperature: Option<f64>,
 }
 
-/// Identifies the audio container from its leading bytes and returns the Gemini MIME type.
-/// The magic number alone decides the type, so a renamed non-audio upload is refused.
 pub(crate) fn sniff_audio_container(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return Some("audio/wav");
@@ -902,7 +858,7 @@ pub(crate) fn sniff_audio_container(bytes: &[u8]) -> Option<&'static str> {
         return Some("audio/aac");
     }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0 {
-        // 12-bit sync + layer `00` is an AAC ADTS frame; any other layer is an MPEG audio frame.
+        // 12-bit sync + layer `00` is an AAC ADTS frame; any other layer is MPEG audio.
         return Some(if bytes[1] & 0xF6 == 0xF0 {
             "audio/aac"
         } else {
@@ -912,7 +868,6 @@ pub(crate) fn sniff_audio_container(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Exact playback length for containers that state it in their header (WAV, FLAC).
 pub(crate) fn audio_duration_secs(bytes: &[u8]) -> Option<f64> {
     let rd_u32_le = |at: usize| -> Option<u32> {
         bytes
@@ -947,7 +902,6 @@ pub(crate) fn audio_duration_secs(bytes: &[u8]) -> Option<f64> {
     None
 }
 
-/// Maps the requested model onto the Gemini model that performs the transcription.
 pub(crate) fn resolve_transcription_model(raw: &str) -> Result<String, String> {
     let model = raw.trim();
     let lower = model.to_ascii_lowercase();
@@ -970,7 +924,6 @@ pub(crate) fn resolve_transcription_model(raw: &str) -> Result<String, String> {
     ))
 }
 
-/// Largest audio file whose base64 Gemini request still fits the inbound body limit.
 pub(crate) fn transcription_max_file_bytes(inbound_body_limit: usize) -> usize {
     let b64_budget = inbound_body_limit.saturating_sub(TRANSCRIPTION_ENVELOPE_RESERVE_BYTES);
     MAX_TRANSCRIPTION_FILE_BYTES.min(b64_budget / 4 * 3)
@@ -1143,7 +1096,6 @@ fn build_transcription_gemini_body(form: &TranscriptionForm, mime: &str) -> Valu
     body
 }
 
-/// Joins the non-thought text parts of a Gemini response and rejects empty or refusal replies.
 pub(crate) fn extract_transcription_text(gem: &Value) -> Result<String, (&'static str, String)> {
     let text: String = gem
         .pointer("/candidates/0/content/parts")
@@ -1195,7 +1147,6 @@ fn transcription_usage(gem: &Value) -> Option<Value> {
 }
 
 fn format_cue_timestamp(secs: Option<f64>, sep: char) -> String {
-    // Without a known length the single cue spans the whole file.
     let ms = secs.map_or(359_999_999u64, |s| (s.max(0.0) * 1000.0).round() as u64);
     format!(
         "{:02}:{:02}:{:02}{sep}{:03}",
@@ -1206,8 +1157,6 @@ fn format_cue_timestamp(secs: Option<f64>, sep: char) -> String {
     )
 }
 
-/// Renders the OpenAI transcription body. Gemini returns no timing, so `verbose_json`, `srt`
-/// and `vtt` carry one segment from 0 to the container's stated length (or open-ended).
 pub(crate) fn render_transcription(
     form: &TranscriptionForm,
     text: &str,
@@ -1272,7 +1221,6 @@ pub(crate) fn render_transcription(
     }
 }
 
-/// Converts a Gemini-shaped error from the unified dataplane into the OpenAI error shape.
 async fn gemini_error_to_openai(resp: Response) -> Response {
     let status = resp.status().as_u16();
     let (parts, body) = resp.into_parts();
@@ -1300,8 +1248,6 @@ async fn gemini_error_to_openai(resp: Response) -> Response {
     out
 }
 
-/// `POST /v1/audio/transcriptions`: OpenAI multipart upload transcribed by a Gemini model through
-/// the unified dataplane (auth, key scope, quota, lease, failover and billing included).
 pub async fn handle_audio_transcriptions(
     state: &GatewayHttpState,
     req: Request,
@@ -1325,7 +1271,6 @@ async fn handle_audio_transcriptions_inner(
         );
     };
 
-    // Reject unauthenticated callers before buffering and base64-encoding the upload.
     let api_key = match authenticate_and_peek_quota(
         dp,
         state.rate_limiter.as_ref(),
@@ -1389,7 +1334,6 @@ async fn handle_audio_transcriptions_inner(
         Ok(m) => m,
         Err(msg) => return transcription_error(400, "model_not_supported", msg),
     };
-    // Key scope is checked against the Gemini model that actually runs and is billed.
     if !api_key.allows_model(&gemini_model) {
         return transcription_error(
             403,
@@ -1411,8 +1355,7 @@ async fn handle_audio_transcriptions_inner(
     );
     let encoded_model: String =
         url::form_urlencoded::byte_serialize(gemini_model.as_bytes()).collect();
-    // The URI stays `/v1/audio/transcriptions` so usage logs record the real route; the endpoint
-    // kind carries the Gemini model path.
+    // Keep URI as /v1/audio/transcriptions for usage logs while endpoint_kind carries the Gemini model path.
     let upstream_resp = handle_unified_http(
         state,
         InboundEndpointKind::Gemini {
@@ -1449,10 +1392,6 @@ async fn handle_audio_transcriptions_inner(
     }
     Response::from_parts(resp_parts, Body::from(out))
 }
-
-// ============================================================================
-// Codex Kernel ABI 2 `/v1/files` & `/v1/realtime/*` Native Bridges
-// ============================================================================
 
 const MAX_CODEX_FILE_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 const MAX_CODEX_FILES_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -1810,8 +1749,6 @@ fn parse_codex_file_upload_payload(
     ))
 }
 
-/// `/v1/files` also carries audio and documents, so the video switch only covers uploads that say
-/// they are video. The kernel goes by the name, hence an audio type is all that overrules it.
 fn is_video_upload(payload: &CodexFileUploadPayload) -> bool {
     let (mime, name) = match payload {
         CodexFileUploadPayload::Raw {
@@ -1890,16 +1827,13 @@ fn forward_codex_json_or_raw_response(
     resp
 }
 
-/// `POST /v1/files` (and `/files`): Codex 3-stage file upload over `kin-codex-kernel` UDS with
-/// pre-body auth/scope/quota enforcement and bounded `file_id -> (api_key_id, node_key)` ownership
-/// registration for same-tenant same-account pinning.
 pub async fn handle_codex_files_upload(
     state: &GatewayHttpState,
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
     let req_id = resolve_request_id(req.headers());
-    // Box the Codex operations inside their wrappers so the shared router only polls small futures.
+    // Box Codex futures so the shared router only polls small frames.
     let upload = handle_codex_files_upload_inner(state, req_id.clone(), req, inflight);
     let resp = Box::pin(upload).await;
     stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
@@ -1942,8 +1876,6 @@ async fn handle_codex_files_upload_inner(
     let deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
 
-    // Security gate: authenticate, verify quota & RPM, verify key scope, and acquire concurrency
-    // BEFORE reading/buffering the uploaded file body.
     let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
         &state.handover,
@@ -2127,7 +2059,6 @@ async fn upload_codex_file(
                     ));
                     acq
                 }
-                // Prefer the reason the earlier slots were refused over "no more accounts".
                 Err(sched_err) => {
                     return unsupported.unwrap_or_else(|| {
                         crate::p2_routes::schedule_error_to_response(sched_err)
@@ -2157,7 +2088,6 @@ async fn upload_codex_file(
             payload: payload.clone(),
         };
 
-        // Blob uploads can take longer than standard chat first-byte timeouts; allow at least 5m.
         let upload_timeout = fb_timeout.max(Duration::from_secs(300));
         let dispatch_res = dp
             .failover
@@ -2296,7 +2226,6 @@ async fn upload_codex_file(
                 );
             }
             Err(err @ CodexKernelFeatureError::UnsupportedCapability { .. }) => {
-                // Says nothing about the account; another slot may run the shared kernel.
                 if let Some(guard) = active_lease.take() {
                     guard.release_aborted(Some("files_unsupported".into()));
                 }
@@ -2348,9 +2277,6 @@ async fn upload_codex_file(
     })
 }
 
-/// `POST /v1/realtime/calls` (and `/realtime/calls`): forwards SDP offer (`application/json`,
-/// `application/sdp`, `text/plain`, or `multipart/form-data`) + query params to `kin-codex-kernel`, returning
-/// `Location` / `x-kin-realtime-call-id` and registering `call_id` ownership for tenant isolation.
 pub async fn handle_codex_realtime_create(
     state: &GatewayHttpState,
     req: Request,
@@ -2861,10 +2787,6 @@ fn parse_realtime_query_param(query: Option<&str>, key: &str) -> Option<String> 
     None
 }
 
-/// `WS /v1/realtime?call_id=...` & `WS /v1/realtime/calls/{call_id}` (and aliases):
-/// authenticates caller, enforces `call_id -> api_key_id` tenant ownership, routes to the bound
-/// Codex kernel instance/account/generation, upgrades to WebSocket over UDS, and relays frames
-/// bidirectionally until close.
 pub(crate) async fn handle_codex_realtime_sideband_ws(
     state: &GatewayHttpState,
     path_kind: RealtimeSidebandPath,
@@ -2939,7 +2861,6 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
         );
     }
 
-    // Security gate: authenticate + verify quota & key scope BEFORE touching any call binding.
     let api_key = match authenticate_call_control(
         dp,
         state.rate_limiter.as_ref(),
@@ -2965,7 +2886,6 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
         resolve_request_id(req.headers()),
         live_control("live.sideband"),
         (started_at, started_at + fb_timeout),
-        // The relay outlives this request and keeps the request's own guards.
         (None, state.handover.track_request()),
     );
     let sideband = RealtimeSideband {
@@ -2982,7 +2902,6 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
     .await
 }
 
-/// Row of the requests that steer an open call, which are never charged.
 fn live_control(name: &str) -> MediaOperation {
     MediaOperation {
         protocol: "openai.realtime",
@@ -3012,7 +2931,6 @@ async fn open_codex_realtime_sideband(
         ws_key,
         first_byte,
     } = sideband;
-    // Security Premise 2: enforce strict tenant isolation on `call_id`.
     let binding = match dp
         .failover
         .codex_realtime_registry()
@@ -3060,7 +2978,6 @@ async fn open_codex_realtime_sideband(
         CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, call.api_key.id.as_str())
     {
         scope.headers(&mut call_headers);
-        // Joining an existing call names it by the ID the upstream issued.
         if header_trimmed(req.headers(), "x-session-id") == Some(call_id.as_str())
             && let Ok(value) = HeaderValue::from_str(&call_id)
         {
@@ -3143,9 +3060,6 @@ async fn open_codex_realtime_sideband(
     }
 }
 
-/// `POST /v1/realtime/calls/{call_id}/hangup` (and alias): authenticates caller, enforces
-/// `call_id -> api_key_id` tenant isolation, forwards hangup to the bound Codex kernel account,
-/// and immediately clears registration on 2xx/404/410.
 pub async fn handle_codex_realtime_hangup(
     state: &GatewayHttpState,
     call_id: String,
@@ -3183,7 +3097,6 @@ async fn handle_codex_realtime_hangup_inner(
         );
     }
 
-    // Security gate: authenticate & verify ownership BEFORE reading body or calling kernel.
     let api_key = match authenticate_call_control(
         dp,
         state.rate_limiter.as_ref(),
@@ -3321,7 +3234,6 @@ mod tests {
     use super::*;
 
     fn wav(data_len: usize) -> Vec<u8> {
-        // 16 kHz mono 16-bit PCM: byte rate 32000.
         let mut v = Vec::new();
         v.extend_from_slice(b"RIFF");
         v.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
@@ -3386,7 +3298,6 @@ mod tests {
             sniff_audio_container(b"FORM\x00\x00\x00\x10AIFFCOMM"),
             Some("audio/aiff")
         );
-        // One rejection per rule: JSON text, RIFF that is not WAVE, a lone 0xFF, PNG.
         assert_eq!(sniff_audio_container(br#"{"api_key":"sk-secret"}"#), None);
         assert_eq!(sniff_audio_container(b"RIFF\x24\x00\x00\x00WEBPVP8 "), None);
         assert_eq!(sniff_audio_container(&[0xFF, 0x00]), None);
@@ -3465,8 +3376,6 @@ mod tests {
                 .contains("multipart/form-data")
         );
 
-        // The file cap keeps the base64 Gemini request inside the inbound body limit: the
-        // default 32 MiB limit leaves ~24 MiB of audio, 34 MiB and above allow the full 25 MiB.
         for limit_mib in [8usize, 32, 33, 34, 128] {
             let limit = limit_mib * 1024 * 1024;
             let cap = transcription_max_file_bytes(limit);
@@ -3485,16 +3394,28 @@ mod tests {
 
     #[test]
     fn transcription_model_routing_maps_openai_aliases_to_gemini_flash() {
-        for alias in ["whisper-1", "gpt-4o-transcribe", "GPT-4o-mini-transcribe"] {
-            assert_eq!(
-                resolve_transcription_model(alias).unwrap(),
-                DEFAULT_TRANSCRIPTION_MODEL
+        let seed = vm2_catalog::gemini::seed("2026-01-01T00:00:00Z");
+        let active_models = vm2_catalog::gemini::catalog_ids(&seed, true);
+        for alias in [
+            "whisper-1",
+            "gpt-4o-transcribe",
+            "gpt-4o-mini-transcribe",
+            "GPT-4o-mini-transcribe",
+        ] {
+            let resolved = resolve_transcription_model(alias).unwrap();
+            assert_eq!(resolved, DEFAULT_TRANSCRIPTION_MODEL);
+            assert!(
+                active_models.contains(&resolved),
+                "transcription alias '{alias}' mapped to inactive/deprecated model '{resolved}'"
+            );
+            assert!(
+                vm2_catalog::gemini::is_default_supported(&resolved),
+                "transcription alias '{alias}' mapped to unsupported model '{resolved}'"
             );
         }
-        assert_eq!(
-            resolve_transcription_model("gemini-3.1-pro").unwrap(),
-            "gemini-3.1-pro"
-        );
+        for explicit in ["gemini-3-flash", "gemini-2.5-pro", "gemini-3.1-pro"] {
+            assert_eq!(resolve_transcription_model(explicit).unwrap(), explicit);
+        }
         for bad in [
             "gpt-5.4",
             "gemini-3.8-flash-image",
@@ -3528,7 +3449,6 @@ mod tests {
             extract_transcription_text(&refusal).unwrap_err().0,
             "transcription_refused"
         );
-        // A long transcript that merely quotes the phrase is real speech, not a refusal.
         let long = format!("{} please provide the audio", "word ".repeat(80));
         let quoted = json!({"candidates":[{"content":{"parts":[{"text": long}]}}]});
         assert!(extract_transcription_text(&quoted).is_ok());

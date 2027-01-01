@@ -7,7 +7,6 @@ type Authorization = {
     'unverified' | 'authorizing' | 'authorized' | 'reauth_required' | 'disabled'
   auth_method: 'oauth' | 'api_key'
   oauth_imported?: boolean
-  /** Post-login onboarding; absent on environments authorized before it existed. */
   onboarding?: { status: 'pending' | 'running' | 'completed' | 'failed' } | null
 }
 
@@ -57,10 +56,6 @@ export function isGeminiAuxTabModel(model?: string | null): boolean {
   return /^tab_/i.test(String(model || '').trim())
 }
 
-/**
- * Business / Workspace Team plans (e.g. `ws-gemini-teams-premium-tier`) do not expose
- * proactive quota buckets; availability is determined reactively from actual upstream responses.
- */
 export function isGeminiQuotaUnprobeable(
   environment?: {
     auth_method?: 'oauth' | 'api_key'
@@ -288,6 +283,9 @@ const OAUTH_RUNTIME_LABELS: Readonly<Record<string, string>> = {
   gemini_ipv4_forwarding_unavailable: '宿主 IPv4 转发未就绪',
   gemini_sandbox_apparmor_restricted: '宿主 AppArmor 限制了 Gemini 沙箱',
   gemini_sandbox_unavailable: '宿主非特权沙箱（bwrap）不可用',
+  gemini_crag_host_dir_permission_denied:
+    '宿主沙箱无权访问 CRAGGemini 公共授权目录',
+  gemini_crag_host_dir_missing: '宿主 CRAGGemini 公共授权目录缺失或无效',
 }
 
 export function geminiHostBlocker(
@@ -409,6 +407,9 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_host_invalid_socket: 'Gemini 控制 socket 路径无效',
   gemini_sandbox_apparmor_restricted: '宿主 AppArmor 限制了 Gemini 沙箱',
   gemini_sandbox_unavailable: '宿主非特权沙箱不可用',
+  gemini_crag_host_dir_permission_denied:
+    '宿主沙箱无权访问 CRAGGemini 公共授权目录',
+  gemini_crag_host_dir_missing: '宿主 CRAGGemini 公共授权目录缺失',
   gemini_host_resource_exhausted: '宿主机文件描述符耗尽（EMFILE/ENFILE）',
   license_required: '未绑定 CRAGGemini 订阅授权名额',
   license_expired: 'CRAGGemini 订阅许可已过期',
@@ -418,9 +419,6 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   license_payload_key_mismatch: 'CRAGGemini 许可与当前载荷版本不匹配',
   license_unconfigured: 'CRAGGemini 订阅未配置',
   gemini_subscription_sync_pending: 'CRAGGemini 宿主订阅同步中',
-  // Rust 健康状态管理原样写进 account_health.reason / runtime_fault 的代码：
-  // reauth_required、model_test_pending、transport_error 由 credential-health 写入；
-  // 大写代码是模型测试失败时的 upstream_reason（gateway quota_headers 提取）。
   QUOTA_EXHAUSTED: '模型额度已用完',
   RESOURCE_EXHAUSTED: '模型额度已用完',
   MODEL_CAPACITY_EXHAUSTED: 'Google 模型容量不足（503）',
@@ -837,10 +835,6 @@ function isFutureOrOpenReset(
   return !Number.isFinite(ms) || ms > now
 }
 
-/**
- * Single source of truth for per-model availability & tightest quota reading across
- * VM list cells and Gemini environment detail drawers.
- */
 export function geminiModelAvailability(
   environment: {
     models?: readonly string[]
@@ -1060,6 +1054,10 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
     '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 › Google › 宿主」执行「修复安装」或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '处理方式：宿主机非特权沙箱（bwrap）不可用，请前往「设置 › Google › 宿主」诊断宿主并检查 bubblewrap 与服务日志。',
+  gemini_crag_host_dir_permission_denied:
+    '处理方式：宿主机沙箱降权用户无法访问 CRAGGemini 公共授权目录（常见于 data 上级目录为 0700 且未建立受控只读挂载），请保持 data/private 为 0700，同步新版 Gemini 宿主脚本或前往「设置 › Google › 宿主」诊断修复。',
+  gemini_crag_host_dir_missing:
+    '处理方式：宿主机 CRAGGemini 公共授权目录缺失或不是有效目录，请前往「设置 › Google › 宿主」检查宿主配置与订阅存储目录。',
   gemini_host_resource_exhausted:
     '处理方式：宿主机文件描述符耗尽（EMFILE/ENFILE），请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。',
   license_required:
@@ -1547,7 +1545,6 @@ export function geminiAccountStatus(
   const availability: PoolAvailabilityState =
     environment.availability_state ?? 'unavailable'
   const restricted = environment.restricted === true
-  // 只翻译显示用的原因，判断仍读原始代码；查不到中文就显示原始代码。
   const reasonLabel = (code?: string | null) =>
     code && Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, code)
       ? INFERENCE_ERROR_LABELS[code]

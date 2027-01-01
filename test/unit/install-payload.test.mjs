@@ -65,7 +65,6 @@ test('installation payload verifies and stages without cc-node', (t) => {
 
   const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'install-payload-'))
   t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
-  // Exercise the real checker and stager without depending on proprietary binaries.
   manifest.files = manifest.files.filter((f) => !f.asset.startsWith('crag-v2-'))
   for (const file of manifest.files) {
     const bytes = Buffer.from(file.asset)
@@ -268,7 +267,6 @@ test('install.sh syncs crag-debian13 OS assets on amd64 via the running containe
   t.after(() => server.close())
   const baseUrl = `http://127.0.0.1:${server.address().port}`
 
-  // Shim id, uname, and docker (simulating running control-plane container mapped to `dest`).
   fs.writeFileSync(path.join(bin, 'id'), '#!/bin/sh\necho 0\n', { mode: 0o755 })
   fs.writeFileSync(
     path.join(bin, 'uname'),
@@ -323,7 +321,6 @@ test('install.sh syncs crag-debian13 OS assets on amd64 via the running containe
     return { status: 0, ...res }
   }
 
-  // 1. Fresh install / missing share/os/crag-debian13 -> downloads and verifies all 5 OS + custom-kernel files.
   const first = await runSync()
   assert.equal(first.status, 0, first.stderr)
   assert.equal(httpHits, 5)
@@ -331,13 +328,10 @@ test('install.sh syncs crag-debian13 OS assets on amd64 via the running containe
     assert.deepEqual(fs.readFileSync(path.join(dest, 'share/os/crag-debian13', name)), expected)
   }
 
-  // 2. Second run with unchanged manifest hits --check fast path (0 HTTP downloads).
   const second = await runSync()
   assert.equal(second.status, 0, second.stderr)
   assert.equal(httpHits, 5)
 
-  // 3. Upgrade changes pinned vmlinuz -> re-fetches the changed file only.
-  // The stopped-container path runs the image's kin-gateway (test/deploy/test_install_schedule.py).
   assetPayloads.vmlinuz = Buffer.from('vmlinuz-v2-upgraded-fixture')
   writeManifest('os-v2')
   const upgraded = await runSync()
@@ -345,7 +339,6 @@ test('install.sh syncs crag-debian13 OS assets on amd64 via the running containe
   assert.equal(httpHits, 6)
   assert.deepEqual(fs.readFileSync(path.join(dest, 'share/os/crag-debian13/vmlinuz')), assetPayloads.vmlinuz)
 
-  // 4. arm64 host skips cleanly without HTTP downloads.
   const arm64 = await runSync({ TEST_UNAME_M: 'aarch64' })
   assert.equal(arm64.status, 0, arm64.stderr)
   assert.equal(httpHits, 6)

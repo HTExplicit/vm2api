@@ -5,7 +5,9 @@ use super::support::{
     QaAllowAllGate, QaTestAuthStore, QaTestFleetStore, QaTestLogSink, make_qa_endpoint,
     spawn_qa_mock_server,
 };
+use crate::{SiwcCredentialError, SiwcCredentialProvider, SiwcRequestCredential};
 use gateway_proto::convert::parse_inbound_normalized;
+use scheduler_proto::{ConfigSnapshot, PoolConfig, Provider};
 
 #[test]
 fn claude_progress_labels_fork_only_the_current_verified_agent_instruction() {
@@ -2297,6 +2299,68 @@ fn codex_two_slot_runner_with_routing(
     clock: Arc<dyn scheduler_core::Clock>,
     routing: Value,
 ) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
+    codex_two_slot_runner_with_stores(
+        url_a,
+        url_b,
+        clock,
+        routing,
+        Arc::new(QaTestAuthStore),
+        Arc::new(QaTestLogSink),
+    )
+}
+
+fn codex_two_slot_runner_with_stores(
+    url_a: String,
+    url_b: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    routing: Value,
+    auth: Arc<dyn gateway_store::AuthStore>,
+    logs: Arc<dyn gateway_store::LogSink>,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
+    codex_two_slot_runner_with_stores_modes(url_a, url_b, clock, routing, auth, logs, false, false)
+}
+
+fn codex_two_slot_runner_with_stores_mode(
+    url_a: String,
+    url_b: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    routing: Value,
+    auth: Arc<dyn gateway_store::AuthStore>,
+    logs: Arc<dyn gateway_store::LogSink>,
+    siwc: bool,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
+    codex_two_slot_runner_with_stores_modes(url_a, url_b, clock, routing, auth, logs, siwc, siwc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn codex_two_slot_runner_with_stores_modes(
+    url_a: String,
+    url_b: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    routing: Value,
+    auth: Arc<dyn gateway_store::AuthStore>,
+    logs: Arc<dyn gateway_store::LogSink>,
+    siwc_a: bool,
+    siwc_b: bool,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
+    codex_two_slot_runner_with_stores_siwc_flags(
+        url_a, url_b, clock, routing, auth, logs, siwc_a, siwc_a, siwc_b, siwc_b,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn codex_two_slot_runner_with_stores_siwc_flags(
+    url_a: String,
+    url_b: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    routing: Value,
+    auth: Arc<dyn gateway_store::AuthStore>,
+    logs: Arc<dyn gateway_store::LogSink>,
+    siwc_present_a: bool,
+    siwc_enabled_a: bool,
+    siwc_present_b: bool,
+    siwc_enabled_b: bool,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
         BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
@@ -2456,6 +2520,9 @@ fn codex_two_slot_runner_with_routing(
                 node_key: CompactString::const_new("codex_vm:cvm-a"),
                 dataplane: CompactString::const_new("http_mock"),
                 account_id: Some(CompactString::const_new("acct-codex-a")),
+                siwc_present: siwc_present_a,
+                siwc_enabled: siwc_enabled_a,
+                codex_credential_present: !siwc_present_a || !siwc_enabled_a,
                 proxy_url: Some(url_a),
                 schedulable: true,
                 ..Default::default()
@@ -2465,6 +2532,9 @@ fn codex_two_slot_runner_with_routing(
                 node_key: CompactString::const_new("codex_vm:cvm-b"),
                 dataplane: CompactString::const_new("http_mock"),
                 account_id: Some(CompactString::const_new("acct-codex-b")),
+                siwc_present: siwc_present_b,
+                siwc_enabled: siwc_enabled_b,
+                codex_credential_present: !siwc_present_b || !siwc_enabled_b,
                 proxy_url: Some(url_b),
                 schedulable: true,
                 ..Default::default()
@@ -2476,9 +2546,9 @@ fn codex_two_slot_runner_with_routing(
     });
     let runner = FailoverRunner::new(
         Arc::clone(&eng),
-        Arc::new(QaTestAuthStore),
+        auth,
         fleet.clone(),
-        Arc::new(QaTestLogSink),
+        logs,
         gate.clone(),
         Arc::new(crate::crag_uds::CragUdsClient::new(
             std::path::PathBuf::from("/virtual"),
@@ -2497,11 +2567,1925 @@ fn codex_two_slot_runner_with_routing(
     (runner, api_key, gate.bans.clone())
 }
 
+fn codex_mixed_slot_runner_with_stores(
+    url_siwc: String,
+    url_codex: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    routing: Value,
+    auth: Arc<dyn gateway_store::AuthStore>,
+    logs: Arc<dyn gateway_store::LogSink>,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
+    codex_two_slot_runner_with_stores_modes(
+        url_siwc, url_codex, clock, routing, auth, logs, true, false,
+    )
+}
+
+struct FakeSiwcProvider {
+    proxy_url: String,
+    reports: Arc<Mutex<Vec<(String, StatusCode)>>>,
+    refreshes: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl SiwcCredentialProvider for FakeSiwcProvider {
+    async fn credential(&self, _vm_id: &str) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        Ok(SiwcRequestCredential {
+            access_token: "fixture-siwc-access".to_owned(),
+            proxy_url: self.proxy_url.clone(),
+        })
+    }
+
+    async fn force_refresh(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        self.refreshes.lock().unwrap().push(vm_id.to_owned());
+        self.credential(vm_id).await
+    }
+
+    fn report_status(&self, vm_id: &str, status: StatusCode) {
+        self.reports
+            .lock()
+            .unwrap()
+            .push((vm_id.to_owned(), status));
+    }
+}
+
+struct ControlledSiwcProvider {
+    proxy_url: String,
+    credential_error: Option<SiwcCredentialError>,
+    refresh_error: Option<SiwcCredentialError>,
+    reports: Arc<Mutex<Vec<(String, StatusCode)>>>,
+    refreshes: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl SiwcCredentialProvider for ControlledSiwcProvider {
+    async fn credential(&self, _vm_id: &str) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        if let Some(error) = self.credential_error {
+            return Err(error);
+        }
+        Ok(SiwcRequestCredential {
+            access_token: "fixture-siwc-access".to_owned(),
+            proxy_url: self.proxy_url.clone(),
+        })
+    }
+
+    async fn force_refresh(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        self.refreshes.lock().unwrap().push(vm_id.to_owned());
+        if let Some(error) = self.refresh_error {
+            return Err(error);
+        }
+        self.credential(vm_id).await
+    }
+
+    fn report_status(&self, vm_id: &str, status: StatusCode) {
+        self.reports
+            .lock()
+            .unwrap()
+            .push((vm_id.to_owned(), status));
+    }
+}
+
+async fn spawn_siwc_responses_proxy(
+    replies: Vec<(StatusCode, &'static str, &'static str)>,
+) -> (
+    String,
+    Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use http_body_util::BodyExt as _;
+    use http_body_util::Full;
+    use std::collections::VecDeque;
+
+    let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let queue_for_server = Arc::clone(&queue);
+    let captured_for_server = Arc::clone(&captured);
+    let (url, server) = spawn_qa_mock_server(move |request| {
+        let queue = Arc::clone(&queue_for_server);
+        let captured = Arc::clone(&captured_for_server);
+        async move {
+            let uri = request.uri().to_string();
+            let authorization = request
+                .headers()
+                .get(http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            captured
+                .lock()
+                .unwrap()
+                .push((uri, authorization, body.to_vec()));
+            let request_json = serde_json::from_slice::<Value>(&body).ok();
+            if request_json.as_ref().and_then(|body| body.get("store")) != Some(&Value::Bool(false))
+                || request_json.as_ref().and_then(|body| body.get("stream"))
+                    != Some(&Value::Bool(true))
+            {
+                return http::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"error":{"code":"invalid_request"}}"#,
+                    )))
+                    .unwrap();
+            }
+            let invalid_top_level_tool = request_json
+                .as_ref()
+                .and_then(|body| body.get("tools"))
+                .and_then(Value::as_array)
+                .is_some_and(|tools| {
+                    tools.iter().any(|tool| {
+                        matches!(
+                            tool.get("type").and_then(Value::as_str),
+                            Some("function" | "custom")
+                        )
+                    })
+                });
+            let invalid_input_shape = request_json
+                .as_ref()
+                .and_then(|body| body.get("input"))
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("role").and_then(Value::as_str) == Some("system")
+                            || (item.get("type").and_then(Value::as_str)
+                                == Some("additional_tools")
+                                && item.get("tools").and_then(Value::as_array).is_none())
+                    })
+                });
+            if invalid_top_level_tool || invalid_input_shape {
+                return http::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"error":{"code":"invalid_request"}}"#,
+                    )))
+                    .unwrap();
+            }
+            let (status, content_type, response_body) = queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("fake SIWC Responses queue is exhausted");
+            http::Response::builder()
+                .status(status)
+                .header(http::header::CONTENT_TYPE, content_type)
+                .body(Full::new(Bytes::from(response_body)))
+                .unwrap()
+        }
+    })
+    .await;
+    (url, captured, server)
+}
+
+fn siwc_unified_request(
+    api_key: &ApiKeyAuthRecord,
+    request_id: &'static str,
+    stream: bool,
+    include_tool: bool,
+) -> UnifiedRequestContext {
+    let mut body = json!({
+        "model": "gpt-6.3-astra",
+        "stream": stream,
+        "input": [{"role": "user", "content": "hello from SIWC"}],
+    });
+    if include_tool {
+        body["tools"] = json!([{
+            "type": "function",
+            "name": "lookup",
+            "description": "look up a fixture value",
+            "parameters": {"type": "object", "properties": {}}
+        }]);
+    }
+    UnifiedRequestContext {
+        request_id: CompactString::const_new(request_id),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        method: "POST".to_owned(),
+        path: "/v1/responses".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+        api_key: api_key.clone(),
+        client_ip: None,
+        device_id: None,
+    }
+}
+
+async fn collect_siwc_stream(mut response: GatewayStreamResponse) -> Bytes {
+    assert_eq!(response.status, StatusCode::OK);
+    let mut body = Vec::new();
+    while let Some(chunk) = response.body_rx.recv().await {
+        body.extend_from_slice(&chunk);
+    }
+    Bytes::from(body)
+}
+
+#[tokio::test]
+async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_only_usage() {
+    let stream_body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-siwc\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-siwc\",\"call_id\":\"call-siwc\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc-siwc\",\"delta\":\"{}\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-siwc\",\"call_id\":\"call-siwc\",\"name\":\"lookup\",\"arguments\":\"{}\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-siwc\",\"output_index\":1,\"content_index\":0,\"delta\":\"hello\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n";
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (StatusCode::OK, "text/event-stream", stream_body),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc-json\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n",
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture capacity\"}}",
+        ),
+    ])
+    .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs.clone(),
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url: proxy_url.clone(),
+        reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let streamed = runner
+        .execute_unified(siwc_unified_request(&api_key, "siwc-stream", true, true))
+        .await
+        .unwrap();
+    let streamed = match streamed {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected SIWC stream, got {other:?}"),
+    };
+    assert!(String::from_utf8_lossy(&streamed).contains("hello"));
+    assert!(String::from_utf8_lossy(&streamed).contains("function_call"));
+    assert_eq!(
+        logs.take_usage_rows().len(),
+        1,
+        "duplicate response.completed settles the stream once"
+    );
+
+    let nonstream = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-nonstream",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match nonstream {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&response.body).contains("resp-siwc-json"));
+        }
+        other => panic!("expected SIWC non-stream response, got {other:?}"),
+    }
+    assert_eq!(logs.take_usage_rows().len(), 1);
+
+    let limited = runner
+        .execute_unified(siwc_unified_request(&api_key, "siwc-429", false, false))
+        .await
+        .unwrap();
+    match limited {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+        }
+        other => panic!("expected SIWC 429 response, got {other:?}"),
+    }
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        3,
+        "SIWC must not direct-connect or retry another slot"
+    );
+    assert!(
+        captured
+            .iter()
+            .all(|(_, authorization, _)| { authorization == "Bearer fixture-siwc-access" })
+    );
+    assert!(captured[0].0.contains("/v1/responses"));
+    let first_body: Value = serde_json::from_slice(&captured[0].2).unwrap();
+    assert_eq!(first_body["stream"], true);
+    assert_eq!(first_body["store"], false);
+    assert!(first_body.get("tools").is_none());
+    assert_eq!(
+        first_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "additional_tools")
+            .unwrap()["tools"][0]["name"],
+        "lookup"
+    );
+    assert_eq!(first_body.get("previous_response_id"), None);
+    drop(captured);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_route_keeps_tool_declarations_stable_and_restores_function_and_custom_names() {
+    let function_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-tool-stream\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-tool-stream\",\"call_id\":\"call-tool-stream\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc-tool-stream\",\"delta\":\"{}\"}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-tool-stream\",\"call_id\":\"call-tool-stream\",\"name\":\"lookup\",\"arguments\":\"{}\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-tool-stream\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n",
+    );
+    let custom_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-tool-custom\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"ctc-tool-custom\",\"type\":\"custom_tool_call\",\"status\":\"in_progress\",\"call_id\":\"call-tool-custom\",\"name\":\"shell\",\"input\":\"\"}}\n\n",
+        "event: response.custom_tool_call_input.delta\n",
+        "data: {\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"ctc-tool-custom\",\"output_index\":0,\"delta\":\"echo ok\"}\n\n",
+        "event: response.custom_tool_call_input.done\n",
+        "data: {\"type\":\"response.custom_tool_call_input.done\",\"item_id\":\"ctc-tool-custom\",\"output_index\":0,\"input\":\"echo ok\"}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ctc-tool-custom\",\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":\"call-tool-custom\",\"name\":\"shell\",\"input\":\"echo ok\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-tool-custom\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}\n\n",
+    );
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (StatusCode::OK, "text/event-stream", function_stream),
+        (StatusCode::OK, "text/event-stream", custom_stream),
+    ])
+    .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let make_request = |request_id: &'static str, stream: bool| {
+        let mut request = siwc_unified_request(&api_key, request_id, stream, true);
+        let mut body: Value = serde_json::from_slice(&request.raw_body).unwrap();
+        body["input"] = json!([
+            {"role": "system", "content": "stable system instruction"},
+            {"role": "user", "content": "run the tool"},
+            {"type": "additional_tools", "tools": [
+                {"type": "custom", "name": "client_shell", "description": "client tool", "format": {"type": "text"}}
+            ]}
+        ]);
+        body["tools"].as_array_mut().unwrap().push(json!({
+            "type": "custom",
+            "name": "shell",
+            "description": "run a shell command",
+            "format": {"type": "text"}
+        }));
+        body["tool_choice"] = json!({"type": "custom", "name": "shell"});
+        request.raw_body = Bytes::from(serde_json::to_vec(&body).unwrap());
+        request
+    };
+
+    let streamed = runner
+        .execute_unified(make_request("siwc-tools-stream", true))
+        .await
+        .unwrap();
+    let streamed = match streamed {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected SIWC function stream, got {other:?}"),
+    };
+    let streamed = String::from_utf8_lossy(&streamed);
+    assert!(streamed.contains("\"name\":\"lookup\""));
+    assert!(!streamed.contains("client_shell"));
+
+    let nonstream = runner
+        .execute_unified(make_request("siwc-tools-nonstream", false))
+        .await
+        .unwrap();
+    let nonstream = match nonstream {
+        UnifiedExecutionOutcome::Immediate(response) => response,
+        other => panic!("expected SIWC custom non-stream response, got {other:?}"),
+    };
+    assert_eq!(nonstream.status, StatusCode::OK);
+    let nonstream = String::from_utf8_lossy(&nonstream.body);
+    assert!(nonstream.contains("\"name\":\"shell\""));
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    let sent_bodies: Vec<Value> = captured
+        .iter()
+        .map(|(_, _, body)| serde_json::from_slice(body).unwrap())
+        .collect();
+    let additional_indexes: Vec<usize> = sent_bodies
+        .iter()
+        .map(|body| {
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|item| item["type"] == "additional_tools")
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(additional_indexes, vec![1, 1]);
+    for body in &sent_bodies {
+        assert!(body.get("tools").is_none());
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type": "custom", "name": "shell"})
+        );
+        assert_eq!(body.get("previous_response_id"), None);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "developer");
+        let tool_names: Vec<&str> = input[1]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(tool_names.len(), 3);
+        assert!(tool_names.contains(&"client_shell"));
+        assert!(tool_names.contains(&"lookup"));
+        assert!(tool_names.contains(&"shell"));
+    }
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn mixed_pool_routes_siwc_unsupported_fields_to_ordinary_codex_without_cooling() {
+    let (siwc_url, siwc_captured, siwc_server) = spawn_siwc_responses_proxy(Vec::new()).await;
+    let ordinary_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-ordinary\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
+    let (ordinary_url, ordinary_captured, ordinary_server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", ordinary_body)])
+            .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_mixed_slot_runner_with_stores(
+        siwc_url,
+        ordinary_url,
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+    );
+    prefer_codex_slot_a(runner.engine());
+
+    let mut request = siwc_unified_request(&api_key, "mixed-capability", true, false);
+    let mut body: Value = serde_json::from_slice(&request.raw_body).unwrap();
+    body["temperature"] = json!(0.2);
+    request.raw_body = Bytes::from(serde_json::to_vec(&body).unwrap());
+
+    let outcome = runner.execute_unified(request).await.unwrap();
+    let response = match outcome {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected ordinary Codex stream, got {other:?}"),
+    };
+    assert!(String::from_utf8_lossy(&response).contains("resp-ordinary"));
+    assert!(siwc_captured.lock().unwrap().is_empty());
+    assert_eq!(ordinary_captured.lock().unwrap().len(), 1);
+    siwc_server.abort();
+    ordinary_server.abort();
+}
+
+#[tokio::test]
+async fn sticky_siwc_session_excludes_bound_slot_for_unsupported_fields() {
+    let siwc_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sticky-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
+    let ordinary_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sticky-ordinary\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
+    let (siwc_url, siwc_captured, siwc_server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", siwc_body)]).await;
+    let (ordinary_url, ordinary_captured, ordinary_server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", ordinary_body)])
+            .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_mixed_slot_runner_with_stores(
+        siwc_url.clone(),
+        ordinary_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "pool": {"session_affinity_first": true},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+    );
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url: siwc_url,
+        reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{ordinary_url}/v1/responses"));
+    prefer_codex_slot_a(runner.engine());
+
+    let mut first = siwc_unified_request(&api_key, "sticky-siwc-first", true, false);
+    let mut first_body: Value = serde_json::from_slice(&first.raw_body).unwrap();
+    first_body["prompt_cache_key"] = json!("sticky-siwc-session");
+    first.raw_body = Bytes::from(serde_json::to_vec(&first_body).unwrap());
+    let first = runner.execute_unified(first).await.unwrap();
+    let first_response = match first {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected first SIWC stream, got {other:?}"),
+    };
+    assert!(String::from_utf8_lossy(&first_response).contains("resp-sticky-siwc"));
+
+    let mut second = siwc_unified_request(&api_key, "sticky-siwc-second", true, false);
+    let mut second_body: Value = serde_json::from_slice(&second.raw_body).unwrap();
+    second_body["prompt_cache_key"] = json!("sticky-siwc-session");
+    second_body["temperature"] = json!(0.2);
+    second.raw_body = Bytes::from(serde_json::to_vec(&second_body).unwrap());
+    let second = runner.execute_unified(second).await.unwrap();
+    let second_response = match second {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected ordinary Codex stream, got {other:?}"),
+    };
+    assert!(String::from_utf8_lossy(&second_response).contains("resp-sticky-ordinary"));
+    assert_eq!(siwc_captured.lock().unwrap().len(), 1);
+    assert_eq!(ordinary_captured.lock().unwrap().len(), 1);
+    siwc_server.abort();
+    ordinary_server.abort();
+}
+
+#[tokio::test]
+async fn siwc_only_pool_returns_capability_error_without_attempting_a_slot() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(Vec::new()).await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url,
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    prefer_codex_slot_a(runner.engine());
+
+    let mut request = siwc_unified_request(&api_key, "siwc-capability-only", true, false);
+    let mut body: Value = serde_json::from_slice(&request.raw_body).unwrap();
+    body["temperature"] = json!(0.2);
+    request.raw_body = Bytes::from(serde_json::to_vec(&body).unwrap());
+
+    let outcome = runner.execute_unified(request).await.unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::BAD_REQUEST);
+            assert!(String::from_utf8_lossy(&response.body).contains("temperature"));
+        }
+        other => panic!("expected SIWC capability error, got {other:?}"),
+    }
+    assert!(captured.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_capability_preflight_keeps_dual_credential_slot_as_ordinary_codex() {
+    let ordinary_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-dual-ordinary\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
+    let (siwc_url, siwc_captured, siwc_server) = spawn_siwc_responses_proxy(Vec::new()).await;
+    let (ordinary_url, ordinary_captured, ordinary_server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", ordinary_body)])
+            .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_siwc_flags(
+        siwc_url,
+        ordinary_url,
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+        true,
+        true,
+        false,
+    );
+    prefer_codex_slot_a(runner.engine());
+
+    let mut request = siwc_unified_request(&api_key, "dual-credential-capability", true, false);
+    let mut body: Value = serde_json::from_slice(&request.raw_body).unwrap();
+    body["temperature"] = json!(0.2);
+    request.raw_body = Bytes::from(serde_json::to_vec(&body).unwrap());
+
+    let outcome = runner.execute_unified(request).await.unwrap();
+    let response = match outcome {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected ordinary Codex stream, got {other:?}"),
+    };
+    assert!(String::from_utf8_lossy(&response).contains("resp-dual-ordinary"));
+    assert!(siwc_captured.lock().unwrap().is_empty());
+    assert_eq!(ordinary_captured.lock().unwrap().len(), 1);
+    siwc_server.abort();
+    ordinary_server.abort();
+}
+
+#[test]
+fn siwc_capability_candidates_are_scoped_to_codex_nodes_and_the_current_pool() {
+    let (runner, _, _) = codex_two_slot_runner_with_stores_modes(
+        String::new(),
+        String::new(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({}),
+        Arc::new(QaTestAuthStore),
+        Arc::new(super::support::CaptureLogSink::new()),
+        true,
+        true,
+    );
+    let base = runner.engine().config_snapshot().raw.clone();
+    let current_pool_id = base.pools[0].id.clone();
+    let node_a = base.nodes[0].clone();
+    let node_b = base.nodes[1].clone();
+    let member_a = base.pools[0].members[0].clone();
+    let member_b = base.pools[0].members[1].clone();
+    let request = |pool_id: &scheduler_proto::PoolId| AcquireRequest {
+        origin_pool_id: pool_id.clone(),
+        api_key_scope: scheduler_proto::ApiKeyScope {
+            allowed_pool_ids: vec![pool_id.clone()],
+            ..Default::default()
+        },
+        model: "gpt-5".into(),
+        model_family: ModelFamily::Openai,
+        protocol: "openai-responses".into(),
+        session_id: "siwc-capability-candidate-test".into(),
+        ..Default::default()
+    };
+    let pure_siwc = || {
+        Arc::new(gateway_store::VmRuntimeRecord {
+            node_key: node_a.node_key.clone(),
+            siwc_present: true,
+            siwc_enabled: true,
+            siwc_global_enabled: Some(true),
+            schedulable: true,
+            ..Default::default()
+        })
+    };
+    let dual_siwc_disabled = || {
+        Arc::new(gateway_store::VmRuntimeRecord {
+            node_key: node_b.node_key.clone(),
+            siwc_present: true,
+            siwc_enabled: false,
+            codex_credential_present: true,
+            schedulable: true,
+            ..Default::default()
+        })
+    };
+
+    let mut unrelated_provider_config = base.clone();
+    let mut claude = node_a.clone();
+    claude.node_key = "claude_vm:unrelated".into();
+    claude.node_type = NodeType::ClaudeVm;
+    claude.provider = Provider::Anthropic;
+    let mut gemini = node_b.clone();
+    gemini.node_key = "gemini_env:unrelated".into();
+    gemini.node_type = NodeType::GeminiEnv;
+    gemini.provider = Provider::Google;
+    let mut current_members = vec![member_a.clone()];
+    let mut claude_member = member_a.clone();
+    claude_member.node_key = claude.node_key.clone();
+    claude_member.node_type = NodeType::ClaudeVm;
+    claude_member.node_id = "unrelated".into();
+    current_members.push(claude_member);
+    let mut gemini_member = member_b.clone();
+    gemini_member.node_key = gemini.node_key.clone();
+    gemini_member.node_type = NodeType::GeminiEnv;
+    gemini_member.node_id = "unrelated".into();
+    current_members.push(gemini_member);
+    unrelated_provider_config.nodes.extend([claude, gemini]);
+    unrelated_provider_config.pools = vec![PoolConfig {
+        id: current_pool_id.clone(),
+        members: current_members,
+        ..Default::default()
+    }];
+    let unrelated_snapshot =
+        scheduler_core::snapshot::IndexedSnapshot::from_config(unrelated_provider_config);
+    let unrelated_request = request(&current_pool_id);
+    let vms = vec![pure_siwc()];
+    assert!(siwc_request_has_current_candidate(
+        &unrelated_snapshot,
+        &unrelated_request,
+        &vms,
+        &[],
+        true,
+        0,
+    ));
+    assert!(!siwc_request_has_current_candidate(
+        &unrelated_snapshot,
+        &unrelated_request,
+        &vms,
+        &[],
+        false,
+        0,
+    ));
+
+    let mut other_pool_config = base.clone();
+    other_pool_config.pools = vec![
+        PoolConfig {
+            id: current_pool_id.clone(),
+            members: vec![member_a.clone()],
+            ..Default::default()
+        },
+        PoolConfig {
+            id: "other-codex".into(),
+            members: vec![member_b.clone()],
+            ..Default::default()
+        },
+    ];
+    let other_pool_snapshot =
+        scheduler_core::snapshot::IndexedSnapshot::from_config(other_pool_config);
+    let other_pool_request = request(&current_pool_id);
+    let other_pool_vms = vec![
+        pure_siwc(),
+        Arc::new(gateway_store::VmRuntimeRecord {
+            node_key: node_b.node_key.clone(),
+            codex_credential_present: true,
+            schedulable: true,
+            ..Default::default()
+        }),
+    ];
+    assert!(!siwc_request_has_current_candidate(
+        &other_pool_snapshot,
+        &other_pool_request,
+        &other_pool_vms,
+        &[],
+        false,
+        0,
+    ));
+
+    let mut dual_config = base;
+    dual_config.pools = vec![PoolConfig {
+        id: current_pool_id,
+        members: vec![member_a, member_b],
+        ..Default::default()
+    }];
+    let dual_request = request(&dual_config.pools[0].id);
+    let dual_snapshot = scheduler_core::snapshot::IndexedSnapshot::from_config(dual_config);
+    assert!(siwc_request_has_current_candidate(
+        &dual_snapshot,
+        &dual_request,
+        &[pure_siwc(), dual_siwc_disabled()],
+        &[],
+        false,
+        0,
+    ));
+}
+
+#[test]
+fn siwc_capability_candidates_require_an_enabled_endpoint_in_the_current_scope() {
+    let (runner, _, _) = codex_two_slot_runner_with_stores_modes(
+        String::new(),
+        String::new(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({}),
+        Arc::new(QaTestAuthStore),
+        Arc::new(super::support::CaptureLogSink::new()),
+        true,
+        true,
+    );
+    let base = runner.engine().config_snapshot().raw.clone();
+    let mut node = base.nodes[0].clone();
+    node.node_key = "api_endpoint:ep-1".into();
+    node.node_type = NodeType::ApiEndpoint;
+    node.provider = Provider::Openai;
+    node.protocol = Some("openai_responses".into());
+    let mut member = base.pools[0].members[0].clone();
+    member.node_key = node.node_key.clone();
+    member.node_type = NodeType::ApiEndpoint;
+    member.node_id = "ep-1".into();
+    let snapshot = scheduler_core::snapshot::IndexedSnapshot::from_config(ConfigSnapshot {
+        nodes: vec![node.clone()],
+        pools: vec![PoolConfig {
+            id: "current-api".into(),
+            members: vec![member],
+            ..Default::default()
+        }],
+        ..base
+    });
+    let mut request = AcquireRequest {
+        origin_pool_id: "current-api".into(),
+        model: "gpt-5".into(),
+        model_family: ModelFamily::Openai,
+        protocol: "openai-responses".into(),
+        session_id: "siwc-endpoint-candidate-test".into(),
+        ..Default::default()
+    };
+    let endpoint = gateway_store::ApiEndpointRecord {
+        id: "ep-1".into(),
+        node_key: node.node_key.clone(),
+        protocol: "openai_responses".into(),
+        enabled: false,
+        ..Default::default()
+    };
+    assert!(!siwc_request_has_current_candidate(
+        &snapshot,
+        &request,
+        &[],
+        &[Arc::new(endpoint.clone())],
+        false,
+        0,
+    ));
+    let mut enabled = endpoint;
+    enabled.enabled = true;
+    request.api_key_scope.resource_routes = vec![scheduler_proto::ResourceRoute {
+        pool_id: "other-pool".into(),
+        node_keys: vec![node.node_key],
+        preferred: false,
+    }];
+    assert!(!siwc_request_has_current_candidate(
+        &snapshot,
+        &request,
+        &[],
+        &[Arc::new(enabled)],
+        false,
+        0,
+    ));
+}
+
+#[tokio::test]
+async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rotation() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_invalid_user\",\"message\":\"fixture auth expired\"}}",
+        ),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-after-refresh\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+        ),
+    ])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 3}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let refreshes = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::clone(&refreshes),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-auth-failure",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&response.body).contains("resp-after-refresh"));
+        }
+        other => panic!("expected SIWC auth refresh replay, got {other:?}"),
+    }
+    assert_eq!(captured.lock().unwrap().len(), 2);
+    assert!(reports.lock().unwrap().is_empty());
+    assert_eq!(refreshes.lock().unwrap().as_slice(), ["cvm-a"]);
+    server.abort();
+}
+
+#[test]
+fn siwc_lifecycle_provider_maps_to_openai() {
+    assert_eq!(
+        super::super::credential_lifecycle_provider(TargetChannel::Siwc),
+        "openai"
+    );
+}
+
+#[tokio::test]
+async fn siwc_rejected_refresh_reports_401_without_a_structured_error_code() {
+    for body in [
+        r#"{"error":{"message":"fixture auth expired"}}"#,
+        r#"{"error":{"code":"different_auth_error","message":"fixture auth expired"}}"#,
+    ] {
+        let (proxy_url, captured, server) =
+            spawn_siwc_responses_proxy(vec![(StatusCode::UNAUTHORIZED, "application/json", body)])
+                .await;
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let refreshes = Arc::new(Mutex::new(Vec::new()));
+        let logs = Arc::new(super::support::CaptureLogSink::new());
+        let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+            proxy_url.clone(),
+            proxy_url.clone(),
+            Arc::new(scheduler_core::SystemClock),
+            json!({
+                "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+                "codex": {"upstream_transport": "http"}
+            }),
+            Arc::new(QaTestAuthStore),
+            logs,
+            true,
+        );
+        runner
+            .api_direct_client()
+            .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+        let provider = Arc::new(ControlledSiwcProvider {
+            proxy_url,
+            credential_error: None,
+            refresh_error: Some(SiwcCredentialError::ReauthRequired),
+            reports: Arc::clone(&reports),
+            refreshes: Arc::clone(&refreshes),
+        });
+        let runner = runner.with_siwc_provider(provider);
+        prefer_codex_slot_a(runner.engine());
+
+        let outcome = runner
+            .execute_unified(siwc_unified_request(
+                &api_key,
+                "siwc-rejected-refresh",
+                false,
+                false,
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, UnifiedExecutionOutcome::Immediate(_)));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(refreshes.lock().unwrap().as_slice(), ["cvm-a"]);
+        assert_eq!(
+            reports.lock().unwrap().as_slice(),
+            [("cvm-a".to_owned(), StatusCode::UNAUTHORIZED)]
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn siwc_credential_reauth_required_reports_the_slot_before_dispatch() {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let refreshes = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        "http://127.0.0.1:1".to_owned(),
+        "http://127.0.0.1:1".to_owned(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0, "max_total_attempts": 1}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    let provider = Arc::new(ControlledSiwcProvider {
+        proxy_url: "http://127.0.0.1:1".to_owned(),
+        credential_error: Some(SiwcCredentialError::ReauthRequired),
+        refresh_error: None,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::clone(&refreshes),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-credential-reauth",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(outcome, UnifiedExecutionOutcome::Immediate(_)));
+    assert!(refreshes.lock().unwrap().is_empty());
+    assert_eq!(
+        reports.lock().unwrap().as_slice(),
+        [("cvm-a".to_owned(), StatusCode::UNAUTHORIZED)]
+    );
+}
+
+#[tokio::test]
+async fn siwc_transient_refresh_failure_keeps_the_slot() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
+        StatusCode::UNAUTHORIZED,
+        "application/json",
+        r#"{"error":{"code":"subscription_sharing_invalid_user","message":"fixture auth expired"}}"#,
+    )])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let refreshes = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(ControlledSiwcProvider {
+        proxy_url,
+        credential_error: None,
+        refresh_error: Some(SiwcCredentialError::Unavailable),
+        reports: Arc::clone(&reports),
+        refreshes: Arc::clone(&refreshes),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let _ = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-transient-refresh",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(refreshes.lock().unwrap().as_slice(), ["cvm-a"]);
+    assert!(reports.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_invalid_user_after_refresh_stops_only_the_current_slot() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_invalid_user\",\"message\":\"fixture auth expired\"}}",
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_invalid_user\",\"message\":\"fixture still invalid\"}}",
+        ),
+    ])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let refreshes = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 3}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::clone(&refreshes),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-invalid-after-refresh",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+        }
+        other => panic!("expected SIWC terminal auth failure, got {other:?}"),
+    }
+    assert_eq!(captured.lock().unwrap().len(), 2);
+    assert_eq!(refreshes.lock().unwrap().as_slice(), ["cvm-a"]);
+    assert_eq!(
+        reports.lock().unwrap().as_slice(),
+        [("cvm-a".to_owned(), StatusCode::UNAUTHORIZED)]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_user_not_eligible_stops_with_eligibility_status() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
+        StatusCode::FORBIDDEN,
+        "application/json",
+        "{\"error\":{\"code\":\"subscription_sharing_user_not_eligible\",\"message\":\"fixture plan is not eligible\"}}",
+    )])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 3}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-not-eligible",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::FORBIDDEN);
+            assert!(
+                String::from_utf8_lossy(&response.body)
+                    .contains("subscription_sharing_user_not_eligible")
+            );
+        }
+        other => panic!("expected SIWC eligibility error, got {other:?}"),
+    }
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(
+        reports.lock().unwrap().as_slice(),
+        [("cvm-a".to_owned(), StatusCode::FORBIDDEN)]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_non_auth_403s_keep_the_slot_and_credentials() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::FORBIDDEN,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_route_not_supported\",\"message\":\"fixture route\"}}",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "application/json",
+            "{\"error\":{\"code\":\"chatpass_v2_scope_not_authorized\",\"message\":\"fixture scope\"}}",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "application/json",
+            "{\"detail\":\"fixture policy detail\"}",
+        ),
+    ])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    for (request_id, expected) in [
+        (
+            "siwc-route-unsupported",
+            "subscription_sharing_route_not_supported",
+        ),
+        (
+            "siwc-chatpass-unsupported",
+            "chatpass_v2_scope_not_authorized",
+        ),
+        ("siwc-code-less-403", "fixture policy detail"),
+    ] {
+        let outcome = runner
+            .execute_unified(siwc_unified_request(&api_key, request_id, false, false))
+            .await
+            .unwrap();
+        match outcome {
+            UnifiedExecutionOutcome::Immediate(response) => {
+                assert_eq!(response.status, StatusCode::FORBIDDEN);
+                assert!(String::from_utf8_lossy(&response.body).contains(expected));
+            }
+            other => panic!("expected SIWC 403 response, got {other:?}"),
+        }
+    }
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    assert!(reports.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_usage_unavailable_retries_with_bounded_same_slot_backoff() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_usage_unavailable\",\"message\":\"fixture busy 1\"}}",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_usage_unavailable\",\"message\":\"fixture busy 2\"}}",
+        ),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-after-backoff\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+        ),
+    ])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 3}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-usage-unavailable",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&response.body).contains("resp-after-backoff"));
+        }
+        other => panic!("expected SIWC recovered response, got {other:?}"),
+    }
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    assert!(reports.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_user_unavailable_retries_with_bounded_same_slot_backoff() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_user_unavailable\",\"message\":\"fixture user busy 1\"}}",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_user_unavailable\",\"message\":\"fixture user busy 2\"}}",
+        ),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-after-user-backoff\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+        ),
+    ])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 3}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-user-unavailable",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&response.body).contains("resp-after-user-backoff"));
+        }
+        other => panic!("expected SIWC recovered response, got {other:?}"),
+    }
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    assert!(reports.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_stream_failed_usage_limit_cools_once_and_bills_once() {
+    let failed_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-stream-failed\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-stream-failed\",\"delta\":\"partial\"}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-stream-failed\",\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture limit\"},\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n",
+    );
+    let (proxy_url, captured, server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", failed_stream)])
+            .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0}}),
+        Arc::new(QaTestAuthStore),
+        logs.clone(),
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-stream-failed-limit",
+            true,
+            false,
+        ))
+        .await
+        .unwrap();
+    let body = match outcome {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected SIWC failed stream, got {other:?}"),
+    };
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("partial"));
+    assert!(body.contains("subscription_sharing_usage_limit_exceeded"));
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    let rows = logs.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].upstream_status, Some(429));
+    assert_eq!(
+        rows[0].error_code.as_deref(),
+        Some("subscription_sharing_usage_limit_exceeded")
+    );
+    let (cooldown_until, _, _, _) = runner.engine().node_health_snapshot("codex_vm:cvm-a");
+    assert!(
+        cooldown_until > runner.engine().now_ms(),
+        "SIWC response.failed usage limit must cool the serving slot"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_stream_failed_usage_unavailable_cools_once_and_bills_once() {
+    let failed_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-stream-unavailable\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-stream-unavailable\",\"delta\":\"partial\"}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-stream-unavailable\",\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_usage_unavailable\",\"message\":\"fixture unavailable\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n",
+    );
+    let (proxy_url, captured, server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", failed_stream)])
+            .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0}}),
+        Arc::new(QaTestAuthStore),
+        logs.clone(),
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-stream-failed-unavailable",
+            true,
+            false,
+        ))
+        .await
+        .unwrap();
+    let body = match outcome {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected SIWC failed stream, got {other:?}"),
+    };
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("subscription_sharing_usage_unavailable"));
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    let rows = logs.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].upstream_status, Some(503));
+    assert_eq!(
+        rows[0].error_code.as_deref(),
+        Some("subscription_sharing_usage_unavailable")
+    );
+    let (cooldown_until, _, _, _) = runner.engine().node_health_snapshot("codex_vm:cvm-a");
+    assert!(
+        cooldown_until > runner.engine().now_ms(),
+        "SIWC response.failed usage unavailable must cool the serving slot"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn responses_failed_usage_is_charged_once_only_after_commit() {
+    use futures_util::{StreamExt, stream};
+    use http_body_util::{Full, StreamBody};
+    use hyper::body::Frame;
+
+    for committed in [true, false] {
+        // Only send the post-commit error after the downstream has observed text.
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let gate = resume.clone();
+        let (a, server_a) = spawn_qa_mock_server(move |_| {
+            let gate = gate.clone();
+            async move {
+                let first = if committed {
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":"partial"})
+                } else {
+                    json!({"type":"response.created","response":{"id":"resp_a"}})
+                };
+                let failure = json!({"type":"response.failed","response":{
+                    "status":"failed","error":{"code":"rate_limit_exceeded","message":"busy"},
+                    "usage":{"input_tokens":90,"input_tokens_details":{"cached_tokens":60,"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_30m_tokens":5,"ttl_12h_tokens":15}},"output_tokens":12}
+                }});
+                let frame = |v| {
+                    let bytes = Bytes::from(format!("data: {v}\n\n"));
+                    Ok::<_, std::convert::Infallible>(Frame::data(bytes))
+                };
+                let body = stream::iter([frame(first)]).chain(stream::once(async move {
+                    if committed {
+                        gate.notified().await;
+                    }
+                    frame(failure)
+                }));
+                http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(StreamBody::new(body))
+                    .unwrap()
+            }
+        })
+        .await;
+        let (b, server_b) = spawn_qa_mock_server(|_| async {
+            let ok = json!({"type":"response.completed","response":{
+                "id":"resp_b","status":"completed","usage":{"input_tokens":4,"output_tokens":2}
+            }});
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(format!("data: {ok}\n\n"))))
+                .unwrap()
+        })
+        .await;
+        let logs = Arc::new(super::support::CaptureLogSink::new());
+        let auth = Arc::new(super::billing_crag_and_audit::CaptureBillingAuthStore::new());
+        let (runner, mut key, _) = codex_two_slot_runner_with_stores(
+            a,
+            b,
+            Arc::new(scheduler_core::SystemClock),
+            json!({"failover":{"max_account_switches":1},"codex":{"upstream_transport":"http"}}),
+            auth.clone(),
+            logs.clone(),
+        );
+        prefer_codex_slot_a(runner.engine());
+        key.rate_multiplier = 1.0;
+        let request = codex_audio_request(&key, "usage-failover", "gpt-6.3-astra", false);
+        let wire = tokio::time::timeout(Duration::from_secs(5), async {
+            let UnifiedExecutionOutcome::Stream(mut response) =
+                runner.execute_unified(request).await.unwrap()
+            else {
+                panic!("expected SSE")
+            };
+            let mut body = Vec::new();
+            while let Some(bytes) = response.body_rx.recv().await {
+                body.extend_from_slice(&bytes);
+                if body.windows(7).any(|w| w == b"partial") {
+                    resume.notify_one();
+                }
+            }
+            String::from_utf8(body).unwrap()
+        })
+        .await
+        .expect("wait for client output before sending the failure");
+        server_a.abort();
+        server_b.abort();
+        assert_eq!(wire.contains("ttl_12h_tokens"), committed, "{wire}");
+        assert_eq!(wire.contains("response.failed"), committed, "{wire}");
+        assert_eq!(wire.contains("response.completed"), !committed, "{wire}");
+        let rows = logs.take_usage_rows();
+        let deltas = auth.take_deltas();
+        assert_eq!((rows.len(), deltas.len()), (1, 1));
+        let (row, delta) = (&rows[0], &deltas[0]);
+        // Astra input excludes cached tokens in both the usage row and the debit.
+        let (tokens, usd, attempts, state) = if committed {
+            ((10, 12, 60), 0.000934, 1, "incomplete")
+        } else {
+            ((4, 2, 0), 0.000112, 2, "verified")
+        };
+        assert_eq!(row.attempt_count, Some(attempts));
+        assert_eq!(
+            row.vm_id.as_deref(),
+            Some(if committed { "cvm-a" } else { "cvm-b" })
+        );
+        assert_eq!(row.final_state.as_deref(), Some(state));
+        assert_eq!(
+            row.error_code.as_deref(),
+            committed.then_some("upstream_stream_error")
+        );
+        assert_eq!(
+            (row.input_tokens, row.output_tokens, row.cache_read_tokens),
+            tokens
+        );
+        assert_eq!(delta.requests, 1);
+        assert_eq!(
+            (delta.tokens_in, delta.tokens_out, delta.cache_read),
+            (tokens.0 as u64, tokens.1 as u64, tokens.2 as u64)
+        );
+        assert_eq!(delta.cache_write, if committed { 20 } else { 0 });
+        if committed {
+            assert!(row.intercept.as_deref().unwrap().contains("ttl_12h_tokens"));
+        }
+        assert_eq!(row.actual_cost, Some(usd));
+        assert!((delta.cost_usd - usd).abs() < 1e-10);
+    }
+}
+
 const ISOLATION_IDS: [&str; 3] = [
     "019a5f3c-1d2e-7abc-8def-0123456789ab",
     "019a5f3c-1d2e-7abc-8def-0123456789ac",
     "019a5f3c-1d2e-7abc-8def-0123456789ad",
 ];
+
+#[tokio::test]
+async fn codex_resume_after_disconnect_before_and_after_output() {
+    for after_output in [false, true] {
+        exercise_cancelled_turn(after_output, false).await;
+    }
+}
+
+#[tokio::test]
+async fn codex_cli_escape_before_output() {
+    exercise_cancelled_turn(false, true).await;
+}
+
+#[tokio::test]
+async fn codex_cli_escape_during_output() {
+    exercise_cancelled_turn(true, true).await;
+}
+
+async fn exercise_cancelled_turn(after_output: bool, cli: bool) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    async fn run(after_output: bool, cli: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (runner, mut api_key, _) = codex_two_slot_runner(
+            url.clone(),
+            url,
+            Arc::new(scheduler_core::SystemClock),
+            true,
+        );
+        if cli {
+            api_key.owner_id = Some("caller".into());
+            let mut snap = runner.engine().config_snapshot().raw.clone();
+            snap.config_version += 1;
+            for node in &mut snap.nodes {
+                use sha2::{Digest, Sha256};
+                let id = if node.node_id == "cvm-a" {
+                    "acct-codex-a"
+                } else {
+                    "acct-codex-b"
+                };
+                node.account_session_key = Some(format!("openai:{:x}", Sha256::digest(id)).into());
+            }
+            assert!(
+                runner
+                    .engine()
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: snap.config_version,
+                        config_snapshot: snap,
+                    })
+                    .applied
+            );
+        }
+        let (sent, mut hits) = tokio::sync::mpsc::channel(4);
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let end = finish.clone();
+        let server = tokio::spawn(async move {
+            // Leave room for a follow-up and a trap for an accidental resend.
+            for turn in (if cli { -1 } else { 0 })..5 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (sent, end) = (sent.clone(), end.clone());
+                tokio::spawn(async move {
+                    // Closing with unread request bytes can reset the response before
+                    // the terminal event, which must never qualify for a follow-up.
+                    let mut socket = BufReader::new(socket);
+                    let mut size = None;
+                    loop {
+                        let mut line = String::new();
+                        assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            size = Some(value.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                    let mut buf = vec![0; size.unwrap()];
+                    socket.read_exact(&mut buf).await.unwrap();
+                    let mut head = format!(
+                        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_{turn}\",\"status\":\"in_progress\"}}}}\n\n"
+                    );
+                    if after_output || turn != 0 {
+                        head.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n");
+                    }
+                    let tail = format!(
+                        "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_{turn}\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}}}\n\n"
+                    );
+                    let len = head.len() + tail.len();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{head}").as_bytes()).await.unwrap();
+                    sent.send(turn).await.unwrap();
+                    if turn == 0 {
+                        let _ = socket.read(&mut buf).await;
+                        return;
+                    }
+                    if turn == 1 {
+                        end.notified().await;
+                    }
+                    socket.write_all(tail.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let request = |id: &str, text: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("session-id", HeaderValue::from_static(ISOLATION_IDS[0]));
+            let mut body = json!({"model":"gpt-5.4", "stream":true, "input":[{"role":"user","content":text.repeat(20)}]});
+            if cli && !matches!(id, "holder" | "initial") {
+                let user = |i: usize, text: &str| json!({"type":"message","role":"user","id":format!("msg_{}", ISOLATION_IDS[i]),"content":[{"type":"input_text","text":text}]});
+                body["store"] = json!(false);
+                body["client_metadata"] = json!({"session_id":ISOLATION_IDS[0],"thread_id":ISOLATION_IDS[0],"x-codex-installation-id":ISOLATION_IDS[1],"x-codex-window-id":format!("{}:0",ISOLATION_IDS[0])});
+                body["tools"] = json!([{"type":"namespace","name":"local","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}, {"type":"web_search","external_web_access":false}]);
+                body["input"] = json!([user(0, &text.repeat(20))]);
+                if id != "first" {
+                    body["input"].as_array_mut().unwrap().extend([
+                        user(1,"<turn_aborted>\nThe user interrupted the previous turn on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed.\n</turn_aborted>"),
+                        user(2,"continue"),
+                    ]);
+                }
+                if id == "third" {
+                    body["input"].as_array_mut().unwrap().extend([
+                        json!({"type":"message","role":"assistant","id":"msg_2","status":"completed","content":[{"type":"output_text","text":"hello","annotations":[]}]}),
+                        user(1,"one more"),
+                    ]);
+                }
+            } else if after_output {
+                body["store"] = json!(false);
+                if id == "resume" {
+                    body["input"].as_array_mut().unwrap().extend([
+                        json!({"role":"assistant", "content":"hello"}),
+                        json!({"role":"user", "content":"continue"}),
+                    ]);
+                }
+            }
+            UnifiedRequestContext {
+                request_id: id.into(),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".into(),
+                path: "/v1/responses".into(),
+                headers,
+                raw_body: Bytes::from(body.to_string()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+            }
+        };
+        // The real TUI already completed a turn in this session. Before first
+        // output a cancelled lease alone does not publish sticky ownership.
+        let mut home = None;
+        if cli {
+            let UnifiedExecutionOutcome::Stream(mut initial) = runner
+                .execute_unified(request("initial", "prior turn"))
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            while initial.body_rx.recv().await.is_some() {}
+            assert_eq!(hits.recv().await, Some(-1));
+            home = initial.selected_node;
+            assert!(home.is_some());
+        }
+        {
+            let mut first = Box::pin(runner.execute_unified(request("first", "original question")));
+            if after_output {
+                let UnifiedExecutionOutcome::Stream(mut stream) = first.await.unwrap() else {
+                    panic!()
+                };
+                while !String::from_utf8_lossy(&stream.body_rx.recv().await.unwrap())
+                    .contains("hello")
+                {}
+                assert_eq!(hits.recv().await, Some(0));
+            } else {
+                tokio::select! {
+                    out = &mut first => panic!("unexpected output {out:?}"),
+                    hit = hits.recv() => assert_eq!(hit, Some(0)),
+                }
+            }
+        }
+        while runner.engine().health().active_leases != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runner.engine().health().active_session_gates, 0);
+        let UnifiedExecutionOutcome::Stream(mut holder) = runner
+            .execute_unified(request("holder", "different question"))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(hits.recv().await, Some(1));
+        if cli {
+            assert_eq!(holder.selected_node, home);
+        }
+        assert_eq!(runner.engine().health().active_session_gates, 1);
+        let started = Instant::now();
+        let UnifiedExecutionOutcome::Stream(mut next) = timeout(
+            Duration::from_secs(1),
+            runner.execute_unified(request("resume", "original question")),
+        )
+        .await
+        .expect("resume blocked by the other turn")
+        .unwrap() else {
+            panic!()
+        };
+        eprintln!(
+            "after_output={after_output} loopback resume {:?}",
+            started.elapsed()
+        );
+        assert_eq!(hits.recv().await, Some(2));
+        assert_eq!(holder.selected_node == next.selected_node, cli);
+        let mut response = Vec::new();
+        while let Some(bytes) = next.body_rx.recv().await {
+            response.extend_from_slice(&bytes);
+        }
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.contains("response.completed"), "{response}");
+        if cli {
+            let UnifiedExecutionOutcome::Stream(mut third) = timeout(
+                Duration::from_secs(1),
+                runner.execute_unified(request("third", "original question")),
+            )
+            .await
+            .expect("third turn blocked")
+            .unwrap() else {
+                panic!()
+            };
+            assert_eq!(hits.recv().await, Some(3));
+            assert_eq!(holder.selected_node, third.selected_node);
+            while third.body_rx.recv().await.is_some() {}
+        }
+        assert_eq!(runner.engine().health().active_leases, 1);
+        finish.notify_one();
+        while holder.body_rx.recv().await.is_some() {}
+        assert_eq!(runner.engine().health().active_leases, 0);
+        assert_eq!(runner.engine().health().active_session_gates, 0);
+        assert!(hits.try_recv().is_err());
+        server.abort();
+    }
+    timeout(Duration::from_secs(5), run(after_output, cli))
+        .await
+        .unwrap();
+}
+
+// Codex ignores manual tiers. Without a weekly reset both slots tie, so the
+// second turn can rotate to B before A returns the scripted 429 or 503.
+pub(super) fn prefer_codex_slot_a(engine: &scheduler_core::SchedulerEngine) {
+    engine.update_telemetry(scheduler_proto::TelemetryBatchRequest {
+        source: scheduler_proto::TelemetrySource::ControlPlane,
+        nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+            node_key: "codex_vm:cvm-a".into(),
+            codex_weight_reset_7d_at_ms: Some(engine.now_ms() + 36 * 3_600_000),
+            ..Default::default()
+        }],
+    });
+}
 
 /// Sends two turns of one fixed client session under `key` through a fresh runner and returns
 /// what the serving account received. `switch` makes the first account answer 429.
@@ -2589,6 +4573,8 @@ async fn codex_isolation_turns(
         }),
     );
     api_key.id = key.into();
+
+    prefer_codex_slot_a(runner.engine());
 
     let [session, thread, parent] = ISOLATION_IDS;
     let window = format!("{thread}:2");
@@ -3337,6 +5323,7 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
 
     let (runner, api_key, bans) =
         codex_two_slot_runner(url_a, url_b, Arc::new(scheduler_core::SystemClock), true);
+    prefer_codex_slot_a(runner.engine());
     let mut hdrs = HeaderMap::new();
     hdrs.insert("session-id", HeaderValue::from_static("sess-codex-sw-1"));
     hdrs.insert("thread-id", HeaderValue::from_static("old-caller-thread"));

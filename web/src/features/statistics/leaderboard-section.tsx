@@ -39,6 +39,7 @@ import {
   COARSE_TAP,
   STATS_RANGES,
   cacheHitClass,
+  detailSinceNote,
   formatTtft,
 } from './stats-format'
 
@@ -72,7 +73,6 @@ type Column = {
   key: SortKey
   header: string
   mono?: boolean
-  /** 未排序时加粗，标记默认的排序口径（后端按 totalActualCost 降序）。 */
   defaultBold?: boolean
   value: (row: LeaderboardEntry) => number | null
   cell: (row: LeaderboardEntry) => ReactNode
@@ -245,7 +245,6 @@ export function LeaderboardSection({
     return [...rows].sort((a, b) => {
       const va = column.value(a)
       const vb = column.value(b)
-      // 空值永远排在实值之后，不随方向翻转。
       if (va == null && vb == null) return 0
       if (va == null) return 1
       if (vb == null) return -1
@@ -253,7 +252,6 @@ export function LeaderboardSection({
     })
   }, [entries, sortKey, sortDir])
 
-  // hub 的三态循环：升序 → 降序 → 取消。
   const handleSort = (key: SortKey) => {
     if (sortKey !== key) {
       setSortKey(key)
@@ -272,6 +270,9 @@ export function LeaderboardSection({
   const loading = board.isLoading || board.isPlaceholderData
   const err = Boolean(board.error && !board.data)
   const empty = PERIOD_EMPTY[period] ?? '暂无数据'
+  const partialNote = loading
+    ? null
+    : detailSinceNote(board.data?.detailSince, tz)
 
   const boardBody = (
     <>
@@ -295,6 +296,9 @@ export function LeaderboardSection({
         ))}
       </div>
 
+      {partialNote ? (
+        <p className='mb-3 text-xs text-muted-foreground'>{partialNote}</p>
+      ) : null}
       {loading || err || sorted.length === 0 ? (
         <Card
           role={loading ? 'status' : undefined}

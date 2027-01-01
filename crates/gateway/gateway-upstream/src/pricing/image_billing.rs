@@ -72,14 +72,13 @@ pub struct ImageBillingQuote {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImageAmount {
-    /// Both amounts are integer multiples of 10^-8 USD.
+    /// Integer multiples of 10^-8 USD.
     pub base: i64,
     pub actual: i64,
     pub units: u32,
     pub requests: u32,
 }
 
-/// Only numerical evidence crosses the persistence boundary.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct ImageTokens {
     pub input: u64,
@@ -89,6 +88,8 @@ pub struct ImageTokens {
     pub output: u64,
     pub image_output: u64,
     pub thoughts: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub image_usage_incomplete: bool,
 }
 
 fn modality(details: &Value, total: u64) -> Option<u64> {
@@ -156,19 +157,13 @@ impl ImageTokens {
             output,
             image_output,
             thoughts,
+            image_usage_incomplete: false,
         })
     }
 
     pub fn openai(u: &Value) -> Option<Self> {
         let usage = ImageUsageInput::from_usage_json(u, None, true);
-        let split = match u["input_tokens_details"].get("cached_tokens_details") {
-            Some(value) => Some((
-                value["text_tokens"].as_u64()?,
-                value["image_tokens"].as_u64()?,
-            )),
-            None => None,
-        };
-        let (_, image, _, cached_image) = usage.checked_inputs_with_cache(split)?;
+        let (_, image, _, cached_image) = usage.checked_inputs()?;
         Some(Self {
             input: usage.input_tokens,
             image_input: Some(image),
@@ -177,11 +172,29 @@ impl ImageTokens {
             output: usage.output_tokens,
             image_output: usage.output_tokens,
             thoughts: 0,
+            image_usage_incomplete: ImageUsageInput::cache_count_omitted(u),
         })
     }
 }
 
 impl PriceCatalog {
+    pub fn has_custom_image_price(&self, model: &str, provider: ImageProvider) -> bool {
+        if model.is_empty() || model.len() > 100 || model == "*" {
+            return false;
+        }
+        let platform = match provider {
+            ImageProvider::Openai => PricingPlatform::OpenAi,
+            ImageProvider::Google => PricingPlatform::Google,
+        };
+        let id = model.to_ascii_lowercase();
+        let compiled = self.compiled.load();
+        compiled
+            .pick_exact_override(platform, &id)
+            .map(|entry| &entry.price)
+            .or_else(|| compiled.models_dev.get(platform, &id)?.price.as_ref())
+            .is_some_and(|price| price.image.is_some())
+    }
+
     pub fn resolve_panel_price(&self, id: &str, at: i64) -> Option<ResolvedModelPrice> {
         if let Some(spec) = gateway_ir::resolve_image_model(id)
             && spec.provider == ImageProvider::Google
@@ -206,7 +219,6 @@ impl PriceCatalog {
         self.quote_for_policy(key, key.image_billing.as_ref()?, spec, n, at)
     }
 
-    /// Standard keys pay for the whole response's measured tokens, irrespective of image count.
     pub fn standard_image_cost(
         &self,
         key: &ApiKeyAuthRecord,
@@ -365,7 +377,7 @@ impl ImageBillingQuote {
         i64::try_from(sum.checked_add(500_000)? / 1_000_000).ok()
     }
 
-    /// Explicit failures bypass this calculator entirely. Only confirmed writes count.
+    /// Only confirmed writes count; failures bill only at fixed price and only after a confirmed image.
     pub fn settle(
         &self,
         delivered: u32,
@@ -460,6 +472,56 @@ mod tests {
         }
         for v in [0., -1., 0.000000001, 1e30, f64::INFINITY] {
             assert!(positive_price(v).is_none());
+        }
+    }
+
+    #[test]
+    fn omitted_image_cache_bills_full_inputs_without_claiming_a_reported_zero() {
+        let mut usage = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":50,"image_tokens":50}});
+        let quote = quote("gpt-image-2.6-flare", json!({"mode":"actual"}));
+        for missing in [true, false] {
+            let tokens = ImageTokens::openai(&usage).unwrap();
+            assert_eq!(quote.settle(2, Some(tokens), false).unwrap().base, 665000);
+            assert_eq!(
+                json!(tokens)
+                    .get("image_usage_incomplete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                missing
+            );
+            usage["cached_tokens"] = json!(0);
+        }
+    }
+
+    #[test]
+    fn official_image_cache_split_is_shared_by_tools_edits_and_multi_output_settlement() {
+        let cat = PriceCatalog::new();
+        for id in [
+            "gpt-image-2.6-flare",
+            "gpt-image-2.6-sunburst",
+            "gpt-image-2.5-flare",
+            "gpt-image-2.5-sunburst",
+        ] {
+            let mut u = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":40,"image_tokens":60},"cached_tokens":30,"cached_tokens_details":{"cached_text_tokens":10,"cached_image_tokens":20}});
+            let q = quote(id, json!({"mode":"actual"}));
+            let tokens = ImageTokens::openai(&u).unwrap();
+            for (n, cancel) in [(1, false), (4, false), (2, true), (0, true)] {
+                let a = q.settle(n, Some(tokens), cancel).unwrap();
+                assert_eq!((a.base, a.actual), (652250, 782700));
+            }
+            let tool = |value: &Value| {
+                cat.image_cost_from_usage(
+                    &ImageUsageInput::from_usage_json(value, Some(id.into()), false),
+                    0,
+                )
+            };
+            assert_eq!(tool(&u).image_cost, Some(0.0065225));
+            u["cached_tokens_details"]["cached_text_tokens"] = json!(11);
+            assert!(!tool(&u).known && ImageTokens::openai(&u).is_none());
+            u.as_object_mut().unwrap().remove("cached_tokens_details");
+            assert!(!tool(&u).known && ImageTokens::openai(&u).is_none());
+            u["input_tokens_details"] = json!({"text_tokens":100,"image_tokens":0});
+            assert_eq!(tool(&u).image_cost, Some(0.0063875));
         }
     }
 

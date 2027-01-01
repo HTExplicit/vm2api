@@ -1,8 +1,3 @@
-//! Cost columns of the slot list: `accountWindowsForBilling`, `indexBillingAccounts`,
-//! `lookupBilling`, `applyCostFields`, `windowEstimates`, `applyLifetimeUsage`, `stampVmBilling`
-//! (src/lib/admin/panel-api.mjs:3493-3730), `estimateWindow` (admin/window-estimate.mjs:27) and
-//! `cacheHitStats` (admin/cache-metrics.mjs:7).
-
 use super::js::{at, date_parse, num, number, number_or0, or, string, truthy};
 use super::quota::{parse_reset_ms, quota_from_account, to_percent_used};
 use serde_json::{Map, Value, json};
@@ -38,7 +33,6 @@ fn account_vm_key(account: &str, vm: &str) -> String {
     format!("account-vm:{}", json!([account, vm]))
 }
 
-/// `indexBillingAccounts(billing)`.
 pub fn index_billing_accounts(billing: &Value) -> HashMap<String, Value> {
     let mut map: HashMap<String, Value> = HashMap::new();
     let mut set = |key: String, row: &Value| match map.get(&key) {
@@ -83,7 +77,6 @@ fn codex_org_uuid(v: &Value) -> Option<&Value> {
         .flatten()
 }
 
-/// Usage logs still join on (real account UUID, VM id). Only the window source is scoped.
 pub(crate) fn scoped_billing_uuid(vm: &Value) -> Option<&Value> {
     let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
     vm2_sched_helpers::claude::scoped_identity(&key)?;
@@ -91,8 +84,11 @@ pub(crate) fn scoped_billing_uuid(vm: &Value) -> Option<&Value> {
         .or_else(|| vm.get("account_uuid"))
 }
 
-/// `lookupBilling(index, accOrVm)`.
 pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Option<&'a Value> {
+    // Unbound slots must not inherit a previous or deleted tenant's billing or 24h health stats.
+    if v.get("has_token") == Some(&Value::Bool(false)) {
+        return None;
+    }
     let k = |p: &str, f: &str| truthy(v.get(f)).then(|| format!("{p}{}", string(v.get(f))));
     let codex_org = codex_org_uuid(v).map(|u| format!("id:{}", string(Some(u))));
     let accounts: Vec<String> = [
@@ -107,8 +103,7 @@ pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Optio
     let vm = or(&[v.get("vm_id"), v.get("id")])
         .filter(|id| truthy(Some(id)))
         .map(|id| string(Some(id)));
-    // A Business organization can contain multiple independently used slots. Keep
-    // their (account, VM) rows separate before trying legacy single-key fallbacks.
+    // Keep (account, VM) rows separate for multi-slot Business orgs before single-key fallbacks.
     let mut keys: Vec<String> = vm
         .as_ref()
         .into_iter()
@@ -134,11 +129,11 @@ pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Optio
             continue;
         };
         if let Some(vm) = &vm {
-            // Do not borrow a sibling slot's row, even when our slot has no usage.
+            // Do not borrow a sibling slot's row, even when this slot has no usage.
             if truthy(row.get("vm_id")) && string(row.get("vm_id")) != *vm {
                 continue;
             }
-            // A reused VM can also retain rows for its previous credential.
+            // A reused VM can retain rows for its previous credential.
             if !accounts.is_empty() && truthy(row.get("account_id")) {
                 let account = string(row.get("account_id"));
                 if account != *vm && !accounts.contains(&account) {
@@ -155,7 +150,6 @@ pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Optio
     leftover
 }
 
-/// `billingWindowOf(accountId, vmId, vm, q)` (Claude).
 fn billing_window_of(
     account_id: Option<&Value>,
     vm_id: Option<&Value>,
@@ -177,7 +171,6 @@ fn billing_window_of(
     })
 }
 
-/// `accountWindowsForBilling(accountQuota, vms, snap)`.
 pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) -> Vec<Value> {
     let by_vm: HashMap<String, &Value> = vms.iter().map(|v| (string(v.get("id")), v)).collect();
     let mut out = Vec::new();
@@ -192,7 +185,6 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
         };
         let vm = by_vm.get(&string(vm_id)).copied().unwrap_or(&fallback);
         if scoped_billing_uuid(vm).is_some() {
-            // Select one row per slot below, even when both pre- and post-upgrade rows exist.
             continue;
         }
         let q = quota_from_account(Some(acc), None, now);
@@ -221,7 +213,6 @@ fn round_to(v: f64, digits: i32) -> f64 {
     super::js::round(v * f) / f
 }
 
-/// `estimateWindow({...})`.
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_window(
     spent: Option<&Value>,
@@ -300,7 +291,6 @@ fn token_total(c: Option<&Value>) -> f64 {
     .sum()
 }
 
-/// `applyCostFields(target, cost, { coveredSince })` + `windowEstimates`.
 pub fn apply_cost_fields(
     target: &mut Map<String, Value>,
     cost: Option<&Value>,
@@ -373,6 +363,10 @@ pub fn apply_cost_fields(
         );
     }
     target.insert(
+        "window_7d_start".into(),
+        at(cost, "window_7d_start").cloned().unwrap_or(Value::Null),
+    );
+    target.insert(
         "health_24h".into(),
         match at(cost, "health_24h") {
             Some(a @ Value::Array(_)) => a.clone(),
@@ -442,21 +436,43 @@ pub(crate) fn index_lifetime_accounts(billing: &Value) -> Option<HashMap<String,
     )
 }
 
-fn is_synthetic_lifecycle_source(lc: &Value) -> bool {
-    lc.get("load_source")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .is_some_and(|s| matches!(s.as_str(), "backfill" | "traffic_auto_open"))
+fn codex_window_is_current_member(
+    vm: &Map<String, Value>,
+    lifecycle: Option<&Value>,
+    account_key: &str,
+) -> bool {
+    let Some(lifecycle) = lifecycle else {
+        return false;
+    };
+    if !truthy(lifecycle.get("email")) || string(lifecycle.get("credential_key")) != account_key {
+        return false;
+    }
+    let Some(loaded_at) = date_parse(&string(lifecycle.get("loaded_at"))) else {
+        return false;
+    };
+    let Some(window_start) = date_parse(&string(vm.get("window_7d_start"))) else {
+        return false;
+    };
+    if loaded_at > window_start {
+        return false;
+    }
+    let Some(vm_owner) = vm.get("owner_user_id").filter(|v| truthy(Some(v))) else {
+        return false;
+    };
+    let Some(lifecycle_owner) = lifecycle.get("owner_user_id").filter(|v| truthy(Some(v))) else {
+        return false;
+    };
+    string(Some(vm_owner)) == string(Some(lifecycle_owner))
 }
 
-/// `applyLifetimeUsage(vm, index)`.
 pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, &Value>) {
-    // The slot changed tenants: its own lifecycle, zero included, or nothing.
+    // Slot changed tenants: use only its own lifecycle, never archived account totals.
     if truthy(vm.get("billing_restarted")) {
         return;
     }
+    let is_codex = super::summary::is_codex_vm_val(&Value::Object(vm.clone()));
     let key = if truthy(vm.get("has_token")) {
-        if super::summary::is_codex_vm_val(&Value::Object(vm.clone())) {
+        if is_codex {
             truthy(vm.get("org_uuid")).then(|| format!("openai:{}", string(vm.get("org_uuid"))))
         } else {
             truthy(vm.get("account_uuid")).then(|| string(vm.get("account_uuid")))
@@ -464,49 +480,87 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
     } else {
         None
     };
-    let row = key.and_then(|key| index.get(&key).copied());
-    let archive_cost = number_or0(row.and_then(|r| r.get("total_cost")));
-    let archive_tokens = number_or0(row.and_then(|r| r.get("total_tokens")));
-    let archive_has_cost = archive_cost > 0.0;
-    let archive_has_usage = archive_has_cost || archive_tokens > 0.0;
-    // A zero-cost lifecycle (e.g. only failed/0-cost requests) must never shadow positive archived
-    // account spend. Synthetic lifecycles created mid-history (`backfill` / `traffic_auto_open`)
-    // also must not shadow larger archived spend on the same bound account.
-    let lifecycle = vm.get("credential_lifecycle").filter(|lc| {
-        if !truthy(Some(lc)) {
-            return false;
-        }
-        if !archive_has_usage {
-            return true;
-        }
-        let lc_cost = number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")));
-        let lc_tokens = number_or0(lc.get("total_tokens"));
-        let has_matching_usage = if archive_has_cost {
-            lc_cost > 0.0
-        } else {
-            lc_cost > 0.0 || lc_tokens > 0.0
-        };
-        if !has_matching_usage {
-            return false;
-        }
-        !(is_synthetic_lifecycle_source(lc)
-            && (archive_cost > lc_cost || (archive_cost == lc_cost && archive_tokens > lc_tokens)))
-    });
-    let usage = match lifecycle {
-        Some(lc) => json!({
-            "cost": num(number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")))),
-            "tokens": num(number_or0(lc.get("total_tokens"))),
-            "requests": num(number_or0(lc.get("requests"))),
-        }),
-        None => json!({
-            "cost": num(archive_cost),
-            "tokens": num(archive_tokens),
-        }),
+    let row = key.as_ref().and_then(|key| index.get(key).copied());
+    // Codex rows are org-scoped so only the active lifecycle is member-safe; take max of
+    // independent lower bounds and never sum overlapping counters.
+    let archive_cost = if !is_codex {
+        number_or0(row.and_then(|r| r.get("total_cost")))
+    } else {
+        0.0
     };
+    let archive_tokens = if !is_codex {
+        number_or0(row.and_then(|r| r.get("total_tokens")))
+    } else {
+        0.0
+    };
+    let archive_requests = if !is_codex {
+        number_or0(row.and_then(|r| r.get("requests")))
+    } else {
+        0.0
+    };
+    let lifecycle = vm.get("credential_lifecycle").filter(|lc| truthy(Some(lc)));
+    let lifecycle_cost =
+        number_or0(lifecycle.and_then(|lc| lc.get("actual_cost").or_else(|| lc.get("total_cost"))));
+    let lifecycle_tokens = number_or0(lifecycle.and_then(|lc| lc.get("total_tokens")));
+    let lifecycle_requests = number_or0(lifecycle.and_then(|lc| lc.get("requests")));
+    let allow_window_fallback = !is_codex
+        || codex_window_is_current_member(vm, lifecycle, key.as_deref().unwrap_or_default());
+    let window_cost = if allow_window_fallback {
+        number_or0(vm.get("window_7d_cost"))
+    } else {
+        0.0
+    };
+    let today_cost = if allow_window_fallback {
+        number_or0(vm.get("today_cost"))
+    } else {
+        0.0
+    };
+    let window_tokens = if allow_window_fallback {
+        number_or0(vm.get("window_7d_tokens"))
+    } else {
+        0.0
+    };
+    let today_tokens = if allow_window_fallback {
+        number_or0(vm.get("today_tokens"))
+    } else {
+        0.0
+    };
+    let window_requests = if allow_window_fallback {
+        number_or0(vm.get("window_7d_requests"))
+    } else {
+        0.0
+    };
+    let today_requests = if allow_window_fallback {
+        number_or0(vm.get("today_requests"))
+    } else {
+        0.0
+    };
+    let cost = [archive_cost, lifecycle_cost, window_cost, today_cost]
+        .into_iter()
+        .fold(0.0, f64::max);
+    let tokens = [
+        archive_tokens,
+        lifecycle_tokens,
+        window_tokens,
+        today_tokens,
+    ]
+    .into_iter()
+    .fold(0.0, f64::max);
+    let requests = [
+        archive_requests,
+        lifecycle_requests,
+        window_requests,
+        today_requests,
+    ]
+    .into_iter()
+    .fold(0.0, f64::max);
+    let mut usage = json!({"cost": num(cost), "tokens": num(tokens)});
+    if lifecycle.is_some() || requests > 0.0 {
+        usage["requests"] = num(requests);
+    }
     vm.insert("lifetime_usage".into(), usage);
 }
 
-/// `stampVmBilling(vms, billing, accounts)` (the return value is not used by the list).
 pub fn stamp_vm_billing(items: &mut [Value], billing: Option<&Value>, now: f64) {
     let Some(billing) = billing.filter(|b| truthy(Some(b))) else {
         return;
@@ -521,6 +575,53 @@ pub fn stamp_vm_billing(items: &mut [Value], billing: Option<&Value>, now: f64) 
             if let Some(l) = &lifetime {
                 apply_lifetime_usage(m, l);
             }
+        }
+    }
+}
+
+/// Per-tenant `(cost row, coverage start)` after a tenant change; windows starting earlier get no estimate.
+pub(crate) fn cost_since_change(
+    inputs: &super::view::ListInputs,
+    slot: &Value,
+) -> Option<(Option<Value>, Option<Value>)> {
+    let since = inputs.billing_since_change.as_ref()?;
+    let changed_at = *inputs.billing_restarted.get(&string(slot.get("id")))?;
+    let cost = lookup_billing(&index_billing_accounts(since), slot).cloned();
+    let logs = inputs
+        .billing
+        .as_ref()
+        .and_then(|b| date_parse(b.get("log_coverage_start")?.as_str()?));
+    let covered = logs
+        .zip(changed_at)
+        .map(|(logs, at)| json!(super::js::iso(logs.max(at as f64))));
+    Some((cost, covered))
+}
+
+pub(crate) fn clear_account_counters(m: &mut Map<String, Value>) {
+    for k in [
+        "requests",
+        "tokens_in",
+        "tokens_out",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+    ] {
+        if let Some(v) = m.get_mut(k) {
+            *v = json!(0);
+        }
+    }
+}
+
+pub(crate) fn stamp_billing_since_change(
+    items: &mut [Value],
+    inputs: &super::view::ListInputs,
+    now: f64,
+) {
+    for item in items {
+        if let Some((cost, covered)) = cost_since_change(inputs, item)
+            && let Value::Object(m) = item
+        {
+            clear_account_counters(m);
+            apply_cost_fields(m, cost.as_ref(), covered.as_ref(), now);
         }
     }
 }
@@ -623,6 +724,270 @@ mod tests {
         stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
         assert_eq!(list[0]["lifetime_usage"], vm["lifetime_usage"]);
         assert_eq!(dashboard[0]["lifetime_usage"], vm["lifetime_usage"]);
+    }
+
+    #[tokio::test]
+    async fn recovered_codex_usage_stays_after_log_cleanup_in_list_detail_and_dashboard() {
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            std::sync::Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        {
+            let c = pool.get().await.unwrap();
+            c.batch_execute(
+                "CREATE TEMP TABLE lifecycle_test_anchor(id int); SET search_path=pg_temp;",
+            )
+            .await
+            .unwrap();
+            for (name, sql) in vm2_store::migrations::EMBEDDED_MIGRATIONS {
+                if name.contains("credential_lifecycle") {
+                    c.batch_execute(sql).await.unwrap();
+                }
+            }
+            c.batch_execute(
+                "CREATE TEMP TABLE usage_logs (
+                    vm_id text,account_id text,final_account_id text,usage_account_id text,
+                    vm_owner_user_id text,created_at text,status int,error_code text,
+                    input_tokens bigint,output_tokens bigint,cache_read_tokens bigint,cache_creation_tokens bigint,
+                    total_cost float8,actual_cost float8,duration_ms bigint,first_token_ms bigint);
+                 INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,email,status,loaded_at,ended_at,created_at,updated_at,
+                     load_source,last_used_at,requests,input_tokens,total_cost,actual_cost)
+                 VALUES ('auto','openai:slot:slot-a','openai','slot-a',NULL,'swapped',
+                    '2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z','2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z',
+                    'traffic_auto_open','2026-12-24T00:10:00.000Z',1,350,999,999),
+                    ('json','openai:shared-org','openai','slot-a','member@example.invalid','active',
+                    '2026-12-24T00:10:00.000Z',NULL,'2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z',
+                    'json',NULL,0,0,0,0);
+                 INSERT INTO usage_logs(vm_id,usage_account_id,created_at,status,input_tokens,total_cost,actual_cost)
+                 VALUES ('slot-a','openai:shared-org','2026-12-24T00:20:00.000Z',200,350,26,13);",
+            )
+            .await
+            .unwrap();
+        }
+        let repo = store.credential_lifecycles();
+        assert_eq!(
+            repo.name_auto_opened_codex(
+                "slot-a",
+                "openai:shared-org",
+                Some("member@example.invalid")
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let billing = json!({
+            "lifetime_accounts": [{"account_id":"openai:shared-org","total_cost":9000,"total_tokens":900000}],
+            "accounts": []
+        });
+        let raw = json!({"id":"slot-a","platform":"openai","codex":{"has_access":true,"chatgpt_account_id":"shared-org"}});
+        let public = super::super::lifecycle_view::format_lifecycle_summary(
+            &serde_json::to_value(repo.get_active_by_slot("slot-a").await.unwrap().unwrap())
+                .unwrap(),
+            0.0,
+        )
+        .unwrap();
+        let build = |public: Value| {
+            build_vm_detail(
+                "slot-a",
+                Some(&raw),
+                &[],
+                &ListInputs {
+                    billing: Some(billing.clone()),
+                    ..Default::default()
+                },
+                &DetailFacts {
+                    lifecycle_detail: Some(json!({"credential_lifecycle": public})),
+                    ..Default::default()
+                },
+                "admin",
+                None,
+                true,
+                0.0,
+            )
+        };
+        let detail = build(public).unwrap();
+        let before = detail["data"]["vm"]["lifetime_usage"].clone();
+        assert_eq!(before, json!({"cost":999,"tokens":350,"requests":1}));
+
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("DELETE FROM usage_logs")
+            .await
+            .unwrap();
+        store.caches().lifecycle_recovery.remove("json");
+        let after_public = super::super::lifecycle_view::format_lifecycle_summary(
+            &serde_json::to_value(repo.get_active_by_slot("slot-a").await.unwrap().unwrap())
+                .unwrap(),
+            0.0,
+        )
+        .unwrap();
+        let after_detail = build(after_public).unwrap();
+        let mut list = [after_detail["data"]["vm"].clone()];
+        let mut dashboard = list.clone();
+        let billing = json!({
+            "lifetime_accounts": [{"account_id":"openai:shared-org","total_cost":9000,"total_tokens":900000}],
+            "accounts": []
+        });
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        assert_eq!(after_detail["data"]["vm"]["lifetime_usage"], before);
+        assert_eq!(list[0]["lifetime_usage"], before);
+        assert_eq!(dashboard[0]["lifetime_usage"], before);
+    }
+
+    #[test]
+    fn codex_member_window_fallback_requires_the_current_member_for_the_whole_window() {
+        let raw = json!({
+            "id": "slot-a",
+            "owner_user_id": "tenant-a",
+            "platform": "openai",
+            "codex": {"has_access": true, "chatgpt_account_id": "shared-org"}
+        });
+        let lifecycle = json!({
+            "lifecycle_id": "current",
+            "credential_key": "openai:shared-org",
+            "provider": "openai",
+            "email": "b@example.invalid",
+            "owner_user_id": "tenant-a",
+            "loaded_at": "2026-12-29T00:00:00.000Z",
+            "requests": 2,
+            "total_tokens": 200,
+            "total_cost": 20.0,
+            "actual_cost": 20.0
+        });
+        let billing = json!({
+            "accounts": [{
+                "account_id": "shared-org",
+                "vm_id": "slot-a",
+                "today_cost": 100.0,
+                "today_input_tokens": 500,
+                "today_requests": 100,
+                "window_7d_cost": 100.0,
+                "window_7d_tokens": 1000,
+                "window_7d_requests": 100,
+                "window_7d_start": "2026-12-24T00:00:00.000Z"
+            }],
+            "lifetime_accounts": []
+        });
+        let facts = DetailFacts {
+            lifecycle_detail: Some(json!({"credential_lifecycle": lifecycle})),
+            ..Default::default()
+        };
+        let inputs = ListInputs {
+            billing: Some(billing.clone()),
+            ..Default::default()
+        };
+        let detail = build_vm_detail(
+            "slot-a",
+            Some(&raw),
+            &[],
+            &inputs,
+            &facts,
+            "admin",
+            None,
+            true,
+            0.0,
+        )
+        .unwrap();
+        let expected = json!({"cost": 20, "tokens": 200, "requests": 2});
+        assert_eq!(detail["data"]["vm"]["lifetime_usage"], expected);
+
+        let mut list = [detail["data"]["vm"].clone()];
+        let mut dashboard = list.clone();
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        assert_eq!(list[0]["lifetime_usage"], expected);
+        assert_eq!(dashboard[0]["lifetime_usage"], expected);
+
+        let zero_windows = json!({
+            "accounts": [{
+                "account_id": "shared-org",
+                "vm_id": "slot-a",
+                "today_cost": 0.0,
+                "today_input_tokens": 0,
+                "today_requests": 0,
+                "window_7d_cost": 0.0,
+                "window_7d_tokens": 0,
+                "window_7d_requests": 0,
+                "window_7d_start": "2026-12-24T00:00:00.000Z"
+            }],
+            "lifetime_accounts": []
+        });
+        let mut after = [detail["data"]["vm"].clone()];
+        stamp_vm_billing(&mut after, Some(&zero_windows), 0.0);
+        assert_eq!(after[0]["lifetime_usage"], expected);
+    }
+
+    #[test]
+    fn non_codex_archive_keeps_lifetime_usage_when_windows_become_zero() {
+        let billing = json!({
+            "accounts": [
+                {
+                    "account_id": "claude-account",
+                    "vm_id": "claude-slot",
+                    "today_cost": 200.0,
+                    "today_requests": 20,
+                    "window_7d_cost": 200.0,
+                    "window_7d_tokens": 2000,
+                    "window_7d_requests": 20
+                },
+                {
+                    "account_id": "gemini-account",
+                    "vm_id": "gemini-slot",
+                    "today_cost": 200.0,
+                    "today_requests": 20,
+                    "window_7d_cost": 200.0,
+                    "window_7d_tokens": 2000,
+                    "window_7d_requests": 20
+                }
+            ],
+            "lifetime_accounts": [
+                {"account_id": "claude-account", "total_cost": 200.0, "total_tokens": 2000},
+                {"account_id": "gemini-account", "total_cost": 200.0, "total_tokens": 2000}
+            ]
+        });
+        let mut vms = [
+            json!({
+                "id": "claude-slot",
+                "platform": "anthropic",
+                "has_token": true,
+                "account_uuid": "claude-account",
+                "credential_lifecycle": {"requests": 20}
+            }),
+            json!({
+                "id": "gemini-slot",
+                "platform": "gemini",
+                "has_token": true,
+                "account_uuid": "gemini-account",
+                "credential_lifecycle": {"requests": 20}
+            }),
+        ];
+        stamp_vm_billing(&mut vms, Some(&billing), 0.0);
+        let expected = json!({"cost": 200, "tokens": 2000, "requests": 20});
+        assert_eq!(vms[0]["lifetime_usage"], expected);
+        assert_eq!(vms[1]["lifetime_usage"], expected);
+
+        let zero_windows = json!({
+            "accounts": [
+                {"account_id": "claude-account", "vm_id": "claude-slot"},
+                {"account_id": "gemini-account", "vm_id": "gemini-slot"}
+            ],
+            "lifetime_accounts": [
+                {"account_id": "claude-account", "total_cost": 200.0, "total_tokens": 2000},
+                {"account_id": "gemini-account", "total_cost": 200.0, "total_tokens": 2000}
+            ]
+        });
+        stamp_vm_billing(&mut vms, Some(&zero_windows), 0.0);
+        assert_eq!(vms[0]["lifetime_usage"], expected);
+        assert_eq!(vms[1]["lifetime_usage"], expected);
     }
 
     #[test]
@@ -765,31 +1130,74 @@ mod tests {
                 json!({"cost": 20.5, "tokens": 1000}),
             ),
         ] {
+            let codex = crate::handlers::slots::summary::is_codex_vm_val(&raw);
+            let archived_or_zero = if codex {
+                json!({"cost": 0, "tokens": 0})
+            } else {
+                archived.clone()
+            };
             for (lifecycle, expected) in [
-                (Value::Null, archived.clone()),
+                (Value::Null, archived_or_zero.clone()),
                 (
                     json!({"requests": 0, "total_cost": 0, "total_tokens": 0}),
-                    archived.clone(),
+                    {
+                        let mut v = archived_or_zero.clone();
+                        v["requests"] = 0.into();
+                        v
+                    },
                 ),
                 (
                     json!({"requests": 3, "total_cost": 0, "total_tokens": 0}),
-                    archived.clone(),
+                    {
+                        let mut v = archived_or_zero.clone();
+                        v["requests"] = 3.into();
+                        v
+                    },
                 ),
                 (
                     json!({"requests": 10, "total_cost": 0, "total_tokens": 500}),
-                    archived.clone(),
+                    {
+                        let mut v = archived_or_zero.clone();
+                        v["tokens"] = if codex { 500.into() } else { 900.into() };
+                        v["requests"] = 10.into();
+                        v
+                    },
                 ),
                 (
                     json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5, "load_source": "backfill"}),
-                    archived.clone(),
+                    if codex {
+                        json!({"cost": 2.5, "tokens": 180, "requests": 5})
+                    } else {
+                        {
+                            let mut v = archived.clone();
+                            v["requests"] = 5.into();
+                            v
+                        }
+                    },
                 ),
                 (
                     json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5, "load_source": "traffic_auto_open"}),
-                    archived,
+                    if codex {
+                        json!({"cost": 2.5, "tokens": 180, "requests": 5})
+                    } else {
+                        {
+                            let mut v = archived.clone();
+                            v["requests"] = 5.into();
+                            v
+                        }
+                    },
                 ),
                 (
                     json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5}),
-                    json!({"cost": 2.5, "tokens": 180, "requests": 5}),
+                    if codex {
+                        json!({"cost": 2.5, "tokens": 180, "requests": 5})
+                    } else {
+                        {
+                            let mut v = archived.clone();
+                            v["requests"] = 5.into();
+                            v
+                        }
+                    },
                 ),
                 (
                     json!({"total_cost": 30, "total_tokens": 1500, "requests": 20, "load_source": "backfill"}),
@@ -825,10 +1233,9 @@ mod tests {
                 assert_eq!(dashboard[0]["lifetime_usage"], expected);
             }
 
-            // The slot changed tenants: the archive holds the previous one's spend.
             let restarted = ListInputs {
                 billing: Some(billing.clone()),
-                billing_restarted: ["vm-01".to_owned()].into(),
+                billing_restarted: [("vm-01".to_owned(), None)].into(),
                 ..Default::default()
             };
             for (lifecycle, expected) in [
@@ -857,7 +1264,6 @@ mod tests {
                     true,
                     0.0,
                 );
-                // `raw` has no owner, so a tenant sees no lifecycle; the operator sees `lifecycle`.
                 assert_eq!(
                     detail.unwrap()["data"]["vm"]["lifetime_usage"],
                     json!({"cost": 0, "tokens": 0, "requests": 0})
@@ -882,6 +1288,128 @@ mod tests {
                 assert_eq!(dashboard[0]["lifetime_usage"], expected);
             }
         }
+    }
+
+    #[test]
+    fn lifetime_usage_keeps_all_same_account_history_when_current_lifecycle_is_smaller() {
+        let billing = json!({
+            "accounts": [{
+                "account_id": "claude-account",
+                "vm_id": "slot-01",
+                "today_cost": 312.4,
+                "window_7d_cost": 1376.97,
+                "window_7d_tokens": 90000,
+                "today_requests": 22
+            }],
+            "lifetime_accounts": [{
+                "account_id": "claude-account",
+                "total_cost": 1728.63,
+                "total_tokens": 125000
+            }]
+        });
+        let raw = json!({
+            "id": "slot-01",
+            "platform": "anthropic",
+            "claude": {"has_access": true, "account_uuid": "claude-account"}
+        });
+        let facts = DetailFacts {
+            lifecycle_detail: Some(json!({
+                "credential_lifecycle": {
+                    "lifecycle_id": "current",
+                    "credential_key": "claude-account",
+                    "provider": "anthropic",
+                    "requests": 5,
+                    "total_tokens": 30000,
+                    "total_cost": 405.80,
+                    "actual_cost": 405.80
+                }
+            })),
+            ..Default::default()
+        };
+        let inputs = ListInputs {
+            billing: Some(billing.clone()),
+            ..Default::default()
+        };
+        let detail = build_vm_detail(
+            "slot-01",
+            Some(&raw),
+            &[],
+            &inputs,
+            &facts,
+            "admin",
+            None,
+            true,
+            0.0,
+        )
+        .unwrap();
+        let expected = json!({"cost": 1728.63, "tokens": 125000, "requests": 22});
+        assert_eq!(detail["data"]["vm"]["lifetime_usage"], expected);
+
+        let mut list = [detail["data"]["vm"].clone()];
+        let mut dashboard = list.clone();
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        assert_eq!(list[0]["lifetime_usage"], expected);
+        assert_eq!(dashboard[0]["lifetime_usage"], expected);
+        assert!(
+            list[0]["lifetime_usage"]["cost"].as_f64().unwrap()
+                >= list[0]["window_7d_cost"].as_f64().unwrap()
+        );
+        assert!(
+            list[0]["lifetime_usage"]["cost"].as_f64().unwrap()
+                >= list[0]["today_cost"].as_f64().unwrap()
+        );
+        assert!(
+            list[0]["lifetime_usage"]["tokens"].as_f64().unwrap()
+                >= list[0]["window_7d_tokens"].as_f64().unwrap()
+        );
+        assert!(
+            list[0]["lifetime_usage"]["requests"].as_f64().unwrap()
+                >= list[0]["today_requests"].as_f64().unwrap()
+        );
+    }
+
+    #[test]
+    fn empty_slot_without_token_does_not_inherit_previous_billing_or_health() {
+        let billing = json!({"accounts": [{
+            "account_id": "previous-account",
+            "vm_id": "vm-20",
+            "today_cost": 50.0,
+            "today_requests": 338,
+            "total_cost": 384.17,
+            "health_24h": [{"hour": "00:00", "ok": 505, "err": 1}]
+        }]});
+        let empty_vm = json!({"id": "vm-20", "platform": "openai", "has_token": false});
+        assert!(lookup_billing(&index_billing_accounts(&billing), &empty_vm).is_none());
+        assert!(
+            crate::p10::dashboard::lookup_billing(
+                &crate::p10::dashboard::index_billing(Some(&billing)),
+                &empty_vm
+            )
+            .is_none()
+        );
+        let mut list = [empty_vm.clone()];
+        let mut dashboard = [empty_vm];
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        for item in [&list[0], &dashboard[0]] {
+            assert_eq!(item["today_cost"], 0);
+            assert_eq!(item["today_requests"], 0);
+            assert_eq!(item["total_cost"], 0);
+            assert_eq!(item["health_24h"], Value::Null);
+        }
+
+        let bound_vm = json!({
+            "id": "vm-20",
+            "platform": "openai",
+            "has_token": true,
+            "org_uuid": "previous-account"
+        });
+        let billing_index = index_billing_accounts(&billing);
+        let matched = lookup_billing(&billing_index, &bound_vm)
+            .expect("bound slot must still match its own billing row");
+        assert_eq!(matched["today_cost"], 50.0);
+        assert_eq!(matched["today_requests"], 338);
     }
 
     #[test]
@@ -954,7 +1482,6 @@ mod tests {
             Some(&json!(12.5))
         );
 
-        // Claude slots must NOT match a billing row via `org_uuid`.
         let claude_summary = json!({
             "id": "vm-08",
             "platform": "anthropic",
@@ -964,7 +1491,6 @@ mod tests {
         assert!(lookup_billing(&idx, &claude_summary).is_none());
         assert!(crate::p10::dashboard::lookup_billing(&dash_idx, &claude_summary).is_none());
 
-        // `account_windows_for_billing` aligns Codex 5h/7d windows under `org_uuid`.
         let windows = account_windows_for_billing(&[], &[codex_summary], 0.0);
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0]["account_id"], json!("acct-codex-7"));
@@ -972,7 +1498,6 @@ mod tests {
         assert_eq!(windows[0]["reset_5h"], json!("2026-12-20T05:00:00.000Z"));
         assert_eq!(windows[0]["reset_7d"], json!("2026-12-26T00:00:00.000Z"));
 
-        // `detail_billing_scope` resolves Codex `account_id` from `org_uuid`.
         let raw_codex = json!({
             "id": "vm-07",
             "platform": "openai",

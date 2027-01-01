@@ -46,10 +46,13 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   }
 })
 
-function renderOverview(summary: Record<string, unknown>) {
+function renderOverview(
+  summary: Record<string, unknown>,
+  rest: Record<string, unknown> = { ops: {} }
+) {
   overviewState.queryKeys = []
   overviewState.current = {
-    data: { summary, ops: {} },
+    data: { summary, ...rest },
     isLoading: false,
     error: null,
   }
@@ -65,7 +68,7 @@ describe('overview cache wording', () => {
       requests: 7,
       peak_5h: 0.42,
     })
-    expect(html).toContain('请求 · 缓存命中率 25%')
+    expect(html).toContain('累计请求 · 缓存命中率 25%')
     expect(html).toContain('输入 10 / 输出 20 Token')
     expect(overviewState.queryKeys).toContainEqual(['panel', 'dashboard'])
     expect(overviewState.queryKeys).not.toContainEqual(['panel', 'usage'])
@@ -73,7 +76,59 @@ describe('overview cache wording', () => {
 
   it('keeps a dash when no cache rate can be calculated', () => {
     const html = renderOverview({ tokens_in: 0, tokens_out: 0 })
-    expect(html).toContain('请求 · 缓存命中率 —')
+    expect(html).toContain('缓存命中率 —')
+  })
+
+  it('shows unknown totals as a dash instead of zero', () => {
+    const html = renderOverview({
+      requests: null,
+      tokens_in: null,
+      tokens_out: null,
+      cache_hit_rate: null,
+    })
+    expect(html).toContain('累计用量暂不可用')
+    expect(html).not.toContain('输入 0 / 输出 0 Token')
+  })
+
+  it('alerts on errors of the last hour and never reads a failed query as zero', () => {
+    expect(renderOverview({}, { ops: { requests: 9, errors: 3 } })).toContain(
+      '近 1 小时错误 3'
+    )
+    const clean = renderOverview({}, { ops: { requests: 9, errors: 0 } })
+    expect(clean).not.toContain('近 1 小时错误')
+    const failed = renderOverview({}, { ops: null })
+    expect(failed).toContain('近 1 小时错误数暂不可用')
+    expect(failed).toContain('近 1 小时统计暂不可用')
+    expect(failed).not.toContain('0 样本')
+  })
+
+  it('takes the 5h peak from every usable credential, Codex included', () => {
+    const vms = [
+      { id: 'c', has_token: true, utilization_5h: 0.2 },
+      {
+        id: 'x',
+        has_token: true,
+        platform: 'openai',
+        codex_usage: { windows: [{ id: '5h', used_percent: 91 }] },
+      },
+    ]
+    const html = renderOverview({ peak_5h: 0.2 }, { vms, ops: {} })
+    expect(html.slice(html.indexOf('5h 额度使用率'))).toMatch(
+      /^5h 额度使用率<\/div><div[^>]*>91</
+    )
+  })
+
+  it('measures the process bar against machine memory', () => {
+    const html = renderOverview(
+      {},
+      {
+        ops: {},
+        host: { rss: 25, mem_total: 100, heap_used: 25, heap_total: 25 },
+      }
+    )
+    expect(html.slice(html.indexOf('>进程<'))).toMatch(
+      /^>进程<\/span><div[^>]*><div[^>]*scaleX\(0\.25\)/
+    )
   })
 
   it('renders static overview skeleton without pulse animation and matches responsive grids', () => {
@@ -162,7 +217,6 @@ describe('/overview route loader', () => {
       '/api/panel/dashboard'
     )
 
-    // 仍在请求中时再次触发 loader，应复用在途请求而不重发。
     await runOverviewLoader(queryClient)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
@@ -223,7 +277,6 @@ describe('/overview route loader', () => {
       views: ['overview', 'vm'],
     })
 
-    // 旧会话首次进入总览触发 401，session 被清理。
     overviewState.current = null
     runOverviewLoader(client)
     await client
@@ -232,7 +285,6 @@ describe('/overview route loader', () => {
       ?.promise?.catch(() => undefined)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
-    // 模拟在登录页完成重新登录：写入新会话 token，清理并刷新 me 缓存，未手动清理 dashboard 缓存。
     stubSession(true)
     client.removeQueries({ queryKey: ['panel', 'me'] })
     client.setQueryData(['panel', 'me'], {
@@ -241,7 +293,6 @@ describe('/overview route loader', () => {
       views: ['overview', 'vm'],
     })
 
-    // 重新进入总览：loader 立即重发 dashboard 请求，页面自动恢复渲染。
     runOverviewLoader(client)
     renderToStaticMarkup(
       <QueryClientProvider client={client}>

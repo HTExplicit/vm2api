@@ -1,19 +1,3 @@
-//! Codex OAuth Native Responses Builder (`CodexOAuthBuilder`), `kin-codex-kernel` UDS envelope,
-//! and upstream Responses SSE event decoder (`ResponsesUpstreamEventDecoder`).
-//!
-//! Physically separated from [`crate::api_direct::OpenAiApiDirectBuilder`] per C2:
-//! - Hard-omits `max_tokens` / `max_output_tokens` / `max_completion_tokens` / `temperature` /
-//!   `prompt_cache_retention`.
-//! - Coerces `input` to a flat JSON array (never a string).
-//! - Maps `-fast` model aliases to base model + `service_tier: "priority"`.
-//! - Normalizes `reasoning.effort` against the Codex whitelist (`low`/`medium`/`high`/`xhigh`/
-//!   `max`/`ultra`, default `"medium"`, omitting `reasoning` on `none`/`off`).
-//! - Downgrades tools with `"strict": false` when [`UnfitFeatureCache`] records an
-//!   `UnsatisfiableToolSchema` hit.
-//! - Locks `stream: true` and `store: false`.
-//! - Builds the `/internal/v1/codex/responses` UDS envelope (`13` allowlisted headers +
-//!   `x-codex-routing-hint` + `session` + `account{ref,env_generation}` + `options`).
-
 use crate::{BuildError, OutboundRequest, PlatformBuilder, UnfitFeatureCache, UnfitFeatureKey};
 use compact_str::CompactString;
 use gateway_ir::{
@@ -23,8 +7,10 @@ use gateway_ir::{
     extract_custom_tool_raw_input,
 };
 use gateway_proto::wire::openai_responses::{
-    codex_encrypted_content_allowed_on_account, is_responses_video_item,
-    sanitize_codex_client_metadata_map, serialize_ascii_json_string,
+    claim_codex_ciphertext, codex_ciphertext_claim, codex_encrypted_content_allowed_on_account,
+    codex_encrypted_content_owner, codex_named_ciphertext, codex_sealed_arg_names,
+    decode_compaction_summary, is_compaction_block_type, is_responses_video_item,
+    parse_responses_tools, sanitize_codex_client_metadata_map, serialize_ascii_json_string,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::ser::SerializeMap;
@@ -34,10 +20,6 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-/// Allowlisted downstream headers forwarded to `kin-codex-kernel` (aligned with `codex-proxy-rs`
-/// `transport/headers.rs` & `kin-codex-kernel/crates/upstream/src/headers.rs`).
-/// Authorization and installation identity are attached inside `kin-codex-kernel` itself and never
-/// forwarded verbatim from callers.
 pub const CODEX_KERNEL_HEADER_ALLOWLIST: [&str; 21] = [
     "openai-beta",
     "session-id",
@@ -69,39 +51,25 @@ pub const CODEX_ACTIVE_REASONING_EFFORTS: [&str; 7] =
 /// Default Codex reasoning effort when caller omits or supplies an unknown non-disabled effort.
 pub const DEFAULT_CODEX_REASONING_EFFORT: &str = "medium";
 
-/// Official Codex sends the persistent tier as `reasoning.effort: "disabled"`. It is a wire
-/// level, not an omission like `none` / `off`, so the native Responses dialect keeps it.
+/// Wire-level persistent tier (`"disabled"`), distinct from omitted `none`/`off`; kept only in native Responses.
 pub const PERSISTENT_CODEX_REASONING_EFFORT: &str = "disabled";
 
-/// Standard UDS endpoint path on `kin-codex-kernel`.
 pub const CODEX_KERNEL_RESPONSES_PATH: &str = "/internal/v1/codex/responses";
 
-/// Packed UDS endpoint path on `kin-codex-kernel`.
 pub const CODEX_KERNEL_RESPONSES_PACKED_PATH: &str = "/internal/v1/codex/responses/packed";
 
-/// Official Codex WebSocket v2 beta header value (`codex-kernel/upstream/headers.rs`).
 pub const WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
 
-/// Official Codex Responses default excluded response fields (`codex-rs/core/src/client.rs`).
 pub const DEFAULT_CODEX_EXCLUDE: &str = "tools,usage.attribution";
 
-/// Official Codex Responses default excluded stream fields (`codex-rs/core/src/client.rs`).
 pub const DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS: &str =
     "delta.sequence_number,reasoning.added.encrypted_content";
 
-/// Official Codex interactive TUI originator & wire version baseline.
 pub const DEFAULT_CODEX_ORIGINATOR: &str = "codex-tui";
 pub const DEFAULT_CODEX_VERSION: &str = "0.180.0";
 pub const DEFAULT_CODEX_USER_AGENT: &str =
     "codex-tui/0.180.0 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.180.0)";
 
-/// Strongly-typed Codex OAuth `/v1/responses` payload (excludes `temperature` & `max_*tokens`, C2).
-///
-/// When `raw_passthrough` is `Some`, serialization emits that order-preserving JSON map verbatim
-/// so native OpenAI Responses / Responses Lite requests retain 1:1 official Codex CLI wire layout
-/// (`developer` message array, `input[].additional_tools`, `configuration_update`, `tool_choice`,
-/// `client_metadata`, `generate: false`, etc.), while the typed fields act as synchronized views
-/// for logging, header derivation, and metadata helpers.
 #[derive(Clone, Debug, Deserialize)]
 pub struct CodexOAuthPayload {
     pub model: String,
@@ -131,8 +99,6 @@ pub struct CodexOAuthPayload {
     pub store: bool,
     #[serde(default)]
     pub stream: bool,
-    /// Order-preserving native OpenAI Responses / Responses Lite JSON object when passthrough
-    /// succeeded without IR reconstruction.
     #[serde(skip)]
     pub raw_passthrough: Option<Map<String, Value>>,
 }
@@ -219,8 +185,6 @@ impl CodexOAuthPayload {
         self.raw_passthrough.is_some()
     }
 
-    /// Synchronizes `prompt_cache_key` into both the typed field and `raw_passthrough` (if active),
-    /// optionally stripping legacy `conversation_id` / `session_id` aliases.
     pub fn set_prompt_cache_key(&mut self, key: Option<String>, strip_session_aliases: bool) {
         self.prompt_cache_key = key.clone();
         if let Some(raw) = self.raw_passthrough.as_mut() {
@@ -239,8 +203,6 @@ impl CodexOAuthPayload {
         }
     }
 
-    /// Returns a trimmed non-empty string value from `client_metadata[key]` across either
-    /// `raw_passthrough` or the typed `client_metadata` field.
     pub fn client_metadata_str(&self, key: &str) -> Option<&str> {
         let cm = self
             .raw_passthrough
@@ -254,8 +216,6 @@ impl CodexOAuthPayload {
             .filter(|s| !s.is_empty())
     }
 
-    /// Returns `true` if the payload declares tools either at top-level `tools[]` or via
-    /// `input[].type == "additional_tools"`.
     pub fn has_any_tools(&self) -> bool {
         if !self.tools.is_empty() {
             return true;
@@ -287,8 +247,6 @@ impl CodexOAuthPayload {
         false
     }
 
-    /// Returns the effective `reasoning` object for logging/telemetry, honoring the latest
-    /// `input[].type == "configuration_update"` override before top-level `reasoning`.
     pub fn effective_reasoning(&self) -> Option<&Value> {
         if let Some(raw) = self.raw_passthrough.as_ref() {
             if let Some(items) = raw.get("input").and_then(Value::as_array) {
@@ -307,12 +265,6 @@ impl CodexOAuthPayload {
         self.reasoning.as_ref()
     }
 
-    /// Returns `true` if forwarding `x-openai-internal-codex-responses-lite: true` is consistent
-    /// with this outbound body:
-    /// - Always `true` when `raw_passthrough` preserved the native Responses Lite body verbatim.
-    /// - For IR-rebuilt payloads, only `true` on native `OpenAiResponses` inputs where IR did NOT
-    ///   collapse `developer` messages into top-level `instructions` or hoist `additional_tools`
-    ///   into top-level `tools`.
     pub fn is_responses_lite_consistent(&self, inbound_proto: WireProtocol) -> bool {
         if let Some(raw) = &self.raw_passthrough {
             let top_tools_empty = raw
@@ -327,14 +279,12 @@ impl CodexOAuthPayload {
     }
 }
 
-/// Session continuity block inside [`CodexKernelEnvelope`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodexKernelSession {
     pub session_id: Option<String>,
     pub previous_response_id: Option<String>,
 }
 
-/// Shared ABI2 account generation block inside [`CodexKernelEnvelope`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodexKernelAccount {
     #[serde(rename = "ref")]
@@ -344,7 +294,6 @@ pub struct CodexKernelAccount {
     pub binding_generation: Option<u64>,
 }
 
-/// Runtime slot identity, telemetry, & WebSocket replay options inside [`CodexKernelEnvelope`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodexKernelOptions {
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -378,7 +327,6 @@ impl CodexKernelOptions {
     }
 }
 
-/// Strongly-typed UDS request envelope sent to `kin-codex-kernel` (`/internal/v1/codex/responses`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodexKernelEnvelope {
     pub body: CodexOAuthPayload,
@@ -417,25 +365,16 @@ pub struct CodexKernelEnvelopeConfig {
     pub request_id: Option<String>,
     pub account: Option<CodexKernelAccount>,
     pub options: CodexKernelOptions,
-    /// `codex.workspace_privacy.enabled`: drop workspace metadata from everything sent upstream.
-    /// Gateway policy only, so it stays out of the serialized [`CodexKernelOptions`].
+    /// Gateway-only privacy toggle; stays out of serialized [`CodexKernelOptions`].
     pub strip_workspace_metadata: bool,
     pub use_packed: bool,
-    /// Original parsed inbound JSON body for native OpenAI Responses / Responses Lite 1:1
-    /// passthrough (used only when `inbound_proto == OpenAiResponses` and `!responses_prev_expanded`).
     pub raw_inbound_body: Option<Value>,
 }
 
-/// Step 4 Codex OAuth native Responses builder (exclusively for `kin-codex-kernel` OAuth slots, C2).
 #[derive(Clone, Debug, Default)]
 pub struct CodexOAuthBuilder {
-    /// When `true` (`instructions_kept`), leading directives are emitted as a leading
-    /// `role: "developer"` message item inside `input[]` (preserving native Responses item layout)
-    /// instead of collapsing all leading directives into top-level `instructions`.
     pub instructions_kept: bool,
-    /// Optional shared TTL-bounded capability downgrade cache (`UnsatisfiableToolSchema` -> `strict: false`).
     pub unfit_cache: Option<Arc<UnfitFeatureCache>>,
-    /// Optional `kin-codex-kernel` UDS envelope parameters.
     pub envelope_config: CodexKernelEnvelopeConfig,
 }
 
@@ -459,7 +398,6 @@ impl CodexOAuthBuilder {
         self
     }
 
-    /// Assembles a strongly-typed [`CodexKernelEnvelope`] for `/internal/v1/codex/responses`.
     pub fn build_kernel_envelope(
         &self,
         draft: &AttemptDraft,
@@ -588,11 +526,7 @@ impl CodexOAuthBuilder {
             opts.ws_replay = extra.get("ws_replay").cloned();
         }
 
-        // When `client_features` is explicitly enabled and we have a UUID installation_id,
-        // synthesize `client_metadata` and rewrite `x-codex-turn-metadata.installation_id`.
-        // Note: intentionally leave `client_environment` / `telemetry_runtime` as `None` when
-        // unset so `codex_uds.rs::inject_codex_identity_options` can fill per-slot
-        // `computer-profile.json` values instead of stomping them with hardcoded Debian defaults.
+        // Leave `client_environment`/`telemetry_runtime` as `None` so `codex_uds` can fill per-slot `computer-profile.json`.
         if opts.client_features == Some(true) {
             let seed = if !ctx.slot_id.is_empty() {
                 ctx.slot_id.as_str()
@@ -640,11 +574,6 @@ impl CodexOAuthBuilder {
         }
     }
 
-    /// Attempts to construct a 1:1 native OpenAI Responses / Responses Lite passthrough payload
-    /// from `envelope_config.raw_inbound_body`, preserving exact wire order, separate `developer`
-    /// messages, `input[].additional_tools`, `configuration_update`, `compaction_trigger`,
-    /// `tool_choice`, `client_metadata`, `generate: false`, and unknown fields without rebuilding
-    /// through the flat IR.
     #[allow(clippy::too_many_arguments)]
     fn try_build_native_responses_passthrough(
         &self,
@@ -656,13 +585,16 @@ impl CodexOAuthBuilder {
         force_compatible_tools: bool,
         responses_lite_header: bool,
         raw: Option<Value>,
-    ) -> Option<CodexOAuthPayload> {
+    ) -> Result<Option<CodexOAuthPayload>, BuildError> {
         if draft.facts().inbound_proto != WireProtocol::OpenAiResponses
             || draft.passthrough().responses_prev_expanded
             || ctx.redaction_enabled
             || !draft.id_map.tool_name_restore_map().is_empty()
             || draft.id_map.has_tool_param_rewrites()
-            || draft.id_map.has_text_rewrites()
+            || draft.id_map.has_redactions()
+            || draft.id_map.has_git_shas()
+            || draft.home_path_rewrote_text
+            || (!ctx.home_path_unify && draft.id_map.has_text_path_rewrites())
             || draft
                 .params()
                 .response_format
@@ -681,20 +613,22 @@ impl CodexOAuthBuilder {
                         .starts_with("x-anthropic-billing-header:")
             })
         {
-            return None;
+            return Ok(None);
         }
-        let mut obj = unwrap_native_responses_object(raw?)?;
+        let raw_val = raw;
+        let Some(mut obj) = raw_val.and_then(unwrap_native_responses_object) else {
+            return Ok(None);
+        };
         gateway_proto::wire::openai_responses::reconcile_mcp_snapshots(&mut obj);
         let is_native_responses_shape = obj.contains_key("input")
             || obj.contains_key("previous_response_id")
             || obj.get("generate").and_then(Value::as_bool) == Some(false);
         if !is_native_responses_shape {
-            return None;
+            return Ok(None);
         }
 
         let switched_or_purified = ctx.slot_switched || ctx.session_purified;
 
-        // 1. Model & service_tier normalization (including `-fast` -> `priority`).
         obj.insert("model".to_owned(), Value::String(resolved_model.to_owned()));
         if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
             obj.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
@@ -709,7 +643,6 @@ impl CodexOAuthBuilder {
             );
         }
 
-        // 2. Strip caller-sensitive, internal control, and Codex-rejected top-level keys.
         obj.retain(|k, _| !is_codex_passthrough_stripped_key(k));
         if let Some(Value::Object(meta_obj)) = obj.get_mut("metadata") {
             meta_obj.retain(|k, _| {
@@ -749,8 +682,6 @@ impl CodexOAuthBuilder {
             obj.remove("prompt_cache_options");
         }
 
-        // 3. Session continuity & failover hygiene (`client_metadata`, `previous_response_id`,
-        //    `prompt_cache_key`).
         if switched_or_purified {
             obj.remove("previous_response_id");
             obj.remove("conversation_id");
@@ -776,8 +707,6 @@ impl CodexOAuthBuilder {
             }
         }
 
-        // 4. Normalize `input` in-place while preserving item types, ordering, and unmerged
-        //    `developer` / `user` / `additional_tools` / `configuration_update` items.
         if let Some(input_val) = obj.get_mut("input") {
             if let Some(text) = input_val.as_str() {
                 *input_val = Value::Array(vec![json!({
@@ -787,6 +716,7 @@ impl CodexOAuthBuilder {
                 })]);
             }
             if let Some(items) = input_val.as_array_mut() {
+                refuse_foreign_ciphertext(items, draft.tools(), ctx, false)?;
                 sanitize_native_codex_input_items(
                     items,
                     ctx,
@@ -798,8 +728,6 @@ impl CodexOAuthBuilder {
             }
         }
 
-        // 5. Normalize `web_search_preview*` aliases and compensate missing `web_search` tool
-        //    declarations when `web_search_call` appears in `input[]`.
         if let Some(Value::Array(tools_arr)) = obj.get_mut("tools") {
             normalize_search_tool_aliases_in_array(tools_arr);
             apply_unfit_strict_downgrade_in_tool_array(
@@ -820,8 +748,6 @@ impl CodexOAuthBuilder {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
         compensate_missing_web_search_tool(&mut obj, responses_lite_header || lite_from_cm);
 
-        // 6. Reasoning capability downgrade & `none`/`off` omission (preserving official
-        //    `effort: "disabled"`, `summary`, omitted `reasoning`, and `configuration_update`).
         let reasoning_unfit = self.unfit_cache.as_deref().is_some_and(|cache| {
             [target_scope, "codex_vm"].iter().any(|scope| {
                 ["reasoning", "reasoning_effort"].iter().any(|field| {
@@ -852,11 +778,9 @@ impl CodexOAuthBuilder {
             }
         }
 
-        // 7. C2 hard invariants: Codex OAuth always locks `store: false` and `stream: true`.
         obj.insert("store".to_owned(), Value::Bool(false));
         obj.insert("stream".to_owned(), Value::Bool(true));
 
-        // 8. Populate synchronized typed shadow fields on `CodexOAuthPayload`.
         let effective_service_tier = obj
             .get("service_tier")
             .and_then(Value::as_str)
@@ -885,7 +809,7 @@ impl CodexOAuthBuilder {
             })
             .unwrap_or_default();
 
-        Some(CodexOAuthPayload {
+        Ok(Some(CodexOAuthPayload {
             model: resolved_model.to_owned(),
             instructions: effective_instructions,
             input: Vec::new(),
@@ -901,28 +825,32 @@ impl CodexOAuthBuilder {
             store: false,
             stream: true,
             raw_passthrough: Some(obj),
-        })
+        }))
     }
-}
 
-impl CodexOAuthBuilder {
-    /// Dispatch already owns a typed envelope. Avoid constructing a second JSON
-    /// envelope and cloning its entire prompt just to take the payload back out.
     pub fn take_dispatch_payload(
         &mut self,
         draft: &AttemptDraft,
         ctx: &SlotContext,
     ) -> Result<CodexOAuthPayload, BuildError> {
         let raw = self.envelope_config.raw_inbound_body.take();
-        self.assemble(draft, ctx, raw).map(|envelope| envelope.body)
+        self.fill_payload_with_raw(draft, ctx, raw)
     }
 
-    fn assemble(
+    pub fn fill_payload(
+        &self,
+        draft: &AttemptDraft,
+        ctx: &SlotContext,
+    ) -> Result<CodexOAuthPayload, BuildError> {
+        self.fill_payload_with_raw(draft, ctx, self.envelope_config.raw_inbound_body.clone())
+    }
+
+    fn fill_payload_with_raw(
         &self,
         draft: &AttemptDraft,
         ctx: &SlotContext,
         raw: Option<Value>,
-    ) -> Result<CodexKernelEnvelope, BuildError> {
+    ) -> Result<CodexOAuthPayload, BuildError> {
         let raw_model = ctx
             .model_override
             .as_deref()
@@ -965,7 +893,7 @@ impl CodexOAuthBuilder {
             force_compatible_tools,
             responses_lite,
             raw,
-        ) {
+        )? {
             native_payload
         } else {
             let instructions_kept = self.instructions_kept
@@ -976,6 +904,8 @@ impl CodexOAuthBuilder {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
 
+            let sealed = flat_ciphertext_items(draft, true);
+            refuse_foreign_ciphertext(&sealed, draft.tools(), ctx, true)?;
             let (instructions, mut input) = build_responses_instructions_and_input_for_slot(
                 draft,
                 instructions_kept,
@@ -1029,16 +959,14 @@ impl CodexOAuthBuilder {
                 prompt_cache_key: draft.passthrough().prompt_cache_key.clone(),
                 include,
                 client_metadata,
-                // C2 hard invariants: Codex OAuth always locks `store: false` and `stream: true`,
-                // and physically omits `temperature`, `max_tokens`, and `prompt_cache_retention`.
+                // Codex OAuth hard invariants: always `store: false` and `stream: true`.
                 store: false,
                 stream: true,
                 raw_passthrough: None,
             }
         };
 
-        let envelope = self.build_kernel_envelope(draft, ctx, payload);
-        Ok(envelope)
+        Ok(payload)
     }
 }
 
@@ -1054,8 +982,8 @@ impl PlatformBuilder for CodexOAuthBuilder {
         draft: &AttemptDraft,
         ctx: &SlotContext,
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
-        let envelope = self.assemble(draft, ctx, self.envelope_config.raw_inbound_body.clone())?;
-        let payload = envelope.body.clone();
+        let payload = self.fill_payload(draft, ctx)?;
+        let envelope = self.build_kernel_envelope(draft, ctx, payload);
         let wire_headers = btree_headers_to_header_map(&envelope.headers);
         let endpoint_path = if self.envelope_config.use_packed {
             CompactString::const_new(CODEX_KERNEL_RESPONSES_PACKED_PATH)
@@ -1065,7 +993,7 @@ impl PlatformBuilder for CodexOAuthBuilder {
         let transport_envelope = Some(serde_json::to_value(&envelope)?);
 
         Ok(OutboundRequest {
-            payload,
+            payload: envelope.body,
             headers: wire_headers,
             endpoint_path,
             transport_envelope,
@@ -1073,8 +1001,6 @@ impl PlatformBuilder for CodexOAuthBuilder {
     }
 }
 
-/// Computes a deterministic 16-hex FNV-1a signature for `(tool_name, parameters)` so
-/// [`UnfitFeatureCache`] can remember tools requiring `"strict": false` across attempts.
 pub fn codex_tool_signature_hash(name: &str, parameters: &Value) -> CompactString {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x00000100000001b3;
@@ -1095,7 +1021,6 @@ pub fn codex_tool_signature_hash(name: &str, parameters: &Value) -> CompactStrin
     CompactString::from(format!("{hash:016x}"))
 }
 
-/// Records an `UnsatisfiableToolSchema` downgrade entry in `cache` for `(target_scope, name, parameters)`.
 pub fn mark_unsatisfiable_tool_schema(
     cache: &UnfitFeatureCache,
     target_scope: &str,
@@ -1140,12 +1065,6 @@ fn extract_unsatisfiable_tool_index(error_text: &str) -> Option<usize> {
     rest[..end].trim().parse::<usize>().ok()
 }
 
-/// Marks offending tool(s) in `cache` using the exact same normalized parameters and
-/// per-tool FNV-1a [`codex_tool_signature_hash`] queried by [`build_codex_function_tools`].
-///
-/// If `error_text` pinpoints a specific tool name or non-namespace `tools[N]` index, only that
-/// tool is marked; otherwise every non-custom function tool whose `strict` is not already `false`
-/// is marked so the immediate retry downgrades to `"strict": false`.
 pub fn mark_unsatisfiable_tools_for_draft(
     cache: &UnfitFeatureCache,
     target_scope: &str,
@@ -1300,10 +1219,6 @@ pub fn mark_unsatisfiable_tools_for_draft(
     marked
 }
 
-/// Normalizes a Codex reasoning effort string:
-/// - `Some("none" | "off")` -> `None` (caller explicitly disabled reasoning)
-/// - `Some("low" | "medium" | "high" | "xhigh" | "max" | "ultra")` -> `Some(level)`
-/// - `None` or any other unrecognized string -> `Some("medium")`
 pub fn normalize_codex_reasoning_effort(raw: Option<&str>) -> Option<&'static str> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Some(DEFAULT_CODEX_REASONING_EFFORT);
@@ -1337,8 +1252,6 @@ fn sanitize_turn_metadata_on_switch(raw: &str) -> Option<String> {
     serialize_ascii_json_string(&val)
 }
 
-/// Removes the workspace description Codex puts in its turn metadata: `workspaces` (keyed by
-/// absolute repository path) and the Git fields it holds, should a client send those flat.
 pub fn strip_codex_workspace_keys(metadata: &mut Map<String, Value>) {
     metadata.retain(|key, _| {
         !matches!(
@@ -1348,16 +1261,13 @@ pub fn strip_codex_workspace_keys(metadata: &mut Map<String, Value>) {
     });
 }
 
-/// [`strip_codex_workspace_keys`] for turn metadata in its serialized form. Returns `None` when
-/// `raw` is not a JSON object: it cannot be cleaned, so it must not be sent.
+/// Returns `None` if `raw` is not a JSON object so uncleaned turn metadata is never sent.
 pub fn strip_codex_turn_metadata_workspace(raw: &[u8]) -> Option<String> {
     let mut turn = serde_json::from_slice::<Map<String, Value>>(raw).ok()?;
     strip_codex_workspace_keys(&mut turn);
     serialize_ascii_json_string(&Value::Object(turn))
 }
 
-/// Cleans every turn metadata copy held directly in `map`, whichever spelling its key uses
-/// (`x-codex-turn-metadata`, `turn_metadata`, `turnMetadata`).
 fn strip_nested_turn_metadata_workspace(map: &mut Map<String, Value>) {
     map.retain(|key, value| {
         let name = key.to_ascii_lowercase().replace(['-', '_'], "");
@@ -1464,14 +1374,14 @@ pub fn build_codex_kernel_headers_for_slot_with_proto(
 
     for allow_name in CODEX_KERNEL_HEADER_ALLOWLIST {
         if allow_name == "x-codex-installation-id" {
-            // Installation identity MUST come exclusively from the selected slot/account, never downstream.
+            // Installation identity must come exclusively from the selected slot/account, never downstream.
             continue;
         }
         if matches!(
             allow_name,
             "x-codex-exclude" | "x-codex-exclude-stream-fields"
         ) {
-            // Preserve explicit empty string `""` opt-out (`codex-proxy-rs` / `kin-codex-kernel`).
+            // Preserve explicit empty string `""` opt-out.
             if let Some(v) =
                 lookup_codex_inbound_header_raw(inbound_headers, extra_fields, allow_name)
             {
@@ -1484,25 +1394,19 @@ pub fn build_codex_kernel_headers_for_slot_with_proto(
         }
     }
 
-    // Underscore alias fallback (`session_id` -> `session-id`) when canonical `session-id` is absent.
     if !out.contains_key("session-id") {
         if let Some(v) = lookup_codex_inbound_header(inbound_headers, extra_fields, "session_id") {
             out.insert("session-id".to_owned(), v);
         }
     }
 
-    // Fallback `body.client_metadata["x-openai-subagent"]` -> `x-openai-subagent` header.
     if !out.contains_key("x-openai-subagent") {
         if let Some(subagent) = payload.client_metadata_str("x-openai-subagent") {
             out.insert("x-openai-subagent".to_owned(), subagent.to_owned());
         }
     }
 
-    // Responses Lite header-body consistency:
-    // - If outbound body is consistent with Responses Lite (`raw_passthrough` or non-contradictory
-    //   IR), preserve the header or promote from WS `client_metadata` on HTTP fallback.
-    // - If IR rebuild collapsed `instructions` / hoisted `tools` / translated non-Responses,
-    //   strip `x-openai-internal-codex-responses-lite` so header and body never disagree.
+    // Strip responses-lite header when IR rebuild collapsed instructions/tools so header and body never disagree.
     if payload.is_responses_lite_consistent(inbound_proto) {
         if !out.contains_key("x-openai-internal-codex-responses-lite") {
             if let Some(ws_lite) = payload
@@ -1593,8 +1497,6 @@ fn btree_headers_to_header_map(src: &BTreeMap<String, String>) -> HeaderMap {
     map
 }
 
-/// Resolves `<model>-fast` aliases (preserving optional `namespace/` prefix) to `<model>` +
-/// `Some("priority")` (`codex-convert.mjs` `normalizeFastAliasBody`).
 pub fn resolve_codex_fast_alias(model: &str) -> (String, Option<String>) {
     let trimmed = model.trim();
     let mut segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
@@ -1635,21 +1537,12 @@ fn normalize_codex_service_tier(draft: &AttemptDraft) -> Option<String> {
     } else if draft.facts().inbound_proto != WireProtocol::OpenAiResponses
         && (raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default"))
     {
-        // Translated requests follow Codex client omission of default/auto service tiers.
         None
     } else {
         Some(raw.to_owned())
     }
 }
 
-/// Applies Codex OAuth wire-level compatibility normalization to outbound `input[]` items
-/// (`codex-proxy-rs/compat/{request.rs,chat.rs}`):
-/// - Strips `status` on replayed `reasoning` items and drops redundant non-empty `content` when
-///   `encrypted_content` is present.
-/// - Strips generic `item_*` IDs on inline-text `message` items when not referenced by any
-///   `item_reference`.
-/// - Deterministically shortens any remaining `call_id` exceeding 64 bytes & 64 chars while
-///   keeping call <-> output IDs paired.
 pub fn normalize_codex_input_items_compat(input: &mut [Value]) {
     let mut referenced_ids: HashSet<String> = HashSet::new();
     let mut candidate_message_indices: Vec<usize> = Vec::new();
@@ -1789,7 +1682,6 @@ fn unwrap_native_responses_object(raw: Value) -> Option<Map<String, Value>> {
 
 static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
-        // Caller-sensitive / identity keys
         "base_url",
         "custom_base_url",
         "endpoint",
@@ -1826,7 +1718,6 @@ static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLo
         "x-codex-routing-hint",
         "thread",
         "_kinaccountid",
-        // Codex-rejected top-level option keys (`codex-proxy-rs/compat/request.rs`)
         "top_p",
         "frequency_penalty",
         "presence_penalty",
@@ -1838,7 +1729,6 @@ static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLo
         "max_tokens",
         "temperature",
         "prompt_cache_retention",
-        // Internal gateway / kernel control & wire/mod.rs reserved keys
         "extra_body",
         "gateway_policy",
         "codex_session_mode",
@@ -1924,7 +1814,6 @@ fn is_codex_local_identity_key(key: &str) -> bool {
     )
 }
 
-/// Account operations have no client identity overrides. Their account ref selects the installation.
 pub fn strip_codex_account_op_identity(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
@@ -2138,6 +2027,217 @@ fn is_responses_video_state(item: &Value) -> bool {
     item["type"] == "input_video_reference" || is_responses_video_item(item)
 }
 
+fn inseparable_ciphertext(item: &Value, tools: &[FlatToolDef], scope: &str) -> (Vec<String>, bool) {
+    let mut found: Vec<String> = [&item["content"], &item["output"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|part| part["type"] == "encrypted_content")
+        .filter_map(|part| part["encrypted_content"].as_str())
+        .map(str::to_owned)
+        .collect();
+    let mut unlocated = false;
+    let kind = item["type"].as_str().unwrap_or_default();
+    if is_compaction_block_type(kind) || kind == "context_compaction" {
+        // A summary the gateway wrote itself is readable text.
+        let sealed = item["encrypted_content"].as_str();
+        let sealed = sealed.filter(|enc| decode_compaction_summary(enc).is_none());
+        found.extend(sealed.map(str::to_owned));
+    } else if kind == "function_call" {
+        let label = codex_sealed_arg_names(item);
+        let raw = item["arguments"].as_str().unwrap_or_default();
+        let args = serde_json::from_str::<Map<String, Value>>(raw).ok();
+        let nothing_sent = raw.trim().is_empty() || args.as_ref().is_some_and(Map::is_empty);
+        let args = args.unwrap_or_default();
+        unlocated = !nothing_sent && (label.iter().flatten()).any(|name| !args.contains_key(name));
+        let names = label.unwrap_or_else(|| declared_encrypted_params(item, tools));
+        for (name, value) in args {
+            let text = match value {
+                Value::String(text) => text,
+                value => value.to_string(),
+            };
+            let named = names.contains(&name) || codex_encrypted_content_owner(&text).is_some();
+            if codex_named_ciphertext(scope, &text, named) {
+                found.push(text);
+            }
+        }
+    }
+    found.retain(|sealed| !sealed.trim().is_empty());
+    (found, unlocated)
+}
+
+fn declared_encrypted_params(call: &Value, tools: &[FlatToolDef]) -> Vec<String> {
+    let name = call["name"].as_str();
+    let namespace = call["namespace"].as_str().filter(|ns| *ns != "functions");
+    let tool = tools.iter().find(|tool| match namespace {
+        None => Some(tool.name.as_str()) == name,
+        Some(_) => {
+            tool.namespace.as_deref() == namespace && tool.namespace_raw_name.as_deref() == name
+        }
+    });
+    let params = tool.and_then(|tool| tool.input_schema["properties"].as_object());
+    params
+        .into_iter()
+        .flatten()
+        .filter(|(_, schema)| schema["encrypted"] == true)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn ciphertext_holder(blob: &str) -> Option<CompactString> {
+    codex_encrypted_content_owner(blob).or_else(|| codex_ciphertext_claim(blob))
+}
+
+pub fn codex_ciphertext_account(
+    body: &Value,
+    scope: &str,
+    home: impl FnOnce() -> Option<CompactString>,
+) -> Option<Option<CompactString>> {
+    fn declares(tool: &Value) -> bool {
+        let params = tool
+            .pointer("/parameters/properties")
+            .and_then(Value::as_object);
+        params.is_some_and(|params| params.values().any(|param| param["encrypted"] == true))
+            || (tool["tools"].as_array()).is_some_and(|tools| tools.iter().any(declares))
+    }
+    let items = body["input"].as_array()?;
+    let mut tools = Vec::new();
+    let added = items.iter().filter(|i| i["type"] == "additional_tools");
+    for tool in std::iter::once(body)
+        .chain(added)
+        .filter_map(|holder| holder["tools"].as_array())
+        .flatten()
+        .filter(|tool| declares(tool))
+    {
+        let _ = parse_responses_tools(std::slice::from_ref(tool), &mut tools);
+    }
+    let mut sealed = Vec::new();
+    let mut any_unlocated = false;
+    for item in items {
+        let (found, unlocated) = inseparable_ciphertext(item, &tools, scope);
+        sealed.extend(found);
+        any_unlocated |= unlocated;
+    }
+    if sealed.is_empty() && !any_unlocated {
+        return None;
+    }
+    let mut holders = sealed.iter().filter_map(|blob| ciphertext_holder(blob));
+    let Some(account) = holders.next() else {
+        let home = home();
+        for blob in home.iter().flat_map(|_| &sealed) {
+            claim_codex_ciphertext(blob, home.as_deref().unwrap_or_default());
+        }
+        return Some(home);
+    };
+    Some(holders.all(|other| other == account).then_some(account))
+}
+
+/// Refuses inseparable foreign ciphertext not owned by `ctx`'s account; unrecorded blobs are only
+/// allowed on an unmoved session or tied to the account that issued/received the latest recorded item.
+pub(crate) fn refuse_foreign_ciphertext(
+    items: &[Value],
+    tools: &[FlatToolDef],
+    ctx: &SlotContext,
+    rebuilt: bool,
+) -> Result<(), BuildError> {
+    let account = ctx.account_id.trim();
+    let mut sealed = Vec::new();
+    let mut droppable = Vec::new();
+    let mut any_unlocated = false;
+    let mut foreign_history = ctx.slot_switched || ctx.session_purified;
+    let mut latest_holder = None;
+    for item in items {
+        let (found, unlocated) = inseparable_ciphertext(item, tools, &ctx.ciphertext_scope);
+        any_unlocated |= unlocated;
+        let own_field = item["encrypted_content"].as_str();
+        for blob in own_field
+            .into_iter()
+            .chain(found.iter().map(String::as_str))
+        {
+            let holder = ciphertext_holder(blob);
+            foreign_history |= holder.as_ref().is_some_and(|holder| *holder != account);
+            latest_holder = holder.or(latest_holder);
+        }
+        if rebuilt && item["type"] != "function_call" {
+            droppable.extend(found);
+        } else {
+            sealed.extend(found);
+        }
+    }
+    let lives_here = !ctx.slot_switched && latest_holder.is_some_and(|holder| holder == account);
+    let unrecorded_allowed = !foreign_history || lives_here;
+    let allowed =
+        |blob: &String| ciphertext_holder(blob).map_or(unrecorded_allowed, |h| h == account);
+    if (any_unlocated && !unrecorded_allowed) || !sealed.iter().all(allowed) {
+        return Err(BuildError::InvalidDraft(
+            "this conversation holds encrypted content that only the account it came from can read, \
+             and this request went to another one; do not resend it, start a new conversation"
+                .to_owned(),
+        ));
+    }
+    // Only what goes out ties: the rebuild drops what this account may not have.
+    let kept = droppable.iter().filter(|blob| allowed(blob));
+    for blob in sealed.iter().chain(kept) {
+        if codex_encrypted_content_owner(blob).is_none() {
+            claim_codex_ciphertext(blob, account);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn flat_ciphertext_items(draft: &AttemptDraft, sends_items: bool) -> Vec<Value> {
+    let labels = &draft.passthrough().sealed_tool_args;
+    let blocks = draft.items().iter().map(|item| &item.block);
+    blocks
+        .filter_map(|block| match block {
+            FlatBlock::ToolCall {
+                call_id,
+                name,
+                args_json,
+                ..
+            } => Some(
+                json!({"type": "function_call", "name": name, "arguments": args_json,
+                "encrypted_function_args": labels.get(call_id)}),
+            ),
+            FlatBlock::Thinking { sealed, .. } => match sealed {
+                Some(SealedBlob::ResponsesEncryptedContent {
+                    encrypted_content, ..
+                }) => Some(json!({"type": "reasoning", "encrypted_content": encrypted_content})),
+                Some(SealedBlob::Opaque { payload, .. }) => {
+                    let kind = payload["type"].as_str().filter(|_| sends_items);
+                    let sealed = &payload["encrypted_content"];
+                    Some(json!({"type": kind.unwrap_or("reasoning"), "encrypted_content": sealed}))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn strip_foreign_sealed_content(item: &mut Value, account: &str, foreign_history: bool) -> bool {
+    let content_sealed = item["encrypted_content"].as_str().is_some_and(|enc| {
+        !codex_encrypted_content_allowed_on_account(enc, account, foreign_history)
+    });
+    let Some(obj) = item.as_object_mut() else {
+        return true;
+    };
+    if content_sealed {
+        obj.remove("encrypted_content");
+        let is_message = matches!(
+            obj.get("type").and_then(Value::as_str),
+            None | Some("message")
+        );
+        let has_content = match obj.get("content") {
+            Some(Value::Array(parts)) => !parts.is_empty(),
+            Some(Value::String(text)) => !text.is_empty(),
+            _ => false,
+        };
+        return !is_message || has_content;
+    }
+    true
+}
+
 fn sanitize_native_codex_input_items(
     items: &mut Vec<Value>,
     ctx: &SlotContext,
@@ -2146,11 +2246,19 @@ fn sanitize_native_codex_input_items(
     target_scope: &str,
     force_compatible_tools: bool,
 ) {
+    let account = ctx.account_id.as_str();
+    // Any unreadable blob marks the history foreign so unrecorded blobs are not trusted either.
+    let foreign_history = switched_or_purified
+        || items.iter().any(|item| {
+            item["encrypted_content"].as_str().is_some_and(|enc| {
+                !enc.trim().is_empty()
+                    && !codex_encrypted_content_allowed_on_account(enc, account, false)
+            })
+        });
     items.retain_mut(|item| {
         if is_gateway_marked_gemini_reasoning_item_raw(item) {
             return false;
         }
-        // Match the flat rebuild's credential boundary even on native passthrough.
         if switched_or_purified {
             if is_responses_video_state(item) {
                 return false;
@@ -2200,6 +2308,18 @@ fn sanitize_native_codex_input_items(
                     }
                 }
             }
+            None
+            | Some(
+                "message"
+                | "function_call"
+                | "custom_tool_call"
+                | "tool_search_call"
+                | "web_search_call"
+                | "image_generation_call"
+                | "local_shell_call",
+            ) => {
+                return strip_foreign_sealed_content(item, account, foreign_history);
+            }
             Some("additional_tools") => {
                 if let Some(Value::Array(tools)) = obj.get_mut("tools") {
                     normalize_search_tool_aliases_in_array(tools);
@@ -2223,7 +2343,6 @@ fn sanitize_native_codex_input_items(
     normalize_codex_input_items_compat(items);
 }
 
-/// Validates canonical 8-4-4-4-12 hexadecimal UUID format (`codex-kernel/contract/config.rs`).
 pub fn looks_like_uuid(value: &str) -> bool {
     let trimmed = value.trim();
     let groups: Vec<&str> = trimmed.split('-').collect();
@@ -2234,8 +2353,6 @@ pub fn looks_like_uuid(value: &str) -> bool {
             .all(|(g, len)| g.len() == len && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Returns a valid UUID v4 `installation_id` / `device_id`: uses `raw` when it is already a valid
-/// UUID, otherwise deterministically derives a valid UUID v4 from `seed`.
 pub fn ensure_uuid_v4_installation_id(raw: Option<&str>, seed: &str) -> String {
     if let Some(id) = raw.map(str::trim).filter(|s| looks_like_uuid(s)) {
         return id.to_ascii_lowercase();
@@ -2244,7 +2361,6 @@ pub fn ensure_uuid_v4_installation_id(raw: Option<&str>, seed: &str) -> String {
 }
 
 #[cfg(test)]
-/// Default Linux `x86_64` `client_environment` matching official Codex CLI TUI facts.
 pub fn default_codex_client_environment() -> Value {
     json!({
         "os_release": { "id": "debian", "version_id": "12" },
@@ -2254,7 +2370,6 @@ pub fn default_codex_client_environment() -> Value {
 }
 
 #[cfg(test)]
-/// Default Linux `x86_64` `telemetry_runtime` matching official Codex CLI analytics runtime.
 pub fn default_codex_telemetry_runtime() -> Value {
     json!({
         "runtime_os": "linux",
@@ -2263,7 +2378,6 @@ pub fn default_codex_telemetry_runtime() -> Value {
     })
 }
 
-/// Returns `true` when headers denote a Guardian sampler role (`classifier` / `housekeeper`).
 pub fn is_codex_guardian_sampler_headers(headers: &BTreeMap<String, String>) -> bool {
     headers
         .get("x-codex-guardian")
@@ -2274,8 +2388,6 @@ pub fn is_codex_guardian_sampler_headers(headers: &BTreeMap<String, String>) -> 
         })
 }
 
-/// Rewrites or injects `installation_id` inside `x-codex-turn-metadata` JSON to `device_id`,
-/// encoding non-ASCII characters as `\uXXXX` (official `to_ascii_json_string` parity).
 pub fn rewrite_codex_turn_metadata_installation_id(raw: Option<&str>, device_id: &str) -> String {
     if let Some(existing) = raw.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(mut val) = serde_json::from_str::<Value>(existing) {
@@ -2295,10 +2407,6 @@ pub fn rewrite_codex_turn_metadata_installation_id(raw: Option<&str>, device_id:
         .unwrap_or_else(|| json!({ "installation_id": device_id }).to_string())
 }
 
-/// Injects `client_metadata` (`x-codex-installation-id`, `originator`, `session_id`, `turn_id`)
-/// into `payload` (both typed field and `raw_passthrough` when active) and aligns
-/// `x-codex-turn-metadata.installation_id` (plus nested `client_metadata` installation/turn
-/// metadata keys) with `device_id` (`codex-kernel/upstream/options.rs` & `codex-proxy-rs`).
 pub fn inject_codex_client_metadata(
     payload: &mut CodexOAuthPayload,
     headers: &mut BTreeMap<String, String>,
@@ -2345,13 +2453,11 @@ pub fn inject_codex_client_metadata(
             Value::String(device_id.to_owned()),
         );
     }
-    // Rewrite any alternate installation_id keys inside `client_metadata` (`codex-proxy-rs` parity).
     for alt_key in ["installation_id", "installationId"] {
         if meta.get(alt_key).and_then(Value::as_str).is_some() {
             meta.insert(alt_key.to_owned(), Value::String(device_id.to_owned()));
         }
     }
-    // Rewrite nested turn metadata JSON strings or objects inside `client_metadata`.
     for tm_key in ["x-codex-turn-metadata", "turn_metadata", "turnMetadata"] {
         if let Some(entry) = meta.get_mut(tm_key) {
             match entry {
@@ -2396,9 +2502,6 @@ pub fn inject_codex_client_metadata(
     headers.insert("x-codex-turn-metadata".to_owned(), rewritten);
 }
 
-/// Assembles canonical outbound Codex HTTP or WebSocket headers in official TUI insertion order
-/// (`codex-kernel/upstream/headers.rs` `PLAN` / `WEBSOCKET_PLAN`), stripping all downstream
-/// managed identity/auth headers and injecting account-scoped identity & exclude defaults.
 pub fn assemble_codex_outbound_headers(
     envelope: &CodexKernelEnvelope,
     access_token: Option<&str>,
@@ -2453,7 +2556,6 @@ pub fn assemble_codex_outbound_headers(
         .map(str::trim)
         .filter(|id| !id.is_empty());
 
-    // Match the kernel's independent gates for body/turn metadata and the standalone header.
     let client_features = envelope.options.as_ref().and_then(|o| o.client_features);
     let turn_metadata = header_non_empty("x-codex-turn-metadata").map(|raw| {
         if let Some(dev_id) = installation_id.filter(|_| client_features != Some(false)) {
@@ -2516,7 +2618,6 @@ pub fn assemble_codex_outbound_headers(
     );
 
     if for_websocket {
-        // WEBSOCKET_PLAN order (drops x-codex-turn-state & x-openai-internal-codex-responses-lite).
         push(
             "x-client-request-id",
             header_non_empty("x-client-request-id")
@@ -2595,7 +2696,6 @@ pub fn assemble_codex_outbound_headers(
                 .map(str::to_owned),
         );
     } else {
-        // HTTP PLAN order (`codex-kernel/upstream/headers.rs`).
         push(
             "x-codex-turn-state",
             header_non_empty("x-codex-turn-state").map(str::to_owned),
@@ -2795,15 +2895,11 @@ fn normalize_responses_text_format(rf: &Value) -> Option<Value> {
             }
         }
         "text" => Some(json!({ "type": "text" })),
-        // Gemini `text/x.enum` (`{"type":"enum","values":[...]}`) is not a valid OpenAI Responses
-        // `text.format`; enforced via canonical prompt directive in `build_responses_instructions_and_input_for_slot`.
         "enum" => None,
         _ => Some(Value::Object(fmt.clone())),
     }
 }
 
-/// Builds the OpenAI Responses `text` configuration object (`verbosity` and/or `format`)
-/// shared by [`CodexOAuthBuilder`] and [`crate::api_direct::OpenAiApiDirectBuilder`].
 pub(crate) fn build_responses_text_config(draft: &AttemptDraft) -> Option<Value> {
     let mut out = Map::new();
     if let Some(raw_text) = draft
@@ -2844,7 +2940,6 @@ fn resolve_draft_namespaced_tool(
     if trimmed.is_empty() {
         return None;
     }
-    // Only emit native namespace split when the tool name was not remapped by `id_map`.
     if draft.id_map.to_upstream_tool_name(trimmed) != trimmed {
         return None;
     }
@@ -2904,7 +2999,6 @@ pub(crate) fn build_codex_function_tools(
                 }
                 out.push(json!({ "type": "web_search" }));
             } else if let Some(raw) = &tool.raw_server_spec {
-                // Forward non-Anthropic Responses built-in tools (e.g. `local_shell` / `computer_use_preview`).
                 if !srv_ty.contains("_202") {
                     out.push(raw.clone());
                 }
@@ -3204,11 +3298,7 @@ pub(crate) fn build_responses_tool_choice(draft: &AttemptDraft, has_tools: bool)
     }
 }
 
-/// Shared flat-IR-to-Responses `instructions` + `input[]` builder used by both
-/// [`CodexOAuthBuilder`] and [`crate::api_direct::OpenAiApiDirectBuilder`] (`Responses` mode).
-/// Determines whether a Responses outbound request should keep native `instructions` vs leading
-/// `developer` messages separated (`codex-convert.mjs:406-410`), avoiding folding leading
-/// `developer` messages into top-level `instructions` (which breaks prompt cache prefixes).
+/// Avoids folding leading `developer` messages into top-level `instructions`, which breaks prompt cache prefixes.
 pub fn should_keep_responses_instructions(draft: &AttemptDraft) -> bool {
     if draft
         .passthrough()
@@ -3297,8 +3387,7 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
         .map(|values| crate::format_enum_response_directive(&values));
 
     let mut input: Vec<Value> = Vec::with_capacity(draft.items().len() + 2);
-    // Native Responses without `instructions` has no top-level prefix, even when
-    // input starts with a system message. Never hoist a system after a developer.
+    // Native Responses without `instructions` has no top-level prefix; never hoist `system` after `developer`.
     let native_input_only = draft.facts().inbound_proto
         == gateway_ir::WireProtocol::OpenAiResponses
         && draft
@@ -3405,7 +3494,6 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                         text, signature, ..
                     } => {
                         if text.is_empty() && signature.is_some() {
-                            // Skip empty foreign-signed text stubs.
                         } else if !text.is_empty() || pending_user_parts.is_empty() {
                             pending_user_parts.push(json!({
                                 "type": "input_text",
@@ -3423,7 +3511,6 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                         attachments,
                         ..
                     } => {
-                        // Flush preceding user text/promoted attachments before emitting tool output.
                         flush_user(
                             &mut input,
                             &mut pending_user_parts,
@@ -3434,9 +3521,7 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                             || tool_name
                                 .as_deref()
                                 .is_some_and(|n| is_draft_custom_tool_name(draft, n));
-                        // Audio stays inside the tool output as official Codex
-                        // `FunctionCallOutputContentItem::InputAudio`; other media keeps the
-                        // promotion into the immediately following user message.
+                        // Keep audio inside `function_call_output`; promote other media to the following user message.
                         let (audio, others): (Vec<&FlatMedia>, Vec<&FlatMedia>) =
                             attachments.iter().partition(|m| m.kind == MediaKind::Audio);
                         let output = if audio.is_empty() {
@@ -3468,7 +3553,6 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                             sealed.as_ref(),
                             slot_ctx,
                         ) {
-                            // Unlike standalone replay items, references belong inside message.content.
                             if opaque_val.get("type").and_then(Value::as_str)
                                 == Some("input_video_reference")
                             {
@@ -3592,8 +3676,7 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
             }
         }
 
-        // In-place `MidTurnContext` (`AfterItem(idx)`) emitted as `role: "developer"` message item
-        // to preserve the KV-Cache prefix without hoisting mid-turn updates to `instructions`.
+        // Emit mid-turn directives as `role: "developer"` items to preserve the KV-Cache prefix.
         if let Some(mid_dirs) = after_item_dirs.get(&idx) {
             flush_user(
                 &mut input,
@@ -3699,9 +3782,6 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
                 }
             }
         }
-        // Official Codex `ContentItem::InputAudio` / `FunctionCallOutputContentItem::InputAudio`
-        // (`codex-rs/protocol/src/models.rs` `AudioReference`): `{audio_url: data:<mime>;base64}`
-        // with one of the five canonical MIME types, or `{file_id}` for an uploaded file.
         MediaKind::Audio if matches!(media.source, MediaSource::Base64 { .. }) => {
             let MediaSource::Base64 { data } = &media.source else {
                 unreachable!("guarded by the match arm above")
@@ -3717,7 +3797,7 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
             };
             json!({ "type": "input_audio", "file_id": file_id })
         }
-        // Responses has no `input_video`; video (and non-inline audio URLs) ride `input_file`.
+        // Responses has no `input_video`; video and non-inline audio URLs ride `input_file`.
         MediaKind::Document | MediaKind::Audio | MediaKind::Video => {
             let mut obj = Map::new();
             obj.insert("type".to_owned(), Value::String("input_file".to_owned()));
@@ -3781,18 +3861,14 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
     }
 }
 
-/// Official Codex `utils/audio` placeholders (kept byte-identical so the model sees the same hint).
 const CODEX_AUDIO_PROCESSING_ERROR_PLACEHOLDER: &str =
     "audio content omitted because it could not be processed";
 const CODEX_AUDIO_TOO_LARGE_PLACEHOLDER: &str =
     "audio content omitted because it exceeded the supported size limit; use a smaller audio file";
 const CODEX_UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER: &str =
     "audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg";
-/// Official `MAX_PROMPT_AUDIO_INPUT_BYTES` (50 MiB decoded) expressed as a base64 length bound.
 const CODEX_MAX_AUDIO_BASE64_BYTES: usize = (50 * 1024 * 1024usize).div_ceil(3) * 4;
 
-/// Builds the canonical Codex `audio_url` (`data:<canonical mime>;base64,<payload>`), mirroring
-/// official `decode_audio` + `normalize_validated_header`. Errors return the official placeholder.
 fn codex_inline_audio_url(media_type: &str, data: &str) -> Result<String, &'static str> {
     let raw = data.trim();
     let (header_mime, payload) = match raw.get(..5) {
@@ -3823,7 +3899,6 @@ fn codex_inline_audio_url(media_type: &str, data: &str) -> Result<String, &'stat
     Ok(format!("data:{canonical};base64,{payload}"))
 }
 
-/// Standard padded base64 shape check (non-empty, `len % 4 == 0`, alphabet, trailing `=` only).
 fn is_canonical_base64(payload: &str) -> bool {
     let b = payload.as_bytes();
     if b.is_empty() || b.len() % 4 != 0 {
@@ -3908,15 +3983,22 @@ fn sealed_thinking_to_responses_item_for_slot(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                if !codex_encrypted_content_allowed_on_account(
-                    enc,
-                    target_account_id,
-                    switched_or_purified,
-                ) {
+                let sealed_summary =
+                    slot_ctx.is_some() && !inseparable_ciphertext(payload, &[], "").0.is_empty();
+                let foreign = codex_ciphertext_claim(enc)
+                    .map_or(switched_or_purified || sealed_summary, |holder| {
+                        holder != target_account_id.trim()
+                    });
+                if !codex_encrypted_content_allowed_on_account(enc, target_account_id, foreign) {
                     return None;
                 }
             } else if switched_or_purified {
-                return None;
+                // Only a bare `compaction_trigger` item is independent of the previous session's replay state.
+                let bare_trigger = payload["type"] == "compaction_trigger"
+                    && payload.as_object().is_some_and(|item| item.len() == 1);
+                if !bare_trigger {
+                    return None;
+                }
             }
             Some(payload.clone())
         }
