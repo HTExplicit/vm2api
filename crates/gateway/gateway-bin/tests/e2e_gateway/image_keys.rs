@@ -2297,7 +2297,7 @@ async fn check_image_rejections(spare: bool, cases: &[(u16, &str, Option<&str>, 
     };
     let db = gateway.pg.pool.get().await.unwrap();
     db.batch_execute(include_str!(
-        "../../../../../migrations/013_codex_slot_runtime.sql"
+        "../../../../../migrations/018_codex_slot_runtime.sql"
     ))
     .await
     .unwrap();

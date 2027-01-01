@@ -972,7 +972,7 @@ mod daily_sessions_sql_tests {
         let client = pg.pool.get().await.unwrap();
         client
             .batch_execute(include_str!(
-                "../../../../migrations/018_vm_daily_session_creations.sql"
+                "../../../../migrations/023_vm_daily_session_creations.sql"
             ))
             .await
             .unwrap();
