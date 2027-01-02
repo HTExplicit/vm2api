@@ -270,6 +270,8 @@ jobs:
         env:
           # Match the gateway's 8 MiB worker stacks for debug-mode async integration tests.
           RUST_MIN_STACK: '8388608'
+          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          VM2API_TEST_REDIS_STATE_URL: redis://127.0.0.1:6380/0
           RUSTUP_TOOLCHAIN: '1.98.0'
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
         run: |
@@ -279,8 +281,7 @@ jobs:
           cargo test --workspace --locked --no-fail-fast
           psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
-      # The step above has no Redis and skips ignored tests. This one adds them and
-      # repeats only the four fault cases, serially and with their passes counted.
+      # Run the ignored fault cases serially after workspace tests.
       - name: Quota faults, recovery and permits on PostgreSQL 18 and Redis
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
@@ -483,6 +484,7 @@ jobs:
             test -f /opt/vm2api/migrations/075_pool_zero_inject_thinking_signature.sql
             test -f /opt/vm2api/migrations/076_credential_window_summaries.sql
             test -f /opt/vm2api/migrations/077_request_quota_reconciliation.sql
+            test -f /opt/vm2api/migrations/078_pool_service_tier_policy.sql
             /opt/vm2api/image-bin/kin-proxy --version
           '
           pg_password=$(openssl rand -hex 24)
@@ -496,7 +498,7 @@ jobs:
             -e VM2API_API_KEY="$(openssl rand -hex 32)" -e KIN_MAX_BODY=167772160 "$IMAGE"
           for i in {1..60}; do
             if docker exec app python3 -c 'from urllib.request import urlopen; assert urlopen("http://127.0.0.1:8787/health",timeout=2).status==200; assert urlopen("http://127.0.0.1:8787/cc",timeout=2).status==200' 2>/dev/null; then
-              test "$(docker exec db psql -U postgres -d vm2api -Atc 'SELECT max(version) FROM schema_migrations')" = 077
+              test "$(docker exec db psql -U postgres -d vm2api -Atc 'SELECT max(version) FROM schema_migrations')" = 078
               echo "Validated $IMAGE" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi

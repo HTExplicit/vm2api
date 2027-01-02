@@ -8,7 +8,7 @@ use crate::wire::anthropic::{
     split_data_url,
 };
 use crate::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
-use crate::wire::gemini::is_mock_thought_signature;
+use crate::wire::gemini::{is_real_gemini_thought_signature, lookup_gemini_signature_owner};
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
     ResponseIds, WireError, parse_inline_document_resource,
@@ -31,6 +31,7 @@ use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CODEX_ENC_MIN_CHARS: usize = 8;
+const GEMINI_TOOL_SIGNATURE_PREFIX: &str = "rs_gemini_";
 const CODEX_ENC_OWNER_MAX_ENTRIES: usize = 16_384;
 const CODEX_ENC_INVALID_MAX_ENTRIES: usize = 4_096;
 const CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES: usize = 16_384;
@@ -958,6 +959,7 @@ fn parse_responses_payload(
         req.params.service_tier = Some(CompactString::from(tier));
     }
     super::apply_cross_protocol_params(obj, &mut req)?;
+    apply_reasoning_summary(obj.get("reasoning"), &mut req);
 
     if let Some(input_val) = obj.get("input").filter(|v| !v.is_null()) {
         match input_val {
@@ -1141,6 +1143,7 @@ fn parse_responses_input_items(
 ) -> Result<(), WireError> {
     let mut seen_assistant = false;
     let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut tool_signature = None;
 
     for (idx, item_val) in items.iter().enumerate() {
         let iobj = item_val.as_object().ok_or_else(|| {
@@ -1314,19 +1317,46 @@ fn parse_responses_input_items(
                 }
 
                 let text = (!summary_vec.is_empty()).then(|| summary_vec.join("\n"));
-                let sealed =
-                    enc_opt.map(|encrypted_content| SealedBlob::ResponsesEncryptedContent {
-                        item_id,
-                        encrypted_content,
-                        summary: summary_vec,
-                    });
+                let tool_marker = text.is_none()
+                    && item_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with(GEMINI_TOOL_SIGNATURE_PREFIX))
+                    && matches!(
+                        items.get(idx + 1).and_then(|v| v["type"].as_str()),
+                        Some("function_call" | "custom_tool_call")
+                    );
+                let (signature, sealed) = match enc_opt {
+                    Some(raw) => match lookup_gemini_signature_owner(&raw) {
+                        Some(owner) => (
+                            Some(gateway_ir::VendorSignature::new(
+                                VendorProto::Gemini,
+                                Some(owner),
+                                raw,
+                            )),
+                            None,
+                        ),
+                        None => (
+                            None,
+                            Some(SealedBlob::ResponsesEncryptedContent {
+                                item_id,
+                                encrypted_content: raw,
+                                summary: summary_vec,
+                            }),
+                        ),
+                    },
+                    None => (None, None),
+                };
+                if tool_marker && signature.is_some() {
+                    tool_signature = signature;
+                    continue;
+                }
 
                 req.items.push(FlatItem {
                     turn_index: 0,
                     role: FlatRole::Assistant,
                     block: FlatBlock::Thinking {
                         text,
-                        signature: None,
+                        signature,
                         sealed,
                     },
                     block_boundary: true,
@@ -1398,7 +1428,7 @@ fn parse_responses_input_items(
                         call_id,
                         name,
                         args_json,
-                        signature: None,
+                        signature: tool_signature.take(),
                     },
                     block_boundary: true,
                     cache_ttl: None,
@@ -1530,6 +1560,7 @@ fn parse_responses_input_items(
                         };
                     }
                 }
+                apply_reasoning_summary(cfg_obj.get("reasoning"), req);
                 if let Some(fmt_val) = cfg_obj
                     .get("text")
                     .and_then(Value::as_object)
@@ -1657,6 +1688,20 @@ fn parse_responses_input_items(
     }
 
     Ok(())
+}
+
+fn apply_reasoning_summary(reasoning: Option<&Value>, req: &mut NormalizedFlatRequest) {
+    if matches!(
+        reasoning
+            .and_then(|r| r.get("summary"))
+            .and_then(Value::as_str),
+        Some("auto" | "concise" | "detailed")
+    ) {
+        req.params.include_thoughts = Some(true);
+        if req.params.thinking == ThinkingMode::Unspecified {
+            req.params.thinking = ThinkingMode::Adaptive { display: None };
+        }
+    }
 }
 
 fn normalize_responses_arguments(raw_args: Option<&Value>) -> String {
@@ -2979,6 +3024,64 @@ impl OpenAiResponsesStreamEncoder {
     }
 
     // Reuse upstream item only if client received exact text; masking/redaction/truncation keeps rebuilt item.
+    fn emit_gemini_signature(
+        &mut self,
+        index: u32,
+        signature: gateway_ir::VendorSignature,
+        for_tool: bool,
+        out: &mut BytesMut,
+    ) {
+        if !is_real_gemini_thought_signature(&signature) {
+            return;
+        }
+        if !for_tool
+            && self.completed_output.iter().any(|(_, item)| {
+                item.get("type").and_then(Value::as_str) == Some("reasoning")
+                    && item
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+            })
+        {
+            return;
+        }
+        self.ensure_preamble(out);
+        self.close_active_item(out);
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let prefix = if for_tool {
+            GEMINI_TOOL_SIGNATURE_PREFIX
+        } else {
+            "rs_"
+        };
+        let resolved_id = self.ids.synth(prefix, output_index);
+        let mut added = Map::new();
+        added.insert(
+            "output_index".to_owned(),
+            Value::Number(output_index.into()),
+        );
+        added.insert(
+            "item".to_owned(),
+            json!({
+                "type": "reasoning",
+                "id": resolved_id,
+                "summary": [],
+                "encrypted_content": signature.raw_signature,
+            }),
+        );
+        self.emit_event(out, "response.output_item.added", added);
+        self.active_item = Some(ActiveResponsesItem::Reasoning {
+            upstream_index: index,
+            output_index,
+            item_id: resolved_id,
+            summary_opened: false,
+            text_buf: String::new(),
+            encrypted_content: Some(signature.raw_signature),
+            preset_summary: Vec::new(),
+        });
+        self.close_active_item(out);
+    }
+
     fn close_active_item(&mut self, out: &mut BytesMut) {
         let Some(active) = self.active_item.take() else {
             return;
@@ -3502,10 +3605,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 }
             }
             FlatStreamEvent::ThinkingSignature { index, signature } => {
-                if signature.proto != VendorProto::Gemini
-                    || signature.raw_signature.is_empty()
-                    || is_mock_thought_signature(&signature.raw_signature)
-                {
+                if !is_real_gemini_thought_signature(&signature) {
                     return Ok(());
                 }
                 self.ensure_preamble(out);
@@ -3554,52 +3654,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.close_active_item(out);
             }
             FlatStreamEvent::TextSignature { index, signature } => {
-                if signature.proto != VendorProto::Gemini
-                    || signature.raw_signature.is_empty()
-                    || is_mock_thought_signature(&signature.raw_signature)
-                {
-                    return Ok(());
-                }
-                let already_has_enc = self.completed_output.iter().any(|(_, item)| {
-                    item.get("type").and_then(Value::as_str) == Some("reasoning")
-                        && item
-                            .get("encrypted_content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
-                });
-                if already_has_enc {
-                    return Ok(());
-                }
-                self.ensure_preamble(out);
-                self.close_active_item(out);
-                let output_index = self.next_output_index;
-                self.next_output_index += 1;
-                let resolved_id = self.ids.synth("rs_", output_index);
-                let mut added = Map::new();
-                added.insert(
-                    "output_index".to_owned(),
-                    Value::Number(output_index.into()),
-                );
-                added.insert(
-                    "item".to_owned(),
-                    json!({
-                        "type": "reasoning",
-                        "id": resolved_id,
-                        "summary": [],
-                        "encrypted_content": signature.raw_signature,
-                    }),
-                );
-                self.emit_event(out, "response.output_item.added", added);
-                self.active_item = Some(ActiveResponsesItem::Reasoning {
-                    upstream_index: index,
-                    output_index,
-                    item_id: resolved_id,
-                    summary_opened: false,
-                    text_buf: String::new(),
-                    encrypted_content: Some(signature.raw_signature),
-                    preset_summary: Vec::new(),
-                });
-                self.close_active_item(out);
+                self.emit_gemini_signature(index, signature, false, out);
             }
             FlatStreamEvent::ThinkingDelta { index, text } => {
                 if text.is_empty() {
@@ -3929,11 +3984,14 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 name,
                 is_custom,
                 namespace,
-                ..
+                signature,
             } => {
                 if name.trim().is_empty() {
                     self.ignored_indices.insert(index);
                     return Ok(());
+                }
+                if let Some(sig) = signature {
+                    self.emit_gemini_signature(index, sig, true, out);
                 }
                 self.ensure_preamble(out);
                 self.close_active_item(out);
@@ -4415,11 +4473,10 @@ impl OpenAiResponsesResponseRenderer {
                         None => (None, None, Vec::new()),
                     };
                     if enc_opt.is_none() {
-                        if let Some(sig) = signature.as_ref().filter(|s| {
-                            s.proto == VendorProto::Gemini
-                                && !s.raw_signature.is_empty()
-                                && !is_mock_thought_signature(&s.raw_signature)
-                        }) {
+                        if let Some(sig) = signature
+                            .as_ref()
+                            .filter(|s| is_real_gemini_thought_signature(s))
+                        {
                             enc_opt = Some(sig.raw_signature.clone());
                         }
                     }
@@ -4468,11 +4525,10 @@ impl OpenAiResponsesResponseRenderer {
                     signature,
                     phase,
                 } => {
-                    if let Some(sig) = signature.as_ref().filter(|s| {
-                        s.proto == VendorProto::Gemini
-                            && !s.raw_signature.is_empty()
-                            && !is_mock_thought_signature(&s.raw_signature)
-                    }) {
+                    if let Some(sig) = signature
+                        .as_ref()
+                        .filter(|s| is_real_gemini_thought_signature(s))
+                    {
                         fallback_gemini_sig = Some(sig.raw_signature.clone());
                     }
                     if !text.is_empty() {
@@ -4522,13 +4578,6 @@ impl OpenAiResponsesResponseRenderer {
                     args_json,
                     signature,
                 } => {
-                    if let Some(sig) = signature.as_ref().filter(|s| {
-                        s.proto == VendorProto::Gemini
-                            && !s.raw_signature.is_empty()
-                            && !is_mock_thought_signature(&s.raw_signature)
-                    }) {
-                        fallback_gemini_sig = Some(sig.raw_signature.clone());
-                    }
                     if name.trim().is_empty() {
                         continue;
                     }
@@ -4541,6 +4590,15 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_has_logprobs,
                         &mut output_items,
                     );
+                    if let Some(sig) = signature
+                        .as_ref()
+                        .filter(|s| is_real_gemini_thought_signature(s))
+                    {
+                        output_items.push(json!({
+                            "type":"reasoning", "id":ids.synth(GEMINI_TOOL_SIGNATURE_PREFIX, output_items.len()),
+                            "summary":[], "encrypted_content":sig.raw_signature,
+                        }));
+                    }
                     let (wire_name, wire_namespace) = resolve_responses_wire_tool_name(
                         name,
                         response

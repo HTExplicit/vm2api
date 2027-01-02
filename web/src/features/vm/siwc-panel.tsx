@@ -102,7 +102,8 @@ export function SiwcPanel({
 
   const generate = useMutation({
     meta: { vmWrite: true },
-    mutationFn: () => generateSiwcLink(vm.id, agentName),
+    mutationFn: () =>
+      generateSiwcLink(vm.id, agentName, vm.proxy_id || vm.proxy?.id),
     onSuccess: (next) => {
       setLink(next)
       setCallback('')

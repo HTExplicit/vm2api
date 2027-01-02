@@ -1,4 +1,5 @@
 import type {
+  ComputerCapabilities,
   CreateOptionDatabase,
   CreateOptionSpec,
 } from '@/types/panel-computer-specs'
@@ -492,6 +493,8 @@ export type VmCreateOptions = {
   /** 当前用户可选的自有真机库（本人 + 管理员共享）。旧后端缺省。 */
   /** 系统唯一的共享真机数据库（条目统计）；未启用时为 null。 */
   computer_database?: CreateOptionDatabase | null
+  /** `kin-computer capabilities` 返回的内置备份库能力与条目计数。 */
+  computer_capabilities?: ComputerCapabilities | null
 }
 
 export type VmSmbios = {
@@ -716,6 +719,7 @@ export type CredentialLifecycleSummary = {
   provider: string
   auth_method?: string | null
   slot_id?: string | null
+  display_slot_code?: string | null
   slot_code?: string | null
   email?: string | null
   owner_user_id?: string | null
@@ -771,6 +775,7 @@ export type CredentialLifecycleEvent = {
   credential_key: string | null
   provider: string
   slot_id: string
+  display_slot_code?: string | null
   slot_code: string | null
   email: string | null
   owner_user_id: string | null
@@ -817,6 +822,8 @@ export type Vm = {
   id: string
   /** 服务端隐藏了订阅类型（受限视图），档位一律不显示。 */
   plan_hidden?: boolean
+  display_slot_code?: string | null
+  display_slot_seq?: number | null
   slot_code?: string | null
   slot_seq?: number | null
   gemini?: GeminiEnvironment
@@ -1086,6 +1093,7 @@ export type Vm = {
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
   schedule_level_mode?: 'auto' | 'manual' | 'fixed'
+  schedule_level_manual?: number | null
   /** 所属统一分组池列表（前端聚合或后端附带）。 */
   pools?: PoolBriefRef[]
   /** 本槽工作时段；null / 缺省 = 24h 接单。窗口外不参与调度。 */
@@ -1473,11 +1481,11 @@ export type AccountImportAuthUrlResponse = {
   auth_url: string
   session_id: string
   draft_scope_id: string
+  expires_at: number
   platform: 'anthropic' | 'openai'
   flavor?: string
   proxy_id?: string | null
   proxy_hint?: string | null
-  expires_in?: number
 }
 
 export type AccountImportExchangeResponse = {

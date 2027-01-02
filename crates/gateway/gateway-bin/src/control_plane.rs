@@ -491,6 +491,16 @@ impl ControlPlaneRuntime {
                     scheduler_proto::ModelFamily::Other => None,
                 },
             ));
+            let gpt_for_tier = Arc::clone(&gpt_policy);
+            let _ = wired
+                .dataplane
+                .failover
+                .gpt_priority_supported
+                .set(Arc::new(move |raw_model| {
+                    gpt_for_tier.with_policy(|doc| {
+                        gateway_upstream::model_supports_priority_in_gpt_policy(doc, raw_model)
+                    })
+                }));
         }
         let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
 
@@ -1309,6 +1319,7 @@ impl ControlPlaneRuntime {
         let plugin_world = Arc::new(GatewayOpenAiDegradedWorld {
             slots: Arc::clone(&slot_plane),
             update_degraded,
+            update_image_policy: wired.degraded_image_policy_callback(),
             monitors_shared: monitors.shared.clone(),
             patch_runtime: panel_parts
                 .state
@@ -2484,9 +2495,7 @@ mod tests {
             eprintln!("skip: TEST_PG_URL not set");
             return;
         };
-        let redis_url = std::env::var("TEST_REDIS_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
+        let redis_url = gateway_store::test_redis_url();
         let schema = format!("t_cp_cache_{}", uuid::Uuid::new_v4().simple());
         let admin = build_pg_pool(&base, 2).unwrap();
         admin
@@ -2518,6 +2527,9 @@ mod tests {
         .await
         .unwrap();
         let gw = Arc::new(GatewayStore::open(&cfg).await.unwrap());
+        if cfg.redis_url.is_some() {
+            assert!(gw.health_stats().redis_connected);
+        }
         let cp = Vm2Store::from_gateway(&gw);
         let pool = cp.db().pool(vm2_store::pool::PoolRole::Write).clone();
         let raw = ["sk-cp-disable", "sk-cp-delete", "sk-cp-user"];

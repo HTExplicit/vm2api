@@ -127,6 +127,7 @@ impl SchedulerEngine {
             } else {
                 None
             },
+            credential_epoch: slot.credential_epoch,
             codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
             image_scope: req
                 .api_key_scope

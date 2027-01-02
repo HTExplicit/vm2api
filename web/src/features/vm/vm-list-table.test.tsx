@@ -763,15 +763,15 @@ describe('VM scheduling priority', () => {
       const vm: Vm = {
         id: 'vm-01',
         platform,
-        schedule_level: platform === 'openai' ? 1 : 8,
-        schedule_level_mode: platform === 'openai' ? 'fixed' : 'manual',
+        schedule_level: 8,
+        schedule_level_mode: 'manual',
+        schedule_level_manual: 8,
         weight: 42,
       }
       const list = render(vm)
       expect(list).toContain('>调度 · 优先级<div role="separator"')
-      const label = platform === 'openai' ? '降智固定' : '手动'
       expect(cellOf(list, 'sched')).toContain(
-        `<b>P${vm.schedule_level}</b> <small>${label}</small>`
+        `<b>P${vm.schedule_level}</b> <small>手动</small>`
       )
       expect(list).not.toMatch(/等级|权重/)
 
@@ -781,7 +781,7 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       expect(detail).toContain('>调度优先级</span>')
-      expect(detail).toContain(`>${vm.schedule_level} · ${label}</span>`)
+      expect(detail).toContain(`>${vm.schedule_level} · 手动</span>`)
 
       const editor = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
@@ -789,16 +789,45 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       const priority = 'role="radiogroup" aria-label="调度优先级"'
+      expect(editor).toContain(priority)
+      expect(editor).toMatch(/<input[^>]*type="radio"[^>]*aria-checked="true"[^>]*value="8"[^>]*>8</)
+      const draft = draftOf(vm)
+      draft.level = 10
+      draft.weight = { own: true, value: 17 }
+      expect(patchOf(vm, draft)).toEqual({ schedule_level: 10, weight: 17 })
       if (platform === 'openai') {
-        expect(editor).not.toContain(priority)
-        expect(editor).toContain('降智固定为 1')
-        const draft = draftOf(vm)
-        draft.level = 10
-        draft.weight = { own: true, value: 17 }
-        expect(patchOf(vm, draft)).toEqual({ weight: 17 })
-      } else {
-        expect(editor).toContain(priority)
-        expect(editor).toMatch(/<input[^>]*type="radio"[^>]*aria-checked="true"[^>]*value="8"[^>]*[^>]*>8</)
+        const degradedManual: Vm = {
+          id: 'vm-01',
+          platform: 'openai',
+          schedule_level: 1,
+          schedule_level_mode: 'fixed',
+          schedule_level_manual: 10,
+          weight: 42,
+        }
+        const degradedList = render(degradedManual)
+        expect(cellOf(degradedList, 'sched')).toContain(
+          '已设 P10，降智期间按 1'
+        )
+        const degradedDetail = renderToStaticMarkup(
+          <QueryClientProvider client={new QueryClient()}>
+            <VmSchedulingBlock vm={degradedManual} />
+          </QueryClientProvider>
+        )
+        expect(degradedDetail).toContain('已设 P10，降智期间按 1')
+        const degradedEditor = renderToStaticMarkup(
+          <QueryClientProvider client={new QueryClient()}>
+            <VmSchedulingEditor vm={degradedManual} />
+          </QueryClientProvider>
+        )
+        expect(degradedEditor).toContain(priority)
+        expect(degradedEditor).toContain('已设 P10，降智期间按 1')
+        expect(degradedEditor).toMatch(
+          /<input[^>]*type="radio"[^>]*aria-checked="true"[^>]*value="10"[^>]*>10</
+        )
+        const d = draftOf(degradedManual)
+        expect(d.level).toBe(10)
+        d.level = 'auto'
+        expect(patchOf(degradedManual, d)).toEqual({ schedule_level: null })
       }
       const limits = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
@@ -1314,6 +1343,7 @@ describe('VM list summary', () => {
       ...shared,
       id: 'slot-c',
       name: 'Slot C',
+      billing_restarted: true,
       credential_lifecycle: {
         lifecycle_id: 'lc-c',
         credential_key: 'shared',
@@ -1328,10 +1358,13 @@ describe('VM list summary', () => {
       },
     }
     const vms = [shared, { ...shared, id: 'slot-b' }, independent]
-    const table = html(<Table vms={vms} />)
+    const table = html(<Table vms={vms} sort={[{ key: 'spend', dir: 1 }]} />)
+    expect(table.indexOf('data-vm-row="slot-c"')).toBeLessThan(
+      table.indexOf('data-vm-row="slot-a"')
+    )
     expect(cellOf(table, 'spend', 'slot-a')).toContain('$21.50')
     expect(cellOf(table, 'spend', 'slot-a')).toContain(
-      '单凭证全生命周期累计实扣'
+      '同账号同租户全生命周期累计'
     )
     expect(cellOf(table, 'spend', 'slot-c')).toContain('$4.25')
     expect(cellOf(table, 'spend', 'slot-c')).toContain('凭证全生命周期统计')
@@ -4196,7 +4229,7 @@ describe('大列表虚拟化', () => {
     const large = await at(80)
     expect(rowsIn(large)).toBeGreaterThan(0)
     expect(rowsIn(large)).toBeLessThan(60)
-    expect(textOf(large)).toMatch(/正常\s+80/)
+    expect(textOf(large)).toMatch(/全部\s+80/)
     expect(large).toContain('aria-setsize="80"')
   })
 })
@@ -4285,7 +4318,12 @@ describe('多列排序', () => {
     // 5H 列写的是剩余额度，升序就是先看快用完的：d 剩 60%，b 剩 80%。
     const markup = html(
       <Table
-        vms={[slot('a', 5), slot('b', 5, 2), slot('c', 9, 1), slot('d', 5, 4)]}
+        vms={[
+          slot('a', 5),
+          slot('b', 5, 2),
+          { ...slot('c', 9, 1), availability_state: 'unavailable' },
+          { ...slot('d', 5, 4), restricted: true },
+        ]}
         sort={[
           { key: 'today', dir: -1 },
           { key: '5h', dir: 1 },

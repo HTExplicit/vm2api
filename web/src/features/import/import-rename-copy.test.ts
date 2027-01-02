@@ -291,6 +291,22 @@ describe('Stateless v2 and Gemini package facts & progress', () => {
 describe('Account-first unified import model (OAuth auto-fill & manual config)', () => {
   const NOW = Date.parse('2026-12-30T10:00:00Z')
 
+  it('Codex 授权后改选代理必须重新认证', () => {
+    const filled = applyAuthExchangeToForm(INITIAL_ACCOUNT_IMPORT_FORM, {
+      draft_id: 'draft_codex',
+      expires_at: NOW + 60000,
+      platform: 'openai',
+      credential_kind: 'codex',
+      profile: { proxy_id: 'px-a' },
+    })
+    const changed = validateAccountImportForm(
+      { ...filled, entryMode: 'oauth', proxyId: 'px-b' },
+      NOW
+    )
+    expect(changed.ok).toBe(false)
+    if (!changed.ok) expect(changed.error).toContain('重新')
+  })
+
   it('auto-fills empty form fields from OAuth exchange while preserving operator edits', () => {
     const preset = {
       ...INITIAL_ACCOUNT_IMPORT_FORM,
@@ -472,9 +488,16 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
       manualSecret: '{"tokens":{"access_token":"at","refresh_token":"rt"}}',
       maxSessions: '10',
       dailyImageLimit: '5',
+      scheduleLevel: '10',
       schedulable: false,
     }
     expect(validateAccountImportForm(manualCodex, NOW)).toEqual({ ok: true })
+    for (const bad of ['0', '11', '2.5']) {
+      expect(
+        validateAccountImportForm({ ...manualCodex, scheduleLevel: bad }, NOW)
+          .ok
+      ).toBe(false)
+    }
     const cxPayload = buildAccountImportCommitPayload(manualCodex)
     expect(cxPayload.target_vm_id).toBe('vm-cx-02')
     expect(cxPayload.create).toBeUndefined()
@@ -488,6 +511,7 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
       schedulable: false,
       proxy_id: 'px-us-09',
       max_sessions: 10,
+      schedule_level: 10,
       quota_override: { daily_image_limit: 5 },
     })
   })

@@ -126,6 +126,7 @@ jobs:
             test -f /opt/vm2api/migrations/075_pool_zero_inject_thinking_signature.sql
             test -f /opt/vm2api/migrations/076_credential_window_summaries.sql
             test -f /opt/vm2api/migrations/077_request_quota_reconciliation.sql
+            test -f /opt/vm2api/migrations/078_pool_service_tier_policy.sql
             /opt/vm2api/image-bin/kin-proxy --version
           '
       - name: install release verification dependencies

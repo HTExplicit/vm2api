@@ -1,5 +1,7 @@
+import type { ProxyPoolRow } from '@/types/panel-proxy'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { type LocalProxyLabelOpts, proxyHostLabel } from '@/lib/vm-status'
+import { seatUsage } from './proxy-binding'
 
 export type ProxySortKey =
   'status' | 'latency' | 'seats' | 'geo' | 'host' | 'label'
@@ -73,8 +75,34 @@ export function proxyLabel(
   return name ? `${name} · ${host}` : host
 }
 
-export function proxyBindable(prx: VmProxySnap): boolean {
+export function proxyBindable(
+  prx: ProxyPoolRow,
+  platform?: 'claude' | 'codex'
+): boolean {
+  if (!proxyIsLocal(prx) && prx.eligibility) {
+    const { claude, codex } = prx.eligibility
+    const selectable = platform
+      ? prx.eligibility[platform]?.selectable
+      : claude?.selectable || codex?.selectable
+    if (selectable != null) return selectable
+  }
   return !prx.blocked_reason && prx.enabled !== false && prx.status !== 'dead'
+}
+
+export function vmUsedSeats(row: ProxyPoolRow) {
+  const seats = row.seats?.claude_codex
+  return seats ? seats.used : proxyBoundIds(row).length
+}
+
+export function vmSeatsOf(row: ProxyPoolRow, fallback: number) {
+  return seatUsage({
+    used: vmUsedSeats(row),
+    limit: proxyBindLimit(row, fallback),
+  })
+}
+
+export function vmFreeSeats(row: ProxyPoolRow, fallback: number) {
+  return proxyBindable(row) ? (vmSeatsOf(row, fallback).free ?? 0) : 0
 }
 
 export function proxyBoundIds(prx: VmProxySnap | undefined): string[] {
@@ -86,10 +114,12 @@ export function proxyBoundIds(prx: VmProxySnap | undefined): string[] {
 }
 
 export function proxyBindLimit(
-  prx: VmProxySnap | undefined,
+  prx: ProxyPoolRow | undefined,
   fallback: number
 ): number {
-  const n = Number(prx?.bind_limit || fallback || 5)
+  const n = Number(
+    prx?.seats?.claude_codex?.limit ?? (prx?.bind_limit || fallback || 5)
+  )
   return Number.isFinite(n) && n > 0 ? n : 5
 }
 
@@ -109,84 +139,6 @@ export function proxyStatusLabel(prx: VmProxySnap): string {
   if (prx.status === 'fail') return '失败'
   if (prx.status === 'ok') return '正常'
   return '未测'
-}
-
-export function proxyOptionLabel(
-  prx: VmProxySnap,
-  poolBindLimit: number,
-  opts?: LocalProxyLabelOpts | string | null
-): string {
-  const used = proxyBoundIds(prx).length
-  const limit = proxyBindLimit(prx, poolBindLimit)
-  if (proxyIsLocal(prx)) {
-    const nodeExit =
-      !!proxyLocalNodeId(prx) ||
-      (!!opts &&
-        typeof opts === 'object' &&
-        opts.revealNode &&
-        !!(opts.nodeName || opts.nodeId))
-    const exit = nodeExit ? '出口为该节点本机' : LOCAL_PROXY_HINT
-    return `${proxyLabel(prx, opts)} · ${exit} · ${used}/${limit}`
-  }
-  const lat = prx.latency_ms != null ? `${prx.latency_ms}ms` : '—'
-  return `${proxyLabel(prx, opts)} · ${proxyStatusLabel(prx)} ${lat} · ${used}/${limit}`
-}
-
-export function proxyRemaining(
-  prx: VmProxySnap,
-  vmId: string,
-  poolBindLimit: number
-): number {
-  const ids = proxyBoundIds(prx)
-  const here = !!vmId && ids.includes(vmId)
-  return Math.max(
-    0,
-    proxyBindLimit(prx, poolBindLimit) - ids.length + (here ? 1 : 0)
-  )
-}
-
-export function sortedProxiesByAvailability(
-  list: VmProxySnap[],
-  vmId: string,
-  poolBindLimit: number
-): VmProxySnap[] {
-  return list.slice().sort((a, b) => {
-    const pinned = localFirst(a, b)
-    if (pinned) return pinned
-    const ia = proxyIsInvalid(a) ? 1 : 0
-    const ib = proxyIsInvalid(b) ? 1 : 0
-    if (ia !== ib) return ia - ib
-    const ra = proxyRemaining(a, vmId, poolBindLimit)
-    const rb = proxyRemaining(b, vmId, poolBindLimit)
-    const fa = ra <= 0 ? 1 : 0
-    const fb = rb <= 0 ? 1 : 0
-    if (fa !== fb) return fa - fb
-    if (rb !== ra) return rb - ra
-    const la = Number(a.latency_ms ?? 1e9)
-    const lb = Number(b.latency_ms ?? 1e9)
-    if (la !== lb) return la - lb
-    return cmp(
-      `${a.host || ''}:${a.port || ''}`,
-      `${b.host || ''}:${b.port || ''}`,
-      'asc'
-    )
-  })
-}
-
-export function proxiesForVmBind(
-  list: VmProxySnap[],
-  vmId: string,
-  poolBindLimit = 5,
-  vmNodeId?: string | null
-): VmProxySnap[] {
-  const open = list.filter((p) => {
-    if (!p.id || !p.enabled || p.status === 'dead' || p.blocked_reason) {
-      return false
-    }
-    if (!localProxyFitsNode(p, vmNodeId)) return false
-    return proxyRemaining(p, vmId, poolBindLimit) > 0
-  })
-  return sortedProxiesByAvailability(open, vmId, poolBindLimit)
 }
 
 export function localProxyFitsNode(
@@ -225,7 +177,7 @@ export function sortedProxies(
   list: VmProxySnap[],
   key: ProxySortKey,
   dir: 'asc' | 'desc',
-  seatCount = (row: VmProxySnap) => proxyBoundIds(row).length
+  seatCount = vmUsedSeats
 ): VmProxySnap[] {
   const rows = list.slice()
   rows.sort((a, b) => {
@@ -261,6 +213,8 @@ export function sortedProxies(
     if (key === 'seats') {
       const sa = seatCount(a)
       const sb = seatCount(b)
+      if (sa == null || sb == null)
+        return Number(sa == null) - Number(sb == null) || byHost
       return cmp(sa, sb, dir) || byHost
     }
     const ga = a.geo?.country_code || a.geo?.country || '\uffff'
@@ -286,10 +240,8 @@ export function proxyInFilter(
   poolBindLimit: number
 ): boolean {
   if (filter === 'all') return true
-  const used = proxyBoundIds(prx).length
-  const limit = proxyBindLimit(prx, poolBindLimit)
-  if (filter === 'open') return proxyBindable(prx) && used < limit
-  if (filter === 'full') return used >= limit
+  if (filter === 'open') return vmFreeSeats(prx, poolBindLimit) > 0
+  if (filter === 'full') return vmSeatsOf(prx, poolBindLimit).free === 0
   return proxyHealthKey(prx) === filter
 }
 
@@ -323,6 +275,10 @@ function importLineEndpoint(line: string): string | null {
     return host.includes('.') || line.includes(text) ? text : null
   }
 
+  const first = line.match(/^(\[[^\]]+\]|[^:]+):(\d+):[^:]*:/)
+  if (first && (IPV4.test(first[1]) || first[1].startsWith('['))) {
+    return endpoint(first[1], first[2])
+  }
   const at = line.lastIndexOf('@')
   if (at > 0) {
     const m = line.slice(at + 1).match(/^(\[[^\]]+\]|[^:]+):(\d+)$/)
@@ -345,14 +301,23 @@ function importLineEndpoint(line: string): string | null {
   return null
 }
 
+function proxySearchInput(q: string) {
+  const text = q.replace(/^['"\s]+|['"\s]+$/g, '')
+  const uri = text.match(/^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/)
+  const uriHost = uri && uri[1].slice(uri[1].lastIndexOf('@') + 1)
+  return { candidate: uriHost ?? text, uriHost }
+}
+
+export function proxySearchEndpoint(query: string) {
+  if (!query.includes(':')) return null
+  return importLineEndpoint(proxySearchInput(query.toLowerCase()).candidate)
+}
+
 export function normalizeProxySearchTerms(rawQuery: string): string[] {
   const q = rawQuery.trim().toLowerCase()
   if (!q) return []
-  const text = q.replace(/^['"\s]+|['"\s]+$/g, '')
-  const uri = text.match(/^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/)
-  const uriHost = uri ? uri[1].slice(uri[1].lastIndexOf('@') + 1) : ''
-  if (uri && !uriHost) return [q]
-  const candidate = uriHost || text
+  const { candidate, uriHost } = proxySearchInput(q)
+  if (!candidate) return [q]
 
   const host = candidate.slice(candidate.lastIndexOf('@') + 1)
   if (IPV4.test(host)) return [host]

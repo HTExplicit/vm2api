@@ -896,9 +896,7 @@ async fn auth_binding_profile_join_never_grants_fallback_candidates() {
 #[tokio::test]
 async fn scoped_key_read_preserves_bindings_under_concurrent_settlement() {
     let Some(pg) = fixture().await else { return };
-    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let redis_url = crate::test_redis_url();
     let cache = Arc::new(
         GatewayCache::connect(GatewayCacheConfig {
             key_prefix: format!("s201-race-{}:", uuid::Uuid::new_v4().simple()),
@@ -907,6 +905,7 @@ async fn scoped_key_read_preserves_bindings_under_concurrent_settlement() {
         })
         .await,
     );
+    assert!(redis_url.is_none() || cache.has_redis());
     let auth = GatewayAuthStore::new(pg.db(), cache.clone(), AuthStoreConfig::default());
     let scoped_raw = "sk-scoped-concurrent-settlement";
     let image_raw = "sk-image-concurrent-settlement";
@@ -1150,9 +1149,7 @@ async fn legacy_key_scope_migration_read_never_widens_across_snapshots() {
 #[tokio::test]
 async fn upgrade_rejects_stale_v3_corrupted_scoped_cache_in_redis_and_l1() {
     let Some(pg) = fixture().await else { return };
-    let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let redis_url = crate::test_redis_url();
     let cache = Arc::new(
         GatewayCache::connect(GatewayCacheConfig {
             key_prefix: format!("s201-v3-{}:", uuid::Uuid::new_v4().simple()),
@@ -1161,6 +1158,7 @@ async fn upgrade_rejects_stale_v3_corrupted_scoped_cache_in_redis_and_l1() {
         })
         .await,
     );
+    assert!(redis_url.is_none() || cache.has_redis());
     let auth = GatewayAuthStore::new(pg.db(), cache.clone(), AuthStoreConfig::default());
     let raw = "sk-scoped-v3-stale-upgrade";
     let hash = auth.hash_api_key(raw);
@@ -2870,14 +2868,14 @@ async fn cancel_during_pg_admission_does_not_orphan_the_hold() {
 
 #[tokio::test]
 async fn state_redis_only_rejects_and_pg_still_guards_after_expiry() {
-    let Ok(redis_url) = std::env::var("VM2API_TEST_REDIS_URL") else {
+    let Some(redis_url) = crate::test_redis_url() else {
         return;
     };
     let Some(pg) = fixture().await else { return };
     let cache = Arc::new(
         GatewayCache::connect(GatewayCacheConfig {
             redis_url: Some(redis_url),
-            redis_state_url: std::env::var("VM2API_TEST_REDIS_STATE_URL").ok(),
+            redis_state_url: crate::test_redis_state_url(),
             key_prefix: format!("hold:{}:", uuid::Uuid::new_v4().simple()),
             ..Default::default()
         })
@@ -2928,7 +2926,7 @@ async fn state_redis_only_rejects_and_pg_still_guards_after_expiry() {
 
 #[tokio::test]
 async fn reconciled_bill_never_exposes_the_stale_redis_window() {
-    let Ok(redis_url) = std::env::var("VM2API_TEST_REDIS_URL") else {
+    let Some(redis_url) = crate::test_redis_url() else {
         return;
     };
     let Some(pg) = fixture().await else { return };

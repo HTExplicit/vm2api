@@ -1738,7 +1738,10 @@ pub fn vm_config(patch: Js<'_>) -> Result<(), String> {
         )
         .is_none()
     {
-        return inv("default_computer_os", "仅支持 linux");
+        return inv(
+            "default_computer_os",
+            "必须是 macos、linux、windows 或 auto",
+        );
     }
     if p.contains_key("allow_tcg") && !is_bool(p.get("allow_tcg")) {
         return inv("allow_tcg", "必须是布尔值");
@@ -2137,6 +2140,11 @@ pub fn persona(body: &Value) -> Vec<String> {
         return Vec::new();
     };
     let mut p: Vec<String> = Vec::new();
+    if let Some(prompt) = c.get("openai_system_prompt")
+        && (!prompt["enabled"].is_boolean() || !prompt["text"].is_string())
+    {
+        p.push("openai_system_prompt 需要布尔型 enabled 和字符串 text".to_owned());
+    }
     for (k, list) in [
         ("persona_preset", &PERSONA_PRESETS[..]),
         ("crag_persona_preset", &PERSONA_PRESETS[..]),

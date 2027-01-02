@@ -5,10 +5,10 @@ import type { LocalProxyLabelOpts } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { meQueryOptions } from '@/features/auth/queries'
 import {
-  vmProxyOptions,
+  vmProxySelection,
   type AccountProxyOption,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
 import {
@@ -22,7 +22,7 @@ export type BatchProxyOptionsState = {
   isLoading: boolean
   isError: boolean
   pool: BatchProxyPool
-  selectable: AccountProxyOption[]
+  selection: ReturnType<typeof vmProxySelection>
   randomEligible: AccountProxyOption[]
   randomSeats: number
   labelOpts: LocalProxyLabelOpts
@@ -37,25 +37,23 @@ export function useBatchProxyOptions(): BatchProxyOptionsState {
   })
   const pool = extractBatchProxyPool(px.data)
   const labelOpts = useLocalProxyLabelOpts(null)
-  const selectable = vmProxyOptions(
+  const selection = vmProxySelection(
     pool.proxies.filter((row) => !pool.degradedPoolIds.has(row.id || '')),
     pool.poolLimit,
     {
+      platform: 'codex',
       nodeId: null,
       dedicated: pool.degradedPoolIds,
       labelOpts,
     }
   )
-  const randomEligible = selectable.filter((p) => p.random)
-  const randomSeats = randomEligible.reduce(
-    (n, p) => n + (p.limit ?? pool.poolLimit) - p.used,
-    0
-  )
+  const randomEligible = selection.options.filter((p) => p.random)
+  const randomSeats = randomEligible.reduce((n, p) => n + (p.remaining ?? 0), 0)
   return {
     isLoading: px.isLoading,
     isError: px.isError,
     pool,
-    selectable,
+    selection,
     randomEligible,
     randomSeats,
     labelOpts,
@@ -112,13 +110,16 @@ export function BatchProxySelect({
   className?: string
 }) {
   return (
-    <AccountProxySelect
-      value={value}
+    <ProxySelect
+      value={value || PROXY_RANDOM}
+      currentId={value}
       onChange={onChange}
       disabled={disabled}
-      ariaLabel={ariaLabel}
+      label={ariaLabel}
       className={className ?? 'w-full sm:w-56'}
-      options={state.selectable}
+      choices={state.selection.choices}
+      actions={state.selection.actions}
+      status={state.isLoading ? 'pending' : state.isError ? 'error' : 'success'}
     />
   )
 }

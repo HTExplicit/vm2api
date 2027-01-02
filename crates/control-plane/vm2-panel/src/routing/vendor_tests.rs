@@ -59,6 +59,44 @@ fn leaves(value: &Value, prefix: &str, out: &mut Vec<String>) {
 }
 
 #[tokio::test]
+async fn openai_prompt_validates_and_reloads_without_changing_other_settings() {
+    let (rt, gateway) = routing_fixture(
+        "openai-prompt",
+        json!({"compatibility":{"home_path_unify":false}}),
+    );
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["openai_system_prompt"],
+        json!({"enabled":false,"text":""})
+    );
+    let prompt = json!({"enabled":true,"text":"policy\n"});
+    rt.put(json!({"compatibility":{"openai_system_prompt":prompt}}))
+        .await
+        .unwrap();
+    for bad in [
+        Value::Null,
+        json!({"enabled":1,"text":"x"}),
+        json!({"enabled":true,"text":42}),
+    ] {
+        assert_eq!(
+            rt.put(json!({"compatibility":{"openai_system_prompt":bad}}))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+    }
+    assert_eq!(
+        gateway.0.routing().raw["compatibility"]["openai_system_prompt"],
+        prompt
+    );
+    assert_eq!(rt.current()["compatibility"]["home_path_unify"], false);
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["openai_system_prompt"],
+        prompt
+    );
+}
+
+#[tokio::test]
 async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
     let template =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json");

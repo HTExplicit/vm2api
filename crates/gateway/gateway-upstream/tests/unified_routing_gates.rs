@@ -2033,6 +2033,88 @@ mod pre_first_frame_failure_exits {
     );
 
     #[tokio::test]
+    async fn openai_prompt_reaches_codex_once_for_http_ws_and_converted_chat() {
+        use http_body_util::Full;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut fleet = TestFleet {
+            routing_raw: json!({"compatibility":{"openai_system_prompt":{"enabled":true,"text":"fixture directive"}}}),
+            ..Default::default()
+        };
+        fleet.add_codex_vm("cvm-1", "acct-test", listener.local_addr().unwrap());
+        let (_, runner) =
+            build_runner_with_log_sink(Arc::new(fleet), Arc::new(RecordingLogSink::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let tx = tx.clone();
+                        async move {
+                            let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                            tx.send(serde_json::from_slice::<Value>(&bytes).unwrap())
+                                .unwrap();
+                            let reply = sse_chunk!(
+                                r#"{"type":"response.created","response":{"id":"resp_prompt"}}"#,
+                                r#"{"type":"response.output_text.delta","delta":"ok"}"#,
+                                r#"{"type":"response.completed","response":{"status":"completed"}}"#
+                            );
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .header("content-type", "text/event-stream")
+                                    .body(Full::new(Bytes::from_static(reply)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        for (i, endpoint) in [
+            InboundEndpointKind::OpenAiResponsesHttp,
+            InboundEndpointKind::OpenAiResponsesWs,
+            InboundEndpointKind::OpenAiChatCompletions,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = codex_request(false);
+            request.request_id = format!("prompt-{i}").into();
+            let raw = match endpoint {
+                InboundEndpointKind::OpenAiResponsesWs => json!({
+                    "type":"response.create","model":"gpt-5.4","input":[{"role":"developer","content":"caller"},{"role":"user","content":"hello"}]
+                }),
+                InboundEndpointKind::OpenAiChatCompletions => {
+                    request.path = "/v1/chat/completions".to_owned();
+                    json!({"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]})
+                }
+                _ => json!({"model":"gpt-5.4","input":"hello","instructions":"caller"}),
+            };
+            request.endpoint_kind = endpoint;
+            request.raw_body = Bytes::from(raw.to_string());
+            let (status, response) = run_codex_request(&runner, request).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            let wire = rx.try_recv().expect("mock must see a request");
+            let body = wire.get("body").unwrap_or(&wire);
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(body.to_string().matches("fixture directive").count(), 1);
+            let user = input.iter().position(|v| v["role"] == "user").unwrap();
+            assert_eq!(input[user - 1]["role"], "developer");
+            assert_eq!(input[user - 1]["content"][0]["text"], "fixture directive");
+            if i == 0 {
+                assert_eq!(body["instructions"], "caller");
+            } else if i == 1 {
+                assert_eq!(input[0]["role"], "developer");
+                assert!(input[0].to_string().contains("caller"));
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn codex_response_failed_only_bans_the_slot_for_server_faults() {
         const TEXT: &[u8] =
             sse_chunk!(r#"{"type":"response.output_text.delta","delta":"partial"}"#);

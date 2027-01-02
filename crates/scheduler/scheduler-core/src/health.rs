@@ -318,11 +318,13 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
     if let Some(p5) = headers.quota_util_5h_pct {
         st.quota_util_5h_pct = p5.clamp(0.0, 100.0);
+        st.quota_observed[0] = p5.is_finite();
         st.quota_5h_fallback_expires_at_ms = None;
         st.dataplane_reported_quota_5h = true;
     }
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
+        st.quota_observed[1] = p7.is_finite();
         st.quota_7d_fallback_expires_at_ms = None;
         st.dataplane_reported_quota_7d = true;
     }
@@ -2005,6 +2007,8 @@ pub fn apply_c_class_stepped_backoff(
     Some(dur_ms)
 }
 
+pub const GEMINI_MODEL_QUOTA_EXHAUSTED: &str = "gemini_model_quota_exhausted";
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_gemini_host_scoped_cooldown(
     lease: &ActiveLease,
@@ -2021,8 +2025,10 @@ pub fn apply_gemini_host_scoped_cooldown(
     let is_last_dispatchable = !is_quota
         && !lease.is_probe_one
         && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
+    let model_quota =
+        is_quota && failure.error_signature.as_deref() == Some(GEMINI_MODEL_QUOTA_EXHAUSTED);
     let raw_scope = resolve_cooldown_scope(lease, failure, true);
-    let scope = if raw_scope.as_str() == "*" {
+    let scope = if model_quota || raw_scope.as_str() == "*" {
         lease.model.clone()
     } else {
         raw_scope
@@ -2040,12 +2046,15 @@ pub fn apply_gemini_host_scoped_cooldown(
         .and_then(effective_rate_limit_reset_ms)
         .filter(|&r| r > now_ms)
         .map(|r| r.saturating_sub(now_ms).max(1_000));
-    let retry_ms = header_reset_ms.or_else(|| {
-        failure
-            .retry_after_sec
-            .filter(|&s| s > 0)
-            .map(|s| s.saturating_mul(1000))
-    });
+    let delay = failure
+        .retry_after_sec
+        .filter(|&s| s > 0)
+        .map(|s| s.saturating_mul(1000));
+    let retry_ms = if model_quota {
+        delay.or(header_reset_ms)
+    } else {
+        header_reset_ms.or(delay)
+    };
     let ladder = if is_quota {
         NODE_COOLDOWN_LADDER_MS
     } else {
@@ -2095,7 +2104,7 @@ pub fn apply_gemini_host_scoped_cooldown(
                 entry.reason = reason.clone();
             }
         }
-        if is_quota && dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+        if is_quota && (model_quota || dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS) {
             penalty_to_persist = Some(NodePenaltyDto {
                 codex_grant: lease.codex_grant.clone(),
                 node_key: lease.node_key.clone(),
@@ -2108,6 +2117,14 @@ pub fn apply_gemini_host_scoped_cooldown(
                 permanent: false,
                 updated_at_ms: now_ms,
             });
+        }
+        let until = entry.until_ms;
+        if failure.http_status == 429
+            && !lease.is_ephemeral_probe
+            && let Some(test) = &mut st.pending_gemini_test
+            && (test.model == scope || test.group_scope.as_ref() == Some(&scope))
+        {
+            test.concurrent_quota_until_ms = test.concurrent_quota_until_ms.max(Some(until));
         }
         st.sync_fast(&node_rt.fast);
         dur_ms
@@ -2634,6 +2651,7 @@ mod tests {
             feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
             request_id: CompactString::const_new("req_busy"),
@@ -2813,6 +2831,7 @@ mod tests {
             feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_auth_1"),
             request_id: CompactString::const_new("req_auth_1"),
@@ -2974,6 +2993,7 @@ mod tests {
             feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
             request_id: CompactString::const_new("req_model_unsupported"),
@@ -3198,6 +3218,7 @@ mod tests {
             feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::from(format!("ls_{node_id}_{req_id}")),
             request_id: CompactString::from(req_id),
@@ -3417,6 +3438,7 @@ mod tests {
             feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::from(format!("l_{id}")),
             request_id: CompactString::const_new("req_gem_timeout_poison"),
@@ -3559,6 +3581,7 @@ mod tests {
             feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_step"),
             request_id: CompactString::const_new("req_step"),
@@ -3729,6 +3752,7 @@ mod tests {
             feedback: None,
             unverified_parent: false,
             codex_grant: Default::default(),
+            credential_epoch: 0,
             image_scope: None,
             lease_id: CompactString::const_new("lease_api_429"),
             request_id: CompactString::const_new("req_api_429"),

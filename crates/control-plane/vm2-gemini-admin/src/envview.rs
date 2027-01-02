@@ -866,12 +866,14 @@ pub fn proxy_for(
     let Some(proxy) = proxy else {
         return Err(proxy_unavailable());
     };
-    let status = proxy.get("status").and_then(Value::as_str);
-    if !proxy.get("enabled").is_some_and(truthy)
-        || (!opts.allow_unhealthy && status == Some("dead"))
-        || (opts.for_binding && status == Some("fail"))
-        || !owner_allowed
-        || proxy.get("blocked_reason").is_some_and(truthy)
+    let state = vm2_slot::exit::ProxyState::from_public(&proxy);
+    if !owner_allowed
+        || state.local
+        || (opts.for_binding && state.check(false).is_err())
+        || (!opts.for_binding
+            && (!state.enabled
+                || (!opts.allow_unhealthy && state.status == "dead")
+                || state.blocked.is_some()))
     {
         return Err(proxy_unavailable());
     }
@@ -879,7 +881,11 @@ pub fn proxy_for(
         .with_auth(proxy_id)
         .and_then(|w| w.get("url").and_then(Value::as_str).map(str::to_owned))
         .ok_or_else(proxy_unavailable)?;
-    let raw = if p_owner.is_some() {
+    binding_url(raw, p_owner.is_some())
+}
+
+pub(crate) fn binding_url(raw: String, tenant_owned: bool) -> Result<String, PanelError> {
+    let raw = if tenant_owned {
         raw
     } else {
         rewrite_loopback_proxy_url(&raw, &loopback_proxy_host())
