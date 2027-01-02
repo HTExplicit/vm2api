@@ -57,11 +57,22 @@ x-api-key: sk-vm-…
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
 
+面板中的 OpenAI 系统提示词使用 `compatibility.openai_system_prompt`。`enabled` 为真且 `text` 非空时，GPT/Codex、绑定 SIWC 与 OpenAI API 文本推理会在开头的指令后追加一条 `developer` 消息。直接使用上游父响应续接时沿用已有指令，保存的新配置在下一次完整历史请求生效。
+
+OpenAI 分组池的 `force_fast` 或 `force_standard` 优先于密钥加速和客户端档位。`follow_client` 沿用密钥偏好和客户端设置。跨池时按最终命中的池处理。
+
 ### Codex 持续推理
 
 通过 API 密钥接入的桌面端即使没有速度按钮，也可在[密钥设置](PANEL_API.md#openai-模型加速)选择「自动最快」，客户端继续选 `gpt-6.3-astra` 并点 ∞。在同一账号目录确认持续推理和 Fast 时，网关发送 `priority` 并保留持续模式。速度策略本身不启用持续推理。
 
 每次生成按密钥可用账号的模型目录识别速度，优先使用指定档位。Ultrafast 无可用兼容账号时尝试 Fast，再回到标准档。未确认支持加速的模型保留原请求。若选槽后目录过期或加速能力变化，密钥指定的档位在原账号上降至可确认的档位，必要时使用标准档。已绑定的会话、号池、授权范围和持续推理能力组仍有效。网关不会为提速重发已提交的生成。请求详情显示客户端档位、密钥目标、发送档位、可用的上游回显和降档原因。
+
+- **GPT** 默认用 `gpt-image-2.6-flare`。此前省略 `model` 或传空白时，网关原样转发，未检查 `image_tools`。现在这两种请求也按 `image_tools` 选择并明确发送启用的模型。点名已关闭的 GPT 生图模型仍返回 `400 model_disabled`。
+- **流式保活** 请求设置 `stream: true`、`model` 非空且实际走 Codex 时，网关按配置在等待期间发送 SSE 注释保活。绑定号池、限定资源范围或携带 `x-vm2api-pool` 请求头不影响这条规则。省略或空白 `model` 时不发保活。
+- **Gemini** 默认用 `gemini-nano-banana-3`。直接生图时，点名已注册的生图模型或其别名、省略 `model` 或传空白，均不受面板模型开关影响。只有替换非空的非生图名时才跳过已关闭的模型。普通密钥同时指定 `stream: true` 和 `Accept: text/event-stream` 时，网关收到完整图片后逐张发送 SSE 完成事件，不提供生成中的预览。只传 `stream: true` 仍返回 JSON。生图专用密钥使用 Gemini 时请用非流式请求。
+- Gemini 明确返回当前模型额度耗尽和恢复时间后，网关只暂停该账号的这个模型。出图前可按密钥权限、换号上限和请求时限换到其他可用账号。账号并发已满时沿用号池排队设置。Images 和 Gemini 原生请求均可用 `x-no-queue: 1` 跳过号池排队。
+- 只有密钥可用的该模型账号全部处于额度冷却时，HTTP 429 才提示最早恢复时间（UTC），`Retry-After` 表示还需等待的秒数。换号时如果其他账号只是繁忙，或因排队超时、换号次数或时间限制无法确认全池耗尽，网关返回 HTTP 429 繁忙提示和 `Retry-After: 1`。这两类失败均不扣费。面板账号的模型状态提示按浏览器本地时间显示预计恢复时间。
+- 密钥的可用模型、号池和平台限制仍然生效。未绑定号池的 API-only 密钥不能调用 OAuth 生图。绑定号池后，替换模型与直接点名该生图模型受相同的授权限制，原请求名也须符合密钥的可用模型规则。
 
 Rust 网关接受 Responses SDK 的 `reasoning.experimental.persistent.deadline="24h"` 和 `tools: [{"type":"clock"}]`，同时省略 `reasoning.effort` 或设为 `null`。账号目录必须支持持续推理和时钟。配置冲突返回 400 `invalid_persistent_request`，`param` 指向对应字段。SIWC 转发托管时钟及顶层设置，无法等价传递的动态更新仍会被拒绝。
 

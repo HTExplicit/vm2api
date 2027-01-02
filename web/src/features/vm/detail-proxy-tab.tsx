@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { cn } from '@/lib/utils'
+import { isCodexVm } from '@/lib/vm-kind'
 import {
   localProxyText,
   localProxyOptsFromProxy,
@@ -14,11 +15,11 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { HealthDonut } from '@/features/overview/health-gauge'
 import {
-  vmProxyOptions,
+  vmProxySelection,
   PROXY_RANDOM,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import { proxyIsLocal, proxyStatusLabel } from '@/features/proxies/proxy-sort'
 import {
   proxyFieldClass,
@@ -33,6 +34,7 @@ type VmProxyTabProps = {
   proxy: VmProxySnap
   boundId: string
   poolLimit?: number
+  poolStatus?: 'pending' | 'success' | 'error'
   dedicated?: ReadonlySet<string>
   pool: VmProxySnap[]
   bindId: string
@@ -74,7 +76,8 @@ export function VmProxyTabContent(props: VmProxyTabProps) {
   const fallbackOpts = useLocalProxyLabelOpts(vm.node_id)
   const labelOpts = localProxyOptsFromProxy(proxy, fallbackOpts)
   const localLabel = localProxyText(labelOpts)
-  const options = vmProxyOptions(pool, poolLimit, {
+  const { choices, actions, options } = vmProxySelection(pool, poolLimit, {
+    platform: isCodexVm(vm) ? 'codex' : 'claude',
     vmId: vm.id,
     owner: vm.owner_user_id,
     nodeId: vm.node_id ?? null,
@@ -247,16 +250,20 @@ export function VmProxyTabContent(props: VmProxyTabProps) {
         </div>
       ) : null}
       {canManage && (
-        <div className='flex flex-wrap items-end gap-2'>
-          <AccountProxySelect
-            className='min-w-0 flex-1'
-            options={options}
-            ariaLabel='选择出口'
+        <div className='flex flex-wrap items-center gap-2'>
+          <ProxySelect
+            className='flex-1 max-md:basis-full'
+            choices={choices}
+            actions={actions}
+            status={props.poolStatus}
+            currentId={boundId || choice}
+            label='选择出口'
             value={choice}
             onChange={onBindIdChange}
           />
           <Button
             size='sm'
+            className='max-md:min-h-11'
             onClick={() => setNext(resolveAccountProxy(choice, options))}
             loading={busy('proxy:bind')}
             disabled={

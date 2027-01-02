@@ -685,6 +685,7 @@ impl SchedulerEngine {
                         .bind_gemini(&node.node_key, binding, now);
                 let mut st = rt.inner.lock();
                 if generation_changed || st.gemini_health.is_some() != verdict.is_some() {
+                    st.credential_epoch = st.credential_epoch.wrapping_add(1);
                     st.gemini_recheck = None;
                     st.permanent_unschedulable = false;
                     st.permanent_reason = None;
@@ -796,7 +797,13 @@ impl SchedulerEngine {
     fn hydrate_penalties(&self, active_penalties: &[NodePenaltyDto], now: u64) -> usize {
         let mut penalties_loaded = 0usize;
         for p in active_penalties {
-            if self.health_tracker.uses_gemini_model_test(&p.node_key) {
+            if self.health_tracker.uses_gemini_model_test(&p.node_key)
+                && (p.permanent
+                    || p.reason != "quota_exhausted"
+                    || p.model_scope.is_empty()
+                    || p.model_scope == "*"
+                    || p.model_scope.starts_with("group:"))
+            {
                 continue;
             }
             if !p.permanent && p.cooldown_until_ms <= now {

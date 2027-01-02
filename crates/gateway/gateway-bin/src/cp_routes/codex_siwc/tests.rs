@@ -208,7 +208,11 @@ fn callback(state: &str, client_id: &str) -> String {
 impl Fixture {
     async fn generate(&self, vm_id: &str) -> Result<Value, CodexCredError> {
         let body = json!({ "flavor": "siwc" });
-        self.rt.codex_generate_auth_url(vm_id, "", &body).await
+        let proxy = self
+            .rt
+            .require_slot_proxy(&self.vm(vm_id), &body)
+            .map_err(|e| CodexCredError::new(e.status, "proxy_required", e.message))?;
+        self.rt.codex_generate_auth_url(vm_id, &proxy, &body).await
     }
 
     async fn exchange(
@@ -267,6 +271,26 @@ impl Fixture {
         to_serde(&JsValue::Object(self.siwc.read_vm(vm_id).unwrap()))
     }
 
+    fn set_test_proxy(&self, vm_id: &str) {
+        let mut vm = self.vm(vm_id);
+        vm["proxy"] = json!({
+            "id": "px-test",
+            "url": format!("http://{}", self.address),
+        });
+        assert!(
+            credential_proxy(&vm).unwrap().is_some(),
+            "test binding must resolve to an outbound proxy"
+        );
+        let JsValue::Object(record) = from_serde(&vm) else {
+            panic!("test VM must remain an object");
+        };
+        self.rt.vm_store.write_exit(vm_id, &record).unwrap();
+        assert!(
+            credential_proxy(&self.vm(vm_id)).unwrap().is_some(),
+            "test binding must be persisted"
+        );
+    }
+
     fn stored(&self, vm_id: &str) -> Credential {
         self.siwc.load(vm_id).unwrap().expect("credential file")
     }
@@ -286,6 +310,21 @@ impl Fixture {
             "{why}: metadata written"
         );
     }
+}
+
+#[tokio::test]
+async fn siwc_login_proxy_change_stops_before_jwks_and_token() {
+    let f = fixture().await;
+    let id = "vm-c-01";
+    let link = f.generate(id).await.unwrap();
+    f.set_test_proxy(id);
+    let cb = callback(link["state"].as_str().unwrap(), CLIENT);
+    assert_eq!(
+        code(f.exchange(id, &link, &cb).await),
+        (409, "session_proxy_mismatch".into())
+    );
+    assert!(f.mock.hits.lock().is_empty());
+    f.assert_not_signed_in(id, "proxy changed");
 }
 
 fn code<T>(result: Result<T, CodexCredError>) -> (u16, String) {
@@ -942,6 +981,7 @@ async fn standalone_sign_in_accepts_only_a_clean_unbind_marker() {
 #[tokio::test]
 async fn a_slot_filled_during_the_sign_in_is_not_overwritten() {
     let f = fixture().await;
+    f.set_test_proxy("vm-c-01");
     let session = f.generate("vm-c-01").await.unwrap();
     let account = json!({ "access_token": "at", "refresh_token": "rt" });
     write_codex_accounts(&f.dir, "vm-c-01", &[account]).unwrap();

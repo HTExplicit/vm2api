@@ -1,16 +1,14 @@
 import type { ProxyPoolPayload } from '@/types/panel-proxy'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { ApiError, api, isApiError } from '@/lib/api'
+import type { ProxyChoice } from '@/features/proxies/proxy-choices'
 import type { ProxyScheme } from '@/features/proxies/proxy-scheme'
 import {
-  proxyBindLimit,
-  proxyBoundIds,
-  proxyHostText,
+  vmSeatsOf,
   proxyIsInvalid,
   proxyIsLocal,
   proxyLabel,
   readPositive,
-  sortedProxies,
 } from '@/features/proxies/proxy-sort'
 
 export type DegradedPoolEntry = {
@@ -42,37 +40,24 @@ export function canSwitchTo(proxy: VmProxySnap | null, limit: number): boolean {
     proxy.enabled !== false &&
     proxy.status === 'ok' &&
     !proxy.blocked_reason &&
-    proxyBoundIds(proxy).length < proxyBindLimit(proxy, limit)
+    !!vmSeatsOf(proxy, limit).free
   )
 }
 
-function matchesAddressOrLabel(proxy: VmProxySnap, query: string): boolean {
-  const address = query.includes(':') ? proxyHostText(proxy) : proxy.host
-  return [proxy.host, proxy.label, address].some((s) =>
-    s?.toLowerCase().includes(query)
-  )
-}
-
-export function searchPoolChoices(
+export function degradedPoolChoices(
   proxies: VmProxySnap[],
-  search: string
-): VmProxySnap[] {
-  const query = search.trim().toLowerCase()
-  return sortedProxies(
-    proxies.filter(
-      (p) =>
-        !!p.id &&
-        !proxyIsLocal(p) &&
-        (!query || matchesAddressOrLabel(p, query))
-    ),
-    'host',
-    'asc'
-  )
+  limit: number
+): ProxyChoice[] {
+  return proxies.flatMap((row) => {
+    if (!row.id || proxyIsLocal(row)) return []
+    const remaining = vmSeatsOf(row, limit).free
+    return [{ id: row.id, row, remaining }]
+  })
 }
 
 export function setAllChecked(
   selected: ReadonlySet<string>,
-  rows: VmProxySnap[],
+  rows: readonly Pick<ProxyChoice, 'id'>[],
   checked: boolean
 ): Set<string> {
   const next = new Set(selected)
@@ -105,10 +90,7 @@ export function leavesNoneToAssign(
   limit: number
 ): boolean {
   const free = proxies.filter(
-    (p) =>
-      !proxyIsLocal(p) &&
-      !proxyIsInvalid(p) &&
-      proxyBoundIds(p).length < proxyBindLimit(p, limit)
+    (p) => !proxyIsLocal(p) && !proxyIsInvalid(p) && !!vmSeatsOf(p, limit).free
   )
   const outside = (listed: ReadonlySet<string>) =>
     free.some((p) => !listed.has(p.id || ''))

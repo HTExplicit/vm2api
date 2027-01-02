@@ -16,9 +16,27 @@ pub struct PinnedRelease {
 
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2027.01.02-crag-6.0.50",
+        label: Some(
+            "6.0.50（推荐）保留调用方指定的思考展示方式，未指定时遵循面板设置（建议先升级网关至 2.0.298，绑定 CC 2.1.354）",
+        ),
+        size: 174717983,
+        manifest_sha256: "19c4c1da2f2a691aa3143a451a12dc0bf48763478764943673b041fe5d72a5ab",
+        sha256: "16fa68b30358f69e66ee802a1bbe20bbc343166c91e17b05a90310f532e113fd",
+    },
+    PinnedRelease {
+        tag: "payload-2027.01.01-crag-6.0.49",
+        label: Some(
+            "6.0.49 对齐三系统 OS 环境特征（os.cpus/platform/release/路径/User-Agent 与 1P 遥测），支持 slot-machine-profile SSOT 与合成/用户真机库（需配套升级网关，绑定 CC 2.1.354）",
+        ),
+        size: 174716533,
+        manifest_sha256: "5bf3abfdbda4fc8d899964db72ed4e982cdd81cee54f11628ae186a4b7565d3a",
+        sha256: "7f1f33df628be9edb1157aa5365c454d36b8da2a4dba3ca2525df1df99f2d7f7",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.28-crag-6.0.48",
         label: Some(
-            "6.0.48（推荐）对齐交互式 1P 遥测与一方副端点放行、修复 tools/sandy-plover 与统一 OAuth 传输栈（需配套升级网关，绑定 CC 2.1.354）",
+            "6.0.48 对齐交互式 1P 遥测与一方副端点放行、修复 tools/sandy-plover 与统一 OAuth 传输栈（需配套升级网关，绑定 CC 2.1.354）",
         ),
         size: 174679119,
         manifest_sha256: "8301f456db98b67f46be9723ff1ab9cc870c8396a5a62d7c029f34e33d14308e",

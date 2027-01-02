@@ -22,7 +22,12 @@ import {
 import { concInfo, rpmInfo, vmCost, weeklySplitInfo } from '@/lib/fable-status'
 import { untilNextPoll } from '@/lib/query-poll'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
-import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  slotActionLabel,
+  slotCodeOf,
+  slotDisplayTitle,
+} from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -81,7 +86,11 @@ import { VmOpsTab } from '@/features/vm/detail-ops-tab'
 import { VmOverviewTab } from '@/features/vm/detail-overview-tab'
 import { VmProxyTab } from '@/features/vm/detail-proxy-tab'
 import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
-import { bootOutcome, vmTodayCounts } from '@/features/vm/detail-today'
+import { vmTodayCounts } from '@/features/vm/detail-today'
+import {
+  bootOutcome,
+  resetNotice,
+} from '@/features/vm/lifecycle/start-and-reset'
 import { NodeChip } from '@/features/vm/node-chip'
 import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
@@ -104,7 +113,6 @@ import { VmNameField } from '@/features/vm/vm-name-field'
 import { useVmPerms, visibleTab, vmDetailTabs } from '@/features/vm/vm-perms'
 import { readListPlatform } from '@/features/vm/vm-platform'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
-import { resetNotice } from './reset-start-copy'
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {
@@ -660,10 +668,11 @@ export function VmDetailBody({
           )}
           <VmProxyTab
             visible={tabs.includes('proxy')}
-            vm={vm}
+            vm={{ ...vm, name: slotActionLabel(vm) }}
             proxy={proxy}
             boundId={boundId}
             poolLimit={proxyPool.poolLimit}
+            poolStatus={proxies.status}
             dedicated={proxyPool.degradedPoolIds}
             pool={pool}
             bindId={bindId}
@@ -815,7 +824,7 @@ export function VmDetailBody({
               setForceDel(false)
             }
           }}
-          title={confirmDel ? `删除 ${id}` : ''}
+          title={confirmDel ? `删除 ${slotActionLabel(vm)}` : ''}
           desc={
             confirmDel ? (
               <DeleteActiveVmHint
@@ -865,10 +874,7 @@ export function VmDetailBody({
           title='重建槽位'
           desc={
             <>
-              <p>
-                {vm.name && vm.name !== id ? `${vm.name} · ` : ''}
-                {id}
-              </p>
+              <p>{slotActionLabel(vm)}</p>
               <p className='mt-2'>换用当前 kernel 与 cli-node 重建容器。</p>
             </>
           }

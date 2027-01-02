@@ -533,6 +533,9 @@ pub(super) async fn handle_responses_websocket(
         None
     };
 
+    let maintenance = parts
+        .extensions
+        .remove::<Arc<crate::maintenance::Maintenance>>();
     let headers = parts.headers;
     let path = parts.uri.path().to_owned();
     let rate_limiter = state.rate_limiter.clone();
@@ -556,6 +559,7 @@ pub(super) async fn handle_responses_websocket(
                 rate_limiter,
                 max_body_bytes,
                 Arc::new(inflight),
+                maintenance,
             )
             .await;
         },
@@ -575,6 +579,7 @@ async fn run_responses_ws_session(
     rate_limiter: Option<GatewayRateLimiter>,
     max_body_bytes: usize,
     inflight: Arc<InflightGuard>,
+    maintenance: Option<Arc<crate::maintenance::Maintenance>>,
 ) {
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
@@ -622,6 +627,30 @@ async fn run_responses_ws_session(
             continue;
         };
         queued_bytes = queued_bytes.saturating_sub(frame_bytes.len());
+
+        let _turn = match maintenance.as_ref().map(|gate| gate.admit()).transpose() {
+            Ok(guard) => guard,
+            Err(message) => {
+                let mut frame = ws_error_frame_value(
+                    503,
+                    "overloaded_error",
+                    "maintenance",
+                    message,
+                    None,
+                    None,
+                    None,
+                );
+                ws_retry_after(&mut frame, Some(600));
+                if socket
+                    .send(WsMessage::Text(frame.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
 
         let admitted = large.admit(frame_bytes.len(), "ws_parse");
         tokio::pin!(admitted);

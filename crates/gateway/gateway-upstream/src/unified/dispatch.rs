@@ -1,3 +1,4 @@
+use super::openai_prompt;
 use super::{
     AnthropicApiDirectBuilder, AnyUpstreamDecoder, ApiEndpointRecord, Arc, AttemptDraft, BTreeMap,
     Bytes, CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
@@ -436,35 +437,37 @@ impl FailoverRunner {
         fb_timeout: Duration,
         idle_timeout: Duration,
         selected_sub_key: Option<&SelectedSubKey>,
+        submission: &mut crate::error::SubmissionState,
     ) -> Result<crate::api_direct::ApiDirectResponse, crate::error::UpstreamStreamError> {
-        if let Some(sub_key) = selected_sub_key {
-            self.api_direct_client()
-                .dispatch_typed_http_with_selected_key(
-                    ep,
-                    endpoint_path,
-                    upstream_model,
-                    body_bytes,
-                    headers,
-                    self.config().tls_mode,
-                    fb_timeout,
-                    idle_timeout,
-                    sub_key,
-                )
-                .await
+        let fallback;
+        let sub_key = if let Some(key) = selected_sub_key {
+            key
         } else {
-            self.api_direct_client()
-                .dispatch_typed_http(
-                    ep,
-                    endpoint_path,
-                    upstream_model,
-                    body_bytes,
-                    headers,
-                    self.config().tls_mode,
-                    fb_timeout,
-                    idle_timeout,
-                )
-                .await
-        }
+            fallback = self
+                .api_direct_client()
+                .select_sub_key(ep, &Default::default(), self.engine().now_ms())
+                .ok_or_else(|| {
+                    UpstreamStreamError::new(
+                        crate::error::UpstreamTransportKind::Protocol,
+                        "api endpoint has no ready sub-keys",
+                    )
+                })?;
+            &fallback
+        };
+        self.api_direct_client()
+            .dispatch_selected_http_tracked(
+                ep,
+                endpoint_path,
+                upstream_model,
+                body_bytes,
+                headers,
+                self.config().tls_mode,
+                fb_timeout,
+                idle_timeout,
+                sub_key,
+                submission,
+            )
+            .await
     }
 
     pub(super) fn resolve_pinned_cache_ttl_for_attempt(
@@ -522,6 +525,7 @@ impl FailoverRunner {
         codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
         gemini_turn_meta: &mut crate::craggemini_client::GeminiTurnDispatchMeta,
         google_submission: &mut crate::google_ai_plan::GoogleAiPlanSubmission,
+        submission: &mut crate::error::SubmissionState,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -558,6 +562,7 @@ impl FailoverRunner {
     > {
         use gateway_platform::gemini_native::GeminiPromptPayload;
         let hop_request_id = &mut diagnostics.hop_request_id;
+        let prompt = openai_prompt::configured(routing_raw, &ctx.endpoint_kind);
         // The upstream can take minutes to send headers. Publish the built request's
         // identity now, then let the response refine it (notably on Gemini).
         *gemini_turn_meta = crate::craggemini_client::GeminiTurnDispatchMeta::default();
@@ -724,6 +729,9 @@ impl FailoverRunner {
                         || (draft.semantics().is_count_tokens && !supports_ct_prompt_spec),
                     crag_count_tokens_prompt_spec_v1: supports_ct_prompt_spec,
                     eager_tool_streaming: Some(eager_tool_streaming_enabled(routing_raw)),
+                    thinking_display_passthrough: routing_raw["compatibility"]["thinking_display"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("passthrough")),
                     prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
                     outbound_session_mode: Some(outbound_session_mode.to_owned()),
@@ -745,7 +753,7 @@ impl FailoverRunner {
                     cache_breakpoints_none,
                     ..CcNativeBuildOptions::default()
                 };
-                let outbound = CcNativeBuilder::new()
+                let mut outbound = CcNativeBuilder::new()
                     .fill_with_options(draft, slot_ctx, &build_opts)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -846,6 +854,9 @@ impl FailoverRunner {
                         persona_mask: attempt_persona_mask.clone(),
                         codex_kernel_account: None,
                         codex_interrupt_transport: None,
+                        service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                        outbound_service_tier: None,
+                        service_tier_trace: None,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -861,16 +872,16 @@ impl FailoverRunner {
                         ..ApiEndpointRecord::default()
                     };
                     let resp = self
-                        .api_direct_client()
-                        .dispatch_typed_http(
+                        .dispatch_api_direct_http(
                             &ep,
                             outbound.endpoint_path.as_str(),
                             upstream_model,
                             body_bytes,
                             outbound.headers,
-                            self.config().tls_mode,
                             fb_timeout,
                             idle_timeout,
+                            None,
+                            submission,
                         )
                         .await?;
                     let dec =
@@ -918,6 +929,11 @@ impl FailoverRunner {
                     },
                     None => None,
                 };
+                if !draft.semantics().is_count_tokens
+                    && matches!(draft.params().thinking, gateway_ir::ThinkingMode::Disabled)
+                {
+                    outbound.payload.thinking = Some(serde_json::json!({"type":"disabled"}));
+                }
                 let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
                     &outbound.payload,
                     clean_prompt_spec.as_ref(),
@@ -941,6 +957,9 @@ impl FailoverRunner {
                     persona_mask: attempt_persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -1028,7 +1047,13 @@ impl FailoverRunner {
                 *hop_request_id = correlation_id(&req.request_id);
                 let resp = self
                     .crag_client()
-                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), None)
+                    .dispatch_messages_tracked(
+                        vm,
+                        &req,
+                        clean_prompt_spec.as_ref(),
+                        None,
+                        submission,
+                    )
                     .await?;
                 if let Some(flag_val) = resp
                     .headers
@@ -1233,7 +1258,9 @@ impl FailoverRunner {
                 {
                     payload.set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
-                if forced_tier.is_some()
+                if (forced_tier.is_some()
+                    || slot_ctx.service_tier_policy
+                        != gateway_ir::PoolServiceTierPolicy::FollowClient)
                     && let Some(model) = payload.model.strip_suffix("-ultrafast")
                 {
                     let model = model.to_owned();
@@ -1246,14 +1273,18 @@ impl FailoverRunner {
                 if !image_rewrites.is_empty() {
                     payload.map_image_tools(image_rewrites);
                 }
+                let complete = super::codex_ws_fallback::is_complete_request(
+                    draft.passthrough(),
+                    payload.raw_passthrough.as_ref(),
+                );
+                if complete && let Some(text) = prompt {
+                    openai_prompt::codex(&mut payload, text);
+                }
                 let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, payload);
                 *hop_request_id = envelope.request_id.as_deref().and_then(correlation_id);
                 codex_http_fallback.apply(
                     envelope.options.as_mut(),
-                    super::codex_ws_fallback::is_complete_request(
-                        draft.passthrough(),
-                        envelope.body.raw_passthrough.as_ref(),
-                    ),
+                    complete,
                     super::codex_ws_fallback::slot_ws_cooling_at(
                         self.codex_ws_recovery(),
                         slot_ctx.slot_id.as_str(),
@@ -1300,6 +1331,14 @@ impl FailoverRunner {
                         })
                 };
                 let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
+                let outbound_service_tier = envelope.body.service_tier.clone();
+                let service_tier_trace = super::billing_and_logging::build_service_tier_trace(
+                    slot_ctx.service_tier_policy,
+                    &draft.facts().requested_model,
+                    draft.params().service_tier.as_deref(),
+                    outbound_service_tier.as_deref(),
+                    slot_ctx.service_tier_fallback_reason.as_deref(),
+                );
                 let mut attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
@@ -1312,6 +1351,9 @@ impl FailoverRunner {
                     persona_mask: None,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: slot_ctx.service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                 };
 
                 let default_vm;
@@ -1352,6 +1394,7 @@ impl FailoverRunner {
                         fb_timeout,
                         idle_timeout,
                         direct_ws_cancel.clone(),
+                        &mut codex_http_fallback.kernel_turn,
                         |route| {
                             diagnostics.codex_route = Some(route);
                             if let Some(guard) = inflight {
@@ -1364,7 +1407,9 @@ impl FailoverRunner {
                     .await?;
                 attempt_meta.codex_kernel_account = envelope.account;
                 attempt_meta.outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
-                    body: serde_json::to_value(&envelope.body).ok(),
+                    body: serde_json::to_value(&envelope.body)
+                        .ok()
+                        .map(|body| openai_prompt::capture(body, prompt)),
                     body_source: Some(if envelope.body.is_raw_passthrough() {
                         "passthrough"
                     } else {
@@ -1442,11 +1487,14 @@ impl FailoverRunner {
                         gateway_platform::codex_oauth::should_keep_responses_instructions(draft),
                     )
                     .with_unfit_cache(Arc::clone(self.unfit_cache()));
-                let payload = builder.fill_payload(draft, slot_ctx).map_err(|error| {
+                let mut payload = builder.fill_payload(draft, slot_ctx).map_err(|error| {
                     GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
                         error.to_string(),
                     ))
                 })?;
+                if let Some(text) = prompt {
+                    openai_prompt::codex(&mut payload, text);
+                }
                 let mut body = serde_json::to_value(&payload).map_err(|error| {
                     GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
                         "SIWC request serialization failed: {error}"
@@ -1484,13 +1532,24 @@ impl FailoverRunner {
                 }
                 let reasoning_effort =
                     resolve_codex_logged_reasoning_effort(body.get("reasoning"), None);
+                let outbound_service_tier = body
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let service_tier_trace = super::billing_and_logging::build_service_tier_trace(
+                    slot_ctx.service_tier_policy,
+                    &draft.facts().requested_model,
+                    draft.params().service_tier.as_deref(),
+                    outbound_service_tier.as_deref(),
+                    slot_ctx.service_tier_fallback_reason.as_deref(),
+                );
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model: upstream_model.clone(),
                     outbound_session_id,
                     actual_reasoning_effort: reasoning_effort,
                     has_tools: !draft.tools().is_empty(),
                     outbound_capture: capture_outbound.then(|| DebugOutboundCapture {
-                        body: Some(body.clone()),
+                        body: Some(openai_prompt::capture(body.clone(), prompt)),
                         body_source: Some("gateway"),
                         headers: None,
                         cli_final_headers: None,
@@ -1501,10 +1560,13 @@ impl FailoverRunner {
                     persona_mask: None,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: slot_ctx.service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                 };
                 let resp = self
                     .api_direct_client()
-                    .dispatch_siwc_http(
+                    .dispatch_siwc_http_tracked(
                         &credential.proxy_url,
                         &credential.access_token,
                         upstream_model,
@@ -1515,6 +1577,7 @@ impl FailoverRunner {
                         })?),
                         fb_timeout,
                         idle_timeout,
+                        submission,
                     )
                     .await?;
                 Ok((
@@ -1701,6 +1764,9 @@ impl FailoverRunner {
                     persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 Ok((
                     resp.status,
@@ -1779,6 +1845,9 @@ impl FailoverRunner {
                     persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 Ok((
                     resp.status,
@@ -1883,6 +1952,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                            outbound_service_tier: None,
+                            service_tier_trace: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let mut resp = self
@@ -1895,6 +1967,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         if native_caller {
@@ -1913,7 +1986,7 @@ impl FailoverRunner {
                         ))
                     }
                     WireProtocol::OpenAiChat => {
-                        let outbound =
+                        let mut outbound =
                             OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
                                 .fill(draft, slot_ctx)
                                 .map_err(|e| {
@@ -1938,16 +2011,38 @@ impl FailoverRunner {
                                 resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
                             }
                         };
+                        if let Some(text) = prompt {
+                            openai_prompt::direct(&mut outbound.payload, text);
+                        }
                         let body_bytes =
                             Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
                             })?);
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
-                            body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                            body: serde_json::from_slice::<Value>(&body_bytes)
+                                .ok()
+                                .map(|body| openai_prompt::capture(body, prompt)),
                             body_source: Some("gateway"),
                             headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
+                        let outbound_service_tier = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { service_tier, .. } => {
+                                service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                sr.service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::Responses { .. } => None,
+                        };
+                        let service_tier_trace =
+                            super::billing_and_logging::build_service_tier_trace(
+                                slot_ctx.service_tier_policy,
+                                &draft.facts().requested_model,
+                                draft.params().service_tier.as_deref(),
+                                outbound_service_tier.as_deref(),
+                                slot_ctx.service_tier_fallback_reason.as_deref(),
+                            );
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id: session_id_for_log(
@@ -1966,6 +2061,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: slot_ctx.service_tier_policy,
+                            outbound_service_tier,
+                            service_tier_trace,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -1978,6 +2076,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         Ok((
@@ -1995,14 +2094,15 @@ impl FailoverRunner {
                             gateway_platform::codex_oauth::should_keep_responses_instructions(
                                 draft,
                             );
-                        let outbound = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
-                            .with_instructions_kept(instructions_kept)
-                            .fill(draft, slot_ctx)
-                            .map_err(|e| {
-                                GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
-                                    e.to_string(),
-                                ))
-                            })?;
+                        let mut outbound =
+                            OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+                                .with_instructions_kept(instructions_kept)
+                                .fill(draft, slot_ctx)
+                                .map_err(|e| {
+                                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                                        e.to_string(),
+                                    ))
+                                })?;
                         let upstream_model = match &outbound.payload {
                             OpenAiApiDirectPayload::ChatCompletions { model, .. }
                             | OpenAiApiDirectPayload::Responses { model, .. } => model.clone(),
@@ -2035,16 +2135,38 @@ impl FailoverRunner {
                                 resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
                             }
                         };
+                        if let Some(text) = prompt {
+                            openai_prompt::direct(&mut outbound.payload, text);
+                        }
                         let body_bytes =
                             Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
                             })?);
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
-                            body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                            body: serde_json::from_slice::<Value>(&body_bytes)
+                                .ok()
+                                .map(|body| openai_prompt::capture(body, prompt)),
                             body_source: Some("gateway"),
                             headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
+                        let outbound_service_tier = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { service_tier, .. } => {
+                                service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                sr.service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::Responses { .. } => None,
+                        };
+                        let service_tier_trace =
+                            super::billing_and_logging::build_service_tier_trace(
+                                slot_ctx.service_tier_policy,
+                                &draft.facts().requested_model,
+                                draft.params().service_tier.as_deref(),
+                                outbound_service_tier.as_deref(),
+                                slot_ctx.service_tier_fallback_reason.as_deref(),
+                            );
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id,
@@ -2057,6 +2179,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: slot_ctx.service_tier_policy,
+                            outbound_service_tier,
+                            service_tier_trace,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -2069,6 +2194,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         Ok((
@@ -2130,6 +2256,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                            outbound_service_tier: None,
+                            service_tier_trace: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -2142,6 +2271,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         let dec = GeminiUpstreamEventDecoder::new(

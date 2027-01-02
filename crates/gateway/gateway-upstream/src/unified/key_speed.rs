@@ -114,6 +114,16 @@ impl SpeedPlan {
             .best(self.target)
     }
 
+    pub(super) fn for_pool(
+        &self,
+        policy: scheduler_proto::ServiceTierPolicy,
+        key: &NodeKey,
+    ) -> Option<Tier> {
+        (policy == scheduler_proto::ServiceTierPolicy::FollowClient
+            && self.target != Tier::Standard)
+            .then(|| self.best(key))
+    }
+
     // Only the first admission attempt can consume the previous lease.
     pub(super) async fn acquire(
         &self,
@@ -143,6 +153,17 @@ impl SpeedPlan {
                 }
             }
         };
+        // An explicitly forced pool must not prefer accounts for a key's higher tier.
+        if self.target != Tier::Standard
+            && engine
+                .config_snapshot()
+                .get_pool(&request.origin_pool_id)
+                .is_some_and(|pool| {
+                    pool.service_tier_policy != scheduler_proto::ServiceTierPolicy::FollowClient
+                })
+        {
+            return pass(request).await;
+        }
         for tier in [Tier::Ultra, Tier::Fast] {
             if self.target < tier || !self.accounts.keys().any(|k| self.best(k) == tier) {
                 continue;
@@ -270,6 +291,10 @@ mod tests {
         p.resolve(&policy);
         assert_eq!(p.best(&fast), Tier::Fast);
         assert_eq!(p.best(&ultra), Tier::Ultra);
+        use scheduler_proto::ServiceTierPolicy::{FollowClient, ForceFast, ForceStandard};
+        assert_eq!(p.for_pool(FollowClient, &ultra), Some(Tier::Ultra));
+        assert_eq!(p.for_pool(ForceFast, &ultra), None);
+        assert_eq!(p.for_pool(ForceStandard, &ultra), None);
         p.resolve(&json!({"fast_only":"fast", "ultrafast_capable":"fast"}));
         assert_eq!(p.best(&ultra), Tier::Fast);
         assert_eq!(p.best(&NodeKey::from("unknown")), Tier::Standard);

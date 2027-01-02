@@ -286,6 +286,21 @@ impl ServiceProxyView {
 }
 
 impl ProxyPoolView for ServiceProxyView {
+    fn proxy_row(&self, owner: Option<&str>, id: &str) -> Option<Value> {
+        let ctl = self.ctl()?;
+        let row = ctl.pool.pool.row(id)?;
+        let public = vm2_panel::handlers::proxy_view::public_proxy(
+            row,
+            &ctl.pool.config,
+            &vm2_panel::handlers::proxy_view::SlotFacts {
+                vms: &[],
+                nodes: &[],
+            },
+            None,
+        );
+        (owner_of_row(&public).as_deref() == owner).then_some(public)
+    }
+
     fn proxies(&self, owner: Option<&str>) -> Vec<Value> {
         let Some(ctl) = self.ctl() else {
             return Vec::new();
@@ -648,6 +663,14 @@ impl SchedulerView for DispatchSchedulerView {
 
     fn quota_group(&self, model: &str) -> Option<String> {
         gateway_upstream::gemini_test_group(model)
+    }
+
+    fn model_test_started(&self, id: &str, model: &str) {
+        self.engine.begin_gemini_model_test(
+            &format!("gemini_env:{id}"),
+            model,
+            self.quota_group(model).as_deref(),
+        );
     }
 
     fn model_result(&self, id: &str, model: &str, result: &Value) {
@@ -2039,9 +2062,9 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     };
 
     GeminiPlane {
+        host: panel.host_api(),
         panel,
         host_client,
-        host,
         prefs,
         kv: kv_pg,
         owners_cache,
@@ -2349,17 +2372,13 @@ mod tests {
     }
 
     /// Needs `VM2API_TEST_PG_URL`.
-    #[tokio::test]
-    async fn pg_auto_stop_yields_to_a_manual_enable_until_new_evidence() {
+    async fn gemini_test_db() -> Option<(deadpool_postgres::Pool, String, deadpool_postgres::Pool)>
+    {
         let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
-            return;
+            return None;
         };
-        let schema = format!(
-            "auto_stop_{}_{}",
-            std::process::id(),
-            vm2_jscompat::time::now_millis() as i64 % 1_000_000
-        );
+        let schema = format!("gemini_{}", uuid::Uuid::new_v4().simple());
         let admin = gateway_store::build_pg_pool(&base_url, 1).expect("admin pool");
         admin
             .get()
@@ -2384,6 +2403,14 @@ mod tests {
         .await
         .expect("migrate");
         let pool = gateway_store::build_pg_pool(&url, 4).expect("pool");
+        Some((admin, schema, pool))
+    }
+
+    #[tokio::test]
+    async fn pg_auto_stop_yields_to_a_manual_enable_until_new_evidence() {
+        let Some((admin, schema, pool)) = gemini_test_db().await else {
+            return;
+        };
         let store = vm2_store::Store::new(
             vm2_store::pool::Db::from_pool(pool.clone()),
             Arc::new(vm2_store::time::SystemClock),
@@ -2635,6 +2662,368 @@ mod tests {
         }
     }
 
+    fn proxy_list_app(
+        svc: Arc<ProxyService>,
+        gemini: Arc<dyn vm2_panel::p7::GeminiInventory>,
+    ) -> axum::Router {
+        use vm2_panel::p7::{DefaultRouting, NoSchedulerHooks, NoSlotViews, P7Deps};
+        use vm2_panel::store::{MemorySessions, MemorySettings, MemoryUsers};
+        let pool = gateway_store::build_pg_pool("postgresql://localhost/unused", 1).unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let state = vm2_panel::PanelStateBuilder::new(
+            vm2_panel::PanelConfig::default(),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .p7(Arc::new(P7Deps {
+            store,
+            slots: Arc::new(NoSlotViews),
+            gemini,
+            scheduler: Arc::new(NoSchedulerHooks),
+            routing: Arc::new(DefaultRouting),
+            proxies: Some(svc),
+            cluster: None,
+            cluster_cache: Default::default(),
+            machines: None,
+        }))
+        .build();
+        let (_, path, handler) = vm2_panel::handlers::proxies::handlers()
+            .into_iter()
+            .find(|(_, path, _)| *path == "/api/panel/proxies")
+            .unwrap();
+        axum::Router::new().route(path, handler).with_state(state)
+    }
+
+    async fn get_proxies(
+        app: &axum::Router,
+        auth: AuthContext,
+        search: &str,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+        let path = "/api/panel/proxies";
+        let mut meta = panel_meta("GET", path);
+        meta.search = search.to_owned();
+        let req = http::Request::get(format!("{path}{search}"))
+            .extension(meta)
+            .extension(auth)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    fn proxy_row_for_list(id: &str) -> JsObject {
+        JsObject::new()
+            .with("id", id)
+            .with("host", "relay.example")
+            .with("port", 1080.0)
+            .with("scheme", "socks5")
+            .with("enabled", true)
+            .with("status", "ok")
+    }
+
+    #[tokio::test]
+    async fn proxy_list_without_inventory_preserves_vm_binding_and_hides_unknown_gemini_usage() {
+        let (svc, _) = make_proxy_service(vec![proxy_row_for_list("px-one")]);
+        svc.ctl
+            .lock()
+            .await
+            .pool
+            .update_config(&JsObject::new().with("bind_limit", 1.0))
+            .unwrap();
+        let app = proxy_list_app(svc.clone(), Arc::new(vm2_panel::p7::NoGemini));
+        svc.ctl.lock().await.slots = SharedSlots::new(
+            Box::new(vm2_slot::exit_control::MemSlots::default()),
+            Arc::new(|| 0),
+        );
+        for (id, platform) in [("vm-a", "claude"), ("vm-b", "codex")] {
+            let (status, body) = resp_json(get_proxies(&app, admin_auth(), "").await).await;
+            assert_eq!(status, http::StatusCode::OK);
+            let row = &body["data"]["proxies"][0];
+            assert_eq!(row["seats"]["gemini"], json!({"used":null,"limit":1}));
+            assert_eq!(row["eligibility"]["gemini"]["selectable"], false);
+            assert!(
+                row["eligibility"]["gemini"]["reason"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert_eq!(row["seats"]["claude_codex"], json!({"used":0,"limit":1}));
+            assert_eq!(
+                row["eligibility"][platform],
+                json!({"selectable":true,"reason":null})
+            );
+            let mut ctl = svc.write_pool().await;
+            let slot =
+                |name: &str, family: &str| JsObject::new().with("id", name).with("family", family);
+            ctl.slots.put(id, slot(id, platform));
+            ctl.explicit_bind("px-one", id, "admin").unwrap();
+            drop(ctl);
+            let (_, body) = resp_json(get_proxies(&app, admin_auth(), "").await).await;
+            let full = &body["data"]["proxies"][0];
+            assert_eq!(full["seats"]["claude_codex"]["used"], 1);
+            for other in ["claude", "codex"] {
+                assert_eq!(full["eligibility"][other]["selectable"], false);
+                let mut ctl = svc.write_pool().await;
+                ctl.slots.put(other, slot(other, other));
+                assert_eq!(
+                    ctl.explicit_bind("px-one", other, "admin")
+                        .unwrap_err()
+                        .to_string(),
+                    "proxy_bind_limit"
+                );
+            }
+            svc.write_pool().await.pool.pool.unbind_vm(id);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_list_matches_gemini_create_with_independent_seats() {
+        let (svc, _) = make_proxy_service(vec![
+            proxy_row_for_list("px-free").with("bound_vm_id", "vm-first"),
+            proxy_row_for_list("px-fail").with("status", "fail"),
+            proxy_row_for_list("px-dead").with("status", "dead"),
+            proxy_row_for_list("px-off").with("enabled", false),
+            proxy_row_for_list("px-v6").with("host", std::net::Ipv6Addr::LOCALHOST.to_string()),
+            proxy_row_for_list("px-local").with("scheme", "local"),
+            proxy_row_for_list("px-http")
+                .with("scheme", "http")
+                .with("status", "unknown"),
+        ]);
+        svc.ctl
+            .lock()
+            .await
+            .pool
+            .update_config(
+                &JsObject::new()
+                    .with("bind_limit", 1.0)
+                    .with("ipv6_enabled", true),
+            )
+            .unwrap();
+        let host = Arc::new(FakeGeminiHost {
+            env: None,
+            credential: None,
+            fail_create: false,
+            created_payloads: Default::default(),
+        });
+        let panel = make_gemini_panel(svc.clone(), host.clone());
+        let app = proxy_list_app(svc, panel.clone());
+        let (_, body) = resp_json(get_proxies(&app, admin_auth(), "").await).await;
+        let rows = body["data"]["proxies"].as_array().unwrap();
+        assert_eq!(rows.len(), 7);
+        for row in rows {
+            let id = row["id"].as_str().unwrap();
+            let choice = &row["eligibility"]["gemini"];
+            assert_eq!(row["seats"]["gemini"], json!({"used":0,"limit":1}));
+            let allowed = matches!(id, "px-free" | "px-http");
+            assert_eq!(choice["selectable"], allowed, "{id}");
+            assert_eq!(choice["reason"].is_null(), allowed);
+            let path = "/api/panel/gemini/environments";
+            let res = vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("POST", path),
+                Some(&admin_auth()),
+                "POST",
+                path,
+                serde_json::to_vec(&json!({"name":"test", "proxy_id":id})).unwrap(),
+            )
+            .await;
+            assert_eq!(res.status().is_success(), allowed, "{id} {}", res.status());
+        }
+        assert_eq!(host.created_payloads.lock().len(), 2);
+        assert_eq!(rows[0]["eligibility"]["claude"]["selectable"], false);
+        assert_eq!(rows[0]["eligibility"]["codex"]["selectable"], false);
+        assert_eq!(rows[1]["eligibility"]["claude"]["selectable"], true);
+        assert_eq!(rows[1]["eligibility"]["codex"]["selectable"], false);
+        assert_eq!(rows[4]["eligibility"]["codex"]["selectable"], true);
+    }
+
+    #[tokio::test]
+    async fn proxy_list_scopes_tenant_rows_and_binding_details_before_paging() {
+        let (svc, _) = make_proxy_service(vec![
+            proxy_row_for_list("px-other").with("owner_user_id", "other"),
+            proxy_row_for_list("px-mine")
+                .with("owner_user_id", "mine")
+                .with("bound_vm_id", "foreign-vm"),
+        ]);
+        svc.ctl
+            .lock()
+            .await
+            .pool
+            .update_config(&JsObject::new().with("bind_limit", 1.0))
+            .unwrap();
+        let app = proxy_list_app(svc, Arc::new(vm2_panel::p7::NoGemini));
+        let tenant = AuthContext {
+            kind: AuthKind::Session,
+            role: Some("user".into()),
+            user_id: Some("mine".into()),
+            ..admin_auth()
+        };
+        let (_, body) = resp_json(get_proxies(&app, tenant.clone(), "?limit=1").await).await;
+        assert_eq!(body["data"]["pagination"]["total"], 1);
+        assert_eq!(body["data"]["proxies"][0]["id"], "px-mine");
+        let text = body.to_string();
+        for forbidden in ["px-other", "foreign-vm", "username", "password", "\"url\""] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
+        let mine = &body["data"]["proxies"][0];
+        assert_eq!(mine["seats"]["claude_codex"], json!({"used":1,"limit":1}));
+        assert_eq!(mine["eligibility"]["codex"]["selectable"], false);
+        let (_, hidden) = resp_json(get_proxies(&app, tenant, "?q=foreign-vm&limit=1").await).await;
+        assert_eq!(hidden["data"]["pagination"]["total"], 0);
+        let (_, all) = resp_json(get_proxies(&app, admin_auth(), "").await).await;
+        assert_eq!(all["data"]["proxies"][1]["bound_vm_id"], "foreign-vm");
+    }
+
+    async fn check_slow_proxy_inventory(delay_ms: u64) {
+        struct DelayedList(Duration, AtomicUsize);
+        #[async_trait]
+        impl HostApi for DelayedList {
+            async fn call(&self, op: &str, _: Value) -> Result<Value, PanelError> {
+                assert_eq!(op, "list");
+                self.1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(self.0).await;
+                Ok(json!({"environments":[{"id":"active","proxy_id":"px-used"}]}))
+            }
+        }
+        let host = Arc::new(DelayedList(
+            Duration::from_millis(delay_ms),
+            AtomicUsize::new(0),
+        ));
+        let (svc, _) = make_proxy_service(vec![
+            proxy_row_for_list("px-used"),
+            proxy_row_for_list("px-free"),
+        ]);
+        svc.ctl
+            .lock()
+            .await
+            .pool
+            .update_config(&JsObject::new().with("bind_limit", 1.0))
+            .unwrap();
+        let panel = Arc::new(GeminiPanel::new(GeminiPanelDeps::new(
+            host.clone(),
+            Arc::new(StubMaintenance),
+        )));
+        let app = proxy_list_app(svc, panel);
+        let start = tokio::time::Instant::now();
+        for at in [0, 60, delay_ms + 5, delay_ms + 100, delay_ms + 500] {
+            tokio::time::sleep_until(start + Duration::from_millis(at)).await;
+            let opened = tokio::time::Instant::now();
+            let (status, body) = resp_json(get_proxies(&app, admin_auth(), "").await).await;
+            assert_eq!(status, http::StatusCode::OK);
+            assert!(opened.elapsed() <= Duration::from_millis(55));
+            let rows = &body["data"]["proxies"];
+            assert_eq!(rows[0]["eligibility"]["claude"]["selectable"], true);
+            if at < delay_ms {
+                assert_eq!(rows[0]["seats"]["gemini"]["used"], Value::Null);
+                assert_eq!(rows[1]["eligibility"]["gemini"]["selectable"], false);
+                continue;
+            }
+            assert_eq!(
+                rows[0]["seats"]["gemini"]["used"], 1,
+                "delay={delay_ms} at={at}"
+            );
+            assert_eq!(rows[0]["eligibility"]["gemini"]["selectable"], false);
+            assert_eq!(rows[1]["seats"]["gemini"]["used"], 0);
+            assert_eq!(
+                rows[1]["eligibility"]["gemini"],
+                json!({"selectable":true,"reason":null})
+            );
+        }
+        assert_eq!(host.1.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_list_retains_150ms_inventory() {
+        check_slow_proxy_inventory(150).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_list_retains_450ms_inventory() {
+        check_slow_proxy_inventory(450).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_list_bounds_slow_inventory_and_recovers_without_leaking_env_ids() {
+        struct SlowList(AtomicUsize);
+        #[async_trait]
+        impl HostApi for SlowList {
+            async fn call(&self, op: &str, _: Value) -> Result<Value, PanelError> {
+                assert_eq!(op, "list");
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                Ok(json!({"environments":[
+                    {"id":"hidden-a", "auth_state":"authorized", "proxy_id":"px-used"},
+                    {"id":"hidden-b", "auth_state":"disabled", "proxy_id":"px-free"}
+                ]}))
+            }
+        }
+        let host = Arc::new(SlowList(AtomicUsize::new(0)));
+        let first = std::net::Ipv4Addr::LOCALHOST;
+        let second = std::net::Ipv4Addr::from_bits(first.to_bits() + 1);
+        let (svc, _) = make_proxy_service(vec![
+            proxy_row_for_list("px-used").with("geo_ip", first.to_string()),
+            proxy_row_for_list("px-free"),
+            proxy_row_for_list("px-same").with("geo_ip", second.to_string()),
+        ]);
+        svc.ctl
+            .lock()
+            .await
+            .pool
+            .update_config(&JsObject::new().with("bind_limit", 1.0))
+            .unwrap();
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(StubMaintenance));
+        deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc.clone())));
+        let panel = Arc::new(GeminiPanel::new(deps));
+        let app = proxy_list_app(svc, panel.clone());
+        let now = tokio::time::Instant::now();
+        let responses =
+            futures_util::future::join_all((0..16).map(|_| get_proxies(&app, admin_auth(), "")))
+                .await;
+        assert!(now.elapsed() < Duration::from_millis(100));
+        for response in responses {
+            let (status, body) = resp_json(response).await;
+            assert_eq!(status, http::StatusCode::OK);
+            let row = &body["data"]["proxies"][0];
+            assert_eq!(row["seats"]["gemini"], json!({"used":null,"limit":1}));
+            assert_eq!(row["eligibility"]["claude"]["selectable"], true);
+            assert_eq!(row["eligibility"]["gemini"]["selectable"], false);
+        }
+        assert_eq!(host.0.load(Ordering::Relaxed), 1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let (_, body) = resp_json(get_proxies(&app, admin_auth(), "").await).await;
+        assert!(!body.to_string().contains("hidden-"));
+        let rows = &body["data"]["proxies"];
+        assert_eq!(rows[0]["seats"]["gemini"]["used"], 1);
+        assert_eq!(rows[0]["eligibility"]["gemini"]["selectable"], false);
+        assert_eq!(rows[1]["seats"]["gemini"]["used"], 0);
+        assert_eq!(rows[1]["eligibility"]["gemini"]["selectable"], true);
+        let (_, body) =
+            resp_json(get_proxies(&app, admin_auth(), "?q=px-same&limit=1").await).await;
+        let conflict = &body["data"]["proxies"][0];
+        assert_eq!(conflict["seats"]["gemini"]["used"], 0);
+        assert_eq!(conflict["eligibility"]["gemini"]["selectable"], false);
+        let path = "/api/panel/gemini/environments";
+        let (_, body) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("POST", path),
+                Some(&admin_auth()),
+                "POST",
+                path,
+                br#"{"name":"test","proxy_id":"px-same"}"#.to_vec(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "gemini_proxy_slash24_conflict");
+    }
+
     async fn resp_json(resp: axum::response::Response) -> (axum::http::StatusCode, Value) {
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -2668,6 +3057,52 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test]
+    async fn gemini_creation_uses_its_own_seats_on_a_full_vm_proxy() {
+        let row = make_proxy_row(
+            "px-mixed",
+            "socks5",
+            "relay.example.org",
+            1080.0,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            &[],
+        );
+        let (svc, _) = make_proxy_service(vec![row]);
+        {
+            let mut ctl = svc.write_pool().await;
+            ctl.pool
+                .update_config(&JsObject::new().with("bind_limit", 2.0))
+                .unwrap();
+            ctl.pool.pool.bind("px-mixed", "claude", false).unwrap();
+            ctl.pool.pool.bind("px-mixed", "codex", false).unwrap();
+            assert_eq!(ctl.pool.pool.open_seats(None), 0);
+        }
+        let host = Arc::new(FakeGeminiHost {
+            env: None,
+            credential: None,
+            fail_create: false,
+            created_payloads: Default::default(),
+        });
+        let panel = make_gemini_panel(svc.clone(), host.clone());
+        let req = vm2_gemini_admin::PanelRequest::new("POST", "/api/panel/gemini/environments")
+            .with_body(r#"{"name":"mixed","auto_allocate_proxy":true}"#);
+        let answer = panel.handle(&req).await.unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(host.created_payloads.lock()[0]["proxy_id"], "px-mixed");
+        let view = ServiceProxyView::new(svc);
+        let public = view.proxy_row(None, "px-mixed").unwrap();
+        assert_eq!(public["bound_vm_ids"], json!(["claude", "codex"]));
+        assert!(view.proxy_row(Some("other"), "px-mixed").is_none());
+        for field in ["username", "password", "url", "raw"] {
+            assert!(public.get(field).is_none());
+        }
     }
 
     #[tokio::test]
@@ -3491,6 +3926,286 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_quota_retest_manual_recover() {
+        check_gemini_quota_retest(Retest::Manual).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_quota_retest_background_during_cooldown() {
+        check_gemini_quota_retest(Retest::Background).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_quota_retest_success_cannot_erase_concurrent_429() {
+        check_gemini_quota_retest(Retest::Concurrent429).await;
+    }
+
+    #[tokio::test]
+    async fn gemini_quota_retest_429_persists_new_deadline() {
+        check_gemini_quota_retest(Retest::Limited).await;
+    }
+
+    enum Retest {
+        Manual,
+        Background,
+        Concurrent429,
+        Limited,
+    }
+
+    async fn check_gemini_quota_retest(case: Retest) {
+        use gateway_store::{SchedulerPersistenceStore, StoreDatabase};
+        use scheduler_proto::*;
+
+        struct Host;
+        #[async_trait]
+        impl HostApi for Host {
+            async fn call(&self, op: &str, _: Value) -> Result<Value, PanelError> {
+                let env = json!({
+                    "id":"gem-test", "proxy_id":"proxy-test", "auth_state":"authorized",
+                    "auth_method":"oauth", "models_discovered":true, "models":["gemini-4-neon"]
+                });
+                Ok(match op {
+                    "list" => json!({"environments":[env]}),
+                    "get" => env,
+                    _ => panic!("unexpected host call {op}"),
+                })
+            }
+        }
+
+        let Some((admin, schema, pool)) = gemini_test_db().await else {
+            return;
+        };
+        let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pool.clone()));
+        let clock = Arc::new(scheduler_core::ManualClock::new(
+            vm2_jscompat::time::now_millis() as u64,
+        ));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            Default::default(),
+            clock.clone(),
+        ));
+        let node = json!({"node_type":"gemini_env", "node_key":"gemini_env:gem-test",
+            "node_id":"gem-test", "provider":"google", "capacity":{"max_concurrency":4}});
+        let boot = BootstrapRequest {
+            controller_epoch: "retest".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: serde_json::from_value(json!({
+                "config_version":1, "nodes":[node], "gemini_turn_bindings":{"gemini_env:gem-test":{}},
+                "pools":[{"id":"google", "provider_scope":"google", "members":[node]}]
+            })).unwrap(),
+            ..Default::default()
+        };
+        engine.bootstrap(boot.clone());
+        let request = |id: &str| AcquireRequest {
+            request_id: id.into(),
+            session_id: id.into(),
+            origin_pool_id: "google".into(),
+            api_key_scope: ApiKeyScope {
+                api_key_id: "test".into(),
+                allowed_pool_ids: vec!["google".into()],
+                ..Default::default()
+            },
+            model: "gemini-2.5-pro".into(),
+            model_family: ModelFamily::Gemini,
+            protocol: "gemini".into(),
+            quota_group: Some("gemini".into()),
+            no_queue: true,
+            ..Default::default()
+        };
+        let view = Arc::new(DispatchSchedulerView {
+            engine: engine.clone(),
+            on_resync: Arc::new(|_| {}),
+            routing: Arc::new(|| json!({})),
+        });
+        view.model_result("gem-test", "gemini-2.5-pro", &json!({"http_status":200}));
+        clock.advance_ms(1);
+        let background = matches!(case, Retest::Background);
+        let mut initial = request("first");
+        if background {
+            initial.model = "gemini-4-neon".into();
+        }
+        let first = engine.acquire(initial).await.unwrap();
+        let concurrent = if matches!(case, Retest::Concurrent429) {
+            Some(
+                engine
+                    .acquire(request("concurrent"))
+                    .await
+                    .unwrap()
+                    .lease_id,
+            )
+        } else {
+            None
+        };
+        let quota = |lease_id| ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(429),
+            error_class: Some(ErrorClass::QuotaExhausted),
+            retry_after_sec: Some(200_000),
+            ..Default::default()
+        };
+        assert!(engine.release(quota(first.lease_id)).ok);
+        assert!(engine.acquire(request("blocked")).await.is_err());
+        let persist = || async {
+            let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+            store.persist_drain_batch(&batch).await.unwrap();
+            engine
+                .drain_persistence(DrainRequest {
+                    ack_batch_id: batch.batch_id,
+                    ack_only: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+        persist().await;
+        let penalties = store
+            .load_active_node_penalties(engine.now_ms())
+            .await
+            .unwrap();
+        assert_eq!(penalties.len(), 1);
+        assert_eq!(penalties[0].model_scope, "group:gemini");
+        assert_eq!(penalties[0].reason, "quota_exhausted");
+
+        let mut deps = GeminiPanelDeps::new(Arc::new(Host), Arc::new(StubMaintenance));
+        let proxy = make_proxy_row(
+            "proxy-test",
+            "http",
+            "proxy.invalid",
+            8080.,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            &[],
+        );
+        deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(
+            make_proxy_service(vec![proxy]).0,
+        )));
+        deps.scheduler = view.clone();
+        let loopback = Arc::new(InProcessGeminiLoopback::default());
+        let during_test = engine.clone();
+        let limited = matches!(case, Retest::Limited);
+        let retry_at = engine.now_ms() + 90_000;
+        let router = axum::Router::new().route("/v1beta/models/gemini-4-neon:streamGenerateContent",
+            axum::routing::post(move || async move {
+                if let Some(lease) = concurrent {
+                    assert!(during_test.release(quota(lease)).ok);
+                }
+                if limited {
+                    gateway_upstream::GEMINI_MODEL_TEST.with(|facts| {
+                        facts.replace(Some(json!({"http_status":429, "group":"gemini", "retry_at_ms":retry_at})));
+                    });
+                    return (axum::http::StatusCode::TOO_MANY_REQUESTS, [("content-type", "application/json")], r#"{"error":{"code":429}}"#);
+                }
+                (axum::http::StatusCode::OK, [("content-type", "text/event-stream")], "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+            }));
+        loopback.bind(
+            router,
+            Arc::new(vm2_catalog::Live::new(
+                vm2_catalog::gemini_policy::policy::ModelPolicy::seed(),
+            )),
+        );
+        deps.loopback = loopback_target("localhost", 8080, Some("test"));
+        deps.loopback_post = Some(loopback.clone());
+        deps.test_chat_models = Some(Arc::new(PolicyTestChatModels {
+            policy: Arc::new(move || loopback.policy()),
+        }));
+        let panel = Arc::new(GeminiPanel::new(deps));
+        if background {
+            vm2_gemini_admin::background::Background { panel }
+                .check_models()
+                .await
+                .unwrap();
+        } else {
+            let path = "/api/panel/gemini/environments/gem-test/recover";
+            let (status, body) = resp_json(
+                vm2_gemini_admin::axum_routes::dispatch_buffered(
+                    &panel,
+                    &panel_meta("POST", path),
+                    Some(&admin_auth()),
+                    "POST",
+                    path,
+                    b"{}".to_vec(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            let expected = if limited { "failed" } else { "completed" };
+            assert_eq!(body["data"]["result"]["state"], expected, "{body}");
+        }
+        let resumed = engine.acquire(request("resumed")).await;
+        persist().await;
+        let rows: i64 = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one("SELECT count(*) FROM scheduler_node_penalties", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let active_penalties = store
+            .load_active_node_penalties(engine.now_ms())
+            .await
+            .unwrap();
+        if limited {
+            assert_eq!(active_penalties.len(), 1);
+            assert_eq!(active_penalties[0].cooldown_until_ms, retry_at);
+        }
+        let restarted = SchedulerEngine::new(Default::default());
+        restarted.bootstrap(BootstrapRequest {
+            active_penalties,
+            credential_health_states: store
+                .load_credential_health_states(engine.now_ms())
+                .await
+                .unwrap(),
+            ..boot
+        });
+        let after_restart = restarted.acquire(request("restart")).await;
+        admin
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .unwrap();
+        if matches!(case, Retest::Concurrent429) {
+            assert_eq!((resumed.is_err(), rows), (true, 1));
+            assert_eq!(
+                view.recheck_model("gem-test").as_deref(),
+                Some("gemini-2.5-pro")
+            );
+            return;
+        }
+        let live = view.environment_restriction("gem-test");
+        let last = &live["liveNode"]["health_verdict"]["gemini"]["last_test"];
+        assert_eq!(last["model"], "gemini-4-neon", "{live}");
+        if limited {
+            assert_eq!(last["http_status"], 429);
+            assert_eq!(
+                engine.model_cooldown_until_ms("gemini_env:gem-test", "group:gemini"),
+                retry_at
+            );
+            assert_eq!(
+                (resumed.is_err(), rows, after_restart.is_err()),
+                (true, 1, true)
+            );
+            return;
+        }
+        assert_eq!(last["http_status"], 200);
+        assert_eq!(
+            (resumed.is_ok(), rows, after_restart.is_ok()),
+            (true, 0, true)
+        );
+        assert_eq!(
+            resumed.unwrap().selected_node.node_key,
+            first.selected_node.node_key
+        );
     }
 
     #[tokio::test]

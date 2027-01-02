@@ -521,6 +521,7 @@ fn resolved_prompt_policy_omits_none_fields() {
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
         thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+        service_tier_policy: ServiceTierPolicy::FollowClient,
         source: PromptPolicySource::Pool,
     };
     let val = serde_json::to_value(&pol).unwrap();
@@ -1139,6 +1140,7 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
         client_system_policy: Some(ClientSystemPolicy::PrependPool),
         prompt_mask_mode: PromptMaskMode::On,
         thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
+        service_tier_policy: ServiceTierPolicy::FollowClient,
         source: PromptPolicySource::Pool,
     };
     let policy_val = serde_json::to_value(&policy).unwrap();
@@ -1189,6 +1191,30 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
         decoded_zero.thinking_signature_replace_mode,
         ThinkingSignatureReplaceMode::Off
     );
+
+    for (variant, wire) in [
+        (ServiceTierPolicy::FollowClient, "follow_client"),
+        (ServiceTierPolicy::ForceFast, "force_fast"),
+        (ServiceTierPolicy::ForceStandard, "force_standard"),
+    ] {
+        let encoded = serde_json::to_value(variant).unwrap();
+        assert_eq!(encoded, serde_json::json!(wire));
+        let decoded: ServiceTierPolicy = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(
+        pool_default.service_tier_policy,
+        ServiceTierPolicy::FollowClient
+    );
+    let pool_fast: PoolConfig = serde_json::from_value(serde_json::json!({
+        "id": "pool-oai-fast",
+        "slug": "pool-oai-fast",
+        "name": "OpenAI Fast Pool",
+        "provider_scope": "openai",
+        "service_tier_policy": "force_fast"
+    }))
+    .unwrap();
+    assert_eq!(pool_fast.service_tier_policy, ServiceTierPolicy::ForceFast);
 }
 
 #[test]
@@ -1335,22 +1361,24 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
 
     node.node_type = NodeType::CodexVm;
     node.weight_tier = 10;
-    for mode in [WeightTierMode::Manual, WeightTierMode::Auto7dReset] {
-        node.weight_tier_mode = mode;
-        for missing in [None, Some(0), Some(now - 1), Some(now)] {
-            assert_eq!(node.effective_base_weight_tier_at(missing, now), 1);
-        }
-        for d in 1..=7u64 {
-            let reset = now + d * day;
-            assert_eq!(
-                node.effective_base_weight_tier_at(Some(reset - 1), now),
-                (8 - d) as u16
-            );
-            assert_eq!(
-                node.effective_base_weight_tier_at(Some(reset), now),
-                (7 - d).max(1) as u16
-            );
-        }
+    node.weight_tier_mode = WeightTierMode::Manual;
+    for reset in [None, Some(0), Some(now - 1), Some(now), Some(now + day)] {
+        assert_eq!(node.effective_base_weight_tier_at(reset, now), 10);
+    }
+    node.weight_tier_mode = WeightTierMode::Auto7dReset;
+    for missing in [None, Some(0), Some(now - 1), Some(now)] {
+        assert_eq!(node.effective_base_weight_tier_at(missing, now), 1);
+    }
+    for d in 1..=7u64 {
+        let reset = now + d * day;
+        assert_eq!(
+            node.effective_base_weight_tier_at(Some(reset - 1), now),
+            (8 - d) as u16
+        );
+        assert_eq!(
+            node.effective_base_weight_tier_at(Some(reset), now),
+            (7 - d).max(1) as u16
+        );
     }
 
     let legacy_live: LiveNodeSnapshot = serde_json::from_str(

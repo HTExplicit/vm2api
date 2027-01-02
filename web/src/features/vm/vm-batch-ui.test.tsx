@@ -3,11 +3,13 @@ import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
+import { TooltipProvider } from '@/components/ui/tooltip'
 import {
   clearVmRestriction,
   recoverCopy,
   restrictionTitle,
 } from './clear-restriction'
+import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { VmBatchBar } from './vm-batch-bar'
 import { batchActionPermissions } from './vm-batch-selection'
 import { VmBriefList } from './vm-brief-list'
@@ -200,10 +202,10 @@ describe('VM batch UI components', () => {
     expect(batchTable).toContain('aria-label="选择 Alpha"')
     expect(batchTable).toContain('aria-selected="true"')
 
-    const list = (picking: boolean) =>
+    const list = (picking: boolean, pin = false) =>
       wrap(
         <VmBriefList
-          groups={groupSlots(sampleVms, false)}
+          groups={groupSlots(sampleVms, pin)}
           showSlotCode
           openId={null}
           onOpen={() => undefined}
@@ -213,8 +215,9 @@ describe('VM batch UI components', () => {
     expect(list(false)).not.toContain('role="checkbox"')
     const batchList = list(true)
     expect(batchList).toContain('aria-label="选择 Alpha"')
-    expect(batchList).toContain('aria-label="选择受限组"')
-    expect(batchList).toContain('aria-label="选择不可用组"')
+    expect(batchList).toContain('aria-label="全选当前列表槽位"')
+    expect(list(true, true)).toContain('aria-label="选择受限组"')
+    expect(list(true, true)).toContain('aria-label="选择不可用组"')
     expect(batchList.match(/data-selected=""/g)).toHaveLength(1)
   })
 
@@ -270,6 +273,25 @@ describe('VM batch UI components', () => {
     expect(only.desc).toContain('重新接普通请求')
     expect(only.desc).toContain('再次受限')
     expect(only.desc).not.toContain('冷却')
+
+    const badge = (vm: Vm) =>
+      renderToStaticMarkup(
+        <TooltipProvider>
+          <OpenAiDegradationBadge vm={vm} compact />
+        </TooltipProvider>
+      )
+    const vm: Vm = {
+      id: 'codex-1',
+      platform: 'openai',
+      openai_degradation: degraded,
+    }
+    expect(badge(vm)).not.toContain('生图暂停')
+    const paused = {
+      ...vm,
+      openai_degradation: { ...degraded, image_key_available: false },
+    }
+    expect(badge(paused)).toContain('生图暂停')
+    expect(recoverCopy(paused).desc).toContain('已暂停文本和生图请求')
 
     const withCooldown = recoverCopy({
       id: 'codex-2',

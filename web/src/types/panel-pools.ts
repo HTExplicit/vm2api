@@ -10,6 +10,7 @@ export type PoolRole =
 export type IntraTierStrategy =
   | 'inherit'
   | 'balanced'
+  | 'quota_balanced'
   | 'fill'
   | 'cache_first'
   | 'ordered'
@@ -55,6 +56,9 @@ export type SystemPromptPreset = 'official_full' | 'official'
 export type PromptMaskMode = 'inherit' | 'on' | 'off'
 
 export type ThinkingSignatureReplaceMode = 'inherit' | 'on' | 'off'
+
+export type ServiceTierPolicy =
+  'follow_client' | 'force_fast' | 'force_standard'
 
 export type ClientSystemPolicy =
   'prepend_pool' | 'append_pool' | 'replace_client'
@@ -114,6 +118,7 @@ export type SchedulerPoolMember = {
   sink_seq?: number
   prompt_mask_override?: PromptMaskMode | null
   slot_prompt_mask_override?: PromptMaskMode | null
+  schedule_level_manual?: number | null
 }
 
 export type SchedulerPoolMemberInput = {
@@ -191,6 +196,7 @@ export type SchedulerPool = {
   allowed_models?: string[]
   prompt_mask_mode?: PromptMaskMode
   thinking_signature_replace_mode?: ThinkingSignatureReplaceMode
+  service_tier_policy?: ServiceTierPolicy
   config_version?: number
   created_at?: string
   updated_at?: string
@@ -240,6 +246,7 @@ export type SchedulerPoolDraft = {
   allowed_models: string[]
   prompt_mask_mode: PromptMaskMode
   thinking_signature_replace_mode: ThinkingSignatureReplaceMode
+  service_tier_policy: ServiceTierPolicy
 }
 
 export type SchedulerExplainRequest = {

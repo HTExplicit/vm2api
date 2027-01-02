@@ -22,6 +22,7 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
 import { ThemeProvider } from './context/theme-provider'
+import { setupPanelNavigation } from './panel-navigation'
 import { routeTree } from './routeTree.gen'
 import './styles/index.css'
 
@@ -71,6 +72,8 @@ const router = createRouter({
   defaultPreload: 'intent',
   defaultPreloadStaleTime: 0,
 })
+
+setupPanelNavigation(router, queryClient)
 
 declare module '@tanstack/react-router' {
   interface Register {
